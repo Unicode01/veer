@@ -38,7 +38,10 @@ the parts that already passed. Prefer a differential test against Go
 Linux-only tests that need root run on the test box under the flock.
 
 Do not edit files outside your group's modules except `crates/veer-app/src/lib.rs`
-(add your `pub mod` lines) and `crates/veer-app/Cargo.toml` (add a
-dependency you need, with a comment). Do not commit.
+(add your `pub mod` lines), `crates/veer-app/Cargo.toml` (add a dependency
+you need, with a comment), the stubs and placeholders marked
+`RIIR-NEEDS(<your group>)` in other modules (replace them with your real
+items, see batches.md) and `PmState`/`ProcessManager` in procmgr.rs when a
+placeholder type there is yours. Do not commit.
 
 Final reply: the report format in CONVENTIONS.md §9.

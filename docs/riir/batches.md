@@ -7,14 +7,19 @@ module per Go file or per tight file family, named after the Go file) and
 their `_test.go` files. Sizes are non-test Go lines.
 
 Cross-group rules:
-- `ProcessManager` (Go `procmgr.go`) is defined in group 3a with the fields
-  known then; groups that need more fields list them as `RIIR-NEEDS` and the
-  coordinator adds them at merge. Methods on it may live in any module (Rust
-  allows several `impl` blocks).
-- A group calling a function of a later or parallel group writes the call
-  against the Go name in snake_case, and, if it does not exist yet, adds a
-  `todo!()` stub in its own module under `mod pending` with a `RIIR-NEEDS`
-  note. The coordinator replaces the stubs at merge.
+- `ProcessManager` (Go `procmgr.go`, `crates/veer-app/src/procmgr.rs`) is
+  defined in group 3a with every Go field; read its module docs for the
+  locking rules. Methods on it may live in any module (Rust allows several
+  `impl` blocks); Go `...Locked` methods go on `PmState`.
+- A group calling a function of a later group writes the call against the
+  Go name in snake_case, and, if it does not exist yet, adds a `todo!()`
+  stub in its own module under `mod pending` with a `RIIR-NEEDS(<group>)`
+  note.
+- Groups run one at a time, so each group replaces the stubs and placeholder
+  types that earlier groups left for it: grep `RIIR-NEEDS(<your group>)`
+  across `crates/veer-app/src`, delete each stub or placeholder and use your
+  real item instead (a placeholder trait or type in procmgr.rs's `pending`
+  becomes a `use` of yours).
 - JSON types come from `veer-model` (generated); a group may add impls but
   not change generated code.
 
@@ -24,7 +29,7 @@ Status: `todo` → `running` → `merged` (with commit).
 
 | Group | Go files | Lines | Status |
 |---|---|---|---|
-| 3a | config.go, config_web_auth.go, model.go (methods; types are generated), db.go, runtime_env.go, runtime_support.go, ip_family.go, port_validation.go, interface_visibility.go, host_summary.go, host_network.go, process_security_{linux,other}.go, listener_set.go, panel_relay.go, kernel_runtime_log.go, network_inventory_stability.go, effective_network_plan.go, plugin_json.go, plugin_paths.go, plugin_storage_limits.go, and the `ProcessManager` struct/constructor skeleton from procmgr.go | ~3.6k | running (coordinator): config.go, config_web_auth.go done in ba33538 with helpers from dataplane/kernel_runtime/kernel_capacity/ip_family/api/plugin_runtime/plugin_resource_limits/system_accounts |
+| 3a | config.go, config_web_auth.go, model.go (methods; types are generated), db.go, runtime_env.go, runtime_support.go, ip_family.go, port_validation.go, interface_visibility.go, host_summary.go, host_network.go, process_security_{linux,other}.go, listener_set.go, panel_relay.go, kernel_runtime_log.go, network_inventory_stability.go, effective_network_plan.go, plugin_json.go, plugin_paths.go, plugin_storage_limits.go, and the `ProcessManager` struct/constructor skeleton from procmgr.go | ~3.6k | merged: ba33538 (config, config_web_auth and helpers), 10791a9 (the rest and the ProcessManager skeleton); panel_relay.go moved to 3b-6, effective_network_plan.go to 3b-7 |
 
 ## Batch 3b — kernel runtime and network (8 groups)
 
