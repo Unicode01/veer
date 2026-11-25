@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 pub const MAX_DHCPV4_POOL_ADDRESSES: usize = 1 << 16;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DHCPv4Reservation {
     pub mac_address: String,
     pub ipv4_address: String,
@@ -71,17 +71,8 @@ pub struct IPv6RuntimeCounter {
     pub dhcpv6_status_detail: String,
 }
 
-/// The fields of Go's `netinfo.InterfaceInfo`.
-// RIIR-NEEDS: veer-sys::netinfo::InterfaceInfo (and LoadInterfaceInfos);
-// this is a local copy until veer-sys has it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InterfaceInfo {
-    pub name: String,
-    pub addrs: Vec<String>,
-    pub parent: String,
-    pub kind: String,
-    pub ipv4_networks: Vec<String>,
-}
+/// Go `netinfo.InterfaceInfo`.
+pub use veer_model::netinfo::InterfaceInfo;
 
 /// Go `buildInterfaceInfoMap`: by name, the last of equal names winning.
 pub(crate) fn build_interface_info_map(items: &[InterfaceInfo]) -> BTreeMap<&str, &InterfaceInfo> {

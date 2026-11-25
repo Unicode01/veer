@@ -1,0 +1,51 @@
+//go:build linux
+
+// RIIR live A/B server for crates/veer-netservice
+// (src/tests/linux/live.rs): runs the Go DHCPv4, RA and DHCPv6 servers on
+// the topology the Rust test builds, with the same configuration as its
+// Rust side, until the file named by RIIR_LIVE_STOP exists.
+//
+// Copy into a scratch `git archive riir-go-baseline` checkout as
+// internal/netservice/riir_live_server_test.go and build it with the
+// fixture generator (see netservice_fixture_test.go.txt).
+package netservice
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestRIIRLiveServer(t *testing.T) {
+	stop := os.Getenv("RIIR_LIVE_STOP")
+	if stop == "" {
+		t.Skip("RIIR_LIVE_STOP not set")
+	}
+	dhcp := NewDHCPv4Manager()
+	if err := dhcp.Ensure(DHCPv4Config{
+		Bridge: "vnsbr0", ServerCIDR: "192.0.2.1/24", ServerIP: "192.0.2.1", Gateway: "192.0.2.1",
+		PoolStart: "192.0.2.100", PoolEnd: "192.0.2.199", DNSServers: []string{"223.5.5.5", "1.1.1.1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ipv6 := NewIPv6Manager()
+	if err := ipv6.EnsureRA(RAConfig{
+		TargetInterface: "vnsp0", Managed: true, Prefixes: []string{"2001:db8:100::/64"},
+		Routes: []string{"2001:db8::/48"}, DNSServers: []string{"2001:db8::53"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipv6.EnsureDHCPv6(DHCPv6Config{
+		TargetInterface: "vnsp0", Addresses: []string{"2001:db8:100::10"}, DNSServers: []string{"2001:db8::53"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(stop); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = ipv6.Close()
+	_ = dhcp.Close()
+}

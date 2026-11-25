@@ -655,8 +655,10 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "libc",
- "serde",
  "serde_json",
+ "veer-gocompat",
+ "veer-model",
+ "veer-sys",
 ]
 
 [[package]]

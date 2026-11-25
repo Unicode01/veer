@@ -23,9 +23,9 @@ mod tests {
     /// ethernet address or none.
     #[test]
     fn interface_by_name_matches_rtnetlink() {
-        let links = crate::sys::link_list().expect("link list");
+        let links = veer_sys::nlretry::link_list().expect("link list");
         for link in links {
-            let want = link.net_interface();
+            let want = crate::packet::net_interface_of(&link);
             let got = interface_by_name(&want.name).unwrap_or_else(|err| panic!("{}: {err:#}", want.name));
             assert_eq!((got.index, got.name.as_str()), (want.index, want.name.as_str()));
             if want.hardware_addr.len() > 6 {

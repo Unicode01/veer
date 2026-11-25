@@ -8,7 +8,7 @@
 //! link, an HTTP connection), and the reader's own close then closes that
 //! file.
 
-use crate::gocompat::error_is_errno;
+use veer_sys::netlink::errno_is;
 use crate::sys;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -62,7 +62,7 @@ impl ServiceWaker {
             match sys::poll(&mut all, poll_timeout_millis(left)) {
                 Ok(_) => break,
                 Err(err) => {
-                    if !error_is_errno(&err, libc::EINTR) {
+                    if !errno_is(&err, libc::EINTR) {
                         return Err(err);
                     }
                     if Instant::now() >= deadline {

@@ -116,25 +116,65 @@ pub fn run_filter(insts: &[BpfInstruction], frame: &[u8]) -> u32 {
 }
 
 /// The source of the frames RA and DHCPv6 send on an interface.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IPv6ControlIdentity {
     pub source_interface: String,
     pub source_mac: Vec<u8>,
-    pub source_ip: crate::gocompat::NetIp,
+    pub source_ip: std::net::Ipv6Addr,
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::*;
+pub use self::linux::open_packet_listener_socket;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::{net_interface_by_name, resolve_ipv6_control_identity};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use self::linux::net_interface_of;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::gocompat::{go_quote, NetIp};
-    use crate::sys;
     use crate::types::NetInterface;
     use anyhow::anyhow;
+    use std::net::IpAddr;
     use std::os::fd::OwnedFd;
     use std::time::Duration;
+    use veer_gocompat::fmt::quote;
+    use veer_sys::goip;
+    use veer_sys::netlink::{self, is_link_not_found, Link, AF_INET6};
+    use veer_sys::nlretry;
+
+    /// What Go's `net.Interface` holds for a link: its hardware address
+    /// unless all zeros or, on an IP tunnel, the tunnel's IP address.
+    pub(crate) fn net_interface_of(link: &Link) -> NetInterface {
+        let attrs = link.attrs();
+        let mut hardware_addr = attrs.hardware_addr.clone().unwrap_or_default();
+        let tunnel = match hardware_addr.len() {
+            4 => matches!(attrs.encap_type.as_str(), "ipip" | "gre" | "sit"),
+            16 => matches!(attrs.encap_type.as_str(), "tunnel6" | "unknown823"),
+            _ => false,
+        };
+        if tunnel || hardware_addr.iter().all(|b| *b == 0) {
+            hardware_addr.clear();
+        }
+        NetInterface { index: attrs.index, mtu: attrs.mtu, name: attrs.name.clone(), hardware_addr }
+    }
+
+    /// Go's error text for a failed `net.InterfaceByName`.
+    fn net_interface_error(err: anyhow::Error) -> anyhow::Error {
+        if is_link_not_found(&err) {
+            return anyhow!("route ip+net: no such network interface");
+        }
+        anyhow!("route ip+net: {err:#}")
+    }
+
+    /// Go `net.InterfaceByName`.
+    pub(crate) fn net_interface_by_name(name: &str) -> anyhow::Result<(NetInterface, Link)> {
+        if name.is_empty() {
+            return Err(anyhow!("route ip+net: no such network interface"));
+        }
+        let link = nlretry::link_by_name(name).map_err(net_interface_error)?;
+        Ok((net_interface_of(&link), link))
+    }
 
     fn resolve_ipv6_control_identity_for_interface(iface: &NetInterface) -> anyhow::Result<IPv6ControlIdentity> {
         if iface.index <= 0 {
@@ -142,7 +182,7 @@ mod linux {
         }
         let src_ip = select_ipv6_link_local_address(iface)?;
         if iface.hardware_addr.len() < 6 {
-            return Err(anyhow!("interface {} has no usable ethernet address", go_quote(&iface.name)));
+            return Err(anyhow!("interface {} has no usable ethernet address", quote(&iface.name)));
         }
         Ok(IPv6ControlIdentity {
             source_interface: iface.name.clone(),
@@ -154,14 +194,14 @@ mod linux {
     /// Go `resolveIPv6ControlIdentity`: a bridge port sends with its
     /// master's MAC and link-local address; anything else with its own.
     pub(crate) fn resolve_ipv6_control_identity(target_interface: &str) -> anyhow::Result<IPv6ControlIdentity> {
-        let link = sys::link_by_name(target_interface).map_err(sys::net_interface_error)?;
-        let iface = link.net_interface();
+        let (iface, link) = net_interface_by_name(target_interface)?;
         if iface.index <= 0 {
-            return Err(anyhow!("interface {} is unavailable", go_quote(target_interface)));
+            return Err(anyhow!("interface {} is unavailable", quote(target_interface)));
         }
-        if link.master_index > 0 {
-            if let Ok(master) = sys::link_by_index(link.master_index) {
-                if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&master.net_interface()) {
+        let master_index = link.attrs().master_index;
+        if master_index > 0 {
+            if let Ok(master) = netlink::link_by_index(master_index) {
+                if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&net_interface_of(&master)) {
                     return Ok(identity);
                 }
             }
@@ -169,24 +209,25 @@ mod linux {
         if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&iface) {
             return Ok(identity);
         }
-        Err(anyhow!(
-            "interface {} has no usable IPv6 link-local source identity",
-            go_quote(target_interface)
-        ))
+        Err(anyhow!("interface {} has no usable IPv6 link-local source identity", quote(target_interface)))
     }
 
     /// Go `selectIPv6LinkLocalAddress`: the interface's first IPv6
     /// link-local address in the kernel's order.
-    pub(crate) fn select_ipv6_link_local_address(iface: &NetInterface) -> anyhow::Result<NetIp> {
-        let addrs = sys::interface_ipv6_addrs(iface.index)?;
-        for ip in addrs {
-            let ip = NetIp::from16(ip);
-            if ip.to4().is_some() || !ip.is_link_local_unicast() {
-                continue;
+    pub(crate) fn select_ipv6_link_local_address(iface: &NetInterface) -> anyhow::Result<std::net::Ipv6Addr> {
+        let mut link = Link::new(netlink::LinkAttrs::new(), netlink::LinkKind::Device);
+        link.attrs_mut().index = iface.index;
+        link.attrs_mut().name = iface.name.clone();
+        let addrs = nlretry::addr_list(Some(&link), AF_INET6)?;
+        for addr in addrs {
+            if let Some(IpAddr::V6(v6)) = addr.ip() {
+                let ip = IpAddr::V6(v6);
+                if goip::to4(&ip).is_none() && goip::is_link_local_unicast(&ip) {
+                    return Ok(v6);
+                }
             }
-            return Ok(ip);
         }
-        Err(anyhow!("interface {} has no IPv6 link-local address yet", go_quote(&iface.name)))
+        Err(anyhow!("interface {} has no IPv6 link-local address yet", quote(&iface.name)))
     }
 
     /// Go `openPacketListenerSocket`: a raw packet socket on the interface
@@ -196,12 +237,12 @@ mod linux {
         timeout: Duration,
         filter: &[BpfInstruction],
     ) -> anyhow::Result<(NetInterface, OwnedFd)> {
-        let iface = sys::net_interface_by_name(interface_name)?;
+        let (iface, _) = net_interface_by_name(interface_name)?;
         if iface.index <= 0 {
-            return Err(anyhow!("interface {} is unavailable", go_quote(interface_name)));
+            return Err(anyhow!("interface {} is unavailable", quote(interface_name)));
         }
         let raw = if filter.is_empty() { Vec::new() } else { assemble_filter(filter)? };
-        let fd = sys::open_packet_listener(iface.index, timeout, &raw)?;
+        let fd = crate::sys::open_packet_listener(iface.index, timeout, &raw)?;
         Ok((iface, fd))
     }
 }

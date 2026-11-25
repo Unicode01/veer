@@ -8,8 +8,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+veer-gocompat = { path = "../veer-gocompat" }
+veer-model = { path = "../veer-model" }
+veer-sys = { path = "../veer-sys" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
-serde.workspace = true
+# Reads the Go fixtures (tests/fixtures/*.json).
 serde_json.workspace = true
