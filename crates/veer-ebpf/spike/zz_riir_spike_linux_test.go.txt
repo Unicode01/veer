@@ -2,13 +2,25 @@
 
 package app
 
-// Scratch test for the RIIR eBPF loader spike (docs/riir/spike-ebpf.md): not
-// part of the repository. It loads the embedded objects exactly like
-// loadEmbeddedKernelCollectionSpec / loadEmbeddedXDPCollectionSpec and the
-// load smoke test do, with the verifier's stats log, and prints per-program
-// numbers for comparison with crates/veer-ebpf.
+// Scratch test for the RIIR eBPF loader (docs/riir/spike-ebpf.md): not part
+// of the repository. Copy it into a `git archive riir-go-baseline` tree as
+// internal/app/zz_riir_spike_linux_test.go.
+//
+//   TestRIIRSpikeLoadStats: loads the embedded objects exactly like
+//   loadEmbeddedKernelCollectionSpec / loadEmbeddedXDPCollectionSpec and the
+//   load smoke test do, with the verifier's stats log, plus the kfunc probe
+//   objects and any objects in RIIR_SPIKE_EXTRA_OBJECTS, and prints
+//   per-program numbers for spike/cmp.sh.
+//
+//   TestRIIRBidirectionalHotRestart: a Go daemon (FORWARD_PERF_BINARY)
+//   forwards a full-NAT TC rule with a TCP client running; it stops with the
+//   hot restart marker; the Rust driver (RIIR_SPIKE_RUST_BINARY takeover)
+//   adopts the pins, swaps its programs in, holds, and pins its own state;
+//   then the Go daemon starts again and adopts what Rust pinned. The client
+//   must survive the whole chain and the maps must be the same.
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"os"
@@ -65,6 +77,12 @@ func riirPrintCollection(name string, spec *ebpf.CollectionSpec, coll *ebpf.Coll
 	}
 }
 
+func riirStatsOptions() ebpf.CollectionOptions {
+	opts := kernelCollectionOptions(nil)
+	opts.Programs.LogLevel = ebpf.LogLevelStats
+	return opts
+}
+
 func TestRIIRSpikeLoadStats(t *testing.T) {
 	if os.Getenv("RIIR_SPIKE") != "1" {
 		t.Skip("set RIIR_SPIKE=1")
@@ -83,7 +101,6 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 		if c.xdp {
 			object = embeddedForwardXDPObject
 		}
-		// loadEmbedded*CollectionSpec, with the fold count kept.
 		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
 		if err != nil {
 			t.Fatal(err)
@@ -101,7 +118,6 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 		if !c.xdp && kernelCoarseClockSupported() {
 			coarse = useKernelCoarseClock(spec)
 		}
-		// Same programs as the runtime's own path.
 		ref := loadEmbeddedKernelCollectionSpec
 		if c.xdp {
 			ref = loadEmbeddedXDPCollectionSpec
@@ -110,7 +126,7 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 			t.Fatal(err)
 		} else {
 			for n, p := range refSpec.Programs {
-				if !bytes.Equal(riirMarshal(t, p.Instructions), riirMarshal(t, spec.Programs[n].Instructions)) {
+				if fmt.Sprintf("%v", p.Instructions) != fmt.Sprintf("%v", spec.Programs[n].Instructions) {
 					t.Fatalf("%s: program %s differs from the runtime's spec", c.name, n)
 				}
 			}
@@ -119,10 +135,8 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 		if _, err := applyKernelMapCapacitiesWithOccupancy(smokeSpec, 64, 128, 64, 64, kernelRuntimeMapCountSnapshot{}, true, false, false); err != nil {
 			t.Fatal(err)
 		}
-		opts := kernelCollectionOptions(nil)
-		opts.Programs.LogLevel = ebpf.LogLevelStats
 		started := time.Now()
-		coll, err := ebpf.NewCollectionWithOptions(smokeSpec, opts)
+		coll, err := ebpf.NewCollectionWithOptions(smokeSpec, riirStatsOptions())
 		if err != nil {
 			fmt.Printf("GOCASE %s FAILED %s\n", c.name, riirFirstLine(err))
 			logKernelVerifierDetails(err)
@@ -138,9 +152,7 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := kernelCollectionOptions(nil)
-	opts.Programs.LogLevel = ebpf.LogLevelStats
-	if coll, err := ebpf.NewCollectionWithOptions(spec, opts); err != nil {
+	if coll, err := ebpf.NewCollectionWithOptions(spec, riirStatsOptions()); err != nil {
 		fmt.Printf("GOCASE xdp-plugin-dispatcher FAILED %s\n", riirFirstLine(err))
 		failed = true
 	} else {
@@ -149,8 +161,8 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 		coll.Close()
 	}
 
-	// probeKernelModuleHandoff, from the files (the embedded copies need
-	// -tags veer_kfuncs).
+	// probeKernelModuleHandoff from the files (the embedded copies need
+	// -tags veer_kfuncs), printing the programs like the others.
 	dir := os.Getenv("RIIR_SPIKE_OBJ_DIR")
 	if dir == "" {
 		dir = "ebpf"
@@ -161,35 +173,50 @@ func TestRIIRSpikeLoadStats(t *testing.T) {
 			fmt.Printf("GOCASE kfunc-probe:%s SKIPPED %v\n", name, err)
 			continue
 		}
-		if err := riirProbeKfuncs(object); err != nil {
-			fmt.Printf("GOCASE kfunc-probe:%s FAILED %s\n", name, riirFirstLine(err))
-		} else {
-			fmt.Printf("GOCASE kfunc-probe:%s ok result=1\n", name)
+		riirLoadObject("kfunc-probe:"+name, object, true)
+	}
+	for _, path := range strings.Fields(os.Getenv("RIIR_SPIKE_EXTRA_OBJECTS")) {
+		object, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
 		}
+		riirLoadObject("object:"+filepath.Base(path), object, false)
 	}
 	if failed {
 		t.Fatal("a collection failed to load")
 	}
 }
 
-func riirMarshal(t *testing.T, insns asm.Instructions) []byte {
-	t.Helper()
-	// Compared by their printed form: Size alone would miss rewritten immediates.
-	return []byte(fmt.Sprintf("%v", insns))
+func riirLoadObject(name string, object []byte, probe bool) {
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		fmt.Printf("GOCASE %s FAILED %s\n", name, riirFirstLine(err))
+		return
+	}
+	coll, err := ebpf.NewCollectionWithOptions(spec, riirStatsOptions())
+	if err != nil {
+		fmt.Printf("GOCASE %s FAILED %s\n", name, riirFirstLine(err))
+		return
+	}
+	defer coll.Close()
+	fmt.Printf("GOCASE %s ok maps=%d programs=%d\n", name, len(coll.Maps), len(coll.Programs))
+	riirPrintCollection(name, spec, coll)
+	if probe {
+		result, _, err := coll.Programs["veer_kfuncs_probe"].Test(make([]byte, 64))
+		fmt.Printf("GOKFUNC_PROBE %s result=%d err=%v\n", name, result, err)
+	}
 }
 
-// TestRIIRSpikeAdoptionFromGo runs the real daemon (FORWARD_PERF_BINARY) with
-// a transparent TC forward in the rule mutation harness's topology, keeps a
-// TCP client running, stops the daemon with the hot restart marker so it
-// pins its maps, then runs the Rust loader (RIIR_SPIKE_RUST_BINARY) on the
-// pinned state.
-func TestRIIRSpikeAdoptionFromGo(t *testing.T) {
+// riirKeepAsm keeps the asm import used.
+var _ = asm.R0
+
+func TestRIIRBidirectionalHotRestart(t *testing.T) {
 	rustBinary := os.Getenv("RIIR_SPIKE_RUST_BINARY")
 	if rustBinary == "" {
 		t.Skip("set RIIR_SPIKE_RUST_BINARY")
 	}
 	baseBinary := requireTCRuleMutationIntegrationBinary(t)
-	harness := startTCRuleMutationHarness(t, baseBinary, "riir-adopt")
+	harness := startTCRuleMutationHarness(t, baseBinary, "riir-bidi")
 	rule := createTCRuleMutationRule(t, harness.APIBase, harness.Topology, Rule{
 		InInterface:      harness.Topology.ClientHostIF,
 		InIP:             dataplanePerfFrontAddr,
@@ -198,7 +225,7 @@ func TestRIIRSpikeAdoptionFromGo(t *testing.T) {
 		OutIP:            dataplanePerfBackendAddr,
 		OutPort:          dataplanePerfBackendPort,
 		Protocol:         "tcp",
-		Remark:           "riir-spike-adopt",
+		Remark:           "riir-bidi",
 		Tag:              "tc-rule-mutation",
 		Transparent:      false,
 		EnginePreference: ruleEngineKernel,
@@ -210,102 +237,139 @@ func TestRIIRSpikeAdoptionFromGo(t *testing.T) {
 			t.Fatalf("probe %d: %v", i, err)
 		}
 	}
-	client := startTCRuleMutationSteadyClientWithDuration(t, harness.Topology.ClientNS, target, 40*time.Second)
+	client := startTCRuleMutationSteadyClientWithDuration(t, harness.Topology.ClientNS, target, 60*time.Second)
 	waitForTCRuleMutationSteadyClientReady(t, client)
-	fmt.Printf("GOADOPT rule id=%d target=%s\n", rule.ID, target)
+	goFlowsA := riirMapID(t, harness, kernelFlowsMapName)
+	fmt.Printf("GOBIDI rule id=%d target=%s go_a_flows_v4=%d\n", rule.ID, target, goFlowsA)
 
 	if err := os.WriteFile(harness.HotRestartMarkerPath, []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stopForwardProcessTree(t, harness.Cmd)
-
-	dir := filepath.Join(harness.BPFStateRoot, "hot-restart", "tc")
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		path := filepath.Join(dir, e.Name())
-		if e.IsDir() {
-			fmt.Printf("GOPINNED dir %s\n", path)
-			continue
+	var rustOut []byte
+	var rustErr error
+	restartTCRuleMutationForwardAfterStop(t, &harness, func() {
+		cmd := exec.Command(rustBinary, "takeover", "--tc", os.Getenv("RIIR_SPIKE_TC_OBJECT"), "--stats", "0", "--profile", "small", "--hold", "8")
+		cmd.Env = append(os.Environ(),
+			forwardHotRestartMarkerEnv+"="+harness.HotRestartMarkerPath,
+			forwardBPFStateDirEnv+"="+harness.BPFStateRoot,
+			forwardRuntimeStateDirEnv+"="+harness.RuntimeStateRoot,
+		)
+		rustOut, rustErr = cmd.CombinedOutput()
+		fmt.Printf("%s", rustOut)
+		// Probes through the Rust programs while no daemon runs.
+		for i := 0; i < 3; i++ {
+			if err := runTCRuleMutationProbe(harness.Topology.ClientNS, target); err != nil {
+				fmt.Printf("GOBIDI probe through rust %d FAILED %v\n", i, err)
+				rustErr = fmt.Errorf("probe through rust: %w", err)
+			}
 		}
-		m, err := ebpf.LoadPinnedMap(path, nil)
-		if err != nil {
-			fmt.Printf("GOPINNED %s open failed: %v\n", e.Name(), err)
-			continue
+	})
+	if rustErr != nil {
+		t.Fatalf("rust takeover: %v", rustErr)
+	}
+	waitForTCRuleMutationRuleRunning(t, harness.APIBase, rule.ID)
+	// The Go successor adopted what Rust pinned, without a cold restart.
+	logData, _ := os.ReadFile(harness.LogPath)
+	for _, line := range strings.Split(string(logData), "\n") {
+		if strings.Contains(line, "hot restart") {
+			fmt.Printf("GOLOG %s\n", line)
 		}
-		info, _ := m.Info()
-		id, _ := info.ID()
-		count := 0
-		var key []byte
-		iter := m.Iterate()
-		value := make([]byte, m.ValueSize()*uint32(max(1, riirPossibleCPUs(m))))
-		for iter.Next(&key, &value) {
-			count++
+	}
+	if bytes.Contains(logData, []byte("cold restart")) || bytes.Contains(logData, []byte("load tc state failed")) {
+		t.Fatalf("the Go successor did not adopt the Rust state")
+	}
+	pinned := riirPinnedIDs(rustOut)
+	// An adopted map keeps the kernel name it was created with (Go A's
+	// flows_v4 is the old bank now), so look the pinned IDs up by ID.
+	held := make(map[uint32]string)
+	for name, ids := range riirProcessMapIDs(t, harness.Cmd.Process.Pid) {
+		for id := range ids {
+			held[id] = name
 		}
-		fmt.Printf("GOPINNED %s map_id=%d type=%s max_entries=%d entries=%d\n", e.Name(), id, m.Type(), m.MaxEntries(), count)
-		m.Close()
 	}
-	if data, err := os.ReadFile(filepath.Join(harness.RuntimeStateRoot, "hot-restart", "tc", "meta.json")); err == nil {
-		fmt.Printf("GOMETA %s\n", data)
+	for _, name := range []string{kernelFlowsMapName, kernelTCFlowsOldMapNameV4, kernelNatPortsMapName, kernelTCNatPortsOldMapNameV4, kernelStatsMapName} {
+		kernelName, ok := held[pinned[name]]
+		fmt.Printf("GOBIDI go_b holds rust %s map %d (kernel name %q): %t\n", name, pinned[name], kernelName, ok)
+		if pinned[name] == 0 || !ok {
+			t.Errorf("go successor does not hold the %s map %d rust pinned", name, pinned[name])
+		}
 	}
-
-	cmd := exec.Command(rustBinary, "adopt", "--tc", os.Getenv("RIIR_SPIKE_TC_OBJECT"), "--stats", "0", "--profile", "small")
-	cmd.Env = append(os.Environ(),
-		forwardHotRestartMarkerEnv+"="+harness.HotRestartMarkerPath,
-		forwardBPFStateDirEnv+"="+harness.BPFStateRoot,
-		forwardRuntimeStateDirEnv+"="+harness.RuntimeStateRoot,
-	)
-	out, err := cmd.CombinedOutput()
-	fmt.Printf("%s", out)
-	if err != nil {
-		t.Errorf("rust adopt: %v", err)
+	if pinned[kernelTCFlowsOldMapNameV4] != goFlowsA {
+		t.Errorf("rust pinned flows_old_v4 %d, want the first Go daemon's flows_v4 %d", pinned[kernelTCFlowsOldMapNameV4], goFlowsA)
 	}
-	// The predecessor's programs still forward on the pinned maps.
+	for i := 0; i < 3; i++ {
+		if err := runTCRuleMutationProbe(harness.Topology.ClientNS, target); err != nil {
+			t.Errorf("probe after go successor %d: %v", i, err)
+		}
+	}
 	stdout, stderr, err := waitForTCRuleMutationSteadyClient(client)
 	if err != nil {
-		t.Errorf("steady client across the stop: %v\n%s\n%s", err, stdout, stderr)
+		t.Errorf("steady client across go -> rust -> go: %v\n%s\n%s", err, stdout, stderr)
 	} else {
-		fmt.Printf("GOADOPT steady client ok\n")
+		fmt.Printf("GOBIDI steady client ok\n")
 	}
-	_ = cleanupStaleTCKernelHotRestartStateFor(harness)
+	_ = os.Remove(harness.HotRestartMarkerPath)
 }
 
-func riirPossibleCPUs(m *ebpf.Map) int {
-	switch m.Type() {
-	case ebpf.PerCPUHash, ebpf.PerCPUArray, ebpf.LRUCPUHash:
-		n, _ := ebpf.PossibleCPU()
-		return n
+// riirProcessMapIDs: the maps a process holds fds of, by kernel name.
+func riirProcessMapIDs(t *testing.T, pid int) map[string]map[uint32]bool {
+	t.Helper()
+	dir := filepath.Join("/proc", strconv.Itoa(pid), "fdinfo")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return 1
+	out := make(map[string]map[uint32]bool)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if !strings.HasPrefix(line, "map_id:") {
+				continue
+			}
+			id, _ := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "map_id:")), 10, 32)
+			m, err := ebpf.NewMapFromID(ebpf.MapID(id))
+			if err != nil {
+				continue
+			}
+			info, err := m.Info()
+			m.Close()
+			if err != nil {
+				continue
+			}
+			if out[info.Name] == nil {
+				out[info.Name] = make(map[uint32]bool)
+			}
+			out[info.Name][uint32(id)] = true
+		}
+	}
+	return out
 }
 
-// cleanupStaleTCKernelHotRestartStateFor detaches what the stopped daemon
-// left attached and drops the pinned state of this harness.
-func cleanupStaleTCKernelHotRestartStateFor(h tcRuleMutationHarness) error {
-	os.Setenv(veerBPFStateDirEnv, h.BPFStateRoot)
-	os.Setenv(veerRuntimeStateDirEnv, h.RuntimeStateRoot)
-	defer os.Unsetenv(veerBPFStateDirEnv)
-	defer os.Unsetenv(veerRuntimeStateDirEnv)
-	return cleanupStaleTCKernelHotRestartState()
+func riirMapID(t *testing.T, harness tcRuleMutationHarness, name string) uint32 {
+	t.Helper()
+	m := openTCRuleMutationProcessMap(t, harness.Cmd, name)
+	defer m.Close()
+	info, err := m.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := info.ID()
+	return uint32(id)
 }
 
-// riirProbeKfuncs is probeKernelModuleHandoff (built only with -tags
-// veer_kfuncs).
-func riirProbeKfuncs(object []byte) error {
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
-	if err != nil {
-		return err
+// riirPinnedIDs reads "PIN <name> id=<id>" lines of the Rust driver.
+func riirPinnedIDs(out []byte) map[string]uint32 {
+	ids := make(map[string]uint32)
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 3 && fields[0] == "PIN" && strings.HasPrefix(fields[2], "id=") {
+			v, _ := strconv.ParseUint(strings.TrimPrefix(fields[2], "id="), 10, 32)
+			ids[fields[1]] = uint32(v)
+		}
 	}
-	coll, err := ebpf.NewCollection(spec)
-	if err != nil {
-		return err
-	}
-	defer coll.Close()
-	result, _, err := coll.Programs["veer_kfuncs_probe"].Test(make([]byte, 64))
-	if err != nil {
-		return err
-	}
-	if result != 1 {
-		return fmt.Errorf("unsupported veer_kfuncs ABI %d", result)
-	}
-	return nil
+	return ids
 }

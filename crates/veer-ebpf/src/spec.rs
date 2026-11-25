@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use aya_obj::{EbpfSectionKind, Object};
 
-use crate::asm::{self, Instruction};
+use crate::asm::Instruction;
 use crate::elf::{self, ElfInfo};
 use crate::err;
 use crate::error::{Error, Result};
@@ -273,6 +273,7 @@ impl VariableSpec {
 
 /// The object's BTF, kept for loading: aya-obj fixes it up per kernel.
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct ObjectBtf {
     /// The parsed object with its functions, programs and maps dropped
     /// (fixup_and_sanitize_btf needs only its BTF and section data).
@@ -292,7 +293,6 @@ pub struct CollectionSpec {
     /// localizePluginObjectContextFunctions was applied (see
     /// [`CollectionSpec::localize_context_functions`]).
     pub(crate) localized_functions: Vec<u32>,
-    pub(crate) has_core_relocations: bool,
 }
 
 fn map_section(kind: EbpfSectionKind) -> MapSection {
@@ -320,6 +320,9 @@ impl CollectionSpec {
             .enumerate()
             .map(|(i, name)| (name.clone(), MAP_REF_BASE + i as i32, obj.maps[name].clone()))
             .collect();
+        if info.has_core_relocations {
+            apply_core_relocations(&mut obj)?;
+        }
         let text_sections: hashbrown::HashSet<usize> = obj.functions.keys().map(|(section, _)| *section).collect();
         obj.relocate_maps(placeholders.iter().map(|(name, fd, map)| (name.as_str(), *fd, map)), &text_sections)
             .map_err(|e| err!("relocate maps: {}", aya_error_chain(&e)))?;
@@ -454,7 +457,6 @@ impl CollectionSpec {
             btf,
             refs,
             localized_functions: Vec::new(),
-            has_core_relocations: info.has_core_relocations,
         })
     }
 
@@ -475,6 +477,12 @@ impl CollectionSpec {
 
     pub fn map_mut(&mut self, name: &str) -> Option<&mut MapSpec> {
         self.maps.get_mut(name)
+    }
+
+    /// `spec.Maps[name].MaxEntries`, writable (veer_sys::kernelcap's
+    /// MapSpecs sizes specs through it).
+    pub fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32> {
+        self.maps.get_mut(name).map(|m| &mut m.max_entries)
     }
 
     pub fn program(&self, name: &str) -> Option<&ProgramSpec> {
@@ -586,6 +594,22 @@ impl CollectionSpec {
     }
 }
 
+/// CO-RE relocations against the running kernel's BTF. cilium applies
+/// them at load time; the spec is parsed on the machine that loads it, so
+/// applying them while parsing gives the same instructions. None of Veer's
+/// objects uses CO-RE.
+#[cfg(target_os = "linux")]
+fn apply_core_relocations(obj: &mut Object) -> Result<()> {
+    let data = std::fs::read("/sys/kernel/btf/vmlinux").map_err(|e| Error::from(e).context("read kernel BTF for CO-RE relocations"))?;
+    let target = aya_obj::btf::Btf::parse(&data, object::Endianness::Little).map_err(|e| err!("parse kernel BTF: {e}"))?;
+    obj.relocate_btf(&target).map_err(|e| err!("apply CO-RE relocations: {}", aya_error_chain(&e)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_core_relocations(_obj: &mut Object) -> Result<()> {
+    Err(Error::NotSupported("CO-RE relocations without a Linux kernel".into()))
+}
+
 /// The `.BTF` section bytes.
 fn btf_section(data: &[u8]) -> Result<Option<Vec<u8>>> {
     use object::{Object as _, ObjectSection};
@@ -608,13 +632,6 @@ pub(crate) fn aya_error_chain(err: &dyn std::error::Error) -> String {
     text
 }
 
-impl std::ops::Index<&str> for CollectionSpec {
-    type Output = ProgramSpec;
-    fn index(&self, name: &str) -> &ProgramSpec {
-        &self.programs[name]
-    }
-}
-
 /// A map reference placeholder's map name in a spec.
 pub fn placeholder_map(spec: &CollectionSpec, imm: i32) -> Option<&str> {
     map_ref_name(&spec.refs, imm)
@@ -625,5 +642,141 @@ fn _assert_send_sync() {
     fn is<T: Send + Sync>() {}
     is::<CollectionSpec>();
     is::<ProgramSpec>();
-    let _ = asm::OP_CALL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An object built in the working tree (git-ignored), if present.
+    pub(crate) fn object(path: &str) -> Option<Vec<u8>> {
+        let full = format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(full).ok()
+    }
+
+    fn counts(spec: &CollectionSpec) -> (usize, usize) {
+        (spec.programs.len(), spec.maps.len())
+    }
+
+    #[test]
+    fn tc_object_folds_and_switches_like_go() {
+        let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
+        let spec = CollectionSpec::from_bytes(&data).unwrap();
+        assert_eq!(counts(&spec), (34, 58));
+        let rodata = &spec.maps[".rodata"];
+        assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
+        assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
+        for stats in [false, true] {
+            let mut spec = spec.clone();
+            // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
+            // 212 switched clock calls over the TC object.
+            assert_eq!(spec.set_kernel_load_settings(stats).unwrap(), 356);
+            assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
+            assert_eq!(spec.use_coarse_clock(), 212);
+            // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read is left.
+            let variable = spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().clone();
+            let map_ref = spec.map_placeholder(&variable.section_name).unwrap();
+            for (name, prog) in &spec.programs {
+                let insns = &prog.instructions;
+                for i in 0..insns.len().saturating_sub(2) {
+                    let (addr, next) = (insns[i], insns[i + 2]);
+                    if addr.is_load_from_map()
+                        && addr.src() == crate::asm::PSEUDO_MAP_VALUE
+                        && addr.imm == map_ref
+                        && insns[i + 1].imm as u32 == variable.offset
+                    {
+                        assert!(!(next.class() == crate::asm::CLASS_LDX && next.src() == addr.dst()), "{name} still reads the setting at {i}");
+                    }
+                }
+                // TestEmbeddedTCObjectsReadTheClockThroughSwitchableCalls.
+                assert!(!insns.iter().any(|ins| ins.is_builtin_call() && ins.imm == crate::asm::FN_KTIME_GET_NS), "{name}");
+            }
+        }
+        // Raw instruction counts of the phase 1 table.
+        assert_eq!(spec.programs["forward_ingress"].instructions.len(), 2569);
+        assert_eq!(spec.programs["forward_egress_pipeline"].instructions.len(), 20951);
+        assert_eq!(spec.programs["fragment_reply_v4"].section_name, "classifier/fragment_reply_v4");
+        assert_eq!(spec.programs["forward_ingress"].program_type, ProgramType::SCHED_CLS);
+        let refs = spec.programs["forward_ingress_dispatch"].map_references();
+        assert!(refs.iter().any(|m| m == "tc_prog_chain_v4"), "{refs:?}");
+    }
+
+    #[test]
+    fn xdp_and_dispatcher_objects() {
+        if let Some(data) = object("internal/app/ebpf/forward-xdp-bpf.o") {
+            let mut spec = CollectionSpec::from_bytes(&data).unwrap();
+            assert_eq!(counts(&spec), (8, 36));
+            assert_eq!(spec.set_kernel_load_settings(true).unwrap(), 24);
+            // The XDP runtime never switches the clock (its object has 10
+            // bpf_ktime_get_ns calls that stay).
+            let prog = &spec.programs["forward_xdp"];
+            assert_eq!((prog.section_name.as_str(), prog.program_type, prog.attach_type), ("xdp", ProgramType::XDP, AttachType::XDP));
+            assert_eq!(spec.programs["forward_xdp_v4_fullnat_forward"].instructions.len(), 9762);
+        }
+        if let Some(data) = object("internal/app/ebpf/plugin-xdp-dispatcher-bpf.o") {
+            let spec = CollectionSpec::from_bytes(&data).unwrap();
+            assert_eq!(counts(&spec), (2, 6));
+            let prog = &spec.programs["veer_xdp_plugin_dispatch"];
+            assert_eq!((prog.section_name.as_str(), prog.attach_type), ("xdp/veer_plugin_dispatch", AttachType::XDP));
+            assert_eq!(prog.instructions.len(), 78);
+            assert_eq!(spec.programs["veer_xdp_plugin_continue"].instructions.len(), 986);
+        }
+    }
+
+    #[test]
+    fn kfunc_probes_keep_their_extern_calls() {
+        for (path, kfuncs) in [
+            ("internal/app/ebpf/veer-kfuncs-probe-bpf.o", &["veer_kfuncs_abi_v1", "veer_skb_handoff_v1"][..]),
+            ("internal/app/ebpf/veer-kfuncs-wan-probe-bpf.o", &["veer_kfuncs_wan_v1"][..]),
+            ("internal/app/ebpf/veer-kfuncs-ingress-probe-bpf.o", &["veer_skb_handoff_ingress_v1"][..]),
+        ] {
+            let Some(data) = object(path) else { continue };
+            let spec = CollectionSpec::from_bytes(&data).unwrap();
+            let prog = &spec.programs["veer_kfuncs_probe"];
+            assert_eq!((prog.section_name.as_str(), prog.program_type), ("tc", ProgramType::SCHED_CLS));
+            let mut called: Vec<&str> = (0..prog.instructions.len()).filter_map(|i| prog.kfunc(i)).map(|e| e.name.as_str()).collect();
+            called.sort();
+            called.dedup();
+            for k in kfuncs {
+                assert!(called.contains(k), "{path}: {called:?}");
+            }
+            // The object BTF still parses with its .ksyms externs.
+            assert!(spec.btf.is_some());
+        }
+    }
+
+    #[test]
+    fn plugin_objects_parse_with_their_sections() {
+        for path in [
+            "plugins/firewall/firewall.o",
+            "plugins/pppoe_client/pppoe_tunnel.o",
+            "plugins/pppoe_client/pppoe_tunnel-kfuncs.o",
+            "plugins/vpn_core/tunnel_adapter.o",
+            "plugins/vpn_core/tunnel_adapter-kfuncs.o",
+            "plugins/vpn_core/tunnel_adapter-direct.o",
+        ] {
+            let Some(data) = object(path) else { continue };
+            let spec = CollectionSpec::from_bytes(&data).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(!spec.programs.is_empty(), "{path}");
+            for prog in spec.programs.values() {
+                assert_ne!(prog.program_type, ProgramType::UNSPECIFIED, "{path}: {}", prog.section_name);
+            }
+        }
+    }
+
+    #[test]
+    fn variables_and_compatibility() {
+        let Some(data) = object("internal/app/ebpf/forward-xdp-bpf.o") else { return };
+        let mut spec = CollectionSpec::from_bytes(&data).unwrap();
+        assert!(spec.set_variable(fold::TRAFFIC_STATS_VARIABLE, &[1, 0]).is_err());
+        let flows = spec.maps["flows_v4"].clone();
+        let mut d = flows.descriptor();
+        assert!(flows.compatible(&d).is_ok());
+        d.max_entries += 1;
+        let err = flows.compatible(&d).unwrap_err();
+        assert!(err.is_map_incompatible());
+        assert!(err.to_string().starts_with(&format!("MaxEntries: {} changed to {}", d.max_entries, flows.max_entries)));
+        *spec.max_entries_mut("flows_v4").unwrap() = 7;
+        assert_eq!(spec.maps["flows_v4"].max_entries, 7);
+    }
 }

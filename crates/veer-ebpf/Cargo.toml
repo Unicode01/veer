@@ -26,3 +26,5 @@ serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# FNV-64a of the hot-restart layout copy (Go hash/fnv).
+veer-gocompat = { path = "../veer-gocompat" }

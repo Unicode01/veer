@@ -333,6 +333,12 @@ impl Map {
         Ok(())
     }
 
+    /// Drops the remembered pin path without touching the file system (the
+    /// map stays pinned there if it was).
+    pub fn forget_pin(&mut self) {
+        self.pinned_path = None;
+    }
+
     /// Map.IsPinned.
     pub fn is_pinned(&self) -> bool {
         self.pinned_path.is_some()

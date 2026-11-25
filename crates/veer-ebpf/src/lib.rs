@@ -1,7 +1,7 @@
 //! The eBPF loader of the Rust rewrite: github.com/cilium/ebpf v0.22 and
 //! the vishvananda/netlink BPF filter and XDP calls, as much as Veer uses
-//! them (docs/riir/ebpf-api.md lists the mapping), with the same semantics,
-//! so internal/app's kernel runtime can be ported call by call.
+//! them, with the same semantics, so internal/app's kernel runtime can be
+//! ported call by call (the table below maps the names).
 //!
 //! aya-obj (vendored in third_party/aya-obj) parses the ELF and BTF and
 //! links the programs; everything that talks to the kernel is our own: the
@@ -55,6 +55,9 @@ pub mod program;
 pub mod ringbuf;
 #[cfg(target_os = "linux")]
 pub mod sys;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
 
 pub use error::{Error, Result, VerifierError};
 pub use pod::Pod;

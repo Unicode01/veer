@@ -172,7 +172,7 @@ fn load_program(
         }
         i += if insns[i].is_ld_imm64() { 2 } else { 1 };
     }
-    let fd_array = kfunc::fixup_kfuncs(prog, &mut insns, object_btf, kernel)?;
+    let fd_array = kfunc::fixup_kfuncs(prog, &mut insns, object_btf, kernel).map_err(|e| e.context("fixing up kfuncs"))?;
     let btf_fd = coll.btf.as_ref().map(|fd| fd.as_raw_fd());
     let attrs = LoadAttrs {
         name: &prog.name,

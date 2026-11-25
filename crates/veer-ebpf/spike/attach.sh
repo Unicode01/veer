@@ -6,9 +6,14 @@ set -u
 D=/dev/shm/riir
 A=riirA$$
 B=riirB$$
+# ip netns exec remounts /sys, so link pins go to a bpffs of our own.
+mkdir -p "$D/bpffs" && mount -t bpf bpf "$D/bpffs"
+export VEER_SPIKE_PIN_DIR="$D/bpffs"
 cleanup() {
 	ip netns del "$A" 2>/dev/null
 	ip netns del "$B" 2>/dev/null
+	umount "$D/bpffs" 2>/dev/null
+	rmdir "$D/bpffs" 2>/dev/null
 }
 trap cleanup EXIT
 trap 'cleanup; exit 1' INT TERM

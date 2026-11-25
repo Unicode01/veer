@@ -1,16 +1,10 @@
-//! The spec side of adaptive map sizing: port of the CollectionSpec parts
-//! of internal/kernelcap/capacity_linux.go (ApplyMapCapacitiesWithOccupancy
-//! with the capacities already decided, SetCollectionMapCapacity,
-//! MapReusableWithCapacity) and internal/app/kernel_capacity_linux.go's
-//! kernelCapMapNames.
+//! Map sizing on a spec, for the parity driver and tests: the kernel map
+//! names and fixed capacity profiles of the phase 1 runs, applied like
+//! kernelcap.ApplyMapCapacitiesWithOccupancy applies decided capacities.
 //!
-//! The decision (DesiredMapCapacitiesWithOccupancy: memory profile, live
-//! occupancy, egress NAT floors) is kernelcap's pure logic and lives with
-//! the rest of kernelcap in veer-sys; [`apply_map_capacities`] takes its
-//! result.
-// RIIR-NEEDS: veer_sys::kernelcap::desired_map_capacities_with_occupancy
-// (DesiredMapCapacitiesWithOccupancy), whose result goes into
-// apply_map_capacities like ApplyMapCapacitiesWithOccupancy does.
+//! The daemon's sizing logic (memory profile, occupancy, egress NAT floors)
+//! is veer_sys::kernelcap; it sizes a [`CollectionSpec`] through
+//! [`CollectionSpec::max_entries_mut`] (its `MapSpecs` trait).
 
 use crate::err;
 use crate::error::Result;

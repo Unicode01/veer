@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use object::elf::{SHN_UNDEF, STB_WEAK};
-use object::read::elf::{ElfFile64, Sym};
+use object::read::elf::ElfFile64;
 use object::{Endianness, Object, ObjectSection, ObjectSymbol};
 
 use crate::err;
