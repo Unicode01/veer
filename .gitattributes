@@ -19,3 +19,9 @@ go.sum text eol=lf
 kernel/veer_kfuncs/Kbuild text eol=lf
 kernel/veer_kfuncs/Makefile text eol=lf
 kernel/veer_kfuncs/*.c text eol=lf
+# Rust rewrite: sources and fixtures that tests compare byte for byte.
+*.rs text eol=lf
+*.toml text eol=lf
+*.jsonl text eol=lf
+*.go.txt text eol=lf
+*.tzif binary
