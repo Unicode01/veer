@@ -35,7 +35,7 @@ Status: `todo` → `running` → `merged` (with commit).
 
 | Group | Go files | Lines | Status |
 |---|---|---|---|
-| 3b-1 kernel core | kernel_runtime.go, kernel_runtime_other.go, kernel_runtime_linux.go | ~5.8k | todo |
+| 3b-1 kernel core | kernel_runtime.go, kernel_runtime_other.go, kernel_runtime_linux.go | ~5.8k | merged: c59869c; later groups replace the stubs in kernel_runtime_linux::pending and add their `as_*` accessors to the KernelRuleRuntime trait; the non-Linux runtimes of kernel_runtime_other.go are in kernel_runtime.rs (`other`), for 3b-6/3b-7 to route their procmgr stubs to |
 | 3b-2 kernel helpers | kernel_capacity{,_linux}.go, kernel_load_settings_linux.go, kernel_map_abi_linux.go, kernel_prepared_rule.go, kernel_rule_id.go, kernel_runtime_capability_linux.go, kernel_runtime_occupancy_linux.go, kernel_runtime_map_layout_copy_linux.go, kernel_dualstack_maps_linux.go, kernel_local_nets_linux.go, kernel_nat_port_window_linux.go, kernel_tc_{clock,egress_nat_new,flow_cache,fragment,icmp_error,ifindex_hints,tcx}_linux.go, kernel_tcp_idle_timeout_linux.go, kernel_hairpin_linux.go, kernel_egress_nat_redirect_linux.go, kernel_flow_purge_retry_linux.go, kernel_bridge_{neighbor_keepalive,path_hold}_linux.go, kernel_runtime_tc_bridge_linux.go, kernel_runtime_tc_flow_handoff_linux.go | ~4.5k | todo |
 | 3b-3 kernel stats and views | kernel_runtime_stats_linux.go, kernel_runtime_view_{linux,other}.go, kernel_runtime_observability_linux.go | ~5.3k | todo |
 | 3b-4 XDP engine | kernel_runtime_xdp_linux.go, kernel_runtime_xdp_bridge_linux.go, kernel_runtime_xdp_route_linux.go | ~3.6k | todo |
