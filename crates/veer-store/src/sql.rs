@@ -843,6 +843,12 @@ pub struct Tx {
     conn: Option<PooledConn>,
 }
 
+impl fmt::Debug for Tx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tx").field("done", &self.conn.is_none()).finish()
+    }
+}
+
 impl Tx {
     fn pc(&self) -> Result<&PooledConn> {
         self.conn.as_ref().ok_or_else(|| ErrTxDone.into())

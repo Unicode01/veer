@@ -97,6 +97,11 @@ Only where it crosses one of the compatibility boundaries of §1. Use
   block with a `// SAFETY:` comment.
 - Concurrency: tokio (multi-thread) for I/O, timers and HTTP; blocking
   syscalls and long map walks on `spawn_blocking` or dedicated threads.
+  The lower crates are synchronous on purpose: every veer-store call (a
+  write can wait up to the 5 s busy timeout), every `veer_sys::netlink`
+  request and `nlretry` retry, and ipcmd/tproxysetup command runs block.
+  Call them from async code through `spawn_blocking` (or a thread that owns
+  the work), never directly on a runtime worker.
   Go `time.Ticker` → `tokio::time::interval` with
   `MissedTickBehavior::Delay`. Go mutex-guarded fields → the data inside a
   `std::sync::Mutex`/`RwLock` (or `parking_lot`). Keep lock ordering and the

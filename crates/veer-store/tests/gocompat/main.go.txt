@@ -10,7 +10,10 @@
 //	(cd /tmp/gobase && go build -o storecompat ./cmd/storecompat)
 //	VEER_STORE_GOCOMPAT_BIN=/tmp/gobase/storecompat cargo test -p veer-store --test gocompat -- --ignored
 //
-// (On Windows build storecompat.exe; modernc.org/sqlite is pure Go.)
+// modernc.org/sqlite is pure Go: on Windows build storecompat.exe; for a
+// Linux box without a recent Go, cross-build it with
+// GOOS=linux GOARCH=amd64 CGO_ENABLED=0 and copy it next to the Rust test
+// binary (cargo zigbuild --target x86_64-unknown-linux-musl --tests).
 //
 // Modes (each opens the file with store.InitDB, capturing its log lines):
 //
