@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
+use veer_sys::netlink::Link;
 
-use crate::gocompat::{self, HardwareAddr};
-use crate::nltypes::{Link, NlResult};
+pub use veer_model::managednet::PersistBridgeResult;
+pub use veer_model::netinfo::InterfaceInfo;
 
 pub const BRIDGE_MODE_CREATE: &str = "create";
 pub const BRIDGE_MODE_EXISTING: &str = "existing";
@@ -15,7 +16,7 @@ pub const MANAGED_NETWORK_HOST_INTERFACES_CONFIG_PATH: &str = "/etc/network/inte
 pub const RESERVATION_CANDIDATE_STATUS_AVAILABLE: &str = "available";
 pub const RESERVATION_CANDIDATE_STATUS_RESERVED: &str = "reserved";
 pub const RESERVATION_CANDIDATE_STATUS_UNAVAILABLE: &str = "unavailable";
-pub const RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT: i64 = 5;
+pub const RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManagedNetwork {
@@ -51,18 +52,6 @@ pub struct ManagedNetworkReservation {
     pub remark: String,
 }
 
-/// Go `netinfo.InterfaceInfo` (the fields this package reads).
-// RIIR-NEEDS: veer_sys::netinfo::InterfaceInfo; replace this copy with a
-// re-export once veer-sys has it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InterfaceInfo {
-    pub name: String,
-    pub addrs: Vec<String>,
-    pub parent: String,
-    pub kind: String,
-    pub ipv4_networks: Vec<String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReservationCandidate {
     pub managed_network_id: i64,
@@ -74,8 +63,7 @@ pub struct ReservationCandidate {
     pub child_interface: String,
     pub mac_address: String,
     pub suggested_ipv4: String,
-    /// Go `[]string`: `None` is Go's nil slice.
-    pub ipv4_candidates: Option<Vec<String>>,
+    pub ipv4_candidates: Vec<String>,
     pub suggested_remark: String,
     pub status: String,
     pub status_message: String,
@@ -112,29 +100,14 @@ pub struct DiscoveredMAC {
     pub managed_network_id: i64,
     pub child_interface: String,
     pub mac_address: String,
-    /// Go `[]string`: `None` is Go's nil slice.
-    pub observed_ipv4s: Option<Vec<String>>,
+    pub observed_ipv4s: Vec<String>,
     pub pve_vmid: String,
     pub pve_guest_name: String,
     pub pve_guest_nic: String,
 }
 
-/// The JSON body of `POST /api/managed-networks/persist-bridge`.
-// RIIR-NEEDS: encode with veer_gocompat::json; the serde attributes mirror
-// the Go tags (`omitempty` on the last three).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistBridgeResult {
-    pub status: String,
-    pub bridge: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub interfaces_path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub backup_path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub message: String,
-}
-
-/// A request problem the API answers with 400 (Go `PersistBridgeIssue`).
+/// A request problem the API answers with 400 (Go `PersistBridgeIssue`);
+/// find it in an error chain with `downcast_ref`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PersistBridgeIssue {
     pub field: String,
@@ -143,7 +116,7 @@ pub struct PersistBridgeIssue {
 
 impl std::fmt::Display for PersistBridgeIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(gocompat::trim_space(&self.message))
+        f.write_str(self.message.trim())
     }
 }
 
@@ -154,23 +127,24 @@ pub struct PersistedBridgeSpec {
     pub name: String,
     pub bridge_mtu: i64,
     pub bridge_vlan_aware: bool,
-    pub hardware_addr: HardwareAddr,
+    /// Go `net.HardwareAddr`.
+    pub hardware_addr: Vec<u8>,
 }
 
 /// Go `RepairLinkOps`: the link calls of the guest-link repair, so tests can
-/// fake them. Like Go's pointers, the calls may update the link they get.
+/// fake them. As with Go's pointers, a call may update the link it gets.
 pub trait RepairLinkOps: Send + Sync {
-    fn link_by_name(&self, name: &str) -> NlResult<Link>;
-    fn link_by_index(&self, index: i32) -> NlResult<Link>;
-    fn link_set_no_master(&self, link: &mut Link) -> NlResult<()>;
-    fn link_set_master(&self, link: &mut Link, master: &Link) -> NlResult<()>;
-    fn link_set_up(&self, link: &mut Link) -> NlResult<()>;
+    fn link_by_name(&self, name: &str) -> Result<Link>;
+    fn link_by_index(&self, index: i32) -> Result<Link>;
+    fn link_set_no_master(&self, link: &mut Link) -> Result<()>;
+    fn link_set_master(&self, link: &mut Link, master: &Link) -> Result<()>;
+    fn link_set_up(&self, link: &mut Link) -> Result<()>;
 }
 
-pub type LoadPVEConfigsFn = Arc<dyn Fn() -> anyhow::Result<HashMap<String, String>> + Send + Sync>;
-pub type LoadInterfaceInfosFn = Arc<dyn Fn() -> anyhow::Result<Vec<InterfaceInfo>> + Send + Sync>;
+pub type LoadPVEConfigsFn = Arc<dyn Fn() -> Result<HashMap<String, String>> + Send + Sync>;
+pub type LoadInterfaceInfosFn = Arc<dyn Fn() -> Result<Vec<InterfaceInfo>> + Send + Sync>;
 
-/// Go `RepairOptions`.
+/// Go `RepairOptions`: test hooks; `None` uses the host.
 #[derive(Clone, Default)]
 pub struct RepairOptions {
     pub load_pve_configs: Option<LoadPVEConfigsFn>,
@@ -184,19 +158,26 @@ pub struct CandidateDiscoveryOptions {
     pub repair_options: RepairOptions,
 }
 
-pub(crate) fn normalize_managed_network(mut item: ManagedNetwork) -> ManagedNetwork {
-    item.name = gocompat::trim_space(&item.name).to_string();
+/// Go `normalizeManagedNetwork`: trims the text fields, normalizes the
+/// bridge mode and drops MTU/VLAN settings of an existing bridge.
+pub(crate) fn normalize_managed_network(item: &ManagedNetwork) -> ManagedNetwork {
+    let mut item = item.clone();
+    for field in [
+        &mut item.name,
+        &mut item.bridge,
+        &mut item.uplink_interface,
+        &mut item.ipv4_cidr,
+        &mut item.ipv4_gateway,
+        &mut item.ipv4_pool_start,
+        &mut item.ipv4_pool_end,
+        &mut item.ipv4_dns_servers,
+        &mut item.ipv6_parent_interface,
+        &mut item.ipv6_parent_prefix,
+        &mut item.remark,
+    ] {
+        *field = field.trim().to_string();
+    }
     item.bridge_mode = normalize_managed_network_bridge_mode(&item.bridge_mode);
-    item.bridge = gocompat::trim_space(&item.bridge).to_string();
-    item.uplink_interface = gocompat::trim_space(&item.uplink_interface).to_string();
-    item.ipv4_cidr = gocompat::trim_space(&item.ipv4_cidr).to_string();
-    item.ipv4_gateway = gocompat::trim_space(&item.ipv4_gateway).to_string();
-    item.ipv4_pool_start = gocompat::trim_space(&item.ipv4_pool_start).to_string();
-    item.ipv4_pool_end = gocompat::trim_space(&item.ipv4_pool_end).to_string();
-    item.ipv4_dns_servers = gocompat::trim_space(&item.ipv4_dns_servers).to_string();
-    item.ipv6_parent_interface = gocompat::trim_space(&item.ipv6_parent_interface).to_string();
-    item.ipv6_parent_prefix = gocompat::trim_space(&item.ipv6_parent_prefix).to_string();
-    item.remark = gocompat::trim_space(&item.remark).to_string();
     if item.bridge_mode == BRIDGE_MODE_EXISTING {
         item.bridge_mtu = 0;
         item.bridge_vlan_aware = false;
@@ -204,11 +185,23 @@ pub(crate) fn normalize_managed_network(mut item: ManagedNetwork) -> ManagedNetw
     item
 }
 
+/// Go `normalizeManagedNetworkBridgeMode`: "" is `create`; other values are
+/// lower-cased and kept (and later rejected or treated as not-create).
 pub(crate) fn normalize_managed_network_bridge_mode(value: &str) -> String {
-    let lowered = gocompat::to_lower(gocompat::trim_space(value));
-    match lowered.as_str() {
-        "" | BRIDGE_MODE_CREATE => BRIDGE_MODE_CREATE.to_string(),
-        BRIDGE_MODE_EXISTING => BRIDGE_MODE_EXISTING.to_string(),
-        _ => lowered,
+    let lowered = veer_gocompat::strings::to_lower(value.trim());
+    if lowered.is_empty() {
+        BRIDGE_MODE_CREATE.to_string()
+    } else {
+        lowered
+    }
+}
+
+/// Go `normalizeManagedNetworkReservation`.
+pub(crate) fn normalize_managed_network_reservation(item: &ManagedNetworkReservation) -> ManagedNetworkReservation {
+    ManagedNetworkReservation {
+        mac_address: item.mac_address.trim().to_string(),
+        ipv4_address: item.ipv4_address.trim().to_string(),
+        remark: item.remark.trim().to_string(),
+        ..item.clone()
     }
 }

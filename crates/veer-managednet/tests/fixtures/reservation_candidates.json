@@ -1,0 +1,1725 @@
+{
+  "attached": [
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap100i0",
+      "MACAddress": "aa:bb:cc:dd:ee:ff",
+      "ObservedIPv4s": [
+        "10.0.0.9"
+      ],
+      "PVEVMID": "100",
+      "PVEGuestName": "web-100",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap101i0",
+      "MACAddress": "aa:bb:cc:dd:ee:11",
+      "ObservedIPv4s": [
+        "10.0.0.104",
+        "10.0.0.101"
+      ],
+      "PVEVMID": "101",
+      "PVEGuestName": "db-101",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap102i0",
+      "MACAddress": "aa:bb:cc:dd:ee:22",
+      "ObservedIPv4s": [
+        "10.0.0.103",
+        "10.0.0.1",
+        "10.0.0.200"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "fwpr103p0",
+      "MACAddress": "aa:bb:cc:dd:ee:33",
+      "ObservedIPv4s": null,
+      "PVEVMID": "103",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "net1"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "veth104i0",
+      "MACAddress": "aa:bb:cc:dd:ee:44",
+      "ObservedIPv4s": null,
+      "PVEVMID": "104",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap105i0",
+      "MACAddress": "aa:bb:cc:dd:ee:55",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap106i0",
+      "MACAddress": "aa:bb:cc:dd:ee:66",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap104i0",
+      "MACAddress": "bc:24:11:84:f5:2c",
+      "ObservedIPv4s": [
+        "192.168.4.6",
+        "192.168.4.9",
+        "192.168.4.11"
+      ],
+      "PVEVMID": "104",
+      "PVEGuestName": "SelfWindows",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "fwpr104p0",
+      "MACAddress": "BC:24:11:84:F5:2C",
+      "ObservedIPv4s": [
+        "192.168.4.10",
+        "192.168.4.9",
+        "192.168.4.11"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap107i0",
+      "MACAddress": "aa:bb:cc:dd:ee:77",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap108i0",
+      "MACAddress": "aa:bb:cc:dd:ee:88",
+      "ObservedIPv4s": [
+        "192.168.4.255",
+        "192.168.4.0",
+        "192.168.5.1"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 9,
+      "ChildInterface": "tap109i0",
+      "MACAddress": "aa:bb:cc:dd:ee:99",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 10,
+      "ChildInterface": "tap110i0",
+      "MACAddress": "aa:bb:cc:dd:ee:10",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i0",
+      "MACAddress": "aa:bb:cc:dd:ee:12",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i1",
+      "MACAddress": "aa:bb:cc:dd:ee:13",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i2",
+      "MACAddress": "aa:bb:cc:dd:ee:14",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 12,
+      "ChildInterface": "tap112i0",
+      "MACAddress": "aa:bb:cc:dd:ee:15",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 99,
+      "ChildInterface": "tap199i0",
+      "MACAddress": "aa:bb:cc:dd:ee:16",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": " ",
+      "MACAddress": "aa:bb:cc:dd:ee:17",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 0,
+      "ChildInterface": "tap0",
+      "MACAddress": "aa:bb:cc:dd:ee:18",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    }
+  ],
+  "collect_network": {
+    "ID": 1,
+    "Name": "vmbr",
+    "BridgeMode": "",
+    "Bridge": "vmbr0",
+    "BridgeMTU": 0,
+    "BridgeVLANAware": false,
+    "UplinkInterface": "",
+    "IPv4Enabled": true,
+    "IPv4CIDR": "192.168.4.1/24",
+    "IPv4Gateway": "",
+    "IPv4PoolStart": "",
+    "IPv4PoolEnd": "",
+    "IPv4DNSServers": "",
+    "IPv6Enabled": false,
+    "IPv6ParentInterface": "",
+    "IPv6ParentPrefix": "",
+    "IPv6AssignmentMode": "",
+    "AutoEgressNAT": false,
+    "Remark": "",
+    "Enabled": true,
+    "SkipIPv4AddressManagement": false
+  },
+  "collects": [
+    {
+      "BridgeIndex": 5,
+      "Members": [
+        7
+      ],
+      "HostMACs": [
+        "84:47:09:4c:53:f2"
+      ],
+      "Interested": [
+        "bc:24:11:84:f5:2c"
+      ],
+      "CIDR": "192.168.4.1/24",
+      "Out": {
+        "bc:24:11:84:f5:2c": [
+          "192.168.4.5",
+          "192.168.4.15",
+          "192.168.4.6",
+          "192.168.4.17",
+          "192.168.4.12",
+          "192.168.4.16",
+          "192.168.4.13"
+        ]
+      }
+    },
+    {
+      "BridgeIndex": 5,
+      "Members": [
+        7,
+        11
+      ],
+      "HostMACs": null,
+      "Interested": [
+        "bc:24:11:84:f5:2c",
+        "aa:bb:cc:dd:ee:02",
+        "84:47:09:4c:53:f2",
+        "aa:bb:cc:dd:ee:03"
+      ],
+      "CIDR": "192.168.4.1/24",
+      "Out": {
+        "84:47:09:4c:53:f2": [
+          "192.168.4.9"
+        ],
+        "aa:bb:cc:dd:ee:02": [
+          "192.168.4.20",
+          "192.168.4.21"
+        ],
+        "bc:24:11:84:f5:2c": [
+          "192.168.4.5",
+          "192.168.4.15",
+          "192.168.4.6",
+          "192.168.4.10",
+          "192.168.4.17",
+          "192.168.4.12",
+          "192.168.4.16",
+          "192.168.4.13"
+        ]
+      }
+    },
+    {
+      "BridgeIndex": 5,
+      "Members": null,
+      "HostMACs": null,
+      "Interested": [
+        "bc:24:11:84:f5:2c",
+        "aa:bb:cc:dd:ee:02"
+      ],
+      "CIDR": "192.168.4.5/24",
+      "Out": {
+        "aa:bb:cc:dd:ee:02": [
+          "192.168.4.20",
+          "192.168.4.21"
+        ],
+        "bc:24:11:84:f5:2c": [
+          "192.168.4.1",
+          "192.168.4.12"
+        ]
+      }
+    },
+    {
+      "BridgeIndex": 0,
+      "Members": [
+        7
+      ],
+      "HostMACs": null,
+      "Interested": [
+        "bc:24:11:84:f5:2c"
+      ],
+      "CIDR": "192.168.4.1/24",
+      "Out": null
+    },
+    {
+      "BridgeIndex": 5,
+      "Members": [
+        7
+      ],
+      "HostMACs": null,
+      "Interested": null,
+      "CIDR": "192.168.4.1/24",
+      "Out": null
+    },
+    {
+      "BridgeIndex": 5,
+      "Members": [
+        7
+      ],
+      "HostMACs": null,
+      "Interested": [
+        "bc:24:11:84:f5:2c"
+      ],
+      "CIDR": "bogus",
+      "Out": null
+    },
+    {
+      "BridgeIndex": 7,
+      "Members": [
+        5
+      ],
+      "HostMACs": [
+        "bc:24:11:84:f5:2c"
+      ],
+      "Interested": [
+        "bc:24:11:84:f5:2c",
+        "aa:bb:cc:dd:ee:02"
+      ],
+      "CIDR": "192.168.4.1/25",
+      "Out": {
+        "aa:bb:cc:dd:ee:02": [
+          "192.168.4.20",
+          "192.168.4.21"
+        ]
+      }
+    }
+  ],
+  "deduped": [
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "fwpr103p0",
+      "MACAddress": "aa:bb:cc:dd:ee:33",
+      "ObservedIPv4s": null,
+      "PVEVMID": "103",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "net1"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap100i0",
+      "MACAddress": "aa:bb:cc:dd:ee:ff",
+      "ObservedIPv4s": null,
+      "PVEVMID": "100",
+      "PVEGuestName": "web-100",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap101i0",
+      "MACAddress": "aa:bb:cc:dd:ee:11",
+      "ObservedIPv4s": null,
+      "PVEVMID": "101",
+      "PVEGuestName": "db-101",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap102i0",
+      "MACAddress": "aa:bb:cc:dd:ee:22",
+      "ObservedIPv4s": [
+        "10.0.0.103",
+        "10.0.0.1",
+        "10.0.0.200"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap105i0",
+      "MACAddress": "aa:bb:cc:dd:ee:55",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap106i0",
+      "MACAddress": "aa:bb:cc:dd:ee:66",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "veth104i0",
+      "MACAddress": "aa:bb:cc:dd:ee:44",
+      "ObservedIPv4s": null,
+      "PVEVMID": "104",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap104i0",
+      "MACAddress": "bc:24:11:84:f5:2c",
+      "ObservedIPv4s": [
+        "192.168.4.10",
+        "192.168.4.6",
+        "192.168.4.9"
+      ],
+      "PVEVMID": "104",
+      "PVEGuestName": "SelfWindows",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap107i0",
+      "MACAddress": "aa:bb:cc:dd:ee:77",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap108i0",
+      "MACAddress": "aa:bb:cc:dd:ee:88",
+      "ObservedIPv4s": [
+        "192.168.4.255",
+        "192.168.4.0",
+        "192.168.5.1"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 9,
+      "ChildInterface": "tap109i0",
+      "MACAddress": "aa:bb:cc:dd:ee:99",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 10,
+      "ChildInterface": "tap110i0",
+      "MACAddress": "aa:bb:cc:dd:ee:10",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i0",
+      "MACAddress": "aa:bb:cc:dd:ee:12",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i1",
+      "MACAddress": "aa:bb:cc:dd:ee:13",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i2",
+      "MACAddress": "aa:bb:cc:dd:ee:14",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 12,
+      "ChildInterface": "tap112i0",
+      "MACAddress": "aa:bb:cc:dd:ee:15",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 99,
+      "ChildInterface": "tap199i0",
+      "MACAddress": "aa:bb:cc:dd:ee:16",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    }
+  ],
+  "discovered": [
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap100i0",
+      "MACAddress": "aa:bb:cc:dd:ee:ff",
+      "ObservedIPv4s": null,
+      "PVEVMID": "100",
+      "PVEGuestName": "web-100",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap101i0",
+      "MACAddress": "aa:bb:cc:dd:ee:11",
+      "ObservedIPv4s": null,
+      "PVEVMID": "101",
+      "PVEGuestName": "db-101",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap102i0",
+      "MACAddress": "aa:bb:cc:dd:ee:22",
+      "ObservedIPv4s": [
+        "10.0.0.103",
+        "10.0.0.1",
+        "10.0.0.200",
+        "bogus"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "fwpr103p0",
+      "MACAddress": "aa:bb:cc:dd:ee:33",
+      "ObservedIPv4s": null,
+      "PVEVMID": "103",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "net1"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "veth104i0",
+      "MACAddress": "aa:bb:cc:dd:ee:44",
+      "ObservedIPv4s": null,
+      "PVEVMID": "104",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap105i0",
+      "MACAddress": "aa:bb:cc:dd:ee:55",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": "tap106i0",
+      "MACAddress": "aa:bb:cc:dd:ee:66",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap104i0",
+      "MACAddress": "bc:24:11:84:f5:2c",
+      "ObservedIPv4s": [
+        "192.168.4.6",
+        "192.168.4.9"
+      ],
+      "PVEVMID": "104",
+      "PVEGuestName": "SelfWindows",
+      "PVEGuestNIC": "net0"
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "fwpr104p0",
+      "MACAddress": "BC:24:11:84:F5:2C",
+      "ObservedIPv4s": [
+        "192.168.4.10"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap107i0",
+      "MACAddress": "aa:bb:cc:dd:ee:77",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ChildInterface": "tap108i0",
+      "MACAddress": "aa:bb:cc:dd:ee:88",
+      "ObservedIPv4s": [
+        "192.168.4.255",
+        "192.168.4.0",
+        "192.168.5.1"
+      ],
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 9,
+      "ChildInterface": "tap109i0",
+      "MACAddress": "aa:bb:cc:dd:ee:99",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 10,
+      "ChildInterface": "tap110i0",
+      "MACAddress": "aa:bb:cc:dd:ee:10",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i0",
+      "MACAddress": "aa:bb:cc:dd:ee:12",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i1",
+      "MACAddress": "aa:bb:cc:dd:ee:13",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ChildInterface": "tap111i2",
+      "MACAddress": "aa:bb:cc:dd:ee:14",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 12,
+      "ChildInterface": "tap112i0",
+      "MACAddress": "aa:bb:cc:dd:ee:15",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 99,
+      "ChildInterface": "tap199i0",
+      "MACAddress": "aa:bb:cc:dd:ee:16",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ChildInterface": " ",
+      "MACAddress": "aa:bb:cc:dd:ee:17",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    },
+    {
+      "ManagedNetworkID": 0,
+      "ChildInterface": "tap0",
+      "MACAddress": "aa:bb:cc:dd:ee:18",
+      "ObservedIPv4s": null,
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": ""
+    }
+  ],
+  "infos": [
+    {
+      "name": "tap101i0",
+      "addrs": [
+        "10.0.0.101",
+        "10.0.0.104",
+        "fe80::1"
+      ]
+    },
+    {
+      "name": "tap105i0",
+      "addrs": [
+        "10.0.0.50"
+      ]
+    },
+    {
+      "name": "tap107i0",
+      "addrs": [
+        "192.168.4.6",
+        "192.168.4.7"
+      ]
+    },
+    {
+      "name": "",
+      "addrs": [
+        "10.0.0.104"
+      ]
+    }
+  ],
+  "macs": [
+    {
+      "HW": "ff:ff:ff:ff:ff:ff",
+      "Out": ""
+    },
+    {
+      "HW": "00:00:00:00:00:00",
+      "Out": ""
+    },
+    {
+      "HW": "bc:24:11:31:53:db",
+      "Out": "bc:24:11:31:53:db"
+    },
+    {
+      "HW": "01:00:5e:00:00:01",
+      "Out": ""
+    },
+    {
+      "HW": "02:00:00:00:00:00",
+      "Out": "02:00:00:00:00:00"
+    },
+    {
+      "HW": "01:02:03",
+      "Out": ""
+    },
+    {
+      "HW": "",
+      "Out": ""
+    },
+    {
+      "HW": "02:00:00:00:00:00:00:01",
+      "Out": ""
+    }
+  ],
+  "neighbors": [
+    {
+      "IP": "192.168.4.5",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 4
+    },
+    {
+      "IP": "192.168.4.6",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.1",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.9",
+      "HardwareAddr": "84:47:09:4c:53:f2",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.10",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 11,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.11",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 32
+    },
+    {
+      "IP": "192.168.4.12",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 11,
+      "MasterIndex": 5,
+      "State": 8
+    },
+    {
+      "IP": "192.168.4.13",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 0
+    },
+    {
+      "IP": "192.168.4.14",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 1
+    },
+    {
+      "IP": "192.168.4.15",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 192
+    },
+    {
+      "IP": "192.168.4.16",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 64
+    },
+    {
+      "IP": "192.168.4.17",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 16
+    },
+    {
+      "IP": "192.168.4.5",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 128
+    },
+    {
+      "IP": "192.168.4.255",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.0",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "10.0.0.5",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "224.0.0.1",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "2001:db8::5",
+      "HardwareAddr": "bc:24:11:84:f5:2c",
+      "LinkIndex": 7,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.20",
+      "HardwareAddr": "aa:bb:cc:dd:ee:02",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 4
+    },
+    {
+      "IP": "192.168.4.21",
+      "HardwareAddr": "aa:bb:cc:dd:ee:02",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 4
+    },
+    {
+      "IP": "192.168.4.20",
+      "HardwareAddr": "aa:bb:cc:dd:ee:02",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.22",
+      "HardwareAddr": "ff:ff:ff:ff:ff:ff",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.23",
+      "HardwareAddr": "",
+      "LinkIndex": 5,
+      "MasterIndex": 0,
+      "State": 2
+    },
+    {
+      "IP": "192.168.4.24",
+      "HardwareAddr": "aa:bb:cc:dd:ee:03",
+      "LinkIndex": 0,
+      "MasterIndex": 0,
+      "State": 2
+    }
+  ],
+  "networks": [
+    {
+      "ID": 7,
+      "Name": " vm-lan ",
+      "BridgeMode": "",
+      "Bridge": "vmbr10",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": true,
+      "IPv4CIDR": "10.0.0.1/24",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "10.0.0.100",
+      "IPv4PoolEnd": "10.0.0.104",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 8,
+      "Name": "big",
+      "BridgeMode": "",
+      "Bridge": "vmbr11",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": true,
+      "IPv4CIDR": "192.168.4.1/24",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "192.168.4.5",
+      "IPv4PoolEnd": "192.168.4.50",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 9,
+      "Name": "off",
+      "BridgeMode": "",
+      "Bridge": "vmbr12",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": true,
+      "IPv4CIDR": "10.9.0.1/24",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": false,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 10,
+      "Name": "bad",
+      "BridgeMode": "",
+      "Bridge": "vmbr13",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": true,
+      "IPv4CIDR": "10.9.0.0/24",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 11,
+      "Name": "tiny",
+      "BridgeMode": "",
+      "Bridge": "vmbr14",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": true,
+      "IPv4CIDR": "10.11.0.1/30",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 12,
+      "Name": "v6",
+      "BridgeMode": "",
+      "Bridge": "vmbr15",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    }
+  ],
+  "observed": {
+    "7|aa:bb:cc:dd:ee:11": [
+      "10.0.0.104",
+      "10.0.0.101"
+    ],
+    "7|aa:bb:cc:dd:ee:ff": [
+      "10.0.0.9"
+    ],
+    "8|bc:24:11:84:f5:2c": [
+      "bad",
+      "192.168.4.9",
+      "192.168.4.11"
+    ]
+  },
+  "reservations": [
+    {
+      "ID": 12,
+      "ManagedNetworkID": 7,
+      "MACAddress": "AA:bb:cc:dd:ee:ff ",
+      "IPv4Address": " 10.0.0.100 ",
+      "Remark": " vm100 "
+    },
+    {
+      "ID": 13,
+      "ManagedNetworkID": 7,
+      "MACAddress": "aa:bb:cc:dd:ee:01",
+      "IPv4Address": "10.0.0.102",
+      "Remark": ""
+    },
+    {
+      "ID": 14,
+      "ManagedNetworkID": 8,
+      "MACAddress": "aa:bb:cc:dd:ee:02",
+      "IPv4Address": "192.168.4.6",
+      "Remark": ""
+    },
+    {
+      "ID": 15,
+      "ManagedNetworkID": 0,
+      "MACAddress": "aa:bb:cc:dd:ee:03",
+      "IPv4Address": "192.168.4.7",
+      "Remark": ""
+    }
+  ],
+  "with_infos": [
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "103",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "net1",
+      "ChildInterface": "fwpr103p0",
+      "MACAddress": "aa:bb:cc:dd:ee:33",
+      "SuggestedIPv4": "10.0.0.101",
+      "IPv4Candidates": [
+        "10.0.0.101",
+        "10.0.0.103",
+        "10.0.0.104"
+      ],
+      "SuggestedRemark": "vm103 / net1",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "100",
+      "PVEGuestName": "web-100",
+      "PVEGuestNIC": "net0",
+      "ChildInterface": "tap100i0",
+      "MACAddress": "aa:bb:cc:dd:ee:ff",
+      "SuggestedIPv4": "10.0.0.100",
+      "IPv4Candidates": [
+        "10.0.0.100"
+      ],
+      "SuggestedRemark": "web-100 / net0",
+      "Status": "reserved",
+      "StatusMessage": "already reserved",
+      "ExistingReservationID": 12,
+      "ExistingReservationIPv4": "10.0.0.100",
+      "ExistingReservationRemark": "vm100"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "101",
+      "PVEGuestName": "db-101",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap101i0",
+      "MACAddress": "aa:bb:cc:dd:ee:11",
+      "SuggestedIPv4": "10.0.0.103",
+      "IPv4Candidates": [
+        "10.0.0.103",
+        "10.0.0.101",
+        "10.0.0.104"
+      ],
+      "SuggestedRemark": "db-101 / vm101",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap102i0",
+      "MACAddress": "aa:bb:cc:dd:ee:22",
+      "SuggestedIPv4": "10.0.0.104",
+      "IPv4Candidates": [
+        "10.0.0.104",
+        "10.0.0.103",
+        "10.0.0.200",
+        "10.0.0.101"
+      ],
+      "SuggestedRemark": "tap102i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap105i0",
+      "MACAddress": "aa:bb:cc:dd:ee:55",
+      "SuggestedIPv4": "10.0.0.50",
+      "IPv4Candidates": [
+        "10.0.0.50",
+        "10.0.0.101",
+        "10.0.0.103",
+        "10.0.0.104"
+      ],
+      "SuggestedRemark": "tap105i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap106i0",
+      "MACAddress": "aa:bb:cc:dd:ee:66",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap106i0",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "104",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "veth104i0",
+      "MACAddress": "aa:bb:cc:dd:ee:44",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "vm104",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "104",
+      "PVEGuestName": "SelfWindows",
+      "PVEGuestNIC": "net0",
+      "ChildInterface": "tap104i0",
+      "MACAddress": "bc:24:11:84:f5:2c",
+      "SuggestedIPv4": "192.168.4.10",
+      "IPv4Candidates": [
+        "192.168.4.10",
+        "192.168.4.9",
+        "192.168.4.5",
+        "192.168.4.7",
+        "192.168.4.8"
+      ],
+      "SuggestedRemark": "SelfWindows / net0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap107i0",
+      "MACAddress": "aa:bb:cc:dd:ee:77",
+      "SuggestedIPv4": "192.168.4.5",
+      "IPv4Candidates": [
+        "192.168.4.5",
+        "192.168.4.7",
+        "192.168.4.8",
+        "192.168.4.9",
+        "192.168.4.10"
+      ],
+      "SuggestedRemark": "tap107i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap108i0",
+      "MACAddress": "aa:bb:cc:dd:ee:88",
+      "SuggestedIPv4": "192.168.4.7",
+      "IPv4Candidates": [
+        "192.168.4.7",
+        "192.168.4.5",
+        "192.168.4.8",
+        "192.168.4.9",
+        "192.168.4.10"
+      ],
+      "SuggestedRemark": "tap108i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 10,
+      "ManagedNetworkName": "bad",
+      "ManagedNetworkBridge": "vmbr13",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap110i0",
+      "MACAddress": "aa:bb:cc:dd:ee:10",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap110i0",
+      "Status": "unavailable",
+      "StatusMessage": "ipv4_cidr must use a usable host address",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i0",
+      "MACAddress": "aa:bb:cc:dd:ee:12",
+      "SuggestedIPv4": "10.11.0.2",
+      "IPv4Candidates": [
+        "10.11.0.2"
+      ],
+      "SuggestedRemark": "tap111i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i1",
+      "MACAddress": "aa:bb:cc:dd:ee:13",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap111i1",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i2",
+      "MACAddress": "aa:bb:cc:dd:ee:14",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap111i2",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    }
+  ],
+  "without_infos": [
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "103",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "net1",
+      "ChildInterface": "fwpr103p0",
+      "MACAddress": "aa:bb:cc:dd:ee:33",
+      "SuggestedIPv4": "10.0.0.101",
+      "IPv4Candidates": [
+        "10.0.0.101",
+        "10.0.0.103",
+        "10.0.0.104"
+      ],
+      "SuggestedRemark": "vm103 / net1",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "100",
+      "PVEGuestName": "web-100",
+      "PVEGuestNIC": "net0",
+      "ChildInterface": "tap100i0",
+      "MACAddress": "aa:bb:cc:dd:ee:ff",
+      "SuggestedIPv4": "10.0.0.100",
+      "IPv4Candidates": [
+        "10.0.0.100"
+      ],
+      "SuggestedRemark": "web-100 / net0",
+      "Status": "reserved",
+      "StatusMessage": "already reserved",
+      "ExistingReservationID": 12,
+      "ExistingReservationIPv4": "10.0.0.100",
+      "ExistingReservationRemark": "vm100"
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "101",
+      "PVEGuestName": "db-101",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap101i0",
+      "MACAddress": "aa:bb:cc:dd:ee:11",
+      "SuggestedIPv4": "10.0.0.103",
+      "IPv4Candidates": [
+        "10.0.0.103",
+        "10.0.0.101",
+        "10.0.0.104"
+      ],
+      "SuggestedRemark": "db-101 / vm101",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap102i0",
+      "MACAddress": "aa:bb:cc:dd:ee:22",
+      "SuggestedIPv4": "10.0.0.104",
+      "IPv4Candidates": [
+        "10.0.0.104",
+        "10.0.0.103",
+        "10.0.0.200",
+        "10.0.0.101"
+      ],
+      "SuggestedRemark": "tap102i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap105i0",
+      "MACAddress": "aa:bb:cc:dd:ee:55",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap105i0",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap106i0",
+      "MACAddress": "aa:bb:cc:dd:ee:66",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap106i0",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 7,
+      "ManagedNetworkName": "vm-lan",
+      "ManagedNetworkBridge": "vmbr10",
+      "PVEVMID": "104",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "veth104i0",
+      "MACAddress": "aa:bb:cc:dd:ee:44",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "vm104",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "104",
+      "PVEGuestName": "SelfWindows",
+      "PVEGuestNIC": "net0",
+      "ChildInterface": "tap104i0",
+      "MACAddress": "bc:24:11:84:f5:2c",
+      "SuggestedIPv4": "192.168.4.10",
+      "IPv4Candidates": [
+        "192.168.4.10",
+        "192.168.4.9",
+        "192.168.4.5",
+        "192.168.4.7",
+        "192.168.4.8"
+      ],
+      "SuggestedRemark": "SelfWindows / net0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap107i0",
+      "MACAddress": "aa:bb:cc:dd:ee:77",
+      "SuggestedIPv4": "192.168.4.5",
+      "IPv4Candidates": [
+        "192.168.4.5",
+        "192.168.4.7",
+        "192.168.4.8",
+        "192.168.4.9",
+        "192.168.4.10"
+      ],
+      "SuggestedRemark": "tap107i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 8,
+      "ManagedNetworkName": "big",
+      "ManagedNetworkBridge": "vmbr11",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap108i0",
+      "MACAddress": "aa:bb:cc:dd:ee:88",
+      "SuggestedIPv4": "192.168.4.7",
+      "IPv4Candidates": [
+        "192.168.4.7",
+        "192.168.4.5",
+        "192.168.4.8",
+        "192.168.4.9",
+        "192.168.4.10"
+      ],
+      "SuggestedRemark": "tap108i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 10,
+      "ManagedNetworkName": "bad",
+      "ManagedNetworkBridge": "vmbr13",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap110i0",
+      "MACAddress": "aa:bb:cc:dd:ee:10",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap110i0",
+      "Status": "unavailable",
+      "StatusMessage": "ipv4_cidr must use a usable host address",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i0",
+      "MACAddress": "aa:bb:cc:dd:ee:12",
+      "SuggestedIPv4": "10.11.0.2",
+      "IPv4Candidates": [
+        "10.11.0.2"
+      ],
+      "SuggestedRemark": "tap111i0",
+      "Status": "available",
+      "StatusMessage": "",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i1",
+      "MACAddress": "aa:bb:cc:dd:ee:13",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap111i1",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    },
+    {
+      "ManagedNetworkID": 11,
+      "ManagedNetworkName": "tiny",
+      "ManagedNetworkBridge": "vmbr14",
+      "PVEVMID": "",
+      "PVEGuestName": "",
+      "PVEGuestNIC": "",
+      "ChildInterface": "tap111i2",
+      "MACAddress": "aa:bb:cc:dd:ee:14",
+      "SuggestedIPv4": "",
+      "IPv4Candidates": null,
+      "SuggestedRemark": "tap111i2",
+      "Status": "unavailable",
+      "StatusMessage": "no free ipv4 remains inside dhcp pool",
+      "ExistingReservationID": 0,
+      "ExistingReservationIPv4": "",
+      "ExistingReservationRemark": ""
+    }
+  ]
+}

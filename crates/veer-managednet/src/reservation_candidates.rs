@@ -1,24 +1,32 @@
-//! Port of internal/managednet/reservation_candidates.go.
+//! Port of internal/managednet/reservation_candidates.go: DHCP reservation
+//! suggestions for the MACs seen behind managed bridges.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
 
-use crate::gocompat::{self, HardwareAddr, IPNet};
-use crate::helpers::{normalize_managed_network_reservation, parse_ip_literal};
-use crate::reservation_ipv4::{
-    build_reservation_ipv4_plan, is_managed_network_ipv4_reserved_host, managed_network_ipv4_literal_to_u32, managed_network_ipv4_to_u32, normalize_managed_network_ipv4_cidr,
-    normalize_managed_network_ipv4_literal, u32_to_ipv4,
-};
+use veer_gocompat::strings::to_lower;
+use veer_sys::goip::{self, hardware_addr_string};
+use veer_sys::netlink::{neigh, Neigh};
+use veer_sys::netutil::is_visible_interface_ip;
+
+use crate::reservation_ipv4::{build_reservation_ipv4_plan, ipv4_of_literal, normalize_managed_network_ipv4_cidr, normalize_managed_network_ipv4_literal, Subnet};
 use crate::types::{
-    normalize_managed_network, DiscoveredMAC, InterfaceInfo, ManagedNetwork, ManagedNetworkReservation, ReservationCandidate, RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT,
-    RESERVATION_CANDIDATE_STATUS_AVAILABLE, RESERVATION_CANDIDATE_STATUS_RESERVED, RESERVATION_CANDIDATE_STATUS_UNAVAILABLE,
+    normalize_managed_network, normalize_managed_network_reservation, DiscoveredMAC, InterfaceInfo, ManagedNetwork, ManagedNetworkReservation, ReservationCandidate,
+    RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT, RESERVATION_CANDIDATE_STATUS_AVAILABLE, RESERVATION_CANDIDATE_STATUS_RESERVED, RESERVATION_CANDIDATE_STATUS_UNAVAILABLE,
 };
+
+const NO_FREE_IPV4: &str = "no free ipv4 remains inside dhcp pool";
 
 /// Go `BuildReservationCandidates`.
 pub fn build_reservation_candidates(networks: &[ManagedNetwork], reservations: &[ManagedNetworkReservation], discovered: &[DiscoveredMAC]) -> Vec<ReservationCandidate> {
     build_reservation_candidates_with_infos(networks, reservations, discovered, &[])
 }
 
-/// Go `BuildReservationCandidatesWithInfos`.
+/// Go `BuildReservationCandidatesWithInfos`: one candidate per discovered
+/// MAC of an enabled IPv4 network (deduplicated), by network ID, child
+/// interface and MAC. A reserved MAC shows its reservation; otherwise the
+/// next free pool address is suggested, preferring addresses the guest was
+/// seen with (neighbour entries, then the child interface's addresses).
 pub fn build_reservation_candidates_with_infos(
     networks: &[ManagedNetwork],
     reservations: &[ManagedNetworkReservation],
@@ -28,97 +36,67 @@ pub fn build_reservation_candidates_with_infos(
     if discovered.is_empty() || networks.is_empty() {
         return Vec::new();
     }
+    let network_by_id: HashMap<i64, ManagedNetwork> = networks.iter().map(|n| (n.id, normalize_managed_network(n))).collect();
 
-    let mut network_by_id: HashMap<i64, ManagedNetwork> = HashMap::with_capacity(networks.len());
-    for network in networks {
-        let network = normalize_managed_network(network.clone());
-        network_by_id.insert(network.id, network);
-    }
-
-    let discovered = dedupe_discovered_macs(discovered);
     let mut candidates_by_network: BTreeMap<i64, Vec<DiscoveredMAC>> = BTreeMap::new();
-    for item in discovered.iter() {
-        let Some(network) = network_by_id.get(&item.managed_network_id) else {
-            continue;
-        };
-        if !network.enabled || !network.ipv4_enabled {
-            continue;
+    for item in dedupe_discovered_macs(discovered) {
+        if network_by_id.get(&item.managed_network_id).is_some_and(|n| n.enabled && n.ipv4_enabled) {
+            candidates_by_network.entry(item.managed_network_id).or_default().push(item);
         }
-        candidates_by_network.entry(item.managed_network_id).or_default().push(item.clone());
-    }
-    if candidates_by_network.is_empty() {
-        return Vec::new();
     }
 
     let mut reservations_by_network: HashMap<i64, Vec<ManagedNetworkReservation>> = HashMap::new();
-    let mut reservations_by_network_mac: HashMap<i64, HashMap<String, ManagedNetworkReservation>> = HashMap::new();
-    for item in reservations {
-        if item.managed_network_id <= 0 {
-            continue;
-        }
-        let item = normalize_managed_network_reservation(item.clone());
-        reservations_by_network.entry(item.managed_network_id).or_default().push(item.clone());
-        reservations_by_network_mac
-            .entry(item.managed_network_id)
-            .or_default()
-            .insert(gocompat::to_lower(gocompat::trim_space(&item.mac_address)), item);
+    let mut reservation_by_mac: HashMap<(i64, String), ManagedNetworkReservation> = HashMap::new();
+    for item in reservations.iter().filter(|r| r.managed_network_id > 0) {
+        let item = normalize_managed_network_reservation(item);
+        reservation_by_mac.insert((item.managed_network_id, to_lower(&item.mac_address)), item.clone());
+        reservations_by_network.entry(item.managed_network_id).or_default().push(item);
     }
-
-    let mut info_by_name: HashMap<String, InterfaceInfo> = HashMap::with_capacity(infos.len());
-    for info in infos {
-        let name = gocompat::trim_space(&info.name);
-        if name.is_empty() {
-            continue;
-        }
-        info_by_name.insert(name.to_string(), info.clone());
-    }
+    let info_by_name: HashMap<&str, &InterfaceInfo> = infos.iter().filter(|i| !i.name.trim().is_empty()).map(|i| (i.name.trim(), i)).collect();
     let empty_info = InterfaceInfo::default();
-    let no_reservations: Vec<ManagedNetworkReservation> = Vec::new();
 
-    let mut out = Vec::with_capacity(discovered.len());
-    for (network_id, discovered_items) in candidates_by_network.iter_mut() {
-        let network = &network_by_id[network_id];
-        discovered_items.sort_by(|a, b| a.child_interface.cmp(&b.child_interface).then_with(|| a.mac_address.cmp(&b.mac_address)));
-        let network_reservations = reservations_by_network.get(network_id).unwrap_or(&no_reservations);
-
+    let mut out = Vec::new();
+    for (network_id, mut items) in candidates_by_network {
+        let network = &network_by_id[&network_id];
+        items.sort_by(|a, b| a.child_interface.cmp(&b.child_interface).then_with(|| a.mac_address.cmp(&b.mac_address)));
+        let network_reservations = reservations_by_network.get(&network_id).map(Vec::as_slice).unwrap_or(&[]);
         let mut suggest = ReservationIPv4Suggester::new(network, network_reservations);
-        for item in discovered_items.iter() {
+        for item in &items {
             let mut candidate = ReservationCandidate {
                 managed_network_id: network.id,
                 managed_network_name: network.name.clone(),
                 managed_network_bridge: network.bridge.clone(),
                 child_interface: item.child_interface.clone(),
-                mac_address: gocompat::to_lower(gocompat::trim_space(&item.mac_address)),
-                pve_vmid: gocompat::trim_space(&item.pve_vmid).to_string(),
-                pve_guest_name: gocompat::trim_space(&item.pve_guest_name).to_string(),
-                pve_guest_nic: gocompat::trim_space(&item.pve_guest_nic).to_string(),
+                mac_address: to_lower(item.mac_address.trim()),
+                pve_vmid: item.pve_vmid.trim().to_string(),
+                pve_guest_name: item.pve_guest_name.trim().to_string(),
+                pve_guest_nic: item.pve_guest_nic.trim().to_string(),
                 suggested_remark: build_reservation_candidate_remark(item),
                 ..Default::default()
             };
-
-            if let Some(existing) = reservations_by_network_mac.get(network_id).and_then(|m| m.get(&candidate.mac_address)) {
+            if let Some(existing) = reservation_by_mac.get(&(network_id, candidate.mac_address.clone())) {
                 candidate.status = RESERVATION_CANDIDATE_STATUS_RESERVED.to_string();
                 candidate.status_message = "already reserved".to_string();
                 candidate.existing_reservation_id = existing.id;
                 candidate.existing_reservation_ipv4 = existing.ipv4_address.clone();
                 candidate.existing_reservation_remark = existing.remark.clone();
                 candidate.suggested_ipv4 = existing.ipv4_address.clone();
-                candidate.ipv4_candidates = Some(vec![existing.ipv4_address.clone()]);
+                candidate.ipv4_candidates = vec![existing.ipv4_address.clone()];
                 out.push(candidate);
                 continue;
             }
-
-            let info = info_by_name.get(&item.child_interface).unwrap_or(&empty_info);
-            let observed = item.observed_ipv4s.as_deref().unwrap_or(&[]);
-            let preferred_ipv4 = suggest_reservation_candidate_ipv4(network, observed, info);
-            let (suggested, reason) = suggest.next_preferred(&preferred_ipv4);
-            candidate.suggested_ipv4 = suggested.clone();
-            if !suggested.is_empty() {
-                candidate.status = RESERVATION_CANDIDATE_STATUS_AVAILABLE.to_string();
-                candidate.ipv4_candidates = build_reservation_candidate_ipv4_choices(network, network_reservations, observed, info, &suggested, RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT);
-            } else {
-                candidate.status = RESERVATION_CANDIDATE_STATUS_UNAVAILABLE.to_string();
-                candidate.status_message = reason;
+            let info = info_by_name.get(item.child_interface.as_str()).copied().unwrap_or(&empty_info);
+            let preferred = reservation_preferred_ipv4s(network, &item.observed_ipv4s, info);
+            match suggest.next_preferred(preferred.first().copied()) {
+                Ok(suggested) => {
+                    candidate.status = RESERVATION_CANDIDATE_STATUS_AVAILABLE.to_string();
+                    candidate.suggested_ipv4 = suggested.to_string();
+                    candidate.ipv4_candidates = build_reservation_candidate_ipv4_choices(network, network_reservations, &preferred, suggested);
+                }
+                Err(reason) => {
+                    candidate.status = RESERVATION_CANDIDATE_STATUS_UNAVAILABLE.to_string();
+                    candidate.status_message = reason;
+                }
             }
             out.push(candidate);
         }
@@ -126,99 +104,55 @@ pub fn build_reservation_candidates_with_infos(
     out
 }
 
-fn suggest_reservation_candidate_ipv4(network: &ManagedNetwork, observed_ipv4s: &[String], info: &InterfaceInfo) -> String {
-    reservation_preferred_ipv4s(network, observed_ipv4s, info).into_iter().next().unwrap_or_default()
-}
-
-fn reservation_preferred_ipv4s(network: &ManagedNetwork, observed_ipv4s: &[String], info: &InterfaceInfo) -> Vec<String> {
+/// Go `reservationPreferredIPv4s`: the observed addresses, then (when the
+/// child interface is known) its addresses, that are usable hosts of the
+/// network other than the gateway; deduplicated, in order.
+fn reservation_preferred_ipv4s(network: &ManagedNetwork, observed_ipv4s: &[String], info: &InterfaceInfo) -> Vec<Ipv4Addr> {
     let Ok((_, gateway, subnet)) = normalize_managed_network_ipv4_cidr(&network.ipv4_cidr) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(observed_ipv4s.len() + info.addrs.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut append_candidate = |raw: &str| {
-        let Ok(candidate) = normalize_managed_network_ipv4_literal(raw) else {
-            return;
+    let info_addrs: &[String] = if info.name.trim().is_empty() { &[] } else { info.addrs.as_slice() };
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for raw in observed_ipv4s.iter().chain(info_addrs) {
+        let Ok(ip) = normalize_managed_network_ipv4_literal(raw) else {
+            continue;
         };
-        let Some(ip) = parse_ip_literal(&candidate).to4() else {
-            return;
-        };
-        if !subnet.contains(&ip) || candidate == gateway {
-            return;
-        }
-        if is_managed_network_ipv4_reserved_host(&ip, &subnet.ip.to4().unwrap_or_default(), &subnet.mask) {
-            return;
-        }
-        if !seen.insert(candidate.clone()) {
-            return;
-        }
-        out.push(candidate);
-    };
-    for raw in observed_ipv4s {
-        append_candidate(raw);
-    }
-    if !gocompat::trim_space(&info.name).is_empty() {
-        for raw in &info.addrs {
-            append_candidate(raw);
+        if subnet.contains(ip) && ip != gateway && !subnet.is_reserved_host(ip) && !out.contains(&ip) {
+            out.push(ip);
         }
     }
     out
 }
 
-fn build_reservation_candidate_ipv4_choices(
-    network: &ManagedNetwork,
-    reservations: &[ManagedNetworkReservation],
-    observed_ipv4s: &[String],
-    info: &InterfaceInfo,
-    suggested: &str,
-    limit: i64,
-) -> Option<Vec<String>> {
-    let limit = if limit <= 0 { 1 } else { limit as usize };
+/// Go `buildReservationCandidateIPv4Choices`: up to five addresses, the
+/// suggested one first, then the preferred ones, then the pool in order.
+fn build_reservation_candidate_ipv4_choices(network: &ManagedNetwork, reservations: &[ManagedNetworkReservation], preferred: &[Ipv4Addr], suggested: Ipv4Addr) -> Vec<String> {
+    let limit = RESERVATION_CANDIDATE_IPV4_CHOICES_LIMIT;
     let mut suggest = ReservationIPv4Suggester::new(network, reservations);
-    let mut out: Vec<String> = Vec::with_capacity(limit);
-    let append_choice = |suggest: &mut ReservationIPv4Suggester, out: &mut Vec<String>, value: &str| {
+    let mut out: Vec<String> = Vec::new();
+    for value in std::iter::once(suggested).chain(preferred.iter().copied()) {
         if out.len() >= limit {
-            return;
-        }
-        let Some(current) = suggest.reserve_preferred(value) else {
-            return;
-        };
-        if out.contains(&current) {
-            return;
-        }
-        out.push(current);
-    };
-
-    append_choice(&mut suggest, &mut out, suggested);
-    for candidate in reservation_preferred_ipv4s(network, observed_ipv4s, info) {
-        append_choice(&mut suggest, &mut out, &candidate);
-    }
-
-    while out.len() < limit {
-        let (current, _) = suggest.next();
-        if current.is_empty() {
             break;
         }
-        if out.contains(&current) {
-            continue;
+        if let Some(current) = suggest.reserve_preferred(value) {
+            out.push(current.to_string());
         }
-        out.push(current);
     }
-
-    if out.is_empty() {
-        return None;
+    while out.len() < limit {
+        match suggest.next() {
+            Ok(current) => out.push(current.to_string()),
+            Err(_) => break,
+        }
     }
-    Some(out)
+    out
 }
 
-/// Go `DedupeDiscoveredMACs`: one entry per (network, MAC), keeping the one
-/// with the richest Proxmox metadata and merging the observed IPv4s.
+/// Go `DedupeDiscoveredMACs`: trimmed and lower-cased, one entry per
+/// (network, MAC) keeping the one with the richest Proxmox metadata (the
+/// first on a tie, in network/child/MAC order) and the observed IPv4s of
+/// all of them.
 pub fn dedupe_discovered_macs(items: &[DiscoveredMAC]) -> Vec<DiscoveredMAC> {
-    if items.is_empty() {
-        return Vec::new();
-    }
     let mut sorted = items.to_vec();
-    // Go sorts the caller's slice in place with sort.Slice (not stable).
     sorted.sort_by(|a, b| {
         a.managed_network_id
             .cmp(&b.managed_network_id)
@@ -226,26 +160,24 @@ pub fn dedupe_discovered_macs(items: &[DiscoveredMAC]) -> Vec<DiscoveredMAC> {
             .then_with(|| a.mac_address.cmp(&b.mac_address))
     });
     let mut out: Vec<DiscoveredMAC> = Vec::with_capacity(sorted.len());
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(sorted.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
     for mut item in sorted {
-        item.child_interface = gocompat::trim_space(&item.child_interface).to_string();
-        item.mac_address = gocompat::to_lower(gocompat::trim_space(&item.mac_address));
-        item.observed_ipv4s = normalize_discovered_mac_ipv4s(item.observed_ipv4s.as_deref().unwrap_or(&[]));
-        item.pve_vmid = gocompat::trim_space(&item.pve_vmid).to_string();
-        item.pve_guest_name = gocompat::trim_space(&item.pve_guest_name).to_string();
-        item.pve_guest_nic = gocompat::trim_space(&item.pve_guest_nic).to_string();
+        item.child_interface = item.child_interface.trim().to_string();
+        item.mac_address = to_lower(item.mac_address.trim());
+        item.observed_ipv4s = normalize_discovered_mac_ipv4s(&item.observed_ipv4s);
+        item.pve_vmid = item.pve_vmid.trim().to_string();
+        item.pve_guest_name = item.pve_guest_name.trim().to_string();
+        item.pve_guest_nic = item.pve_guest_nic.trim().to_string();
         if item.managed_network_id <= 0 || item.child_interface.is_empty() || item.mac_address.is_empty() {
             continue;
         }
         let key = discovered_mac_lookup_key(item.managed_network_id, &item.mac_address);
         if let Some(&index) = seen.get(&key) {
-            let merged = merge_discovered_mac_ipv4s(out[index].observed_ipv4s.as_deref(), item.observed_ipv4s.as_deref());
+            let merged = merge_discovered_mac_ipv4s(&out[index].observed_ipv4s, &item.observed_ipv4s);
             if discovered_mac_quality(&item) > discovered_mac_quality(&out[index]) {
-                item.observed_ipv4s = merged;
                 out[index] = item;
-            } else {
-                out[index].observed_ipv4s = merged;
             }
+            out[index].observed_ipv4s = merged;
             continue;
         }
         seen.insert(key, out.len());
@@ -254,209 +186,228 @@ pub fn dedupe_discovered_macs(items: &[DiscoveredMAC]) -> Vec<DiscoveredMAC> {
     out
 }
 
+/// Go `discoveredMACLookupKey`: `<network>|<mac>`, empty for network 0 or
+/// no MAC.
 pub(crate) fn discovered_mac_lookup_key(network_id: i64, mac_address: &str) -> String {
-    let network_id_text = network_id.to_string();
-    let mac_address = gocompat::to_lower(gocompat::trim_space(mac_address));
-    if network_id_text == "0" || mac_address.is_empty() {
+    let mac_address = to_lower(mac_address.trim());
+    if network_id == 0 || mac_address.is_empty() {
         return String::new();
     }
-    format!("{network_id_text}|{mac_address}")
+    format!("{network_id}|{mac_address}")
 }
 
-fn normalize_discovered_mac_ipv4s(values: &[String]) -> Option<Vec<String>> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(values.len());
-    let mut seen = HashSet::new();
+/// Go `normalizeDiscoveredMACIPv4s`: valid IPv4 literals, canonical,
+/// deduplicated, in order.
+fn normalize_discovered_mac_ipv4s(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for raw in values {
-        let Ok(candidate) = normalize_managed_network_ipv4_literal(raw) else {
-            continue;
-        };
-        if !seen.insert(candidate.clone()) {
-            continue;
+        if let Ok(ip) = normalize_managed_network_ipv4_literal(raw) {
+            let text = ip.to_string();
+            if !out.contains(&text) {
+                out.push(text);
+            }
         }
-        out.push(candidate);
     }
-    if out.is_empty() {
-        return None;
-    }
-    Some(out)
+    out
 }
 
-fn merge_discovered_mac_ipv4s(left: Option<&[String]>, right: Option<&[String]>) -> Option<Vec<String>> {
-    let left = left.unwrap_or(&[]);
-    let right = right.unwrap_or(&[]);
-    if left.is_empty() && right.is_empty() {
-        return None;
-    }
-    let mut merged = left.to_vec();
-    merged.extend_from_slice(right);
-    normalize_discovered_mac_ipv4s(&merged)
+fn merge_discovered_mac_ipv4s(left: &[String], right: &[String]) -> Vec<String> {
+    normalize_discovered_mac_ipv4s(&[left, right].concat())
 }
 
-fn discovered_mac_quality(item: &DiscoveredMAC) -> i64 {
+fn discovered_mac_quality(item: &DiscoveredMAC) -> i32 {
     let mut score = 0;
-    if !gocompat::trim_space(&item.pve_guest_name).is_empty() {
+    if !item.pve_guest_name.trim().is_empty() {
         score += 4;
     }
-    if !gocompat::trim_space(&item.pve_vmid).is_empty() {
+    if !item.pve_vmid.trim().is_empty() {
         score += 2;
     }
-    if !gocompat::trim_space(&item.pve_guest_nic).is_empty() {
+    if !item.pve_guest_nic.trim().is_empty() {
         score += 1;
     }
-    if gocompat::to_lower(gocompat::trim_space(&item.child_interface)).starts_with("tap") {
+    if to_lower(item.child_interface.trim()).starts_with("tap") {
         score += 1;
     }
     score
 }
 
+/// Go `buildReservationCandidateRemark`.
 fn build_reservation_candidate_remark(item: &DiscoveredMAC) -> String {
-    let guest_name = gocompat::trim_space(&item.pve_guest_name);
-    let vmid = gocompat::trim_space(&item.pve_vmid);
-    let guest_nic = gocompat::trim_space(&item.pve_guest_nic);
-    if !guest_name.is_empty() && !guest_nic.is_empty() {
-        format!("{guest_name} / {guest_nic}")
-    } else if !guest_name.is_empty() && !vmid.is_empty() {
-        format!("{guest_name} / vm{vmid}")
-    } else if !guest_name.is_empty() {
-        guest_name.to_string()
-    } else if !vmid.is_empty() && !guest_nic.is_empty() {
-        format!("vm{vmid} / {guest_nic}")
-    } else if !vmid.is_empty() {
-        format!("vm{vmid}")
-    } else {
-        gocompat::trim_space(&item.child_interface).to_string()
+    let guest_name = item.pve_guest_name.trim();
+    let vmid = item.pve_vmid.trim();
+    let guest_nic = item.pve_guest_nic.trim();
+    match (guest_name.is_empty(), vmid.is_empty(), guest_nic.is_empty()) {
+        (false, _, false) => format!("{guest_name} / {guest_nic}"),
+        (false, false, true) => format!("{guest_name} / vm{vmid}"),
+        (false, true, true) => guest_name.to_string(),
+        (true, false, false) => format!("vm{vmid} / {guest_nic}"),
+        (true, false, true) => format!("vm{vmid}"),
+        (true, true, _) => item.child_interface.trim().to_string(),
     }
 }
 
+/// Go `reservationIPv4Suggester`: hands out pool addresses in order,
+/// skipping reserved and already handed-out ones.
 struct ReservationIPv4Suggester {
-    active: bool,
+    /// The pool, server and subnet; `Err` holds why the network has none.
+    plan: Result<(u64, u64, Ipv4Addr, Subnet), String>,
     next: u64,
-    end: u64,
-    used: HashSet<u32>,
-    subnet: Option<IPNet>,
-    server: u32,
-    reason: String,
+    used: HashSet<Ipv4Addr>,
+    exhausted: bool,
 }
 
 impl ReservationIPv4Suggester {
     fn new(network: &ManagedNetwork, reservations: &[ManagedNetworkReservation]) -> ReservationIPv4Suggester {
-        let plan = match build_reservation_ipv4_plan(network) {
-            Ok(plan) => plan,
-            Err(err) => {
-                return ReservationIPv4Suggester { active: false, next: 0, end: 0, used: HashSet::new(), subnet: None, server: 0, reason: format!("{err:#}") };
-            }
+        let plan = build_reservation_ipv4_plan(network)
+            .map(|plan| (u32::from(plan.pool_start) as u64, u32::from(plan.pool_end) as u64, plan.server_ip, plan.subnet))
+            .map_err(|err| format!("{err:#}"));
+        // Go maps an unparsable reservation address to 0.0.0.0.
+        let used = reservations
+            .iter()
+            .filter(|r| !r.ipv4_address.trim().is_empty())
+            .map(|r| ipv4_of_literal(&r.ipv4_address).unwrap_or(Ipv4Addr::UNSPECIFIED))
+            .collect();
+        let next = plan.as_ref().map(|p| p.0).unwrap_or(0);
+        ReservationIPv4Suggester { plan, next, used, exhausted: false }
+    }
+
+    /// Go `Next`: the next free pool address, or why there is none.
+    fn next(&mut self) -> Result<Ipv4Addr, String> {
+        let (_, end, _, _) = match &self.plan {
+            Ok(plan) => *plan,
+            Err(reason) if reason.trim().is_empty() => return Err(NO_FREE_IPV4.to_string()),
+            Err(reason) => return Err(reason.clone()),
         };
-        let start = managed_network_ipv4_literal_to_u32(&plan.pool_start) as u64;
-        let end = managed_network_ipv4_literal_to_u32(&plan.pool_end) as u64;
-        let mut used = HashSet::with_capacity(reservations.len());
-        for item in reservations {
-            let ip = gocompat::trim_space(&item.ipv4_address);
-            if !ip.is_empty() {
-                used.insert(managed_network_ipv4_literal_to_u32(ip));
+        if !self.exhausted {
+            while self.next <= end {
+                let current = Ipv4Addr::from(self.next as u32);
+                self.next += 1;
+                if self.used.insert(current) {
+                    return Ok(current);
+                }
             }
+            self.exhausted = true;
         }
-        ReservationIPv4Suggester {
-            active: true,
-            next: start,
-            end,
-            used,
-            subnet: Some(plan.subnet),
-            server: managed_network_ipv4_literal_to_u32(&plan.server_ip),
-            reason: String::new(),
-        }
+        Err(NO_FREE_IPV4.to_string())
     }
 
-    /// Go `Next`: (ip, reason).
-    fn next(&mut self) -> (String, String) {
-        if !self.active {
-            if gocompat::trim_space(&self.reason).is_empty() {
-                return (String::new(), "no free ipv4 remains inside dhcp pool".to_string());
-            }
-            return (String::new(), self.reason.clone());
-        }
-        let mut value = self.next;
-        while value <= self.end {
-            let current = value as u32;
-            if self.used.contains(&current) {
-                value += 1;
-                continue;
-            }
-            self.used.insert(current);
-            self.next = value + 1;
-            return (u32_to_ipv4(current).go_string(), String::new());
-        }
-        self.reason = "no free ipv4 remains inside dhcp pool".to_string();
-        (String::new(), self.reason.clone())
-    }
-
-    fn next_preferred(&mut self, preferred: &str) -> (String, String) {
-        let preferred = gocompat::trim_space(preferred);
-        if !preferred.is_empty() {
-            if let Some(current) = self.reserve_preferred(preferred) {
-                return (current, String::new());
-            }
+    /// Go `NextPreferred`.
+    fn next_preferred(&mut self, preferred: Option<Ipv4Addr>) -> Result<Ipv4Addr, String> {
+        if let Some(current) = preferred.and_then(|ip| self.reserve_preferred(ip)) {
+            return Ok(current);
         }
         self.next()
     }
 
-    fn reserve_preferred(&mut self, preferred: &str) -> Option<String> {
-        if !self.active {
+    /// Go `reservePreferred`: takes `ip` if it is a free usable host of the
+    /// subnet other than the server (it need not be inside the pool).
+    fn reserve_preferred(&mut self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let (_, _, server, subnet) = *self.plan.as_ref().ok()?;
+        if !subnet.contains(ip) || subnet.is_reserved_host(ip) || ip == server || !self.used.insert(ip) {
             return None;
         }
-        let ip = parse_ip_literal(preferred).to4()?;
-        let subnet = self.subnet.as_ref()?;
-        if !subnet.contains(&ip) {
-            return None;
-        }
-        if is_managed_network_ipv4_reserved_host(&ip, &subnet.ip.to4().unwrap_or_default(), &subnet.mask) {
-            return None;
-        }
-        let value = managed_network_ipv4_to_u32(&ip);
-        if value == self.server || self.used.contains(&value) {
-            return None;
-        }
-        self.used.insert(value);
-        Some(u32_to_ipv4(value).go_string())
+        Some(ip)
     }
 }
 
-/// Go `AttachDiscoveredMACObservedIPv4s`.
+/// Go `AttachDiscoveredMACObservedIPv4s`: adds the observed IPv4s keyed by
+/// `<network>|<mac>`.
 pub fn attach_discovered_mac_observed_ipv4s(items: &[DiscoveredMAC], observed_by_key: &HashMap<String, Vec<String>>) -> Vec<DiscoveredMAC> {
-    if items.is_empty() || observed_by_key.is_empty() {
-        return items.to_vec();
-    }
     let mut out = items.to_vec();
+    if observed_by_key.is_empty() {
+        return out;
+    }
     for item in out.iter_mut() {
         let key = discovered_mac_lookup_key(item.managed_network_id, &item.mac_address);
         if key.is_empty() {
             continue;
         }
-        let extra = observed_by_key.get(&key).map(Vec::as_slice);
-        item.observed_ipv4s = merge_discovered_mac_ipv4s(item.observed_ipv4s.as_deref(), extra);
+        let extra = observed_by_key.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        item.observed_ipv4s = merge_discovered_mac_ipv4s(&item.observed_ipv4s, extra);
     }
     out
 }
 
-/// Go `NormalizeReservationCandidateMAC`: lower-case text of a unicast,
+/// Go `NormalizeReservationCandidateMAC`: the lower-case text of a unicast,
 /// non-zero 6-byte MAC, else empty.
-pub fn normalize_reservation_candidate_mac(hw: &HardwareAddr) -> String {
+pub fn normalize_reservation_candidate_mac(hw: &[u8]) -> String {
     if !is_valid_reservation_candidate_mac(hw) {
         return String::new();
     }
-    gocompat::to_lower(gocompat::trim_space(&hw.go_string()))
+    hardware_addr_string(hw)
 }
 
-pub(crate) fn is_valid_reservation_candidate_mac(hw: &HardwareAddr) -> bool {
-    if hw.0.len() != 6 {
-        return false;
+pub(crate) fn is_valid_reservation_candidate_mac(hw: &[u8]) -> bool {
+    hw.len() == 6 && hw.iter().any(|b| *b != 0) && hw[0] & 1 == 0
+}
+
+/// Go `CollectObservedIPv4sForNetwork` (Linux-only in Go): per interesting MAC, the usable
+/// IPv4 hosts of the network its neighbour entries on the bridge (or its
+/// ports) name, best neighbour state first, then first seen.
+pub fn collect_observed_ipv4s_for_network(
+    network: &ManagedNetwork,
+    bridge_index: i32,
+    member_indexes: &HashSet<i32>,
+    host_macs: &HashSet<String>,
+    interested_macs: &HashSet<String>,
+    neighbors: &[Neigh],
+) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    if bridge_index <= 0 || interested_macs.is_empty() || neighbors.is_empty() {
+        return out;
     }
-    if hw.0.iter().all(|b| *b == 0) {
-        return false;
+    let Ok((_, gateway, subnet)) = normalize_managed_network_ipv4_cidr(&network.ipv4_cidr) else {
+        return out;
+    };
+    // MAC -> (ip, quality, first-seen order)
+    let mut candidates: HashMap<String, Vec<(Ipv4Addr, i32, usize)>> = HashMap::new();
+    let mut next_order = 0;
+    for neighbor in neighbors {
+        let belongs = neighbor.link_index == bridge_index
+            || neighbor.master_index == bridge_index
+            || (neighbor.link_index > 0 && member_indexes.contains(&neighbor.link_index));
+        if !belongs || !reservation_neighbor_state_usable(neighbor.state) {
+            continue;
+        }
+        let mac = normalize_reservation_candidate_mac(neighbor.hardware_addr.as_deref().unwrap_or(&[]));
+        if mac.is_empty() || !interested_macs.contains(&mac) || host_macs.contains(&mac) {
+            continue;
+        }
+        let Some(ip) = neighbor.ip.as_ref().and_then(goip::to4) else {
+            continue;
+        };
+        if !is_visible_interface_ip(Some(&ip.into())) || !subnet.contains(ip) || ip == gateway || subnet.is_reserved_host(ip) {
+            continue;
+        }
+        let quality = reservation_neighbor_state_quality(neighbor.state);
+        let entries = candidates.entry(mac).or_default();
+        match entries.iter_mut().find(|(seen, _, _)| *seen == ip) {
+            Some(existing) => existing.1 = existing.1.max(quality),
+            None => {
+                entries.push((ip, quality, next_order));
+                next_order += 1;
+            }
+        }
     }
-    hw.0[0] & 1 == 0
+    for (mac, mut entries) in candidates {
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        out.insert(mac, entries.into_iter().map(|(ip, _, _)| ip.to_string()).collect());
+    }
+    out
+}
+
+/// Go `reservationNeighborStateUsable`: not INCOMPLETE or FAILED.
+fn reservation_neighbor_state_usable(state: i32) -> bool {
+    state == 0 || state & (neigh::NUD_INCOMPLETE | neigh::NUD_FAILED) == 0
+}
+
+/// Go `reservationNeighborStateQuality`.
+fn reservation_neighbor_state_quality(state: i32) -> i32 {
+    [(neigh::NUD_PERMANENT, 60), (neigh::NUD_REACHABLE, 50), (neigh::NUD_PROBE, 40), (neigh::NUD_DELAY, 30), (neigh::NUD_STALE, 20), (neigh::NUD_NOARP, 10)]
+        .iter()
+        .find(|(flag, _)| state & flag != 0)
+        .map_or(5, |(_, quality)| *quality)
 }
 
 #[cfg(test)]
@@ -502,23 +453,23 @@ mod tests {
         );
         assert_eq!(items.len(), 3);
         assert!(items[0].status == RESERVATION_CANDIDATE_STATUS_RESERVED && items[0].existing_reservation_id == 12 && items[0].suggested_ipv4 == "10.0.0.100", "items[0] = {:?}", items[0]);
-        assert_eq!(items[0].ipv4_candidates, Some(vec!["10.0.0.100".to_string()]));
+        assert_eq!(items[0].ipv4_candidates, vec!["10.0.0.100"]);
         assert!(items[0].suggested_remark == "web-100 / net0" && items[0].pve_guest_name == "web-100" && items[0].pve_vmid == "100", "items[0] = {:?}", items[0]);
         assert!(items[1].status == RESERVATION_CANDIDATE_STATUS_AVAILABLE && items[1].suggested_ipv4 == "10.0.0.101", "items[1] = {:?}", items[1]);
-        assert_eq!(items[1].ipv4_candidates, Some(vec!["10.0.0.101".to_string()]));
+        assert_eq!(items[1].ipv4_candidates, vec!["10.0.0.101"]);
         assert_eq!(items[1].suggested_remark, "db-101 / net0");
         assert!(items[2].status == RESERVATION_CANDIDATE_STATUS_UNAVAILABLE && items[2].suggested_ipv4.is_empty(), "items[2] = {:?}", items[2]);
-        assert!(items[2].ipv4_candidates.as_deref().unwrap_or(&[]).is_empty(), "items[2].ipv4_candidates = {:?}", items[2].ipv4_candidates);
+        assert!(items[2].ipv4_candidates.is_empty(), "items[2].ipv4_candidates = {:?}", items[2].ipv4_candidates);
     }
 
     #[test]
     fn dedupe_managed_network_discovered_macs_prefers_richer_pve_guest_metadata() {
         let mut first = mac(7, "fwpr100p0", "aa:bb:cc:dd:ee:ff", "", "", "");
-        first.observed_ipv4s = Some(vec!["192.168.4.6".to_string()]);
+        first.observed_ipv4s = vec!["192.168.4.6".to_string()];
         let got = dedupe_discovered_macs(&[first, mac(7, "tap100i0", "aa:bb:cc:dd:ee:ff", "100", "web-100", "net0")]);
         assert_eq!(got.len(), 1);
         assert!(got[0].child_interface == "tap100i0" && got[0].pve_guest_name == "web-100", "{got:?}");
-        assert_eq!(got[0].observed_ipv4s, Some(vec!["192.168.4.6".to_string()]));
+        assert_eq!(got[0].observed_ipv4s, vec!["192.168.4.6"]);
     }
 
     #[test]
@@ -527,12 +478,12 @@ mod tests {
             &[network(7, "vm101-lan", "vmbr10", "192.168.4.1/24", "192.168.4.2", "192.168.4.50")],
             &[],
             &[mac(7, "tap101i0", "aa:bb:cc:dd:ee:11", "101", "", "")],
-            &[InterfaceInfo { name: "tap101i0".to_string(), addrs: vec!["192.168.4.3".to_string()], ..Default::default() }],
+            &[InterfaceInfo { name: "tap101i0".to_string(), addrs: vec!["192.168.4.3".to_string()].into(), ..Default::default() }],
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, RESERVATION_CANDIDATE_STATUS_AVAILABLE);
         assert_eq!(items[0].suggested_ipv4, "192.168.4.3");
-        let candidates = items[0].ipv4_candidates.clone().unwrap_or_default();
+        let candidates = &items[0].ipv4_candidates;
         assert!(candidates.len() >= 2, "{candidates:?}");
         assert_eq!(candidates[0], "192.168.4.3");
         assert!(candidates[1..].iter().any(|c| c == "192.168.4.2"), "{candidates:?}");
@@ -541,11 +492,11 @@ mod tests {
     #[test]
     fn build_managed_network_reservation_candidates_prefers_observed_guest_ipv4_over_pool_fallback() {
         let mut item = mac(7, "tap104i0", "bc:24:11:84:f5:2c", "104", "SelfWindows", "net0");
-        item.observed_ipv4s = Some(vec!["192.168.4.6".to_string()]);
+        item.observed_ipv4s = vec!["192.168.4.6".to_string()];
         let items = build_reservation_candidates_with_infos(&[network(7, "vm104-lan", "vmbr0", "192.168.4.1/24", "192.168.4.5", "192.168.4.50")], &[], &[item], &[]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].suggested_ipv4, "192.168.4.6");
-        let candidates = items[0].ipv4_candidates.clone().unwrap_or_default();
+        let candidates = &items[0].ipv4_candidates;
         assert!(candidates.len() >= 2, "{candidates:?}");
         assert_eq!(candidates[0], "192.168.4.6");
         assert_eq!(candidates[1], "192.168.4.5");
@@ -553,8 +504,8 @@ mod tests {
 
     #[test]
     fn normalize_managed_network_reservation_candidate_mac_rejects_invalid_and_normalizes_valid() {
-        assert_eq!(normalize_reservation_candidate_mac(&HardwareAddr(vec![0xff; 6])), "");
-        assert_eq!(normalize_reservation_candidate_mac(&HardwareAddr(vec![0; 6])), "");
-        assert_eq!(normalize_reservation_candidate_mac(&HardwareAddr(vec![0xbc, 0x24, 0x11, 0x31, 0x53, 0xdb])), "bc:24:11:31:53:db");
+        assert_eq!(normalize_reservation_candidate_mac(&[0xff; 6]), "");
+        assert_eq!(normalize_reservation_candidate_mac(&[0; 6]), "");
+        assert_eq!(normalize_reservation_candidate_mac(&[0xbc, 0x24, 0x11, 0x31, 0x53, 0xdb]), "bc:24:11:31:53:db");
     }
 }

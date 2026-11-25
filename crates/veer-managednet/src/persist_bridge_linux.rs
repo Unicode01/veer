@@ -5,11 +5,13 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{anyhow, Context, Result};
+use veer_gocompat::fmt::quote;
+use veer_gocompat::strings::equal_fold;
+use veer_sys::netlink::{self, Link};
+use veer_sys::nlretry;
 
-use crate::gocompat::{self, filepath, HardwareAddr};
-use crate::nl::{self, Link, NlError};
+use crate::gostd::{filepath, io_error_text, path_error};
 use crate::persist_bridge::{append_bridge_block, has_usable_hardware_addr, interfaces_directive_paths, interfaces_file_defines_interface};
-use crate::repair_linux::go_read_file;
 use crate::types::{normalize_managed_network, ManagedNetwork, PersistBridgeIssue, PersistBridgeResult, PersistedBridgeSpec, BRIDGE_MODE_CREATE, MANAGED_NETWORK_HOST_INTERFACES_CONFIG_PATH};
 
 fn issue(field: &str, message: String) -> anyhow::Error {
@@ -25,8 +27,8 @@ pub fn persist_bridge(item: &ManagedNetwork) -> Result<PersistBridgeResult> {
 /// `persist_bridge` against another interfaces file (tests only use this;
 /// Go has the path fixed).
 pub fn persist_bridge_at(item: &ManagedNetwork, interfaces_path: &str) -> Result<PersistBridgeResult> {
-    let item = normalize_managed_network(item.clone());
-    let bridge_name = gocompat::trim_space(&item.bridge).to_string();
+    let item = normalize_managed_network(item);
+    let bridge_name = item.bridge.clone();
     if bridge_name.is_empty() {
         return Err(issue("bridge", "bridge name is required".to_string()));
     }
@@ -34,18 +36,18 @@ pub fn persist_bridge_at(item: &ManagedNetwork, interfaces_path: &str) -> Result
         return Err(issue("bridge_mode", "managed network bridge persistence requires create mode".to_string()));
     }
 
-    let link = match nl::link_by_name(&bridge_name) {
+    let link = match nlretry::link_by_name(&bridge_name) {
         Ok(link) => link,
-        Err(NlError::LinkNotFound(_)) => {
-            return Err(issue("bridge", format!("bridge {} is unavailable on this host", gocompat::quote(&bridge_name))));
+        Err(err) if netlink::is_link_not_found(&err) => {
+            return Err(issue("bridge", format!("bridge {} is unavailable on this host", quote(&bridge_name))));
         }
-        Err(err) => return Err(anyhow!("load bridge {}: {err}", gocompat::quote(&bridge_name))),
+        Err(err) => return Err(anyhow!("load bridge {}: {err:#}", quote(&bridge_name))),
     };
-    if link.index <= 0 {
-        return Err(issue("bridge", format!("bridge {} is unavailable on this host", gocompat::quote(&bridge_name))));
+    if link.attrs.index <= 0 {
+        return Err(issue("bridge", format!("bridge {} is unavailable on this host", quote(&bridge_name))));
     }
-    if !gocompat::equal_fold(gocompat::trim_space(link.link_type()), "bridge") {
-        return Err(issue("bridge", format!("bridge {} is not a linux bridge", gocompat::quote(&bridge_name))));
+    if !equal_fold(&link.link_type(), "bridge") {
+        return Err(issue("bridge", format!("bridge {} is not a linux bridge", quote(&bridge_name))));
     }
 
     let hw = ensure_bridge_hardware_addr(&link)?;
@@ -57,16 +59,16 @@ pub fn persist_bridge_at(item: &ManagedNetwork, interfaces_path: &str) -> Result
             bridge: bridge_name.clone(),
             interfaces_path: interfaces_path.to_string(),
             backup_path: String::new(),
-            message: format!("bridge {} is already defined in host network config", gocompat::quote(&bridge_name)),
+            message: format!("bridge {} is already defined in host network config", quote(&bridge_name)),
         });
     }
 
     for sourced_path in interfaces_directive_paths(interfaces_path, &content) {
-        let sourced_content = go_read_file(&sourced_path).map_err(|(err, _)| anyhow!("read sourced host network config {}: {err:#}", gocompat::quote(&sourced_path)))?;
+        let sourced_content = go_read_file(&sourced_path).map_err(|err| anyhow!("read sourced host network config {}: {err:#}", quote(&sourced_path)))?;
         if interfaces_file_defines_interface(&String::from_utf8_lossy(&sourced_content), &bridge_name) {
             return Err(issue(
                 "bridge",
-                format!("host network sourced config {} already defines interface {}", gocompat::quote(&sourced_path), gocompat::quote(&bridge_name)),
+                format!("host network sourced config {} already defines interface {}", quote(&sourced_path), quote(&bridge_name)),
             ));
         }
     }
@@ -82,36 +84,33 @@ pub fn persist_bridge_at(item: &ManagedNetwork, interfaces_path: &str) -> Result
         bridge: bridge_name.clone(),
         interfaces_path: interfaces_path.to_string(),
         backup_path,
-        message: format!("bridge {} was written to host network config", gocompat::quote(&bridge_name)),
+        message: format!("bridge {} was written to host network config", quote(&bridge_name)),
     })
 }
 
 /// Go `ensureBridgeHardwareAddr`: a bridge without a MAC gets a random
 /// locally administered unicast one first.
-fn ensure_bridge_hardware_addr(link: &Link) -> Result<HardwareAddr> {
-    let current = HardwareAddr(link.hardware_addr_bytes().to_vec());
+fn ensure_bridge_hardware_addr(link: &Link) -> Result<Vec<u8>> {
+    let current = link.attrs.hardware_addr.clone().unwrap_or_default();
     if has_usable_hardware_addr(&current) {
         return Ok(current);
     }
-    let hw = generate_bridge_hardware_addr().with_context(|| format!("generate hardware address for bridge {}", gocompat::quote(&link.name)))?;
-    nl::link_set_hardware_addr(link, &hw.0).with_context(|| format!("set hardware address for bridge {}", gocompat::quote(&link.name)))?;
-    if let Ok(refreshed) = nl::link_by_name(&link.name) {
-        let refreshed_hw = HardwareAddr(refreshed.hardware_addr_bytes().to_vec());
-        if has_usable_hardware_addr(&refreshed_hw) {
-            return Ok(refreshed_hw);
-        }
+    let name = &link.attrs.name;
+    let hw = generate_bridge_hardware_addr().with_context(|| format!("generate hardware address for bridge {}", quote(name)))?;
+    netlink::link_set_hardware_addr(link, &hw).with_context(|| format!("set hardware address for bridge {}", quote(name)))?;
+    match nlretry::link_by_name(name).ok().and_then(|refreshed| refreshed.attrs.hardware_addr) {
+        Some(refreshed) if has_usable_hardware_addr(&refreshed) => Ok(refreshed),
+        _ => Ok(hw),
     }
-    Ok(hw)
 }
 
 /// Go `generateBridgeHardwareAddr`.
-pub(crate) fn generate_bridge_hardware_addr() -> Result<HardwareAddr> {
+pub(crate) fn generate_bridge_hardware_addr() -> Result<Vec<u8>> {
     for _ in 0..4 {
         let mut hw = vec![0u8; 6];
         random_bytes(&mut hw)?;
         hw[0] &= !0x01;
         hw[0] |= 0x02;
-        let hw = HardwareAddr(hw);
         if has_usable_hardware_addr(&hw) {
             return Ok(hw);
         }
@@ -121,8 +120,8 @@ pub(crate) fn generate_bridge_hardware_addr() -> Result<HardwareAddr> {
 
 /// Go `crypto/rand.Read` (the kernel's random source).
 fn random_bytes(out: &mut [u8]) -> Result<()> {
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|err| anyhow!("{}", gocompat::path_error("open", "/dev/urandom", &err)))?;
-    file.read_exact(out).map_err(|err| anyhow!("{}", gocompat::path_error("read", "/dev/urandom", &err)))?;
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|err| anyhow!("{}", path_error("open", "/dev/urandom", &err)))?;
+    file.read_exact(out).map_err(|err| anyhow!("{}", path_error("read", "/dev/urandom", &err)))?;
     Ok(())
 }
 
@@ -131,9 +130,9 @@ fn read_interfaces_file(path: &str) -> Result<(String, u32, bool)> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), 0o644, false)),
-        Err(err) => return Err(anyhow!("stat host network config {}: {}", gocompat::quote(path), gocompat::path_error("stat", path, &err))),
+        Err(err) => return Err(anyhow!("stat host network config {}: {}", quote(path), path_error("stat", path, &err))),
     };
-    let data = go_read_file(path).map_err(|(err, _)| anyhow!("read host network config {}: {err:#}", gocompat::quote(path)))?;
+    let data = go_read_file(path).map_err(|err| anyhow!("read host network config {}: {err:#}", quote(path)))?;
     Ok((String::from_utf8_lossy(&data).into_owned(), meta.permissions().mode() & 0o777, true))
 }
 
@@ -144,9 +143,9 @@ fn write_interfaces_file(path: &str, content: &[u8], mode: u32, existed: bool) -
     let mode = if mode == 0 { 0o644 } else { mode };
     let mut backup_path = String::new();
     if existed {
-        let current = go_read_file(path).map_err(|(err, _)| anyhow!("read host network config {}: {err:#}", gocompat::quote(path)))?;
+        let current = go_read_file(path).map_err(|err| anyhow!("read host network config {}: {err:#}", quote(path)))?;
         backup_path = interfaces_backup_path(path);
-        crate::runtime_linux::go_write_file(&backup_path, &current, mode).map_err(|err| anyhow!("write host network backup {}: {err:#}", gocompat::quote(&backup_path)))?;
+        crate::runtime_linux::go_write_file(&backup_path, &current, mode).map_err(|err| anyhow!("write host network backup {}: {err:#}", quote(&backup_path)))?;
     }
     write_interfaces_file_atomic(path, content, mode)?;
     Ok(backup_path)
@@ -155,6 +154,14 @@ fn write_interfaces_file(path: &str, content: &[u8], mode: u32, existed: bool) -
 fn interfaces_backup_path(path: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
     format!("{path}.forward.bak.{nanos}")
+}
+
+/// Go `os.ReadFile` with Go's error text.
+fn go_read_file(path: &str) -> Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path).map_err(|err| anyhow!("{}", path_error("open", path, &err)))?;
+    let mut body = Vec::new();
+    file.read_to_end(&mut body).map_err(|err| anyhow!("{}", path_error("read", path, &err)))?;
+    Ok(body)
 }
 
 /// Go `os.CreateTemp(dir, pattern)` for a pattern ending in `*`.
@@ -174,7 +181,7 @@ fn create_temp(dir: &str, prefix: &str) -> Result<(std::fs::File, String)> {
                 }
                 return Err(anyhow!("createtemp {joined_prefix}*: file already exists"));
             }
-            Err(err) => return Err(anyhow!("{}", gocompat::path_error("open", &name, &err))),
+            Err(err) => return Err(anyhow!("{}", path_error("open", &name, &err))),
         }
     }
 }
@@ -184,12 +191,12 @@ fn create_temp(dir: &str, prefix: &str) -> Result<(std::fs::File, String)> {
 fn write_interfaces_file_atomic(path: &str, content: &[u8], mode: u32) -> Result<()> {
     let dir = filepath::dir(path);
     let (mut tmp, tmp_path) = create_temp(&dir, &format!("{}.forward-", filepath::base(path)))
-        .map_err(|err| anyhow!("create temp host network config in {}: {err:#}", gocompat::quote(&dir)))?;
+        .map_err(|err| anyhow!("create temp host network config in {}: {err:#}", quote(&dir)))?;
     let result = (|| -> Result<()> {
         tmp.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|err| anyhow!("set temp host network config mode: {}", gocompat::path_error("chmod", &tmp_path, &err)))?;
-        tmp.write_all(content).map_err(|err| anyhow!("write temp host network config: {}", gocompat::path_error("write", &tmp_path, &err)))?;
-        tmp.sync_all().map_err(|err| anyhow!("sync temp host network config: {}", gocompat::path_error("sync", &tmp_path, &err)))?;
+            .map_err(|err| anyhow!("set temp host network config mode: {}", path_error("chmod", &tmp_path, &err)))?;
+        tmp.write_all(content).map_err(|err| anyhow!("write temp host network config: {}", path_error("write", &tmp_path, &err)))?;
+        tmp.sync_all().map_err(|err| anyhow!("sync temp host network config: {}", path_error("sync", &tmp_path, &err)))?;
         Ok(())
     })();
     drop(tmp);
@@ -199,7 +206,7 @@ fn write_interfaces_file_atomic(path: &str, content: &[u8], mode: u32) -> Result
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(anyhow!("replace host network config {}: rename {tmp_path} {path}: {}", gocompat::quote(path), gocompat::io_error_text(&err)));
+        return Err(anyhow!("replace host network config {}: rename {tmp_path} {path}: {}", quote(path), io_error_text(&err)));
     }
     Ok(())
 }
@@ -211,9 +218,9 @@ mod tests {
     #[test]
     fn generated_bridge_mac_is_local_unicast() {
         let hw = generate_bridge_hardware_addr().unwrap();
-        assert_eq!(hw.0.len(), 6);
-        assert_eq!(hw.0[0] & 0x01, 0);
-        assert_eq!(hw.0[0] & 0x02, 0x02);
+        assert_eq!(hw.len(), 6);
+        assert_eq!(hw[0] & 0x01, 0);
+        assert_eq!(hw[0] & 0x02, 0x02);
     }
 
     #[test]

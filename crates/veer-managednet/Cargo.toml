@@ -8,12 +8,14 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-serde = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# A safe rtnetlink socket for the private netlink helper (src/nl.rs) until
-# veer-sys provides nlretry and the link/address/neighbour calls.
-netlink-sys = { version = "0.8.7", default-features = false }
+veer-gocompat = { path = "../veer-gocompat" }
+# PersistBridgeResult and netinfo.InterfaceInfo (generated from the Go types).
+veer-model = { path = "../veer-model" }
+# The DHCPv4 server types and manager the IPv4 runtime drives.
+veer-netservice = { path = "../veer-netservice" }
+# netlink, nlretry, goip/netutil.
+veer-sys = { path = "../veer-sys" }
 
 [dev-dependencies]
+# Reads the Go-generated fixtures (tests/fixtures/*.json).
 serde_json = { workspace = true }

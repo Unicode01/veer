@@ -288,17 +288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "netlink-sys"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6c30ed10fa69cc491d491b85cc971f6bdeb8e7367b7cde2ee6cc878d583fae"
-dependencies = [
- "bytes",
- "libc",
- "log",
-]
-
-[[package]]
 name = "object"
 version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -637,9 +626,11 @@ name = "veer-managednet"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "netlink-sys",
- "serde",
  "serde_json",
+ "veer-gocompat",
+ "veer-model",
+ "veer-netservice",
+ "veer-sys",
 ]
 
 [[package]]

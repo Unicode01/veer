@@ -5,19 +5,22 @@
 
 use std::collections::HashSet;
 
-use crate::gocompat::{self, filepath, HardwareAddr};
+use veer_gocompat::fmt::quote;
+use veer_sys::goip::hardware_addr_string;
+
+use crate::gostd::filepath;
 use crate::types::{PersistBridgeIssue, PersistedBridgeSpec};
 
 /// Go `BuildPersistedBridgeBlock`.
 pub fn build_persisted_bridge_block(spec: &PersistedBridgeSpec) -> Result<String, PersistBridgeIssue> {
-    let name = gocompat::trim_space(&spec.name);
+    let name = spec.name.trim();
     if name.is_empty() {
         return Err(PersistBridgeIssue { field: "bridge".to_string(), message: "bridge name is required".to_string() });
     }
     if !has_usable_hardware_addr(&spec.hardware_addr) {
         return Err(PersistBridgeIssue {
             field: "bridge".to_string(),
-            message: format!("bridge {} has no usable ethernet address", gocompat::quote(name)),
+            message: format!("bridge {} has no usable ethernet address", quote(name)),
         });
     }
 
@@ -28,7 +31,7 @@ pub fn build_persisted_bridge_block(spec: &PersistedBridgeSpec) -> Result<String
         "\tbridge-ports none".to_string(),
         "\tbridge-stp off".to_string(),
         "\tbridge-fd 0".to_string(),
-        format!("\thwaddress ether {}", gocompat::to_lower(&spec.hardware_addr.go_string())),
+        format!("\thwaddress ether {}", hardware_addr_string(&spec.hardware_addr)),
     ];
     if spec.bridge_mtu > 0 {
         lines.push(format!("\tmtu {}", spec.bridge_mtu));
@@ -40,23 +43,25 @@ pub fn build_persisted_bridge_block(spec: &PersistedBridgeSpec) -> Result<String
     Ok(lines.join("\n") + "\n")
 }
 
-pub(crate) fn has_usable_hardware_addr(hw: &HardwareAddr) -> bool {
-    hw.0.len() >= 6 && hw.0[..6].iter().any(|b| *b != 0)
+/// Go `hasUsableHardwareAddr`: at least 6 bytes, not all of the first six
+/// zero.
+pub(crate) fn has_usable_hardware_addr(hw: &[u8]) -> bool {
+    hw.len() >= 6 && hw[..6].iter().any(|b| *b != 0)
 }
 
 /// Go `interfacesFileDefinesInterface`: a non-comment `iface <name> ...`
 /// line with at least three fields.
 pub(crate) fn interfaces_file_defines_interface(content: &str, interface_name: &str) -> bool {
-    let target = gocompat::trim_space(interface_name);
+    let target = interface_name.trim();
     if target.is_empty() {
         return false;
     }
     for line in content.split('\n') {
-        let trimmed = gocompat::trim_space(line);
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let fields = gocompat::fields(trimmed);
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if fields.len() >= 3 && fields[0] == "iface" && fields[1] == target {
             return true;
         }
@@ -74,11 +79,11 @@ pub fn interfaces_directive_paths(base_path: &str, content: &str) -> Vec<String>
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for line in content.split('\n') {
-        let trimmed = gocompat::trim_space(line);
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let fields = gocompat::fields(trimmed);
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if fields.len() < 2 {
             continue;
         }
@@ -174,7 +179,7 @@ mod tests {
             name: "vmbr9".to_string(),
             bridge_mtu: 9000,
             bridge_vlan_aware: true,
-            hardware_addr: HardwareAddr(vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+            hardware_addr: vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
         })
         .expect("build_persisted_bridge_block");
         let want_lines = [
@@ -199,7 +204,7 @@ mod tests {
         let content = "auto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n";
         let (updated, existed) = append_bridge_block(
             content,
-            &PersistedBridgeSpec { name: "vmbr9".to_string(), hardware_addr: HardwareAddr(vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]), ..Default::default() },
+            &PersistedBridgeSpec { name: "vmbr9".to_string(), hardware_addr: vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee], ..Default::default() },
         )
         .expect("append_bridge_block");
         assert!(existed, "existed = false, want true");

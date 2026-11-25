@@ -3,56 +3,18 @@
 //! server per bridge).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
+use veer_sys::goip::{self, IpNet};
 
-use crate::gocompat::{self, IPMask, IPNet, IP};
-use crate::reservation_ipv4::{
-    is_managed_network_ipv4_reserved_host, normalize_managed_network_ipv4_cidr, normalize_managed_network_ipv4_gateway, normalize_managed_network_ipv4_literal,
-    normalize_managed_network_ipv4_pool,
-};
+pub use veer_netservice::{DHCPv4Config, DHCPv4Reservation, DHCPv4RuntimeState, MAX_DHCPV4_POOL_ADDRESSES};
+
+use crate::reservation_ipv4::{normalize_managed_network_ipv4_cidr, normalize_managed_network_ipv4_gateway, normalize_managed_network_ipv4_literal, normalize_managed_network_ipv4_pool, Subnet};
 use crate::types::{normalize_managed_network, ManagedNetwork, ManagedNetworkReservation};
 
 const MANAGED_NETWORK_MAX_IPV4_DNS_SERVERS: usize = 8;
-
-/// Bounds runtime lease memory and worst-case pool scans (Go
-/// `netservice.MaxDHCPv4PoolAddresses`).
-pub const MAX_DHCPV4_POOL_ADDRESSES: u64 = 1 << 16;
-
-/// Go `netservice.DHCPv4Reservation`.
-// RIIR-NEEDS: veer_netservice::DHCPv4Reservation (re-export it here once
-// veer-netservice has it).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DHCPv4Reservation {
-    pub mac_address: String,
-    pub ipv4_address: String,
-    pub remark: String,
-}
-
-/// Go `netservice.DHCPv4Config`.
-// RIIR-NEEDS: veer_netservice::DHCPv4Config.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DHCPv4Config {
-    pub bridge: String,
-    pub uplink_interface: String,
-    pub server_cidr: String,
-    pub server_ip: String,
-    pub gateway: String,
-    pub pool_start: String,
-    pub pool_end: String,
-    pub dns_servers: Vec<String>,
-    pub reservations: Vec<DHCPv4Reservation>,
-}
-
-/// Go `netservice.DHCPv4RuntimeState`.
-// RIIR-NEEDS: veer_netservice::DHCPv4RuntimeState.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DHCPv4RuntimeState {
-    pub status: String,
-    pub detail: String,
-    pub reply_count: u64,
-}
 
 /// Go `managednet.Runtime`.
 pub trait Runtime: Send + Sync {
@@ -134,13 +96,13 @@ impl IPv4Runtime {
 
 /// Go `InterfaceSpecForItem`.
 pub fn interface_spec_for_item(item: &ManagedNetwork) -> InterfaceSpec {
-    let item = normalize_managed_network(item.clone());
+    let item = normalize_managed_network(item);
     InterfaceSpec { name: item.bridge, mode: item.bridge_mode, bridge_mtu: item.bridge_mtu, bridge_vlan_aware: item.bridge_vlan_aware }
 }
 
 /// Go `BuildIPv4Plan`.
 pub fn build_ipv4_plan(item: &ManagedNetwork, reservations: &[ManagedNetworkReservation]) -> Result<IPv4Plan> {
-    let item = normalize_managed_network(item.clone());
+    let item = normalize_managed_network(item);
     if !item.enabled || !item.ipv4_enabled {
         return Err(anyhow!("ipv4 is disabled"));
     }
@@ -148,8 +110,8 @@ pub fn build_ipv4_plan(item: &ManagedNetwork, reservations: &[ManagedNetworkRese
         return Err(anyhow!("bridge is required"));
     }
     let (server_cidr, server_ip, subnet) = normalize_managed_network_ipv4_cidr(&item.ipv4_cidr)?;
-    let gateway = normalize_managed_network_ipv4_gateway(&item.ipv4_gateway, &server_ip)?;
-    let (pool_start, pool_end) = normalize_managed_network_ipv4_pool(&item.ipv4_pool_start, &item.ipv4_pool_end, &server_ip, Some(&subnet))?;
+    let gateway = normalize_managed_network_ipv4_gateway(&item.ipv4_gateway, server_ip)?;
+    let (pool_start, pool_end) = normalize_managed_network_ipv4_pool(&item.ipv4_pool_start, &item.ipv4_pool_end, server_ip, subnet)?;
     let dns_servers = normalize_managed_network_ipv4_dns_servers(&item.ipv4_dns_servers)?;
 
     Ok(IPv4Plan {
@@ -163,40 +125,60 @@ pub fn build_ipv4_plan(item: &ManagedNetwork, reservations: &[ManagedNetworkRese
             bridge: item.bridge.clone(),
             uplink_interface: item.uplink_interface.clone(),
             server_cidr,
-            server_ip,
-            gateway,
-            pool_start,
-            pool_end,
+            server_ip: server_ip.to_string(),
+            gateway: gateway.to_string(),
+            pool_start: pool_start.to_string(),
+            pool_end: pool_end.to_string(),
             dns_servers,
             reservations: build_managed_network_dhcpv4_reservations(reservations),
         },
-        needs_forwarding: !gocompat::trim_space(&item.uplink_interface).is_empty(),
+        needs_forwarding: !item.uplink_interface.is_empty(),
         skip_address_management: item.skip_ipv4_address_management,
     })
 }
 
-/// Go `NormalizeIPv4CIDR`: (server CIDR, server IP, subnet).
-pub fn normalize_ipv4_cidr(value: &str) -> Result<(String, String, IPNet)> {
-    normalize_managed_network_ipv4_cidr(value)
+/// Go `NormalizeIPv4CIDR`: the server address with its prefix, the server
+/// address and the subnet (network address and prefix).
+pub fn normalize_ipv4_cidr(value: &str) -> Result<(String, String, IpNet)> {
+    let (cidr, server_ip, subnet) = normalize_managed_network_ipv4_cidr(value)?;
+    Ok((cidr, server_ip.to_string(), subnet.ipnet()))
 }
 
-/// Go `NormalizeIPv4Gateway`.
+/// Go `NormalizeIPv4Gateway`: empty means `server_ip`, anything else must be
+/// that address.
 pub fn normalize_ipv4_gateway(value: &str, server_ip: &str) -> Result<String> {
-    normalize_managed_network_ipv4_gateway(value, server_ip)
+    let server_ip = server_ip.trim();
+    if server_ip.is_empty() {
+        return Err(anyhow!("gateway is unavailable"));
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(server_ip.to_string());
+    }
+    let normalized = normalize_managed_network_ipv4_literal(value).map_err(|err| anyhow!("ipv4_gateway {err:#}"))?.to_string();
+    if normalized != server_ip {
+        return Err(anyhow!("ipv4_gateway must match the host address in ipv4_cidr"));
+    }
+    Ok(normalized)
 }
 
 /// Go `NormalizeIPv4Literal`.
 pub fn normalize_ipv4_literal(value: &str) -> Result<String> {
-    normalize_managed_network_ipv4_literal(value)
+    normalize_managed_network_ipv4_literal(value).map(|ip| ip.to_string())
 }
 
-/// Go `IsReservedIPv4Host`.
-pub fn is_reserved_ipv4_host(ip: &IP, network: &IP, mask: &IPMask) -> bool {
-    is_managed_network_ipv4_reserved_host(ip, network, mask)
+/// Go `IsReservedIPv4Host(ip, subnet.IP, subnet.Mask)`: whether `ip` is the
+/// network or broadcast address of the IPv4 `subnet` (anything that is not
+/// IPv4 counts as reserved).
+pub fn is_reserved_ipv4_host(ip: Option<&IpAddr>, subnet: &IpNet) -> bool {
+    let (Some(ip4), IpAddr::V4(network)) = (ip.and_then(goip::to4), subnet.ip) else {
+        return true;
+    };
+    Subnet { network: u32::from(network), prefix_len: subnet.prefix_len }.is_reserved_host(ip4)
 }
 
 fn error_status(detail: &str) -> RuntimeStatus {
-    RuntimeStatus { runtime_status: "error".to_string(), runtime_detail: gocompat::trim_space(detail).to_string(), dhcpv4_reply_count: 0 }
+    RuntimeStatus { runtime_status: "error".to_string(), runtime_detail: detail.trim().to_string(), dhcpv4_reply_count: 0 }
 }
 
 fn waiting_status(detail: &str) -> RuntimeStatus {
@@ -243,7 +225,7 @@ impl Runtime for IPv4Runtime {
         let mut networks = items.to_vec();
         networks.sort_by_key(|n| n.id);
         for item in networks {
-            let item = normalize_managed_network(item);
+            let item = normalize_managed_network(&item);
             if !item.enabled {
                 continue;
             }
@@ -285,7 +267,7 @@ impl Runtime for IPv4Runtime {
             desired_dhcpv4.insert(plan.bridge.clone(), plan.dhcpv4.clone());
             if plan.needs_forwarding {
                 desired_forwarding.insert(plan.bridge.clone());
-                let uplink = gocompat::trim_space(&plan.uplink_interface);
+                let uplink = plan.uplink_interface.trim();
                 if !uplink.is_empty() {
                     desired_forwarding.insert(uplink.to_string());
                 }
@@ -310,7 +292,7 @@ impl Runtime for IPv4Runtime {
                 let msg = format!("enable ipv4 forwarding: {err:#}");
                 errs.push(msg.clone());
                 // Go markAllPlanErrors: every status not already an error.
-                let detail = gocompat::trim_space(&msg).to_string();
+                let detail = msg.trim().to_string();
                 if !detail.is_empty() {
                     let ids: Vec<i64> = desired_status.iter().filter(|(_, s)| s.runtime_status != "error").map(|(id, _)| *id).collect();
                     for id in ids {
@@ -323,7 +305,7 @@ impl Runtime for IPv4Runtime {
                     let msg = format!("enable ipv4 forwarding on {name}: {err:#}");
                     errs.push(msg.clone());
                     for plan in plans_by_bridge.values() {
-                        if &plan.bridge == name || gocompat::trim_space(&plan.uplink_interface) == name {
+                        if &plan.bridge == name || plan.uplink_interface.trim() == name {
                             mark_plan_error(&mut desired_status, plan.id, &msg);
                         }
                     }
@@ -471,12 +453,12 @@ fn build_managed_network_dhcpv4_reservations(items: &[ManagedNetworkReservation]
     let mut out: Vec<DHCPv4Reservation> = items
         .iter()
         .filter_map(|item| {
-            let mac_address = gocompat::trim_space(&item.mac_address);
-            let ipv4_address = gocompat::trim_space(&item.ipv4_address);
+            let mac_address = item.mac_address.trim();
+            let ipv4_address = item.ipv4_address.trim();
             if mac_address.is_empty() || ipv4_address.is_empty() {
                 return None;
             }
-            Some(DHCPv4Reservation { mac_address: mac_address.to_string(), ipv4_address: ipv4_address.to_string(), remark: gocompat::trim_space(&item.remark).to_string() })
+            Some(DHCPv4Reservation { mac_address: mac_address.to_string(), ipv4_address: ipv4_address.to_string(), remark: item.remark.trim().to_string() })
         })
         .collect();
     out.sort_by(|a, b| a.ipv4_address.cmp(&b.ipv4_address).then_with(|| a.mac_address.cmp(&b.mac_address)));
@@ -486,7 +468,7 @@ fn build_managed_network_dhcpv4_reservations(items: &[ManagedNetworkReservation]
 /// Go `normalizeManagedNetworkIPv4DNSServers`: split on `, ; \n \r \t` and
 /// space, IPv4 only, deduplicated, at most 8, sorted as strings.
 pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<Vec<String>> {
-    let value = gocompat::trim_space(value);
+    let value = value.trim();
     if value.is_empty() {
         return Ok(Vec::new());
     }
@@ -494,11 +476,11 @@ pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<
     let mut out: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
     for field in fields {
-        let field = gocompat::trim_space(field);
+        let field = field.trim();
         if field.is_empty() {
             continue;
         }
-        let normalized = normalize_managed_network_ipv4_literal(field).map_err(|err| anyhow!("ipv4_dns_servers {err:#}"))?;
+        let normalized = normalize_managed_network_ipv4_literal(field).map_err(|err| anyhow!("ipv4_dns_servers {err:#}"))?.to_string();
         if !seen.insert(normalized.clone()) {
             continue;
         }

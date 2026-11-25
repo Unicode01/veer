@@ -1,234 +1,219 @@
-//! Port of internal/managednet/runtime_linux.go (the host side of the IPv4
-//! runtime: sysctls, bridge, gateway address, DHCPv4 servers).
+//! Port of internal/managednet/runtime_linux.go: the host side of the IPv4
+//! runtime (forwarding sysctls, the bridge, the gateway address, the DHCPv4
+//! servers).
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use veer_gocompat::fmt::quote;
+use veer_gocompat::strings::equal_fold;
+use veer_netservice::DHCPv4Manager;
+use veer_sys::goip::{self, IpNet};
+use veer_sys::netlink::{self, Addr, Bridge, Link, LinkAttrs, LinkKind};
+use veer_sys::nlretry;
 
-use crate::gocompat::{self, filepath, IPNet};
-use crate::nl::{self, NlError};
+use crate::gostd::{filepath, path_error};
 use crate::runtime::{DHCPv4Config, DHCPv4RuntimeState, IPv4AddressSpec, InterfaceSpec, NetOps};
 use crate::types::{normalize_managed_network_bridge_mode, BRIDGE_MODE_CREATE, BRIDGE_MODE_EXISTING};
 
-/// The DHCPv4 servers the runtime drives (Go `*netservice.DHCPv4Manager`).
-// RIIR-NEEDS: veer_netservice::DHCPv4Manager; new_linux_net_ops should build
-// one itself (as Go NewLinuxNetOps does) once veer-netservice has it.
-pub trait DHCPv4Manager: Send + Sync {
-    fn ensure(&self, config: &DHCPv4Config) -> Result<()>;
-    fn delete(&self, bridge: &str) -> Result<()>;
-    fn snapshot(&self) -> HashMap<String, DHCPv4RuntimeState>;
-}
-
 struct LinuxNetOps {
-    dhcpv4: Option<Arc<dyn DHCPv4Manager>>,
+    dhcpv4: DHCPv4Manager,
 }
 
-/// Go `NewLinuxNetOps`.
-pub fn new_linux_net_ops(dhcpv4: Option<Arc<dyn DHCPv4Manager>>) -> Arc<dyn NetOps> {
-    Arc::new(LinuxNetOps { dhcpv4 })
+/// Go `NewLinuxNetOps`: the host operations with their own DHCPv4 manager.
+pub fn new_linux_net_ops() -> Arc<dyn NetOps> {
+    Arc::new(LinuxNetOps { dhcpv4: DHCPv4Manager::new() })
 }
 
 impl NetOps for LinuxNetOps {
     fn ensure_ipv4_forwarding_enabled(&self) -> Result<()> {
-        write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4", "ip_forward"]), "1\n")?;
-        write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4/conf/all", "forwarding"]), "1\n")?;
-        write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4/conf/default", "forwarding"]), "1\n")
+        write_linux_ipv4_sysctl("/proc/sys/net/ipv4/ip_forward", "1\n")?;
+        write_linux_ipv4_sysctl("/proc/sys/net/ipv4/conf/all/forwarding", "1\n")?;
+        write_linux_ipv4_sysctl("/proc/sys/net/ipv4/conf/default/forwarding", "1\n")
     }
 
+    /// Also enables forwarding on the interface's master, if it has one.
     fn ensure_ipv4_forwarding_enabled_on_interface(&self, interface_name: &str) -> Result<()> {
-        let interface_name = gocompat::trim_space(interface_name);
+        let interface_name = interface_name.trim();
         if interface_name.is_empty() {
             return Err(anyhow!("interface is required"));
         }
         write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4/conf", interface_name, "forwarding"]), "1\n")?;
-        let Ok(link) = nl::link_by_name(interface_name) else {
+        let Ok(link) = nlretry::link_by_name(interface_name) else {
             return Ok(());
         };
-        if link.master_index <= 0 {
+        if link.attrs.master_index <= 0 {
             return Ok(());
         }
-        let Ok(master) = nl::link_by_index(link.master_index) else {
-            return Ok(());
-        };
-        if gocompat::trim_space(&master.name).is_empty() {
-            return Ok(());
+        match netlink::link_by_index(link.attrs.master_index) {
+            Ok(master) if !master.attrs.name.trim().is_empty() => {
+                write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4/conf", &master.attrs.name, "forwarding"]), "1\n")
+            }
+            _ => Ok(()),
         }
-        write_linux_ipv4_sysctl(&filepath::join(&["/proc/sys/net/ipv4/conf", &master.name, "forwarding"]), "1\n")
     }
 
     fn ensure_managed_network_interface(&self, spec: &InterfaceSpec) -> Result<()> {
-        ensure_managed_network_interface_linux(&spec.name, &spec.mode, spec.bridge_mtu, spec.bridge_vlan_aware)
+        ensure_managed_network_interface_linux(spec)
     }
 
     fn ensure_managed_network_ipv4_address(&self, spec: &IPv4AddressSpec) -> Result<()> {
-        let (link, addr) = linux_managed_network_ipv4_address_from_spec(spec)?;
-        if linux_managed_network_has_ipv4_address(&link, &addr)? {
+        let (link, mut addr) = linux_managed_network_ipv4_address_from_spec(spec)?;
+        if linux_has_ipv4_address(&link, &addr)? {
             return Ok(());
         }
-        nl::addr_replace(&link, &addr)?;
-        Ok(())
+        netlink::addr_replace(Some(&link), &mut addr)
     }
 
+    /// A missing link or address counts as deleted.
     fn delete_managed_network_ipv4_address(&self, spec: &IPv4AddressSpec) -> Result<()> {
-        let (link, addr) = match linux_managed_network_ipv4_address_from_spec(spec) {
+        let (link, mut addr) = match linux_managed_network_ipv4_address_from_spec(spec) {
             Ok(v) => v,
-            Err(err) => {
-                if err.chain().any(|e| matches!(e.downcast_ref::<NlError>(), Some(NlError::LinkNotFound(_)))) {
-                    return Ok(());
-                }
-                return Err(err);
-            }
+            Err(err) if netlink::is_link_not_found(&err) => return Ok(()),
+            Err(err) => return Err(err),
         };
-        if let Err(err) = nl::addr_del(&link, &addr) {
-            let err = anyhow::Error::new(err);
-            if managed_network_ipv4_address_delete_error_is_absent(&err) {
-                return Ok(());
-            }
-            return Err(err);
+        match netlink::addr_del(Some(&link), &mut addr) {
+            Err(err) if managed_network_ipv4_address_delete_error_is_absent(&err) => Ok(()),
+            other => other,
         }
-        Ok(())
     }
 
     fn ensure_managed_network_dhcpv4(&self, config: &DHCPv4Config) -> Result<()> {
-        match &self.dhcpv4 {
-            Some(manager) => manager.ensure(config),
-            None => Ok(()),
-        }
+        self.dhcpv4.ensure(config)
     }
 
     fn delete_managed_network_dhcpv4(&self, bridge: &str) -> Result<()> {
-        match &self.dhcpv4 {
-            Some(manager) => manager.delete(bridge),
-            None => Ok(()),
-        }
+        self.dhcpv4.delete(bridge)
     }
 
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, DHCPv4RuntimeState> {
-        match &self.dhcpv4 {
-            Some(manager) => manager.snapshot(),
-            None => HashMap::new(),
-        }
+        self.dhcpv4.snapshot()
     }
 }
 
 /// Go `managedNetworkIPv4AddressDeleteErrorIsAbsent`: ESRCH, ENOENT, ENODEV
-/// or EADDRNOTAVAIL anywhere in the chain.
+/// or EADDRNOTAVAIL.
 pub(crate) fn managed_network_ipv4_address_delete_error_is_absent(err: &anyhow::Error) -> bool {
-    const ABSENT: [i32; 4] = [nl::ESRCH, nl::ENOENT, nl::ENODEV, nl::EADDRNOTAVAIL];
-    err.chain().any(|e| {
-        if let Some(NlError::Errno(code)) = e.downcast_ref::<NlError>() {
-            return ABSENT.contains(code);
-        }
-        if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            return io.raw_os_error().is_some_and(|code| ABSENT.contains(&code));
-        }
-        false
-    })
+    [libc_errno::ESRCH, libc_errno::ENOENT, libc_errno::ENODEV, libc_errno::EADDRNOTAVAIL].iter().any(|code| netlink::errno_is(err, *code))
 }
 
-/// Go `ensureManagedNetworkInterface` / `linuxNetOps.EnsureManagedNetworkInterface`
-/// (the same code in Go): creates a missing bridge in create mode, fixes
-/// MTU and VLAN filtering of a created bridge, sets the link up. Bridges are
-/// never deleted.
-pub(crate) fn ensure_managed_network_interface_linux(name: &str, mode: &str, bridge_mtu: i64, bridge_vlan_aware: bool) -> Result<()> {
-    let interface_name = gocompat::trim_space(name);
-    let mode = normalize_managed_network_bridge_mode(mode);
+mod libc_errno {
+    pub const ENOENT: i32 = 2;
+    pub const ESRCH: i32 = 3;
+    pub const ENODEV: i32 = 19;
+    pub const EADDRNOTAVAIL: i32 = 99;
+}
+
+/// Go `ensureManagedNetworkInterface` (repair) and
+/// `linuxNetOps.EnsureManagedNetworkInterface`: creates a missing bridge in
+/// create mode, fixes the MTU and VLAN filtering of a created bridge and
+/// sets the link up. Bridges are never deleted.
+pub(crate) fn ensure_managed_network_interface_linux(spec: &InterfaceSpec) -> Result<()> {
+    let interface_name = spec.name.trim();
+    let mode = normalize_managed_network_bridge_mode(&spec.mode);
     if interface_name.is_empty() {
         return Err(anyhow!("interface is required"));
     }
 
-    let link = match nl::link_by_name(interface_name) {
+    let link = match nlretry::link_by_name(interface_name) {
         Ok(link) => link,
-        Err(NlError::LinkNotFound(_)) => {
+        Err(err) if netlink::is_link_not_found(&err) => {
             if mode == BRIDGE_MODE_EXISTING {
-                return Err(anyhow!("interface {} does not exist", gocompat::quote(interface_name)));
+                return Err(anyhow!("interface {} does not exist", quote(interface_name)));
             }
-            nl::link_add_bridge(interface_name, bridge_mtu, bridge_vlan_aware)?;
-            nl::link_by_name(interface_name)?
+            // A literal LinkAttrs, as in Go: TxQLen 0 is sent.
+            let attrs = LinkAttrs { name: interface_name.to_string(), mtu: spec.bridge_mtu.max(0) as i32, ..Default::default() };
+            let mut bridge = Link::new(attrs, LinkKind::Bridge(Bridge { vlan_filtering: Some(spec.bridge_vlan_aware), ..Default::default() }));
+            netlink::link_add(&mut bridge)?;
+            nlretry::link_by_name(interface_name)?
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
-    if link.index <= 0 {
-        return Err(anyhow!("interface {} is unavailable", gocompat::quote(interface_name)));
+    if link.attrs.index <= 0 {
+        return Err(anyhow!("interface {} is unavailable", quote(interface_name)));
     }
-    if mode == BRIDGE_MODE_CREATE && !gocompat::equal_fold(gocompat::trim_space(link.link_type()), "bridge") {
-        return Err(anyhow!("interface {} already exists and is not a bridge", gocompat::quote(interface_name)));
+    if mode == BRIDGE_MODE_CREATE && !equal_fold(&link.link_type(), "bridge") {
+        return Err(anyhow!("interface {} already exists and is not a bridge", quote(interface_name)));
     }
     if mode == BRIDGE_MODE_CREATE {
-        if bridge_mtu > 0 && link.mtu as i64 != bridge_mtu {
-            nl::link_set_mtu(&link, bridge_mtu)?;
+        if spec.bridge_mtu > 0 && link.attrs.mtu as i64 != spec.bridge_mtu {
+            netlink::link_set_mtu(&link, spec.bridge_mtu as i32)?;
         }
-        if link.kind == "bridge" {
-            let current = link.bridge.as_ref().and_then(|b| b.vlan_filtering);
-            if current != Some(bridge_vlan_aware) {
-                // Go passes the link it read before the MTU change, so the
-                // library re-sends the old MTU here.
-                nl::bridge_set_vlan_filtering(&link, bridge_vlan_aware)?;
+        if let LinkKind::Bridge(bridge) = &link.kind {
+            if bridge.vlan_filtering != Some(spec.bridge_vlan_aware) {
+                set_bridge_vlan_filtering(&link, spec.bridge_vlan_aware)?;
             }
         }
     }
-    if link.raw_flags & nl::IFF_UP == 0 {
-        nl::link_set_up(&link)?;
+    if link.attrs.raw_flags & netlink::link::IFF_UP == 0 {
+        netlink::link_set_up(&link)?;
     }
     Ok(())
 }
 
-/// Go `linuxManagedNetworkIPv4AddressFromSpec`.
-fn linux_managed_network_ipv4_address_from_spec(spec: &IPv4AddressSpec) -> Result<(nl::Link, IPNet)> {
-    let iface_name = gocompat::trim_space(&spec.interface_name);
+/// Turns VLAN filtering of an existing bridge on or off.
+///
+/// Go deviation: Go's `netlink.BridgeSetVlanFiltering` re-sends the whole
+/// link as read before (stale MTU, the MAC, and `IFLA_XDP` with fd 0, which
+/// the kernel rejects with EINVAL after applying the rest). This sends only
+/// the bridge kind and the one setting.
+fn set_bridge_vlan_filtering(link: &Link, on: bool) -> Result<()> {
+    let attrs = LinkAttrs { index: link.attrs.index, name: link.attrs.name.clone(), ..LinkAttrs::new() };
+    let mut minimal = Link::new(attrs, LinkKind::Bridge(Bridge { vlan_filtering: Some(on), ..Default::default() }));
+    netlink::link_modify(&mut minimal)
+}
+
+/// Go `linuxManagedNetworkIPv4AddressFromSpec`: the link and the address
+/// (host address with the CIDR's prefix).
+fn linux_managed_network_ipv4_address_from_spec(spec: &IPv4AddressSpec) -> Result<(Link, Addr)> {
+    let iface_name = spec.interface_name.trim();
     if iface_name.is_empty() {
         return Err(anyhow!("interface is required"));
     }
-    let link = nl::link_by_name(iface_name)?;
-    if link.index <= 0 {
-        return Err(anyhow!("interface {} is unavailable", gocompat::quote(iface_name)));
+    let link = nlretry::link_by_name(iface_name)?;
+    if link.attrs.index <= 0 {
+        return Err(anyhow!("interface {} is unavailable", quote(iface_name)));
     }
-    ipv4_addr_from_cidr(&spec.cidr).map(|addr| (link, addr))
+    Ok((link, ipv4_addr_from_cidr(&spec.cidr)?))
 }
 
-/// `&netlink.Addr{IPNet: &net.IPNet{IP: ip.To4(), Mask: prefix.Mask}}` of a
-/// CIDR text, or `invalid ipv4 cidr "<text>"`.
-pub(crate) fn ipv4_addr_from_cidr(cidr: &str) -> Result<IPNet> {
-    let invalid = || anyhow!("invalid ipv4 cidr {}", gocompat::quote(cidr));
-    let (ip, prefix) = gocompat::parse_cidr(gocompat::trim_space(cidr)).ok_or_else(invalid)?;
-    let ip4 = ip.to4().ok_or_else(invalid)?;
-    Ok(IPNet { ip: ip4, mask: prefix.mask })
+/// The netlink address of an IPv4 CIDR text, or `invalid ipv4 cidr "<text>"`.
+pub(crate) fn ipv4_addr_from_cidr(cidr: &str) -> Result<Addr> {
+    let invalid = || anyhow!("invalid ipv4 cidr {}", quote(cidr));
+    let (ip, prefix) = goip::parse_cidr(cidr.trim()).map_err(|_| invalid())?;
+    let ip4 = goip::to4(&ip).ok_or_else(invalid)?;
+    // An IPv4-mapped IPv6 CIDR keeps its 128-bit mask in Go; the host
+    // address is IPv4 either way.
+    let prefix_len = match prefix.ip {
+        IpAddr::V4(_) => prefix.prefix_len,
+        IpAddr::V6(_) => return Err(invalid()),
+    };
+    Ok(Addr { ipnet: Some(IpNet::new(IpAddr::V4(ip4), prefix_len)), ..Default::default() })
 }
 
-/// Go `linuxManagedNetworkHasIPv4Address`: compares `ip/prefix` texts.
-pub(crate) fn linux_managed_network_has_ipv4_address(link: &nl::Link, want: &IPNet) -> Result<bool> {
-    if link.index <= 0 {
+/// Go `linuxManagedNetworkHasIPv4Address`: whether the link has the
+/// address with the same prefix length.
+pub(crate) fn linux_has_ipv4_address(link: &Link, want: &Addr) -> Result<bool> {
+    if link.attrs.index <= 0 {
         return Err(anyhow!("interface is unavailable"));
     }
-    let Some(want_ip4) = want.ip.to4() else {
+    let Some(want) = want.ipnet.filter(|n| goip::to4(&n.ip).is_some()) else {
         return Err(anyhow!("ipv4 address is required"));
     };
-    let want_cidr = IPNet { ip: want_ip4, mask: want.mask.clone() }.go_string();
-    let addrs = nl::addr_list(link, nl::AF_INET)?;
-    for addr in addrs {
-        let Some(ipnet) = addr.ipnet else {
-            continue;
-        };
-        let Some(ip4) = ipnet.ip.to4() else {
-            continue;
-        };
-        if (IPNet { ip: ip4, mask: ipnet.mask }).go_string() == want_cidr {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let want_text = want.to_string();
+    let addrs = nlretry::addr_list(Some(link), netlink::FAMILY_V4)?;
+    Ok(addrs.iter().filter_map(|addr| addr.ipnet).filter(|n| goip::to4(&n.ip).is_some()).any(|n| n.to_string() == want_text))
 }
 
-/// Go `writeLinuxIPv4Sysctl`: writes `value` unless the trimmed current
-/// value already equals the trimmed new one. Never reverted.
+/// Go `writeLinuxIPv4Sysctl`: writes `value` unless the current value
+/// already is it (compared trimmed). Never reverted.
 pub(crate) fn write_linux_ipv4_sysctl(path: &str, value: &str) -> Result<()> {
-    if let Ok(current) = std::fs::read(path) {
-        if gocompat::trim_space(&String::from_utf8_lossy(&current)) == gocompat::trim_space(value) {
-            return Ok(());
-        }
+    if std::fs::read_to_string(path).is_ok_and(|current| current.trim() == value.trim()) {
+        return Ok(());
     }
     go_write_file(path, value.as_bytes(), 0o644)
 }
@@ -241,10 +226,8 @@ pub(crate) fn go_write_file(path: &str, data: &[u8], mode: u32) -> Result<()> {
         .truncate(true)
         .mode(mode)
         .open(path)
-        .map_err(|err| anyhow!("{}", gocompat::path_error("open", path, &err)))?;
-    let write_result = file.write_all(data).map_err(|err| anyhow!("{}", gocompat::path_error("write", path, &err)));
-    drop(file);
-    write_result
+        .map_err(|err| anyhow!("{}", path_error("open", path, &err)))?;
+    file.write_all(data).map_err(|err| anyhow!("{}", path_error("write", path, &err)))
 }
 
 #[cfg(test)]
@@ -253,10 +236,18 @@ mod tests {
 
     #[test]
     fn managed_network_ipv4_address_delete_absent_errors() {
-        for code in [nl::ESRCH, nl::ENOENT, nl::ENODEV, nl::EADDRNOTAVAIL] {
-            let err = anyhow::Error::new(NlError::Errno(code)).context("wrapped");
-            assert!(managed_network_ipv4_address_delete_error_is_absent(&err), "managedNetworkIPv4AddressDeleteErrorIsAbsent({code}) = false");
+        for code in [libc_errno::ESRCH, libc_errno::ENOENT, libc_errno::ENODEV, libc_errno::EADDRNOTAVAIL] {
+            let err = anyhow::Error::new(netlink::Errno(code)).context("wrapped");
+            assert!(managed_network_ipv4_address_delete_error_is_absent(&err), "{code}");
         }
-        assert!(!managed_network_ipv4_address_delete_error_is_absent(&anyhow!("permission denied")), "arbitrary address delete error was treated as absent");
+        assert!(!managed_network_ipv4_address_delete_error_is_absent(&anyhow!("permission denied")));
+        assert!(!managed_network_ipv4_address_delete_error_is_absent(&anyhow::Error::new(netlink::Errno(1))));
+    }
+
+    #[test]
+    fn ipv4_addr_from_cidr_keeps_host_address() {
+        let addr = ipv4_addr_from_cidr(" 192.0.2.7/24 ").unwrap();
+        assert_eq!(addr.ipnet.unwrap().to_string(), "192.0.2.7/24");
+        assert_eq!(format!("{:#}", ipv4_addr_from_cidr("2001:db8::1/64").unwrap_err()), "invalid ipv4 cidr \"2001:db8::1/64\"");
     }
 }

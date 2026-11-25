@@ -2,33 +2,34 @@
 
 use std::collections::HashMap;
 
-use crate::gocompat;
-use crate::helpers::normalize_managed_network_reservation_mac_address;
+use veer_gocompat::strings::{equal_fold, to_lower};
+
+use crate::helpers::{normalize_managed_network_reservation_mac_address, split2};
 use crate::repair::parse_pve_bridge_from_config_value;
 use crate::types::{DiscoveredMAC, PVEGuestNIC};
 
 /// Go `ParsePVEGuestNICs`: every `net<slot>: ...` line of a guest config.
 /// Comments after `#` are dropped; snapshot sections are not told apart.
 pub fn parse_pve_guest_nics(vmid: &str, content: &str) -> Vec<PVEGuestNIC> {
-    let vmid = gocompat::trim_space(vmid);
+    let vmid = vmid.trim();
     if vmid.is_empty() {
         return Vec::new();
     }
     let guest_name = parse_pve_guest_name(content);
     let mut out = Vec::new();
     for raw_line in content.split('\n') {
-        let line = gocompat::trim_space(gocompat::split2(raw_line, "#").0);
+        let line = split2(raw_line, "#").0.trim();
         if line.is_empty() {
             continue;
         }
-        let (key_text, Some(value)) = gocompat::split2(line, ":") else {
+        let (key_text, Some(value)) = split2(line, ":") else {
             continue;
         };
-        let key = gocompat::to_lower(gocompat::trim_space(key_text));
+        let key = to_lower(key_text.trim());
         if !key.starts_with("net") {
             continue;
         }
-        let slot = gocompat::trim_space(&key["net".len()..]).to_string();
+        let slot = key["net".len()..].trim().to_string();
         if slot.is_empty() {
             continue;
         }
@@ -58,18 +59,18 @@ pub(crate) fn sort_pve_guest_nics(out: &mut [PVEGuestNIC]) {
 fn parse_pve_guest_name(content: &str) -> String {
     let mut hostname = String::new();
     for raw_line in content.split('\n') {
-        let line = gocompat::trim_space(gocompat::split2(raw_line, "#").0);
+        let line = split2(raw_line, "#").0.trim();
         if line.is_empty() {
             continue;
         }
-        let (key, Some(value)) = gocompat::split2(line, ":") else {
+        let (key, Some(value)) = split2(line, ":") else {
             continue;
         };
-        match gocompat::to_lower(gocompat::trim_space(key)).as_str() {
-            "name" => return gocompat::trim_space(value).to_string(),
+        match to_lower(key.trim()).as_str() {
+            "name" => return value.trim().to_string(),
             "hostname" => {
                 if hostname.is_empty() {
-                    hostname = gocompat::trim_space(value).to_string();
+                    hostname = value.trim().to_string();
                 }
             }
             _ => {}
@@ -80,11 +81,11 @@ fn parse_pve_guest_name(content: &str) -> String {
 
 fn parse_pve_network_mac_address(value: &str) -> String {
     for token in value.split(',') {
-        let part = gocompat::trim_space(token);
+        let part = token.trim();
         if part.is_empty() {
             continue;
         }
-        let (_, Some(kv_value)) = gocompat::split2(part, "=") else {
+        let (_, Some(kv_value)) = split2(part, "=") else {
             continue;
         };
         if let Ok(mac_address) = normalize_managed_network_reservation_mac_address(kv_value) {
@@ -95,8 +96,8 @@ fn parse_pve_network_mac_address(value: &str) -> String {
 }
 
 fn pve_guest_nic_lookup_key(vmid: &str, slot: &str) -> String {
-    let vmid = gocompat::trim_space(vmid);
-    let slot = gocompat::trim_space(slot);
+    let vmid = vmid.trim();
+    let slot = slot.trim();
     if vmid.is_empty() || slot.is_empty() {
         return String::new();
     }
@@ -132,8 +133,8 @@ pub fn enrich_discovered_macs_with_pve_guest_nics(items: &[DiscoveredMAC], nics:
         let Some(nic) = index.get(&pve_guest_nic_lookup_key(&vmid, &slot)) else {
             continue;
         };
-        let mac_address = gocompat::to_lower(gocompat::trim_space(&item.mac_address));
-        if !nic.mac_address.is_empty() && !mac_address.is_empty() && !gocompat::equal_fold(&nic.mac_address, &mac_address) {
+        let mac_address = to_lower(item.mac_address.trim());
+        if !nic.mac_address.is_empty() && !mac_address.is_empty() && !equal_fold(&nic.mac_address, &mac_address) {
             continue;
         }
         item.pve_vmid = nic.vmid.clone();
@@ -146,7 +147,7 @@ pub fn enrich_discovered_macs_with_pve_guest_nics(items: &[DiscoveredMAC], nics:
 /// Go `parseProxmoxGuestPort`: (vmid, slot) of `tap<vmid>i<slot>`,
 /// `veth<vmid>i<slot>`, `fwpr<vmid>p<slot>` or `fwln<vmid>i<slot>`.
 pub(crate) fn parse_proxmox_guest_port(name: &str) -> Option<(String, String)> {
-    let name = gocompat::trim_space(name);
+    let name = name.trim();
     if name.is_empty() {
         return None;
     }

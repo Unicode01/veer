@@ -1,0 +1,741 @@
+//go:build linux
+
+// RIIR fixture generator for crates/veer-managednet: writes what the Go
+// managednet package returns for a table of inputs, which the Rust tests
+// (src/go_fixture_tests.rs) compare byte for byte.
+//
+// Copy into a scratch `git archive riir-go-baseline` checkout as
+// internal/managednet/zz_fixture_gen_linux_test.go, then:
+//
+//	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o managednet.test ./internal/managednet
+//	MANAGEDNET_FIXTURE_DIR=/dir ./managednet.test -test.run '^TestGenerateRustFixtures$'   # on Linux
+//
+// and copy /dir/*.json to crates/veer-managednet/tests/fixtures/.
+package managednet
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Unicode01/veer/internal/netutil"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+func fxErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func fxIPNet(n *net.IPNet) string {
+	if n == nil {
+		return ""
+	}
+	return n.String()
+}
+
+func fxWrite(t *testing.T, dir, name string, v any) {
+	t.Helper()
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fxParsePrefix(text string) *net.IPNet {
+	if _, p, err := netutil.NormalizeIPv6Prefix(text); err == nil {
+		return p
+	}
+	_, p, err := net.ParseCIDR(text)
+	if err != nil {
+		panic(text)
+	}
+	return p
+}
+
+func fxHash(networkID int64, key string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strconv.FormatInt(networkID, 10)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(key)))
+	return h.Sum64()
+}
+
+type fxAlloc struct {
+	Mode   string   `json:"mode,omitempty"`
+	Parent string   `json:"parent"`
+	Seed   string   `json:"seed"`
+	Used   []string `json:"used,omitempty"`
+	Text   string   `json:"text"`
+	Prefix string   `json:"prefix"`
+	Err    string   `json:"err"`
+}
+
+type fxOverlap struct {
+	Mode   string   `json:"mode"`
+	Used   []string `json:"used"`
+	Prefix string   `json:"prefix"`
+	Want   bool     `json:"want"`
+}
+
+type fxManagedSeed struct {
+	NetworkID int64  `json:"network_id"`
+	Child     string `json:"child"`
+	Seed      string `json:"seed"`
+}
+
+func genIPv6(t *testing.T, dir string) {
+	parents := []string{
+		"::/0", "2001:db8::/1", "2000::/3", "2001:db8::/32", "2001:db8:1::/48", "2001:db8:1:200::/56",
+		"2001:db8:1:2f0::/60", "2001:db8:1:2::/63", "2001:db8:1:2::/64", "2001:db8:1:2:8000::/65",
+		"2001:db8:1:2:3:4::/80", "2001:db8:1:2:3:4:5:0/96", "2001:db8:1:2:3:4:5:6/100", "2001:db8:1:2:3:4:5:600/120",
+		"2001:db8:1:2:3:4:5:610/124", "2001:db8:1:2:3:4:5:614/126", "2001:db8:1:2:3:4:5:616/127",
+		"2001:db8:1:2:3:4:5:617/128", "2001:db8:100:200::/80", "fd00::/8", "fd12:3456:789a::/49",
+		"192.0.2.0/24",
+	}
+	seeds := []uint64{0, 1, 2, 3, 0xff, 0xffff, 0x10000, 0xffffffff, 0x8000000000000000, 0xffffffffffffffff,
+		0x1122334455667788, 0x0000ffff00000000, 0x0000ffff0a000001, 0xfedcba9876543210}
+	for id := int64(-1); id <= 1; id++ {
+		for _, child := range []string{"tap100i0", " fwpr102p1 ", ""} {
+			seeds = append(seeds, fxHash(id, child), fxHash(id, "ipv6:"+child))
+		}
+	}
+	var single, delegated []fxAlloc
+	for _, parent := range parents {
+		p := fxParsePrefix(parent)
+		for _, seed := range seeds {
+			text, prefix, err := AllocateSingleIPv6(p, seed)
+			single = append(single, fxAlloc{Parent: parent, Seed: strconv.FormatUint(seed, 10), Text: text, Prefix: fxIPNet(prefix), Err: fxErr(err)})
+			text, prefix, err = AllocateDelegatedIPv6Prefix(p, seed)
+			delegated = append(delegated, fxAlloc{Parent: parent, Seed: strconv.FormatUint(seed, 10), Text: text, Prefix: fxIPNet(prefix), Err: fxErr(err)})
+		}
+	}
+
+	var allocs []fxAlloc
+	type usedCase struct {
+		mode   string
+		parent string
+		seed   uint64
+		used   []string
+	}
+	cases := []usedCase{
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 5, nil},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 5, []string{"2001:db8:1:2::5/128", "2001:db8:1:2::6/128"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 5, []string{"2001:db8:1:2::/125"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 0, []string{"2001:db8:1:2::1/128"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/126", 1, []string{"2001:db8:1:2::1/128", "2001:db8:1:2::2/128", "2001:db8:1:2::3/128"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/127", 0, []string{"2001:db8:1:2::1/128"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 0xffffffffffffffff, []string{"2001:db8:1:2:ffff:ffff:ffff:ffff/128"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 7, []string{"2001:db8::/32", "192.0.2.0/24"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/64", 7, []string{"10.0.0.7/32"}},
+		{IPv6AssignmentModeSingle128, "2001:db8:1:2::/120", 0x10, []string{"2001:db8:1:2::10/124"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/48", 9, nil},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/48", 9, []string{"2001:db8:1:9::/64", "2001:db8:1:a::/64"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/48", 9, []string{"2001:db8:1:8::/62"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/48", 9, []string{"2001:db8:1:9::1/128", "2001:db8:1:a:8000::/65"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/62", 1, []string{"2001:db8:1:1::/64", "2001:db8:1:2::/64", "2001:db8:1:3::/64", "2001:db8:1::/64"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/63", 0xffffffffffffffff, []string{"2001:db8:1:1::/64"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/56", 3, []string{"2001:db8:1::/48"}},
+		{IPv6AssignmentModePrefix64, "2001:db8:1::/64", 3, nil},
+		{"bogus", "2001:db8:1::/48", 3, nil},
+		{IPv6AssignmentModeSingle128, "2001:db8:1::/128", 3, nil},
+	}
+	for id := int64(1); id <= 4; id++ {
+		for _, child := range []string{"tap100i0", "tap100i1", "veth200i0"} {
+			cases = append(cases, usedCase{IPv6AssignmentModeSingle128, "2001:db8:5:6::/64", fxHash(id, child), nil})
+			cases = append(cases, usedCase{IPv6AssignmentModePrefix64, "2001:db8:5::/48", fxHash(id, child), nil})
+			cases = append(cases, usedCase{IPv6AssignmentModePrefix64, "2001:db8:5:f00::/56", fxHash(id, child), []string{"2001:db8:5:f00::/57"}})
+		}
+	}
+	for _, c := range cases {
+		used := make([]*net.IPNet, 0, len(c.used))
+		for _, u := range c.used {
+			used = append(used, fxParsePrefix(u))
+		}
+		text, prefix, err := AllocateIPv6Prefix(c.mode, fxParsePrefix(c.parent), c.seed, used, nil)
+		allocs = append(allocs, fxAlloc{Mode: c.mode, Parent: c.parent, Seed: strconv.FormatUint(c.seed, 10), Used: c.used, Text: text, Prefix: fxIPNet(prefix), Err: fxErr(err)})
+	}
+
+	var overlaps []fxOverlap
+	usedSets := [][]string{
+		{"2001:db8:100::/56", "2001:db8:100:1::/64", "2001:db8:100:2::1/128", "10.0.0.0/8"},
+		{"2001:db8::/32"},
+		{"2001:db8:1:2::5/128", "2001:db8:1:2::/120", "2001:db8:1:3::/64"},
+	}
+	probes := []string{"2001:db8:100:1::/64", "2001:db8:100:2::/64", "2001:db8:101:1::/64", "2001:db8:100:2::1/128", "2001:db8:100:2::2/128",
+		"2001:db8:1:2::5/128", "2001:db8:1:2::6/128", "2001:db8:1:2::100/128", "2001:db8:1:3::9/128", "2001:db8:1:2::/64", "2001:db8:1::/48", "2001:db9::/32", "10.1.0.0/16"}
+	for _, mode := range []string{IPv6AssignmentModeSingle128, IPv6AssignmentModePrefix64, "other"} {
+		for _, set := range usedSets {
+			used := make([]*net.IPNet, 0, len(set))
+			for _, u := range set {
+				used = append(used, fxParsePrefix(u))
+			}
+			index := NewIPv6PrefixIndex(mode, used)
+			for _, probe := range probes {
+				overlaps = append(overlaps, fxOverlap{Mode: mode, Used: set, Prefix: probe, Want: index.Overlaps(fxParsePrefix(probe), used)})
+			}
+		}
+	}
+
+	var managed []fxManagedSeed
+	for id := int64(-2); id <= 300; id += 37 {
+		for _, child := range []string{"tap100i0", "veth101i0", " fwpr102p1 ", "ipv6:tap100i0", "egress_nat:vmbr0"} {
+			managed = append(managed, fxManagedSeed{NetworkID: id, Child: child, Seed: strconv.FormatUint(fxHash(id, child), 10)})
+		}
+	}
+
+	fxWrite(t, dir, "ipv6_allocator.json", map[string]any{
+		"single": single, "delegated": delegated, "allocate": allocs, "overlaps": overlaps, "managed_seed": managed,
+	})
+}
+
+type fxPlanOut struct {
+	ID                    int64
+	Name                  string
+	BridgeMode            string
+	Bridge                string
+	UplinkInterface       string
+	AddressSpec           IPv4AddressSpec
+	DHCPv4                DHCPv4Config
+	NeedsForwarding       bool
+	SkipAddressManagement bool
+}
+
+type fxPlanCase struct {
+	Network      ManagedNetwork
+	Reservations []ManagedNetworkReservation
+	Plan         *fxPlanOut
+	Err          string
+}
+
+func genIPv4(t *testing.T, dir string) {
+	base := ManagedNetwork{ID: 1, Name: " lab ", Bridge: " vmbr0 ", IPv4Enabled: true, Enabled: true}
+	type mod func(*ManagedNetwork)
+	nets := []ManagedNetwork{}
+	add := func(m mod) {
+		n := base
+		m(&n)
+		nets = append(nets, n)
+	}
+	for _, cidr := range []string{"192.0.2.1/24", "192.0.2.77/24", "192.0.2.254/24", "192.0.2.0/24", "192.0.2.255/24", "10.0.0.1/8", "10.1.2.3/30",
+		"10.1.2.1/30", "10.1.2.2/30", "10.1.2.0/31", "10.1.2.1/31", "10.1.2.1/32", "10.1.2.1/29", "10.1.2.6/29", "::ffff:192.0.2.1/120",
+		"2001:db8::1/64", "192.0.2.1", "192.0.2.1/33", "192.0.2.1/024", "", " 192.0.2.9/16 ", "0.0.0.1/0", "192.168.1.1/23", "172.16.0.1/12",
+		"01.2.3.4/24", "1.2.3.4/x"} {
+		c := cidr
+		add(func(n *ManagedNetwork) { n.IPv4CIDR = c })
+	}
+	for _, gw := range []string{"192.0.2.1", " 192.0.2.1 ", "192.0.2.2", "0.0.0.0", "bogus", "::ffff:192.0.2.1", "2001:db8::1"} {
+		g := gw
+		add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.IPv4Gateway = g })
+	}
+	pools := [][2]string{{"192.0.2.100", "192.0.2.120"}, {"192.0.2.120", "192.0.2.100"}, {"192.0.2.0", "192.0.2.10"}, {"192.0.2.2", "192.0.2.255"},
+		{"192.0.2.1", "192.0.2.10"}, {"192.0.2.2", ""}, {"", "192.0.2.50"}, {"192.0.3.1", "192.0.3.2"}, {"bogus", "192.0.2.3"}, {"192.0.2.3", "0.0.0.0"},
+		{"192.0.2.50", "192.0.2.50"}, {"10.0.0.2", "10.1.0.1"}, {"10.0.0.2", "10.1.0.2"}}
+	for _, p := range pools {
+		pp := p
+		add(func(n *ManagedNetwork) {
+			n.IPv4CIDR = "192.0.2.1/24"
+			if strings.HasPrefix(pp[0], "10.") {
+				n.IPv4CIDR = "10.0.0.1/8"
+			}
+			n.IPv4PoolStart, n.IPv4PoolEnd = pp[0], pp[1]
+		})
+	}
+	add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.77/24"; n.IPv4PoolStart = "192.0.2.10"; n.IPv4PoolEnd = "192.0.2.100" })
+	for _, dns := range []string{"1.1.1.1, 8.8.8.8", "8.8.8.8;1.1.1.1\n9.9.9.9\t1.1.1.1", "  ", "1.1.1.1,,", "1.1.1.1 2001:db8::1", "0.0.0.0",
+		"1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8", "1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8,1.1.1.9",
+		"1.1.1.1,1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8", "10.0.0.10 10.0.0.9 10.0.0.100", "::ffff:8.8.4.4"} {
+		d := dns
+		add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.IPv4DNSServers = d })
+	}
+	add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.Enabled = false })
+	add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.IPv4Enabled = false })
+	add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.Bridge = "  " })
+	add(func(n *ManagedNetwork) {
+		n.IPv4CIDR = "192.0.2.1/24"
+		n.BridgeMode = " Existing "
+		n.BridgeMTU = 9000
+		n.BridgeVLANAware = true
+		n.UplinkInterface = " eno1 "
+		n.SkipIPv4AddressManagement = true
+	})
+	add(func(n *ManagedNetwork) { n.IPv4CIDR = "192.0.2.1/24"; n.BridgeMode = "weird" })
+	reservations := []ManagedNetworkReservation{
+		{ID: 1, ManagedNetworkID: 1, MACAddress: " aa:bb:cc:dd:ee:ff ", IPv4Address: "192.0.2.10", Remark: " vm "},
+		{ID: 2, ManagedNetworkID: 1, MACAddress: "aa:bb:cc:dd:ee:01", IPv4Address: "192.0.2.9"},
+		{ID: 3, ManagedNetworkID: 1, MACAddress: "aa:bb:cc:dd:ee:00", IPv4Address: "192.0.2.10"},
+		{ID: 4, ManagedNetworkID: 1, MACAddress: "", IPv4Address: "192.0.2.11"},
+		{ID: 5, ManagedNetworkID: 1, MACAddress: "aa:bb:cc:dd:ee:02", IPv4Address: " "},
+	}
+	var plans []fxPlanCase
+	for i, n := range nets {
+		var res []ManagedNetworkReservation
+		if i%3 == 0 {
+			res = reservations
+		}
+		plan, err := BuildIPv4Plan(n, res)
+		c := fxPlanCase{Network: n, Reservations: res, Err: fxErr(err)}
+		if err == nil {
+			c.Plan = &fxPlanOut{ID: plan.ID, Name: plan.Name, BridgeMode: plan.BridgeMode, Bridge: plan.Bridge, UplinkInterface: plan.UplinkInterface,
+				AddressSpec: plan.AddressSpec, DHCPv4: plan.DHCPv4, NeedsForwarding: plan.NeedsForwarding, SkipAddressManagement: plan.SkipAddressManagement}
+		}
+		plans = append(plans, c)
+	}
+
+	type cidrOut struct {
+		Input, CIDR, ServerIP, Subnet, Err string
+	}
+	var cidrs []cidrOut
+	for _, n := range nets {
+		c, s, sub, err := NormalizeIPv4CIDR(n.IPv4CIDR)
+		cidrs = append(cidrs, cidrOut{n.IPv4CIDR, c, s, fxIPNet(sub), fxErr(err)})
+	}
+	type litOut struct{ Input, Out, Err string }
+	var lits []litOut
+	for _, v := range []string{"1.2.3.4", " 1.2.3.4 ", "0.0.0.0", "::", "::ffff:1.2.3.4", "2001:db8::1", "", "1.2.3", "255.255.255.255", "001.2.3.4"} {
+		o, err := NormalizeIPv4Literal(v)
+		lits = append(lits, litOut{v, o, fxErr(err)})
+	}
+	type reservedOut struct {
+		IP, Network string
+		Want        bool
+	}
+	var reserved []reservedOut
+	for _, sub := range []string{"192.0.2.0/24", "10.1.2.0/30", "10.1.2.0/31", "10.1.2.1/32", "0.0.0.0/0", "2001:db8::/64"} {
+		_, n, _ := net.ParseCIDR(sub)
+		for _, ip := range []string{"192.0.2.0", "192.0.2.255", "192.0.2.1", "10.1.2.0", "10.1.2.1", "10.1.2.3", "255.255.255.255", "0.0.0.0", "2001:db8::"} {
+			reserved = append(reserved, reservedOut{ip, sub, IsReservedIPv4Host(net.ParseIP(ip), n.IP, n.Mask)})
+		}
+	}
+	fxWrite(t, dir, "ipv4.json", map[string]any{"plans": plans, "cidrs": cidrs, "literals": lits, "reserved": reserved})
+}
+
+type fxBlockCase struct {
+	Name    string
+	MTU     int
+	VLAN    bool
+	HW      string
+	Block   string
+	Err     string
+	IsIssue bool
+}
+
+type fxAppendCase struct {
+	Content string
+	Name    string
+	Out     string
+	Existed bool
+	Err     string
+}
+
+func genPersist(t *testing.T, dir string) {
+	hws := []string{"02:aa:bb:cc:dd:ee", "BC:24:11:31:53:DB", "", "00:00:00:00:00:00", "00:00:00:00:00:01", "02:00:00:00:00:00:00:01", "00:00:00:00:00:00:00:01", "aa:bb:cc"}
+	var blocks []fxBlockCase
+	for _, name := range []string{"vmbr9", " vmbr9 ", "", "br\"x", "br-lan", "vmbré"} {
+		for _, hw := range hws {
+			for _, mtu := range []int{0, 1500, -1, 9000} {
+				for _, vlan := range []bool{false, true} {
+					var hwBytes net.HardwareAddr
+					if hw != "" {
+						if strings.Count(hw, ":") == 2 {
+							hwBytes = net.HardwareAddr{0xaa, 0xbb, 0xcc}
+						} else {
+							b, err := net.ParseMAC(hw)
+							if err != nil {
+								t.Fatal(err)
+							}
+							hwBytes = b
+						}
+					}
+					block, err := BuildPersistedBridgeBlock(PersistedBridgeSpec{Name: name, BridgeMTU: mtu, BridgeVLANAware: vlan, HardwareAddr: hwBytes})
+					_, isIssue := err.(PersistBridgeIssue)
+					blocks = append(blocks, fxBlockCase{Name: name, MTU: mtu, VLAN: vlan, HW: hwBytes.String(), Block: block, Err: fxErr(err), IsIssue: isIssue})
+				}
+			}
+		}
+	}
+	contents := []string{
+		"",
+		"\n\n",
+		"auto lo\niface lo inet loopback\n",
+		"auto lo\niface lo inet loopback",
+		"auto lo\niface lo inet loopback\n\n\n\n",
+		"auto lo\r\niface lo inet loopback\r\n",
+		"source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+		"# iface vmbr9 inet manual\n",
+		"iface vmbr9\n",
+		"   iface   vmbr9   inet   manual   \n",
+		"\tiface vmbr9 inet6 manual\r\n",
+		"iface vmbr99 inet manual\n",
+		"iface\tvmbr9\tinet\tmanual\n",
+		"allow-hotplug vmbr9\n",
+		"# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+		"auto lo\n \n",
+		"auto lo\n\n \n\n",
+	}
+	var appends []fxAppendCase
+	for _, content := range contents {
+		for _, name := range []string{"vmbr9", " vmbr9"} {
+			out, existed, err := AppendBridgeBlock(content, PersistedBridgeSpec{Name: name, BridgeMTU: 1500, HardwareAddr: net.HardwareAddr{2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}})
+			appends = append(appends, fxAppendCase{Content: content, Name: name, Out: out, Existed: existed, Err: fxErr(err)})
+		}
+		out, existed, err := AppendBridgeBlock(content, PersistedBridgeSpec{Name: "vmbr9"})
+		appends = append(appends, fxAppendCase{Content: content, Name: "vmbr9 (no mac)", Out: out, Existed: existed, Err: fxErr(err)})
+	}
+	type definesCase struct {
+		Content, Name string
+		Want          bool
+	}
+	var defines []definesCase
+	for _, content := range contents {
+		for _, name := range []string{"vmbr9", "lo", "", " vmbr9 ", "vmbr0"} {
+			defines = append(defines, definesCase{content, name, interfacesFileDefinesInterface(content, name)})
+		}
+	}
+	fxWrite(t, dir, "persist_bridge.json", map[string]any{"blocks": blocks, "appends": appends, "defines": defines})
+
+	// Directive paths over a real tree.
+	root := t.TempDir()
+	mk := func(rel, body string) {
+		p := filepath.Join(root, rel)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("net/interfaces", "")
+	mk("net/interfaces.d/10-a", "iface vmbr1 inet manual\n")
+	mk("net/interfaces.d/20-b.cfg", "auto x\n")
+	mk("net/interfaces.d/.hidden", "iface vmbr2 inet manual\n")
+	mk("net/interfaces.d/sub/deep", "x\n")
+	mk("net/extra-a.cfg", "")
+	mk("net/extra-b.cfg", "")
+	mk("net/extra-[x].cfg", "")
+	mk("other/z.cfg", "")
+	_ = os.Mkdir(filepath.Join(root, "net/dir.cfg"), 0o755)
+	_ = os.Symlink(filepath.Join(root, "other/z.cfg"), filepath.Join(root, "net/interfaces.d/30-link"))
+	_ = os.Symlink(filepath.Join(root, "net/interfaces.d/sub"), filepath.Join(root, "net/interfaces.d/40-dirlink"))
+	directives := []string{
+		"source extra-*.cfg\nsource-directory interfaces.d",
+		"source interfaces.d/*",
+		"source " + filepath.Join(root, "other") + "/*.cfg",
+		"source ../other/z.cfg extra-a.cfg\nsource extra-a.cfg",
+		"source *.cfg",
+		"source extra-\\[x\\].cfg extra-[ab].cfg extra-[^a].cfg extra-?.cfg",
+		"source [",
+		"source missing/*",
+		"source-directory ./interfaces.d ../net/interfaces.d missing",
+		"  # source extra-a.cfg\nsource\nsource-directory\n",
+		"source " + root + "//net/./extra-a.cfg",
+		"source " + root + "/net/interfaces.d",
+		"source interfaces.d/*/deep",
+	}
+	type dirCase struct {
+		Content string
+		Paths   []string
+	}
+	var dirs []dirCase
+	for _, d := range directives {
+		got := InterfacesDirectivePaths(filepath.Join(root, "net/interfaces"), d)
+		rel := make([]string, 0, len(got))
+		for _, p := range got {
+			rel = append(rel, strings.Replace(p, root, "$ROOT", 1))
+		}
+		dirs = append(dirs, dirCase{strings.ReplaceAll(d, root, "$ROOT"), rel})
+	}
+	tree := []string{}
+	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err == nil && p != root {
+			kind := "file"
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, _ := os.Readlink(p)
+				kind = "symlink:" + strings.Replace(target, root, "$ROOT", 1)
+			} else if info.IsDir() {
+				kind = "dir"
+			}
+			rel, _ := filepath.Rel(root, p)
+			tree = append(tree, rel+" "+kind)
+		}
+		return nil
+	})
+	fxWrite(t, dir, "directive_paths.json", map[string]any{"tree": tree, "base": "$ROOT/net/interfaces", "cases": dirs})
+}
+
+func genPVE(t *testing.T, dir string) {
+	configs := map[string]string{
+		"100": "\nname: web-100\nnet0: virtio=BC:24:11:31:53:DB,bridge=vmbr1,firewall=1\nnet1: virtio=BC:24:11:31:53:DC,bridge=vmbr2,tag=20\nnet2: virtio=BC:24:11:31:53:DD,bridge=none\n",
+		"101": "\nhostname: ct-101\nnet0: name=eth0,bridge=vmbr1,hwaddr=BC:24:11:31:53:DB,type=veth\n",
+		"102": "# comment\nname: a # trailing\nhostname: b\nNET10: e1000=bc-24-11-00-00-01,Bridge=VMBR3\nnet: virtio=02:00:00:00:00:01,bridge=x\nnetx: virtio=02:00:00:00:00:02,bridge=y\nscsi0: local:vm-102\nnet3: bridge= ,virtio=bc24.1100.0002\nnet4:bridge=vmbr4\n[snap1]\nname: old\nnet0: virtio=BC:24:11:31:53:EE,bridge=vmbr9\n",
+		"103": "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr1\r\nname: crlf\r\nnet1 : virtio=zz:24:11:31:53:DB,bridge=vmbr1\r\n",
+		" ":   "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr1\n",
+		"104": "hostname: h1\nhostname: h2\nnet0: link_down=1,bridge=vmbr1,macaddr=02:00:00:00:00:09,virtio=BC:24:11:31:53:DB\nnet0: virtio=BC:24:11:31:53:00,bridge=vmbr0\n",
+	}
+	type nicsCase struct {
+		VMID, Content string
+		NICs          []PVEGuestNIC
+		Bindings      []PVEBridgeBinding
+	}
+	var nics []nicsCase
+	keys := make([]string, 0, len(configs))
+	for k := range configs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		nics = append(nics, nicsCase{k, configs[k], ParsePVEGuestNICs(k, configs[k]), ParsePVEBridgeBindings(k, configs[k])})
+	}
+	type portCase struct {
+		Name, VMID, Slot string
+		OK               bool
+	}
+	var ports []portCase
+	for _, n := range []string{"tap100i0", "tap100i", "tapi0", "tap100p0", "veth101i2", "fwpr100p0", "fwpr100i0", "fwln100i0", "fwln100p0", " tap7i12 ", "tap1i2x", "eth0", "", "tap", "veth1i", "tap12345678901234567890i1"} {
+		v, s, ok := parseProxmoxGuestPort(n)
+		ports = append(ports, portCase{n, v, s, ok})
+	}
+	items := []DiscoveredMAC{
+		{ManagedNetworkID: 7, ChildInterface: "fwpr100p0", MACAddress: "bc:24:11:31:53:db"},
+		{ManagedNetworkID: 7, ChildInterface: "tap100i1", MACAddress: "BC:24:11:31:53:DC "},
+		{ManagedNetworkID: 7, ChildInterface: "tap100i2", MACAddress: "bc:24:11:31:53:ff"},
+		{ManagedNetworkID: 7, ChildInterface: "veth101i0", MACAddress: ""},
+		{ManagedNetworkID: 7, ChildInterface: "eth0", MACAddress: "bc:24:11:31:53:db"},
+		{ManagedNetworkID: 8, ChildInterface: "tap104i0", MACAddress: "02:00:00:00:00:01"},
+	}
+	all := []PVEGuestNIC{}
+	for _, k := range keys {
+		all = append(all, ParsePVEGuestNICs(k, configs[k])...)
+	}
+	all = append(all, PVEGuestNIC{VMID: "100", Slot: "2", GuestName: "g", ConfigKey: "net2", MACAddress: ""})
+	all = append(all, PVEGuestNIC{VMID: "104", Slot: "0", GuestName: "h", ConfigKey: "net0", MACAddress: "02:00:00:00:00:02"})
+	enriched := EnrichDiscoveredMACsWithPVEGuestNICs(items, all)
+	fxWrite(t, dir, "pve.json", map[string]any{"nics": nics, "ports": ports, "enrich": map[string]any{"items": items, "nics": all, "out": enriched}})
+}
+
+func genRepair(t *testing.T, dir string) {
+	type summaryCase struct {
+		Result  RepairResult
+		Summary string
+		Names   []string
+	}
+	results := []RepairResult{
+		{},
+		{Bridges: []string{"vmbr1"}},
+		{Bridges: []string{" vmbr2 ", "vmbr1", "", "vmbr1"}, GuestLinks: []string{"tap100i0->vmbr1", "fwpr100p0 -> vmbr1", "tap100i0->vmbr1", " ", "x"}},
+		{GuestLinks: []string{"a->b", "c->d", "e->f", "g->h", "i->j"}},
+		{Bridges: []string{"d", "c", "b", "a", "e"}},
+		{Bridges: []string{"a->b"}, GuestLinks: []string{"a->b->c", "->", "a->"}},
+	}
+	var summaries []summaryCase
+	for _, r := range results {
+		summaries = append(summaries, summaryCase{r, SummarizeRepairResult(r), RepairResultInterfaceNames(r)})
+	}
+	infos := []InterfaceInfo{
+		{Name: "vmbr1"}, {Name: " tap100i0 ", Parent: " vmbr1 "}, {Name: "fwpr101p0", Parent: "vmbr9"}, {Name: "tap101i0", Parent: "fwbr101i0"},
+		{Name: "veth102i0", Parent: "VMBR1"}, {Name: "tap103i1", Parent: ""}, {Name: ""}, {Name: "vmbr3"},
+	}
+	parents := BuildRepairInterfaceParentMap(infos)
+	networks := []ManagedNetwork{
+		{ID: 1, Bridge: "vmbr1", Enabled: true}, {ID: 2, Bridge: "vmbr2", Enabled: true}, {ID: 3, Bridge: " vmbr3 ", Enabled: true},
+		{ID: 4, Bridge: "vmbr4", Enabled: false}, {ID: 0, Bridge: "vmbr5", Enabled: true}, {ID: 6, Bridge: "", Enabled: true}, {ID: 7, Bridge: "vmbr1", Enabled: true},
+	}
+	bindings := []PVEBridgeBinding{
+		{VMID: "100", Slot: "0", Bridge: "vmbr1"}, {VMID: "101", Slot: "0", Bridge: "vmbr1"}, {VMID: "102", Slot: "0", Bridge: "vmbr1"},
+		{VMID: "103", Slot: "1", Bridge: "vmbr1"}, {VMID: "104", Slot: "0", Bridge: "vmbr2"}, {VMID: "105", Slot: "0", Bridge: " vmbr3 "}, {VMID: "", Slot: "0", Bridge: "vmbr3"},
+	}
+	issues := BuildRepairIssueMap(networks, parents, bindings)
+	type detectCase struct {
+		Binding  PVEBridgeBinding
+		Bridge   string
+		Detached bool
+		Name     string
+	}
+	var detects []detectCase
+	for _, b := range bindings {
+		for _, br := range []string{"vmbr1", "vmbr9", "", "fwbr101i0"} {
+			d, n := DetectDetachedPVEGuestLink(b, br, parents)
+			detects = append(detects, detectCase{b, br, d, n})
+		}
+	}
+	var candidates [][]string
+	for _, b := range bindings {
+		candidates = append(candidates, PVEGuestLinkCandidates(b))
+	}
+	fxWrite(t, dir, "repair.json", map[string]any{
+		"summaries": summaries, "infos": infos, "parents": parents, "networks": networks, "bindings": bindings,
+		"issues": issues, "detects": detects, "candidates": candidates,
+	})
+}
+
+func genCandidates(t *testing.T, dir string) {
+	networks := []ManagedNetwork{
+		{ID: 7, Name: " vm-lan ", Bridge: "vmbr10", IPv4Enabled: true, IPv4CIDR: "10.0.0.1/24", IPv4PoolStart: "10.0.0.100", IPv4PoolEnd: "10.0.0.104", Enabled: true},
+		{ID: 8, Name: "big", Bridge: "vmbr11", IPv4Enabled: true, IPv4CIDR: "192.168.4.1/24", IPv4PoolStart: "192.168.4.5", IPv4PoolEnd: "192.168.4.50", Enabled: true},
+		{ID: 9, Name: "off", Bridge: "vmbr12", IPv4Enabled: true, IPv4CIDR: "10.9.0.1/24", Enabled: false},
+		{ID: 10, Name: "bad", Bridge: "vmbr13", IPv4Enabled: true, IPv4CIDR: "10.9.0.0/24", Enabled: true},
+		{ID: 11, Name: "tiny", Bridge: "vmbr14", IPv4Enabled: true, IPv4CIDR: "10.11.0.1/30", Enabled: true},
+		{ID: 12, Name: "v6", Bridge: "vmbr15", IPv4Enabled: false, Enabled: true},
+	}
+	reservations := []ManagedNetworkReservation{
+		{ID: 12, ManagedNetworkID: 7, MACAddress: "AA:bb:cc:dd:ee:ff ", IPv4Address: " 10.0.0.100 ", Remark: " vm100 "},
+		{ID: 13, ManagedNetworkID: 7, MACAddress: "aa:bb:cc:dd:ee:01", IPv4Address: "10.0.0.102"},
+		{ID: 14, ManagedNetworkID: 8, MACAddress: "aa:bb:cc:dd:ee:02", IPv4Address: "192.168.4.6"},
+		{ID: 15, ManagedNetworkID: 0, MACAddress: "aa:bb:cc:dd:ee:03", IPv4Address: "192.168.4.7"},
+	}
+	discovered := []DiscoveredMAC{
+		{ManagedNetworkID: 7, ChildInterface: "tap100i0", MACAddress: "aa:bb:cc:dd:ee:ff", PVEVMID: "100", PVEGuestName: "web-100", PVEGuestNIC: "net0"},
+		{ManagedNetworkID: 7, ChildInterface: "tap101i0", MACAddress: "aa:bb:cc:dd:ee:11", PVEVMID: "101", PVEGuestName: "db-101"},
+		{ManagedNetworkID: 7, ChildInterface: "tap102i0", MACAddress: "aa:bb:cc:dd:ee:22", ObservedIPv4s: []string{"10.0.0.103", "10.0.0.1", "10.0.0.200", "bogus"}},
+		{ManagedNetworkID: 7, ChildInterface: "fwpr103p0", MACAddress: "aa:bb:cc:dd:ee:33", PVEVMID: "103", PVEGuestNIC: "net1"},
+		{ManagedNetworkID: 7, ChildInterface: "veth104i0", MACAddress: "aa:bb:cc:dd:ee:44", PVEVMID: "104"},
+		{ManagedNetworkID: 7, ChildInterface: "tap105i0", MACAddress: "aa:bb:cc:dd:ee:55"},
+		{ManagedNetworkID: 7, ChildInterface: "tap106i0", MACAddress: "aa:bb:cc:dd:ee:66"},
+		{ManagedNetworkID: 8, ChildInterface: "tap104i0", MACAddress: "bc:24:11:84:f5:2c", ObservedIPv4s: []string{"192.168.4.6", "192.168.4.9"}, PVEVMID: "104", PVEGuestName: "SelfWindows", PVEGuestNIC: "net0"},
+		{ManagedNetworkID: 8, ChildInterface: "fwpr104p0", MACAddress: "BC:24:11:84:F5:2C", ObservedIPv4s: []string{"192.168.4.10"}},
+		{ManagedNetworkID: 8, ChildInterface: "tap107i0", MACAddress: "aa:bb:cc:dd:ee:77"},
+		{ManagedNetworkID: 8, ChildInterface: "tap108i0", MACAddress: "aa:bb:cc:dd:ee:88", ObservedIPv4s: []string{"192.168.4.255", "192.168.4.0", "192.168.5.1"}},
+		{ManagedNetworkID: 9, ChildInterface: "tap109i0", MACAddress: "aa:bb:cc:dd:ee:99"},
+		{ManagedNetworkID: 10, ChildInterface: "tap110i0", MACAddress: "aa:bb:cc:dd:ee:10"},
+		{ManagedNetworkID: 11, ChildInterface: "tap111i0", MACAddress: "aa:bb:cc:dd:ee:12"},
+		{ManagedNetworkID: 11, ChildInterface: "tap111i1", MACAddress: "aa:bb:cc:dd:ee:13"},
+		{ManagedNetworkID: 11, ChildInterface: "tap111i2", MACAddress: "aa:bb:cc:dd:ee:14"},
+		{ManagedNetworkID: 12, ChildInterface: "tap112i0", MACAddress: "aa:bb:cc:dd:ee:15"},
+		{ManagedNetworkID: 99, ChildInterface: "tap199i0", MACAddress: "aa:bb:cc:dd:ee:16"},
+		{ManagedNetworkID: 7, ChildInterface: " ", MACAddress: "aa:bb:cc:dd:ee:17"},
+		{ManagedNetworkID: 0, ChildInterface: "tap0", MACAddress: "aa:bb:cc:dd:ee:18"},
+	}
+	infos := []InterfaceInfo{
+		{Name: "tap101i0", Addrs: []string{"10.0.0.101", "10.0.0.104", "fe80::1"}},
+		{Name: "tap105i0", Addrs: []string{"10.0.0.50"}},
+		{Name: "tap107i0", Addrs: []string{"192.168.4.6", "192.168.4.7"}},
+		{Name: "", Addrs: []string{"10.0.0.104"}},
+	}
+	cp := func() []DiscoveredMAC { return append([]DiscoveredMAC(nil), discovered...) }
+	withInfos := BuildReservationCandidatesWithInfos(networks, reservations, cp(), infos)
+	withoutInfos := BuildReservationCandidates(networks, reservations, cp())
+	deduped := DedupeDiscoveredMACs(cp())
+	observed := map[string][]string{
+		"7|aa:bb:cc:dd:ee:11": {"10.0.0.104", "10.0.0.101"},
+		"7|aa:bb:cc:dd:ee:ff": {"10.0.0.9"},
+		"8|bc:24:11:84:f5:2c": {"bad", "192.168.4.9", "192.168.4.11"},
+	}
+	attached := AttachDiscoveredMACObservedIPv4s(cp(), observed)
+	type macCase struct {
+		HW  string
+		Out string
+	}
+	var macs []macCase
+	for _, hw := range []net.HardwareAddr{{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, {0, 0, 0, 0, 0, 0}, {0xBC, 0x24, 0x11, 0x31, 0x53, 0xDB}, {0x01, 0, 0x5e, 0, 0, 1}, {2, 0, 0, 0, 0, 0}, {1, 2, 3}, nil, {2, 0, 0, 0, 0, 0, 0, 1}} {
+		macs = append(macs, macCase{hw.String(), NormalizeReservationCandidateMAC(hw)})
+	}
+	// CollectObservedIPv4sForNetwork.
+	mac := func(s string) net.HardwareAddr { m, _ := net.ParseMAC(s); return m }
+	neighbors := []netlink.Neigh{
+		{IP: net.IPv4(192, 168, 4, 5), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 5, State: unix.NUD_STALE},
+		{IP: net.IPv4(192, 168, 4, 6), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 1), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 5, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 9), HardwareAddr: mac("84:47:09:4c:53:f2"), LinkIndex: 5, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 10), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 11, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 11), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 5, State: unix.NUD_FAILED},
+		{IP: net.IPv4(192, 168, 4, 12), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 11, MasterIndex: 5, State: unix.NUD_DELAY},
+		{IP: net.IPv4(192, 168, 4, 13), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: 0},
+		{IP: net.IPv4(192, 168, 4, 14), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_INCOMPLETE},
+		{IP: net.IPv4(192, 168, 4, 15), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_PERMANENT | unix.NUD_NOARP},
+		{IP: net.IPv4(192, 168, 4, 16), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_NOARP},
+		{IP: net.IPv4(192, 168, 4, 17), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_PROBE},
+		{IP: net.IPv4(192, 168, 4, 5), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_PERMANENT},
+		{IP: net.IPv4(192, 168, 4, 255), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 0), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(10, 0, 0, 5), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(224, 0, 0, 1), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.ParseIP("2001:db8::5"), HardwareAddr: mac("bc:24:11:84:f5:2c"), LinkIndex: 7, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 20), HardwareAddr: mac("aa:bb:cc:dd:ee:02"), LinkIndex: 5, State: unix.NUD_STALE},
+		{IP: net.IPv4(192, 168, 4, 21), HardwareAddr: mac("aa:bb:cc:dd:ee:02"), LinkIndex: 5, State: unix.NUD_STALE},
+		{IP: net.IPv4(192, 168, 4, 20), HardwareAddr: mac("aa:bb:cc:dd:ee:02"), LinkIndex: 5, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 22), HardwareAddr: mac("ff:ff:ff:ff:ff:ff"), LinkIndex: 5, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 23), HardwareAddr: nil, LinkIndex: 5, State: unix.NUD_REACHABLE},
+		{IP: net.IPv4(192, 168, 4, 24), HardwareAddr: mac("aa:bb:cc:dd:ee:03"), LinkIndex: 0, MasterIndex: 0, State: unix.NUD_REACHABLE},
+	}
+	type neighJSON struct {
+		IP           string
+		HardwareAddr string
+		LinkIndex    int
+		MasterIndex  int
+		State        int
+	}
+	var neighOut []neighJSON
+	for _, n := range neighbors {
+		neighOut = append(neighOut, neighJSON{n.IP.String(), n.HardwareAddr.String(), n.LinkIndex, n.MasterIndex, n.State})
+	}
+	collectNet := ManagedNetwork{ID: 1, Name: "vmbr", Bridge: "vmbr0", IPv4Enabled: true, IPv4CIDR: "192.168.4.1/24", Enabled: true}
+	type collectCase struct {
+		BridgeIndex int
+		Members     []int
+		HostMACs    []string
+		Interested  []string
+		CIDR        string
+		Out         map[string][]string
+	}
+	var collects []collectCase
+	for _, c := range []collectCase{
+		{5, []int{7}, []string{"84:47:09:4c:53:f2"}, []string{"bc:24:11:84:f5:2c"}, "192.168.4.1/24", nil},
+		{5, []int{7, 11}, nil, []string{"bc:24:11:84:f5:2c", "aa:bb:cc:dd:ee:02", "84:47:09:4c:53:f2", "aa:bb:cc:dd:ee:03"}, "192.168.4.1/24", nil},
+		{5, nil, nil, []string{"bc:24:11:84:f5:2c", "aa:bb:cc:dd:ee:02"}, "192.168.4.5/24", nil},
+		{0, []int{7}, nil, []string{"bc:24:11:84:f5:2c"}, "192.168.4.1/24", nil},
+		{5, []int{7}, nil, nil, "192.168.4.1/24", nil},
+		{5, []int{7}, nil, []string{"bc:24:11:84:f5:2c"}, "bogus", nil},
+		{7, []int{5}, []string{"bc:24:11:84:f5:2c"}, []string{"bc:24:11:84:f5:2c", "aa:bb:cc:dd:ee:02"}, "192.168.4.1/25", nil},
+	} {
+		members := map[int]struct{}{}
+		for _, m := range c.Members {
+			members[m] = struct{}{}
+		}
+		host := map[string]struct{}{}
+		for _, m := range c.HostMACs {
+			host[m] = struct{}{}
+		}
+		interested := map[string]struct{}{}
+		for _, m := range c.Interested {
+			interested[m] = struct{}{}
+		}
+		n := collectNet
+		n.IPv4CIDR = c.CIDR
+		c.Out = CollectObservedIPv4sForNetwork(n, c.BridgeIndex, members, host, interested, neighbors)
+		collects = append(collects, c)
+	}
+	fxWrite(t, dir, "reservation_candidates.json", map[string]any{
+		"networks": networks, "reservations": reservations, "discovered": discovered, "infos": infos,
+		"with_infos": withInfos, "without_infos": withoutInfos, "deduped": deduped,
+		"observed": observed, "attached": attached, "macs": macs,
+		"neighbors": neighOut, "collect_network": collectNet, "collects": collects,
+	})
+}
+
+func TestGenerateRustFixtures(t *testing.T) {
+	dir := os.Getenv("MANAGEDNET_FIXTURE_DIR")
+	if dir == "" {
+		t.Skip("MANAGEDNET_FIXTURE_DIR not set")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	genIPv6(t, dir)
+	genIPv4(t, dir)
+	genPersist(t, dir)
+	genPVE(t, dir)
+	genRepair(t, dir)
+	genCandidates(t, dir)
+	fmt.Println("fixtures written to", dir)
+}

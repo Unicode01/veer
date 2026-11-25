@@ -1,0 +1,70 @@
+//go:build linux
+
+// RIIR live A/B probe for crates/veer-managednet (src/linux_tests.rs,
+// `probe_sequence`): runs the same host operations through Go's
+// linuxNetOps and prints one line per step, so the two runs can be compared
+// together with `ip -d -j link` / `ip -j addr` dumps taken afterwards.
+//
+// Copy into a scratch `git archive riir-go-baseline` checkout as
+// internal/managednet/zz_probe_linux_test.go, build the test binary
+// (GOOS=linux go test -c) and run it on the test box inside a throwaway
+// namespace only:
+//
+//	unshare --net sh -c 'ip link set lo up && RIIR_PROBE=1 ./managednet.test -test.run "^TestRIIRProbe$" -test.v'
+package managednet
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+)
+
+func TestRIIRProbe(t *testing.T) {
+	if os.Getenv("RIIR_PROBE") == "" {
+		t.Skip("RIIR_PROBE not set")
+	}
+	ops := NewLinuxNetOps()
+	spec := func(name, mode string, mtu int, vlan bool) InterfaceSpec {
+		return InterfaceSpec{Name: name, Mode: mode, BridgeMTU: mtu, BridgeVLANAware: vlan}
+	}
+	addr := func(name, cidr string) IPv4AddressSpec { return IPv4AddressSpec{InterfaceName: name, CIDR: cidr} }
+	type step struct {
+		name string
+		run  func() error
+	}
+	steps := []step{
+		{"create mnbr0", func() error { return ops.EnsureManagedNetworkInterface(spec("mnbr0", "create", 1400, true)) }},
+		{"address", func() error { return ops.EnsureManagedNetworkIPv4Address(addr("mnbr0", "192.0.2.1/24")) }},
+		{"address again", func() error { return ops.EnsureManagedNetworkIPv4Address(addr("mnbr0", " 192.0.2.1/24 ")) }},
+		{"forwarding", func() error { return ops.EnsureIPv4ForwardingEnabled() }},
+		{"forwarding mnbr0", func() error { return ops.EnsureIPv4ForwardingEnabledOnInterface("mnbr0") }},
+		{"forwarding missing", func() error { return ops.EnsureIPv4ForwardingEnabledOnInterface("mnmissing") }},
+		{"existing missing", func() error { return ops.EnsureManagedNetworkInterface(spec("mnbr1", "existing", 0, false)) }},
+		{"create on dummy", func() error { return ops.EnsureManagedNetworkInterface(spec("mndummy", "create", 0, false)) }},
+		{"existing dummy", func() error { return ops.EnsureManagedNetworkInterface(spec("mndummy", "existing", 9000, true)) }},
+		{"mtu and vlan off", func() error { return ops.EnsureManagedNetworkInterface(spec("mnbr0", "create", 1300, false)) }},
+		{"mtu and vlan off again", func() error { return ops.EnsureManagedNetworkInterface(spec("mnbr0", "create", 1300, false)) }},
+		{"vlan on", func() error { return ops.EnsureManagedNetworkInterface(spec("mnbr0", "", 0, true)) }},
+		{"bad cidr", func() error { return ops.EnsureManagedNetworkIPv4Address(addr("mnbr0", "2001:db8::1/64")) }},
+		{"delete", func() error { return ops.DeleteManagedNetworkIPv4Address(addr("mnbr0", "192.0.2.1/24")) }},
+		{"delete again", func() error { return ops.DeleteManagedNetworkIPv4Address(addr("mnbr0", "192.0.2.1/24")) }},
+		{"delete on missing link", func() error { return ops.DeleteManagedNetworkIPv4Address(addr("mngone", "192.0.2.1/24")) }},
+		{"final address", func() error { return ops.EnsureManagedNetworkIPv4Address(addr("mnbr0", "198.51.100.1/30")) }},
+		{"slash 31", func() error { return ops.EnsureManagedNetworkIPv4Address(addr("mnbr0", "198.51.100.8/31")) }},
+	}
+	attrs := netlink.NewLinkAttrs()
+	attrs.Name = "mndummy"
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range steps {
+		fmt.Printf("probe step %d %s: %v\n", i, s.name, s.run())
+	}
+	for _, sysctl := range []string{"ip_forward", "conf/all/forwarding", "conf/default/forwarding", "conf/mnbr0/forwarding"} {
+		data, _ := os.ReadFile("/proc/sys/net/ipv4/" + sysctl)
+		fmt.Printf("probe sysctl %s: %s\n", sysctl, strings.TrimSpace(string(data)))
+	}
+}

@@ -2,19 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::gocompat;
-use crate::helpers::{sort_and_dedupe_strings, string_slice_to_set, summarize_interface_set, unique_interface_names};
+use veer_gocompat::strings::equal_fold;
+
+use crate::helpers::{sort_and_dedupe_strings, split2, summarize_interface_names, unique_interface_names};
 use crate::pve::parse_pve_guest_nics;
 use crate::types::{normalize_managed_network, InterfaceInfo, ManagedNetwork, PVEBridgeBinding, RepairResult};
 
 /// Go `SummarizeRepairResult`, e.g. `bridges=vmbr1 guest_links=tap100i0->vmbr1`.
 pub fn summarize_repair_result(result: &RepairResult) -> String {
     let mut parts = Vec::with_capacity(2);
-    let summary = summarize_interface_set(string_slice_to_set(&result.bridges).as_ref());
+    let summary = summarize_interface_names(&result.bridges);
     if !summary.is_empty() {
         parts.push(format!("bridges={summary}"));
     }
-    let summary = summarize_interface_set(string_slice_to_set(&result.guest_links).as_ref());
+    let summary = summarize_interface_names(&result.guest_links);
     if !summary.is_empty() {
         parts.push(format!("guest_links={summary}"));
     }
@@ -26,14 +27,14 @@ pub fn repair_result_interface_names(result: &RepairResult) -> Vec<String> {
     let mut names = Vec::with_capacity(result.bridges.len() + result.guest_links.len() * 2);
     names.extend(result.bridges.iter().cloned());
     for item in &result.guest_links {
-        let item = gocompat::trim_space(item);
+        let item = item.trim();
         if item.is_empty() {
             continue;
         }
-        let (head, tail) = gocompat::split2(item, "->");
-        names.push(gocompat::trim_space(head).to_string());
+        let (head, tail) = split2(item, "->");
+        names.push(head.trim().to_string());
         if let Some(tail) = tail {
-            names.push(gocompat::trim_space(tail).to_string());
+            names.push(tail.trim().to_string());
         }
     }
     unique_interface_names(&names)
@@ -44,13 +45,13 @@ pub fn parse_pve_bridge_bindings(vmid: &str, content: &str) -> Vec<PVEBridgeBind
     parse_pve_guest_nics(vmid, content)
         .into_iter()
         .filter_map(|nic| {
-            let bridge = gocompat::trim_space(&nic.bridge);
+            let bridge = nic.bridge.trim();
             if bridge.is_empty() {
                 return None;
             }
             Some(PVEBridgeBinding {
-                vmid: gocompat::trim_space(&nic.vmid).to_string(),
-                slot: gocompat::trim_space(&nic.slot).to_string(),
+                vmid: nic.vmid.trim().to_string(),
+                slot: nic.slot.trim().to_string(),
                 bridge: bridge.to_string(),
             })
         })
@@ -59,18 +60,18 @@ pub fn parse_pve_bridge_bindings(vmid: &str, content: &str) -> Vec<PVEBridgeBind
 
 pub(crate) fn parse_pve_bridge_from_config_value(value: &str) -> String {
     for token in value.split(',') {
-        let part = gocompat::trim_space(token);
+        let part = token.trim();
         if part.is_empty() {
             continue;
         }
-        let (key, Some(kv_value)) = gocompat::split2(part, "=") else {
+        let (key, Some(kv_value)) = split2(part, "=") else {
             continue;
         };
-        if !gocompat::equal_fold(gocompat::trim_space(key), "bridge") {
+        if !equal_fold(key.trim(), "bridge") {
             continue;
         }
-        let bridge = gocompat::trim_space(kv_value);
-        if bridge.is_empty() || gocompat::equal_fold(bridge, "none") {
+        let bridge = kv_value.trim();
+        if bridge.is_empty() || equal_fold(bridge, "none") {
             return String::new();
         }
         return bridge.to_string();
@@ -82,11 +83,11 @@ pub(crate) fn parse_pve_bridge_from_config_value(value: &str) -> String {
 pub fn build_repair_interface_parent_map(infos: &[InterfaceInfo]) -> HashMap<String, String> {
     let mut out = HashMap::with_capacity(infos.len());
     for info in infos {
-        let name = gocompat::trim_space(&info.name);
+        let name = info.name.trim();
         if name.is_empty() {
             continue;
         }
-        out.insert(name.to_string(), gocompat::trim_space(&info.parent).to_string());
+        out.insert(name.to_string(), info.parent.trim().to_string());
     }
     out
 }
@@ -100,7 +101,7 @@ pub fn build_repair_issue_map(items: &[ManagedNetwork], iface_parent_by_name: &H
     }
     let mut bindings_by_bridge: HashMap<&str, Vec<&PVEBridgeBinding>> = HashMap::new();
     for binding in bindings {
-        let bridge = gocompat::trim_space(&binding.bridge);
+        let bridge = binding.bridge.trim();
         if bridge.is_empty() {
             continue;
         }
@@ -108,11 +109,11 @@ pub fn build_repair_issue_map(items: &[ManagedNetwork], iface_parent_by_name: &H
     }
 
     for item in items {
-        let item = normalize_managed_network(item.clone());
+        let item = normalize_managed_network(item);
         if !item.enabled || item.id <= 0 {
             continue;
         }
-        let bridge = gocompat::trim_space(&item.bridge).to_string();
+        let bridge = item.bridge.trim().to_string();
         if bridge.is_empty() {
             continue;
         }
@@ -139,7 +140,7 @@ pub fn build_repair_issue_map(items: &[ManagedNetwork], iface_parent_by_name: &H
 /// Go `DetectDetachedPVEGuestLink`: the first existing candidate link
 /// decides; it is detached unless its parent is the bridge.
 pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, iface_parent_by_name: &HashMap<String, String>) -> (bool, String) {
-    let bridge = gocompat::trim_space(bridge);
+    let bridge = bridge.trim();
     if bridge.is_empty() || iface_parent_by_name.is_empty() {
         return (false, String::new());
     }
@@ -147,7 +148,7 @@ pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, 
         let Some(parent) = iface_parent_by_name.get(&candidate) else {
             continue;
         };
-        if gocompat::equal_fold(gocompat::trim_space(parent), bridge) {
+        if equal_fold(parent.trim(), bridge) {
             return (false, String::new());
         }
         return (true, candidate);
@@ -158,8 +159,8 @@ pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, 
 /// Go `PVEGuestLinkCandidates`: `fwpr<vmid>p<slot>`, `tap<vmid>i<slot>`,
 /// `veth<vmid>i<slot>`.
 pub fn pve_guest_link_candidates(binding: &PVEBridgeBinding) -> Vec<String> {
-    let vmid = gocompat::trim_space(&binding.vmid);
-    let slot = gocompat::trim_space(&binding.slot);
+    let vmid = binding.vmid.trim();
+    let slot = binding.slot.trim();
     if vmid.is_empty() || slot.is_empty() {
         return Vec::new();
     }
