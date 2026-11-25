@@ -61,6 +61,10 @@ timeout.
   (**blocking**), `tproxysetup` (**blocking**), `netutil`, `goip` (Go net.IP
   semantics on `IpAddr`, `IpNet`), `netinfo`, `kernelcap` (capacity
   arithmetic, detection, xdp_native).
+- `cmdexec` (**blocking**): Go `exec.Command(..).CombinedOutput()` as
+  `combined_output(name, args) -> CommandResult { output, error }` (Go's
+  error texts: "exit status N", "signal: killed", "fork/exec ...") and
+  `exec.LookPath` as `look_path`. Use it instead of copying it.
 
 ## veer-ebpf — loader (cilium/ebpf names → Rust)
 
