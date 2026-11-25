@@ -88,7 +88,7 @@ Use `veer-gocompat` for these; do not hand-roll them in other crates.
 Build and test (Git Bash):
 
 ```sh
-source /d/DevTools/rustenv.sh
+source scripts/riir/env.sh   # Rust toolchain; zig as the Windows-host C compiler (SQLite)
 export CARGO_TARGET_DIR=target/riir-<your-name>   # avoids waiting on other agents' builds
 cargo build -p <crate>
 cargo test -p <crate>                              # portable tests on Windows

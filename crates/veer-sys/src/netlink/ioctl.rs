@@ -1,0 +1,127 @@
+//! The ioctls github.com/vishvananda/netlink v1.3.1 uses beside netlink:
+//! TUNSETIFF/TUNSETOWNER/TUNSETGROUP/TUNSETPERSIST for tuntap links
+//! (link_linux.go `linkModify`) and SIOCETHTOOL for `VethPeerIndex`
+//! (ioctl_linux.go). Linux only.
+
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use anyhow::{anyhow, Result};
+
+use super::Errno;
+
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const TUNSETOWNER: libc::c_ulong = 0x4004_54cc;
+const TUNSETGROUP: libc::c_ulong = 0x4004_54ce;
+const SIOCETHTOOL: libc::c_ulong = 0x8946;
+const ETHTOOL_GSSET_INFO: u32 = 0x37;
+const ETHTOOL_GSTATS: u32 = 0x1d;
+const ETH_SS_STATS: u32 = 1;
+const IFNAMSIZ: usize = 16;
+
+#[repr(C)]
+struct IfReqFlags {
+    name: [u8; IFNAMSIZ],
+    flags: u16,
+    _pad: [u8; 22],
+}
+
+#[repr(C)]
+struct IfReqData {
+    name: [u8; IFNAMSIZ],
+    data: *mut libc::c_void,
+    _pad: [u8; 16],
+}
+
+fn last_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+}
+
+/// One queue of a tuntap link: opens /dev/net/tun and runs TUNSETIFF,
+/// TUNSETOWNER and TUNSETGROUP, keeping the fd in `fds`. Returns the name
+/// the kernel gave the link. Errors read like Go's.
+pub(super) fn tun_set_iff(name: &str, flags: u16, owner: u32, group: u32, queue: i32, fds: &mut Vec<OwnedFd>) -> Result<String> {
+    let path = c"/dev/net/tun";
+    // SAFETY: open(2) on a constant path; the result is checked.
+    let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(anyhow::Error::new(Errno(last_errno())));
+    }
+    // SAFETY: raw is a fresh descriptor we own.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut req = IfReqFlags { name: [0; IFNAMSIZ], flags, _pad: [0; 22] };
+    let n = name.len().min(IFNAMSIZ - 1);
+    req.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+    // SAFETY: TUNSETIFF reads and writes an ifreq.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut req as *mut IfReqFlags) } < 0 {
+        return Err(anyhow!("Tuntap IOCTL TUNSETIFF failed [{queue}], errno {}", Errno(last_errno())));
+    }
+    // SAFETY: TUNSETOWNER takes the uid by value.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOWNER as _, owner as libc::c_ulong) } < 0 {
+        return Err(anyhow!("Tuntap IOCTL TUNSETOWNER failed [{queue}], errno {}", Errno(last_errno())));
+    }
+    // SAFETY: TUNSETGROUP takes the gid by value.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETGROUP as _, group as libc::c_ulong) } < 0 {
+        return Err(anyhow!("Tuntap IOCTL TUNSETGROUP failed [{queue}], errno {}", Errno(last_errno())));
+    }
+    let end = req.name.iter().position(|&b| b == 0).unwrap_or(IFNAMSIZ);
+    let actual = String::from_utf8_lossy(&req.name[..end]).into_owned();
+    fds.push(fd);
+    Ok(actual)
+}
+
+/// TUNSETPERSIST on a queue fd; the errno on failure.
+pub(super) fn tun_set_persist(fd: &OwnedFd, on: bool) -> std::result::Result<(), i32> {
+    // SAFETY: TUNSETPERSIST takes its flag by value.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, on as libc::c_ulong) } < 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+/// Go `VethPeerIndex`: ETHTOOL_GSSET_INFO for the number of statistics,
+/// then ETHTOOL_GSTATS, whose first value the veth driver fills with the
+/// peer's ifindex.
+pub(super) fn veth_peer_index(name: &str) -> Result<i32> {
+    // SAFETY: socket(2) with constant arguments; the result is checked.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(anyhow::Error::new(Errno(last_errno())));
+    }
+    // SAFETY: raw is a fresh descriptor we own.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // struct ethtool_sset_info: cmd, reserved, sset_mask (u64), data[1].
+    let mut sset = [0u32; 6];
+    sset[0] = ETHTOOL_GSSET_INFO;
+    let mask: u64 = 1 << ETH_SS_STATS;
+    sset[2] = mask as u32;
+    sset[3] = (mask >> 32) as u32;
+    if cfg!(target_endian = "big") {
+        sset[2] = (mask >> 32) as u32;
+        sset[3] = mask as u32;
+    }
+    let mut ifreq = IfReqData { name: [0; IFNAMSIZ], data: sset.as_mut_ptr() as *mut libc::c_void, _pad: [0; 16] };
+    let n = name.len().min(IFNAMSIZ - 1);
+    ifreq.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+    // SAFETY: SIOCETHTOOL with an ifreq whose data points at sset.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut ifreq as *mut IfReqData) } < 0 {
+        return Err(anyhow!("SIOCETHTOOL request for {name:?} failed, errno={}", Errno(last_errno())));
+    }
+    let n_stats = sset[4] as usize;
+    // struct ethtool_stats: cmd, n_stats, then n_stats u64.
+    let mut buffer = vec![0u64; 1 + n_stats];
+    let header = ETHTOOL_GSTATS as u64 | (n_stats as u64) << 32;
+    buffer[0] = if cfg!(target_endian = "big") { (ETHTOOL_GSTATS as u64) << 32 | n_stats as u64 } else { header };
+    ifreq.data = buffer.as_mut_ptr() as *mut libc::c_void;
+    // SAFETY: SIOCETHTOOL with an ifreq whose data points at a buffer of
+    // 8 + 8*n_stats bytes.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut ifreq as *mut IfReqData) } < 0 {
+        return Err(anyhow!("SIOCETHTOOL request for {name:?} failed, errno={}", Errno(last_errno())));
+    }
+    if n_stats == 0 {
+        // Go reads Cmd, NStats and Peer from an 8-byte buffer and fails.
+        return Err(anyhow!("unexpected EOF"));
+    }
+    Ok(buffer[1] as i32)
+}

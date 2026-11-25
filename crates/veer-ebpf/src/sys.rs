@@ -1,79 +1,89 @@
-//! The bpf(2) commands the loader needs, with our own attribute structs
-//! (layouts from include/uapi/linux/bpf.h). Fields a kernel does not know
-//! are left zero, which every kernel accepts.
+//! The bpf(2) commands, with our own attribute structs (layouts from
+//! include/uapi/linux/bpf.h). Fields a kernel does not know are left zero,
+//! which every kernel accepts. Errors are bare errnos ([`Error::Errno`]);
+//! the map, program and link types add cilium's wrapping.
 
 use std::ffi::CString;
-use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::OnceLock;
 
-use aya_obj::btf::{
-    Btf, BtfEnum64, BtfParam, BtfType, DataSec, DataSecEntry, DeclTag, Enum64, Float, Func, FuncLinkage, FuncProto, Int,
-    IntEncoding, Ptr, TypeTag, Var, VarLinkage,
-};
-use aya_obj::generated::{bpf_insn, bpf_map_info, bpf_prog_info};
+use crate::error::{Error, Result};
 
-const BPF_MAP_CREATE: i32 = 0;
-const BPF_MAP_LOOKUP_ELEM: i32 = 1;
-const BPF_MAP_UPDATE_ELEM: i32 = 2;
-const BPF_MAP_DELETE_ELEM: i32 = 3;
-const BPF_MAP_GET_NEXT_KEY: i32 = 4;
-const BPF_PROG_LOAD: i32 = 5;
-const BPF_OBJ_PIN: i32 = 6;
-const BPF_OBJ_GET: i32 = 7;
-const BPF_MAP_GET_FD_BY_ID: i32 = 14;
-const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
-const BPF_PROG_QUERY: i32 = 16;
-const BPF_BTF_LOAD: i32 = 18;
-const BPF_MAP_FREEZE: i32 = 22;
-const BPF_LINK_CREATE: i32 = 28;
-const BPF_ENABLE_STATS: i32 = 32;
-const BPF_LINK_DETACH: i32 = 34;
+pub const BPF_MAP_CREATE: i32 = 0;
+pub const BPF_MAP_LOOKUP_ELEM: i32 = 1;
+pub const BPF_MAP_UPDATE_ELEM: i32 = 2;
+pub const BPF_MAP_DELETE_ELEM: i32 = 3;
+pub const BPF_MAP_GET_NEXT_KEY: i32 = 4;
+pub const BPF_PROG_LOAD: i32 = 5;
+pub const BPF_OBJ_PIN: i32 = 6;
+pub const BPF_OBJ_GET: i32 = 7;
+pub const BPF_PROG_TEST_RUN: i32 = 10;
+pub const BPF_PROG_GET_NEXT_ID: i32 = 11;
+pub const BPF_MAP_GET_NEXT_ID: i32 = 12;
+pub const BPF_PROG_GET_FD_BY_ID: i32 = 13;
+pub const BPF_MAP_GET_FD_BY_ID: i32 = 14;
+pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+pub const BPF_PROG_QUERY: i32 = 16;
+pub const BPF_BTF_LOAD: i32 = 18;
+pub const BPF_BTF_GET_FD_BY_ID: i32 = 19;
+pub const BPF_MAP_LOOKUP_AND_DELETE_ELEM: i32 = 21;
+pub const BPF_MAP_FREEZE: i32 = 22;
+pub const BPF_BTF_GET_NEXT_ID: i32 = 23;
+pub const BPF_MAP_LOOKUP_BATCH: i32 = 24;
+pub const BPF_MAP_LOOKUP_AND_DELETE_BATCH: i32 = 25;
+pub const BPF_MAP_UPDATE_BATCH: i32 = 26;
+pub const BPF_MAP_DELETE_BATCH: i32 = 27;
+pub const BPF_LINK_CREATE: i32 = 28;
+pub const BPF_LINK_UPDATE: i32 = 29;
+pub const BPF_LINK_GET_FD_BY_ID: i32 = 30;
+pub const BPF_ENABLE_STATS: i32 = 32;
+pub const BPF_LINK_DETACH: i32 = 34;
 
-pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
-pub const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
-pub const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
-pub const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
-pub const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
-pub const BPF_MAP_TYPE_DEVMAP: u32 = 14;
-pub const BPF_MAP_TYPE_DEVMAP_HASH: u32 = 25;
+/// BPF_ANY / BPF_NOEXIST / BPF_EXIST.
+pub const BPF_ANY: u64 = 0;
+pub const BPF_NOEXIST: u64 = 1;
+pub const BPF_EXIST: u64 = 2;
 
-pub const BPF_F_RDONLY_PROG: u32 = 1 << 7;
-pub const BPF_F_MMAPABLE: u32 = 1 << 10;
-pub const BPF_F_AFTER: u32 = 1 << 4;
+/// LINK_CREATE / PROG_ATTACH relative flags.
+pub const BPF_F_REPLACE: u32 = 1 << 2;
 pub const BPF_F_BEFORE: u32 = 1 << 3;
+pub const BPF_F_AFTER: u32 = 1 << 4;
 pub const BPF_F_ID: u32 = 1 << 5;
 pub const BPF_F_LINK: u32 = 1 << 13;
-pub const BPF_TCX_INGRESS: u32 = 46;
-pub const BPF_TCX_EGRESS: u32 = 47;
+
+/// Verifier log level with only the statistics line.
 pub const BPF_LOG_STATS: u32 = 4;
 
-fn sys_bpf<T>(cmd: i32, attr: &mut T) -> io::Result<i64> {
-    // SAFETY: attr is a repr(C) attribute struct for cmd, sized as passed.
+/// Issues a bpf(2) command.
+pub fn bpf<T>(cmd: i32, attr: &mut T) -> Result<i64> {
+    // SAFETY: attr is a repr(C) attribute struct for cmd, sized as passed;
+    // pointers inside it refer to buffers that outlive the call.
     let ret = unsafe {
         libc::syscall(libc::SYS_bpf, cmd as libc::c_long, attr as *mut T as *mut libc::c_void, mem::size_of::<T>() as libc::c_uint)
     };
     if ret < 0 {
-        Err(io::Error::last_os_error())
+        Err(Error::last_os_error())
     } else {
         Ok(ret)
     }
 }
 
-fn sys_bpf_fd<T>(cmd: i32, attr: &mut T) -> io::Result<OwnedFd> {
-    let fd = sys_bpf(cmd, attr)?;
-    // SAFETY: the command returned a new file descriptor.
+/// A bpf(2) command that returns a new fd. EAGAIN is retried like cilium's
+/// sys.BPF does for commands that create objects.
+pub fn bpf_fd<T>(cmd: i32, attr: &mut T) -> Result<OwnedFd> {
+    let fd = bpf(cmd, attr)?;
+    // SAFETY: the command returned a new file descriptor we now own.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-/// Lifts RLIMIT_MEMLOCK like cilium's rlimit.RemoveMemlock; kernels that
-/// charge BPF memory to the cgroup (5.11+) do not need it.
-pub fn remove_memlock_limit() -> io::Result<()> {
+/// Lifts RLIMIT_MEMLOCK like cilium's rlimit.RemoveMemlock. Kernels that
+/// charge BPF memory to the cgroup (5.11+) do not need it; cilium then
+/// leaves the limit alone, which this does too when raising fails.
+pub fn remove_memlock_limit() -> Result<()> {
     let limit = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
     // SAFETY: plain setrlimit with a valid struct.
     if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) } != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(Error::last_os_error().context("failed to set memlock rlimit"));
     }
     Ok(())
 }
@@ -98,27 +108,33 @@ struct MapCreateAttr {
 }
 
 /// A map to create.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MapCreate {
     pub map_type: u32,
     pub key_size: u32,
     pub value_size: u32,
     pub max_entries: u32,
     pub map_flags: u32,
+    pub inner_map_fd: u32,
+    pub numa_node: u32,
     pub name: [u8; 16],
+    pub map_extra: u64,
 }
 
-pub fn map_create(spec: &MapCreate) -> io::Result<OwnedFd> {
+pub fn map_create(spec: &MapCreate) -> Result<OwnedFd> {
     let mut attr = MapCreateAttr {
         map_type: spec.map_type,
         key_size: spec.key_size,
         value_size: spec.value_size,
         max_entries: spec.max_entries,
         map_flags: spec.map_flags,
+        inner_map_fd: spec.inner_map_fd,
+        numa_node: spec.numa_node,
         map_name: spec.name,
+        map_extra: spec.map_extra,
         ..Default::default()
     };
-    sys_bpf_fd(BPF_MAP_CREATE, &mut attr)
+    bpf_fd(BPF_MAP_CREATE, &mut attr)
 }
 
 #[repr(C)]
@@ -131,66 +147,66 @@ struct MapElemAttr {
     flags: u64,
 }
 
-pub fn map_update(fd: RawFd, key: &[u8], value: &[u8], flags: u64) -> io::Result<()> {
-    let mut attr = MapElemAttr {
-        map_fd: fd as u32,
-        key: key.as_ptr() as u64,
-        value: value.as_ptr() as u64,
-        flags,
-        ..Default::default()
-    };
-    sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(|_| ())
+pub fn map_update(fd: RawFd, key: &[u8], value: &[u8], flags: u64) -> Result<()> {
+    let mut attr = MapElemAttr { map_fd: fd as u32, key: key.as_ptr() as u64, value: value.as_ptr() as u64, flags, ..Default::default() };
+    bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(|_| ())
 }
 
-/// Looks up key; `value` must hold the map's value (times possible CPUs for
-/// per-CPU maps). Returns false when the key is absent.
-pub fn map_lookup(fd: RawFd, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
-    let mut attr = MapElemAttr {
-        map_fd: fd as u32,
-        key: key.as_ptr() as u64,
-        value: value.as_mut_ptr() as u64,
-        ..Default::default()
-    };
-    match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
-        Ok(_) => Ok(true),
-        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(err) => Err(err),
-    }
+/// Looks up key into `value` (the map's full value size).
+pub fn map_lookup(fd: RawFd, key: &[u8], value: &mut [u8], flags: u64) -> Result<()> {
+    let mut attr = MapElemAttr { map_fd: fd as u32, key: key.as_ptr() as u64, value: value.as_mut_ptr() as u64, flags, ..Default::default() };
+    bpf(BPF_MAP_LOOKUP_ELEM, &mut attr).map(|_| ())
 }
 
-pub fn map_delete(fd: RawFd, key: &[u8]) -> io::Result<()> {
+pub fn map_lookup_and_delete(fd: RawFd, key: &[u8], value: &mut [u8], flags: u64) -> Result<()> {
+    let mut attr = MapElemAttr { map_fd: fd as u32, key: key.as_ptr() as u64, value: value.as_mut_ptr() as u64, flags, ..Default::default() };
+    bpf(BPF_MAP_LOOKUP_AND_DELETE_ELEM, &mut attr).map(|_| ())
+}
+
+pub fn map_delete(fd: RawFd, key: &[u8]) -> Result<()> {
     let mut attr = MapElemAttr { map_fd: fd as u32, key: key.as_ptr() as u64, ..Default::default() };
-    sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr).map(|_| ())
+    bpf(BPF_MAP_DELETE_ELEM, &mut attr).map(|_| ())
 }
 
-/// The key after `key` (the first key for None), or None at the end.
-pub fn map_next_key(fd: RawFd, key: Option<&[u8]>, key_size: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut next = vec![0u8; key_size];
+/// The key after `key` (the first key for None) into `next`.
+pub fn map_get_next_key(fd: RawFd, key: Option<&[u8]>, next: &mut [u8]) -> Result<()> {
     let mut attr = MapElemAttr {
         map_fd: fd as u32,
         key: key.map(|k| k.as_ptr() as u64).unwrap_or(0),
         value: next.as_mut_ptr() as u64,
         ..Default::default()
     };
-    match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) {
-        Ok(_) => Ok(Some(next)),
-        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(None),
-        Err(err) => Err(err),
-    }
+    bpf(BPF_MAP_GET_NEXT_KEY, &mut attr).map(|_| ())
 }
 
-/// All keys of a map, in the kernel's iteration order.
-pub fn map_keys(fd: RawFd, key_size: usize) -> io::Result<Vec<Vec<u8>>> {
-    let mut keys = Vec::new();
-    let mut current: Option<Vec<u8>> = None;
-    while let Some(next) = map_next_key(fd, current.as_deref(), key_size)? {
-        keys.push(next.clone());
-        current = Some(next);
-        if keys.len() > 16 * 1024 * 1024 {
-            return Err(io::Error::new(io::ErrorKind::Other, "map iteration does not end"));
-        }
-    }
-    Ok(keys)
+#[repr(C)]
+#[derive(Default)]
+struct MapBatchAttr {
+    in_batch: u64,
+    out_batch: u64,
+    keys: u64,
+    values: u64,
+    count: u32,
+    map_fd: u32,
+    elem_flags: u64,
+    flags: u64,
+}
+
+/// BPF_MAP_*_BATCH. Returns the number of elements the kernel processed
+/// (also on error, as cilium reads attr.Count).
+pub fn map_batch(cmd: i32, fd: RawFd, in_batch: Option<&[u8]>, out_batch: Option<&mut [u8]>, keys: u64, values: u64, count: u32, elem_flags: u64) -> (u32, Result<()>) {
+    let mut attr = MapBatchAttr {
+        in_batch: in_batch.map(|b| b.as_ptr() as u64).unwrap_or(0),
+        out_batch: out_batch.map(|b| b.as_mut_ptr() as u64).unwrap_or(0),
+        keys,
+        values,
+        count,
+        map_fd: fd as u32,
+        elem_flags,
+        flags: 0,
+    };
+    let result = bpf(cmd, &mut attr).map(|_| ());
+    (attr.count, result)
 }
 
 #[repr(C)]
@@ -199,9 +215,9 @@ struct MapFdAttr {
     map_fd: u32,
 }
 
-pub fn map_freeze(fd: RawFd) -> io::Result<()> {
+pub fn map_freeze(fd: RawFd) -> Result<()> {
     let mut attr = MapFdAttr { map_fd: fd as u32 };
-    sys_bpf(BPF_MAP_FREEZE, &mut attr).map(|_| ())
+    bpf(BPF_MAP_FREEZE, &mut attr).map(|_| ())
 }
 
 #[repr(C)]
@@ -210,77 +226,49 @@ struct ObjAttr {
     pathname: u64,
     bpf_fd: u32,
     file_flags: u32,
+    path_fd: i32,
+    _pad: u32,
 }
 
-pub fn obj_pin(fd: RawFd, path: &str) -> io::Result<()> {
-    let path = CString::new(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut attr = ObjAttr { pathname: path.as_ptr() as u64, bpf_fd: fd as u32, file_flags: 0 };
-    sys_bpf(BPF_OBJ_PIN, &mut attr).map(|_| ())
+fn c_path(path: &str) -> Result<CString> {
+    CString::new(path).map_err(|_| Error::Errno(libc::EINVAL))
 }
 
-pub fn obj_get(path: &str) -> io::Result<OwnedFd> {
-    let path = CString::new(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut attr = ObjAttr { pathname: path.as_ptr() as u64, ..Default::default() };
-    sys_bpf_fd(BPF_OBJ_GET, &mut attr)
+pub fn obj_pin(fd: RawFd, path: &str) -> Result<()> {
+    let path = c_path(path)?;
+    let mut attr = ObjAttr { pathname: path.as_ptr() as u64, bpf_fd: fd as u32, ..Default::default() };
+    bpf(BPF_OBJ_PIN, &mut attr).map(|_| ())
+}
+
+/// BPF_OBJ_GET with BPF_F_RDONLY / BPF_F_WRONLY file flags (0 for both).
+pub fn obj_get(path: &str, file_flags: u32) -> Result<OwnedFd> {
+    let path = c_path(path)?;
+    let mut attr = ObjAttr { pathname: path.as_ptr() as u64, file_flags, ..Default::default() };
+    bpf_fd(BPF_OBJ_GET, &mut attr)
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct GetFdByIdAttr {
+struct GetIdAttr {
     id: u32,
     next_id: u32,
     open_flags: u32,
 }
 
-pub fn map_fd_by_id(id: u32) -> io::Result<OwnedFd> {
-    let mut attr = GetFdByIdAttr { id, ..Default::default() };
-    sys_bpf_fd(BPF_MAP_GET_FD_BY_ID, &mut attr)
+/// BPF_*_GET_FD_BY_ID.
+pub fn fd_by_id(cmd: i32, id: u32) -> Result<OwnedFd> {
+    let mut attr = GetIdAttr { id, ..Default::default() };
+    bpf_fd(cmd, &mut attr)
 }
 
-const BPF_BTF_GET_FD_BY_ID: i32 = 19;
-const BPF_BTF_GET_NEXT_ID: i32 = 23;
-
-/// The kernel BTF objects of loaded modules, in ID order (load order), as
-/// cilium's btf.HandleIterator walks them: (module name, BTF fd).
-pub fn module_btfs() -> io::Result<Vec<(String, OwnedFd)>> {
-    let mut out = Vec::new();
-    let mut id = 0u32;
-    loop {
-        let mut attr = GetFdByIdAttr { id, ..Default::default() };
-        match sys_bpf(BPF_BTF_GET_NEXT_ID, &mut attr) {
-            Ok(_) => id = attr.next_id,
-            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => break,
-            Err(err) => return Err(err),
-        }
-        let mut attr = GetFdByIdAttr { id, ..Default::default() };
-        let fd = match sys_bpf_fd(BPF_BTF_GET_FD_BY_ID, &mut attr) {
-            Ok(fd) => fd,
-            // Unloaded since the ID was listed.
-            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
-            Err(err) => return Err(err),
-        };
-        let mut name = [0u8; 64];
-        // SAFETY: bpf_btf_info is plain data.
-        let mut info: aya_obj::generated::bpf_btf_info = unsafe { mem::zeroed() };
-        info.name = name.as_mut_ptr() as u64;
-        info.name_len = name.len() as u32;
-        match obj_info(fd.as_raw_fd(), &mut info) {
-            Ok(()) => {}
-            // Before 5.11 bpf_btf_info has no name or kernel_btf, and there
-            // is no module BTF at all.
-            Err(err) if err.raw_os_error() == Some(libc::E2BIG) => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        }
-        if info.kernel_btf == 0 {
-            continue;
-        }
-        let name = log_string(&name);
-        if name == "vmlinux" || name.is_empty() {
-            continue;
-        }
-        out.push((name, fd));
+/// BPF_*_GET_NEXT_ID: the next ID after `id`, or None at the end.
+pub fn next_id(cmd: i32, id: u32) -> Result<Option<u32>> {
+    let mut attr = GetIdAttr { id, ..Default::default() };
+    match bpf(cmd, &mut attr) {
+        Ok(_) => Ok(Some(attr.next_id)),
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(err) => Err(err),
     }
-    Ok(out)
 }
 
 #[repr(C)]
@@ -291,35 +279,130 @@ struct InfoAttr {
     info: u64,
 }
 
-fn obj_info<T>(fd: RawFd, info: &mut T) -> io::Result<()> {
+/// BPF_OBJ_GET_INFO_BY_FD into `info`; returns the length the kernel wrote.
+pub fn obj_info<T>(fd: RawFd, info: &mut T) -> Result<u32> {
     let mut attr = InfoAttr { bpf_fd: fd as u32, info_len: mem::size_of::<T>() as u32, info: info as *mut T as u64 };
-    sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr).map(|_| ())
+    bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    Ok(attr.info_len)
 }
 
-pub fn map_info(fd: RawFd) -> io::Result<bpf_map_info> {
-    // SAFETY: bpf_map_info is plain data.
-    let mut info: bpf_map_info = unsafe { mem::zeroed() };
+/// struct bpf_map_info (the fields up to map_extra).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpfMapInfo {
+    pub map_type: u32,
+    pub id: u32,
+    pub key_size: u32,
+    pub value_size: u32,
+    pub max_entries: u32,
+    pub map_flags: u32,
+    pub name: [u8; 16],
+    pub ifindex: u32,
+    pub btf_vmlinux_value_type_id: u32,
+    pub netns_dev: u64,
+    pub netns_ino: u64,
+    pub btf_id: u32,
+    pub btf_key_type_id: u32,
+    pub btf_value_type_id: u32,
+    pub btf_vmlinux_id: u32,
+    pub map_extra: u64,
+}
+
+pub fn map_info(fd: RawFd) -> Result<BpfMapInfo> {
+    let mut info = BpfMapInfo::default();
     obj_info(fd, &mut info)?;
     Ok(info)
 }
 
+/// struct bpf_prog_info (the fields up to attach_btf_id).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpfProgInfo {
+    pub prog_type: u32,
+    pub id: u32,
+    pub tag: [u8; 8],
+    pub jited_prog_len: u32,
+    pub xlated_prog_len: u32,
+    pub jited_prog_insns: u64,
+    pub xlated_prog_insns: u64,
+    pub load_time: u64,
+    pub created_by_uid: u32,
+    pub nr_map_ids: u32,
+    pub map_ids: u64,
+    pub name: [u8; 16],
+    pub ifindex: u32,
+    /// gpl_compatible:1 and padding.
+    pub gpl_compatible: u32,
+    pub netns_dev: u64,
+    pub netns_ino: u64,
+    pub nr_jited_ksyms: u32,
+    pub nr_jited_func_lens: u32,
+    pub jited_ksyms: u64,
+    pub jited_func_lens: u64,
+    pub btf_id: u32,
+    pub func_info_rec_size: u32,
+    pub func_info: u64,
+    pub nr_func_info: u32,
+    pub nr_line_info: u32,
+    pub line_info: u64,
+    pub jited_line_info: u64,
+    pub nr_jited_line_info: u32,
+    pub line_info_rec_size: u32,
+    pub jited_line_info_rec_size: u32,
+    pub nr_prog_tags: u32,
+    pub prog_tags: u64,
+    pub run_time_ns: u64,
+    pub run_cnt: u64,
+    pub recursion_misses: u64,
+    pub verified_insns: u32,
+    pub attach_btf_obj_id: u32,
+    pub attach_btf_id: u32,
+    pub _pad: u32,
+}
+
 /// A program's info and the IDs of the maps it uses.
-pub fn prog_info(fd: RawFd) -> io::Result<(bpf_prog_info, Vec<u32>)> {
-    // SAFETY: bpf_prog_info is plain data.
-    let mut info: bpf_prog_info = unsafe { mem::zeroed() };
+pub fn prog_info(fd: RawFd) -> Result<(BpfProgInfo, Vec<u32>)> {
+    let mut info = BpfProgInfo::default();
     obj_info(fd, &mut info)?;
     let count = info.nr_map_ids as usize;
     let mut ids = vec![0u32; count];
     if count > 0 {
-        // SAFETY: as above.
-        let mut second: bpf_prog_info = unsafe { mem::zeroed() };
-        second.nr_map_ids = count as u32;
-        second.map_ids = ids.as_mut_ptr() as u64;
+        let mut second = BpfProgInfo { nr_map_ids: count as u32, map_ids: ids.as_mut_ptr() as u64, ..Default::default() };
         obj_info(fd, &mut second)?;
         ids.truncate(second.nr_map_ids.min(count as u32) as usize);
-        info.nr_map_ids = second.nr_map_ids;
     }
     Ok((info, ids))
+}
+
+/// struct bpf_link_info: type, id, prog_id, then a union; we keep the
+/// union raw (tcx: ifindex, attach_type; netfilter: pf, hooknum, priority,
+/// flags).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpfLinkInfo {
+    pub link_type: u32,
+    pub id: u32,
+    pub prog_id: u32,
+    pub _pad: u32,
+    pub extra: [u32; 8],
+}
+
+pub fn link_info(fd: RawFd) -> Result<BpfLinkInfo> {
+    let mut info = BpfLinkInfo::default();
+    obj_info(fd, &mut info)?;
+    Ok(info)
+}
+
+/// struct bpf_btf_info.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpfBtfInfo {
+    pub btf: u64,
+    pub btf_size: u32,
+    pub id: u32,
+    pub name: u64,
+    pub name_len: u32,
+    pub kernel_btf: u32,
 }
 
 #[repr(C)]
@@ -357,37 +440,39 @@ struct ProgLoadAttr {
 pub struct ProgLoad<'a> {
     pub prog_type: u32,
     pub expected_attach_type: u32,
+    pub prog_flags: u32,
+    pub kern_version: u32,
     pub name: [u8; 16],
     pub license: &'a CString,
-    pub insns: &'a [bpf_insn],
+    /// Raw `struct bpf_insn` slots.
+    pub insns: &'a [u8],
     pub btf_fd: Option<RawFd>,
     /// Encoded bpf_func_info records (8 bytes each).
     pub func_info: &'a [u8],
     /// Encoded bpf_line_info records (16 bytes each).
     pub line_info: &'a [u8],
-    /// Module BTF fds for kfunc calls; index 0 is reserved (vmlinux).
+    /// Module BTF fds for kfunc calls; index 0 is reserved.
     pub fd_array: &'a [i32],
-    pub log_level: u32,
-    pub log_size: u32,
 }
 
-/// A load failure with the verifier log.
-#[derive(Debug)]
-pub struct ProgLoadError {
-    pub error: io::Error,
-    pub log: String,
+/// The verifier log settings of one PROG_LOAD attempt.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogAttrs {
+    pub level: u32,
+    pub size: u32,
+    /// Set by the kernel (6.4+): the size the whole log needs.
+    pub true_size: u32,
 }
 
-/// Loads a program. With a log level the verifier log comes back with the
-/// program, as cilium/ebpf keeps it in Program.VerifierLog. EAGAIN is
-/// retried as cilium's sys.ProgLoad does.
-pub fn prog_load(spec: &ProgLoad<'_>) -> Result<(OwnedFd, String), ProgLoadError> {
-    let mut log = vec![0u8; if spec.log_level != 0 { spec.log_size as usize } else { 0 }];
+/// One PROG_LOAD attempt; `log` is the buffer when `log_attrs.level != 0`.
+pub fn prog_load(spec: &ProgLoad<'_>, log_attrs: &mut LogAttrs, log: &mut Vec<u8>) -> Result<OwnedFd> {
     let mut attr = ProgLoadAttr {
         prog_type: spec.prog_type,
-        insn_cnt: spec.insns.len() as u32,
+        insn_cnt: (spec.insns.len() / 8) as u32,
         insns: spec.insns.as_ptr() as u64,
         license: spec.license.as_ptr() as u64,
+        kern_version: spec.kern_version,
+        prog_flags: spec.prog_flags,
         prog_name: spec.name,
         expected_attach_type: spec.expected_attach_type,
         ..Default::default()
@@ -408,22 +493,22 @@ pub fn prog_load(spec: &ProgLoad<'_>) -> Result<(OwnedFd, String), ProgLoadError
     if !spec.fd_array.is_empty() {
         attr.fd_array = spec.fd_array.as_ptr() as u64;
     }
-    if spec.log_level != 0 {
-        attr.log_level = spec.log_level;
-        attr.log_size = log.len() as u32;
+    if log_attrs.level != 0 {
+        log.clear();
+        log.resize(log_attrs.size as usize, 0);
+        attr.log_level = log_attrs.level;
+        attr.log_size = log_attrs.size;
         attr.log_buf = log.as_mut_ptr() as u64;
+    } else {
+        log.clear();
     }
-    let mut attempts = 0;
-    loop {
-        match sys_bpf_fd(BPF_PROG_LOAD, &mut attr) {
-            Ok(fd) => return Ok((fd, log_string(&log))),
-            Err(err) if err.raw_os_error() == Some(libc::EAGAIN) && attempts < 5 => attempts += 1,
-            Err(error) => return Err(ProgLoadError { error, log: log_string(&log) }),
-        }
-    }
+    let result = bpf_fd(BPF_PROG_LOAD, &mut attr);
+    log_attrs.true_size = attr.log_true_size;
+    result
 }
 
-fn log_string(log: &[u8]) -> String {
+/// The C string at the start of a log buffer.
+pub fn log_string(log: &[u8]) -> String {
     let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
     String::from_utf8_lossy(&log[..end]).into_owned()
 }
@@ -450,12 +535,13 @@ struct BtfLoadAttr {
     btf_log_true_size: u32,
 }
 
-/// Loads BTF; on failure the error carries the kernel's BTF log.
-pub fn btf_load(data: &[u8]) -> Result<OwnedFd, ProgLoadError> {
+/// Loads BTF; on failure retries with a log and returns a verifier error
+/// with the kernel's BTF log ("load BTF: ...").
+pub fn btf_load(data: &[u8]) -> Result<OwnedFd> {
     let mut attr = BtfLoadAttr { btf: data.as_ptr() as u64, btf_size: data.len() as u32, ..Default::default() };
-    match sys_bpf_fd(BPF_BTF_LOAD, &mut attr) {
+    match bpf_fd(BPF_BTF_LOAD, &mut attr) {
         Ok(fd) => Ok(fd),
-        Err(_) => {
+        Err(first) => {
             let mut log = vec![0u8; 1 << 20];
             let mut attr = BtfLoadAttr {
                 btf: data.as_ptr() as u64,
@@ -465,9 +551,17 @@ pub fn btf_load(data: &[u8]) -> Result<OwnedFd, ProgLoadError> {
                 btf_log_level: 1,
                 ..Default::default()
             };
-            match sys_bpf_fd(BPF_BTF_LOAD, &mut attr) {
+            match bpf_fd(BPF_BTF_LOAD, &mut attr) {
                 Ok(fd) => Ok(fd),
-                Err(error) => Err(ProgLoadError { error, log: log_string(&log) }),
+                Err(err) => {
+                    let errno = err.raw_os_error().or(first.raw_os_error());
+                    Err(Error::Verifier(crate::error::VerifierError::with_log(
+                        "load BTF",
+                        err.to_string(),
+                        errno,
+                        &log,
+                    )))
+                }
             }
         }
     }
@@ -477,23 +571,62 @@ pub fn btf_load(data: &[u8]) -> Result<OwnedFd, ProgLoadError> {
 #[derive(Default)]
 struct LinkCreateAttr {
     prog_fd: u32,
-    target_ifindex: u32,
+    target_fd: u32,
     attach_type: u32,
     flags: u32,
-    relative_id: u32,
-    _pad: u32,
-    expected_revision: u64,
+    /// tcx: relative_fd/relative_id; netfilter: pf.
+    a: u32,
+    /// netfilter: hooknum.
+    b: u32,
+    /// tcx: expected_revision (u64); netfilter: priority (i32) and flags.
+    c: u64,
+    _rest: [u64; 2],
 }
 
-/// Attaches a program to a device's tcx list. `after_link` places it after
-/// that link, as cilium's link.AfterLinkByID anchor does.
-pub fn tcx_attach(prog_fd: RawFd, ifindex: u32, attach_type: u32, anchor: Option<(u32, bool)>) -> io::Result<OwnedFd> {
-    let mut attr = LinkCreateAttr { prog_fd: prog_fd as u32, target_ifindex: ifindex, attach_type, ..Default::default() };
-    if let Some((link_id, before)) = anchor {
-        attr.flags = BPF_F_LINK | BPF_F_ID | if before { BPF_F_BEFORE } else { BPF_F_AFTER };
-        attr.relative_id = link_id;
+/// LINK_CREATE of a tcx link; `relative` is (flags, id) for an anchor.
+pub fn tcx_link_create(prog_fd: RawFd, ifindex: u32, attach_type: u32, flags: u32, relative_id: u32, expected_revision: u64) -> Result<OwnedFd> {
+    let mut attr = LinkCreateAttr {
+        prog_fd: prog_fd as u32,
+        target_fd: ifindex,
+        attach_type,
+        flags,
+        a: relative_id,
+        c: expected_revision,
+        ..Default::default()
+    };
+    bpf_fd(BPF_LINK_CREATE, &mut attr)
+}
+
+/// LINK_CREATE of a netfilter link.
+pub fn netfilter_link_create(prog_fd: RawFd, pf: u32, hooknum: u32, priority: i32, flags: u32) -> Result<OwnedFd> {
+    let mut attr = LinkCreateAttr {
+        prog_fd: prog_fd as u32,
+        attach_type: crate::types::AttachType::NETFILTER.0,
+        a: pf,
+        b: hooknum,
+        c: (priority as u32 as u64) | ((flags as u64) << 32),
+        ..Default::default()
+    };
+    bpf_fd(BPF_LINK_CREATE, &mut attr)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct LinkUpdateAttr {
+    link_fd: u32,
+    new_prog_fd: u32,
+    flags: u32,
+    old_prog_fd: u32,
+}
+
+/// BPF_LINK_UPDATE: swaps the link's program atomically.
+pub fn link_update(link_fd: RawFd, new_prog_fd: RawFd, old_prog_fd: Option<RawFd>) -> Result<()> {
+    let mut attr = LinkUpdateAttr { link_fd: link_fd as u32, new_prog_fd: new_prog_fd as u32, ..Default::default() };
+    if let Some(old) = old_prog_fd {
+        attr.flags = BPF_F_REPLACE;
+        attr.old_prog_fd = old as u32;
     }
-    sys_bpf_fd(BPF_LINK_CREATE, &mut attr)
+    bpf(BPF_LINK_UPDATE, &mut attr).map(|_| ())
 }
 
 #[repr(C)]
@@ -502,22 +635,15 @@ struct LinkDetachAttr {
     link_fd: u32,
 }
 
-pub fn link_detach(fd: RawFd) -> io::Result<()> {
+pub fn link_detach(fd: RawFd) -> Result<()> {
     let mut attr = LinkDetachAttr { link_fd: fd as u32 };
-    sys_bpf(BPF_LINK_DETACH, &mut attr).map(|_| ())
-}
-
-/// The ID of a link (bpf_link_info.id at offset 4).
-pub fn link_id(fd: RawFd) -> io::Result<u32> {
-    let mut info = [0u32; 32];
-    obj_info(fd, &mut info)?;
-    Ok(info[1])
+    bpf(BPF_LINK_DETACH, &mut attr).map(|_| ())
 }
 
 #[repr(C)]
 #[derive(Default)]
 struct ProgQueryAttr {
-    target_ifindex: u32,
+    target_fd: u32,
     attach_type: u32,
     query_flags: u32,
     attach_flags: u32,
@@ -530,21 +656,32 @@ struct ProgQueryAttr {
     revision: u64,
 }
 
-/// The program and link IDs attached to a device's tcx hook, in order.
-pub fn tcx_query(ifindex: u32, attach_type: u32) -> io::Result<Vec<(u32, u32)>> {
-    let mut prog_ids = vec![0u32; 64];
-    let mut link_ids = vec![0u32; 64];
-    let mut attr = ProgQueryAttr {
-        target_ifindex: ifindex,
-        attach_type,
-        prog_ids: prog_ids.as_mut_ptr() as u64,
-        link_ids: link_ids.as_mut_ptr() as u64,
-        count: 64,
-        ..Default::default()
-    };
-    sys_bpf(BPF_PROG_QUERY, &mut attr)?;
-    let count = attr.count.min(64) as usize;
-    Ok((0..count).map(|i| (prog_ids[i], link_ids[i])).collect())
+/// BPF_PROG_QUERY of a device hook: (program ID, link ID) in order, and the
+/// revision. Grows the buffers when the kernel reports more programs.
+pub fn prog_query(ifindex: u32, attach_type: u32) -> Result<(Vec<(u32, u32)>, u64)> {
+    let mut capacity = 64usize;
+    loop {
+        let mut prog_ids = vec![0u32; capacity];
+        let mut link_ids = vec![0u32; capacity];
+        let mut attr = ProgQueryAttr {
+            target_fd: ifindex,
+            attach_type,
+            prog_ids: prog_ids.as_mut_ptr() as u64,
+            link_ids: link_ids.as_mut_ptr() as u64,
+            count: capacity as u32,
+            ..Default::default()
+        };
+        match bpf(BPF_PROG_QUERY, &mut attr) {
+            Ok(_) => {
+                let count = (attr.count as usize).min(capacity);
+                return Ok(((0..count).map(|i| (prog_ids[i], link_ids[i])).collect(), attr.revision));
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOSPC) && attr.count as usize > capacity => {
+                capacity = attr.count as usize;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[repr(C)]
@@ -553,163 +690,11 @@ struct EnableStatsAttr {
     stats_type: u32,
 }
 
-/// Turns on run_cnt/run_time_ns accounting while the returned fd is open.
-pub fn enable_run_stats() -> io::Result<OwnedFd> {
+/// Turns on run_cnt/run_time_ns accounting while the returned fd is open
+/// (ebpf.EnableStats(BPF_STATS_RUN_TIME)).
+pub fn enable_run_stats() -> Result<OwnedFd> {
     let mut attr = EnableStatsAttr { stats_type: 0 };
-    sys_bpf_fd(BPF_ENABLE_STATS, &mut attr)
-}
-
-/// Kernel features the loader adapts to, probed once.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Features {
-    pub btf_func: bool,
-    pub btf_func_global: bool,
-    pub btf_datasec: bool,
-    pub btf_float: bool,
-    pub btf_decl_tag: bool,
-    pub btf_type_tag: bool,
-    pub btf_enum64: bool,
-    pub mmapable_maps: bool,
-    pub ktime_get_coarse_ns: bool,
-}
-
-impl Features {
-    pub fn btf_features(&self) -> aya_obj::btf::BtfFeatures {
-        aya_obj::btf::BtfFeatures::new(
-            self.btf_func,
-            self.btf_func_global,
-            self.btf_datasec,
-            self.btf_float,
-            self.btf_decl_tag,
-            self.btf_type_tag,
-            self.btf_enum64,
-        )
-    }
-}
-
-pub fn features() -> &'static Features {
-    static FEATURES: OnceLock<Features> = OnceLock::new();
-    FEATURES.get_or_init(|| Features {
-        btf_func: probe_btf(btf_func(FuncLinkage::Static)),
-        btf_func_global: probe_btf(btf_func(FuncLinkage::Global)),
-        btf_datasec: probe_btf(btf_datasec()),
-        btf_float: probe_btf(btf_float()),
-        btf_decl_tag: probe_btf(btf_decl_tag()),
-        btf_type_tag: probe_btf(btf_type_tag()),
-        btf_enum64: probe_btf(btf_enum64()),
-        mmapable_maps: probe_mmapable(),
-        ktime_get_coarse_ns: probe_helper(crate::elf::PROG_TYPE_SCHED_CLS, 160),
-    })
-}
-
-fn probe_btf(btf: Btf) -> bool {
-    btf_load(&btf.to_bytes()).is_ok()
-}
-
-fn btf_int(btf: &mut Btf) -> u32 {
-    let name = btf.add_string("int");
-    btf.add_type(BtfType::Int(Int::new(name, 4, IntEncoding::Signed, 0)))
-}
-
-fn btf_func(linkage: FuncLinkage) -> Btf {
-    let mut btf = Btf::new();
-    let int = btf_int(&mut btf);
-    let a = btf.add_string("a");
-    let b = btf.add_string("b");
-    let params = vec![BtfParam { name_offset: a, btf_type: int }, BtfParam { name_offset: b, btf_type: int }];
-    let proto = btf.add_type(BtfType::FuncProto(FuncProto::new(params, int)));
-    let name = btf.add_string("inc");
-    btf.add_type(BtfType::Func(Func::new(name, proto, linkage)));
-    btf
-}
-
-fn btf_datasec() -> Btf {
-    let mut btf = Btf::new();
-    let int = btf_int(&mut btf);
-    let name = btf.add_string("foo");
-    let var = btf.add_type(BtfType::Var(Var::new(name, int, VarLinkage::Static)));
-    let name = btf.add_string(".data");
-    let entries = vec![DataSecEntry { btf_type: var, offset: 0, size: 4 }];
-    btf.add_type(BtfType::DataSec(DataSec::new(name, entries, 4)));
-    btf
-}
-
-fn btf_float() -> Btf {
-    let mut btf = Btf::new();
-    let name = btf.add_string("float");
-    btf.add_type(BtfType::Float(Float::new(name, 16)));
-    btf
-}
-
-fn btf_decl_tag() -> Btf {
-    let mut btf = Btf::new();
-    let int = btf_int(&mut btf);
-    let name = btf.add_string("foo");
-    let var = btf.add_type(BtfType::Var(Var::new(name, int, VarLinkage::Static)));
-    let name = btf.add_string("decl_tag");
-    btf.add_type(BtfType::DeclTag(DeclTag::new(name, var, -1)));
-    btf
-}
-
-fn btf_type_tag() -> Btf {
-    let mut btf = Btf::new();
-    let int = btf.add_type(BtfType::Int(Int::new(0, 4, IntEncoding::Signed, 0)));
-    let name = btf.add_string("int");
-    let tag = btf.add_type(BtfType::TypeTag(TypeTag::new(name, int)));
-    btf.add_type(BtfType::Ptr(Ptr::new(0, tag)));
-    btf
-}
-
-fn btf_enum64() -> Btf {
-    let mut btf = Btf::new();
-    let name = btf.add_string("enum64");
-    let a = btf.add_string("a");
-    btf.add_type(BtfType::Enum64(Enum64::new(name, true, vec![BtfEnum64::new(a, 1)])));
-    btf
-}
-
-fn probe_mmapable() -> bool {
-    map_create(&MapCreate {
-        map_type: BPF_MAP_TYPE_ARRAY,
-        key_size: 4,
-        value_size: 4,
-        max_entries: 1,
-        map_flags: BPF_F_MMAPABLE,
-        name: [0; 16],
-    })
-    .is_ok()
-}
-
-fn raw_insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
-    // SAFETY: bpf_insn is plain data.
-    let mut ins: bpf_insn = unsafe { mem::zeroed() };
-    ins.code = code;
-    ins.set_dst_reg(dst);
-    ins.set_src_reg(src);
-    ins.off = off;
-    ins.imm = imm;
-    ins
-}
-
-/// Whether a program of prog_type may call the helper, as cilium's
-/// features.HaveProgramHelper probes it.
-fn probe_helper(prog_type: u32, helper: i32) -> bool {
-    let insns = [raw_insn(0x85, 0, 0, 0, helper), raw_insn(0xb7, 0, 0, 0, 0), raw_insn(0x95, 0, 0, 0, 0)];
-    let license = CString::new("GPL").unwrap();
-    prog_load(&ProgLoad {
-        prog_type,
-        expected_attach_type: 0,
-        name: [0; 16],
-        license: &license,
-        insns: &insns,
-        btf_fd: None,
-        func_info: &[],
-        line_info: &[],
-        fd_array: &[],
-        log_level: 0,
-        log_size: 0,
-    })
-    .is_ok()
+    bpf_fd(BPF_ENABLE_STATS, &mut attr)
 }
 
 #[repr(C)]
@@ -723,46 +708,108 @@ struct TestRunAttr {
     data_out: u64,
     repeat: u32,
     duration: u32,
+    ctx_size_in: u32,
+    ctx_size_out: u32,
+    ctx_in: u64,
+    ctx_out: u64,
+    flags: u32,
+    cpu: u32,
+    batch_size: u32,
+    _pad: u32,
 }
 
-/// BPF_PROG_TEST_RUN with `data` as the packet; returns the program's
-/// return value (Program.Test).
-pub fn prog_test_run(fd: RawFd, data: &[u8]) -> io::Result<u32> {
-    let mut out = vec![0u8; data.len() + 256];
+/// The result of BPF_PROG_TEST_RUN.
+#[derive(Clone, Debug, Default)]
+pub struct TestRunResult {
+    pub retval: u32,
+    pub data_out: Vec<u8>,
+    pub duration_ns: u32,
+}
+
+/// BPF_PROG_TEST_RUN with `data` as the packet, repeated `repeat` times.
+pub fn prog_test_run(fd: RawFd, data: &[u8], data_out_size: usize, repeat: u32) -> Result<TestRunResult> {
+    let mut out = vec![0u8; data_out_size];
     let mut attr = TestRunAttr {
         prog_fd: fd as u32,
         data_size_in: data.len() as u32,
         data_size_out: out.len() as u32,
         data_in: data.as_ptr() as u64,
-        data_out: out.as_mut_ptr() as u64,
-        repeat: 1,
+        data_out: if out.is_empty() { 0 } else { out.as_mut_ptr() as u64 },
+        repeat,
         ..Default::default()
     };
-    sys_bpf(10, &mut attr)?;
-    Ok(attr.retval)
+    loop {
+        match bpf(BPF_PROG_TEST_RUN, &mut attr) {
+            Ok(_) => break,
+            // cilium retries EINTR (a signal during a long run).
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    out.truncate((attr.data_size_out as usize).min(out.len()));
+    Ok(TestRunResult { retval: attr.retval, data_out: out, duration_ns: attr.duration })
 }
 
-/// The number of possible CPUs (/sys/devices/system/cpu/possible), for
-/// per-CPU map values.
-pub fn possible_cpus() -> io::Result<usize> {
-    let text = std::fs::read_to_string("/sys/devices/system/cpu/possible")?;
+/// The kernel BTF objects of loaded modules, in ID order (load order), as
+/// cilium's btf.HandleIterator walks them: (module name, BTF fd). Before
+/// 5.11 there is no module BTF (bpf_btf_info has no name: E2BIG).
+pub fn module_btfs() -> Result<Vec<(String, OwnedFd)>> {
+    let mut out = Vec::new();
+    let mut id = 0u32;
+    while let Some(next) = next_id(BPF_BTF_GET_NEXT_ID, id)? {
+        id = next;
+        let fd = match fd_by_id(BPF_BTF_GET_FD_BY_ID, id) {
+            Ok(fd) => fd,
+            // Unloaded since the ID was listed.
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(err) => return Err(err),
+        };
+        let mut name = [0u8; 64];
+        let mut info = BpfBtfInfo { name: name.as_mut_ptr() as u64, name_len: name.len() as u32, ..Default::default() };
+        match obj_info(fd.as_raw_fd(), &mut info) {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(libc::E2BIG) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        }
+        if info.kernel_btf == 0 {
+            continue;
+        }
+        let name = log_string(&name);
+        if name == "vmlinux" || name.is_empty() {
+            continue;
+        }
+        out.push((name, fd));
+    }
+    Ok(out)
+}
+
+/// The number of possible CPUs (ebpf.PossibleCPU).
+pub fn possible_cpus() -> Result<usize> {
+    static CPUS: std::sync::OnceLock<std::result::Result<usize, String>> = std::sync::OnceLock::new();
+    CPUS.get_or_init(|| {
+        let text = std::fs::read_to_string("/sys/devices/system/cpu/possible").map_err(|e| e.to_string())?;
+        parse_cpu_list(&text)
+    })
+    .clone()
+    .map_err(|e| crate::err!("can't read number of possible CPUs: {e}"))
+}
+
+fn parse_cpu_list(text: &str) -> std::result::Result<usize, String> {
     let mut count = 0;
     for part in text.trim().split(',') {
         match part.split_once('-') {
             Some((a, b)) => {
-                let a: usize = a.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, text.clone()))?;
-                let b: usize = b.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, text.clone()))?;
+                let a: usize = a.parse().map_err(|_| format!("invalid cpu list {text:?}"))?;
+                let b: usize = b.parse().map_err(|_| format!("invalid cpu list {text:?}"))?;
                 count += b - a + 1;
             }
-            None => count += 1,
+            None => {
+                part.parse::<usize>().map_err(|_| format!("invalid cpu list {text:?}"))?;
+                count += 1
+            }
         }
     }
     Ok(count)
-}
-
-/// A raw fd, borrowed for a call.
-pub fn raw(fd: &OwnedFd) -> RawFd {
-    fd.as_raw_fd()
 }
 
 #[cfg(test)]
@@ -773,20 +820,20 @@ mod tests {
     fn struct_sizes_match_uapi() {
         assert_eq!(mem::size_of::<MapCreateAttr>(), 72);
         assert_eq!(mem::size_of::<MapElemAttr>(), 32);
+        assert_eq!(mem::size_of::<MapBatchAttr>(), 56);
         assert_eq!(mem::size_of::<ProgLoadAttr>(), 144);
-        assert_eq!(memoffset_prog_name(), 48);
-        assert_eq!(mem::size_of::<LinkCreateAttr>(), 32);
-        assert_eq!(mem::size_of::<ProgQueryAttr>(), 56);
-    }
-
-    fn memoffset_prog_name() -> usize {
-        let attr = ProgLoadAttr::default();
-        (&attr.prog_name as *const _ as usize) - (&attr as *const _ as usize)
+        assert_eq!(mem::size_of::<ProgQueryAttr>(), 64);
+        assert_eq!(mem::size_of::<LinkCreateAttr>(), 48);
+        assert_eq!(mem::size_of::<BpfMapInfo>(), 88);
+        assert_eq!(mem::size_of::<BpfProgInfo>(), 232);
+        assert_eq!(mem::size_of::<TestRunAttr>(), 80);
     }
 
     #[test]
-    fn parses_processed() {
+    fn parses_processed_and_cpus() {
         assert_eq!(verifier_processed("x\nprocessed 1234 insns (limit 1000000) max_states"), Some(1234));
         assert_eq!(verifier_processed("nothing"), None);
+        assert_eq!(parse_cpu_list("0-3\n"), Ok(4));
+        assert_eq!(parse_cpu_list("0,2-3"), Ok(3));
     }
 }

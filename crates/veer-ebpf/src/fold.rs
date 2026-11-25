@@ -1,99 +1,60 @@
-//! Load-time settings, ported from internal/app/kernel_load_settings_linux.go
-//! and kernel_tc_clock_linux.go.
+//! Load-time instruction rewrites, ported from
+//! internal/app/kernel_load_settings_linux.go (foldKernelLoadSettings) and
+//! kernel_tc_clock_linux.go (useKernelCoarseClock).
 //!
-//! Go rewrites cilium/ebpf's symbolic instructions before map relocation; we
-//! rewrite the linked raw instructions after aya-obj relocated them, so a read
-//! of the setting is a `ld_imm64` with src BPF_PSEUDO_MAP_VALUE, the `.rodata`
-//! map fd in the first half and the setting's offset in the second.
+//! They run on a [`CollectionSpec`](crate::spec::CollectionSpec)'s linked
+//! programs before load, as in Go: a read of a setting is an `LD_IMM64`
+//! with src `PSEUDO_MAP_VALUE`, the map placeholder of the setting's
+//! section in the first slot's imm and the setting's offset in the second.
 
-use std::collections::HashSet;
-
-use aya_obj::generated::bpf_insn;
+use crate::asm::{self, Instruction};
 
 /// The setting that turns traffic statistics on (forward-tc-bpf.c,
-/// forward-xdp-bpf.c).
+/// forward-xdp-bpf.c): Go's kernelLoadTrafficStatsVariable.
 pub const TRAFFIC_STATS_VARIABLE: &str = "forward_load_traffic_stats";
 
-const BPF_LD_IMM64: u8 = 0x18; // BPF_LD | BPF_IMM | BPF_DW
-const BPF_LDX_MEM_W: u8 = 0x61; // BPF_LDX | BPF_MEM | BPF_W
-const BPF_JA: u8 = 0x05; // BPF_JMP | BPF_JA | BPF_K
-const BPF_MOV64_IMM: u8 = 0xb7; // BPF_ALU64 | BPF_MOV | BPF_K
-const BPF_CALL: u8 = 0x85; // BPF_JMP | BPF_CALL | BPF_K
-const BPF_PSEUDO_MAP_VALUE: u8 = 2;
-const BPF_FUNC_KTIME_GET_NS: i32 = 5;
-const BPF_FUNC_KTIME_GET_COARSE_NS: i32 = 160;
-
-fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
-    let mut ins: bpf_insn = unsafe { std::mem::zeroed() };
-    ins.code = code;
-    ins.set_dst_reg(dst);
-    ins.set_src_reg(src);
-    ins.off = off;
-    ins.imm = imm;
-    ins
+/// kernelLoadSettingsTag: names the load-time settings for the hot restart
+/// object hash.
+pub fn load_settings_tag(enable_traffic_stats: bool) -> String {
+    format!("{TRAFFIC_STATS_VARIABLE}={}", enable_traffic_stats as u8)
 }
 
-/// The raw indices jumps land on: what Go's foldKernelLoadSettings collects
-/// in `targets`. Calls and exits are not jumps; `gotol` (BPF_JMP32 | BPF_JA)
-/// jumps by its immediate.
-fn jump_targets(insns: &[bpf_insn]) -> HashSet<i64> {
-    let mut targets = HashSet::new();
-    let mut i = 0;
-    while i < insns.len() {
-        let ins = &insns[i];
-        if ins.code == BPF_LD_IMM64 {
-            i += 2;
-            continue;
-        }
-        let class = ins.code & 0x07;
-        if class == 0x05 || class == 0x06 {
-            let op = ins.code & 0xf0;
-            // BPF_CALL 0x80, BPF_EXIT 0x90.
-            if op != 0x80 && op != 0x90 {
-                let jump = if class == 0x06 && op == 0x00 { ins.imm as i64 } else { ins.off as i64 };
-                targets.insert(i as i64 + 1 + jump);
-            }
-        }
-        i += 1;
-    }
-    targets
-}
-
-/// Turns reads of a setting into its value, as foldKernelLoadSettings does:
-/// a 32-bit load right after the 64-bit load of the setting's address folds
-/// into the register that held the address (the pair becomes the value and
-/// a jump to the next instruction) or, into another register, becomes a
-/// move of the value. Loads that a jump lands on stay. Returns the number of
-/// reads folded.
-pub fn fold_setting(insns: &mut [bpf_insn], rodata_fd: i32, offset: u32, value: i64) -> usize {
-    let targets = jump_targets(insns);
+/// Turns reads of a setting into its value, as foldKernelLoadSettings does
+/// for one program: a 32-bit load right after the 64-bit load of the
+/// setting's address folds into the register that held the address (the
+/// pair becomes the value and a jump to the next instruction) or, into
+/// another register, becomes a move of the value. Loads that a jump lands
+/// on stay. `map_ref` is the section's map placeholder. Returns the number
+/// of reads folded.
+pub fn fold_setting(insns: &mut [Instruction], map_ref: i32, offset: u32, value: i64) -> usize {
+    let targets = asm::jump_targets(insns);
     let mut folded = 0;
     let mut i = 0;
     while i < insns.len() {
-        if insns[i].code != BPF_LD_IMM64 {
+        if !insns[i].is_ld_imm64() {
             i += 1;
             continue;
         }
         let load_at = i + 2;
         let addr = insns[i];
         let matches = load_at < insns.len()
-            && addr.src_reg() == BPF_PSEUDO_MAP_VALUE
-            && addr.imm == rodata_fd
+            && addr.src() == asm::PSEUDO_MAP_VALUE
+            && addr.imm == map_ref
             && insns[i + 1].imm as u32 == offset;
         if matches {
             let load = insns[load_at];
-            if load.code == BPF_LDX_MEM_W
-                && load.src_reg() == addr.dst_reg()
+            if load.code == asm::OP_LDX_MEM_W
+                && load.src() == addr.dst()
                 && load.off == 0
                 && !targets.contains(&(load_at as i64))
             {
-                if load.dst_reg() == addr.dst_reg() {
-                    insns[i].set_src_reg(0);
+                if load.dst() == addr.dst() {
+                    insns[i].set_src(0);
                     insns[i].imm = value as i32;
                     insns[i + 1].imm = (value >> 32) as i32;
-                    insns[load_at] = insn(BPF_JA, 0, 0, 0, 0);
+                    insns[load_at] = Instruction::ja(0);
                 } else {
-                    insns[load_at] = insn(BPF_MOV64_IMM, load.dst_reg(), 0, 0, value as i32);
+                    insns[load_at] = Instruction::mov64_imm(load.dst(), value as i32);
                 }
                 folded += 1;
             }
@@ -104,18 +65,19 @@ pub fn fold_setting(insns: &mut [bpf_insn], rodata_fd: i32, offset: u32, value: 
 }
 
 /// Switches every bpf_ktime_get_ns call to bpf_ktime_get_coarse_ns, as
-/// useKernelCoarseClock does. Returns the number of calls changed.
-pub fn use_coarse_clock(insns: &mut [bpf_insn]) -> usize {
+/// useKernelCoarseClock does for one program. Returns the number of calls
+/// changed.
+pub fn use_coarse_clock(insns: &mut [Instruction]) -> usize {
     let mut changed = 0;
     let mut i = 0;
     while i < insns.len() {
         let ins = &mut insns[i];
-        if ins.code == BPF_LD_IMM64 {
+        if ins.is_ld_imm64() {
             i += 2;
             continue;
         }
-        if ins.code == BPF_CALL && ins.src_reg() == 0 && ins.imm == BPF_FUNC_KTIME_GET_NS {
-            ins.imm = BPF_FUNC_KTIME_GET_COARSE_NS;
+        if ins.is_builtin_call() && ins.imm == asm::FN_KTIME_GET_NS {
+            ins.imm = asm::FN_KTIME_GET_COARSE_NS;
             changed += 1;
         }
         i += 1;
@@ -126,37 +88,38 @@ pub fn use_coarse_clock(insns: &mut [bpf_insn]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asm::{OP_LDX_MEM_W, OP_LD_IMM64, PSEUDO_MAP_VALUE};
 
-    fn ld_map_value(dst: u8, fd: i32, offset: u32) -> [bpf_insn; 2] {
-        [insn(BPF_LD_IMM64, dst, BPF_PSEUDO_MAP_VALUE, 0, fd), insn(0, 0, 0, 0, offset as i32)]
+    fn ld_map_value(dst: u8, map_ref: i32, offset: u32) -> [Instruction; 2] {
+        [Instruction::new(OP_LD_IMM64, dst, PSEUDO_MAP_VALUE, 0, map_ref), Instruction::new(0, 0, 0, 0, offset as i32)]
     }
 
     #[test]
     fn folds_into_the_address_register() {
         let [a, b] = ld_map_value(1, 7, 4);
-        let mut insns = vec![a, b, insn(BPF_LDX_MEM_W, 1, 1, 0, 0), insn(0x95, 0, 0, 0, 0)];
+        let mut insns = vec![a, b, Instruction::new(OP_LDX_MEM_W, 1, 1, 0, 0), Instruction::exit()];
         assert_eq!(fold_setting(&mut insns, 7, 4, 1), 1);
-        assert_eq!((insns[0].src_reg(), insns[0].imm, insns[1].imm), (0, 1, 0));
-        assert_eq!((insns[2].code, insns[2].off), (BPF_JA, 0));
+        assert_eq!((insns[0].src(), insns[0].imm, insns[1].imm), (0, 1, 0));
+        assert_eq!((insns[2].code, insns[2].off), (asm::OP_JA, 0));
     }
 
     #[test]
     fn folds_into_another_register() {
         let [a, b] = ld_map_value(1, 7, 4);
-        let mut insns = vec![a, b, insn(BPF_LDX_MEM_W, 2, 1, 0, 0)];
+        let mut insns = vec![a, b, Instruction::new(OP_LDX_MEM_W, 2, 1, 0, 0)];
         assert_eq!(fold_setting(&mut insns, 7, 4, 1), 1);
-        assert_eq!(insns[0].src_reg(), BPF_PSEUDO_MAP_VALUE);
-        assert_eq!((insns[2].code, insns[2].dst_reg(), insns[2].imm), (BPF_MOV64_IMM, 2, 1));
+        assert_eq!(insns[0].src(), PSEUDO_MAP_VALUE);
+        assert_eq!((insns[2].code, insns[2].dst(), insns[2].imm), (asm::OP_MOV64_IMM, 2, 1));
     }
 
     #[test]
     fn leaves_jump_targets_and_other_reads() {
         let [a, b] = ld_map_value(1, 7, 4);
         // A jump to the load (index 3) keeps it.
-        let mut insns = vec![insn(0x05, 0, 0, 2, 0), a, b, insn(BPF_LDX_MEM_W, 1, 1, 0, 0)];
+        let mut insns = vec![Instruction::ja(2), a, b, Instruction::new(OP_LDX_MEM_W, 1, 1, 0, 0)];
         assert_eq!(fold_setting(&mut insns, 7, 4, 1), 0);
         // Another offset, another map, or a load with an offset stays.
-        let mut insns = vec![a, b, insn(BPF_LDX_MEM_W, 1, 1, 4, 0)];
+        let mut insns = vec![a, b, Instruction::new(OP_LDX_MEM_W, 1, 1, 4, 0)];
         assert_eq!(fold_setting(&mut insns, 7, 4, 1), 0);
         assert_eq!(fold_setting(&mut insns, 7, 8, 1), 0);
         assert_eq!(fold_setting(&mut insns, 9, 4, 1), 0);
@@ -164,8 +127,14 @@ mod tests {
 
     #[test]
     fn coarse_clock_rewrites_helper_calls_only() {
-        let mut insns = vec![insn(BPF_CALL, 0, 0, 0, 5), insn(BPF_CALL, 0, 1, 0, 5), insn(BPF_CALL, 0, 0, 0, 6)];
+        let mut insns = vec![Instruction::call(5), Instruction::new(asm::OP_CALL, 0, 1, 0, 5), Instruction::call(6)];
         assert_eq!(use_coarse_clock(&mut insns), 1);
         assert_eq!((insns[0].imm, insns[1].imm, insns[2].imm), (160, 5, 6));
+    }
+
+    #[test]
+    fn settings_tag() {
+        assert_eq!(load_settings_tag(true), "forward_load_traffic_stats=1");
+        assert_eq!(load_settings_tag(false), "forward_load_traffic_stats=0");
     }
 }

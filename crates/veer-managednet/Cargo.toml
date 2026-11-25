@@ -7,3 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# A safe rtnetlink socket for the private netlink helper (src/nl.rs) until
+# veer-sys provides nlretry and the link/address/neighbour calls.
+netlink-sys = { version = "0.8.7", default-features = false }
+
+[dev-dependencies]
+serde_json = { workspace = true }

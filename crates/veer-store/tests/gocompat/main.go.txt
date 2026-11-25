@@ -1,0 +1,503 @@
+// storecompat: the Go side of the veer-store cross-compatibility test
+// (crates/veer-store/tests/gocompat.rs). It is kept here as .go.txt so the
+// repository's Go build never sees it.
+//
+// Run it against the Go baseline, never inside the repo's Go tree:
+//
+//	mkdir -p /tmp/gobase && git archive riir-go-baseline | tar -x -C /tmp/gobase
+//	mkdir -p /tmp/gobase/cmd/storecompat
+//	cp crates/veer-store/tests/gocompat/main.go.txt /tmp/gobase/cmd/storecompat/main.go
+//	(cd /tmp/gobase && go build -o storecompat ./cmd/storecompat)
+//	VEER_STORE_GOCOMPAT_BIN=/tmp/gobase/storecompat cargo test -p veer-store --test gocompat -- --ignored
+//
+// (On Windows build storecompat.exe; modernc.org/sqlite is pure Go.)
+//
+// Modes (each opens the file with store.InitDB, capturing its log lines):
+//
+//	storecompat fill <db>   writes the Go fixture rows into every table
+//	storecompat dump <db>   prints schema, pragmas, raw rows and store reads
+//
+// Output is one JSON object on stdout; "migrate_log" lists the log lines
+// InitDB wrote (without the timestamp prefix).
+package main
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+// dumpNowUnixMS is the fixed "now" the dump uses for time-dependent reads.
+const dumpNowUnixMS = 2000000000000
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: storecompat fill|dump <db>")
+		os.Exit(2)
+	}
+	mode, path := os.Args[1], os.Args[2]
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	log.SetFlags(0)
+	db, err := store.InitDB(path)
+	if err != nil {
+		fatal("InitDB: %v", err)
+	}
+	defer db.Close()
+	out := map[string]any{}
+	switch mode {
+	case "fill":
+		if err := fill(db); err != nil {
+			fatal("fill: %v", err)
+		}
+	case "dump":
+		if err := dump(db, out); err != nil {
+			fatal("dump: %v", err)
+		}
+	default:
+		fatal("unknown mode %q", mode)
+	}
+	lines := []string{}
+	for _, line := range strings.Split(strings.TrimRight(logBuf.String(), "\n"), "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	out["migrate_log"] = lines
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", " ")
+	if err := enc.Encode(out); err != nil {
+		fatal("encode: %v", err)
+	}
+}
+
+func fatal(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "storecompat: "+format+"\n", args...)
+	os.Exit(1)
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// fill writes the Go fixture. The Rust test knows these rows only through
+// the dump, so they only have to cover every table and column.
+func fill(db *sql.DB) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	r1 := must(store.AddRule(db, &store.Rule{InInterface: "eth0", InIP: "0.0.0.0", InPort: 8080, OutInterface: "eth1", OutIP: "192.0.2.10", OutSourceIP: "192.0.2.1", OutPort: 80, Protocol: "tcp", Remark: "web <&> \"quoted\" 规则 é", Tag: "edge", Enabled: true, Transparent: false, EnginePreference: "auto"}))
+	must(store.AddRule(db, &store.Rule{InInterface: "", InIP: "198.51.100.1", InPort: 53, OutIP: "192.0.2.53", OutPort: 53, Protocol: "UDP", Tag: "dns", Enabled: false, Transparent: true, EnginePreference: "kernel"}))
+	check(store.UpdateRule(db, &store.Rule{ID: r1, InInterface: "eth0", InIP: "0.0.0.0", InPort: 8081, OutInterface: "eth1", OutIP: "192.0.2.10", OutSourceIP: "192.0.2.1", OutPort: 80, Protocol: "tcp", Remark: "web <&> \"quoted\" 规则 é", Tag: "edge", Enabled: true, EnginePreference: "auto"}))
+	s1 := must(store.AddSite(db, &store.Site{Domain: "Example.com", ListenIP: "0.0.0.0", ListenIface: "eth0", BackendIP: "192.0.2.20", BackendSourceIP: "192.0.2.1", BackendHTTP: 8080, Tag: "web", Enabled: true}))
+	must(store.AddSite(db, &store.Site{Domain: "secure.example.com", ListenIP: "::", BackendIP: "192.0.2.21", BackendHTTPS: 8443, QUIC: true, Enabled: true, Transparent: true}))
+	check(store.SetSiteEnabled(db, s1, true))
+	g1 := must(store.AddRange(db, &store.PortRange{InInterface: "eth0", InIP: "0.0.0.0", StartPort: 10000, EndPort: 10100, OutInterface: "eth1", OutIP: "192.0.2.30", OutStartPort: 20000, Protocol: "tcp+udp", Remark: "range\ttab", Tag: "bulk", Enabled: true}))
+	check(store.SetRangeEnabled(db, g1, false))
+	must(store.AddEgressNAT(db, &store.EgressNAT{ParentInterface: "vmbr0", ChildInterface: "tap100i0", OutInterface: "eth0", OutSourceIP: "203.0.113.5", Protocol: "tcp+udp+icmp", NATType: "full_cone", Enabled: true}))
+	must(store.AddIPv6Assignment(db, &store.IPv6Assignment{ParentInterface: "eth0", TargetInterface: "tap101i0", ParentPrefix: "2001:db8::/48", AssignedPrefix: "2001:db8:1::/64", Address: "2001:db8:1::", PrefixLen: 64, Remark: "vm", Enabled: true}))
+	must(store.AddIPv6Assignment(db, &store.IPv6Assignment{ParentInterface: "eth0", TargetInterface: "tap102i0", Address: "2001:db8::10", PrefixLen: 128, Enabled: false}))
+	n1 := must(store.AddManagedNetwork(db, &store.ManagedNetwork{Name: "lab", BridgeMode: "create", Bridge: "vmbr9", BridgeMTU: 1500, BridgeVLANAware: true, UplinkInterface: "eth0", IPv4Enabled: true, IPv4CIDR: "192.0.2.1/24", IPv4Gateway: "192.0.2.1", IPv4PoolStart: "192.0.2.100", IPv4PoolEnd: "192.0.2.200", IPv4DNSServers: "1.1.1.1, 8.8.8.8", IPv6Enabled: true, IPv6ParentInterface: "eth0", IPv6ParentPrefix: "2001:db8::/48", IPv6AssignmentMode: "single_128", AutoEgressNAT: true, Remark: "lab net", Enabled: true}))
+	must(store.AddManagedNetworkReservation(db, &store.ManagedNetworkReservation{ManagedNetworkID: n1, MACAddress: "AA:BB:CC:DD:EE:01", IPv4Address: "192.0.2.101", Remark: "vm1"}))
+	must(store.AddManagedNetworkReservation(db, &store.ManagedNetworkReservation{ManagedNetworkID: n1, MACAddress: "aa:bb:cc:dd:ee:02", IPv4Address: "192.0.2.102"}))
+
+	rec := store.PluginRecord{PluginID: "wan_core", ResourceID: "links", RecordKey: "wan1", DataJSON: `{"name":"wan1","mtu":1500,"note":"<&>"}`, Enabled: true}
+	must(store.AddPluginRecord(db, &rec))
+	rec.DataJSON = `{"name":"wan1","mtu":1492}`
+	check(store.UpdatePluginRecord(db, &rec))
+	secret := store.PluginRecord{PluginID: "wan_core", ResourceID: "__secret", RecordKey: "pppoe", DataJSON: `{"$veer_secret":{"v":1,"kid":"00112233445566778899aabbccddeeff","nonce":"AAAA","ciphertext":"BBBB"}}`, Enabled: true}
+	secretID := must(store.AddPluginRecord(db, &secret))
+	check(store.RewritePluginRecordData(db, secretID, `{"$veer_secret":{"v":1,"kid":"ffeeddccbbaa99887766554433221100","nonce":"CCCC","ciphertext":"DDDD"}}`))
+	must(store.AddPluginRecord(db, &store.PluginRecord{PluginID: "lan_core", ResourceID: "__kv", RecordKey: "state", DataJSON: `null`, Enabled: false}))
+	check(store.SetPluginEnabled(db, "wan_core", true))
+	check(store.SetPluginEnabled(db, "lan_core", false))
+	check(store.UpsertPluginRuntimeStatus(db, store.PluginRuntimeStatus{PluginID: "wan_core", TargetType: "resource", TargetID: "links", Status: "pending"}))
+	check(store.MarkPluginRuntimeApplied(db, "wan_core", "resource", "links", 1))
+	check(store.MarkPluginRuntimeError(db, "wan_core", "worker", "main", "worker exited: status 1"))
+	check(store.BumpPluginResourcePending(db, "lan_core", "dhcp"))
+	check(store.UpsertPluginResourceSchemaState(db, store.PluginResourceSchemaState{PluginID: "wan_core", ResourceID: "links", SchemaVersion: 2, SchemaDigest: "sha256:abc"}))
+	check(store.UpsertPluginResourceSchemaState(db, store.PluginResourceSchemaState{PluginID: "lan_core", ResourceID: "dhcp", SchemaVersion: 1, SchemaDigest: "sha256:def", Status: "pending", TransactionID: "0123456789abcdef0123456789abcdef"}))
+	records := must(store.GetPluginRecords(db, "wan_core", "links"))
+	recordsJSON := must(json.Marshal(records))
+	status := must(store.GetPluginRuntimeStatus(db, "wan_core", "resource", "links"))
+	statusJSON := must(json.Marshal(status))
+	check(store.AddPluginResourceMigration(db, store.PluginResourceMigration{TransactionID: "0123456789abcdef0123456789abcdef", PluginID: "wan_core", ResourceID: "links", PreviousSchemaExists: true, PreviousSchemaVersion: 1, PreviousSchemaDigest: "sha256:old", RecordsJSON: string(recordsJSON), RuntimeStatusJSON: string(statusJSON)}))
+	check(store.AddPluginResourceMigration(db, store.PluginResourceMigration{TransactionID: "0123456789abcdef0123456789abcdef", PluginID: "lan_core", ResourceID: "dhcp", RecordsJSON: "[]", RuntimeStatusJSON: "null"}))
+	check(store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: "wan_core", ResourceType: "net.link", ResourceKey: "ns0/veerwan1", MetadataJSON: `{"boot_id":"b1","ifindex":7}`}))
+	check(store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: "wan_core", ResourceType: "net.route", ResourceKey: "main/0.0.0.0/0", MetadataJSON: `{}`}))
+	check(store.UpdatePluginOwnedResource(db, "wan_core", "net.route", "main/0.0.0.0/0", `{"boot_id":"b1","table":254}`))
+	check(store.AddPluginNetTransaction(db, store.PluginNetTransaction{TransactionID: "fedcba9876543210fedcba9876543210", PluginID: "wan_core", Kind: "route", StateJSON: `{"version":2,"boot_id":"b1","entries":[]}`}))
+	check(store.UpdatePluginNetTransactionStarted(db, "fedcba9876543210fedcba9876543210", 1))
+	check(store.AddPluginAuditLog(db, store.PluginAuditLog{PluginID: "wan_core", Operation: "plugin.enable", Outcome: "ok"}))
+	check(store.AddPluginAuditLog(db, store.PluginAuditLog{PluginID: "", Operation: "secrets.rotate", Actor: "admin", Outcome: "ok", DetailsJSON: `{"keys":2}`}))
+	check(store.AddPluginLogs(db, []store.PluginLog{
+		{PluginID: "wan_core", Level: "info", Message: "link up", FieldsJSON: `{"link":"wan1"}`, Event: "link", Worker: "main", CreatedAt: "2026-11-25T10:20:30.123456789Z"},
+		{PluginID: "wan_core", Level: "warn", Message: "retry\nline2"},
+		{PluginID: "lan_core", Level: "error", Message: "dhcp failed", CreatedAt: "2026-11-25T10:20:31Z"},
+	}))
+	deliveries := []store.PluginEventDelivery{
+		{DeliveryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PluginID: "lan_core", SubscriptionID: "links", Topic: "wan_core.link.changed", Sequence: 9007199254740993, PublishedAt: "2026-11-25T10:20:30.5Z", SourcePlugin: "wan_core", TargetPlugin: "lan_core", ResourceID: "links", SchemaVersion: 1, PayloadJSON: `{"link":"wan1","up":true}`, MaxAttempts: 3, NextAttemptUnixMS: 1764065430500},
+		{DeliveryID: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", PluginID: "lan_core", SubscriptionID: "links", Topic: "wan_core.link.changed", Sequence: 2, PublishedAt: "2026-11-25T10:20:31Z", SourcePlugin: "wan_core", TargetPlugin: "lan_core", SchemaVersion: 2, PayloadJSON: `[1,2,{"a":null}]`, MaxAttempts: 1, NextAttemptUnixMS: 1764065431000},
+	}
+	check(store.CreatePluginEventDeliveries(db, deliveries, 16, 64))
+	// 4095 ASCII bytes then "é": the 4096-byte cut keeps only its first byte.
+	longError := "  " + strings.Repeat("x", 4095) + "é tail"
+	check(store.MarkPluginEventDeliveryFailure(db, "lan_core", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 1, 1764065432000, true, longError))
+	check(store.MarkPluginEventDeliveryFailure(db, "lan_core", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1, 1764065433000, false, "timeout"))
+	check(store.AddPluginOperation(db, store.PluginOperation{OperationID: "00000000000000000000000000000001", PluginID: "wan_core", OperationKey: "apply", Kind: "router.apply", Status: "pending", InputJSON: `{"$veer_secret":{}}`, StateJSON: `null`, ResultJSON: `null`, ErrorJSON: `null`}))
+	check(store.ClaimPluginOperation(db, "wan_core", "00000000000000000000000000000001", `null`, 1, 1764065430000))
+	check(store.CheckpointPluginOperation(db, store.PluginOperation{PluginID: "wan_core", OperationID: "00000000000000000000000000000001", Phase: "prepare", StateJSON: `{"step":1}`}, 2))
+	check(store.AddPluginOperation(db, store.PluginOperation{OperationID: "00000000000000000000000000000002", PluginID: "lan_core", OperationKey: "renew", Kind: "dhcp.renew", Status: "retry_wait", Attempts: 2, NextAttemptUnixMS: 1764065499000, InputJSON: `null`, StateJSON: `null`, ResultJSON: `null`, ErrorJSON: `{"code":"EAGAIN"}`}))
+	if _, err := db.Exec(`INSERT OR REPLACE INTO web_session_revocations (session_id, expires_unix) VALUES (?, ?)`, "c2Vzc2lvbi1nbw", 1764100000); err != nil {
+		return err
+	}
+	return nil
+}
+
+func dump(db *sql.DB, out map[string]any) error {
+	schema, err := dumpSchema(db)
+	if err != nil {
+		return err
+	}
+	out["schema"] = schema
+	pragmas := map[string]any{}
+	for _, name := range []string{"journal_mode", "user_version", "application_id", "page_size", "auto_vacuum", "encoding", "schema_version"} {
+		var v any
+		if err := db.QueryRow("PRAGMA " + name).Scan(&v); err != nil {
+			return err
+		}
+		if b, ok := v.([]byte); ok {
+			v = string(b)
+		}
+		pragmas[name] = v
+	}
+	out["pragmas"] = pragmas
+	raw := map[string]any{}
+	tables := make([]string, 0, len(store.Schema)+1)
+	for table := range store.Schema {
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		cols := make([]string, 0, len(store.Schema[table]))
+		for _, c := range store.Schema[table] {
+			cols = append(cols, c[0])
+		}
+		rows, err := dumpRaw(db, table, cols)
+		if err != nil {
+			return err
+		}
+		raw[table] = rows
+	}
+	seq, err := dumpRaw(db, "sqlite_sequence", []string{"name", "seq"})
+	if err != nil {
+		return err
+	}
+	raw["sqlite_sequence"] = seq
+	out["raw"] = raw
+	reads, err := dumpStore(db)
+	if err != nil {
+		return err
+	}
+	out["store"] = reads
+	return nil
+}
+
+func dumpSchema(db *sql.DB) ([]map[string]string, error) {
+	rows, err := db.Query(`SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]string{}
+	for rows.Next() {
+		var typ, name, tbl, text string
+		if err := rows.Scan(&typ, &name, &tbl, &text); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]string{"type": typ, "name": name, "tbl_name": tbl, "sql": text})
+	}
+	return out, rows.Err()
+}
+
+// dumpRaw returns every row as {column: [typeof, value]}; text and blobs
+// are hex so the exact bytes are compared.
+func dumpRaw(db *sql.DB, table string, cols []string) ([]map[string][2]any, error) {
+	selects := make([]string, 0, 2*len(cols))
+	for _, c := range cols {
+		selects = append(selects, "typeof("+c+")", c)
+	}
+	rows, err := db.Query(`SELECT ` + strings.Join(selects, ", ") + ` FROM ` + table + ` ORDER BY rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string][2]any{}
+	for rows.Next() {
+		dest := make([]any, 2*len(cols))
+		ptrs := make([]any, len(dest))
+		for i := range dest {
+			ptrs[i] = &dest[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := map[string][2]any{}
+		for i, c := range cols {
+			typ := fmt.Sprint(dest[2*i])
+			if b, ok := dest[2*i].([]byte); ok {
+				typ = string(b)
+			}
+			v := dest[2*i+1]
+			switch x := v.(type) {
+			case string:
+				v = hex.EncodeToString([]byte(x))
+			case []byte:
+				v = hex.EncodeToString(x)
+			}
+			row[c] = [2]any{typ, v}
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func distinct(db *sql.DB, query string) ([][]string, error) {
+	rows, err := db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := [][]string{}
+	for rows.Next() {
+		cols, _ := rows.Columns()
+		vals := make([]string, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		out = append(out, vals)
+	}
+	return out, rows.Err()
+}
+
+func byID[T any](items []T, id func(T) int64) []T {
+	if items == nil {
+		items = []T{}
+	}
+	sort.Slice(items, func(i, j int) bool { return id(items[i]) < id(items[j]) })
+	return items
+}
+
+func dumpStore(db *sql.DB) (map[string]any, error) {
+	out := map[string]any{}
+	var err error
+	if out["rules"], err = wrap(store.GetRules(db)); err != nil {
+		return nil, err
+	}
+	out["rules"] = byID(out["rules"].([]store.Rule), func(r store.Rule) int64 { return r.ID })
+	sites, err := store.GetSites(db)
+	if err != nil {
+		return nil, err
+	}
+	out["sites"] = byID(sites, func(r store.Site) int64 { return r.ID })
+	ranges, err := store.GetRanges(db)
+	if err != nil {
+		return nil, err
+	}
+	out["ranges"] = byID(ranges, func(r store.PortRange) int64 { return r.ID })
+	nats, err := store.GetEgressNATs(db)
+	if err != nil {
+		return nil, err
+	}
+	out["egress_nats"] = byID(nats, func(r store.EgressNAT) int64 { return r.ID })
+	v6, err := store.GetIPv6Assignments(db)
+	if err != nil {
+		return nil, err
+	}
+	out["ipv6_assignments"] = byID(v6, func(r store.IPv6Assignment) int64 { return r.ID })
+	nets, err := store.GetManagedNetworks(db)
+	if err != nil {
+		return nil, err
+	}
+	out["managed_networks"] = byID(nets, func(r store.ManagedNetwork) int64 { return r.ID })
+	resv, err := store.GetManagedNetworkReservations(db)
+	if err != nil {
+		return nil, err
+	}
+	out["managed_network_reservations"] = byID(resv, func(r store.ManagedNetworkReservation) int64 { return r.ID })
+	if out["plugin_records"], err = wrap(store.GetAllPluginRecords(db)); err != nil {
+		return nil, err
+	}
+	states, err := store.GetPluginStates(db)
+	if err != nil {
+		return nil, err
+	}
+	if states == nil {
+		states = []store.PluginState{}
+	}
+	out["plugin_states"] = states
+
+	statuses := []store.PluginRuntimeStatus{}
+	ids, err := distinct(db, `SELECT DISTINCT plugin_id FROM plugin_runtime_status ORDER BY plugin_id`)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		items, err := store.GetPluginRuntimeStatuses(db, id[0])
+		if err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, items...)
+	}
+	out["plugin_runtime_status"] = statuses
+
+	schemas := []store.PluginResourceSchemaState{}
+	pairs, err := distinct(db, `SELECT plugin_id, resource_id FROM plugin_resource_schemas ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pairs {
+		state, err := store.PluginResourceSchemaStateOrNil(db, p[0], p[1])
+		if err != nil {
+			return nil, err
+		}
+		schemas = append(schemas, *state)
+	}
+	out["plugin_resource_schemas"] = schemas
+	if out["plugin_resource_migrations"], err = wrap(store.GetPluginResourceMigrations(db, "")); err != nil {
+		return nil, err
+	}
+	if out["plugin_owned_resources"], err = wrap(store.GetPluginOwnedResources(db, "")); err != nil {
+		return nil, err
+	}
+	if out["plugin_net_transactions"], err = wrap(store.GetPluginNetTransactions(db)); err != nil {
+		return nil, err
+	}
+	if out["plugin_audit_logs"], err = wrap(store.GetPluginAuditLogs(db, "", 500, 0)); err != nil {
+		return nil, err
+	}
+	logs := []store.PluginLog{}
+	ids, err = distinct(db, `SELECT DISTINCT plugin_id FROM plugin_logs ORDER BY plugin_id`)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		items, err := store.GetPluginLogs(db, id[0], "", 500, 0)
+		if err != nil {
+			return nil, err
+		}
+		logs = append(logs, items...)
+	}
+	out["plugin_logs"] = logs
+	deliveries := []store.PluginEventDelivery{}
+	pairs, err = distinct(db, `SELECT plugin_id, delivery_id FROM plugin_event_deliveries ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pairs {
+		item, err := store.GetPluginEventDelivery(db, p[0], p[1])
+		if err != nil {
+			return nil, err
+		}
+		deliveries = append(deliveries, *item)
+	}
+	out["plugin_event_deliveries"] = deliveries
+	if out["plugin_operations"], err = wrap(store.GetAllPluginOperations(db)); err != nil {
+		return nil, err
+	}
+	revocations, err := distinct(db, `SELECT session_id, CAST(expires_unix AS TEXT) FROM web_session_revocations ORDER BY session_id`)
+	if err != nil {
+		return nil, err
+	}
+	out["web_session_revocations"] = revocations
+
+	// Aggregates and filtered reads.
+	agg := map[string]any{}
+	byPlugin, global, err := store.GetPluginRecordStorageUsages(db)
+	if err != nil {
+		return nil, err
+	}
+	agg["storage_by_plugin"] = byPlugin
+	agg["storage_global"] = global
+	opIDs, err := distinct(db, `SELECT DISTINCT plugin_id FROM plugin_operations ORDER BY plugin_id`)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{"missing"}
+	for _, id := range opIDs {
+		names = append(names, id[0])
+	}
+	if agg["operation_summaries"], err = wrap(store.PluginOperationSummaries(db, names, dumpNowUnixMS)); err != nil {
+		return nil, err
+	}
+	if agg["reservation_counts"], err = wrap(store.GetManagedNetworkReservationCounts(db)); err != nil {
+		return nil, err
+	}
+	if agg["enabled_sites"], err = wrap(store.CountEnabledSites(db)); err != nil {
+		return nil, err
+	}
+	enabled := true
+	filtered, err := store.GetRulesFiltered(db, store.RuleFilter{Protocols: map[string]struct{}{"udp": {}, "tcp": {}}, Enabled: &enabled})
+	if err != nil {
+		return nil, err
+	}
+	agg["rules_filtered"] = byID(filtered, func(r store.Rule) int64 { return r.ID })
+	if agg["rule_protocols"], err = wrap(store.GetRuleProtocolMapByIDs(db, []int64{3, 2, 1, 1, -4})); err != nil {
+		return nil, err
+	}
+	if agg["range_meta"], err = wrap(store.GetRangeMetaByIDs(db, []int64{1, 2, 3})); err != nil {
+		return nil, err
+	}
+	if agg["records_by_plugins"], err = wrap(store.GetPluginRecordsByPluginIDs(db, []string{"wan_core", "lan_core", "rs_core", "none"}, "links")); err != nil {
+		return nil, err
+	}
+	if agg["owned_by_plugins"], err = wrap(store.GetPluginOwnedResourcesByPluginIDs(db, []string{"wan_core", "rs_core", "none"})); err != nil {
+		return nil, err
+	}
+	next, ok, err := store.NextPluginEventDeliveryTime(db, "lan_core", "links")
+	if err != nil {
+		return nil, err
+	}
+	agg["next_delivery"] = []any{next, ok}
+	if agg["dead_letters"], err = wrap(store.ListDeadPluginEventDeliveries(db, "", 0, 100)); err != nil {
+		return nil, err
+	}
+	if agg["due_deliveries"], err = wrap(store.GetDuePluginEventDeliveries(db, "lan_core", "links", dumpNowUnixMS, 100)); err != nil {
+		return nil, err
+	}
+	if agg["resumable_ops"], err = wrap(store.CountResumablePluginOperations(db, "wan_core", dumpNowUnixMS)); err != nil {
+		return nil, err
+	}
+	if agg["log_count"], err = wrap(store.CountPluginLogs(db, "wan_core")); err != nil {
+		return nil, err
+	}
+	out["aggregates"] = agg
+	return out, nil
+}
+
+func wrap[T any](v T, err error) (any, error) {
+	return v, err
+}

@@ -23,6 +23,9 @@ members = [
     "plugins/vpn_core",
     "plugins/wan_core",
 ]
+# Vendored with small patches (third_party/aya-obj/RIIR-PATCHES.md); a path
+# dependency of crates/veer-ebpf, not a workspace member.
+exclude = ["third_party/aya-obj"]
 
 [workspace.package]
 edition = "2021"

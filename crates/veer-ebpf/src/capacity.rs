@@ -1,30 +1,40 @@
-//! Map sizing, ported from internal/kernelcap ApplyMapCapacitiesWithOccupancy
-//! for capacities that are already decided (the spike uses fixed profiles
-//! instead of the adaptive occupancy logic).
-
-use std::collections::HashMap;
+//! The spec side of adaptive map sizing: port of the CollectionSpec parts
+//! of internal/kernelcap/capacity_linux.go (ApplyMapCapacitiesWithOccupancy
+//! with the capacities already decided, SetCollectionMapCapacity,
+//! MapReusableWithCapacity) and internal/app/kernel_capacity_linux.go's
+//! kernelCapMapNames.
+//!
+//! The decision (DesiredMapCapacitiesWithOccupancy: memory profile, live
+//! occupancy, egress NAT floors) is kernelcap's pure logic and lives with
+//! the rest of kernelcap in veer-sys; [`apply_map_capacities`] takes its
+//! result.
+// RIIR-NEEDS: veer_sys::kernelcap::desired_map_capacities_with_occupancy
+// (DesiredMapCapacitiesWithOccupancy), whose result goes into
+// apply_map_capacities like ApplyMapCapacitiesWithOccupancy does.
 
 use crate::err;
 use crate::error::Result;
+use crate::spec::CollectionSpec;
 
 /// kernelcap.OldBankPlaceholderEntries
 pub const OLD_BANK_PLACEHOLDER_ENTRIES: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// kernelcap.MapCapacities (Go ints).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapCapacities {
-    pub rules: u32,
-    pub flows: u32,
-    pub nat_ports: u32,
+    pub rules: i64,
+    pub flows: i64,
+    pub nat_ports: i64,
 }
 
 impl MapCapacities {
     /// TestLoadEmbeddedKernelCollectionsSmoke:
-    /// applyKernelMapCapacitiesWithOccupancy(spec, 64, 128, 64, 64, ...).
+    /// applyKernelMapCapacitiesWithOccupancy(spec, 64, 128, 64, ...).
     pub const SMOKE: MapCapacities = MapCapacities { rules: 64, flows: 128, nat_ports: 64 };
-    /// The daemon on a host under 2 GiB of memory (adaptive profile "small")
-    /// with fewer than 16k rules and no live flows.
+    /// The daemon on a host under 2 GiB (profile "small"), fewer than 16k
+    /// rules, no live flows.
     pub const SMALL: MapCapacities = MapCapacities { rules: 16384, flows: 65536, nat_ports: 65536 };
-    /// The daemon's default profile (2-8 GiB is "medium": 131072).
+    /// The daemon's "large" profile (8 GiB and more).
     pub const DEFAULT: MapCapacities = MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144 };
 
     pub fn named(name: &str) -> Option<MapCapacities> {
@@ -37,72 +47,115 @@ impl MapCapacities {
     }
 }
 
-/// Sets max_entries in `maps` (name to max_entries) as
-/// ApplyMapCapacitiesWithOccupancy does with kernelCapMapNames(). A required
-/// map that is missing is an error; others are skipped.
-pub fn apply(maps: &mut HashMap<String, u32>, capacities: MapCapacities, include_nat: bool) -> Result<()> {
-    let mut set = |name: &str, capacity: u32, required: bool| -> Result<()> {
-        match maps.get_mut(name) {
-            Some(max_entries) => {
-                *max_entries = capacity;
-                Ok(())
-            }
-            None if required => Err(err!("kernel collection spec is missing map {name:?}")),
-            None => Ok(()),
-        }
-    };
-    set("rules_v4", capacities.rules, true)?;
-    set("stats_v4", capacities.rules, true)?;
-    set("rules_v6", capacities.rules, false)?;
-    set("flows_v4", capacities.flows, true)?;
-    set("flows_v6", capacities.flows, false)?;
-    // TC and XDP old banks share their names.
-    set("flows_old_v4", OLD_BANK_PLACEHOLDER_ENTRIES, false)?;
-    set("flows_old_v6", OLD_BANK_PLACEHOLDER_ENTRIES, false)?;
-    if include_nat {
-        set("nat_ports_v4", capacities.nat_ports, true)?;
-        set("nat_ports_v6", capacities.nat_ports, false)?;
-        set("nat_peers_v4", capacities.nat_ports, false)?;
-        set("nat_peers_v6", capacities.nat_ports, false)?;
-        for name in ["nat_ports_old_v4", "nat_ports_old_v6", "nat_peers_old_v4", "nat_peers_old_v6"] {
-            set(name, OLD_BANK_PLACEHOLDER_ENTRIES, false)?;
-        }
-    } else {
-        for name in [
-            "nat_ports_v4",
-            "nat_ports_v6",
-            "nat_ports_old_v4",
-            "nat_ports_old_v6",
-            "nat_peers_v4",
-            "nat_peers_v6",
-            "nat_peers_old_v4",
-            "nat_peers_old_v6",
-        ] {
-            set(name, OLD_BANK_PLACEHOLDER_ENTRIES, false)?;
+/// kernelcap.MapNames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapNames {
+    pub rules: String,
+    pub stats: String,
+    pub rules_v6: String,
+    pub flows: String,
+    pub flows_v6: String,
+    pub tc_flows_old_v4: String,
+    pub tc_flows_old_v6: String,
+    pub xdp_flows_old_v4: String,
+    pub xdp_flows_old_v6: String,
+    pub nat_ports: String,
+    pub nat_ports_v6: String,
+    pub tc_nat_ports_old_v4: String,
+    pub tc_nat_ports_old_v6: String,
+    pub nat_peers: String,
+    pub nat_peers_v6: String,
+    pub tc_nat_peers_old_v4: String,
+    pub tc_nat_peers_old_v6: String,
+}
+
+impl MapNames {
+    /// kernelCapMapNames(): the names internal/app passes.
+    pub fn kernel() -> MapNames {
+        MapNames {
+            rules: "rules_v4".into(),
+            stats: "stats_v4".into(),
+            rules_v6: "rules_v6".into(),
+            flows: "flows_v4".into(),
+            flows_v6: "flows_v6".into(),
+            tc_flows_old_v4: "flows_old_v4".into(),
+            tc_flows_old_v6: "flows_old_v6".into(),
+            xdp_flows_old_v4: "flows_old_v4".into(),
+            xdp_flows_old_v6: "flows_old_v6".into(),
+            nat_ports: "nat_ports_v4".into(),
+            nat_ports_v6: "nat_ports_v6".into(),
+            tc_nat_ports_old_v4: "nat_ports_old_v4".into(),
+            tc_nat_ports_old_v6: "nat_ports_old_v6".into(),
+            nat_peers: "nat_peers_v4".into(),
+            nat_peers_v6: "nat_peers_v6".into(),
+            tc_nat_peers_old_v4: "nat_peers_old_v4".into(),
+            tc_nat_peers_old_v6: "nat_peers_old_v6".into(),
         }
     }
+}
+
+/// SetCollectionMapCapacity: a missing map is an error only when required;
+/// a capacity above u32 is an error naming `label`.
+pub fn set_collection_map_capacity(spec: &mut CollectionSpec, name: &str, capacity: i64, required: bool, label: &str) -> Result<()> {
+    let Some(item) = spec.maps.get_mut(name) else {
+        if required {
+            return Err(err!("kernel collection spec is missing map {name:?}"));
+        }
+        return Ok(());
+    };
+    if capacity as u64 > u32::MAX as u64 {
+        let label = if label.is_empty() { "kernel map" } else { label };
+        return Err(err!("{label} capacity {capacity} exceeds uint32 limit"));
+    }
+    item.max_entries = capacity as u32;
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The sizing part of ApplyMapCapacitiesWithOccupancy, for capacities
+/// already decided by DesiredMapCapacitiesWithOccupancy.
+pub fn apply_map_capacities(spec: &mut CollectionSpec, capacities: MapCapacities, include_nat: bool, names: &MapNames) -> Result<MapCapacities> {
+    let placeholder = OLD_BANK_PLACEHOLDER_ENTRIES as i64;
+    for name in [&names.rules, &names.stats] {
+        set_collection_map_capacity(spec, name, capacities.rules, true, "kernel rules")?;
+    }
+    set_collection_map_capacity(spec, &names.rules_v6, capacities.rules, false, "kernel IPv6 rules")?;
+    set_collection_map_capacity(spec, &names.flows, capacities.flows, true, "kernel flows")?;
+    set_collection_map_capacity(spec, &names.flows_v6, capacities.flows, false, "kernel IPv6 flows")?;
+    set_collection_map_capacity(spec, &names.tc_flows_old_v4, placeholder, false, "tc old IPv4 flows")?;
+    set_collection_map_capacity(spec, &names.tc_flows_old_v6, placeholder, false, "tc old IPv6 flows")?;
+    set_collection_map_capacity(spec, &names.xdp_flows_old_v4, placeholder, false, "xdp old IPv4 flows")?;
+    set_collection_map_capacity(spec, &names.xdp_flows_old_v6, placeholder, false, "xdp old IPv6 flows")?;
+    if include_nat {
+        set_collection_map_capacity(spec, &names.nat_ports, capacities.nat_ports, true, "kernel nat ports")?;
+        set_collection_map_capacity(spec, &names.nat_ports_v6, capacities.nat_ports, false, "kernel IPv6 nat ports")?;
+        set_collection_map_capacity(spec, &names.nat_peers, capacities.nat_ports, false, "kernel nat peers")?;
+        set_collection_map_capacity(spec, &names.nat_peers_v6, capacities.nat_ports, false, "kernel IPv6 nat peers")?;
+        set_collection_map_capacity(spec, &names.tc_nat_ports_old_v4, placeholder, false, "tc old IPv4 nat ports")?;
+        set_collection_map_capacity(spec, &names.tc_nat_ports_old_v6, placeholder, false, "tc old IPv6 nat ports")?;
+        set_collection_map_capacity(spec, &names.tc_nat_peers_old_v4, placeholder, false, "tc old IPv4 nat peers")?;
+        set_collection_map_capacity(spec, &names.tc_nat_peers_old_v6, placeholder, false, "tc old IPv6 nat peers")?;
+    } else {
+        set_collection_map_capacity(spec, &names.nat_ports, placeholder, false, "kernel nat ports")?;
+        set_collection_map_capacity(spec, &names.nat_ports_v6, placeholder, false, "kernel IPv6 nat ports")?;
+        set_collection_map_capacity(spec, &names.tc_nat_ports_old_v4, placeholder, false, "tc old IPv4 nat ports")?;
+        set_collection_map_capacity(spec, &names.tc_nat_ports_old_v6, placeholder, false, "tc old IPv6 nat ports")?;
+        for (name, label) in [
+            (&names.nat_peers, "kernel nat peers"),
+            (&names.nat_peers_v6, "kernel IPv6 nat peers"),
+            (&names.tc_nat_peers_old_v4, "tc old IPv4 nat peers"),
+            (&names.tc_nat_peers_old_v6, "tc old IPv6 nat peers"),
+        ] {
+            set_collection_map_capacity(spec, name, placeholder, false, label)?;
+        }
+    }
+    Ok(capacities)
+}
 
-    #[test]
-    fn smoke_sizes() {
-        let mut maps: HashMap<String, u32> = ["rules_v4", "stats_v4", "flows_v4", "flows_old_v4", "nat_ports_v4", "nat_peers_old_v6", "other"]
-            .iter()
-            .map(|n| (n.to_string(), 99))
-            .collect();
-        apply(&mut maps, MapCapacities::SMOKE, true).unwrap();
-        assert_eq!(maps["rules_v4"], 64);
-        assert_eq!(maps["stats_v4"], 64);
-        assert_eq!(maps["flows_v4"], 128);
-        assert_eq!(maps["flows_old_v4"], 1);
-        assert_eq!(maps["nat_ports_v4"], 64);
-        assert_eq!(maps["nat_peers_old_v6"], 1);
-        assert_eq!(maps["other"], 99);
-        maps.remove("nat_ports_v4");
-        assert!(apply(&mut maps, MapCapacities::SMOKE, true).is_err());
+/// MapReusableWithCapacity: a live map can stay when it holds at least the
+/// desired number of entries.
+pub fn map_reusable_with_capacity(max_entries: Option<u32>, desired_limit: i64) -> bool {
+    match max_entries {
+        Some(max) => max as i64 >= desired_limit,
+        None => false,
     }
 }
