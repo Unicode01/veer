@@ -88,6 +88,8 @@ var rustKeywords = map[string]bool{
 
 func main() {
 	out := flag.String("out", "crates/veer-model/src", "output directory")
+	goTest := flag.String("gotest", "", "also write Go fixture tests, one per package, under this directory (copy them into a scratch checkout of riir-go-baseline)")
+	rustTest := flag.String("rusttest", "", "also write the Rust round-trip test to this file")
 	flag.Parse()
 	g := &gen{fset: token.NewFileSet(), pkgs: map[string]*pkg{}, needed: map[*typeDecl]bool{}}
 	dirs, err := filepath.Glob("internal/*")
@@ -116,6 +118,12 @@ func main() {
 		g.walkType(td.pkg, td.spec.Type)
 	}
 	check(g.write(*out))
+	if *goTest != "" {
+		check(g.writeGoFixtureTests(*goTest))
+	}
+	if *rustTest != "" {
+		check(g.writeRustRoundTrip(*rustTest))
+	}
 	sort.Strings(g.custom)
 	sort.Strings(g.problems)
 	fmt.Printf("generated %d types\n", len(g.needed))
