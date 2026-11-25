@@ -31,6 +31,11 @@ rustix = { version = "1", features = ["fs", "process", "system", "time"] }
 # The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
 # embedded objects, attach and manage their maps with it.
 veer-ebpf = { path = "../veer-ebpf" }
+# SHA-256 of the kernel rule flow contract (kernel_dualstack_maps_linux.rs,
+# Go hashKernelRuleFlowContract): the rule revision stored in every flow
+# entry and compared across hot restarts. Already in the lock file through
+# veer-unixcrypt.
+sha2 = "0.10"
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

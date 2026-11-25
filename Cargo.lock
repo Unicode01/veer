@@ -720,6 +720,7 @@ dependencies = [
  "cap-std",
  "rusqlite",
  "rustix",
+ "sha2",
  "tokio",
  "veer-ebpf",
  "veer-gocompat",

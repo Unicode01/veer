@@ -967,9 +967,7 @@ pub mod pending {
     #[derive(Debug, Default)]
     pub struct PluginSecretStore {}
 
-    /// RIIR-NEEDS(3b-2): kernel_capacity.go `kernelAdaptiveMapProfile`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelAdaptiveMapProfile {}
+    pub use crate::kernel_capacity::KernelAdaptiveMapProfile;
 
     // ---- placeholder traits (Go interfaces) ----
 
@@ -1081,15 +1079,7 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-7): userspace_worker_preserve_on_close")
     }
 
-    /// RIIR-NEEDS(3b-2): kernel_capacity.go `currentKernelAdaptiveMapProfile`.
-    pub fn current_kernel_adaptive_map_profile() -> KernelAdaptiveMapProfile {
-        todo!("RIIR-NEEDS(3b-2): current_kernel_adaptive_map_profile")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_capacity.go `kernelAdaptiveMapProfileLogFields`.
-    pub fn kernel_adaptive_map_profile_log_fields(_profile: &KernelAdaptiveMapProfile) -> String {
-        todo!("RIIR-NEEDS(3b-2): kernel_adaptive_map_profile_log_fields")
-    }
+    pub use crate::kernel_capacity::{current_kernel_adaptive_map_profile, kernel_adaptive_map_profile_log_fields};
 
     // ---- stub methods ----
 

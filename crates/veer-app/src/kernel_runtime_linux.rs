@@ -1310,6 +1310,11 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    /// The impl is in kernel_bridge_path_hold_linux.rs.
+    fn as_path_hold_releaser(&self) -> Option<&dyn crate::kernel_runtime::KernelPathHoldReleaser> {
+        Some(self)
+    }
+
     fn as_with_plugin_catalog(&self) -> Option<&dyn KernelRuleRuntimeWithPluginCatalog> {
         Some(self)
     }
@@ -1606,7 +1611,7 @@ impl TcRuntimeState {
             flows_map_limit,
             nat_map_limit,
             prepared.len() as i64,
-            &current_counts,
+            to_kernel_cap_count_snapshot(&current_counts),
             true,
             adaptive_flows,
             adaptive_nat,
@@ -1710,7 +1715,7 @@ impl TcRuntimeState {
             flows_map_limit,
             nat_map_limit,
             plan.prepared.len() as i64,
-            current_counts,
+            to_kernel_cap_count_snapshot(current_counts),
             true,
             normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
@@ -2576,7 +2581,7 @@ impl TcRuntimeState {
             flows_map_limit,
             nat_map_limit,
             prepared.len() as i64,
-            &current_counts,
+            to_kernel_cap_count_snapshot(&current_counts),
             true,
             normalize_kernel_flows_map_limit(self.conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(self.conf.nat_map_limit) == 0,
@@ -3866,17 +3871,6 @@ pub fn load_kernel_collection_spec_from_bytes(object: &[u8], enable_traffic_stat
     Ok(spec)
 }
 
-/// Go `kernelCoarseClockSupported` (kernel_tc_clock_linux.go, group 3b-2;
-/// a probe over veer-ebpf, probed once): the kernel has
-/// bpf_ktime_get_coarse_ns for tc programs (5.11+).
-pub fn kernel_coarse_clock_supported() -> bool {
-    const FN_KTIME_GET_COARSE_NS: i32 = 160;
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        veer_ebpf::features::have_program_helper(veer_ebpf::ProgramType::SCHED_CLS, FN_KTIME_GET_COARSE_NS).is_ok()
-    })
-}
-
 /// Go `kernelCollectionSpecSupportsIPv6`.
 pub fn kernel_collection_spec_supports_ipv6(spec: Option<&CollectionSpec>) -> bool {
     let Some(spec) = spec else { return false };
@@ -4520,7 +4514,7 @@ pub fn prepare_kernel_rule(ctx: &mut KernelPrepareContext, rule: &Rule) -> Resul
         return prepare_kernel_egress_nat_rule(ctx, rule, &in_link, &out_link);
     }
 
-    let spec = build_kernel_prepared_forward_rule_spec(rule, &mut |family: &str| -> Result<Option<IpAddr>> {
+    let spec = build_kernel_prepared_forward_rule_spec(rule, Some(&mut |family: &str| -> Result<Option<IpAddr>> {
         if rule.transparent {
             return Ok(None);
         }
@@ -4531,7 +4525,7 @@ pub fn prepare_kernel_rule(ctx: &mut KernelPrepareContext, rule: &Rule) -> Resul
         }
         let nat_addr = ctx.resolve_snat_ipv4(&out_link, &rule.out_ip, &rule.out_source_ip).map_err(wrap(context))?;
         Ok(Some(IpAddr::V4(std::net::Ipv4Addr::from(nat_addr))))
-    })?;
+    }))?;
     let in_links =
         resolve_tc_inbound_links(&in_link).map_err(wrap(format!("resolve inbound kernel interfaces for {}", quote(&rule.in_interface))))?;
     let mut path = ctx
@@ -5492,7 +5486,6 @@ fn kernel_nat_map_capacity_mode(limit: i64) -> &'static str {
 /// callers here when the real item needs something else.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::net::IpAddr;
     use std::sync::Arc;
@@ -5507,10 +5500,8 @@ pub mod pending {
 
     use super::{
         KernelAttachment, KernelAttachmentKey, KernelAttachmentPlan, KernelAttachmentPrograms, KernelCollectionPieces,
-        KernelFlowPurgeTarget, KernelIfParentMapping, PreparedKernelPath, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4,
-        TcRuleKeyV4, TcRuleValueV4, TcRuntimeState,
+        KernelFlowPurgeTarget, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4, TcRuntimeState,
     };
-    use crate::gosync::Mutex;
     use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStats};
     use crate::model::{Config, PluginCatalog, PluginRuntimeState, Rule};
 
@@ -6177,22 +6168,8 @@ pub mod pending {
         pub fn has_nat(&self) -> bool {
             todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapRefs::has_nat")
         }
-        /// RIIR-NEEDS(3b-2): kernel_runtime_occupancy_linux.go `natBankV4`.
-        pub fn nat_bank_v4(&self) -> KernelNATBankMaps<'a> {
-            todo!("RIIR-NEEDS(3b-2): KernelRuntimeMapRefs::nat_bank_v4")
-        }
-        /// RIIR-NEEDS(3b-2): `natOldBankV4`.
-        pub fn nat_old_bank_v4(&self) -> KernelNATBankMaps<'a> {
-            todo!("RIIR-NEEDS(3b-2): KernelRuntimeMapRefs::nat_old_bank_v4")
-        }
-        /// RIIR-NEEDS(3b-2): `natBankV6`.
-        pub fn nat_bank_v6(&self) -> KernelNATBankMaps<'a> {
-            todo!("RIIR-NEEDS(3b-2): KernelRuntimeMapRefs::nat_bank_v6")
-        }
-        /// RIIR-NEEDS(3b-2): `natOldBankV6`.
-        pub fn nat_old_bank_v6(&self) -> KernelNATBankMaps<'a> {
-            todo!("RIIR-NEEDS(3b-2): KernelRuntimeMapRefs::nat_old_bank_v6")
-        }
+        // natBankV4/natOldBankV4/natBankV6/natOldBankV6 are in
+        // kernel_runtime_occupancy_linux.rs (3b-2).
     }
 
     /// RIIR-NEEDS(3b-3): `kernelRuntimeMapSnapshot` (Go: source, refs,
@@ -6238,19 +6215,8 @@ pub mod pending {
     #[derive(Debug, Clone, Default)]
     pub struct KernelOrphanFrontsByBank {}
 
-    /// RIIR-NEEDS(3b-3): `kernelNATBankUsage`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelNATBankUsage {}
-
-    /// RIIR-NEEDS(3b-3): `kernelFlowLiveStateSnapshot` (the fields
-    /// Maintain reads).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelFlowLiveStateSnapshot {
-        pub by_rule_id: BTreeMap<u32, KernelStatsValueV4>,
-        pub orphan_fronts_by_bank: KernelOrphanFrontsByBank,
-        pub nat_by_bank: KernelNATBankUsage,
-        pub flow_entries: i64,
-    }
+    // kernelNATBankUsage and kernelFlowLiveStateSnapshot are in
+    // kernel_runtime_occupancy_linux.rs (3b-2: kernel_runtime_occupancy_linux.go).
 
     /// RIIR-NEEDS(3b-3): the results of `pruneOrphanKernelNATBanks`
     /// (Go: natEntries, deleted, a third count, nextState).
@@ -6263,14 +6229,14 @@ pub mod pending {
     }
 
     /// RIIR-NEEDS(3b-3): `staleKernelFlow` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct StaleKernelFlow {
         pub key: TcFlowKeyV4,
         pub value: TcFlowValueV4,
     }
 
     /// RIIR-NEEDS(3b-3): `staleKernelFlowV6` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct StaleKernelFlowV6 {
         pub key: TcFlowKeyV6,
         pub value: TcFlowValueV6,
@@ -6494,610 +6460,57 @@ pub mod pending {
         }
     }
 
-    // ======== 3b-2: kernel helpers ========
-
-    /// RIIR-NEEDS(3b-2): kernel_tc_flow_cache_linux.go `kernelTCFlowCacheStateMapName`.
-    pub const KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME: &str = "tc_flow_cache_state_v4";
-    /// RIIR-NEEDS(3b-2): kernel_tc_icmp_error_linux.go `kernelTCICMPErrorChainMapName`.
-    pub const KERNEL_TC_ICMP_ERROR_CHAIN_MAP_NAME: &str = "tc_icmp_error_chain_v4";
-    /// RIIR-NEEDS(3b-2): `kernelICMPErrorForwardProgramName`.
-    pub const KERNEL_ICMP_ERROR_FORWARD_PROGRAM_NAME: &str = "icmp_error_forward_v4";
-    /// RIIR-NEEDS(3b-2): `kernelICMPErrorReplyProgramName`.
-    pub const KERNEL_ICMP_ERROR_REPLY_PROGRAM_NAME: &str = "icmp_error_reply_v4";
-    /// RIIR-NEEDS(3b-2): kernel_tc_fragment_linux.go `kernelTCFragmentChainMapName`.
-    pub const KERNEL_TC_FRAGMENT_CHAIN_MAP_NAME: &str = "tc_fragment_chain_v4";
-    /// RIIR-NEEDS(3b-2): `kernelFragmentForwardProgramName`.
-    pub const KERNEL_FRAGMENT_FORWARD_PROGRAM_NAME: &str = "fragment_forward_v4";
-    /// RIIR-NEEDS(3b-2): `kernelFragmentReplyProgramName`.
-    pub const KERNEL_FRAGMENT_REPLY_PROGRAM_NAME: &str = "fragment_reply_v4";
-    /// RIIR-NEEDS(3b-2): kernel_tc_egress_nat_new_linux.go `kernelTCEgressNATNewChainMapName`.
-    pub const KERNEL_TC_EGRESS_NAT_NEW_CHAIN_MAP_NAME: &str = "tc_egress_nat_new_chain_v4";
-    /// RIIR-NEEDS(3b-2): `kernelForwardEgressNATNewProgramName`.
-    pub const KERNEL_FORWARD_EGRESS_NAT_NEW_PROGRAM_NAME: &str = "forward_ingress_v4_egress_nat_new";
-
-    /// RIIR-NEEDS(3b-2): kernel_capacity_linux.go `kernelMapCapacities`
-    /// (Go aliases kernelcap.MapCapacities).
-    pub type KernelMapCapacities = veer_sys::kernelcap::capacity::MapCapacities;
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): kernel_dualstack_maps_linux.go `tcRuleKeyV6` (faithful, 24 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct TcRuleKeyV6 {
-            pub if_index: u32,
-            pub dst_addr: [u8; 16],
-            pub dst_port: u16,
-            pub proto: u8,
-            pub pad: u8,
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): `tcRuleValueV6` (faithful, 64 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct TcRuleValueV6 {
-            pub rule_id: u32,
-            pub backend_addr: [u8; 16],
-            pub backend_port: u16,
-            pub flags: u16,
-            pub out_if_index: u32,
-            pub nat_addr: [u8; 16],
-            pub src_mac: [u8; 6],
-            pub dst_mac: [u8; 6],
-            pub revision: u64,
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): `tcFlowKeyV6` (faithful, 44 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct TcFlowKeyV6 {
-            pub if_index: u32,
-            pub src_addr: [u8; 16],
-            pub dst_addr: [u8; 16],
-            pub src_port: u16,
-            pub dst_port: u16,
-            pub proto: u8,
-            pub pad: [u8; 3],
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): `tcFlowFastV6` (faithful, 56 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct TcFlowFastV6 {
-            pub stamp: u32,
-            pub out_if_index: u32,
-            pub in_if_index: u32,
-            pub max_len: u16,
-            pub dst_port: u16,
-            pub dmac: [u8; 6],
-            pub smac: [u8; 6],
-            pub in_dmac: [u8; 6],
-            pub pad: [u8; 2],
-            pub dst_addr: [u8; 16],
-            pub pad2: u32,
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): `tcFlowValueV6` (faithful, 168 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct TcFlowValueV6 {
-            pub rule_id: u32,
-            pub front_addr: [u8; 16],
-            pub client_addr: [u8; 16],
-            pub nat_addr: [u8; 16],
-            pub in_if_index: u32,
-            pub front_port: u16,
-            pub client_port: u16,
-            pub nat_port: u16,
-            pub flags: u16,
-            pub front_mac: [u8; 6],
-            pub client_mac: [u8; 6],
-            pub pad: u32,
-            pub last_seen_ns: u64,
-            pub front_close_seen_ns: u64,
-            pub rule_revision: u64,
-            pub session_id: u64,
-            pub fast: TcFlowFastV6,
-        }
-    }
-
-    impl TcFlowValueV6 {
-        /// RIIR-NEEDS(3b-2): `UnmarshalBinary`: a 168-byte TC or 112-byte
-        /// XDP entry.
-        pub fn unmarshal_binary(data: &[u8]) -> Result<TcFlowValueV6> {
-            todo!("RIIR-NEEDS(3b-2): TcFlowValueV6::unmarshal_binary")
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-2): `tcNATPortKeyV6` (faithful, 24 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct TcNATPortKeyV6 {
-            pub if_index: u32,
-            pub nat_addr: [u8; 16],
-            pub nat_port: u16,
-            pub proto: u8,
-            pub pad: u8,
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_prepared_rule.go `kernelPreparedAddr`
-    /// (Go `[16]byte`; IPv4 in the last four bytes).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct KernelPreparedAddr(pub [u8; 16]);
-
-    impl KernelPreparedAddr {
-        /// RIIR-NEEDS(3b-2): `isZero`.
-        pub fn is_zero(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-2): KernelPreparedAddr::is_zero")
-        }
-        /// RIIR-NEEDS(3b-2): `ipv4Uint32`.
-        pub fn ipv4_uint32(&self) -> Result<u32> {
-            todo!("RIIR-NEEDS(3b-2): KernelPreparedAddr::ipv4_uint32")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelPreparedRuleSpec` (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelPreparedRuleSpec {
-        pub family: String,
-        pub dst_addr: KernelPreparedAddr,
-        pub backend_addr: KernelPreparedAddr,
-        pub nat_addr: KernelPreparedAddr,
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelPreparedAddrFromIPv4Uint32`.
-    pub fn kernel_prepared_addr_from_ipv4_uint32(value: u32) -> KernelPreparedAddr {
-        todo!("RIIR-NEEDS(3b-2): kernel_prepared_addr_from_ipv4_uint32")
-    }
-
-    /// RIIR-NEEDS(3b-2): `buildKernelPreparedForwardRuleSpec` (`resolve_nat`
-    /// returns Go's nil IP as None).
-    pub fn build_kernel_prepared_forward_rule_spec(
-        rule: &Rule,
-        resolve_nat: &mut dyn FnMut(&str) -> Result<Option<IpAddr>>,
-    ) -> Result<KernelPreparedRuleSpec> {
-        todo!("RIIR-NEEDS(3b-2): build_kernel_prepared_forward_rule_spec")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_dualstack_maps_linux.go `kernelPreparedRuleFamily`.
-    pub fn kernel_prepared_rule_family(item: &PreparedKernelRule) -> &'static str {
-        todo!("RIIR-NEEDS(3b-2): kernel_prepared_rule_family")
-    }
-
-    /// RIIR-NEEDS(3b-2): `encodePreparedKernelRuleV4`.
-    pub fn encode_prepared_kernel_rule_v4(item: &PreparedKernelRule) -> Result<(TcRuleKeyV4, TcRuleValueV4)> {
-        todo!("RIIR-NEEDS(3b-2): encode_prepared_kernel_rule_v4")
-    }
-
-    /// RIIR-NEEDS(3b-2): `encodePreparedKernelRuleV6`.
-    pub fn encode_prepared_kernel_rule_v6(item: &PreparedKernelRule) -> Result<(TcRuleKeyV6, TcRuleValueV6)> {
-        todo!("RIIR-NEEDS(3b-2): encode_prepared_kernel_rule_v6")
-    }
-
-    /// RIIR-NEEDS(3b-2): `assignPreparedKernelRuleRevision`.
-    pub fn assign_prepared_kernel_rule_revision(item: &mut PreparedKernelRule) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): assign_prepared_kernel_rule_revision")
-    }
-
-    /// RIIR-NEEDS(3b-2): `preparedKernelRuleFlowRevision`.
-    pub fn prepared_kernel_rule_flow_revision(item: &PreparedKernelRule) -> Result<u64> {
-        todo!("RIIR-NEEDS(3b-2): prepared_kernel_rule_flow_revision")
-    }
-
-    /// RIIR-NEEDS(3b-2): `compareKernelPreparedAddr`.
-    pub fn compare_kernel_prepared_addr(a: &KernelPreparedAddr, b: &KernelPreparedAddr) -> Ordering {
-        todo!("RIIR-NEEDS(3b-2): compare_kernel_prepared_addr")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_map_abi_linux.go `kernelMapABIContract`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelMapABIContract {}
-
-    /// RIIR-NEEDS(3b-2): `validatePresentKernelMapABIContracts`.
-    pub fn validate_present_kernel_map_abi_contracts(spec: &CollectionSpec, object_label: &str, contracts: &[KernelMapABIContract]) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): validate_present_kernel_map_abi_contracts")
-    }
-
-    /// RIIR-NEEDS(3b-2): `tcKernelMapABIContracts`.
-    pub fn tc_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {
-        todo!("RIIR-NEEDS(3b-2): tc_kernel_map_abi_contracts")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_runtime_capability_linux.go `tcKernelRuntimeCapabilityUnavailableReason`.
-    pub fn tc_kernel_runtime_capability_unavailable_reason() -> String {
-        todo!("RIIR-NEEDS(3b-2): tc_kernel_runtime_capability_unavailable_reason")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_nat_port_window_linux.go `effectiveKernelNATPortWindow`.
-    pub fn effective_kernel_nat_port_window(engine: &str, configured_min: i64, configured_max: i64) -> (i64, i64) {
-        todo!("RIIR-NEEDS(3b-2): effective_kernel_nat_port_window")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_capacity_linux.go `desiredKernelMapCapacitiesWithOccupancy`.
-    pub fn desired_kernel_map_capacities_with_occupancy(
-        rules_configured_limit: i64,
-        flows_configured_limit: i64,
-        nat_configured_limit: i64,
-        requested_entries: i64,
-        counts: &KernelRuntimeMapCountSnapshot,
-        include_nat: bool,
-        adaptive_flows: bool,
-        adaptive_nat: bool,
-    ) -> KernelMapCapacities {
-        todo!("RIIR-NEEDS(3b-2): desired_kernel_map_capacities_with_occupancy")
-    }
-
-    /// RIIR-NEEDS(3b-2): `applyKernelMapCapacitiesWithOccupancy`.
-    pub fn apply_kernel_map_capacities_with_occupancy(
-        spec: &mut CollectionSpec,
-        rules_configured_limit: i64,
-        flows_configured_limit: i64,
-        nat_configured_limit: i64,
-        requested_entries: i64,
-        counts: &KernelRuntimeMapCountSnapshot,
-        include_nat: bool,
-        adaptive_flows: bool,
-        adaptive_nat: bool,
-    ) -> Result<KernelMapCapacities> {
-        todo!("RIIR-NEEDS(3b-2): apply_kernel_map_capacities_with_occupancy")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_runtime_occupancy_linux.go `kernelNATBankMaps` (faithful).
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct KernelNATBankMaps<'a> {
-        pub ports: Option<&'a Map>,
-        pub peers: Option<&'a Map>,
-    }
-
-    /// RIIR-NEEDS(3b-2): `syncKernelOccupancyMapForRuntimeRefs`.
-    pub fn sync_kernel_occupancy_map_for_runtime_refs(refs: &KernelRuntimeMapRefs<'_>, flows_entries: i64, nat_entries: i64) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): sync_kernel_occupancy_map_for_runtime_refs")
-    }
-
-    /// RIIR-NEEDS(3b-2): `syncKernelOccupancyMapFromCollectionExact`.
-    pub fn sync_kernel_occupancy_map_from_collection_exact(coll: &Collection, include_nat: bool) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): sync_kernel_occupancy_map_from_collection_exact")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_local_nets_linux.go `syncKernelEgressNATLocalMaps`.
-    pub fn sync_kernel_egress_nat_local_maps(addrs: Option<&Map>, nets: Option<&Map>, inv: &KernelEgressNATLocalInventory) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): sync_kernel_egress_nat_local_maps")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_runtime_tc_bridge_linux.go `resolveTCBridgeParentMapping`.
-    pub fn resolve_tc_bridge_parent_mapping(link: &Link) -> Option<KernelIfParentMapping> {
-        todo!("RIIR-NEEDS(3b-2): resolve_tc_bridge_parent_mapping")
-    }
-
-    /// RIIR-NEEDS(3b-2): `resolveTCInboundLinks`.
-    pub fn resolve_tc_inbound_links(in_link: &Link) -> Result<Vec<Link>> {
-        todo!("RIIR-NEEDS(3b-2): resolve_tc_inbound_links")
-    }
-
-    /// RIIR-NEEDS(3b-2): `resolveTCOutboundPath`.
-    pub fn resolve_tc_outbound_path(out_link: &Link, rule: &Rule) -> Result<PreparedKernelPath> {
-        todo!("RIIR-NEEDS(3b-2): resolve_tc_outbound_path")
-    }
-
-    /// RIIR-NEEDS(3b-2): `resolveTCReplyAttachments`.
-    pub fn resolve_tc_reply_attachments(out_link: &Link, out_if_index: i64) -> Result<(Vec<i64>, Vec<KernelIfParentMapping>)> {
-        todo!("RIIR-NEEDS(3b-2): resolve_tc_reply_attachments")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_egress_nat_redirect_linux.go `resolveKernelEgressNATPreparedL2Redirect`.
-    pub fn resolve_kernel_egress_nat_prepared_l2_redirect(out_link: &Link) -> Result<([u8; 6], [u8; 6])> {
-        todo!("RIIR-NEEDS(3b-2): resolve_kernel_egress_nat_prepared_l2_redirect")
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelEgressNATExitWithoutARP`.
-    pub fn kernel_egress_nat_exit_without_arp(out_link: &Link) -> Option<[u8; 6]> {
-        todo!("RIIR-NEEDS(3b-2): kernel_egress_nat_exit_without_arp")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_tcp_idle_timeout_linux.go `kernelTCPIdleTimeoutState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelTCPIdleTimeoutState {}
-
-    impl KernelTCPIdleTimeoutState {
-        /// RIIR-NEEDS(3b-2): `auto`.
-        pub fn auto(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-2): KernelTCPIdleTimeoutState::auto")
-        }
-        /// RIIR-NEEDS(3b-2): `observeFlowUsage`.
-        pub fn observe_flow_usage(&mut self, entries: i64, capacity: i64) -> bool {
-            todo!("RIIR-NEEDS(3b-2): KernelTCPIdleTimeoutState::observe_flow_usage")
-        }
-        /// RIIR-NEEDS(3b-2): `effectiveTimeoutNS`.
-        pub fn effective_timeout_ns(&self) -> u64 {
-            todo!("RIIR-NEEDS(3b-2): KernelTCPIdleTimeoutState::effective_timeout_ns")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): `newKernelTCPIdleTimeoutState`.
-    pub fn new_kernel_tcp_idle_timeout_state(configured_seconds: i64) -> KernelTCPIdleTimeoutState {
-        todo!("RIIR-NEEDS(3b-2): new_kernel_tcp_idle_timeout_state")
-    }
-
-    /// RIIR-NEEDS(3b-2): `logKernelTCPIdleTimeoutTransition`.
-    pub fn log_kernel_tcp_idle_timeout_transition(engine: &str, previous: &KernelTCPIdleTimeoutState, next: &KernelTCPIdleTimeoutState) {
-        todo!("RIIR-NEEDS(3b-2): log_kernel_tcp_idle_timeout_transition")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_tc_flow_cache_linux.go `kernelTCFlowCacheDisabledBy`.
-    pub fn kernel_tc_flow_cache_disabled_by(reply_l2_cache: bool, redirect_neigh_fast: bool) -> String {
-        todo!("RIIR-NEEDS(3b-2): kernel_tc_flow_cache_disabled_by")
-    }
-
-    /// RIIR-NEEDS(3b-2): `configureKernelTCFlowCache`.
-    pub fn configure_kernel_tc_flow_cache(m: Option<&Map>, enabled: bool) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): configure_kernel_tc_flow_cache")
-    }
-
-    /// RIIR-NEEDS(3b-2): `invalidateKernelTCFlowCache`.
-    pub fn invalidate_kernel_tc_flow_cache(m: Option<&Map>) -> bool {
-        todo!("RIIR-NEEDS(3b-2): invalidate_kernel_tc_flow_cache")
-    }
-
-    /// RIIR-NEEDS(3b-2): `settleKernelTCFlowCache`.
-    pub fn settle_kernel_tc_flow_cache(m: Option<&Map>) {
-        todo!("RIIR-NEEDS(3b-2): settle_kernel_tc_flow_cache")
-    }
-
-    /// RIIR-NEEDS(3b-2): `withoutUnplannedFlowCache`.
-    pub fn without_unplanned_flow_cache(attachments: &[KernelAttachment], planned: &[KernelAttachment]) -> Vec<KernelAttachment> {
-        todo!("RIIR-NEEDS(3b-2): without_unplanned_flow_cache")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_tc_ifindex_hints_linux.go `narrowKernelTCIfindexHints`.
-    pub fn narrow_kernel_tc_ifindex_hints(coll: &Collection, prepared: &[PreparedKernelRule]) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): narrow_kernel_tc_ifindex_hints")
-    }
-
-    /// RIIR-NEEDS(3b-2): `widenKernelTCIfindexHints`.
-    pub fn widen_kernel_tc_ifindex_hints(
-        coll: &Collection,
-        current: &[PreparedKernelRule],
-        next: &[PreparedKernelRule],
-        next_parents: &BTreeMap<u32, u32>,
-    ) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): widen_kernel_tc_ifindex_hints")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_tc_tcx_linux.go `kernelTCXSlot` (faithful;
-    /// shared by the attachments of one position, as Go's pointer is).
-    #[derive(Debug, Default)]
-    pub struct KernelTCXSlot {
-        pub link: Option<veer_ebpf::link::Link>,
-        pub link_id: u32,
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelTCXAttachment` (faithful; `prog` is a
-    /// second handle of the program the attachment put into the slot, None
-    /// for a slot adopted from a hot-restart predecessor).
-    #[derive(Debug, Default)]
-    pub struct KernelTCXAttachment {
-        pub key: KernelAttachmentKey,
-        pub name: String,
-        pub prog: Option<Program>,
-        pub slot: Arc<Mutex<KernelTCXSlot>>,
-    }
-
-    /// RIIR-NEEDS(3b-2): `attachKernelTCX` (Go's variadic `live`).
-    pub fn attach_kernel_tcx(plan: &KernelAttachmentPlan<'_>, live: &[&[KernelAttachment]]) -> Result<KernelAttachment> {
-        todo!("RIIR-NEEDS(3b-2): attach_kernel_tcx")
-    }
-
-    /// RIIR-NEEDS(3b-2): `detachKernelTCXSlot`.
-    pub fn detach_kernel_tcx_slot(slot: &Arc<Mutex<KernelTCXSlot>>) {
-        todo!("RIIR-NEEDS(3b-2): detach_kernel_tcx_slot")
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelTCXSupported`.
-    pub fn kernel_tcx_supported() -> bool {
-        todo!("RIIR-NEEDS(3b-2): kernel_tcx_supported")
-    }
-
-    /// RIIR-NEEDS(3b-2): `pinKernelTCXAttachments`.
-    pub fn pin_kernel_tcx_attachments(attachments: &[KernelAttachment]) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-2): pin_kernel_tcx_attachments")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_flow_purge_retry_linux.go `kernelLinkIndexExists`.
-    pub fn kernel_link_index_exists(ifindex: i64) -> bool {
-        todo!("RIIR-NEEDS(3b-2): kernel_link_index_exists")
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelLinkIndexGone`.
-    pub fn kernel_link_index_gone(ifindex: i64) -> bool {
-        todo!("RIIR-NEEDS(3b-2): kernel_link_index_gone")
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelDeferredFlowRule` (faithful).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelDeferredFlowRule<T> {
-        pub rule: T,
-        pub at: GoTime,
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelDeferredFlowRules` (faithful field).
-    #[derive(Debug, Clone)]
-    pub struct KernelDeferredFlowRules<T> {
-        pub items: Vec<KernelDeferredFlowRule<T>>,
-    }
-
-    impl<T> Default for KernelDeferredFlowRules<T> {
-        fn default() -> Self {
-            KernelDeferredFlowRules { items: Vec::new() }
-        }
-    }
-
-    impl<T> KernelDeferredFlowRules<T> {
-        /// RIIR-NEEDS(3b-2): `record`.
-        pub fn record(&mut self, rules: Vec<T>, now: &GoTime) {
-            todo!("RIIR-NEEDS(3b-2): KernelDeferredFlowRules::record")
-        }
-        /// RIIR-NEEDS(3b-2): `replace`.
-        pub fn replace(&mut self, items: Vec<KernelDeferredFlowRule<T>>) {
-            todo!("RIIR-NEEDS(3b-2): KernelDeferredFlowRules::replace")
-        }
-        /// RIIR-NEEDS(3b-2): `reset`.
-        pub fn reset(&mut self) {
-            todo!("RIIR-NEEDS(3b-2): KernelDeferredFlowRules::reset")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): `kernelFlowPurgePlan` (faithful).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelFlowPurgePlan {
-        pub targets: BTreeSet<KernelFlowPurgeTarget>,
-        pub deferred: Vec<KernelDeferredFlowRule<PreparedKernelRule>>,
-    }
-
-    /// RIIR-NEEDS(3b-2): `planPreparedKernelRuleFlowPurge`.
-    pub fn plan_prepared_kernel_rule_flow_purge(
-        deferred: &[KernelDeferredFlowRule<PreparedKernelRule>],
-        current: &[PreparedKernelRule],
-        next: &[PreparedKernelRule],
-        now: &GoTime,
-        link_exists: &dyn Fn(i64) -> bool,
-    ) -> KernelFlowPurgePlan {
-        todo!("RIIR-NEEDS(3b-2): plan_prepared_kernel_rule_flow_purge")
-    }
-
-    /// The purge a `KernelFlowPurgeRetryState` runs (Go `kernelFlowPurgeFunc`).
-    pub type KernelFlowPurgeFn<'f> =
-        dyn FnMut(&BTreeSet<KernelFlowPurgeTarget>) -> (BTreeMap<u32, KernelRuleStats>, i64, Result<()>) + 'f;
-
-    /// RIIR-NEEDS(3b-2): `kernelFlowPurgeRetryState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelFlowPurgeRetryState {}
-
-    impl KernelFlowPurgeRetryState {
-        /// RIIR-NEEDS(3b-2): `add`.
-        pub fn add(&mut self, targets: &BTreeSet<KernelFlowPurgeTarget>) {
-            todo!("RIIR-NEEDS(3b-2): KernelFlowPurgeRetryState::add")
-        }
-        /// RIIR-NEEDS(3b-2): `snapshot`.
-        pub fn snapshot(&self) -> BTreeSet<KernelFlowPurgeTarget> {
-            todo!("RIIR-NEEDS(3b-2): KernelFlowPurgeRetryState::snapshot")
-        }
-        /// RIIR-NEEDS(3b-2): `run`.
-        pub fn run(
-            &mut self,
-            new_targets: Option<&BTreeSet<KernelFlowPurgeTarget>>,
-            purge: &mut KernelFlowPurgeFn<'_>,
-        ) -> (BTreeMap<u32, KernelRuleStats>, i64, Result<()>) {
-            todo!("RIIR-NEEDS(3b-2): KernelFlowPurgeRetryState::run")
-        }
-        /// RIIR-NEEDS(3b-2): `reset`.
-        pub fn reset(&mut self) {
-            todo!("RIIR-NEEDS(3b-2): KernelFlowPurgeRetryState::reset")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_bridge_path_hold_linux.go `kernelFlowRevisionSet`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelFlowRevisionSet {}
-
-    /// RIIR-NEEDS(3b-2): `kernelBridgePathHold`.
-    #[derive(Default)]
-    pub struct KernelBridgePathHold {}
-
-    impl KernelBridgePathHold {
-        /// RIIR-NEEDS(3b-2): `apply` (Go's second result is the `Some`).
-        pub fn apply(
-            &mut self,
-            ctx: &mut super::KernelPrepareContext,
-            rule: &Rule,
-            items: &[PreparedKernelRule],
-            previous_by_key: &BTreeMap<KernelRuleMatchKey, Vec<PreparedKernelRule>>,
-        ) -> Option<Vec<PreparedKernelRule>> {
-            todo!("RIIR-NEEDS(3b-2): KernelBridgePathHold::apply")
-        }
-        /// RIIR-NEEDS(3b-2): `heldRevisions`.
-        pub fn held_revisions(&self) -> KernelFlowRevisionSet {
-            todo!("RIIR-NEEDS(3b-2): KernelBridgePathHold::held_revisions")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): `logKernelPathHolds`.
-    pub fn log_kernel_path_holds(previous: &BTreeSet<String>, hold: &KernelBridgePathHold) -> BTreeSet<String> {
-        todo!("RIIR-NEEDS(3b-2): log_kernel_path_holds")
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_bridge_neighbor_keepalive_linux.go
-    /// `bridgeNeighborKeepalive` (locks itself).
-    #[derive(Debug, Default)]
-    pub struct BridgeNeighborKeepalive {}
-
-    impl BridgeNeighborKeepalive {
-        /// RIIR-NEEDS(3b-2): `maybeRun` (`link_indexes` runs only when due).
-        pub fn maybe_run(&self, now: &GoTime, link_indexes: &dyn Fn() -> Vec<i64>) {
-            todo!("RIIR-NEEDS(3b-2): BridgeNeighborKeepalive::maybe_run")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): kernel_runtime_tc_flow_handoff_linux.go `tcHotRestartTransparentFlowAlias`.
-    #[derive(Debug, Clone, Default)]
-    pub struct TcHotRestartTransparentFlowAlias {}
-
-    /// RIIR-NEEDS(3b-2): `tcHotRestartTransparentFlowAliases`.
-    #[derive(Debug, Clone, Default)]
-    pub struct TcHotRestartTransparentFlowAliases {
-        pub items: Vec<TcHotRestartTransparentFlowAlias>,
-    }
-
-    impl TcHotRestartTransparentFlowAliases {
-        /// RIIR-NEEDS(3b-2): `rollback`.
-        pub fn rollback(&mut self) -> Result<()> {
-            todo!("RIIR-NEEDS(3b-2): TcHotRestartTransparentFlowAliases::rollback")
-        }
-        /// RIIR-NEEDS(3b-2): `finalize` (Go returns both).
-        pub fn finalize(&mut self) -> (i64, Option<anyhow::Error>) {
-            todo!("RIIR-NEEDS(3b-2): TcHotRestartTransparentFlowAliases::finalize")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-2): `stageTCHotRestartTransparentFlowAliases`.
-    pub fn stage_tc_hot_restart_transparent_flow_aliases(
-        coll: &Collection,
-        prepared: &[PreparedKernelRule],
-        predecessor_attachments: &[KernelAttachment],
-    ) -> Result<TcHotRestartTransparentFlowAliases> {
-        todo!("RIIR-NEEDS(3b-2): stage_tc_hot_restart_transparent_flow_aliases")
-    }
-
-    impl TcRuntimeState {
-        /// RIIR-NEEDS(3b-2): kernel_flow_purge_retry_linux.go `expireDeferredFlowRulesLocked`.
-        pub fn expire_deferred_flow_rules_locked(&mut self, now: &GoTime) {
-            todo!("RIIR-NEEDS(3b-2): expire_deferred_flow_rules_locked")
-        }
-        /// RIIR-NEEDS(3b-2): `retryPendingFlowPurgesLocked` (the count
-        /// stands with the error).
-        pub fn retry_pending_flow_purges_locked(&mut self) -> (i64, Result<()>) {
-            todo!("RIIR-NEEDS(3b-2): retry_pending_flow_purges_locked")
-        }
-        /// RIIR-NEEDS(3b-2): kernel_bridge_path_hold_linux.go `newBridgePathHoldLocked`.
-        pub fn new_bridge_path_hold_locked(&self) -> KernelBridgePathHold {
-            todo!("RIIR-NEEDS(3b-2): new_bridge_path_hold_locked")
-        }
-        /// RIIR-NEEDS(3b-2): `checkBridgePathHoldsLocked`.
-        pub fn check_bridge_path_holds_locked(&mut self) {
-            todo!("RIIR-NEEDS(3b-2): check_bridge_path_holds_locked")
-        }
-        /// RIIR-NEEDS(3b-2): kernel_hairpin_linux.go `syncKernelHairpinLocked`.
-        pub fn sync_kernel_hairpin_locked(&mut self, coll: &Collection, prepared: &[PreparedKernelRule]) {
-            todo!("RIIR-NEEDS(3b-2): sync_kernel_hairpin_locked")
-        }
-        /// RIIR-NEEDS(3b-2): kernel_tc_flow_cache_linux.go `completeAttachmentPrograms`
-        /// (Go sets `programs.tcx = rt.useTCX()`).
-        pub fn complete_attachment_programs(&self, programs: &mut KernelAttachmentPrograms<'_>, coll: &Collection) {
-            todo!("RIIR-NEEDS(3b-2): complete_attachment_programs")
-        }
-    }
+    // ======== 3b-2: kernel helpers (ported; re-exported for the code above) ========
+
+    pub use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
+    pub use crate::kernel_bridge_path_hold_linux::{log_kernel_path_holds, KernelBridgePathHold, KernelFlowRevisionSet};
+    pub use crate::kernel_capacity::{
+        apply_kernel_map_capacities_with_occupancy, desired_kernel_map_capacities_with_occupancy, to_kernel_cap_count_snapshot, KernelMapCapacities,
+    };
+    pub use crate::kernel_dualstack_maps_linux::{
+        assign_prepared_kernel_rule_revision, compare_kernel_prepared_addr, encode_prepared_kernel_rule_v4, encode_prepared_kernel_rule_v6,
+        kernel_prepared_rule_family, prepared_kernel_rule_flow_revision, TcFlowFastV6, TcFlowKeyV6, TcFlowValueV6, TcNATPortKeyV6, TcRuleKeyV6,
+        TcRuleValueV6,
+    };
+    pub use crate::kernel_egress_nat_redirect_linux::{kernel_egress_nat_exit_without_arp, resolve_kernel_egress_nat_prepared_l2_redirect};
+    pub use crate::kernel_flow_purge_retry_linux::{
+        kernel_link_index_exists, kernel_link_index_gone, plan_prepared_kernel_rule_flow_purge, KernelDeferredFlowRule, KernelDeferredFlowRules,
+        KernelFlowPurgeFn, KernelFlowPurgePlan, KernelFlowPurgeRetryState,
+    };
+    pub use crate::kernel_local_nets_linux::sync_kernel_egress_nat_local_maps;
+    pub use crate::kernel_map_abi_linux::{tc_kernel_map_abi_contracts, validate_present_kernel_map_abi_contracts, KernelMapABIContract};
+    pub use crate::kernel_nat_port_window_linux::effective_kernel_nat_port_window;
+    pub use crate::kernel_prepared_rule::{
+        build_kernel_prepared_forward_rule_spec, kernel_prepared_addr_from_ipv4_uint32, KernelPreparedAddr, KernelPreparedRuleSpec,
+    };
+    pub use crate::kernel_runtime_capability_linux::tc_kernel_runtime_capability_unavailable_reason;
+    pub use crate::kernel_runtime_occupancy_linux::{
+        sync_kernel_occupancy_map_for_runtime_refs, sync_kernel_occupancy_map_from_collection_exact, KernelFlowLiveStateSnapshot,
+        KernelNATBankMaps, KernelNATBankUsage,
+    };
+    pub use crate::kernel_runtime_tc_bridge_linux::{
+        resolve_tc_bridge_parent_mapping, resolve_tc_inbound_links, resolve_tc_outbound_path, resolve_tc_reply_attachments,
+    };
+    pub use crate::kernel_runtime_tc_flow_handoff_linux::{
+        stage_tc_hot_restart_transparent_flow_aliases, TcHotRestartTransparentFlowAlias, TcHotRestartTransparentFlowAliases,
+    };
+    pub use crate::kernel_tc_clock_linux::kernel_coarse_clock_supported;
+    pub use crate::kernel_tc_egress_nat_new_linux::{KERNEL_FORWARD_EGRESS_NAT_NEW_PROGRAM_NAME, KERNEL_TC_EGRESS_NAT_NEW_CHAIN_MAP_NAME};
+    pub use crate::kernel_tc_flow_cache_linux::{
+        configure_kernel_tc_flow_cache, invalidate_kernel_tc_flow_cache, kernel_tc_flow_cache_disabled_by, settle_kernel_tc_flow_cache,
+        without_unplanned_flow_cache, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME,
+    };
+    pub use crate::kernel_tc_fragment_linux::{KERNEL_FRAGMENT_FORWARD_PROGRAM_NAME, KERNEL_FRAGMENT_REPLY_PROGRAM_NAME, KERNEL_TC_FRAGMENT_CHAIN_MAP_NAME};
+    pub use crate::kernel_tc_icmp_error_linux::{
+        KERNEL_ICMP_ERROR_FORWARD_PROGRAM_NAME, KERNEL_ICMP_ERROR_REPLY_PROGRAM_NAME, KERNEL_TC_ICMP_ERROR_CHAIN_MAP_NAME,
+    };
+    pub use crate::kernel_tc_ifindex_hints_linux::{narrow_kernel_tc_ifindex_hints, widen_kernel_tc_ifindex_hints};
+    pub use crate::kernel_tc_tcx_linux::{
+        attach_kernel_tcx, detach_kernel_tcx_slot, kernel_tcx_supported, pin_kernel_tcx_attachments, KernelTCXAttachment, KernelTCXSlot,
+    };
+    pub use crate::kernel_tcp_idle_timeout_linux::{
+        log_kernel_tcp_idle_timeout_transition, new_kernel_tcp_idle_timeout_state, KernelTCPIdleTimeoutState,
+    };
 }
 
 /// Tests of kernel_runtime_linux.go's functions, ported from the Go test
@@ -7522,7 +6935,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): validate_present_kernel_map_abi_contracts is a stub"]
     fn load_embedded_kernel_collection_spec_validates() {
         for enable_traffic_stats in [false, true] {
             let Some(_) = embedded_spec() else { return };
@@ -7532,9 +6944,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): validate_present_kernel_map_abi_contracts is a stub (and Go's setPresentKernelMapABISizesForTest)"]
     fn validate_kernel_collection_spec_allows_missing_ipv6_maps() {
-        let Some(spec) = spec_with(&[KERNEL_FORWARD_PROGRAM_NAME, KERNEL_REPLY_PROGRAM_NAME], BASE_SPEC_MAPS) else { return };
+        let Some(mut spec) = spec_with(&[KERNEL_FORWARD_PROGRAM_NAME, KERNEL_REPLY_PROGRAM_NAME], BASE_SPEC_MAPS) else { return };
+        crate::kernel_map_abi_linux::set_present_kernel_map_abi_sizes_for_test(&mut spec, &tc_kernel_map_abi_contracts());
         validate_kernel_collection_spec(Some(&spec)).unwrap();
     }
 
@@ -7642,7 +7054,7 @@ mod tests {
 
     // kernel_prepared_rule_test.go TestPrepareKernelRuleWildcardFullNATLocalMACGuard.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2, 3b-4, 3b-7): prepare_kernel_rule reaches their stubs"]
+    #[ignore = "RIIR-NEEDS(3b-4, 3b-7): prepare_kernel_rule reaches their stubs"]
     fn prepare_kernel_rule_wildcard_full_nat_local_mac_guard() {
         let mut ctx = new_kernel_prepare_context(false, false, false);
         let ingress_mac = [0x02, 0, 0, 0, 0, 0x10];
@@ -7675,7 +7087,7 @@ mod tests {
 
     // kernel_egress_drop_linux_test.go TestEgressNATPreparationGuardsExitLostAfterPreflight.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2, 3b-5, 3b-7): prepare_kernel_rules reaches their stubs (and Go's buildEgressNATSyntheticRule)"]
+    #[ignore = "RIIR-NEEDS(3b-5, 3b-7): prepare_kernel_rules reaches their stubs (and Go's buildEgressNATSyntheticRule)"]
     fn egress_nat_preparation_guards_exit_lost_after_preflight() {
         let rule = Rule {
             id: 7,
@@ -7693,7 +7105,6 @@ mod tests {
 
     // kernel_runtime_nat_config_linux_test.go TestNewTCKernelRuleRuntimeEnablesRedirectNeighFast & co.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): new_tc_kernel_rule_runtime reaches effective_kernel_nat_port_window and new_kernel_tcp_idle_timeout_state"]
     fn new_tc_kernel_rule_runtime_enables_experimental_paths() {
         let mut cfg = Config::default();
         cfg.experimental.insert(crate::config::EXPERIMENTAL_FEATURE_KERNEL_TC_REDIRECT_NEIGH_FAST.into(), true);
@@ -7710,7 +7121,6 @@ mod tests {
 
     // kernel_runtime_retry_test.go TestDiffPreparedKernelRulesIgnoresMetadataOnlyChanges.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): kernel_prepared_rule_family and encode_prepared_kernel_rule_v4 are stubs"]
     fn diff_prepared_kernel_rules_ignores_metadata_only_changes() {
         let mut base = v4_rule(
             21,
@@ -7741,7 +7151,6 @@ mod tests {
 
     // TestDiffPreparedKernelRulesDetectsUpsertsAndDeletes.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): kernel_prepared_rule_family and encode_prepared_kernel_rule_v4 are stubs"]
     fn diff_prepared_kernel_rules_detects_upserts_and_deletes() {
         let key = |if_index, dst_port, proto| TcRuleKeyV4 { if_index, dst_addr: 1, dst_port, proto, pad: 0 };
         let value = |rule_id, backend_addr, backend_port| TcRuleValueV4 { rule_id, backend_addr, backend_port, ..Default::default() };
@@ -7761,7 +7170,7 @@ mod tests {
 
     // TestPreparedKernelRulesNeedAttachmentResetWhenDispatchRequirementChanges.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2, 3b-5, 3b-7): kernel_prepared_rule_family, the match keys and the egress NAT checks are stubs"]
+    #[ignore = "RIIR-NEEDS(3b-5, 3b-7): the match keys and the egress NAT checks are stubs"]
     fn prepared_kernel_rules_need_attachment_reset_when_dispatch_requirement_changes() {
         let mut transparent = v4_rule(
             81,
@@ -7783,8 +7192,8 @@ mod tests {
 
     // kernel_runtime_collection_linux_test.go TestKernelAttachmentProgramsForPreparedRules*.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-2): kernel_prepared_rule_family is a stub; needs root"]
-    fn kernel_attachment_programs_for_prepared_rules_follow_family_and_mode() {
+    #[ignore = "needs root"]
+    fn root_kernel_attachment_programs_for_prepared_rules_follow_family_and_mode() {
         let dispatch = [
             KERNEL_FORWARD_DISPATCH_PROGRAM_NAME,
             KERNEL_FORWARD_TRANSPARENT_PROGRAM_NAME,
