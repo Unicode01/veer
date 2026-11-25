@@ -24,7 +24,7 @@ Status: `todo` → `running` → `merged` (with commit).
 
 | Group | Go files | Lines | Status |
 |---|---|---|---|
-| 3a | config.go, config_web_auth.go, model.go (methods; types are generated), db.go, runtime_env.go, runtime_support.go, ip_family.go, port_validation.go, interface_visibility.go, host_summary.go, host_network.go, process_security_{linux,other}.go, listener_set.go, panel_relay.go, kernel_runtime_log.go, network_inventory_stability.go, effective_network_plan.go, plugin_json.go, plugin_paths.go, plugin_storage_limits.go, and the `ProcessManager` struct/constructor skeleton from procmgr.go | ~3.6k | todo |
+| 3a | config.go, config_web_auth.go, model.go (methods; types are generated), db.go, runtime_env.go, runtime_support.go, ip_family.go, port_validation.go, interface_visibility.go, host_summary.go, host_network.go, process_security_{linux,other}.go, listener_set.go, panel_relay.go, kernel_runtime_log.go, network_inventory_stability.go, effective_network_plan.go, plugin_json.go, plugin_paths.go, plugin_storage_limits.go, and the `ProcessManager` struct/constructor skeleton from procmgr.go | ~3.6k | running (coordinator): config.go, config_web_auth.go done in ba33538 with helpers from dataplane/kernel_runtime/kernel_capacity/ip_family/api/plugin_runtime/plugin_resource_limits/system_accounts |
 
 ## Batch 3b — kernel runtime and network (8 groups)
 

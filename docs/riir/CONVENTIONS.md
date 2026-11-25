@@ -113,6 +113,18 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
   the repo's Go code), commit the fixture under your crate's
   `tests/fixtures/`, and compare byte for byte.
 
+**Preferred: differential tests against Go.** For a function with many
+inputs (parsers, normalizers, planners, encoders), write the inputs once as
+a fixture (`tests/fixtures/<area>/cases.json`), add a Go test that runs the
+real Go function on each case and writes one JSON line per case (stored as
+`tests/gocompat/<area>_fixture_test.go.txt`, copied into a scratch
+`git archive riir-go-baseline` checkout, cross-built with `GOOS=linux go test -c`
+and run on the test box when the code is Linux-only), commit its output
+(`results.jsonl`), and have the Rust test produce the same lines with
+`go_json_struct!` and compare byte for byte. Examples:
+crates/veer-app/tests/config_fixtures.rs (60 config files) and
+crates/veer-app/tests/model_roundtrip.rs (every generated type).
+
 ## 6. Test box
 
 `ssh -i ~/.ssh/chainlocker_test_ed25519 root@<test-box>`. Before using it,
