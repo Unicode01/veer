@@ -11,8 +11,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// The objects kernel_runtime_linux.rs embeds; later groups add theirs.
-const OBJECTS: &[&str] = &["forward-tc-bpf.o"];
+/// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs);
+/// later groups add theirs.
+const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o"];
 
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

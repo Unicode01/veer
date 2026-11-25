@@ -221,21 +221,11 @@ pub mod pending {
     /// RIIR-NEEDS(3c-9): `kernelTCPluginMetricValue` size.
     pub const KERNEL_TC_PLUGIN_METRIC_VALUE_SIZE: u32 = 64;
 
-    pub use crate::kernel_capacity::{KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6};
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `kernelXDPFlowScratchV4MapName`.
-    pub const KERNEL_XDP_FLOW_SCRATCH_V4_MAP_NAME: &str = "xdp_flow_scratch_v4";
-    /// RIIR-NEEDS(3b-4): `kernelXDPFlowAuxScratchV4MapName`.
-    pub const KERNEL_XDP_FLOW_AUX_SCRATCH_V4_MAP_NAME: &str = "xdp_flow_aux_scratch_v4";
-    /// RIIR-NEEDS(3b-4): `kernelXDPFlowScratchV6MapName`.
-    pub const KERNEL_XDP_FLOW_SCRATCH_V6_MAP_NAME: &str = "xdp_flow_scratch_v6";
-    /// RIIR-NEEDS(3b-4): `kernelXDPFlowAuxScratchV6MapName`.
-    pub const KERNEL_XDP_FLOW_AUX_SCRATCH_V6_MAP_NAME: &str = "xdp_flow_aux_scratch_v6";
-    /// RIIR-NEEDS(3b-4): `kernelXDPFlowMigrationStateMapName`.
-    pub const KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME: &str = "xdp_flow_migration_state";
-    /// RIIR-NEEDS(3b-4): `kernelXDPRedirectMapName`.
-    pub const KERNEL_XDP_REDIRECT_MAP_NAME: &str = "xdp_redirect_map";
-    /// RIIR-NEEDS(3b-4): `kernelXDPProgramChainMapName`.
-    pub const KERNEL_XDP_PROGRAM_CHAIN_MAP_NAME: &str = veer_ebpf::hotrestart::names::XDP_PROG_CHAIN;
+    pub use crate::kernel_runtime_xdp_linux::{
+        KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6, KERNEL_XDP_FLOW_AUX_SCRATCH_V4_MAP_NAME,
+        KERNEL_XDP_FLOW_AUX_SCRATCH_V6_MAP_NAME, KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME, KERNEL_XDP_FLOW_SCRATCH_V4_MAP_NAME,
+        KERNEL_XDP_FLOW_SCRATCH_V6_MAP_NAME, KERNEL_XDP_PROGRAM_CHAIN_MAP_NAME, KERNEL_XDP_REDIRECT_MAP_NAME,
+    };
 }
 
 #[cfg(test)]
@@ -326,8 +316,8 @@ mod tests {
         assert_eq!(get(&xdp, "flows_v6"), (44, 112));
     }
 
-    // TestEmbeddedKernelMapABIs (the tc object; the xdp object is embedded
-    // by group 3b-4).
+    // TestEmbeddedKernelMapABIs (the tc object; the xdp object is in
+    // kernel_runtime_xdp_linux's tests).
     #[test]
     fn embedded_kernel_map_abis() {
         if crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.is_empty() {

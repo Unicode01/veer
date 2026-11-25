@@ -211,7 +211,7 @@ mod tests {
     }
 
     // TestKernelRuntimeConstructorsPropagateFixedTCPIdleTimeout (the TC
-    // half; the XDP runtime is group 3b-4's).
+    // half; the XDP half is in kernel_runtime_xdp_linux's tests).
     #[test]
     fn kernel_runtime_constructors_propagate_fixed_tcp_idle_timeout() {
         let cfg = crate::model::Config { kernel_tcp_established_idle_timeout_seconds: 7200, ..Default::default() };

@@ -91,7 +91,6 @@ mod tests {
 
     // TestKernelEgressNATExitWithoutARP.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-4): is_valid_hardware_addr and hardware_addr_to_array are stubs"]
     fn kernel_egress_nat_exit_without_arp_follows_go() {
         let mac = vec![0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let link = |kind: LinkKind, flags: u32, encap: &str, hw: Option<Vec<u8>>| {

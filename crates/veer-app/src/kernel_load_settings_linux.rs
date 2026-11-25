@@ -40,7 +40,7 @@ mod tests {
     }
 
     // TestEmbeddedObjectsFoldEveryTrafficStatsRead (the tc object; the xdp
-    // object is embedded by group 3b-4): after the fold no program reads the
+    // object is in kernel_runtime_xdp_linux's tests): after the fold no program reads the
     // setting through a load right after its address any more.
     #[test]
     fn embedded_objects_fold_every_traffic_stats_read() {

@@ -2,7 +2,7 @@
 //! and `netlink`, the layer the port uses where Go used
 //! github.com/vishvananda/netlink and netns.
 
-mod cmdexec;
+pub mod cmdexec;
 pub mod errno;
 pub mod goip;
 pub mod hotrestart;

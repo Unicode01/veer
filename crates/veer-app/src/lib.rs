@@ -60,6 +60,12 @@ pub mod kernel_runtime_view;
 #[cfg(target_os = "linux")]
 pub mod kernel_runtime_view_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_runtime_xdp_bridge_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_runtime_xdp_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_runtime_xdp_route_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_tc_clock_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tc_egress_nat_new_linux;

@@ -441,92 +441,15 @@ pub fn compare_kernel_prepared_addr(a: &KernelPreparedAddr, b: &KernelPreparedAd
     a.0.cmp(&b.0)
 }
 
-/// Items of other groups' files this module uses (3b-4: the XDP engine).
+/// Items of other groups' files this module uses: the XDP engine's rule
+/// mirrors and flags (ported in kernel_runtime_xdp_linux.rs, re-exported
+/// here).
 pub mod pending {
-    use super::{TcRuleKeyV6, IP_FAMILY_IPV4};
-    use crate::kernel_dualstack_maps_linux::normalized_kernel_prepared_rule_family;
-    use crate::kernel_prepared_rule::KernelPreparedRuleSpec;
-    use crate::kernel_runtime_linux::TcRuleKeyV4;
-    use crate::model::Rule;
-
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `xdpRuleFlagFullNAT`.
-    pub const XDP_RULE_FLAG_FULL_NAT: u16 = 0x1;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagBridgeL2`.
-    pub const XDP_RULE_FLAG_BRIDGE_L2: u16 = 0x2;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagBridgeIngressL2`.
-    pub const XDP_RULE_FLAG_BRIDGE_INGRESS_L2: u16 = 0x4;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagTrafficStats`.
-    pub const XDP_RULE_FLAG_TRAFFIC_STATS: u16 = 0x8;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagPreparedL2`.
-    pub const XDP_RULE_FLAG_PREPARED_L2: u16 = 0x10;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagEgressNAT`.
-    pub const XDP_RULE_FLAG_EGRESS_NAT: u16 = 0x20;
-    /// RIIR-NEEDS(3b-4): `xdpRuleFlagFullCone`.
-    pub const XDP_RULE_FLAG_FULL_CONE: u16 = 0x40;
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-4): `xdpRuleValueV4` (faithful; struct
-        /// rule_value_v4 of the xdp object, 40 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct XdpRuleValueV4 {
-            pub rule_id: u32,
-            pub backend_addr: u32,
-            pub backend_port: u16,
-            pub flags: u16,
-            pub out_if_index: u32,
-            pub nat_addr: u32,
-            pub src_mac: [u8; 6],
-            pub dst_mac: [u8; 6],
-            pub revision: u64,
-        }
-    }
-
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-4): `xdpRuleValueV6` (faithful, 64 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct XdpRuleValueV6 {
-            pub rule_id: u32,
-            pub backend_addr: [u8; 16],
-            pub backend_port: u16,
-            pub flags: u16,
-            pub out_if_index: u32,
-            pub nat_addr: [u8; 16],
-            pub src_mac: [u8; 6],
-            pub dst_mac: [u8; 6],
-            pub revision: u64,
-        }
-    }
-
-    /// RIIR-NEEDS(3b-4): `preparedXDPKernelRule` (faithful).
-    #[derive(Debug, Clone, Default)]
-    pub struct PreparedXDPKernelRule {
-        pub rule: Rule,
-        pub in_if_index: i64,
-        pub out_if_index: i64,
-        pub ingress_mac: [u8; 6],
-        pub spec: KernelPreparedRuleSpec,
-        pub key_v4: TcRuleKeyV4,
-        pub value_v4: XdpRuleValueV4,
-        pub key_v6: TcRuleKeyV6,
-        pub value_v6: XdpRuleValueV6,
-    }
-
-    /// RIIR-NEEDS(3b-4): `xdpPreparedRuleFamily` (a faithful copy, so the
-    /// XDP revision above can be tested; 3b-4 replaces it).
-    pub fn xdp_prepared_rule_family(item: &PreparedXDPKernelRule) -> &'static str {
-        if !item.spec.family.is_empty() {
-            return normalized_kernel_prepared_rule_family(&item.spec.family);
-        }
-        let family = crate::ip_family::ip_literal_family(&item.rule.in_ip);
-        if !family.is_empty() {
-            return normalized_kernel_prepared_rule_family(family);
-        }
-        let family = crate::ip_family::ip_literal_family(&item.rule.out_ip);
-        if !family.is_empty() {
-            return normalized_kernel_prepared_rule_family(family);
-        }
-        IP_FAMILY_IPV4
-    }
+    pub use crate::kernel_runtime_xdp_linux::{
+        xdp_prepared_rule_family, PreparedXDPKernelRule, XdpRuleValueV4, XdpRuleValueV6, XDP_RULE_FLAG_BRIDGE_INGRESS_L2,
+        XDP_RULE_FLAG_BRIDGE_L2, XDP_RULE_FLAG_EGRESS_NAT, XDP_RULE_FLAG_FULL_CONE, XDP_RULE_FLAG_FULL_NAT, XDP_RULE_FLAG_PREPARED_L2,
+        XDP_RULE_FLAG_TRAFFIC_STATS,
+    };
 }
 
 #[cfg(test)]

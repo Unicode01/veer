@@ -14,7 +14,7 @@
 //! `rt.flowPurgeRetry`, under `rt.mu`). The XDP runtime's methods of the Go
 //! file (`expireDeferredFlowRulesLocked`, `pendingFlowPurgesForHandoffLocked`,
 //! `retryPendingFlowPurgesLocked` on `xdpKernelRuleRuntime`) go with that
-//! type in group 3b-4; they reuse the generic pieces here.
+//! type in kernel_runtime_xdp_linux.rs; they reuse the generic pieces here.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -254,7 +254,7 @@ impl KernelTCAttachmentProgramMode {
 /// alignment).
 #[repr(C)]
 pub struct AlignedObject<Bytes: ?Sized> {
-    _align: [u64; 0],
+    pub _align: [u64; 0],
     pub bytes: Bytes,
 }
 
@@ -5491,16 +5491,14 @@ fn kernel_nat_map_capacity_mode(limit: i64) -> &'static str {
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use std::net::IpAddr;
     use std::sync::Arc;
 
     use anyhow::Result;
     use veer_ebpf::hotrestart::LayoutRule;
     use veer_ebpf::layout_copy::LayoutCopy;
     use veer_ebpf::netlink::BpfFilter;
-    use veer_ebpf::{CollectionSpec, Map, MapDescriptor, Program};
+    use veer_ebpf::{CollectionSpec, Map, MapDescriptor};
     use veer_gocompat::time::GoTime;
-    use veer_sys::netlink::Link;
 
     use super::{KernelAttachment, KernelCollectionPieces, KernelFlowPurgeTarget, PreparedKernelRule, TcRuntimeState};
     use crate::kernel_runtime::KernelRuleRuntime;
@@ -6019,69 +6017,13 @@ pub mod pending {
         }
     }
 
-    // ======== 3b-4: XDP files ========
+    // ======== 3b-4: XDP files (ported; re-exported for the code above) ========
 
-    veer_ebpf::pod! {
-        /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `xdpFlowValueV4`
-        /// (faithful; struct flow_value_v4 of the XDP object, 72 bytes).
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct XdpFlowValueV4 {
-            pub rule_id: u32,
-            pub front_addr: u32,
-            pub client_addr: u32,
-            pub nat_addr: u32,
-            pub in_if_index: u32,
-            pub front_port: u16,
-            pub client_port: u16,
-            pub nat_port: u16,
-            pub flags: u16,
-            pub front_mac: [u8; 6],
-            pub client_mac: [u8; 6],
-            pub last_seen_ns: u64,
-            pub front_close_seen_ns: u64,
-            pub rule_revision: u64,
-            pub session_id: u64,
-        }
-    }
-
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_bridge_linux.go `xdpBridgeTarget`
-    /// (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct XdpBridgeTarget {
-        pub out_if_index: i64,
-        pub src_mac: [u8; 6],
-        pub dst_mac: [u8; 6],
-    }
-
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_route_linux.go `resolveXDPDirectTarget`.
-    pub fn resolve_xdp_direct_target(out_link: &Link, rule: &Rule, family: &str) -> Result<XdpBridgeTarget> {
-        todo!("RIIR-NEEDS(3b-4): resolve_xdp_direct_target")
-    }
-
-    /// RIIR-NEEDS(3b-4): `isXDPBridgeLink`.
-    pub fn is_xdp_bridge_link(link: &Link) -> bool {
-        todo!("RIIR-NEEDS(3b-4): is_xdp_bridge_link")
-    }
-
-    /// RIIR-NEEDS(3b-4): `egressNATIngressLocalMAC`.
-    pub fn egress_nat_ingress_local_mac(link: &Link) -> [u8; 6] {
-        todo!("RIIR-NEEDS(3b-4): egress_nat_ingress_local_mac")
-    }
-
-    /// RIIR-NEEDS(3b-4): `lookupBridgeNeighborMAC`.
-    pub fn lookup_bridge_neighbor_mac(bridge_index: i64, backend_ip: &IpAddr) -> Result<Vec<u8>> {
-        todo!("RIIR-NEEDS(3b-4): lookup_bridge_neighbor_mac")
-    }
-
-    /// RIIR-NEEDS(3b-4): `isValidHardwareAddr`.
-    pub fn is_valid_hardware_addr(hw: &[u8]) -> bool {
-        todo!("RIIR-NEEDS(3b-4): is_valid_hardware_addr")
-    }
-
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `kernelProgramID`.
-    pub fn kernel_program_id(prog: Option<&Program>) -> u32 {
-        todo!("RIIR-NEEDS(3b-4): kernel_program_id")
-    }
+    pub use crate::kernel_runtime_xdp_bridge_linux::{
+        egress_nat_ingress_local_mac, is_valid_hardware_addr, is_xdp_bridge_link, lookup_bridge_neighbor_mac, XdpBridgeTarget,
+    };
+    pub use crate::kernel_runtime_xdp_linux::{kernel_program_id, XdpFlowValueV4};
+    pub use crate::kernel_runtime_xdp_route_linux::resolve_xdp_direct_target;
 
     // ======== 3b-3: stats, views, observability (ported; re-exported for the code above) ========
 
@@ -6697,7 +6639,7 @@ mod tests {
 
     // kernel_prepared_rule_test.go TestPrepareKernelRuleWildcardFullNATLocalMACGuard.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-4, 3b-7): prepare_kernel_rule reaches their stubs"]
+    #[ignore = "RIIR-NEEDS(3b-7): prepare_kernel_rule reaches the egress NAT stubs"]
     fn prepare_kernel_rule_wildcard_full_nat_local_mac_guard() {
         let mut ctx = new_kernel_prepare_context(false, false, false);
         let ingress_mac = [0x02, 0, 0, 0, 0, 0x10];

@@ -261,7 +261,7 @@ fn prune_kernel_runtime_interface_label_cache_removes_expired_entries() {
 }
 
 // TestSnapshotRuntimeViewInitializesEngineAvailabilityReason (the TC half;
-// the XDP half is group 3b-4's runtime).
+// the XDP half is in kernel_runtime_xdp_linux's tests).
 #[test]
 #[ignore = "RIIR-NEEDS(3b-5): the view reaches current_availability_locked_with_force and the degraded state"]
 fn snapshot_runtime_view_initializes_engine_availability_reason() {

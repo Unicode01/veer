@@ -3,9 +3,9 @@
 //! straight through the member port the bridge learned for it), the reply
 //! interfaces of a bridge and the bridge-port parent mappings.
 //!
-//! The neighbour and FDB lookups are group 3b-4's
-//! (kernel_runtime_xdp_bridge_linux.go); this module's `pending` holds
-//! their stubs.
+//! The neighbour and FDB lookups are the XDP engine's
+//! (kernel_runtime_xdp_bridge_linux.rs); this module's `pending`
+//! re-exports them.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -192,47 +192,18 @@ pub fn resolve_tc_bridge_parent_mapping(link: &Link) -> Option<KernelIfParentMap
 }
 
 /// Items of other groups' files this module and the other bridge modules
-/// use: the bridge neighbour and FDB lookups of the XDP engine.
-#[allow(unused_variables)]
+/// use: the bridge neighbour and FDB lookups of the XDP engine (ported in
+/// kernel_runtime_xdp_bridge_linux.rs, re-exported here).
 pub mod pending {
-    use std::net::IpAddr;
-
-    use anyhow::Result;
-    use veer_sys::netlink::Link;
-
-    /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_bridge_linux.go `bridgeNeighborTarget` (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct BridgeNeighborTarget {
-        /// Go `net.HardwareAddr` (empty for nil).
-        pub mac: Vec<u8>,
-        pub link_index: i64,
-    }
-
-    /// RIIR-NEEDS(3b-4): `lookupBridgeNeighborTarget`.
-    pub fn lookup_bridge_neighbor_target(bridge_index: i64, backend_ip: &IpAddr) -> Result<BridgeNeighborTarget> {
-        todo!("RIIR-NEEDS(3b-4): lookup_bridge_neighbor_target")
-    }
-
-    /// RIIR-NEEDS(3b-4): `resolveBridgeMemberLink` (Go's nil link is None).
-    pub fn resolve_bridge_member_link(bridge_index: i64, target: &BridgeNeighborTarget, backend_mac: &[u8]) -> Result<Option<Link>> {
-        todo!("RIIR-NEEDS(3b-4): resolve_bridge_member_link")
-    }
-
-    /// RIIR-NEEDS(3b-4): `selectBridgeSourceMAC`.
-    pub fn select_bridge_source_mac(bridge_link: Option<&Link>, member_link: Option<&Link>) -> Result<[u8; 6]> {
-        todo!("RIIR-NEEDS(3b-4): select_bridge_source_mac")
-    }
-
-    /// RIIR-NEEDS(3b-4): `hardwareAddrToArray`.
-    pub fn hardware_addr_to_array(hw: &[u8]) -> [u8; 6] {
-        todo!("RIIR-NEEDS(3b-4): hardware_addr_to_array")
-    }
+    pub use crate::kernel_runtime_xdp_bridge_linux::{
+        hardware_addr_to_array, lookup_bridge_neighbor_target, resolve_bridge_member_link, select_bridge_source_mac, BridgeNeighborTarget,
+    };
 }
 
 #[cfg(test)]
 mod tests {
     //! kernel_runtime_tc_bridge_test.go (TestMatchBridgeNeighborTarget
-    //! tests group 3b-4's matchBridgeNeighborTarget and moves with it).
+    //! is in kernel_runtime_xdp_bridge_linux.rs, with the function).
     use super::*;
 
     fn route(link_index: i32, gw: Option<&str>) -> Route {
@@ -269,7 +240,6 @@ mod tests {
 
     // TestResolveTCReplyAttachmentsKeepsBridgeParentForDirectMember.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-4): is_xdp_bridge_link is a stub"]
     fn resolve_tc_reply_attachments_keeps_bridge_parent_for_direct_member() {
         let mut attrs = netlink::LinkAttrs::new();
         attrs.index = 12;

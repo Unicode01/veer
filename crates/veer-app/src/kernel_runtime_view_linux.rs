@@ -5,7 +5,7 @@
 //!
 //! The XDP runtime's methods of the Go file (`snapshotRuntimeViewWithForce`,
 //! `currentRuntimeMapCounts*`, `invalidate/updateRuntimeMapCountCache`)
-//! belong to a type group 3b-4 ports; they are thin over the shared pieces
+//! are on its type in kernel_runtime_xdp_linux.rs; they are thin over the shared pieces
 //! here ([`current_runtime_map_counts_with_force`],
 //! [`finish_kernel_runtime_view_maps`], [`count_xdp_kernel_runtime_map_entry_details`],
 //! [`describe_xdp_attachments`], [`xdp_attachment_mode`],
@@ -1641,74 +1641,21 @@ pub fn apply_kernel_runtime_map_breakdown(
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use anyhow::{Context, Result};
-    use veer_ebpf::netlink as tcnl;
     use veer_ebpf::Map;
 
-    use super::{count_kernel_flow_map_entries_v6, count_xdp_flow_map_entries, lookup_kernel_flow_migration_state_flags, KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs};
+    use super::{KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs};
     use crate::kernel_capacity::KernelMapCapacities;
     use crate::kernel_runtime_linux::{KernelRuntimePressureState, TcRuntimeState};
     use crate::model::KernelEngineRuntimeView;
     use veer_gocompat::time::GoTime;
 
-    // ---- 3b-4: kernel_runtime_xdp_linux.go ----
+    // ---- 3b-4: kernel_runtime_xdp_linux.go (ported; re-exported here) ----
 
-    /// RIIR-NEEDS(3b-4): `kernelXDPProgramName` (faithful).
-    pub const KERNEL_XDP_PROGRAM_NAME: &str = "forward_xdp";
-    /// RIIR-NEEDS(3b-4): `xdpFlowMigrationFlagV4Old` (faithful).
-    pub const XDP_FLOW_MIGRATION_FLAG_V4_OLD: u32 = 0x1;
-    /// RIIR-NEEDS(3b-4): `xdpFlowMigrationFlagV6Old` (faithful).
-    pub const XDP_FLOW_MIGRATION_FLAG_V6_OLD: u32 = 0x2;
-
-    /// RIIR-NEEDS(3b-4): `xdpAttachment` (faithful fields).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct XdpAttachment {
-        pub ifindex: i64,
-        pub flags: u32,
-    }
-
-    /// RIIR-NEEDS(3b-4): `xdpAttachFlagsLabel` (a faithful copy for
-    /// describe_xdp_attachments; 3b-4 replaces it).
-    pub fn xdp_attach_flags_label(flags: u32) -> String {
-        match flags {
-            tcnl::XDP_FLAGS_DRV_MODE => "driver".to_string(),
-            tcnl::XDP_FLAGS_SKB_MODE => "generic".to_string(),
-            _ => format!("flags={flags}"),
-        }
-    }
-
-    /// RIIR-NEEDS(3b-4): `xdpAttachmentExists`.
-    pub fn xdp_attachment_exists(att: &XdpAttachment, program_id: u32) -> bool {
-        todo!("RIIR-NEEDS(3b-4): xdp_attachment_exists")
-    }
-
-    /// RIIR-NEEDS(3b-4): `xdpEffectiveOldFlowMigrationFlagsFromRuntimeMapRefs`
-    /// (a faithful copy: the capacities of refs whose engine is unknown
-    /// read it; 3b-4 replaces it).
-    pub fn xdp_effective_old_flow_migration_flags_from_runtime_map_refs(refs: &KernelRuntimeMapRefs<'_>) -> Result<u32> {
-        let (flags, ok) = lookup_kernel_flow_migration_state_flags(refs.xdp_flow_migration_state).context("lookup xdp flow migration state")?;
-        if ok {
-            return Ok(flags & (XDP_FLOW_MIGRATION_FLAG_V4_OLD | XDP_FLOW_MIGRATION_FLAG_V6_OLD));
-        }
-        xdp_old_flow_migration_flags_from_runtime_map_refs(refs)
-    }
-
-    /// RIIR-NEEDS(3b-4): `xdpOldFlowMigrationFlagsFromRuntimeMapRefs` (a
-    /// faithful copy, as above).
-    pub fn xdp_old_flow_migration_flags_from_runtime_map_refs(refs: &KernelRuntimeMapRefs<'_>) -> Result<u32> {
-        let mut flags = 0;
-        if let Some(old) = refs.flows_old_v4 {
-            if count_xdp_flow_map_entries(old).context("count old xdp IPv4 flows")? > 0 {
-                flags |= XDP_FLOW_MIGRATION_FLAG_V4_OLD;
-            }
-        }
-        if let Some(old) = refs.flows_old_v6 {
-            if count_kernel_flow_map_entries_v6(old).context("count old xdp IPv6 flows")? > 0 {
-                flags |= XDP_FLOW_MIGRATION_FLAG_V6_OLD;
-            }
-        }
-        Ok(flags)
-    }
+    pub use crate::kernel_runtime_xdp_linux::{
+        xdp_attach_flags_label, xdp_attachment_exists, xdp_effective_old_flow_migration_flags_from_runtime_map_refs,
+        xdp_old_flow_migration_flags_from_runtime_map_refs, XdpAttachment, KERNEL_XDP_PROGRAM_NAME, XDP_FLOW_MIGRATION_FLAG_V4_OLD,
+        XDP_FLOW_MIGRATION_FLAG_V6_OLD,
+    };
 
     // ---- 3b-5: pressure, degraded state, diagnostics ----
 

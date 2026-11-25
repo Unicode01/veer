@@ -279,13 +279,10 @@ mod linux {
         }
     }
 
-    /// Items of other groups' files this module uses.
-    #[allow(unused_variables)]
+    /// Items of other groups' files this module uses (the XDP old-bank map
+    /// names, ported in kernel_runtime_xdp_linux.rs).
     pub mod pending {
-        /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `kernelXDPFlowsOldMapNameV4`.
-        pub const KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4: &str = veer_ebpf::hotrestart::names::FLOWS_OLD_V4;
-        /// RIIR-NEEDS(3b-4): `kernelXDPFlowsOldMapNameV6`.
-        pub const KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6: &str = veer_ebpf::hotrestart::names::FLOWS_OLD_V6;
+        pub use crate::kernel_runtime_xdp_linux::{KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6};
     }
 
     #[cfg(test)]
