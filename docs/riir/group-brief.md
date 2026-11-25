@@ -22,7 +22,9 @@ Read first, in this order, and follow them:
    `mod pending` with `RIIR-NEEDS` when they do not exist yet).
 3. The contract inventory for your area in docs/riir/ (dataplane.md,
    plugins.md, netservices.md, api.md, storage.md, config-cli.md).
-4. What already exists in crates/veer-app/src (some helpers of your files may
+4. docs/riir/lower-crates-api.md: the finished lower crates and their APIs
+   (call them; their calls into netlink, the store and commands block).
+5. What already exists in crates/veer-app/src (some helpers of your files may
    have been ported early by group 3a — extend those modules, do not
    duplicate them) and in the lower crates you depend on (veer-gocompat,
    veer-sys, veer-store, veer-ebpf, veer-netservice, veer-managednet,
