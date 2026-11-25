@@ -769,6 +769,7 @@ dependencies = [
  "hmac",
  "md-5",
  "scrypt",
+ "serde_json",
  "sha2",
 ]
 

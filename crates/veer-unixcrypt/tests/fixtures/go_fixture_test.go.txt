@@ -1,0 +1,164 @@
+package unixcrypt
+
+// Writes go_fixture.json for the Rust port (crates/veer-unixcrypt): what
+// internal/unixcrypt at riir-go-baseline computes and verifies. Copy into
+// internal/unixcrypt of `git archive riir-go-baseline` together with
+// xcrypt_hashes.tsv and chpasswd_hashes.tsv, then run
+//   UNIXCRYPT_FIXTURE_DIR=<dir with the .tsv files> go test -run TestWriteRustFixture .
+
+import (
+	"bufio"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type computedCase struct {
+	PasswordHex string `json:"password_hex"`
+	Setting     string `json:"setting"`
+	Xcrypt      string `json:"xcrypt,omitempty"`
+	Go          string `json:"go"`
+}
+
+type verifyCase struct {
+	PasswordHex string `json:"password_hex"`
+	Hash        string `json:"hash"`
+	Source      string `json:"source"`
+	Result      string `json:"result"`
+	Wrong       string `json:"wrong"`
+}
+
+func verifyResult(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, ErrMismatch):
+		return "mismatch"
+	case errors.Is(err, ErrUnsupported):
+		return "unsupported"
+	case errors.Is(err, ErrMalformed):
+		return "malformed"
+	}
+	return "other: " + err.Error()
+}
+
+func goCompute(password []byte, setting string) string {
+	var out string
+	var err error
+	switch Scheme(setting) {
+	case "yescrypt":
+		out, err = yescryptCrypt(password, setting)
+	case "sha512crypt":
+		out, err = shaCrypt(sha512Variant, password, setting)
+	case "sha256crypt":
+		out, err = shaCrypt(sha256Variant, password, setting)
+	case "md5crypt":
+		out, err = md5Crypt(password, setting)
+	default:
+		return ""
+	}
+	if err != nil {
+		return "error: " + verifyResult(err)
+	}
+	return out
+}
+
+func readTSV(t *testing.T, path string) [][]string {
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var rows [][]string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		rows = append(rows, strings.Split(sc.Text(), "\t"))
+	}
+	return rows
+}
+
+func TestWriteRustFixture(t *testing.T) {
+	dir := os.Getenv("UNIXCRYPT_FIXTURE_DIR")
+	if dir == "" {
+		t.Skip("UNIXCRYPT_FIXTURE_DIR not set")
+	}
+	var computed []computedCase
+	var verify []verifyCase
+	addVerify := func(pw []byte, hash, source string) {
+		verify = append(verify, verifyCase{
+			PasswordHex: hex.EncodeToString(pw), Hash: hash, Source: source,
+			Result: verifyResult(Verify(hash, string(pw))),
+			Wrong:  verifyResult(Verify(hash, string(pw)+"x")),
+		})
+	}
+
+	seenSetting := map[string]bool{}
+	var passwords [][]byte
+	seenPassword := map[string]bool{}
+	for _, row := range readTSV(t, filepath.Join(dir, "xcrypt_hashes.tsv")) {
+		pw, _ := hex.DecodeString(row[0])
+		if !seenPassword[row[0]] {
+			seenPassword[row[0]] = true
+			passwords = append(passwords, pw)
+		}
+		seenSetting[row[1]] = true
+		addVerify(pw, row[2], "libxcrypt")
+		if g := goCompute(pw, row[1]); g != "" {
+			computed = append(computed, computedCase{PasswordHex: row[0], Setting: row[1], Xcrypt: row[2], Go: g})
+		}
+	}
+	for _, row := range readTSV(t, filepath.Join(dir, "chpasswd_hashes.tsv")) {
+		pw, _ := hex.DecodeString(row[0])
+		addVerify(pw, row[2], "chpasswd -c "+row[1])
+	}
+
+	// Settings libxcrypt refuses or that only Go's parser sees: Go's
+	// results are the reference.
+	goOnly := []string{
+		"$6$rounds=999$clamped", "$5$rounds=999$clamped", "$6$rounds=1000000000$huge",
+		"$6$rounds=00001000$zeros", "$6$rounds=$empty", "$6$rounds=12x$bad", "$6$rounds=10000",
+		"$6$salt$with$dollars", "$5$saltstring$ignoredhash", "$1$saltstring$ignored", "$1$salt$x",
+		"$y$j8T$0123456789abcdefABCDEF./0123456789", "$y$j9T$LdJMENpBABJJ3hIHjB1Bi.$anything",
+		"$y$jGT$LdJMENpBABJJ3hIHjB1Bi.", "$y$j9T5$LdJMENpBABJJ3hIHjB1Bi.", "$y$j9TAA$x",
+	}
+	for _, setting := range goOnly {
+		for _, pw := range [][]byte{[]byte("password"), []byte(""), []byte("\xff")} {
+			g := goCompute(pw, setting)
+			computed = append(computed, computedCase{PasswordHex: hex.EncodeToString(pw), Setting: setting, Go: g})
+			if !strings.HasPrefix(g, "error") {
+				addVerify(pw, g, "go")
+			}
+		}
+	}
+
+	// Hashes Go must reject or refuse.
+	for _, hash := range []string{
+		"", "x", "*", "!", "!!", "*LK*", "abJnggxhB/yWI", "$7$C6..../....SodiumChloride$kBGj9fHznVYFQMEn/qDCfrDevf9YDtcDdKvEqHJLV8D",
+		"$gy$j9T$salt$hash", "$sha1$40000$jtNX3nZ2$hBNaIXkt4wBI2o5rsi8KejSjNqIq", "$y$", "$y$j9T", "$y$j9T$", "$y$j9T$!!$abc",
+		"$y$~9T$salt$hash", "$y$j9T$a$", "$y$jzT$LdJMENpBABJJ3hIHjB1Bi.$x", "$y$jMT$LdJMENpBABJJ3hIHjB1Bi.$abc",
+		"$y$j9T.....$LdJMENpBABJJ3hIHjB1Bi.$x", "$y$j9T/$LdJMENpBABJJ3hIHjB1Bi.$x", "$y$j9T3$LdJMENpBABJJ3hIHjB1Bi.$x",
+		"$5$rounds=abc$salt$hash", "$6$rounds=999999999$saltstring$abc", "$6$saltstring$", "$1$x$",
+		"$2b$05$tooshort", "$2b$03$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", "$2b$32$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+		"$2b$x5$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", "$2b$05$CCCCCCCCCC!CCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+		"$2b$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeWextra", "$2b$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOe",
+		"$2b$+5$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", "$2x$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+		"$2b$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+	} {
+		addVerify([]byte("U*U"), hash, "edge")
+	}
+	// An overlong password is a mismatch before any hashing.
+	addVerify([]byte(strings.Repeat("a", 4097)), "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1", "edge")
+
+	out, err := json.MarshalIndent(map[string]any{"computed": computed, "verify": verify}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go_fixture.json"), append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d computed, %d verify cases, %d passwords", len(computed), len(verify), len(passwords))
+}

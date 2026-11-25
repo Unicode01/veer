@@ -180,3 +180,100 @@ fn yescrypt_setting_encoding() {
     encode64_bytes(&mut out, &salt);
     assert_eq!(out, b"LdJMENpBABJJ3hIHjB1Bi.");
 }
+
+/// The cases of tests/fixtures/go_fixture.json: libxcrypt's hashes (crypt(3)
+/// on Debian 12 for a list of passwords and settings, plus what `chpasswd
+/// -c YESCRYPT|SHA512|SHA256|MD5` and plain `chpasswd` wrote to
+/// /etc/shadow), settings only Go's parser sees, and hashes Go must reject,
+/// each with what internal/unixcrypt at riir-go-baseline computes and
+/// verifies. See tests/fixtures/go_fixture_test.go.txt.
+mod go_fixture {
+    use super::*;
+    use crate::shacrypt::{md5_crypt, sha_crypt, SHA256_VARIANT, SHA512_VARIANT};
+    use crate::yescrypt::yescrypt_crypt;
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/go_fixture.json")).expect("fixture")
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn class(res: Result<(), VerifyError>) -> &'static str {
+        match res {
+            Ok(()) => "ok",
+            Err(VerifyError::Mismatch) => "mismatch",
+            Err(VerifyError::Unsupported) => "unsupported",
+            Err(VerifyError::Malformed) => "malformed",
+        }
+    }
+
+    fn compute(password: &[u8], setting: &[u8]) -> String {
+        let res = match scheme_bytes(setting) {
+            "yescrypt" => yescrypt_crypt(password, setting),
+            "sha512crypt" => sha_crypt(&SHA512_VARIANT, password, setting),
+            "sha256crypt" => sha_crypt(&SHA256_VARIANT, password, setting),
+            "md5crypt" => Ok(md5_crypt(password, setting)),
+            other => panic!("no computed cases for {other:?}"),
+        };
+        match res {
+            Ok(hash) => String::from_utf8(hash).unwrap(),
+            Err(err) => format!("error: {}", class(Err(err))),
+        }
+    }
+
+    /// Without optimizations a yescrypt of more than 4 MiB takes seconds;
+    /// those cases run in `cargo test --release` only.
+    fn too_slow_here(hash: &[u8]) -> bool {
+        if !cfg!(debug_assertions) || scheme_bytes(hash) != "yescrypt" {
+            return false;
+        }
+        match crate::yescrypt::decode_yescrypt_setting(hash) {
+            Ok((p, _)) => 128 * p.r as u64 * p.n * p.p.max(1) as u64 > 4 << 20,
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn computed_hashes_match_go_and_libxcrypt() {
+        let fixture = fixture();
+        let (mut ran, mut skipped) = (0, 0);
+        for case in fixture["computed"].as_array().unwrap() {
+            let setting = case["setting"].as_str().unwrap();
+            if too_slow_here(setting.as_bytes()) {
+                skipped += 1;
+                continue;
+            }
+            let password = unhex(case["password_hex"].as_str().unwrap());
+            let want = case["go"].as_str().unwrap();
+            assert_eq!(compute(&password, setting.as_bytes()), want, "{setting} with {:?}", case["password_hex"]);
+            if let Some(xcrypt) = case["xcrypt"].as_str() {
+                assert_eq!(want, xcrypt, "Go and libxcrypt differ for {setting}");
+            }
+            ran += 1;
+        }
+        assert!(ran > 250, "ran {ran}, skipped {skipped}");
+    }
+
+    #[test]
+    fn verification_matches_go() {
+        let fixture = fixture();
+        let (mut ran, mut skipped) = (0, 0);
+        for case in fixture["verify"].as_array().unwrap() {
+            let hash = case["hash"].as_str().unwrap();
+            if too_slow_here(hash.as_bytes()) {
+                skipped += 1;
+                continue;
+            }
+            let password = unhex(case["password_hex"].as_str().unwrap());
+            let mut wrong = password.clone();
+            wrong.push(b'x');
+            let source = case["source"].as_str().unwrap();
+            assert_eq!(class(verify_bytes(hash.as_bytes(), &password)), case["result"].as_str().unwrap(), "{source} {hash}");
+            assert_eq!(class(verify_bytes(hash.as_bytes(), &wrong)), case["wrong"].as_str().unwrap(), "{source} {hash} (wrong password)");
+            ran += 1;
+        }
+        assert!(ran > 300, "ran {ran}, skipped {skipped}");
+    }
+}

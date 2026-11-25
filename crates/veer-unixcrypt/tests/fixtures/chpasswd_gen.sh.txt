@@ -1,0 +1,21 @@
+#!/bin/sh
+# Generates chpasswd_hashes.tsv on a Debian 12 host: the hashes chpasswd
+# writes to /etc/shadow for each -c method and for its PAM default
+# (yescrypt there), one line each: password (hex), method, hash. Uses a
+# throwaway account that is removed again. Run as root.
+set -e
+user=veerucrypt$$
+useradd -M -s /usr/sbin/nologin "$user"
+trap 'userdel "$user" 2>/dev/null || true' EXIT
+for pw in 'router-secret' 'Hello world!' 'x'; do
+	hex=$(printf '%s' "$pw" | od -An -tx1 | tr -d ' \n')
+	for method in YESCRYPT SHA512 SHA256 MD5 DEFAULT; do
+		if [ "$method" = DEFAULT ]; then
+			printf '%s:%s\n' "$user" "$pw" | chpasswd
+		else
+			printf '%s:%s\n' "$user" "$pw" | chpasswd -c "$method"
+		fi
+		hash=$(getent shadow "$user" | cut -d: -f2)
+		printf '%s\t%s\t%s\n' "$hex" "$method" "$hash"
+	done
+done

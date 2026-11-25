@@ -15,6 +15,8 @@ md-5 = "0.10"
 sha2 = "0.10"
 
 [dev-dependencies]
+# Reads tests/fixtures/go_fixture.json (Go's results on libxcrypt hashes).
+serde_json = { workspace = true }
 # An independent scrypt, as the Go test checks classic yescrypt against
 # x/crypto's scrypt.
 scrypt = { version = "0.11", default-features = false }
