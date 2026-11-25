@@ -11,8 +11,11 @@ pub mod goerr;
 pub mod ip_family;
 pub mod kernel_capacity;
 pub mod kernel_runtime;
+pub mod plugin_json;
 pub mod plugin_resource_limits;
 pub mod plugin_runtime;
+pub mod port_validation;
+pub mod runtime_env;
 pub mod system_accounts;
 
 /// Entry point of the veer binary (Go `app.Main`); filled in by batch 3d.
