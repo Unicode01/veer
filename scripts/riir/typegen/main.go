@@ -51,6 +51,8 @@ type gen struct {
 	queue    []*typeDecl
 	problems []string
 	custom   []string
+	// hidden fields (unexported or json:"-") whose type has no Rust mapping
+	hidden []string
 }
 
 var builtinMap = map[string]string{
@@ -133,6 +135,10 @@ func main() {
 	}
 	for _, p := range g.problems {
 		fmt.Println("PROBLEM", p)
+	}
+	sort.Strings(g.hidden)
+	for _, h := range g.hidden {
+		fmt.Println("RIIR-HIDDEN-UNMAPPED", h)
 	}
 }
 
@@ -790,7 +796,38 @@ func (g *gen) writeType(b *bytes.Buffer, td *typeDecl) error {
 			}
 			b.WriteString(line + ",\n")
 		}
-		b.WriteString("    }\n}\n")
+		b.WriteString("    }\n")
+		// Fields encoding/json ignores (unexported or tagged "-") are part
+		// of the Go value the port works with; declare them without JSON.
+		var extra []string
+		for _, f := range t.Fields.List {
+			if len(f.Names) == 0 {
+				continue
+			}
+			for _, n := range f.Names {
+				if n.IsExported() && !tagSkip(f) {
+					continue
+				}
+				rt, err := g.rustType(td.pkg, f.Type)
+				if err != nil {
+					g.hidden = append(g.hidden, fmt.Sprintf("%s.%s: %v", goName, n.Name, err))
+					continue
+				}
+				name := snake(n.Name)
+				if seen[name] > 0 {
+					name += "_hidden"
+				}
+				extra = append(extra, fmt.Sprintf("        /// Go `%s` (not in JSON).\n        pub %s: %s,\n", n.Name, name, rt))
+			}
+		}
+		if len(extra) > 0 {
+			b.WriteString("    extra {\n")
+			for _, e := range extra {
+				b.WriteString(e)
+			}
+			b.WriteString("    }\n")
+		}
+		b.WriteString("}\n")
 		return nil
 	default:
 		rt, err := g.rustType(td.pkg, td.spec.Type)

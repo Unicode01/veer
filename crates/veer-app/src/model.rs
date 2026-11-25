@@ -575,6 +575,10 @@ veer_gocompat::go_json_struct! {
         pub redirect_mode: String => "redirect_mode" [omitempty],
         pub enabled: bool => "enabled",
     }
+    extra {
+        /// Go `subsetOverrides` (not in JSON).
+        pub subset_overrides: GoMap<String, i64>,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -613,6 +617,10 @@ veer_gocompat::go_json_struct! {
         pub protocol: String => "protocol",
         pub nat_type: String => "nat_type",
     }
+    extra {
+        /// Go `CurrentConns` (not in JSON).
+        pub current_conns: i64,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -640,6 +648,10 @@ veer_gocompat::go_json_struct! {
         pub speed_in: i64 => "speed_in" as "int64",
         pub speed_out: i64 => "speed_out" as "int64",
         pub nat_table_size: i64 => "nat_table_size" as "int",
+    }
+    extra {
+        /// Go `ICMPNatSize` (not in JSON).
+        pub icmp_nat_size: i64,
     }
 }
 
@@ -744,6 +756,20 @@ veer_gocompat::go_json_struct! {
         pub dhc_pv6_reply_count: u64 => "dhcpv6_reply_count" [omitempty] as "uint64",
         pub runtime_status: String => "runtime_status" [omitempty],
         pub runtime_detail: String => "runtime_detail" [omitempty],
+    }
+    extra {
+        /// Go `upstreamRouted` (not in JSON).
+        pub upstream_routed: bool,
+        /// Go `gatewayCIDR` (not in JSON).
+        pub gateway_cidr: String,
+        /// Go `rejectPrefix` (not in JSON).
+        pub reject_prefix: String,
+        /// Go `dnsServers` (not in JSON).
+        pub dns_servers: GoSlice<String>,
+        /// Go `prefixPreferredUntil` (not in JSON).
+        pub prefix_preferred_until: GoTime,
+        /// Go `prefixValidUntil` (not in JSON).
+        pub prefix_valid_until: GoTime,
     }
 }
 
@@ -962,6 +988,10 @@ veer_gocompat::go_json_struct! {
         pub auto_egress_nat: bool => "auto_egress_nat",
         pub remark: String => "remark",
         pub enabled: bool => "enabled",
+    }
+    extra {
+        /// Go `skipIPv4AddressManagement` (not in JSON).
+        pub skip_i_pv4_address_management: bool,
     }
 }
 
@@ -1214,6 +1244,10 @@ veer_gocompat::go_json_struct! {
         pub range_stats_report__nat_table_size: i64 => "nat_table_size" as "int",
         pub remark: String => "remark",
     }
+    extra {
+        /// Go `CurrentConns` (not in JSON).
+        pub current_conns: i64,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -1243,6 +1277,10 @@ veer_gocompat::go_json_struct! {
         pub speed_out: i64 => "speed_out" as "int64",
         pub nat_table_size: i64 => "nat_table_size" as "int",
     }
+    extra {
+        /// Go `ICMPNatSize` (not in JSON).
+        pub icmp_nat_size: i64,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -1263,6 +1301,22 @@ veer_gocompat::go_json_struct! {
         pub enabled: bool => "enabled",
         pub transparent: bool => "transparent",
         pub engine_preference: String => "engine_preference",
+    }
+    extra {
+        /// Go `kernelLogKind` (not in JSON).
+        pub kernel_log_kind: String,
+        /// Go `kernelLogOwnerID` (not in JSON).
+        pub kernel_log_owner_id: i64,
+        /// Go `kernelOwnerKey` (not in JSON).
+        pub kernel_owner_key: String,
+        /// Go `kernelMode` (not in JSON).
+        pub kernel_mode: String,
+        /// Go `kernelNATType` (not in JSON).
+        pub kernel_nat_type: String,
+        /// Go `kernelRedirectMode` (not in JSON).
+        pub kernel_redirect_mode: String,
+        /// Go `kernelUnavailable` (not in JSON).
+        pub kernel_unavailable: bool,
     }
 }
 
@@ -1299,6 +1353,10 @@ veer_gocompat::go_json_struct! {
         pub rule_stats_report__nat_table_size: i64 => "nat_table_size" as "int",
         pub remark: String => "remark",
     }
+    extra {
+        /// Go `CurrentConns` (not in JSON).
+        pub current_conns: i64,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -1327,6 +1385,10 @@ veer_gocompat::go_json_struct! {
         pub speed_in: i64 => "speed_in" as "int64",
         pub speed_out: i64 => "speed_out" as "int64",
         pub nat_table_size: i64 => "nat_table_size" as "int",
+    }
+    extra {
+        /// Go `ICMPNatSize` (not in JSON).
+        pub icmp_nat_size: i64,
     }
 }
 
@@ -1704,6 +1766,10 @@ veer_gocompat::go_json_struct! {
         pub interface: String => "interface",
         pub cidr: String => "cidr",
     }
+    extra {
+        /// Go `expectedIfIndex` (not in JSON).
+        pub expected_if_index: i64,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -1716,6 +1782,10 @@ veer_gocompat::go_json_struct! {
         pub mac: String => "mac" [omitempty],
         pub state: String => "state" [omitempty],
         pub vlan: i64 => "vlan" [omitempty] as "int",
+    }
+    extra {
+        /// Go `expectedIfIndex` (not in JSON).
+        pub expected_if_index: i64,
     }
 }
 
@@ -1769,6 +1839,10 @@ veer_gocompat::go_json_struct! {
         pub metric: i64 => "metric" [omitempty] as "int",
         pub scope: i64 => "scope" [omitempty] as "int",
         pub nexthops: GoSlice<PluginControlNetRouteNexthop> => "nexthops" [omitempty],
+    }
+    extra {
+        /// Go `expectedLinkIndices` (not in JSON).
+        pub expected_link_indices: GoMap<String, i64>,
     }
 }
 
@@ -2656,6 +2730,10 @@ veer_gocompat::go_json_struct! {
         pub reason: String => "reason",
         pub provenance: Option<Box<PluginPackageProvenance>> => "provenance" [omitempty],
     }
+    extra {
+        /// Go `pluginDir` (not in JSON).
+        pub plugin_dir: String,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -2769,6 +2847,16 @@ veer_gocompat::go_json_struct! {
         pub repository_channel: String => "repository_channel" [omitempty],
         pub repository_version: i64 => "repository_metadata_version" [omitempty] as "int64",
         pub provenance: Option<Box<PluginPackageProvenance>> => "provenance" [omitempty],
+    }
+    extra {
+        /// Go `archivePath` (not in JSON).
+        pub archive_path: String,
+        /// Go `candidateDir` (not in JSON).
+        pub candidate_dir: String,
+        /// Go `stageDir` (not in JSON).
+        pub stage_dir: String,
+        /// Go `signature` (not in JSON).
+        pub signature: String,
     }
 }
 
@@ -3671,6 +3759,30 @@ veer_gocompat::go_json_struct! {
         pub asset_base_path: String => "asset_base_path" [omitempty],
         pub resource_usage: Option<Box<PluginResourceUsage>> => "resource_usage" [omitempty],
     }
+    extra {
+        /// Go `rootDir` (not in JSON).
+        pub root_dir: String,
+        /// Go `staticDir` (not in JSON).
+        pub static_dir: String,
+        /// Go `controlMainPath` (not in JSON).
+        pub control_main_path: String,
+        /// Go `nativeLibraryPath` (not in JSON).
+        pub native_library_path: String,
+        /// Go `nativeLibrarySHA256` (not in JSON).
+        pub native_library_sha256: String,
+        /// Go `nativeFollowsHostFeatures` (not in JSON).
+        pub native_follows_host_features: bool,
+        /// Go `controlDigest` (not in JSON).
+        pub control_digest: String,
+        /// Go `objectArchitecture` (not in JSON).
+        pub object_architecture: String,
+        /// Go `sourceFingerprint` (not in JSON).
+        pub source_fingerprint: String,
+        /// Go `resolutionError` (not in JSON).
+        pub resolution_error: bool,
+        /// Go `resourceLimits` (not in JSON).
+        pub resource_limits: PluginResourceLimits,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -3786,6 +3898,12 @@ veer_gocompat::go_json_struct! {
         pub change: String => "change",
         pub applied_version: String => "applied_version" [omitempty],
         pub detected_version: String => "detected_version" [omitempty],
+    }
+    extra {
+        /// Go `appliedSource` (not in JSON).
+        pub applied_source: String,
+        /// Go `detectedSource` (not in JSON).
+        pub detected_source: String,
     }
 }
 

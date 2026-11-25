@@ -22,6 +22,11 @@
 //! ```
 //!
 //! Each field is `vis name: Type => "json name" [options] as "go type"`;
+//! An optional `extra { vis name: Type, ... }` block after the fields adds
+//! struct fields that encoding/json ignores (unexported or tagged "-"); they
+//! are not encoded or decoded, and `is_zero_value` looks only at the JSON
+//! fields.
+//!
 //! options are any of `omitempty`, `omitzero`, `string`; `as "go type"`
 //! (the Go type text used in decode error messages, e.g. `"int"` for a Go
 //! `int` held in an `i64`) is optional. The bracketed string after the
@@ -41,6 +46,17 @@ macro_rules! go_json_struct {
                 $fvis:vis $field:ident : $fty:ty => $json:literal $([$($opt:ident),* $(,)?])? $(as $gotype:literal)?
             ),* $(,)?
         }
+        $(
+            // Fields of the Go struct that encoding/json ignores (unexported
+            // or tagged "-"): plain fields, never encoded or decoded.
+            // RIIR: added by the coordinator for generated types.
+            extra {
+                $(
+                    $(#[$xmeta:meta])*
+                    $xvis:vis $xfield:ident : $xty:ty
+                ),* $(,)?
+            }
+        )?
     ) => {
         $(#[$smeta])*
         $svis struct $name {
@@ -48,6 +64,10 @@ macro_rules! go_json_struct {
                 $(#[$fmeta])*
                 $fvis $field: $fty,
             )*
+            $($(
+                $(#[$xmeta])*
+                $xvis $xfield: $xty,
+            )*)?
         }
 
         impl $crate::json::Marshal for $name {

@@ -44,4 +44,8 @@ veer_gocompat::go_json_struct! {
         pub parent: String => "parent" [omitempty],
         pub kind: String => "kind" [omitempty],
     }
+    extra {
+        /// Go `IPv4Networks` (not in JSON).
+        pub i_pv4_networks: GoSlice<String>,
+    }
 }
