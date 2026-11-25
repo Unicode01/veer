@@ -9,3 +9,5 @@ publish.workspace = true
 [dependencies]
 veer-gocompat = { path = "../veer-gocompat" }
 veer-model = { path = "../veer-model" }
+anyhow = { workspace = true }
+veer-sys = { path = "../veer-sys" }

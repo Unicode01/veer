@@ -17,7 +17,7 @@ veer_gocompat::go_json_struct! {
     pub struct RuleBatchRequest ["app.ruleBatchRequest"] {
         pub create: GoSlice<Rule> => "create",
         pub update: GoSlice<Rule> => "update",
-        pub delete_i_ds: GoSlice<i64> => "delete_ids",
+        pub delete_ids: GoSlice<i64> => "delete_ids",
         pub set_enabled: GoSlice<RuleSetEnabledRequest> => "set_enabled",
     }
 }
@@ -28,7 +28,7 @@ veer_gocompat::go_json_struct! {
     pub struct RuleBatchResponse ["app.ruleBatchResponse"] {
         pub created: GoSlice<Rule> => "created" [omitempty],
         pub updated: GoSlice<Rule> => "updated" [omitempty],
-        pub deleted_i_ds: GoSlice<i64> => "deleted_ids" [omitempty],
+        pub deleted_ids: GoSlice<i64> => "deleted_ids" [omitempty],
         pub set_enabled: GoSlice<RuleSetEnabledRequest> => "set_enabled" [omitempty],
     }
 }
@@ -50,7 +50,7 @@ veer_gocompat::go_json_struct! {
         pub error: String => "error" [omitempty],
         pub create: GoSlice<Rule> => "create" [omitempty],
         pub update: GoSlice<Rule> => "update" [omitempty],
-        pub delete_i_ds: GoSlice<i64> => "delete_ids" [omitempty],
+        pub delete_ids: GoSlice<i64> => "delete_ids" [omitempty],
         pub set_enabled: GoSlice<RuleSetEnabledRequest> => "set_enabled" [omitempty],
         pub issues: GoSlice<RuleValidationIssue> => "issues" [omitempty],
     }
@@ -557,7 +557,7 @@ veer_gocompat::go_json_struct! {
         pub rules: GoSlice<RuleCurrentConnsReport> => "rules",
         pub ranges: GoSlice<RangeCurrentConnsReport> => "ranges",
         pub sites: GoSlice<SiteCurrentConnsReport> => "sites",
-        pub egress_na_ts: GoSlice<EgressNATCurrentConnsReport> => "egress_nats",
+        pub egress_nats: GoSlice<EgressNATCurrentConnsReport> => "egress_nats",
     }
 }
 
@@ -713,13 +713,13 @@ veer_gocompat::go_json_struct! {
         pub port_ranges: GoSlice<PortRange> => "port_ranges" [omitempty],
         pub status: String => "status" [omitempty],
         pub error: String => "error" [omitempty],
-        pub failed_rule_i_ds: GoSlice<i64> => "failed_rule_ids" [omitempty],
+        pub failed_rule_ids: GoSlice<i64> => "failed_rule_ids" [omitempty],
         pub rule_errors: GoMap<i64, String> => "rule_errors" [omitempty],
-        pub failed_range_i_ds: GoSlice<i64> => "failed_range_ids" [omitempty],
+        pub failed_range_ids: GoSlice<i64> => "failed_range_ids" [omitempty],
         pub range_errors: GoMap<i64, String> => "range_errors" [omitempty],
-        pub failed_site_i_ds: GoSlice<i64> => "failed_site_ids" [omitempty],
-        pub active_rule_i_ds: GoSlice<i64> => "active_rule_ids" [omitempty],
-        pub active_range_i_ds: GoSlice<i64> => "active_range_ids" [omitempty],
+        pub failed_site_ids: GoSlice<i64> => "failed_site_ids" [omitempty],
+        pub active_rule_ids: GoSlice<i64> => "active_rule_ids" [omitempty],
+        pub active_range_ids: GoSlice<i64> => "active_range_ids" [omitempty],
         pub stats: GoSlice<RuleStatsReport> => "stats" [omitempty],
         pub range_stats: GoSlice<RangeStatsReport> => "range_stats" [omitempty],
         pub site_stats: GoSlice<SiteStatsReport> => "site_stats" [omitempty],
@@ -1477,7 +1477,7 @@ veer_gocompat::go_json_struct! {
         pub egress_nat_count: i64 => "egress_nat_count" [omitempty] as "int",
         pub rules: GoSlice<RuleStatus> => "rules" [omitempty],
         pub ranges: GoSlice<PortRangeStatus> => "ranges" [omitempty],
-        pub egress_na_ts: GoSlice<EgressNATStatus> => "egress_nats" [omitempty],
+        pub egress_nats: GoSlice<EgressNATStatus> => "egress_nats" [omitempty],
     }
 }
 
@@ -2812,7 +2812,7 @@ veer_gocompat::go_json_struct! {
     /// Go `app.PluginTrustScope`.
     #[derive(Debug, Clone, Default)]
     pub struct PluginTrustScope ["app.PluginTrustScope"] {
-        pub plugin_i_ds: GoSlice<String> => "plugin_ids" [omitempty],
+        pub plugin_ids: GoSlice<String> => "plugin_ids" [omitempty],
         pub permissions: GoSlice<String> => "permissions" [omitempty],
         pub permissions_restricted: bool => "permissions_restricted" [omitempty],
         pub execution_tiers: GoSlice<String> => "execution_tiers" [omitempty],
@@ -3415,8 +3415,8 @@ veer_gocompat::go_json_struct! {
         pub control_memory_mb: i64 => "control_memory_mb" [omitempty] as "int",
         pub global_control_memory_mb: i64 => "global_control_memory_mb" [omitempty] as "int",
         pub control_process_memory_mb: i64 => "control_process_memory_mb" [omitempty] as "int",
-        pub control_pi_ds: i64 => "control_pids" [omitempty] as "int",
-        pub global_control_pi_ds: i64 => "global_control_pids" [omitempty] as "int",
+        pub control_pids: i64 => "control_pids" [omitempty] as "int",
+        pub global_control_pids: i64 => "global_control_pids" [omitempty] as "int",
         pub control_cpu_percent: i64 => "control_cpu_percent" [omitempty] as "int",
     }
 }
@@ -3448,8 +3448,8 @@ veer_gocompat::go_json_struct! {
         pub control_memory_bytes: i64 => "control_memory_bytes" as "int64",
         pub global_control_memory_bytes: i64 => "global_control_memory_bytes" as "int64",
         pub control_process_memory_bytes: u64 => "control_process_memory_bytes" as "uint64",
-        pub control_pi_ds: i64 => "control_pids" as "int",
-        pub global_control_pi_ds: i64 => "global_control_pids" as "int",
+        pub control_pids: i64 => "control_pids" as "int",
+        pub global_control_pids: i64 => "global_control_pids" as "int",
         pub control_cpu_percent: i64 => "control_cpu_percent" as "int",
     }
 }
@@ -3839,7 +3839,7 @@ veer_gocompat::go_json_struct! {
         pub enabled: bool => "enabled",
         pub platform: String => "platform",
         pub process_count: i64 => "process_count" as "int",
-        pub pi_ds: GoSlice<i64> => "pids" [omitempty],
+        pub pids: GoSlice<i64> => "pids" [omitempty],
         pub restart_count: u64 => "restart_count" as "uint64",
         pub rss_bytes: u64 => "rss_bytes" as "uint64",
         pub restart_backoff_until: String => "restart_backoff_until" [omitempty],
@@ -3963,7 +3963,7 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub operations: GoSlice<String> => "operations" [omitempty],
         pub remote_hosts: GoSlice<String> => "remote_hosts" [omitempty],
-        pub remote_cid_rs: GoSlice<String> => "remote_cidrs" [omitempty],
+        pub remote_cidrs: GoSlice<String> => "remote_cidrs" [omitempty],
         pub remote_ports: GoSlice<i64> => "remote_ports" [omitempty],
     }
 }
@@ -4633,7 +4633,7 @@ veer_gocompat::go_json_struct! {
         pub managed_networks: GoSlice<ManagedNetworkRuntimeReloadFingerprintNetwork> => "managed_networks" [omitempty],
         pub reservations: GoSlice<ManagedNetworkRuntimeReloadFingerprintReservation> => "reservations" [omitempty],
         pub i_pv6_assignments: GoSlice<ManagedNetworkRuntimeReloadFingerprintIPv6Assign> => "ipv6_assignments" [omitempty],
-        pub egress_na_ts: GoSlice<ManagedNetworkRuntimeReloadFingerprintEgressNAT> => "egress_nats" [omitempty],
+        pub egress_nats: GoSlice<ManagedNetworkRuntimeReloadFingerprintEgressNAT> => "egress_nats" [omitempty],
         pub dynamic_source_interfaces: GoSlice<ManagedNetworkRuntimeReloadFingerprintDynamicSourceTarget> => "dynamic_source_interfaces" [omitempty],
     }
 }

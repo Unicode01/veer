@@ -537,8 +537,10 @@ dependencies = [
 name = "veer-app"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "veer-gocompat",
  "veer-model",
+ "veer-sys",
 ]
 
 [[package]]
@@ -680,6 +682,9 @@ dependencies = [
 [[package]]
 name = "veer-sys"
 version = "0.0.1"
+dependencies = [
+ "anyhow",
+]
 
 [[package]]
 name = "veer-unixcrypt"

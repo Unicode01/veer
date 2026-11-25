@@ -281,9 +281,16 @@ func rustTypeName(td *typeDecl) string {
 func snake(s string) string {
 	var b strings.Builder
 	rs := []rune(s)
+	// pluralAcronym: an upper-case letter that ends an acronym followed by a
+	// plural "s" ("PIDs", "IDs", "IPs"): the "s" stays with the acronym.
+	pluralAcronym := func(i int) bool {
+		return i > 0 && unicode.IsUpper(rs[i-1]) && i+1 < len(rs) && rs[i+1] == 's' &&
+			(i+2 == len(rs) || unicode.IsUpper(rs[i+2]) || unicode.IsDigit(rs[i+2]))
+	}
 	for i, r := range rs {
 		if unicode.IsUpper(r) {
-			if i > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1]) || (i+1 < len(rs) && unicode.IsLower(rs[i+1]))) {
+			nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1]) && !pluralAcronym(i)
+			if i > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1]) || nextLower) {
 				b.WriteByte('_')
 			}
 			b.WriteRune(unicode.ToLower(r))
