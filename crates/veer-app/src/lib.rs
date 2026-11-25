@@ -16,6 +16,8 @@ pub mod interface_visibility;
 pub mod ip_family;
 pub mod kernel_capacity;
 pub mod kernel_runtime;
+#[cfg(target_os = "linux")]
+pub mod kernel_runtime_linux;
 pub mod kernel_runtime_log;
 pub mod listener_set;
 pub mod network_inventory_stability;

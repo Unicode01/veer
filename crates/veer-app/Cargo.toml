@@ -25,8 +25,12 @@ cap-std = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
-# already.
-rustix = { version = "1", features = ["fs", "process"] }
+# already. "system" and "time": uname, getrlimit and CLOCK_MONOTONIC for the
+# TC runtime (kernelRelease, kernelMemlockStatus, kernelMonotonicNowNS).
+rustix = { version = "1", features = ["fs", "process", "system", "time"] }
+# The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
+# embedded objects, attach and manage their maps with it.
+veer-ebpf = { path = "../veer-ebpf" }
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

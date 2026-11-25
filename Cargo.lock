@@ -721,6 +721,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "tokio",
+ "veer-ebpf",
  "veer-gocompat",
  "veer-managednet",
  "veer-model",

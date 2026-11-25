@@ -898,11 +898,9 @@ pub mod pending {
     #[derive(Debug, Default)]
     pub struct PluginMutationGate {}
 
-    /// RIIR-NEEDS(3b-1): kernel_runtime.go `kernelRuleStatsSnapshot`
-    /// (ByRuleID map[uint32]kernelRuleStats). Its Default must equal Go's
-    /// `emptyKernelRuleStatsSnapshot()`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuleStatsSnapshot {}
+    pub use crate::kernel_runtime::{
+        empty_kernel_rule_stats_snapshot, new_kernel_rule_runtime, KernelRuleRuntime, KernelRuleStatsSnapshot,
+    };
 
     /// RIIR-NEEDS(3b-6): procmgr_kernel_netlink.go
     /// `kernelNetlinkRecoveryTrigger` (faithful fields; its methods are 3b-6's).
@@ -975,12 +973,6 @@ pub mod pending {
 
     // ---- placeholder traits (Go interfaces) ----
 
-    /// RIIR-NEEDS(3b-1): kernel_runtime.go `kernelRuleRuntime` (Available,
-    /// Reconcile, SnapshotStats, Maintain, SnapshotAssignments, Close).
-    pub trait KernelRuleRuntime: Send + Sync {
-        fn available(&self) -> (bool, String);
-    }
-
     /// RIIR-NEEDS(3b-7): managed_network_runtime.go `managedNetworkRuntime`.
     pub trait ManagedNetworkRuntime: Send + Sync {}
 
@@ -1032,16 +1024,6 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-7): new_ipv6_assignment_runtime")
     }
 
-    /// RIIR-NEEDS(3b-1): kernel_runtime_{linux,other}.go `newKernelRuleRuntime`
-    /// (Go may return nil).
-    pub fn new_kernel_rule_runtime(_cfg: &Config) -> Option<Arc<dyn KernelRuleRuntime>> {
-        todo!("RIIR-NEEDS(3b-1): new_kernel_rule_runtime")
-    }
-
-    /// RIIR-NEEDS(3b-1): kernel_runtime.go `emptyKernelRuleStatsSnapshot`.
-    pub fn empty_kernel_rule_stats_snapshot() -> KernelRuleStatsSnapshot {
-        KernelRuleStatsSnapshot::default()
-    }
 
     /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `newPluginControlRuntime`;
     /// Go passes the manager as its `pluginEBPFMapController`, here as a
