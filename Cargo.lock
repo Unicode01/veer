@@ -565,6 +565,9 @@ dependencies = [
 [[package]]
 name = "veer-model"
 version = "0.0.1"
+dependencies = [
+ "veer-gocompat",
+]
 
 [[package]]
 name = "veer-netservice"
