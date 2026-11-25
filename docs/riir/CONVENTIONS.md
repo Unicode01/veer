@@ -5,16 +5,30 @@ docs/RIIR.md; the contracts are docs/riir/*.md.
 
 ## 1. Source of truth
 
-- The Go code at tag `riir-go-baseline` (commit d136a63) is the
-  specification. Port behaviour, not intent: same order of operations, same
-  limits, same defaults, same error and log text. When the Go code looks
-  wrong, port it as it is and note it under "Go quirks kept" in your report.
+- The Go code at tag `riir-go-baseline` (commit d136a63) is the reference
+  for **what the daemon does**, not for how. The user's rule (2026-11-25):
+  the Rust version does not have to match Go line for line; refactor,
+  simplify and optimise freely as long as the features work the same.
+- **Must stay compatible** (Go and Rust have to interoperate, or users and
+  tools see them): the config file and CLI flags; the HTTP API (paths,
+  methods, status codes, JSON shapes the WebUI and scripts read); the
+  database schema and every on-disk or pinned format (state files, bpffs
+  paths, eBPF map layouts, hot-restart handoff — rollback to Go must work);
+  the plugin protocol and worker ABI; the keeper protocol; anything hashed
+  into a fingerprint or ID that is stored or compared across versions; log
+  lines and error texts that tests, scripts or the WebUI match on.
+- **Free to change**: internal structure, algorithms, data structures,
+  concurrency (tokio instead of goroutines), the order of independent
+  steps, and the wording of other errors and logs (keep their meaning). Go
+  bugs and quirks may be fixed; list each one under "Go deviations" in your
+  report so the A/B check knows to expect it.
 - Read the Go file in this checkout (branch `riir` has the same Go code) or
   with `git show riir-go-baseline:path`.
 - Every Rust module starts with a doc comment naming the Go files it ports,
   e.g. `//! Port of internal/app/egress_nat.go and egress_nat_linux.go.`
-- Keep names recognisable: Go `loadPluginCatalog` → Rust
-  `load_plugin_catalog`; Go type `KernelRuntimeView` keeps its name.
+- Keep names recognisable where the code still maps one to one: Go
+  `loadPluginCatalog` → Rust `load_plugin_catalog`; Go type
+  `KernelRuntimeView` keeps its name.
 - Check your work against the matching contract inventory in docs/riir/.
 
 ## 2. Crates and ownership
@@ -47,7 +61,8 @@ regenerate with `go run ./scripts/riir/typegen` (see crates/veer-model/README.md
 
 ## 3. Go behaviour that must be reproduced exactly
 
-Use `veer-gocompat` for these; do not hand-roll them in other crates.
+Only where it crosses one of the compatibility boundaries of §1. Use
+`veer-gocompat` for these; do not hand-roll them in other crates.
 
 - **JSON** that leaves the process or is hashed (API responses, state
   files, database JSON columns, fingerprints, digests) is produced with
@@ -62,8 +77,8 @@ Use `veer-gocompat` for these; do not hand-roll them in other crates.
   the Go field's tags (`omitzero` omits it, `omitempty` does not).
   Durations print like Go `time.Duration.String()` where Go printed them.
 - **Logs**: use `veer_gocompat::log::printf!`-style helpers that write
-  `YYYY/MM/DD HH:MM:SS message` to stderr like Go's `log` package. Keep every
-  log message text identical — tests and scripts grep for them.
+  `YYYY/MM/DD HH:MM:SS message` to stderr like Go's `log` package. Keep the text of
+  log lines that tests or scripts grep for; others may be reworded.
 - **Errors**: use `anyhow::Error`. Where Go wrote `fmt.Errorf("prefix: %w",
   err)` use `.context("prefix")` / `anyhow!("prefix: {err:#}")` so that
   `format!("{err:#}")` equals Go's `err.Error()`. Errors reaching users,
@@ -151,5 +166,6 @@ it does not depend on it.
 ## 9. Report
 
 Final reply, at most 25 lines: what you ported (Go files → Rust modules),
-tests ported and their results (Windows and Linux), Go quirks kept,
+tests ported and their results (Windows and Linux), Go deviations (behaviour
+you changed on purpose),
 `RIIR-NEEDS` items, blockers, files touched.

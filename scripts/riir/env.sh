@@ -12,4 +12,7 @@ export AR_x86_64_pc_windows_gnu="$_riir_dir/zig-ar.cmd"
 # cc-rs would add --target=x86_64-pc-windows-gnu, which zig does not parse;
 # the wrapper passes zig its own -target instead.
 export CRATE_CC_NO_DEFAULTS=1
+# windows-sys 0.61 (socket2, tokio) links through raw-dylib, which needs a
+# dlltool on windows-gnu; zig ships llvm-dlltool.
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C dlltool=$_riir_dir/zig-dlltool.cmd"
 unset _riir_dir
