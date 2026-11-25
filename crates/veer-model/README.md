@@ -1,8 +1,11 @@
 # veer-model
 
-JSON data types of the Go daemon's `internal/` packages, generated from the
-Go source by `scripts/riir/typegen`. Do not edit `src/*.rs` or
-`tests/roundtrip.rs` by hand; regenerate instead.
+JSON data types of the Go daemon's small `internal/` packages, generated from
+the Go source by `scripts/riir/typegen`. `internal/app`'s own types are
+generated into `crates/veer-app/src/model.rs` (with their round-trip test in
+`crates/veer-app/tests/model_roundtrip.rs` and fixtures in
+`crates/veer-app/tests/fixtures/model`). Do not edit generated files by hand;
+regenerate instead.
 
 ## Regenerate
 
@@ -12,7 +15,7 @@ go run ./scripts/riir/typegen -gotest <scratch>/gotest -rusttest crates/veer-mod
 
 ## Fixtures
 
-`tests/fixtures/model` holds, for every generated type, the JSON the Go type
+`tests/fixtures/model` (here and in veer-app) holds, for every generated type, the JSON the Go type
 produces for its zero value (`*.zero.json`) and for a value with every field
 filled (`*.full.json`). `tests/roundtrip.rs` decodes each fixture into the
 Rust type, encodes it again and requires the same bytes; for the zero
@@ -28,8 +31,9 @@ To rewrite the fixtures after the Go types change:
    `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o <pkg>.test ./internal/<pkg>`
    for app, kernelcap, managednet and netinfo.
 3. Run each with `RIIR_MODEL_FIXTURES=<dir> ./<pkg>.test -test.run '^TestRIIRModelFixtures$'`
-   on a Linux machine (no privileges needed) and copy `<dir>` to
-   `tests/fixtures/model`.
+   on a Linux machine (no privileges needed); copy `app.*` from `<dir>` to
+   `crates/veer-app/tests/fixtures/model` and the rest to
+   `crates/veer-model/tests/fixtures/model`.
 
 `app.PluginManifest` has its own JSON methods in Go; its impls are written by
 hand where the plugin host is ported, and it has no fixture here.

@@ -54,7 +54,7 @@ Rust 版可以用 `#[repr(C)]` 和由头文件生成的类型对齐 eBPF 结构�
 |---|---|
 | `veer`（可执行文件） | `main.go` |
 | `veer-app` | `internal/app`（含 `kernel/source.go` 嵌入的模块源码） |
-| `veer-model` | `internal/app` 里所有带 JSON tag 的数据类型（配置、API 模型、状态文件）。由 `scripts/riir/typegen` 从 Go 源码生成，保证字段名、`omitempty`/`omitzero`、`,string` 这些标签逐个一致 |
+| `veer-model` | kernelcap、managednet、netinfo 这几个小包里带 JSON tag 的类型，由 `scripts/riir/typegen` 从 Go 源码生成。`internal/app` 自己的类型生成到 `veer-app` 的 `model` 模块里，这样移植代码可以像 Go 一样直接给它们写方法 |
 | `veer-gocompat` | Go 标准库行为的复刻：JSON 编解码、时间格式、`log` 包的输出格式、`fmt` 的数值格式、FNV/fmix 等哈希；还有 `internal/hostvalue` |
 | `veer-store` | `internal/store`，以及 `internal/app` 里的 `db_*.go` |
 | `veer-sys` | `internal/netinfo`、`nlretry`、`netutil`、`ipcmd`、`ipcsec`、`socketio`、`procrun`、`tproxysetup`、`kernelcap`、`hotrestart`，各成一个模块 |

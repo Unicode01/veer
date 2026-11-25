@@ -23,7 +23,7 @@ docs/RIIR.md; the contracts are docs/riir/*.md.
 |---|---|
 | `crates/veer` | `main.go` (binary `veer`) |
 | `crates/veer-app` | `internal/app` (and `kernel/source.go`) |
-| `crates/veer-model` | JSON-tagged data types of `internal/app` (generated) |
+| `crates/veer-model` | JSON-tagged data types of the small `internal/` packages (generated) |
 | `crates/veer-gocompat` | Go standard-library behaviour; `internal/hostvalue` |
 | `crates/veer-store` | `internal/store`, `internal/app/db_*.go` |
 | `crates/veer-sys` | `internal/{netinfo,nlretry,netutil,ipcmd,ipcsec,socketio,procrun,tproxysetup,kernelcap,hotrestart}` (one module each) |
@@ -38,6 +38,12 @@ something another crate does not have yet, do not edit that crate: write the
 smallest private helper you need in your own code with a `// RIIR-NEEDS:`
 comment, and list it in your report so the coordinator can move it.
 Never edit the Go code, the eBPF C, the WebUI, the plugins or sdk/.
+
+**Generated JSON types.** `internal/app`'s JSON-tagged types are generated
+into `crates/veer-app/src/model.rs` (so app code can give them inherent
+methods, as Go does); the other packages' into `crates/veer-model`. Use them,
+add `impl` blocks in your own modules, and never edit generated files —
+regenerate with `go run ./scripts/riir/typegen` (see crates/veer-model/README.md).
 
 ## 3. Go behaviour that must be reproduced exactly
 

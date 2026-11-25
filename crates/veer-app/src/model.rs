@@ -675,7 +675,7 @@ veer_gocompat::go_json_struct! {
 }
 
 /// Go `app.HostNetworkInterface` (`netinfo.HostNetworkInterface`).
-pub type HostNetworkInterface = crate::netinfo::HostNetworkInterface;
+pub type HostNetworkInterface = veer_model::netinfo::HostNetworkInterface;
 
 veer_gocompat::go_json_struct! {
     /// Go `app.HostNetworkResponse`.
@@ -860,8 +860,8 @@ veer_gocompat::go_json_struct! {
     pub struct KernelRuntimeResponse ["app.KernelRuntimeResponse"] {
         pub available: bool => "available",
         pub available_reason: String => "available_reason" [omitempty],
-        pub kernel_capabilities: crate::kernelcap::KernelCapabilities => "kernel_capabilities",
-        pub kernel_xdp_native: crate::kernelcap::XDPNativeReport => "kernel_xdp_native",
+        pub kernel_capabilities: veer_model::kernelcap::KernelCapabilities => "kernel_capabilities",
+        pub kernel_xdp_native: veer_model::kernelcap::XDPNativeReport => "kernel_xdp_native",
         pub kernel_helper_module: KernelHelperModuleStatus => "kernel_helper_module",
         pub default_engine: String => "default_engine",
         pub configured_order: GoSlice<String> => "configured_order",

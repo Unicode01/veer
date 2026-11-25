@@ -536,6 +536,10 @@ dependencies = [
 [[package]]
 name = "veer-app"
 version = "0.0.1"
+dependencies = [
+ "veer-gocompat",
+ "veer-model",
+]
 
 [[package]]
 name = "veer-ebpf"
