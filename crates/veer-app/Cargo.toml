@@ -11,3 +11,24 @@ veer-gocompat = { path = "../veer-gocompat" }
 veer-model = { path = "../veer-model" }
 anyhow = { workspace = true }
 veer-sys = { path = "../veer-sys" }
+# internal/store (db.go wraps it; the ProcessManager holds the pool).
+veer-store = { path = "../veer-store" }
+# internal/managednet (runtime_support.go's addr-reload check).
+veer-managednet = { path = "../veer-managednet" }
+# The daemon's async runtime: the ProcessManager's wakeups (Notify), latches
+# and background loops.
+tokio = { workspace = true }
+# Go os.Root (plugin_paths.rs): opens files beneath a directory with every
+# path component, `..` and symlink resolved inside it, race-free (openat2
+# RESOLVE_BENEATH, or a per-component openat walk on older kernels).
+cap-std = "4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# umask(2) without unsafe code (process_security.rs); cap-std depends on it
+# already.
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+# Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
+# same crate and features veer-store builds, so nothing extra compiles).
+rusqlite = { workspace = true }

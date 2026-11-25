@@ -7,18 +7,28 @@ pub mod api;
 pub mod config;
 pub mod config_web_auth;
 pub mod dataplane;
+pub mod db;
 pub mod goerr;
+pub mod gosync;
+pub mod host_network;
 pub mod host_summary;
+pub mod interface_visibility;
 pub mod ip_family;
 pub mod kernel_capacity;
 pub mod kernel_runtime;
 pub mod kernel_runtime_log;
 pub mod listener_set;
+pub mod network_inventory_stability;
 pub mod plugin_json;
+pub mod plugin_paths;
 pub mod plugin_resource_limits;
 pub mod plugin_runtime;
+pub mod plugin_storage_limits;
 pub mod port_validation;
+pub mod process_security;
+pub mod procmgr;
 pub mod runtime_env;
+pub mod runtime_support;
 pub mod system_accounts;
 
 /// Entry point of the veer binary (Go `app.Main`); filled in by batch 3d.

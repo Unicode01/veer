@@ -37,3 +37,8 @@ pub fn api_bind_exposes_remote_clients(cfg: Option<&Config>) -> bool {
     }
     true
 }
+
+/// Go `ruleFilter` (the rule list's query filters). It has the same fields
+/// as internal/store's `RuleFilter`, which Go copies it into field by field
+/// (db.go `dbGetRulesFiltered`); here it is that type.
+pub type RuleFilter = veer_store::RuleFilter;

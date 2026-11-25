@@ -1,0 +1,76 @@
+// Copy to internal/app/zz_riir_plugin_paths_fixture_test.go in a scratch
+// checkout of riir-go-baseline, cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux from internal/app (pathWithinRoot makes relative paths
+// absolute against the working directory):
+//   RIIR_PLUGIN_PATHS_CASES=cases.json RIIR_PLUGIN_PATHS_RESULTS=results.jsonl ./app.test -test.run '^TestRIIRPluginPathsFixtures$'
+// The output is crates/veer-app/tests/fixtures/plugin_paths/results.jsonl.
+
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+type riirPluginPathsResult struct {
+	Op     string `json:"op"`
+	Input  string `json:"input,omitempty"`
+	Root   string `json:"root,omitempty"`
+	Target string `json:"target,omitempty"`
+	Clean  string `json:"clean,omitempty"`
+	Error  string `json:"error,omitempty"`
+	Within *bool  `json:"within,omitempty"`
+}
+
+func TestRIIRPluginPathsFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PLUGIN_PATHS_CASES")
+	if casesPath == "" {
+		t.Skip("set RIIR_PLUGIN_PATHS_CASES and RIIR_PLUGIN_PATHS_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Op     string `json:"op"`
+		Input  string `json:"input"`
+		Root   string `json:"root"`
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range cases {
+		result := riirPluginPathsResult{Op: c.Op}
+		switch c.Op {
+		case "normalize":
+			result.Input = c.Input
+			clean, err := normalizePluginRelativePath(c.Input)
+			if err != nil {
+				result.Error = err.Error()
+			} else {
+				result.Clean = clean
+			}
+		case "within":
+			result.Root = c.Root
+			result.Target = c.Target
+			within := pathWithinRoot(c.Root, c.Target)
+			result.Within = &within
+		default:
+			t.Fatalf("unknown op %q", c.Op)
+		}
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_PLUGIN_PATHS_RESULTS"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

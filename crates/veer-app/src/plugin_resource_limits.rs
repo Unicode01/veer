@@ -1,12 +1,13 @@
 //! Port of internal/app/plugin_resource_limits.go.
 //!
-//! RIIR (3a): the defaults and the config normalization config loading
-//! needs are ported so far; group 3c-8 ports the rest.
+//! RIIR (3a): the defaults, the config normalization config loading needs
+//! and `pluginResourceLimitsFromConfig` (plugin_storage_limits.rs needs it)
+//! are ported so far; group 3c-8 ports the rest.
 
 use anyhow::{anyhow, Result};
 
 use crate::config::normalize_bounded_config_value;
-use crate::model::PluginResourceLimitConfig;
+use crate::model::{Config, PluginResourceLimitConfig, PluginResourceLimits};
 
 pub const PLUGIN_DEFAULT_MAX_OBJECTS_PER_PLUGIN: i64 = 16;
 pub const PLUGIN_DEFAULT_MAX_CAPABILITIES_PER_PLUGIN: i64 = 128;
@@ -82,4 +83,62 @@ pub fn normalize_plugin_resource_limit_config(mut cfg: PluginResourceLimitConfig
         }
     }
     Ok(cfg)
+}
+
+/// Go `pluginResourceLimitsFromConfig`: the normalized limits of `cfg` (the
+/// defaults when cfg is absent or its limits do not validate), in bytes
+/// where the config has megabytes.
+pub fn plugin_resource_limits_from_config(cfg: Option<&Config>) -> PluginResourceLimits {
+    let values = cfg.map(|cfg| cfg.plugins_resource_limits.clone()).unwrap_or_default();
+    let values = normalize_plugin_resource_limit_config(values).unwrap_or_else(|_| {
+        normalize_plugin_resource_limit_config(PluginResourceLimitConfig::default()).expect("the default limits validate")
+    });
+    PluginResourceLimits {
+        objects_per_plugin: values.objects_per_plugin,
+        capabilities_per_plugin: values.capabilities_per_plugin,
+        programs_per_plugin: values.programs_per_plugin,
+        maps_per_plugin: values.maps_per_plugin,
+        hooks_per_plugin: values.hooks_per_plugin,
+        resources_per_plugin: values.resources_per_plugin,
+        actions_per_plugin: values.actions_per_plugin,
+        services_per_plugin: values.services_per_plugin,
+        virtual_ifaces_per_plugin: values.virtual_ifaces_per_plugin,
+        instructions_per_program: values.instructions_per_program,
+        instructions_per_plugin: values.instructions_per_plugin,
+        map_memory_bytes: (values.map_memory_mb as u64) << 20,
+        plugin_map_memory_bytes: (values.plugin_map_memory_mb as u64) << 20,
+        global_map_memory_bytes: (values.global_map_memory_mb as u64) << 20,
+        plugin_database_bytes: values.plugin_database_mb << 20,
+        global_database_bytes: values.global_database_mb << 20,
+        blob_objects_per_plugin: values.blob_objects_per_plugin,
+        blob_object_bytes: values.blob_object_mb << 20,
+        plugin_blob_bytes: values.plugin_blob_mb << 20,
+        global_blob_bytes: values.global_blob_mb << 20,
+        control_memory_bytes: values.control_memory_mb << 20,
+        global_control_memory_bytes: values.global_control_memory_mb << 20,
+        control_process_memory_bytes: (values.control_process_memory_mb as u64) << 20,
+        control_pids: values.control_pids,
+        global_control_pids: values.global_control_pids,
+        control_cpu_percent: values.control_cpu_percent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_from_config_fall_back_to_the_defaults() {
+        let defaults = plugin_resource_limits_from_config(None);
+        assert_eq!(defaults.plugin_database_bytes, PLUGIN_DEFAULT_MAX_PLUGIN_DATABASE_MB << 20);
+        assert_eq!(defaults.map_memory_bytes, (PLUGIN_DEFAULT_MAX_MAP_MEMORY_MB as u64) << 20);
+        assert_eq!(defaults.control_pids, PLUGIN_DEFAULT_CONTROL_PIDS);
+
+        let mut cfg = Config::default();
+        cfg.plugins_resource_limits.plugin_database_mb = 8;
+        assert_eq!(plugin_resource_limits_from_config(Some(&cfg)).plugin_database_bytes, 8 << 20);
+        // Invalid limits (plugin above global) fall back to every default.
+        cfg.plugins_resource_limits.global_database_mb = 4;
+        assert_eq!(plugin_resource_limits_from_config(Some(&cfg)).plugin_database_bytes, PLUGIN_DEFAULT_MAX_PLUGIN_DATABASE_MB << 20);
+    }
 }

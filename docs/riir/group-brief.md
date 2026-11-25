@@ -32,7 +32,7 @@ Read first, in this order, and follow them:
    note `RIIR-NEEDS` instead of editing that crate.
 
 Work in small steps: port a file, build (`cargo build -p veer-app`), port its
-tests, run them, then the next file. Keep `cargo test -p veer-app` green for
+tests, run them, then the next file. Keep `riir_test -p veer-app` green for
 the parts that already passed. Prefer a differential test against Go
 (CONVENTIONS.md §5) for anything with many inputs or exact output bytes.
 Linux-only tests that need root run on the test box under the flock.

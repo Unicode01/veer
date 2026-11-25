@@ -104,8 +104,9 @@ Only where it crosses one of the compatibility boundaries of §1. Use
   the work), never directly on a runtime worker.
   Go `time.Ticker` → `tokio::time::interval` with
   `MissedTickBehavior::Delay`. Go mutex-guarded fields → the data inside a
-  `std::sync::Mutex`/`RwLock` (or `parking_lot`). Keep lock ordering and the
-  points where Go released a lock around a slow call.
+  `veer_app::gosync` lock (std's, without poisoning). Keep lock ordering and
+  the points where Go released a lock around a slow call; the
+  `ProcessManager` rules are in the module docs of `procmgr.rs`.
 - Dependencies: prefer pure Rust that cross-builds with cargo-zigbuild for
   x86_64/aarch64 gnu (glibc 2.17) and musl. Already chosen: tokio, serde,
   anyhow, thiserror, libc, rusqlite (bundled), rustls, hyper. Add others
@@ -117,10 +118,16 @@ Build and test (Git Bash):
 source scripts/riir/env.sh   # Rust toolchain; zig as the Windows-host C compiler (SQLite)
 export CARGO_TARGET_DIR=target/riir-<your-name>   # avoids waiting on other agents' builds
 cargo build -p <crate>
-cargo test -p <crate>                              # portable tests on Windows
+riir_test -p <crate>                               # portable tests on Windows (zig links them)
 cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
 ```
 
+- Windows-host tests run through `riir_test` (env.sh: `cargo-zigbuild test
+  --target x86_64-pc-windows-gnu`). Plain `cargo test` links with the
+  toolchain's GNU ld, and test binaries that link tokio net/process/signal,
+  socket2 with parking_lot, or cap-std then crash before main
+  (STATUS_ACCESS_VIOLATION). It is the linker, not those crates: do not
+  avoid dependencies or features because of it.
 - Tooling gotcha: the file-writing tools turn a single-backslash `\uXXXX`
   escape into the literal character. Write `\\u` in the source you hand
   them, or build the escape another way (the gocompat fixture generator

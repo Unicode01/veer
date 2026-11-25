@@ -1,15 +1,17 @@
 //! Port of internal/app/kernel_runtime_log.go.
 //!
-//! RIIR (3a): the ProcessManager methods of the file
-//! (snapshotKernelRuntimeDismissedNoteKeysLocked, dismissKernelRuntimeNote)
-//! follow with the ProcessManager port; Go's map[string]struct{} line sets
-//! are BTreeSet<String> here.
+//! Go's map[string]struct{} line sets are BTreeSet<String> here. The
+//! ProcessManager's `...Locked` method is a method on `PmState`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use veer_gocompat::json::GoSlice;
+use veer_gocompat::time::GoTime;
+
 use crate::config::go_trim_space;
-use crate::model::Rule;
+use crate::model::{KernelRuntimeResponse, Rule};
+use crate::procmgr::{PmState, ProcessManager};
 
 /// Go `kernelSkipSummary`.
 #[derive(Debug, Clone, Default)]
@@ -179,9 +181,120 @@ pub fn normalize_kernel_runtime_note_key(key: &str) -> String {
     go_trim_space(key).to_string()
 }
 
+impl PmState {
+    /// Go `snapshotKernelRuntimeDismissedNoteKeysLocked`: the dismissed
+    /// note keys, sorted; nil when there are none.
+    pub fn snapshot_kernel_runtime_dismissed_note_keys_locked(&self) -> GoSlice<String> {
+        let keys: Vec<String> = self
+            .kernel_stats
+            .kernel_runtime_dismissed_note_keys
+            .iter()
+            .map(|key| normalize_kernel_runtime_note_key(key))
+            .filter(|key| !key.is_empty())
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            return GoSlice::nil();
+        }
+        GoSlice::from_vec(keys)
+    }
+}
+
+impl ProcessManager {
+    /// Go `dismissKernelRuntimeNote`: hides a runtime note from the panel,
+    /// drops the cached runtime view so the next one leaves it out, and
+    /// returns the dismissed keys (nil for a blank key).
+    pub fn dismiss_kernel_runtime_note(&self, key: &str) -> GoSlice<String> {
+        let key = normalize_kernel_runtime_note_key(key);
+        if key.is_empty() {
+            return GoSlice::nil();
+        }
+        let mut st = self.state.lock();
+        let stats = &mut st.kernel_stats;
+        stats.kernel_runtime_dismissed_note_keys.insert(key);
+        stats.kernel_runtime_snapshot = KernelRuntimeResponse::default();
+        stats.kernel_runtime_snapshot_at = GoTime::default();
+        st.snapshot_kernel_runtime_dismissed_note_keys_locked()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    //! Port of kernel_runtime_log_test.go, and the ProcessManager methods.
+
     use super::*;
+
+    #[test]
+    fn kernel_skip_logger_snapshot_aggregates_by_reason() {
+        let mut logger = KernelSkipLogger::new("xdp");
+        let reason = "xdp dataplane currently supports only transparent rules";
+        logger.add(&Rule { id: 1, ..Default::default() }, reason);
+        logger.add(&Rule { id: 2, ..Default::default() }, reason);
+        logger.add(&Rule { id: 2, ..Default::default() }, reason);
+        let mut range = Rule { id: 9, ..Default::default() };
+        range.kernel_log_kind = "range".into();
+        range.kernel_log_owner_id = 9;
+        logger.add(&range, reason);
+
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(snapshot.contains("xdp dataplane skipped: xdp dataplane currently supports only transparent rules"), "{snapshot:?}");
+    }
+
+    #[test]
+    fn log_kernel_line_set_once_keeps_seen_lines() {
+        let set = |lines: &[&str]| lines.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        let seen = log_kernel_line_set_once(&BTreeSet::new(), &set(&["first", "second"]));
+        assert_eq!(seen.len(), 2);
+        let seen = log_kernel_line_set_once(&seen, &BTreeSet::new());
+        assert_eq!(seen.len(), 2);
+        let seen = log_kernel_line_set_once(&seen, &set(&["second", "third"]));
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains("first"), "lost a previously seen line");
+    }
+
+    #[test]
+    fn kernel_count_log_state_reports_a_trickle_once_per_interval() {
+        let mut state = KernelCountLogState::default();
+        let now = Instant::now();
+        // (at seconds, count, reported total)
+        let steps: [(u64, i64, Option<i64>); 11] = [
+            (0, 0, None),       // nothing removed yet
+            (10, 3, Some(3)),   // the first removal reports at once
+            (40, 5, None),      // counts that differ do not break the limit
+            (50, 0, None),      // nor does a pass that removed nothing
+            (60, 7, None),
+            (70, 1, Some(13)),  // a minute on: everything since the last line
+            (80, 0, None),
+            (100, 2, None),
+            (130, 0, Some(2)),  // a quiet pass still reports what is pending
+            (400, 0, None),     // nothing pending, nothing to say
+            (500, 4, Some(4)),  // after a quiet spell, at once again
+        ];
+        for (at, count, want) in steps {
+            let got = state.observe(count, now + Duration::from_secs(at), Duration::from_secs(60));
+            assert_eq!(got, want, "at {at}s count {count}");
+        }
+    }
+
+    #[test]
+    fn dismissed_note_keys_are_sorted_and_reset_the_cached_view() {
+        let pm = ProcessManager::bare();
+        assert!(pm.dismiss_kernel_runtime_note("  ").is_nil());
+        assert!(pm.state.lock().snapshot_kernel_runtime_dismissed_note_keys_locked().is_nil());
+        {
+            let mut st = pm.state.lock();
+            st.kernel_stats.kernel_runtime_snapshot.available = true;
+            st.kernel_stats.kernel_runtime_snapshot_at = GoTime::unix(100, 0);
+        }
+        pm.dismiss_kernel_runtime_note(" tc-pressure ");
+        let keys = pm.dismiss_kernel_runtime_note("bridge-xdp");
+        assert_eq!(keys.iter().cloned().collect::<Vec<_>>(), vec!["bridge-xdp".to_string(), "tc-pressure".to_string()]);
+        let st = pm.state.lock();
+        assert!(!st.kernel_stats.kernel_runtime_snapshot.available);
+        assert!(st.kernel_stats.kernel_runtime_snapshot_at.is_zero());
+    }
 
     #[test]
     fn count_log_state_reports_a_trickle_once_per_interval() {
