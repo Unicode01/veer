@@ -1,0 +1,69 @@
+# internal/app porting batches
+
+Every non-test file of `internal/app` (288 files, ~127k lines at
+`riir-go-baseline`) is assigned to exactly one group. A group is one agent's
+assignment; it ports the listed Go files into `crates/veer-app` (one Rust
+module per Go file or per tight file family, named after the Go file) and
+their `_test.go` files. Sizes are non-test Go lines.
+
+Cross-group rules:
+- `ProcessManager` (Go `procmgr.go`) is defined in group 3a with the fields
+  known then; groups that need more fields list them as `RIIR-NEEDS` and the
+  coordinator adds them at merge. Methods on it may live in any module (Rust
+  allows several `impl` blocks).
+- A group calling a function of a later or parallel group writes the call
+  against the Go name in snake_case, and, if it does not exist yet, adds a
+  `todo!()` stub in its own module under `mod pending` with a `RIIR-NEEDS`
+  note. The coordinator replaces the stubs at merge.
+- JSON types come from `veer-model` (generated); a group may add impls but
+  not change generated code.
+
+Status: `todo` → `running` → `merged` (with commit).
+
+## Batch 3a — base (1 group)
+
+| Group | Go files | Lines | Status |
+|---|---|---|---|
+| 3a | config.go, config_web_auth.go, model.go (methods; types are generated), db.go, runtime_env.go, runtime_support.go, ip_family.go, port_validation.go, interface_visibility.go, host_summary.go, host_network.go, process_security_{linux,other}.go, listener_set.go, panel_relay.go, kernel_runtime_log.go, network_inventory_stability.go, effective_network_plan.go, plugin_json.go, plugin_paths.go, plugin_storage_limits.go, and the `ProcessManager` struct/constructor skeleton from procmgr.go | ~3.6k | todo |
+
+## Batch 3b — kernel runtime and network (8 groups)
+
+| Group | Go files | Lines | Status |
+|---|---|---|---|
+| 3b-1 kernel core | kernel_runtime.go, kernel_runtime_other.go, kernel_runtime_linux.go | ~5.8k | todo |
+| 3b-2 kernel helpers | kernel_capacity{,_linux}.go, kernel_load_settings_linux.go, kernel_map_abi_linux.go, kernel_prepared_rule.go, kernel_rule_id.go, kernel_runtime_capability_linux.go, kernel_runtime_occupancy_linux.go, kernel_runtime_map_layout_copy_linux.go, kernel_dualstack_maps_linux.go, kernel_local_nets_linux.go, kernel_nat_port_window_linux.go, kernel_tc_{clock,egress_nat_new,flow_cache,fragment,icmp_error,ifindex_hints,tcx}_linux.go, kernel_tcp_idle_timeout_linux.go, kernel_hairpin_linux.go, kernel_egress_nat_redirect_linux.go, kernel_flow_purge_retry_linux.go, kernel_bridge_{neighbor_keepalive,path_hold}_linux.go, kernel_runtime_tc_bridge_linux.go, kernel_runtime_tc_flow_handoff_linux.go | ~4.5k | todo |
+| 3b-3 kernel stats and views | kernel_runtime_stats_linux.go, kernel_runtime_view_{linux,other}.go, kernel_runtime_observability_linux.go | ~5.3k | todo |
+| 3b-4 XDP engine | kernel_runtime_xdp_linux.go, kernel_runtime_xdp_bridge_linux.go, kernel_runtime_xdp_route_linux.go | ~3.6k | todo |
+| 3b-5 hot restart and recovery | kernel_runtime_hotrestart_linux.go, kernel_runtime_handoff_linux.go, kernel_runtime_chain_linux.go, kernel_runtime_recovery{,_linux}.go, kernel_runtime_retry.go, kernel_runtime_degraded_linux.go, kernel_runtime_diag_linux.go, kernel_runtime_pressure{,_linux}.go, hot_restart_check_{linux,other}.go, hot_restart_cli.go | ~5.7k | todo |
+| 3b-6 kernel module and reconcile plumbing | kernel_module_{cli,disabled,install,linux,status}.go, procmgr_kernel_netlink{,_linux}.go, procmgr_kernel_retry_partial.go, controlplane_reconcile.go, dataplane.go | ~5.6k | todo |
+| 3b-7 egress NAT, IPv6, managed networks | egress_nat.go, ipv6_assignment{,_runtime,_runtime_linux}.go, managed_network_runtime{,_linux}.go, managed_network_support.go, procmgr_managed_network_reload.go | ~5.2k | todo |
+| 3b-8 user-space forwarding | worker.go, range_worker.go, userspace_*.go (13 files), shared_proxy*.go (6 files), shared_site_domain.go | ~5.3k | todo |
+
+## Batch 3c — plugin host (13 groups)
+
+| Group | Go files | Lines | Status |
+|---|---|---|---|
+| 3c-1 manifest and catalog | plugin_manifest.go, plugin_native_manifest.go, plugin_schema.go, plugin_action_schema.go, plugin_sdk_contract.go, plugin_compatibility.go, plugin_catalog_{cache,watch_linux,watch_other}.go, plugin_object.go, plugin_object_summary.go, plugin_preflight.go, plugin_assets.go, plugin_hook_{bindings,capacity,order}.go | ~5.1k | todo |
+| 3c-2 control runtime | plugin_control_runtime.go | ~5.9k | todo |
+| 3c-3 runtime orchestration | plugin_runtime.go, plugin_runtime_update.go, plugin_hot_reload.go, plugin_mutation_gate.go, plugin_control.go, plugin_control_lifecycle.go, plugin_control_script.go, plugin_control_attachments.go, plugin_control_health.go, plugin_services.go, plugin_control_clock{,_linux,_other}.go | ~4.9k | todo |
+| 3c-4 native worker and host protocol | plugin_native_{engine,instance,protocol,worker,worker_embed,worker_linux,worker_other}.go, plugin_host_*.go (12 files), plugin_control_client{,_api}.go, plugin_control_mountns_linux.go | ~4.0k | todo |
+| 3c-5 events, operations, logs, metrics | plugin_control_events.go, plugin_control_operations.go, plugin_control_logs.go, plugin_control_log_persistence.go, plugin_control_metrics.go, plugin_control_ring.go, plugin_control_blob_api.go, plugin_control_ebpf_transaction.go | ~4.1k | todo |
+| 3c-6 network host methods | plugin_control_net{,_linux,_other,_offloads_linux,_locks,_scope,_batch}.go | ~4.9k | todo |
+| 3c-7 net journal, namespaces, sockets | plugin_control_net_journal.go, plugin_control_netns{,_linux}.go, plugin_control_socket{,_api,_events,_linux,_other}.go, plugin_control_l2{,_linux,_other}.go, plugin_control_udp{,_linux,_other}.go | ~4.9k | todo |
+| 3c-8 resources and state | plugin_resource_{ownership,migration,transaction,limits,schema}.go, plugin_state_{backup,restore,map_migration,map_migration_linux}.go | ~5.7k | todo |
+| 3c-9 plugin dataplane in the kernel | kernel_plugin_pipeline_linux.go, kernel_plugin_xdp_linux.go, kernel_plugin_xdp_tc_fallback_linux.go, kernel_plugin_netfilter_linux.go | ~6.0k | todo |
+| 3c-10 plugin dataplane glue and plans | plugin_dataplane{,_linux,_other,_reconcile_linux}.go, plugin_ebpf_maps{,_linux}.go, plugin_map_handoff_{linux,other}.go, plugin_packet_metadata_linux.go, plugin_{dhcpv4,egress_nat,forward_rule,ipv6_assignment}_plan.go, procmgr_plugin_netevents_linux.go | ~5.0k | todo |
+| 3c-11 processes, exec, secrets, blobs | plugin_process_{binaries,handoff_linux,keeper,keeper_linux}.go, plugin_control_process{,_linux,_other}.go, plugin_control_exec{,_linux,_other,_windows}.go, plugin_secrets.go, plugin_secret_fields.go, plugin_blob_store.go, plugin_blob_replace_{other,windows}.go | ~4.8k | todo |
+| 3c-12 packages | plugin_package_{apply,archive,batch,container,lifecycle,probation,probation_group,probation_recovery,provenance,publisher,quota,stage,types}.go | ~5.0k | todo |
+| 3c-13 trust, repositories, plugin CLI | plugin_package_trust.go, plugin_package_trust_rotation.go, plugin_repository*.go (11 files), plugin_package_cli.go, plugin_developer_cli.go | ~6.0k | todo |
+
+## Batch 3d — assembly and external interfaces (3 groups + coordinator)
+
+| Group | Go files | Lines | Status |
+|---|---|---|---|
+| 3d-1 process manager | procmgr.go (methods) | ~5.5k | todo |
+| 3d-2 API core | api.go, api_request.go, api_enabled.go, api_pprof.go, api_validation.go, api_listener.go | ~5.6k | todo |
+| 3d-3 API areas and auth | api_ipv6.go, api_managed_network{s,_reservations}.go, api_tls.go, api_plugin_*.go (8 files), web_auth.go, web_auth_api.go, system_accounts.go | ~5.4k | todo |
+| coordinator | run.go, cli_main.go, tls_cli.go, main.go wiring, startup/shutdown order | ~0.6k | todo |
+
+Order: 3a first (alone); then 3b and the independent 3c groups (3c-1, 3c-4, 3c-11, 3c-12, 3c-13) can run together, at most 6 agents at once; 3c-9/3c-10 after 3b-1/3b-2; 3d last.
