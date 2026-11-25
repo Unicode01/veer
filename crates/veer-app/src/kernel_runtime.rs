@@ -178,6 +178,16 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn as_retained_assignment_with_plugin_catalog(&self) -> Option<&dyn KernelRetainedAssignmentRuntimeWithPluginCatalog> {
         None
     }
+    /// The `*linuxKernelRuleRuntime` and `*xdpKernelRuleRuntime` cases of
+    /// Go's type switch in kernel_runtime_view_linux.go: an engine that
+    /// renders its own view.
+    fn as_engine_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelEngineRuntimeViewer> {
+        None
+    }
+    /// The `*orderedKernelRuleRuntime` case of that switch.
+    fn as_ordered_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelOrderedRuntimeViewer> {
+        None
+    }
 }
 
 /// Go `kernelPathHoldReleaser`: reports that a rule kept on an out path by

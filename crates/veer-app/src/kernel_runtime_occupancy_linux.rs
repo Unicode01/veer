@@ -12,8 +12,8 @@ use veer_ebpf::{Collection, Map};
 
 use crate::kernel_dualstack_maps_linux::TcNATPortKeyV6;
 use crate::kernel_runtime_linux::{
-    kernel_runtime_flow_map_capacity, kernel_runtime_map_refs_from_collection, KernelOrphanFrontsByBank,
-    KernelRuntimeMapRefs, KernelStatsValueV4, StaleKernelFlow, StaleKernelFlowV6, TcNATPeerKeyV4, TcNATPeerKeyV6, TcNATPortKeyV4,
+    kernel_runtime_flow_map_capacity, kernel_runtime_map_refs_from_collection, KernelFlowOrphanBankSnapshot, KernelRuntimeMapRefs,
+    KernelStatsValueV4, StaleKernelFlow, StaleKernelFlowV6, TcNATPeerKeyV4, TcNATPeerKeyV6, TcNATPortKeyV4,
 };
 
 pub use pending::*;
@@ -101,7 +101,7 @@ pub struct KernelFlowLiveStateSnapshot {
     pub used_nat_peers_v4: Option<BTreeSet<KernelNATPeerOwnerV4>>,
     pub used_nat_peers_v6: Option<BTreeSet<KernelNATPeerOwnerV6>>,
     pub nat_by_bank: KernelNATBankUsage,
-    pub orphan_fronts_by_bank: KernelOrphanFrontsByBank,
+    pub orphan_fronts_by_bank: KernelFlowOrphanBankSnapshot,
     pub flow_entries: i64,
     pub orphan_fronts_v4: Option<HashSet<StaleKernelFlow>>,
     pub orphan_fronts_v6: Option<HashSet<StaleKernelFlowV6>>,
@@ -263,26 +263,10 @@ pub fn sync_kernel_occupancy_map_from_collection_exact(coll: &Collection, includ
 }
 
 /// Items of other groups' files this module uses.
-#[allow(unused_variables)]
 pub mod pending {
-    use anyhow::Result;
-
-    use crate::kernel_runtime_linux::KernelRuntimeMapRefs;
-
-    /// RIIR-NEEDS(3b-3): kernel_runtime_view_linux.go `kernelRuntimeNATMapCapacity`.
-    pub fn kernel_runtime_nat_map_capacity(refs: &KernelRuntimeMapRefs<'_>) -> i64 {
-        todo!("RIIR-NEEDS(3b-3): kernel_runtime_nat_map_capacity")
-    }
-
-    /// RIIR-NEEDS(3b-3): `countKernelRuntimeFlowEntriesExact`.
-    pub fn count_kernel_runtime_flow_entries_exact(refs: &KernelRuntimeMapRefs<'_>) -> Result<i64> {
-        todo!("RIIR-NEEDS(3b-3): count_kernel_runtime_flow_entries_exact")
-    }
-
-    /// RIIR-NEEDS(3b-3): `countKernelRuntimeNATEntriesExact`.
-    pub fn count_kernel_runtime_nat_entries_exact(refs: &KernelRuntimeMapRefs<'_>) -> Result<i64> {
-        todo!("RIIR-NEEDS(3b-3): count_kernel_runtime_nat_entries_exact")
-    }
+    pub use crate::kernel_runtime_view_linux::{
+        count_kernel_runtime_flow_entries_exact, count_kernel_runtime_nat_entries_exact, kernel_runtime_nat_map_capacity,
+    };
 }
 
 #[cfg(test)]
@@ -334,8 +318,8 @@ mod tests {
 
     // TestSyncKernelOccupancyMapForRuntimeRefs.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-3): kernel_runtime_flow_map_capacity is a stub; needs root"]
-    fn sync_kernel_occupancy_map_for_runtime_refs_writes_counts_and_capacities() {
+    #[ignore = "needs root"]
+    fn root_sync_kernel_occupancy_map_for_runtime_refs_writes_counts_and_capacities() {
         let occupancy = map(veer_ebpf::MapType::ARRAY, 4, 32, 1);
         let flows = map(veer_ebpf::MapType::HASH, 4, 4, 64);
         let nat = map(veer_ebpf::MapType::HASH, 4, 4, 32);

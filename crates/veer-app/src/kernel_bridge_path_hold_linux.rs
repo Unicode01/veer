@@ -330,12 +330,8 @@ impl KernelPathHoldReleaser for LinuxKernelRuleRuntime {
 }
 
 /// Items of other groups' files this module uses.
-#[allow(unused_variables)]
 pub mod pending {
-    /// RIIR-NEEDS(3b-3): kernel_runtime_view_linux.go `kernelRuntimeInterfaceLabel`.
-    pub fn kernel_runtime_interface_label(ifindex: i64) -> String {
-        todo!("RIIR-NEEDS(3b-3): kernel_runtime_interface_label")
-    }
+    pub use crate::kernel_runtime_view_linux::kernel_runtime_interface_label;
 }
 
 #[cfg(test)]

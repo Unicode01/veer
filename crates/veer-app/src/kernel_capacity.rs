@@ -253,8 +253,7 @@ mod linux {
 
     /// Go `toKernelCapCountSnapshot`.
     pub fn to_kernel_cap_count_snapshot(counts: &KernelRuntimeMapCountSnapshot) -> kernelcap::CountSnapshot {
-        let (flows_entries, nat_entries) = kernel_runtime_map_count_snapshot_entries(counts);
-        kernelcap::CountSnapshot { flows_entries, nat_entries }
+        kernelcap::CountSnapshot { flows_entries: counts.flows_entries, nat_entries: counts.nat_entries }
     }
 
     /// Go `kernelCapMapNames`.
@@ -283,19 +282,10 @@ mod linux {
     /// Items of other groups' files this module uses.
     #[allow(unused_variables)]
     pub mod pending {
-        use crate::kernel_runtime_linux::KernelRuntimeMapCountSnapshot;
-
         /// RIIR-NEEDS(3b-4): kernel_runtime_xdp_linux.go `kernelXDPFlowsOldMapNameV4`.
         pub const KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4: &str = veer_ebpf::hotrestart::names::FLOWS_OLD_V4;
         /// RIIR-NEEDS(3b-4): `kernelXDPFlowsOldMapNameV6`.
         pub const KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6: &str = veer_ebpf::hotrestart::names::FLOWS_OLD_V6;
-
-        /// RIIR-NEEDS(3b-3): kernel_runtime_view_linux.go
-        /// `kernelRuntimeMapCountSnapshot.flowsEntries` and `.natEntries`
-        /// (the placeholder has no fields yet).
-        pub fn kernel_runtime_map_count_snapshot_entries(counts: &KernelRuntimeMapCountSnapshot) -> (i64, i64) {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapCountSnapshot flows_entries/nat_entries")
-        }
     }
 
     #[cfg(test)]

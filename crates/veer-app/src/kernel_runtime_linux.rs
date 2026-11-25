@@ -1319,6 +1319,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    fn as_engine_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelEngineRuntimeViewer> {
+        Some(self)
+    }
+
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         Some(self)
     }
@@ -5494,15 +5498,12 @@ pub mod pending {
     use veer_ebpf::hotrestart::LayoutRule;
     use veer_ebpf::layout_copy::LayoutCopy;
     use veer_ebpf::netlink::BpfFilter;
-    use veer_ebpf::{Collection, CollectionSpec, Map, MapDescriptor, Program};
-    use veer_gocompat::time::{GoDuration, GoTime};
+    use veer_ebpf::{CollectionSpec, Map, MapDescriptor, Program};
+    use veer_gocompat::time::GoTime;
     use veer_sys::netlink::Link;
 
-    use super::{
-        KernelAttachment, KernelAttachmentKey, KernelAttachmentPlan, KernelAttachmentPrograms, KernelCollectionPieces,
-        KernelFlowPurgeTarget, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4, TcRuntimeState,
-    };
-    use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStats};
+    use super::{KernelAttachment, KernelCollectionPieces, KernelFlowPurgeTarget, PreparedKernelRule, TcRuntimeState};
+    use crate::kernel_runtime::KernelRuleRuntime;
     use crate::model::{Config, PluginCatalog, PluginRuntimeState, Rule};
 
     // ======== 3c-3: plugin_runtime.go ========
@@ -6082,383 +6083,25 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-4): kernel_program_id")
     }
 
-    // ======== 3b-3: stats, views, observability ========
+    // ======== 3b-3: stats, views, observability (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3b-3): kernel_runtime_observability_linux.go `kernelReconcileMetrics` (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelReconcileMetrics {
-        pub request_entries: i64,
-        pub prepared_entries: i64,
-        pub applied_entries: i64,
-        pub upserts: i64,
-        pub deletes: i64,
-        pub attaches: i64,
-        pub detaches: i64,
-        pub preserved: i64,
-        pub flow_purge_deleted: i64,
-        pub prepare_duration: GoDuration,
-        pub attach_duration: GoDuration,
-        pub flow_purge_duration: GoDuration,
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelFlowPruneMetrics` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct KernelFlowPruneMetrics {
-        pub budget: i64,
-        pub scanned: i64,
-        pub deleted: i64,
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeObservabilityState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuntimeObservabilityState {}
-
-    impl KernelRuntimeObservabilityState {
-        /// RIIR-NEEDS(3b-3): `recordReconcile`.
-        pub fn record_reconcile(
-            &mut self,
-            start: &GoTime,
-            duration: GoDuration,
-            metrics: &KernelReconcileMetrics,
-            err: Option<&anyhow::Error>,
-            results: &KernelRuleApplyResults,
-        ) {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeObservabilityState::record_reconcile")
-        }
-        /// RIIR-NEEDS(3b-3): `recordMaintain`.
-        pub fn record_maintain(&mut self, start: &GoTime, duration: GoDuration, prune: &KernelFlowPruneMetrics, err: Option<&anyhow::Error>) {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeObservabilityState::record_maintain")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-3): kernel_runtime_view_linux.go `kernelRuntimeMapEngine`.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct KernelRuntimeMapEngine {}
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeMapRefs` (faithful; the maps are
-    /// borrowed from a collection or a snapshot).
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct KernelRuntimeMapRefs<'a> {
-        pub engine: KernelRuntimeMapEngine,
-        pub rules_v4: Option<&'a Map>,
-        pub rules_v6: Option<&'a Map>,
-        pub flows_v4: Option<&'a Map>,
-        pub flows_v6: Option<&'a Map>,
-        pub flows_old_v4: Option<&'a Map>,
-        pub flows_old_v6: Option<&'a Map>,
-        pub nat_v4: Option<&'a Map>,
-        pub nat_v6: Option<&'a Map>,
-        pub nat_old_v4: Option<&'a Map>,
-        pub nat_old_v6: Option<&'a Map>,
-        pub nat_peers_v4: Option<&'a Map>,
-        pub nat_peers_v6: Option<&'a Map>,
-        pub nat_peers_old_v4: Option<&'a Map>,
-        pub nat_peers_old_v6: Option<&'a Map>,
-        pub occupancy: Option<&'a Map>,
-        pub tc_flow_migration_state: Option<&'a Map>,
-        pub xdp_flow_migration_state: Option<&'a Map>,
-    }
-
-    impl<'a> KernelRuntimeMapRefs<'a> {
-        /// RIIR-NEEDS(3b-3): `hasFlows`.
-        pub fn has_flows(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapRefs::has_flows")
-        }
-        /// RIIR-NEEDS(3b-3): `hasNAT`.
-        pub fn has_nat(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapRefs::has_nat")
-        }
-        // natBankV4/natOldBankV4/natBankV6/natOldBankV6 are in
-        // kernel_runtime_occupancy_linux.rs (3b-2).
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeMapSnapshot` (Go: source, refs,
-    /// stats, diag; it owns second handles of the maps).
-    #[derive(Debug, Default)]
-    pub struct KernelRuntimeMapSnapshot {}
-
-    impl KernelRuntimeMapSnapshot {
-        /// RIIR-NEEDS(3b-3): the snapshot's `refs`.
-        pub fn refs(&self) -> KernelRuntimeMapRefs<'_> {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapSnapshot::refs")
-        }
-        /// RIIR-NEEDS(3b-3): the snapshot's `stats`.
-        pub fn stats(&self) -> Option<&Map> {
-            todo!("RIIR-NEEDS(3b-3): KernelRuntimeMapSnapshot::stats")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeMapCountSnapshot`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuntimeMapCountSnapshot {}
-
-    /// RIIR-NEEDS(3b-3): kernel_runtime_stats_linux.go `kernelFlowPruneState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelFlowPruneState {}
-
-    impl KernelFlowPruneState {
-        /// RIIR-NEEDS(3b-3): `reset`.
-        pub fn reset(&mut self) {
-            todo!("RIIR-NEEDS(3b-3): KernelFlowPruneState::reset")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelNATPruneState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelNATPruneState {}
-
-    /// RIIR-NEEDS(3b-3): `kernelStatsValueV4`.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct KernelStatsValueV4 {}
-
-    /// RIIR-NEEDS(3b-3): the type of `kernelFlowLiveStateSnapshot.OrphanFrontsByBank`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelOrphanFrontsByBank {}
-
-    // kernelNATBankUsage and kernelFlowLiveStateSnapshot are in
-    // kernel_runtime_occupancy_linux.rs (3b-2: kernel_runtime_occupancy_linux.go).
-
-    /// RIIR-NEEDS(3b-3): the results of `pruneOrphanKernelNATBanks`
-    /// (Go: natEntries, deleted, a third count, nextState).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelNATBankPruneResult {
-        pub nat_entries: i64,
-        pub deleted: i64,
-        pub reclaimed: i64,
-        pub next_state: KernelNATPruneState,
-    }
-
-    /// RIIR-NEEDS(3b-3): `staleKernelFlow` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-    pub struct StaleKernelFlow {
-        pub key: TcFlowKeyV4,
-        pub value: TcFlowValueV4,
-    }
-
-    /// RIIR-NEEDS(3b-3): `staleKernelFlowV6` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-    pub struct StaleKernelFlowV6 {
-        pub key: TcFlowKeyV6,
-        pub value: TcFlowValueV6,
-    }
-
-    /// RIIR-NEEDS(3b-3): kernel_runtime_view_linux.go `kernelAttachmentExpectation`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelAttachmentExpectation {}
-
-    /// RIIR-NEEDS(3b-3): `kernelAttachmentObservation`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelAttachmentObservation {}
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeMapRefsFromCollection`.
-    pub fn kernel_runtime_map_refs_from_collection(coll: Option<&Collection>) -> KernelRuntimeMapRefs<'_> {
-        todo!("RIIR-NEEDS(3b-3): kernel_runtime_map_refs_from_collection")
-    }
-
-    /// RIIR-NEEDS(3b-3): `snapshotKernelRuntimeMaps`.
-    pub fn snapshot_kernel_runtime_maps(coll: Option<&Collection>, clone_stats: bool, clone_diag: bool) -> Result<KernelRuntimeMapSnapshot> {
-        todo!("RIIR-NEEDS(3b-3): snapshot_kernel_runtime_maps")
-    }
-
-    /// RIIR-NEEDS(3b-3): `snapshotCollectionMap`.
-    pub fn snapshot_collection_map<'a>(coll: Option<&'a Collection>, name: &str) -> Option<&'a Map> {
-        todo!("RIIR-NEEDS(3b-3): snapshot_collection_map")
-    }
-
-    /// RIIR-NEEDS(3b-3): `cloneKernelRuntimeMap`.
-    pub fn clone_kernel_runtime_map(m: Option<&Map>, label: &str) -> Result<Option<Map>> {
-        todo!("RIIR-NEEDS(3b-3): clone_kernel_runtime_map")
-    }
-
-    /// RIIR-NEEDS(3b-3): `snapshotKernelStatsFromMap`.
-    pub fn snapshot_kernel_stats_from_map(
-        stats_map: Option<&Map>,
-        corrections: &BTreeMap<u32, KernelRuleStats>,
-    ) -> Result<crate::kernel_runtime::KernelRuleStatsSnapshot> {
-        todo!("RIIR-NEEDS(3b-3): snapshot_kernel_stats_from_map")
-    }
-
-    /// RIIR-NEEDS(3b-3): `mergeKernelStatsCorrections`.
-    pub fn merge_kernel_stats_corrections(dst: &mut BTreeMap<u32, KernelRuleStats>, delta: &BTreeMap<u32, KernelRuleStats>) {
-        todo!("RIIR-NEEDS(3b-3): merge_kernel_stats_corrections")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelStatsCorrectionsEqual`.
-    pub fn kernel_stats_corrections_equal(a: &BTreeMap<u32, KernelRuleStats>, b: &BTreeMap<u32, KernelRuleStats>) -> bool {
-        todo!("RIIR-NEEDS(3b-3): kernel_stats_corrections_equal")
-    }
-
-    /// RIIR-NEEDS(3b-3): `syncKernelLiveStatsCorrections`.
-    pub fn sync_kernel_live_stats_corrections(dst: &mut BTreeMap<u32, KernelRuleStats>, exact: &BTreeMap<u32, KernelRuleStats>) {
-        todo!("RIIR-NEEDS(3b-3): sync_kernel_live_stats_corrections")
-    }
-
-    /// RIIR-NEEDS(3b-3): `reconcileKernelStatsCorrectionFromCandidates`.
-    pub fn reconcile_kernel_stats_correction_from_candidates(
-        stats_map: Option<&Map>,
-        live: &BTreeMap<u32, KernelStatsValueV4>,
-        current: &BTreeMap<u32, KernelRuleStats>,
-    ) -> Result<BTreeMap<u32, KernelRuleStats>> {
-        todo!("RIIR-NEEDS(3b-3): reconcile_kernel_stats_correction_from_candidates")
-    }
-
-    /// RIIR-NEEDS(3b-3): `reconcileKernelStatsCorrectionFromRuntimeMaps`.
-    pub fn reconcile_kernel_stats_correction_from_runtime_maps(
-        stats_map: Option<&Map>,
-        refs: &KernelRuntimeMapRefs<'_>,
-    ) -> Result<BTreeMap<u32, KernelRuleStats>> {
-        todo!("RIIR-NEEDS(3b-3): reconcile_kernel_stats_correction_from_runtime_maps")
-    }
-
-    /// RIIR-NEEDS(3b-3): `copyKernelStatsMap`.
-    pub fn copy_kernel_stats_map(dst: Option<&Map>, src: &Map) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-3): copy_kernel_stats_map")
-    }
-
-    /// RIIR-NEEDS(3b-3): `pruneStaleKernelFlowsMap` (corrections and
-    /// metrics stand with the error).
-    pub fn prune_stale_kernel_flows_map(
-        rules_map: Option<&Map>,
-        flows_map: &Map,
-        nat: KernelNATBankMaps<'_>,
-        state: &mut KernelFlowPruneState,
-        budget: i64,
-        tcp_idle_timeout_ns: u64,
-    ) -> (BTreeMap<u32, KernelRuleStats>, KernelFlowPruneMetrics, Result<()>) {
-        todo!("RIIR-NEEDS(3b-3): prune_stale_kernel_flows_map")
-    }
-
-    /// RIIR-NEEDS(3b-3): `pruneStaleKernelFlowsV6InCollection`.
-    pub fn prune_stale_kernel_flows_v6_in_collection(
-        rules_map: Option<&Map>,
-        flows_map: &Map,
-        nat: KernelNATBankMaps<'_>,
-        state: &mut KernelFlowPruneState,
-        budget: i64,
-        tcp_idle_timeout_ns: u64,
-    ) -> (BTreeMap<u32, KernelRuleStats>, KernelFlowPruneMetrics, Result<()>) {
-        todo!("RIIR-NEEDS(3b-3): prune_stale_kernel_flows_v6_in_collection")
-    }
-
-    /// RIIR-NEEDS(3b-3): `pruneOrphanKernelFlowFrontBanks`.
-    pub fn prune_orphan_kernel_flow_front_banks(
-        refs: &KernelRuntimeMapRefs<'_>,
-        orphans: &KernelOrphanFrontsByBank,
-        flow_prune_state: KernelFlowPruneState,
-        old_flow_prune_state: KernelFlowPruneState,
-    ) -> (KernelFlowPruneState, KernelFlowPruneState, i64, Result<()>) {
-        todo!("RIIR-NEEDS(3b-3): prune_orphan_kernel_flow_front_banks")
-    }
-
-    /// RIIR-NEEDS(3b-3): `pruneOrphanKernelNATBanks`.
-    pub fn prune_orphan_kernel_nat_banks(
-        refs: &KernelRuntimeMapRefs<'_>,
-        used: &KernelNATBankUsage,
-        state: KernelNATPruneState,
-    ) -> Result<KernelNATBankPruneResult> {
-        todo!("RIIR-NEEDS(3b-3): prune_orphan_kernel_nat_banks")
-    }
-
-    /// RIIR-NEEDS(3b-3): `snapshotKernelLiveStateFromRuntimeMapRefs`.
-    pub fn snapshot_kernel_live_state_from_runtime_map_refs(refs: &KernelRuntimeMapRefs<'_>, include_nat: bool) -> Result<KernelFlowLiveStateSnapshot> {
-        todo!("RIIR-NEEDS(3b-3): snapshot_kernel_live_state_from_runtime_map_refs")
-    }
-
-    /// RIIR-NEEDS(3b-3): `deleteKernelFlowSessionWithError` (the count
-    /// stands with the error).
-    pub fn delete_kernel_flow_session_with_error(
-        flows_map: &Map,
-        nat: KernelNATBankMaps<'_>,
-        stale: &StaleKernelFlow,
-        corrections: &mut BTreeMap<u32, KernelRuleStats>,
-        require_exact_value: bool,
-    ) -> (i64, Result<()>) {
-        todo!("RIIR-NEEDS(3b-3): delete_kernel_flow_session_with_error")
-    }
-
-    /// RIIR-NEEDS(3b-3): `deleteKernelFlowSessionV6WithError`.
-    pub fn delete_kernel_flow_session_v6_with_error(
-        flows_map: &Map,
-        nat: KernelNATBankMaps<'_>,
-        stale: &StaleKernelFlowV6,
-        corrections: &mut BTreeMap<u32, KernelRuleStats>,
-        require_exact_value: bool,
-    ) -> (i64, Result<()>) {
-        todo!("RIIR-NEEDS(3b-3): delete_kernel_flow_session_v6_with_error")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelFlowValueFromXDP`.
-    pub fn kernel_flow_value_from_xdp(value: &XdpFlowValueV4) -> TcFlowValueV4 {
-        todo!("RIIR-NEEDS(3b-3): kernel_flow_value_from_xdp")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelFlowMaintenanceBudgetForCapacity`.
-    pub fn kernel_flow_maintenance_budget_for_capacity(capacity: i64) -> i64 {
-        todo!("RIIR-NEEDS(3b-3): kernel_flow_maintenance_budget_for_capacity")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelRuntimeFlowMapCapacity`.
-    pub fn kernel_runtime_flow_map_capacity(refs: &KernelRuntimeMapRefs<'_>) -> i64 {
-        todo!("RIIR-NEEDS(3b-3): kernel_runtime_flow_map_capacity")
-    }
-
-    /// RIIR-NEEDS(3b-3): `lookupKernelFlowMigrationStateFlags` (flags, found).
-    pub fn lookup_kernel_flow_migration_state_flags(m: Option<&Map>) -> Result<(u32, bool)> {
-        todo!("RIIR-NEEDS(3b-3): lookup_kernel_flow_migration_state_flags")
-    }
-
-    /// RIIR-NEEDS(3b-3): `countKernelFlowMapEntries`.
-    pub fn count_kernel_flow_map_entries(m: &Map) -> Result<i64> {
-        todo!("RIIR-NEEDS(3b-3): count_kernel_flow_map_entries")
-    }
-
-    /// RIIR-NEEDS(3b-3): `countKernelFlowMapEntriesV6`.
-    pub fn count_kernel_flow_map_entries_v6(m: &Map) -> Result<i64> {
-        todo!("RIIR-NEEDS(3b-3): count_kernel_flow_map_entries_v6")
-    }
-
-    /// RIIR-NEEDS(3b-3): `effectiveKernelAttachmentRuleSets`.
-    pub fn effective_kernel_attachment_rule_sets(prepared: &[PreparedKernelRule], stored: &KernelAttachmentRuleSets) -> KernelAttachmentRuleSets {
-        todo!("RIIR-NEEDS(3b-3): effective_kernel_attachment_rule_sets")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelAttachmentExpectationForPlan`.
-    pub fn kernel_attachment_expectation_for_plan(plan: &KernelAttachmentPlan<'_>) -> KernelAttachmentExpectation {
-        todo!("RIIR-NEEDS(3b-3): kernel_attachment_expectation_for_plan")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelAttachmentObservations`.
-    pub fn kernel_attachment_observations(
-        keys: &[KernelAttachmentKey],
-        attachments: &[KernelAttachment],
-    ) -> BTreeMap<KernelAttachmentKey, KernelAttachmentObservation> {
-        todo!("RIIR-NEEDS(3b-3): kernel_attachment_observations")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelAttachmentObservationMatchesExpectation`.
-    pub fn kernel_attachment_observation_matches_expectation(observed: &KernelAttachmentObservation, expected: &KernelAttachmentExpectation) -> bool {
-        todo!("RIIR-NEEDS(3b-3): kernel_attachment_observation_matches_expectation")
-    }
-
-    /// RIIR-NEEDS(3b-3): `kernelAttachmentsHealthyForRuleSets`.
-    pub fn kernel_attachments_healthy_for_rule_sets(
-        sets: &KernelAttachmentRuleSets,
-        attachments: &[KernelAttachment],
-        programs: &KernelAttachmentPrograms<'_>,
-    ) -> bool {
-        todo!("RIIR-NEEDS(3b-3): kernel_attachments_healthy_for_rule_sets")
-    }
-
-    impl TcRuntimeState {
-        /// RIIR-NEEDS(3b-3): `currentRuntimeMapCountsLocked`.
-        pub fn current_runtime_map_counts_locked(&mut self, now: &GoTime) -> KernelRuntimeMapCountSnapshot {
-            todo!("RIIR-NEEDS(3b-3): current_runtime_map_counts_locked")
-        }
-        /// RIIR-NEEDS(3b-3): `invalidateRuntimeMapCountCacheLocked`.
-        pub fn invalidate_runtime_map_count_cache_locked(&mut self) {
-            todo!("RIIR-NEEDS(3b-3): invalidate_runtime_map_count_cache_locked")
-        }
-    }
+    pub use crate::kernel_runtime_observability_linux::{KernelFlowPruneMetrics, KernelReconcileMetrics, KernelRuntimeObservabilityState};
+    pub use crate::kernel_runtime_stats_linux::{
+        copy_kernel_stats_map, delete_kernel_flow_session_v6_with_error, delete_kernel_flow_session_with_error, kernel_flow_maintenance_budget_for_capacity,
+        kernel_flow_value_from_xdp, kernel_stats_corrections_equal, merge_kernel_stats_corrections, prune_orphan_kernel_flow_front_banks,
+        prune_orphan_kernel_nat_banks, prune_stale_kernel_flows_map, prune_stale_kernel_flows_v6_in_collection,
+        reconcile_kernel_stats_correction_from_candidates, reconcile_kernel_stats_correction_from_runtime_maps,
+        snapshot_kernel_live_state_from_runtime_map_refs, snapshot_kernel_stats_from_map, sync_kernel_live_stats_corrections,
+        KernelFlowOrphanBankSnapshot, KernelFlowPruneState, KernelNATBankPruneResult, KernelNATPruneState, KernelStatsValueV4, StaleKernelFlow,
+        StaleKernelFlowV6,
+    };
+    pub use crate::kernel_runtime_view_linux::{
+        clone_kernel_runtime_map, count_kernel_flow_map_entries, count_kernel_flow_map_entries_v6, effective_kernel_attachment_rule_sets,
+        kernel_attachment_expectation_for_plan, kernel_attachment_observation_matches_expectation, kernel_attachment_observations,
+        kernel_attachments_healthy_for_rule_sets, kernel_runtime_flow_map_capacity, kernel_runtime_map_refs_from_collection,
+        lookup_kernel_flow_migration_state_flags, snapshot_collection_map, snapshot_kernel_runtime_maps, KernelAttachmentExpectation,
+        KernelAttachmentObservation, KernelRuntimeMapCountSnapshot, KernelRuntimeMapEngine, KernelRuntimeMapRefs, KernelRuntimeMapSnapshot,
+    };
 
     // ======== 3b-2: kernel helpers (ported; re-exported for the code above) ========
 
