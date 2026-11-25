@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/veer-ebpf",
     "sdk/native/rust/veer-plugin",
     "sdk/native/worker",
     "sdk/native/examples/echo",
