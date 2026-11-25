@@ -1,0 +1,9 @@
+[package]
+name = "veer-app"
+version = "0.0.1"
+description = "Port of internal/app"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

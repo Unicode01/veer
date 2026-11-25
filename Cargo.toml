@@ -1,7 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/veer",
+    "crates/veer-app",
     "crates/veer-ebpf",
+    "crates/veer-gocompat",
+    "crates/veer-managednet",
+    "crates/veer-model",
+    "crates/veer-netservice",
+    "crates/veer-store",
+    "crates/veer-sys",
+    "crates/veer-unixcrypt",
     "sdk/native/rust/veer-plugin",
     "sdk/native/worker",
     "sdk/native/examples/echo",
@@ -22,6 +31,14 @@ publish = false
 
 [workspace.dependencies]
 serde_json = "1"
+# Shared by the Rust rewrite of the daemon (crates/veer*); see docs/riir/CONVENTIONS.md.
+anyhow = "1"
+libc = "0.2"
+parking_lot = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
 
 [profile.release]
 opt-level = "s"

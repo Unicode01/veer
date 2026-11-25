@@ -1,0 +1,137 @@
+# Porting conventions for the Rust rewrite
+
+Every agent porting Go code to Rust follows these rules. The plan is
+docs/RIIR.md; the contracts are docs/riir/*.md.
+
+## 1. Source of truth
+
+- The Go code at tag `riir-go-baseline` (commit d136a63) is the
+  specification. Port behaviour, not intent: same order of operations, same
+  limits, same defaults, same error and log text. When the Go code looks
+  wrong, port it as it is and note it under "Go quirks kept" in your report.
+- Read the Go file in this checkout (branch `riir` has the same Go code) or
+  with `git show riir-go-baseline:path`.
+- Every Rust module starts with a doc comment naming the Go files it ports,
+  e.g. `//! Port of internal/app/egress_nat.go and egress_nat_linux.go.`
+- Keep names recognisable: Go `loadPluginCatalog` → Rust
+  `load_plugin_catalog`; Go type `KernelRuntimeView` keeps its name.
+- Check your work against the matching contract inventory in docs/riir/.
+
+## 2. Crates and ownership
+
+| Crate | Ports |
+|---|---|
+| `crates/veer` | `main.go` (binary `veer`) |
+| `crates/veer-app` | `internal/app` (and `kernel/source.go`) |
+| `crates/veer-model` | JSON-tagged data types of `internal/app` (generated) |
+| `crates/veer-gocompat` | Go standard-library behaviour; `internal/hostvalue` |
+| `crates/veer-store` | `internal/store`, `internal/app/db_*.go` |
+| `crates/veer-sys` | `internal/{netinfo,nlretry,netutil,ipcmd,ipcsec,socketio,procrun,tproxysetup,kernelcap,hotrestart}` (one module each) |
+| `crates/veer-unixcrypt` | `internal/unixcrypt` |
+| `crates/veer-netservice` | `internal/netservice` |
+| `crates/veer-managednet` | `internal/managednet` |
+| `crates/veer-ebpf` | the eBPF loader (cilium/ebpf as Veer uses it) |
+| `third_party/aya-obj` | vendored aya-obj 0.2.1 with small patches |
+
+Edit only the crate, modules or files you were assigned. If you need
+something another crate does not have yet, do not edit that crate: write the
+smallest private helper you need in your own code with a `// RIIR-NEEDS:`
+comment, and list it in your report so the coordinator can move it.
+Never edit the Go code, the eBPF C, the WebUI, the plugins or sdk/.
+
+## 3. Go behaviour that must be reproduced exactly
+
+Use `veer-gocompat` for these; do not hand-roll them in other crates.
+
+- **JSON** that leaves the process or is hashed (API responses, state
+  files, database JSON columns, fingerprints, digests) is produced with
+  `veer_gocompat::json` (Go `encoding/json` rules: struct field order, sorted
+  map keys, `<>&` and U+2028/2029 escaped, Go float formatting, `null` for a
+  nil slice/map, trailing newline only where Go used `json.Encoder`).
+  Decoding follows Go too (case-insensitive field match, last duplicate wins,
+  `null` leaves the default, unknown fields rejected only where Go used
+  `DisallowUnknownFields`). Do not call `serde_json::to_string` on such data
+  directly.
+- **Times**: Go `time.Time` JSON is RFC3339Nano; zero time handling follows
+  the Go field's tags (`omitzero` omits it, `omitempty` does not).
+  Durations print like Go `time.Duration.String()` where Go printed them.
+- **Logs**: use `veer_gocompat::log::printf!`-style helpers that write
+  `YYYY/MM/DD HH:MM:SS message` to stderr like Go's `log` package. Keep every
+  log message text identical — tests and scripts grep for them.
+- **Errors**: use `anyhow::Error`. Where Go wrote `fmt.Errorf("prefix: %w",
+  err)` use `.context("prefix")` / `anyhow!("prefix: {err:#}")` so that
+  `format!("{err:#}")` equals Go's `err.Error()`. Errors reaching users,
+  logs, plugins or HTTP bodies are always rendered with `{:#}`. Go sentinel
+  errors (`errors.Is`) become small error types checked through
+  `err.chain()`.
+- **Numbers and hashes**: Go `int` is `i64`, `uint` is `u64`. FNV-1a, fmix64,
+  sha256 prefixes and every deterministic ID follow the Go code bit for bit.
+
+## 4. Platform and build
+
+- Linux-only code is `#[cfg(target_os = "linux")]`, mirroring Go `_linux.go`
+  files; the `_other.go` stubs become `#[cfg(not(target_os = "linux"))]` so the
+  workspace builds and the portable unit tests run on the Windows host.
+- `unsafe` only in `veer-ebpf` and `veer-sys` (syscalls, netlink, ioctl), each
+  block with a `// SAFETY:` comment.
+- Concurrency: tokio (multi-thread) for I/O, timers and HTTP; blocking
+  syscalls and long map walks on `spawn_blocking` or dedicated threads.
+  Go `time.Ticker` → `tokio::time::interval` with
+  `MissedTickBehavior::Delay`. Go mutex-guarded fields → the data inside a
+  `std::sync::Mutex`/`RwLock` (or `parking_lot`). Keep lock ordering and the
+  points where Go released a lock around a slow call.
+- Dependencies: prefer pure Rust that cross-builds with cargo-zigbuild for
+  x86_64/aarch64 gnu (glibc 2.17) and musl. Already chosen: tokio, serde,
+  anyhow, thiserror, libc, rusqlite (bundled), rustls, hyper. Add others
+  only when they do real work, and say why in your report.
+
+Build and test (Git Bash):
+
+```sh
+source /d/DevTools/rustenv.sh
+export CARGO_TARGET_DIR=target/riir-<your-name>   # avoids waiting on other agents' builds
+cargo build -p <crate>
+cargo test -p <crate>                              # portable tests on Windows
+cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
+```
+
+## 5. Tests
+
+- Port the Go unit tests of the files you port; they are the specification.
+  Linux-only tests are `#[cfg(target_os = "linux")]`; tests that need root or
+  network namespaces are `#[ignore]` with a note, and you run them on the test
+  box.
+- When exact bytes matter (JSON, wire formats, hashes, DB rows), generate
+  fixtures with a small Go program or test run against `riir-go-baseline`
+  (in a scratch copy made with `git archive riir-go-baseline`; never add it to
+  the repo's Go code), commit the fixture under your crate's
+  `tests/fixtures/`, and compare byte for byte.
+
+## 6. Test box
+
+`ssh -i ~/.ssh/chainlocker_test_ed25519 root@<test-box>`. Before using it,
+read C:\Users\Administrator\.claude\projects\C--Users-Administrator-Desktop-Unicode-veer\memory\test-machine-limits.md.
+967 MB RAM and a small disk: stage in /dev/shm and delete it afterwards;
+hold `flock /root/.veer-fw.lock` around anything that attaches programs,
+creates namespaces, runs a daemon or builds big things; kill your own
+processes by PID; never touch /root/chainlocker-tests. Never touch the
+production PVE host (<pve-host>).
+
+## 7. Git
+
+Do not commit, push, switch branches, or create worktrees. The coordinator
+reviews and commits. Your report lists every file you created or changed.
+
+## 8. Block rule
+
+If something cannot be reproduced faithfully (a Go behaviour with no
+reasonable Rust equivalent, a contract the inventory got wrong, a library
+that cannot do what Go did), stop that item, explain it precisely (what,
+where, evidence, options) in your report, and carry on with the rest only if
+it does not depend on it.
+
+## 9. Report
+
+Final reply, at most 25 lines: what you ported (Go files → Rust modules),
+tests ported and their results (Windows and Linux), Go quirks kept,
+`RIIR-NEEDS` items, blockers, files touched.

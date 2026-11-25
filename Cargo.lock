@@ -264,6 +264,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "veer"
+version = "0.0.1"
+dependencies = [
+ "veer-app",
+]
+
+[[package]]
+name = "veer-app"
+version = "0.0.1"
+
+[[package]]
 name = "veer-ebpf"
 version = "0.0.1"
 dependencies = [
@@ -273,6 +284,22 @@ dependencies = [
  "object",
  "serde_json",
 ]
+
+[[package]]
+name = "veer-gocompat"
+version = "0.0.1"
+
+[[package]]
+name = "veer-managednet"
+version = "0.0.1"
+
+[[package]]
+name = "veer-model"
+version = "0.0.1"
+
+[[package]]
+name = "veer-netservice"
+version = "0.0.1"
 
 [[package]]
 name = "veer-plugin"
@@ -358,6 +385,18 @@ dependencies = [
  "serde_json",
  "veer-plugin",
 ]
+
+[[package]]
+name = "veer-store"
+version = "0.0.1"
+
+[[package]]
+name = "veer-sys"
+version = "0.0.1"
+
+[[package]]
+name = "veer-unixcrypt"
+version = "0.0.1"
 
 [[package]]
 name = "version_check"

@@ -1,0 +1,9 @@
+[package]
+name = "veer-netservice"
+version = "0.0.1"
+description = "Port of internal/netservice"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

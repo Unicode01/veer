@@ -1,0 +1,9 @@
+[package]
+name = "veer-model"
+version = "0.0.1"
+description = "JSON data types of internal/app (generated)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

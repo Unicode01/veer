@@ -44,19 +44,25 @@ Rust 版可以用 `#[repr(C)]` 和由头文件生成的类型对齐 eBPF 结构�
 
 ### 3.1 crate 划分
 
-全部放进现有的 Cargo workspace，位于 `crates/` 下：
+全部放进现有的 Cargo workspace，位于 `crates/` 下。
 
-| crate | 内容 | 对应的 Go 代码 |
-|---|---|---|
-| `veer-ebpf` | eBPF 对象加载、map 与程序的系统调用、pin、tcx/cls_bpf/XDP 挂载、map 替换、设置值折叠 | cilium/ebpf 的用法、`kernel_load_settings`、`kernel_runtime_hotrestart` 中与加载相关的部分 |
-| `veer-types` | 配置、API 模型、数据库行等共享类型；JSON 字段名与 Go 的 tag 一一对应 | `model.go`、`config*.go` 的类型定义 |
-| `veer-sys` | netlink（rtnetlink、genl）、ioctl、ethtool、procfs/sysfs 读取、网络命名空间 | `internal/netinfo`、`nlretry`、`ipcmd`、`netutil`，以及 vishvananda/netlink 的用法 |
-| `veer-store` | SQLite（与 modernc.org/sqlite 写出的文件兼容）、迁移、密钥文件 | `internal/store`、`db_*.go`、secrets |
-| `veer-dataplane` | 内核运行时：reconcile、维护、统计、NAT 端口池、出向 NAT、热重启、kfuncs 模块 | `kernel_runtime*`、`procmgr_kernel*`、`kernel_module*`、`egress_nat*`、`hot_restart*`、`internal/kernelcap` |
-| `veer-netsvc` | 用户态转发 worker、托管网络、DHCP/RA/IPv6、站点、范围转发 | `worker_*`、`shared_proxy*`、`managed_network*`、`ipv6_assignment*`、`internal/netservice`、`internal/managednet` |
-| `veer-plugin-host` | 插件目录、manifest、worker 协议（宿主侧）、宿主 API、资源与状态、插件数据面、托管进程、包与仓库、签名校验 | `plugin_*`、`kernel_plugin*`、`api_plugin*` |
-| `veer-api` | HTTP 服务、认证、TLS、WebUI 内嵌、各路由 | `api*.go`、`web_auth*`、`system_accounts.go`、`internal/unixcrypt` |
-| `veer`（可执行文件） | 命令行、daemon 组装（ProcessManager 的对应物）、启动与退出顺序 | `main.go`、`run.go`、`cli_*`、`procmgr*.go` |
+**按 Go 的包结构一一对应，不按子系统重新划分。** `internal/app` 是一个 12.7 万行、内部互相引用的大包，状态都挂在 ProcessManager 上。按子系统拆成多个 crate，就得先设计大量 Go 里不存在的跨 crate 接口，移植时也没法逐文件对照。所以：
+- `internal/app` 对应一个 crate `veer-app`，每个 Go 文件（或一组紧密相关的文件）对应一个 Rust 模块，模块开头注明移植自哪些 Go 文件；
+- `internal/` 下的其他小包对应各自的 crate，或合并成同一个 crate 的模块。
+
+| crate | 对应的 Go 代码 |
+|---|---|
+| `veer`（可执行文件） | `main.go` |
+| `veer-app` | `internal/app`（含 `kernel/source.go` 嵌入的模块源码） |
+| `veer-model` | `internal/app` 里所有带 JSON tag 的数据类型（配置、API 模型、状态文件）。由 `scripts/riir/typegen` 从 Go 源码生成，保证字段名、`omitempty`/`omitzero`、`,string` 这些标签逐个一致 |
+| `veer-gocompat` | Go 标准库行为的复刻：JSON 编解码、时间格式、`log` 包的输出格式、`fmt` 的数值格式、FNV/fmix 等哈希；还有 `internal/hostvalue` |
+| `veer-store` | `internal/store`，以及 `internal/app` 里的 `db_*.go` |
+| `veer-sys` | `internal/netinfo`、`nlretry`、`netutil`、`ipcmd`、`ipcsec`、`socketio`、`procrun`、`tproxysetup`、`kernelcap`、`hotrestart`，各成一个模块 |
+| `veer-unixcrypt` | `internal/unixcrypt` |
+| `veer-netservice` | `internal/netservice` |
+| `veer-managednet` | `internal/managednet` |
+| `veer-ebpf` | cilium/ebpf 在 Veer 里的用法：对象加载、map 与程序的系统调用、pin、挂载、map 替换、设置值折叠（第 1 阶段已验证） |
+| `third_party/aya-obj` | vendor 进来的 aya-obj 0.2.1，加上小范围修补 |
 
 插件 worker 和 keeper 保持原样，仍按现在的方式嵌入主程序。宿主与 worker 之间的协议类型先在 Rust 宿主里实现；等两边都稳定后，再抽成共用 crate。
 
@@ -134,22 +140,28 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 |---|---|---|
 | 0. 基线与方案 | 记录基线；盘点约定清单；写本文档 | 6 份清单齐全；本文档定稿 |
 | 1. eBPF 加载验证 | Rust 加载器加载 TC、TC-stats、XDP 对象，做折叠、tail call、挂载，并接管 Go 版 pin 的 map | 6.12、5.15.0-25、5.10 上所有程序都通过验证器，处理的指令数与 Go 版一致或有合理解释；tcx 和 cls_bpf 挂载后流量正常；能接管 Go 版留下的 map，条目完整 |
-| 2. 骨架与约定落地 | 建好 crate；共享类型；配置读取与校验；数据库打开和迁移；HTTP 骨架和只读 API；`version`/`help`；集成测试改成可以通过环境变量指定 daemon 二进制 | Rust 版能用现有安装的配置和数据库启动，只读 API 的输出与 Go 版逐字段一致；Go 的黑盒测试能指定外部二进制 |
-| 3. 并行重写 | 按子系统分给多个 agent，各在独立 worktree 里写，我负责协调和每日合并 | 每个子系统都有单元测试，且通过对应的黑盒集成测试 |
+| 2. 基础层 | 建好全部 crate 和移植规范（`docs/riir/CONVENTIONS.md`）；并行完成底层 crate：`veer-gocompat` 与类型生成器、`veer-model`、`veer-store`、`veer-sys`、`veer-unixcrypt`、`veer-netservice`、`veer-managednet`，以及生产版 `veer-ebpf`；集成测试改成都能指定外部二进制 | 底层 crate 的单元测试（从 Go 测试移植）全部通过；Go 生成的样本数据逐字节一致；Rust 能读写 Go 生成的数据库，Go 也能读写 Rust 写过的数据库 |
+| 3. 移植 `internal/app` | 按依赖层分批，每批由多个 agent 并行移植一组 Go 文件，我负责协调和合并 | 每组都有从 Go 移植来的单元测试并通过；最后一批完成后，Rust 版能用现有安装的配置和数据库启动 |
 | 4. 集成与内核矩阵 | 全量单元测试与集成测试；kernel-load-matrix；四目标构建；测试机和测试 VM 上的特权测试 | 现有 CI 的全部检查都改为针对 Rust 版并通过 |
 | 5. A/B 对照 | 同配置同流量下对比 Go 基线和 Rust 版：功能、性能、内存、热重启；Go→Rust→Go 升级和回滚演练；churn soak | 没有功能回退；第 5 节列出的指标不比 Go 版差 |
 | 6. 切换 | 合并、发版、部署到 PVE | 需要你确认后才做 |
 
-### 第 3 阶段的分工
+### 并行方式
 
-| 方向 | 范围 |
-|---|---|
-| A 数据面 | 内核运行时的 reconcile、维护、统计、NAT 端口池、出向 NAT、XDP 引擎 |
-| B 热重启与内核模块 | 状态交接、兼容性检查、布局复制、kfuncs 模块与 `veer kfuncs`、`veer hot-restart` |
-| C 网络服务 | 用户态转发 worker、托管网络、DHCP/RA/IPv6、站点与范围 |
-| D 插件宿主·供应链 | 包的暂存、应用、回滚、试用期，仓库，TUF/sigstore，密钥与信任，`veer plugin` |
-| E 插件宿主·运行时 | 插件目录、worker 协议、宿主 API、资源与状态、事件与定时器、插件数据面、托管进程 |
-| F API、认证、存储与命令行 | HTTP 路由、Web 认证、TLS、数据库、`veer tls`、daemon 组装 |
+- **组的大小**：每个 agent 一次只负责 3 千到 6 千行 Go。太大的话单个 agent 的上下文装不下，容易做一半就失控。
+- **工作目录**：agent 都在同一个 checkout 里，只改自己负责的 crate 或模块，各自用独立的 `CARGO_TARGET_DIR` 并行构建。agent 不提交，我审查后按组提交到本地 `riir`。
+- **测试机**：只有一台，所有特权测试都用 flock 排队。
+
+**第 3 阶段的分批**，按 `internal/app` 内部的依赖层：
+
+| 批次 | 内容 | 大致规模（Go 行数） |
+|---|---|---|
+| 3a 基础 | 配置、模型辅助、数据库访问、日志与启动阶段、通用工具 | 约 1 万 |
+| 3b 内核与网络底层 | 内核运行时的加载、reconcile、维护、统计、NAT、热重启、kfuncs 模块；网络服务；用户态 worker | 约 3.5 万 |
+| 3c 插件宿主 | manifest 与目录、worker 协议、宿主 API、资源与状态、事件与定时器、插件数据面、托管进程、包、仓库与签名校验 | 约 6.3 万 |
+| 3d 组装与对外接口 | ProcessManager、HTTP API 与认证、命令行、启动与退出顺序 | 约 2 万 |
+
+每批开始前，我把这批的 Go 文件列成表，分给 agent；批内的组互相调用时，先约定好接口签名再并行写。
 
 ## 5. 验证与 A/B 方法
 

@@ -1,0 +1,9 @@
+[package]
+name = "veer-gocompat"
+version = "0.0.1"
+description = "Go standard-library behaviour the rewrite must reproduce"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

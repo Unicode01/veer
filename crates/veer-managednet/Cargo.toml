@@ -1,0 +1,9 @@
+[package]
+name = "veer-managednet"
+version = "0.0.1"
+description = "Port of internal/managednet"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
