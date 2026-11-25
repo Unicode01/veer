@@ -10,14 +10,19 @@
 //!   `time.Local` rules.
 //! - [`log`]: the standard logger's line format (`log::printf!`).
 //! - [`fmt`]: strconv/fmt number and string formatting (`%v`, `%g`, `%q`).
+//! - [`strconv`]: ParseInt/ParseUint/ParseFloat/Atoi with Go's NumError texts.
+//! - [`strings`]: Go's rune-wise `ToLower` and `EqualFold`.
 //! - [`hash`]: FNV-1a and fmix64.
 //! - [`hostvalue`]: port of internal/hostvalue.
 
 pub mod base64;
 pub mod fmt;
 pub mod hash;
+pub mod hostvalue;
 pub mod json;
 pub mod log;
+pub mod strconv;
+pub mod strings;
 mod tables;
 pub mod time;
 pub mod unicode;

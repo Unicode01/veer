@@ -5,10 +5,12 @@
 // repository root), from this directory:
 //
 //	GOTOOLCHAIN=go1.26.11 go run . tables ../../../src/tables.rs
-//	GOTOOLCHAIN=go1.26.11 TZ=Asia/Shanghai go run . fixtures ..
+//	GOTOOLCHAIN=go1.26.11 go run . fixtures ..
 //
 // The fixtures are JSON-lines files; each line is one case with the Go
-// output (or error text) for a given input.
+// output (or error text) for a given input, byte strings base64-encoded.
+// Times use UTC, fixed zones and the tz_*.tzif zones copied from Go's
+// zoneinfo.zip, so the host's local zone does not matter.
 package main
 
 import (

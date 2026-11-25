@@ -134,14 +134,16 @@ pub trait Unmarshal {
         Self: Sized;
 
     /// Decodes a JSON string into a slice of this element type. `u8`
-    /// overrides it for base64 `[]byte`; others report a type error.
+    /// overrides it for base64 `[]byte`: `Some(true)` stored, `Some(false)`
+    /// failed (error saved, slice unchanged); `None` (the default) means
+    /// strings do not decode into this slice type.
     #[doc(hidden)]
-    fn unmarshal_slice_from_string(items: &mut Vec<Self>, d: &mut DecodeState<'_>, raw: &[u8]) -> Result<bool>
+    fn unmarshal_slice_from_string(items: &mut Vec<Self>, d: &mut DecodeState<'_>, raw: &[u8]) -> Result<Option<bool>>
     where
         Self: Sized,
     {
         let _ = (items, d, raw);
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -714,86 +716,34 @@ fn getu4(s: &[u8]) -> Option<u32> {
     Some(r)
 }
 
-/// Go `strconv.ParseInt(s, 10, 64)`.
+/// Go `strconv.ParseInt(s, 10, 64)`; `None` on error.
 pub fn parse_go_int(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match b[0] {
-        b'-' => (true, &b[1..]),
-        b'+' => (false, &b[1..]),
-        _ => (false, b),
-    };
-    let u = parse_digits(digits)?;
-    if neg {
-        if u > (i64::MAX as u64) + 1 {
-            return None;
-        }
-        Some((u as i64).wrapping_neg())
-    } else {
-        i64::try_from(u).ok()
-    }
+    crate::strconv::parse_int(s, 10, 64).ok()
 }
 
-/// Go `strconv.ParseUint(s, 10, 64)`.
+/// Go `strconv.ParseUint(s, 10, 64)`; `None` on error.
 pub fn parse_go_uint(s: &str) -> Option<u64> {
-    parse_digits(s.as_bytes())
+    crate::strconv::parse_uint(s, 10, 64).ok()
 }
 
-fn parse_digits(b: &[u8]) -> Option<u64> {
-    if b.is_empty() {
-        return None;
-    }
-    let mut n: u64 = 0;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add((c - b'0') as u64)?;
-    }
-    Some(n)
-}
-
-/// Go `strconv.ParseFloat(s, bits)` for decimal input: `None` on a syntax
-/// or range error. ("inf", "infinity", "nan" are accepted like Go; hex
-/// floats are not supported.)
+/// Go `strconv.ParseFloat(s, bits)`; `None` on a syntax or range error.
 pub fn parse_go_float(s: &str, bits: u32) -> Option<f64> {
-    if s.is_empty() || s.contains('_') {
-        return None;
-    }
-    let lower = s.trim_start_matches(['+', '-']).to_ascii_lowercase();
-    let special = lower == "inf" || lower == "infinity" || lower == "nan";
-    if !special {
-        // Rust also accepts these spellings; Go only accepts decimal
-        // digits, '.', exponents and one leading sign.
-        let body = s.strip_prefix(['+', '-']).unwrap_or(s);
-        if body.starts_with(['+', '-']) || !body.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')) {
-            return None;
-        }
-        if body.starts_with("0x") || body.starts_with("0X") {
-            return None;
-        }
-    }
-    if bits == 32 {
-        let f: f32 = s.parse().ok()?;
-        if f.is_infinite() && !special {
-            return None;
-        }
-        Some(f as f64)
-    } else {
-        let f: f64 = s.parse().ok()?;
-        if f.is_infinite() && !special {
-            return None;
-        }
-        Some(f)
-    }
+    crate::strconv::parse_float(s, bits).ok()
 }
 
 /// Go `json.Unmarshal`.
 pub fn unmarshal<T: Unmarshal + ?Sized>(data: &[u8], v: &mut T) -> Result<()> {
     check_valid(data, &mut Scanner::new())?;
     DecodeState::new(data, false, false).run(v)
+}
+
+/// `json.Unmarshal` with the Go type text of the target for error messages
+/// (a Rust `GoSlice<i64>` standing for a Go `[]int` reports "[]int").
+pub fn unmarshal_as<T: Unmarshal + ?Sized>(data: &[u8], v: &mut T, go_type: &'static str) -> Result<()> {
+    check_valid(data, &mut Scanner::new())?;
+    let mut d = DecodeState::new(data, false, false);
+    d.declared = Some(go_type);
+    d.run(v)
 }
 
 /// Go `json.Unmarshal` into a fresh value.
@@ -973,14 +923,19 @@ impl Unmarshal for u8 {
         Cow::Borrowed("uint8")
     }
 
-    fn unmarshal_slice_from_string(items: &mut Vec<Self>, d: &mut DecodeState<'_>, raw: &[u8]) -> Result<bool> {
+    fn unmarshal_slice_from_string(items: &mut Vec<Self>, d: &mut DecodeState<'_>, raw: &[u8]) -> Result<Option<bool>> {
         let s = unquote(raw).unwrap_or(Cow::Borrowed(""));
         let (out, res) = crate::base64::decode(s.as_bytes());
         match res {
-            Ok(()) => *items = out,
-            Err(err) => d.save_error(Error::Message(err.to_string())),
+            Ok(()) => {
+                *items = out;
+                Ok(Some(true))
+            }
+            Err(err) => {
+                d.save_error(Error::Message(err.to_string()));
+                Ok(Some(false))
+            }
         }
-        Ok(true)
     }
 }
 
@@ -1135,7 +1090,8 @@ pub(crate) fn strip_seq(declared: Option<&'static str>) -> Option<&'static str> 
 }
 
 /// Strips a declared map type ("map[K]V" -> "V").
-pub(crate) fn strip_map(declared: Option<&'static str>) -> Option<&'static str> {
+/// Splits a declared map type ("map[K]V" -> ("K", "V")).
+pub(crate) fn split_map(declared: Option<&'static str>) -> Option<(&'static str, &'static str)> {
     let t = declared?;
     let rest = t.strip_prefix("map[")?;
     let mut depth = 1;
@@ -1145,7 +1101,7 @@ pub(crate) fn strip_map(declared: Option<&'static str>) -> Option<&'static str> 
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&rest[i + 1..]);
+                    return Some((&rest[..i], &rest[i + 1..]));
                 }
             }
             _ => {}
@@ -1184,8 +1140,10 @@ pub(crate) fn unmarshal_slice<T: Unmarshal + Default>(
         }
         Kind::String => {
             let raw = d.raw_value();
-            if T::unmarshal_slice_from_string(items, d, raw)? {
-                return Ok(SliceOutcome::Set);
+            match T::unmarshal_slice_from_string(items, d, raw)? {
+                Some(true) => return Ok(SliceOutcome::Set),
+                Some(false) => return Ok(SliceOutcome::Unchanged),
+                None => {}
             }
             let t = d.type_name(type_name);
             d.save_type_error("string", t);
@@ -1256,11 +1214,14 @@ pub(crate) fn unmarshal_map_entries<K: MapKey, V: Unmarshal + Default>(
     d: &mut DecodeState<'_>,
     mut insert: impl FnMut(K, V),
 ) -> Result<()> {
-    let inner = strip_map(d.declared());
+    let (key_type, inner) = match split_map(d.declared()) {
+        Some((k, v)) => (Some(k), Some(v)),
+        None => (None, None),
+    };
     d.object_each(|d, key, key_off| {
         let mut elem = V::default();
         d.with_declared(inner, |d| elem.unmarshal_json(d))?;
-        if let Some(k) = K::key_from_str(&key, d, key_off + 1)? {
+        if let Some(k) = d.with_declared(key_type, |d| K::key_from_str(&key, d, key_off + 1))? {
             insert(k, elem);
         }
         Ok(())

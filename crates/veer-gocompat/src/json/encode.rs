@@ -581,7 +581,8 @@ macro_rules! int_key {
                 match crate::json::decode::$parse(key).and_then(|n| <$t>::try_from(n).ok()) {
                     Some(v) => Ok(Some(v)),
                     None => {
-                        d.save_type_error_at(format!("number {key}"), Cow::Borrowed($name), offset);
+                        let t = d.type_name(|| Cow::Borrowed($name));
+                        d.save_type_error_at(format!("number {key}"), t, offset);
                         Ok(None)
                     }
                 }

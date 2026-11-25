@@ -52,7 +52,65 @@ pub(crate) fn shortest_digits(abs: f64, bits: u32) -> Digits {
     } else {
         format!("{:e}", abs)
     };
-    parse_exp_form(&s)
+    let digits = parse_exp_form(&s);
+    round_tie_to_even(abs, bits, digits)
+}
+
+/// Rust's shortest formatting breaks an exact tie between two shortest
+/// candidates upwards; Go's (Ryu) picks the even one. When `abs` lies
+/// exactly halfway between the candidate and its lower neighbour (same
+/// digit count), switch to the even neighbour if it also round-trips.
+fn round_tie_to_even(abs: f64, bits: u32, digits: Digits) -> Digits {
+    let nd = digits.d.len();
+    if nd == 0 || (digits.d[nd - 1] - b'0') % 2 == 0 {
+        return digits;
+    }
+    // Cheap filter: rounded to nd+1 digits, a tie ends in 5.
+    let probe = if bits == 32 { format!("{:.*e}", nd, abs as f32) } else { format!("{:.*e}", nd, abs) };
+    if !probe.split_once('e').is_some_and(|(m, _)| m.ends_with('5')) {
+        return digits;
+    }
+    // Exact decimal expansion of abs (at most 767 significant digits).
+    let exact = if bits == 32 { format!("{:.800e}", abs as f32) } else { format!("{:.800e}", abs) };
+    let exact = parse_exp_form(&exact);
+    // Tie: exactly nd+1 significant digits ending in 5, one below the candidate.
+    if exact.d.len() != nd + 1 || exact.d[nd] != b'5' || exact.dp != digits.dp {
+        return digits;
+    }
+    let mut lower = exact.d[..nd].to_vec();
+    let mut upper = lower.clone();
+    // upper = lower + 1 in the last digit (with carry).
+    let mut i = nd;
+    loop {
+        if i == 0 {
+            return digits; // carry out of the top digit: not a plain tie
+        }
+        i -= 1;
+        if upper[i] == b'9' {
+            upper[i] = b'0';
+        } else {
+            upper[i] += 1;
+            break;
+        }
+    }
+    let even = if (lower[nd - 1] - b'0') % 2 == 0 { std::mem::take(&mut lower) } else { upper };
+    if even == digits.d {
+        return digits;
+    }
+    let text = format!("0.{}e{}", String::from_utf8_lossy(&even), digits.dp);
+    let round_trips = if bits == 32 {
+        text.parse::<f32>().map(|v| v == abs as f32).unwrap_or(false)
+    } else {
+        text.parse::<f64>().map(|v| v == abs).unwrap_or(false)
+    };
+    if !round_trips {
+        return digits;
+    }
+    let mut d = even;
+    while d.len() > 1 && *d.last().unwrap() == b'0' {
+        d.pop();
+    }
+    Digits { d, dp: digits.dp }
 }
 
 /// Digits of `abs` correctly rounded to `n` significant digits (n >= 1).

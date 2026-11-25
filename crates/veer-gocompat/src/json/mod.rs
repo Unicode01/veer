@@ -12,12 +12,22 @@
 //!   formatting, `[]byte` as base64, `null` for nil slices, maps, pointers
 //!   and interfaces, `RawMessage` validated and compacted.
 //! - [`unmarshal`] and [`Decoder`] decode with Go's rules (see
-//!   [`decode`](self::decode) module docs) and error texts.
+//!   [`decode`] module docs) and error texts.
 //!
 //! Types implement [`Marshal`] and [`Unmarshal`]. veer-model's generated
 //! types and [`go_json_struct!`](crate::go_json_struct) provide struct
 //! impls; nil-aware containers are [`GoSlice`] and [`GoMap`]; `interface{}`
-//! is [`GoValue`].
+//! is [`GoValue`]. Go type names in decode errors come from the field
+//! declarations (`as "int"` in the macro) or [`unmarshal_as`] at the top
+//! level; otherwise the Rust type's default (`i64` -> "int64") is used.
+//!
+//! Not reproduced (no daemon caller needs them): cycle detection, generic
+//! TextMarshaler map keys and values (implement [`MapKey`]/[`Marshal`] by
+//! hand for such a type), decoding into the spare capacity of an existing
+//! slice (Go reuses old elements beyond `len`; here they start zeroed),
+//! decoding through a non-nil pointer held in an `interface{}`, and
+//! SyntaxError/UnmarshalTypeError offsets beyond the scanner's (type error
+//! offsets are approximate; no message prints them).
 
 mod collections;
 pub mod decode;
@@ -31,7 +41,7 @@ mod value;
 
 pub use collections::{GoMap, GoSlice};
 pub use decode::{
-    from_slice, parse_go_float, parse_go_int, parse_go_uint, unmarshal, unquote, DecodeState, FieldDesc, Kind,
+    from_slice, parse_go_float, parse_go_int, parse_go_uint, unmarshal, unmarshal_as, unquote, DecodeState, FieldDesc, Kind,
     StructFields, Unmarshal,
 };
 pub use encode::{

@@ -20,7 +20,16 @@ use std::sync::Mutex;
 
 use crate::time::GoTime;
 
-static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
+type Sink = Box<dyn Write + Send>;
+
+/// The standard logger's writer; `None` is stderr.
+static OUTPUT: Mutex<Option<Sink>> = Mutex::new(None);
+
+/// Go `log.SetOutput`: sends the standard logger's lines to `w` (tests
+/// capture log text with it); `None` restores stderr. Process-wide, like Go.
+pub fn set_output(w: Option<Box<dyn Write + Send>>) {
+    *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = w;
+}
 
 /// Go `formatHeader` with LstdFlags: "2009/01/23 01:23:23 ".
 pub fn format_header(t: &GoTime) -> String {
@@ -42,9 +51,15 @@ pub fn format_line(t: &GoTime, msg: &str) -> Vec<u8> {
 /// Go's standard logger callers do.
 pub fn output(msg: &str) {
     let line = format_line(&GoTime::now().local(), msg);
-    let _guard = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(&line);
+    let mut out = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    match out.as_mut() {
+        Some(w) => {
+            let _ = w.write_all(&line);
+        }
+        None => {
+            let _ = std::io::stderr().lock().write_all(&line);
+        }
+    }
 }
 
 /// Writes the line and exits with status 1 (Go `log.Fatal*`).
@@ -109,6 +124,32 @@ pub use crate::__go_log_println as println;
 mod tests {
     use super::*;
     use crate::time::Location;
+
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn set_output_captures_lines() {
+        let buf = Shared::default();
+        set_output(Some(Box::new(buf.clone())));
+        crate::log::printf!("captured {}", 1);
+        set_output(None);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(text.ends_with(" captured 1
+"), "{text:?}");
+        assert_eq!(text.len(), "2009/01/23 01:23:23 captured 1
+".len());
+    }
 
     #[test]
     fn header_and_newline() {

@@ -121,6 +121,11 @@ cargo test -p <crate>                              # portable tests on Windows
 cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
 ```
 
+- Tooling gotcha: the file-writing tools turn a single-backslash `\uXXXX`
+  escape into the literal character. Write `\\u` in the source you hand
+  them, or build the escape another way (the gocompat fixture generator
+  uses a `u()` helper).
+
 ## 5. Tests
 
 - Port the Go unit tests of the files you port; they are the specification.

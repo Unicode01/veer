@@ -722,7 +722,7 @@ fn tzset(s: &str, _last_tx_sec: i64, sec: i64) -> Option<(String, i32, bool)> {
 pub enum Location {
     /// `time.UTC`.
     Utc,
-    /// `time.Local` (resolved through [`local_zone`]).
+    /// `time.Local` (TZ or /etc/localtime, see [`set_local_zone`]).
     Local,
     /// `time.FixedZone(name, offset)`.
     Fixed { name: Arc<str>, offset: i32 },
@@ -1898,7 +1898,14 @@ impl Unmarshal for GoTime {
             Some(t) => *self = t,
             None => {
                 let s = crate::unicode::lossy_string(inner);
-                *self = parse_layout(RFC3339, &s).map_err(|e| JsonError::Message(e.to_string()))?;
+                match parse_layout(RFC3339, &s) {
+                    Ok(t) => *self = t,
+                    Err(e) => {
+                        // Go assigns the zero Time along with the error.
+                        *self = GoTime::default();
+                        return Err(JsonError::Message(e.to_string()));
+                    }
+                }
             }
         }
         Ok(())
