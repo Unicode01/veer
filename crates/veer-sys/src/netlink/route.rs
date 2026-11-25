@@ -71,8 +71,8 @@ pub const SCOPE_LINK: u8 = 253;
 pub const SCOPE_HOST: u8 = 254;
 pub const SCOPE_NOWHERE: u8 = 255;
 
-pub const FLAG_ONLINK: i32 = 0x1;
-pub const FLAG_PERVASIVE: i32 = 0x4;
+pub const FLAG_ONLINK: i32 = 0x4;
+pub const FLAG_PERVASIVE: i32 = 0x8;
 
 // Route list filter mask bits (RT_FILTER_*).
 pub const RT_FILTER_PROTOCOL: u64 = 1 << 0;

@@ -1,0 +1,237 @@
+// Copy to internal/netutil/zz_riir_netutil_fixture_test.go in a scratch
+// checkout of riir-go-baseline (netutil is portable Go, so any OS works):
+//   RIIR_NETUTIL_CASES=cases.json RIIR_NETUTIL_RESULTS=results.jsonl \
+//     go test -run '^TestRIIRNetutilFixtures$' ./internal/netutil
+// The output is crates/veer-sys/tests/fixtures/netutil/results.jsonl. Every
+// line is {"kind","in","out"} with out a map of string results; the Rust test
+// computes the same map with goip/netutil and compares key by key.
+
+package netutil
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type riirNetutilCases struct {
+	Addrs   []string    `json:"addrs"`
+	Triples [][3]string `json:"prefix_triples"`
+	Sources []struct {
+		Iface  string   `json:"iface"`
+		Family string   `json:"family"`
+		Addrs  []string `json:"addrs"`
+	} `json:"source_sets"`
+	NAT     [][2]int `json:"nat"`
+	Windows [][4]int `json:"windows"`
+}
+
+type riirNetutilResult struct {
+	Kind string            `json:"kind"`
+	In   string            `json:"in"`
+	Out  map[string]string `json:"out"`
+}
+
+func riirErr(err error) string {
+	return "ERR " + err.Error()
+}
+
+// riirIP prints an IP with its byte length, which tells Go's 4- and 16-byte
+// forms apart.
+func riirIP(ip net.IP) string {
+	if ip == nil {
+		return "<nil>"
+	}
+	return ip.String() + "/len" + strconv.Itoa(len(ip))
+}
+
+func riirIPs(ips []net.IP) string {
+	if ips == nil {
+		return "nil"
+	}
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, riirIP(ip))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func riirNet(n *net.IPNet) string {
+	if n == nil {
+		return "nil"
+	}
+	ones, bits := n.Mask.Size()
+	return fmt.Sprintf("%s ones=%d bits=%d", n.String(), ones, bits)
+}
+
+func riirCIDRNet(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		return nil
+	}
+	return n
+}
+
+func riirAddrOut(s string) map[string]string {
+	out := map[string]string{}
+	ip := net.ParseIP(s)
+	out["parse_ip"] = ip.String()
+	if a, err := netip.ParseAddr(s); err != nil {
+		out["parse_addr"] = riirErr(err)
+	} else {
+		out["parse_addr"] = a.String()
+	}
+	if cip, cnet, err := net.ParseCIDR(s); err != nil {
+		out["parse_cidr"] = riirErr(err)
+	} else {
+		out["parse_cidr"] = cip.String() + " " + riirNet(cnet)
+	}
+	if v, err := NormalizeIPLiteral(s); err != nil {
+		out["normalize_ip_literal"] = riirErr(err)
+	} else {
+		out["normalize_ip_literal"] = v
+	}
+	if a, ok := ParseIPLiteralAddr(s); ok {
+		out["parse_ip_literal_addr"] = a.String()
+	} else {
+		out["parse_ip_literal_addr"] = "false"
+	}
+	out["canonical_ip_literal"] = CanonicalIPLiteral(ParseIPLiteral(s))
+	out["ip_literal_family"] = IPLiteralFamily(s)
+	out["ip_literal_is_wildcard"] = strconv.FormatBool(IPLiteralIsWildcard(s))
+	pair := AnalyzeIPLiteralPair(s, "10.0.0.1")
+	out["pair_v4"] = fmt.Sprintf("%s|%s|%t|%t|%t", pair.FirstFamily, pair.SecondFamily, pair.MixedFamily(), pair.UsesIPv6(), IPLiteralPairIsPureIPv4(s, "10.0.0.1"))
+	pair = AnalyzeIPLiteralPair("2001:db8::1", s)
+	out["pair_v6"] = fmt.Sprintf("%s|%s|%t|%t|%t", pair.FirstFamily, pair.SecondFamily, pair.MixedFamily(), pair.UsesIPv6(), IPLiteralPairIsPureIPv4("2001:db8::1", s))
+	out["is_visible_interface_ip"] = strconv.FormatBool(IsVisibleInterfaceIP(ip))
+	out["tcp_listen_network_for_ip"] = TCPListenNetworkForIP(s)
+	out["tcp_listen_network_for_addr"] = TCPListenNetworkForAddr(s)
+	out["udp_listen_network_for_ip"] = UDPListenNetworkForIP(s)
+	out["udp_network_for_ip"] = UDPNetworkForIP(ip)
+	out["ipv4_bytes_to_uint32"] = strconv.FormatUint(uint64(IPv4BytesToUint32(ip)), 10)
+	if host, port, err := net.SplitHostPort(s); err != nil {
+		out["split_host_port"] = riirErr(err)
+	} else {
+		out["split_host_port"] = host + "|" + port
+	}
+	if v, n, err := NormalizeIPv6Prefix(s); err != nil {
+		out["normalize_ipv6_prefix"] = riirErr(err)
+	} else {
+		out["normalize_ipv6_prefix"] = v + " " + riirNet(n)
+	}
+	for _, family := range []string{FamilyIPv4, FamilyIPv6} {
+		out["normalize_kernel_family_ip_"+family] = riirIP(NormalizeKernelFamilyIP(ip, family))
+		if kip, err := ParseKernelExplicitIP(s, family); err != nil {
+			out["parse_kernel_explicit_ip_"+family] = riirErr(err)
+		} else {
+			out["parse_kernel_explicit_ip_"+family] = riirIP(kip)
+		}
+		if kip, wild, err := ParseKernelInboundIP(s, family); err != nil {
+			out["parse_kernel_inbound_ip_"+family] = riirErr(err)
+		} else {
+			out["parse_kernel_inbound_ip_"+family] = riirIP(kip) + " " + strconv.FormatBool(wild)
+		}
+	}
+	if ip != nil {
+		bits := make([]string, 0, 6)
+		for _, pos := range []int{-1, 0, 7, 63, 64, 127, 128} {
+			bits = append(bits, strconv.FormatBool(IPv6BitIsSet(ip, pos)))
+		}
+		out["ipv6_bit_is_set"] = strings.Join(bits, ",")
+		ip16 := append(net.IP(nil), ip.To16()...)
+		SetIPv6Bit(ip16, 0, true)
+		SetIPv6Bit(ip16, 127, false)
+		SetIPv6Bit(ip16, 128, true)
+		out["set_ipv6_bit"] = riirIP(ip16)
+	}
+	return out
+}
+
+func riirTripleOut(t [3]string) map[string]string {
+	a, b, c := riirCIDRNet(t[0]), riirCIDRNet(t[1]), riirCIDRNet(t[2])
+	out := map[string]string{
+		"contains_ab": strconv.FormatBool(IPv6PrefixContains(a, b)),
+		"contains_ba": strconv.FormatBool(IPv6PrefixContains(b, a)),
+		"overlap_ac":  strconv.FormatBool(IPv6PrefixesOverlap(a, c)),
+		"clone_a":     riirNet(CloneIPNet(a)),
+	}
+	if n, err := RebaseIPv6PrefixWithinParent(a, b, c); err != nil {
+		out["rebase"] = riirErr(err)
+	} else {
+		out["rebase"] = riirNet(n)
+	}
+	return out
+}
+
+func TestRIIRNetutilFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_NETUTIL_CASES")
+	if casesPath == "" {
+		t.Skip("set RIIR_NETUTIL_CASES and RIIR_NETUTIL_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases riirNetutilCases
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	emit := func(kind, in string, out map[string]string) {
+		line, err := json.Marshal(riirNetutilResult{Kind: kind, In: in, Out: out})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	for _, s := range cases.Addrs {
+		emit("addr", s, riirAddrOut(s))
+	}
+	for _, tr := range cases.Triples {
+		emit("triple", strings.Join(tr[:], " "), riirTripleOut(tr))
+	}
+	for _, src := range cases.Sources {
+		ips := make([]net.IP, 0, len(src.Addrs))
+		for _, s := range src.Addrs {
+			ips = append(ips, net.ParseIP(s))
+		}
+		usable, linkLocal := SplitKernelUsableSourceIPs(ips, src.Family)
+		out := map[string]string{
+			"usable":     riirIPs(usable),
+			"link_local": riirIPs(linkLocal),
+			"label":      KernelFamilyLabel(src.Family),
+			"zero":       riirIP(ZeroKernelFamilyIP(src.Family)),
+		}
+		if ip, err := SelectKernelAutoSourceIP(src.Iface, src.Family, usable, linkLocal); err != nil {
+			out["select"] = riirErr(err)
+		} else {
+			out["select"] = riirIP(ip)
+		}
+		emit("sources", src.Iface+" "+src.Family+" "+strings.Join(src.Addrs, ","), out)
+	}
+	for _, p := range cases.NAT {
+		out := map[string]string{}
+		if lo, hi, err := NormalizeKernelNATPortRange(p[0], p[1]); err != nil {
+			out["normalize"] = riirErr(err)
+		} else {
+			out["normalize"] = fmt.Sprintf("%d %d", lo, hi)
+		}
+		lo, hi := EffectiveKernelNATPortRange(p[0], p[1])
+		out["effective"] = fmt.Sprintf("%d %d", lo, hi)
+		emit("nat", fmt.Sprintf("%d %d", p[0], p[1]), out)
+	}
+	for _, w := range cases.Windows {
+		lo, hi, shared := KernelNATPortWindow(w[0], w[1], w[2], w[3])
+		emit("window", fmt.Sprintf("%d %d %d %d", w[0], w[1], w[2], w[3]), map[string]string{"window": fmt.Sprintf("%d %d %t", lo, hi, shared)})
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_NETUTIL_RESULTS"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

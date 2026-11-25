@@ -86,17 +86,7 @@ impl fmt::Display for Errno {
 
 impl std::error::Error for Errno {}
 
-/// Go `netlink.ErrDumpInterrupted`: NLM_F_DUMP_INTR was set in a reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DumpInterrupted;
-
-impl fmt::Display for DumpInterrupted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("results may be incomplete or inconsistent")
-    }
-}
-
-impl std::error::Error for DumpInterrupted {}
+pub use crate::nlretry::{is_dump_interrupted, DumpInterrupted};
 
 /// Go `netlink.LinkNotFoundError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,11 +111,6 @@ pub fn errno_is(err: &anyhow::Error, code: i32) -> bool {
 /// The errno in `err`'s chain, if any.
 pub fn errno_of(err: &anyhow::Error) -> Option<i32> {
     err.chain().find_map(|e| e.downcast_ref::<Errno>().map(|errno| errno.0))
-}
-
-/// Go `errors.Is(err, netlink.ErrDumpInterrupted)`.
-pub fn is_dump_interrupted(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.downcast_ref::<DumpInterrupted>().is_some())
 }
 
 /// Go `errors.As(err, &netlink.LinkNotFoundError{})`.

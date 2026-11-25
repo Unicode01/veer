@@ -171,6 +171,7 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 - Go 版的黑盒集成测试会启动真实 daemon，通过 API 和网络命名空间来驱动它。同一套测试分别对 Go 基线和 Rust 版各跑一遍。
   - 大部分测试已经能指定外部二进制：`buildDataplanePerfBinary` 读取 `FORWARD_PERF_BINARY`，出向 NAT、IPv6 分配、规则变更、NAT peer、热重启检查等 32 处都经过它。
   - 插件集成测试有的用 `os.Executable()` 或自己构建二进制，第 2 阶段逐个改成同样能指定外部二进制。
+- 审计结论（2026-11-25）：`internal/app` 的 321 个测试文件里，只有 17 个文件（65 个测试）通过 `buildDataplanePerfBinary` 启动外部 daemon，可以直接拿来跑 Rust 版。其余测试（包括 105 个插件集成测试）在测试进程里直接调用 `ProcessManager` 和 `store`，只能测 Go 实现，无法指向 Rust 二进制。这部分的覆盖靠两条路补：各组移植 `_test.go` 成 Rust 测试；再为插件宿主补一组只走 API 和插件协议的黑盒测试（PPPoE 黑盒、防火墙共存、原生 echo 延迟已经是黑盒）。
 - 用同一份配置和数据库启动两个版本，把所有只读 API 的输出规范化后逐字段比较。
 - WebUI 的 Playwright 测试也对 Rust 版跑一遍。
 

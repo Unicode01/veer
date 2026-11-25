@@ -1,0 +1,138 @@
+// Copy to internal/kernelcap/zz_riir_kernelcap_fixture_test.go in a scratch
+// checkout of riir-go-baseline, cross-build and run on Linux
+// (DesiredMapCapacitiesWithOccupancy is in a linux-only file):
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o kernelcap.test ./internal/kernelcap
+//   RIIR_KERNELCAP_RESULTS=results.jsonl ./kernelcap.test -test.run '^TestRIIRKernelcapFixtures$'
+// The output is crates/veer-sys/tests/fixtures/kernelcap/results.jsonl: one
+// line per call, {"fn","in","out"}; the inputs are generated here, so there
+// is no cases file. Bases passed to AdaptiveMapLimit are positive: Go loops
+// forever on a base <= 0 (no caller passes one).
+
+package kernelcap
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"testing"
+)
+
+type riirKernelcapLine struct {
+	Fn  string  `json:"fn"`
+	In  []int64 `json:"in"`
+	Out string  `json:"out"`
+}
+
+func TestRIIRKernelcapFixtures(t *testing.T) {
+	path := os.Getenv("RIIR_KERNELCAP_RESULTS")
+	if path == "" {
+		t.Skip("set RIIR_KERNELCAP_RESULTS")
+	}
+	var buf bytes.Buffer
+	emit := func(fn string, out string, in ...int64) {
+		line, err := json.Marshal(riirKernelcapLine{Fn: fn, In: in, Out: out})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	b := func(v bool) int64 {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	values := []int64{-5, 0, 1, 2, 100, 16383, 16384, 16385, 65535, 65536, 131072, 196607, 262144, 262145, 524288, 786432, 1048575, 1048576, 1048577, 4194304, 1 << 31, 1 << 40}
+	bases := []int64{1, 3, 16384, 65536, 262144, 1048576}
+	maxes := []int64{-1, 0, 1, 16384, 65536, 262144, 1048576}
+	mems := []uint64{0, 1, 1023, 1024, 10*1024 - 1, 10 * 1024, 1 << 30, 2<<30 - 1, 2 << 30, 4 << 30, 8<<30 - 1, 8 << 30, 64 << 30, 1 << 50, math.MaxUint64}
+	profiles := []AdaptiveMapProfile{
+		{}, {FlowsBaseLimit: 65536, NATBaseLimit: 65536, EgressNATAutoFloor: 65536},
+		{FlowsBaseLimit: 131072, NATBaseLimit: 131072, EgressNATAutoFloor: 131072},
+		{FlowsBaseLimit: 262144, NATBaseLimit: 262144, EgressNATAutoFloor: 262144},
+		{FlowsBaseLimit: 100, NATBaseLimit: 200, EgressNATAutoFloor: 300},
+		{FlowsBaseLimit: 500000, NATBaseLimit: -1, EgressNATAutoFloor: 1},
+		{TotalMemoryBytes: 4 << 30}, {TotalMemoryBytes: 1 << 30, FlowsBaseLimit: 1 << 20},
+	}
+	profileIn := func(p AdaptiveMapProfile) []int64 {
+		return []int64{int64(p.TotalMemoryBytes), int64(p.FlowsBaseLimit), int64(p.NATBaseLimit), int64(p.EgressNATAutoFloor)}
+	}
+	for _, mem := range mems {
+		p := AdaptiveMapProfileForTotalMemory(mem)
+		emit("profile_for_total_memory", fmt.Sprintf("%d %d %d %d", p.TotalMemoryBytes, p.FlowsBaseLimit, p.NATBaseLimit, p.EgressNATAutoFloor), int64(mem))
+		emit("format_total_memory", FormatAdaptiveMapTotalMemory(mem), int64(mem))
+		emit("profile_log_fields", AdaptiveMapProfileLogFields(p), int64(mem))
+		profiles = append(profiles, p)
+	}
+	for _, p := range profiles {
+		emit("profile_name", AdaptiveMapProfileName(p), profileIn(p)...)
+	}
+	for _, v := range values {
+		emit("normalize_rules", fmt.Sprint(NormalizeRulesMapLimit(int(v))), v)
+		emit("normalize_flows", fmt.Sprint(NormalizeFlowsMapLimit(int(v))), v)
+		emit("normalize_nat", fmt.Sprint(NormalizeNATMapLimit(int(v))), v)
+		emit("rules_mode", RulesMapCapacityMode(int(v)), v)
+		emit("flows_mode", FlowsMapCapacityMode(int(v)), v)
+		emit("nat_mode", NATMapCapacityMode(int(v)), v)
+		for _, r := range values {
+			emit("effective_rules", fmt.Sprint(EffectiveRulesMapLimit(int(v), int(r))), v, r)
+			emit("rules_reason", RulesCapacityReason(int(v), int(r)), v, r)
+			for pi, p := range profiles[:8] {
+				emit("effective_flows", fmt.Sprint(EffectiveFlowsMapLimit(int(v), int(r), p)), append([]int64{v, r, int64(pi)}, profileIn(p)...)...)
+				emit("effective_nat", fmt.Sprint(EffectiveNATMapLimit(int(v), int(r), p)), append([]int64{v, r, int64(pi)}, profileIn(p)...)...)
+			}
+		}
+		for _, base := range bases {
+			for _, max := range maxes {
+				emit("adaptive_limit", fmt.Sprint(AdaptiveMapLimit(int(v), int(base), int(max))), v, base, max)
+				emit("adaptive_limit_live", fmt.Sprint(AdaptiveMapLimitForLiveEntries(int(v), int(base), int(max))), v, base, max)
+			}
+		}
+		for _, pct := range []int64{-1, 0, 1, 50, 75, 100, 150} {
+			for _, max := range maxes {
+				emit("requested_for_usage", fmt.Sprint(RequestedEntriesForTargetUsage(int(v), int(pct), int(max))), v, pct, max)
+			}
+		}
+		for _, factor := range []int64{-1, 0, 1, 4, 1000} {
+			for _, max := range maxes[1:] {
+				emit("scale_requested", fmt.Sprint(ScaleRequestedEntries(int(v), int(factor), int(max))), v, factor, max)
+			}
+		}
+	}
+	for _, f := range []int64{-1, 0, 100000} {
+		for _, n := range []int64{-1, 0, 100000} {
+			for _, enabled := range []bool{false, true} {
+				for _, p := range profiles[:8] {
+					ff, nn := EgressNATAutoMapFloors(int(f), int(n), enabled, p)
+					emit("egress_nat_floors", fmt.Sprintf("%d %d", ff, nn), append([]int64{f, n, b(enabled)}, profileIn(p)...)...)
+				}
+			}
+		}
+	}
+	two := []int64{0, 100000}
+	for _, rules := range two {
+		for _, flows := range two {
+			for _, nat := range two {
+				for _, req := range []int64{0, 300000} {
+					for _, fc := range []int64{0, 900000} {
+						for _, nc := range []int64{0, 900000} {
+							for mask := 0; mask < 8; mask++ {
+								for _, p := range []AdaptiveMapProfile{{}, AdaptiveMapProfileForTotalMemory(1 << 30), AdaptiveMapProfileForTotalMemory(4 << 30)} {
+									c := DesiredMapCapacitiesWithOccupancy(int(rules), int(flows), int(nat), int(req), CountSnapshot{FlowsEntries: int(fc), NATEntries: int(nc)}, mask&1 != 0, mask&2 != 0, mask&4 != 0, p)
+									emit("desired", fmt.Sprintf("%d %d %d", c.Rules, c.Flows, c.NATPorts),
+										append([]int64{rules, flows, nat, req, fc, nc, b(mask&1 != 0), b(mask&2 != 0), b(mask&4 != 0)}, profileIn(p)...)...)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

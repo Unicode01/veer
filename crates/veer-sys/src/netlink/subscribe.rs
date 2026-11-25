@@ -132,7 +132,7 @@ fn open_subscription(groups: &[u32], options: &SubscribeOptions<'_>) -> Result<N
 }
 
 fn spawn_reader<T: Send + 'static>(
-    s: NetlinkSocket,
+    s: Arc<NetlinkSocket>,
     tx: mpsc::Sender<T>,
     error_callback: Option<Box<dyn Fn(anyhow::Error) + Send + Sync>>,
     receive_timeout: Option<Duration>,
@@ -170,7 +170,7 @@ fn spawn_reader<T: Send + 'static>(
                     match handler(m, &mut cb) {
                         Step::Skip => {}
                         Step::Deliver(update) => {
-                            if tx.blocking_send(update).is_err() {
+                            if !send_or_stop(&tx, update, stop_fd.as_raw_fd()) {
                                 return;
                             }
                         }
@@ -181,6 +181,56 @@ fn spawn_reader<T: Send + 'static>(
         })
         .map_err(|e| anyhow!("start netlink {name} reader: {e}"))?;
     Ok(Subscription { stop, thread: Some(thread) })
+}
+
+/// Sends `update`, waiting while the channel is full. False when the
+/// receiver is gone or the subscription is stopped while waiting: a plain
+/// `blocking_send` would keep the reader on a full channel nobody drains,
+/// and `Subscription`'s drop, which joins the reader, would then hang (Go
+/// only leaked the goroutine there).
+fn send_or_stop<T>(tx: &mpsc::Sender<T>, mut update: T, stop: RawFd) -> bool {
+    loop {
+        match tx.try_send(update) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(back)) => {
+                update = back;
+                let mut fds = [libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 }];
+                // SAFETY: fds is a valid array of one pollfd.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, 10) };
+                if rc > 0 && fds[0].revents != 0 {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_channel_does_not_keep_a_stopped_reader() {
+        let (tx, mut rx) = mpsc::channel::<u32>(1);
+        tx.try_send(1).unwrap();
+        let stop = Arc::new(new_eventfd().unwrap());
+        let stop_fd = stop.clone();
+        let reader = std::thread::spawn(move || send_or_stop(&tx, 2, stop_fd.as_raw_fd()));
+        std::thread::sleep(Duration::from_millis(50));
+        let one: u64 = 1;
+        // SAFETY: writing 8 bytes to an eventfd.
+        unsafe { libc::write(stop.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
+        assert!(!reader.join().unwrap(), "stopped while the channel was full");
+        assert_eq!(rx.try_recv().unwrap(), 1);
+
+        let (tx, mut rx) = mpsc::channel::<u32>(1);
+        let stop = new_eventfd().unwrap();
+        assert!(send_or_stop(&tx, 3, stop.as_raw_fd()));
+        assert_eq!(rx.try_recv().unwrap(), 3);
+        drop(rx);
+        assert!(!send_or_stop(&tx, 4, stop.as_raw_fd()), "receiver gone");
+    }
 }
 
 /// Go's handling of DONE/ERROR messages in the link, address and route
@@ -223,7 +273,7 @@ pub fn link_subscribe_with_options(tx: mpsc::Sender<LinkUpdate>, options: Subscr
             }
         }
     });
-    spawn_reader(s, tx, options.error_callback, options.receive_timeout, handler, "link")
+    spawn_reader(Arc::new(s), tx, options.error_callback, options.receive_timeout, handler, "link")
 }
 
 /// Go `netlink.AddrSubscribeWithOptions(ch, done, options)`.
@@ -263,7 +313,7 @@ pub fn addr_subscribe_with_options(tx: mpsc::Sender<AddrUpdate>, options: Subscr
             }
         }
     });
-    spawn_reader(s, tx, options.error_callback, options.receive_timeout, handler, "addr")
+    spawn_reader(Arc::new(s), tx, options.error_callback, options.receive_timeout, handler, "addr")
 }
 
 /// Go `netlink.RouteSubscribeWithOptions(ch, done, options)`.
@@ -293,7 +343,7 @@ pub fn route_subscribe_with_options(tx: mpsc::Sender<RouteUpdate>, options: Subs
             }
         }
     });
-    spawn_reader(s, tx, options.error_callback, options.receive_timeout, handler, "route")
+    spawn_reader(Arc::new(s), tx, options.error_callback, options.receive_timeout, handler, "route")
 }
 
 /// Go `netlink.NeighSubscribeWithOptions(ch, done, options)`: neighbours of
@@ -341,22 +391,7 @@ pub fn neigh_subscribe_with_options(tx: mpsc::Sender<NeighUpdate>, options: Subs
             }
         }
     });
-    let s = Arc::try_unwrap(s).map_err(|_| anyhow!("neighbour subscription socket still shared"));
-    // The handler keeps a clone for the bridge dump; read through a dup.
-    let s = match s {
-        Ok(s) => s,
-        Err(_) => {
-            let dup = dup_socket(&sender)?;
-            dup
-        }
-    };
     spawn_reader(s, tx, options.error_callback, options.receive_timeout, handler, "neigh")
-}
-
-/// A second `NetlinkSocket` on the same open socket (dup), for the
-/// neighbour reader that both reads and sends.
-fn dup_socket(s: &NetlinkSocket) -> Result<NetlinkSocket> {
-    NetlinkSocket::from_dup(s)
 }
 
 /// A raw multicast socket of internal/app/procmgr_plugin_netevents_linux.go

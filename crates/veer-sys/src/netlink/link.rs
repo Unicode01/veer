@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use anyhow::{anyhow, Result};
 
-use super::nl::{self, IfInfomsg, NetlinkRequest, RequestData, RtAttr};
+use super::nl::{self, IfInfomsg, NetlinkRequest, RtAttr};
 use crate::goip;
 
 // net.Flags bits.
@@ -607,10 +607,10 @@ pub(crate) fn libc_einval() -> i32 {
     22
 }
 
-/// Go `LinkDeserialize(hdr, m)`. `hdr_type_and_bridge` stands for the header
-/// check Go makes before reading IFLA_PROTINFO, which Veer never reads, so it
-/// is not taken. `sysfs` reads /sys/class/net/<name>/<prop> for the tuntap
-/// fallback (`None` on hosts without sysfs).
+/// Go `LinkDeserialize(hdr, m)`, without the bridge port info
+/// (IFLA_PROTINFO), VF list and bond/VRF slave data, which Veer never reads.
+/// `sysfs` reads /sys/class/net/<name>/<prop> for the tuntap fallback
+/// (`None` on hosts without sysfs).
 pub fn link_deserialize(m: &[u8], sysfs: &dyn Fn(&str, &str) -> Option<i64>) -> Result<Link> {
     let msg = IfInfomsg::deserialize(m);
     let attrs = nl::parse_route_attr(m.get(nl::SIZEOF_IFINFOMSG..).unwrap_or(&[])).map_err(|_| parse_err())?;
@@ -1191,4 +1191,3 @@ pub fn link_del_request(index: i32) -> NetlinkRequest {
     link_set_request(nl::RTM_DELLINK, index, 0, 0, None)
 }
 
-pub(crate) fn _unused(_: RequestData) {}
