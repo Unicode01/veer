@@ -25,3 +25,4 @@ kernel/veer_kfuncs/*.c text eol=lf
 *.jsonl text eol=lf
 *.go.txt text eol=lf
 *.tzif binary
+*.tsv text eol=lf
