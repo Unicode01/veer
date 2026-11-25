@@ -35,8 +35,8 @@ Status: `todo` → `running` → `merged` (with commit).
 | 3b-3 kernel stats and views | kernel_runtime_stats_linux.go, kernel_runtime_view_{linux,other}.go, kernel_runtime_observability_linux.go | ~5.3k | todo |
 | 3b-4 XDP engine | kernel_runtime_xdp_linux.go, kernel_runtime_xdp_bridge_linux.go, kernel_runtime_xdp_route_linux.go | ~3.6k | todo |
 | 3b-5 hot restart and recovery | kernel_runtime_hotrestart_linux.go, kernel_runtime_handoff_linux.go, kernel_runtime_chain_linux.go, kernel_runtime_recovery{,_linux}.go, kernel_runtime_retry.go, kernel_runtime_degraded_linux.go, kernel_runtime_diag_linux.go, kernel_runtime_pressure{,_linux}.go, hot_restart_check_{linux,other}.go, hot_restart_cli.go | ~5.7k | todo |
-| 3b-6 kernel module and reconcile plumbing | kernel_module_{cli,disabled,install,linux,status}.go, procmgr_kernel_netlink{,_linux}.go, procmgr_kernel_retry_partial.go, controlplane_reconcile.go, dataplane.go | ~5.6k | todo |
-| 3b-7 egress NAT, IPv6, managed networks | egress_nat.go, ipv6_assignment{,_runtime,_runtime_linux}.go, managed_network_runtime{,_linux}.go, managed_network_support.go, procmgr_managed_network_reload.go | ~5.2k | todo |
+| 3b-6 kernel module and reconcile plumbing | kernel_module_{cli,disabled,install,linux,status}.go, procmgr_kernel_netlink{,_linux}.go, procmgr_kernel_retry_partial.go, controlplane_reconcile.go, dataplane.go, panel_relay.go (moved from 3a: needs dataplane.go) | ~5.7k | todo |
+| 3b-7 egress NAT, IPv6, managed networks | egress_nat.go, ipv6_assignment{,_runtime,_runtime_linux}.go, managed_network_runtime{,_linux}.go, managed_network_support.go, procmgr_managed_network_reload.go, effective_network_plan.go (moved from 3a: needs this group and the plugin plans) | ~5.3k | todo |
 | 3b-8 user-space forwarding | worker.go, range_worker.go, userspace_*.go (13 files), shared_proxy*.go (6 files), shared_site_domain.go | ~5.3k | todo |
 
 ## Batch 3c — plugin host (13 groups)

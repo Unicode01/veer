@@ -8,6 +8,7 @@ pub mod config;
 pub mod config_web_auth;
 pub mod dataplane;
 pub mod goerr;
+pub mod host_summary;
 pub mod ip_family;
 pub mod kernel_capacity;
 pub mod kernel_runtime;
