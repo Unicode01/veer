@@ -16,7 +16,8 @@ Read first, in this order, and follow them:
 1. docs/riir/CONVENTIONS.md (rules: Go is the spec, error/log texts verbatim,
    gocompat for JSON/time/log, generated types, platform gating, tests,
    differential tests against Go, test box rules, git rules, block rule,
-   report format). Your CARGO_TARGET_DIR is `target/riir-<group id>`.
+   report format). Your CARGO_TARGET_DIR is the absolute `/d/DevCache/cargo-target/veer-riir`
+   (D: drive; keep build output and scratch copies off C:).
 2. docs/riir/batches.md (who owns which file; cross-group rules: call later
    groups' functions by their snake_case Go names and stub them in your own
    `mod pending` with `RIIR-NEEDS` when they do not exist yet).

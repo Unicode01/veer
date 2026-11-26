@@ -116,7 +116,7 @@ Build and test (Git Bash):
 
 ```sh
 source scripts/riir/env.sh   # Rust toolchain; zig as the Windows-host C compiler (SQLite)
-export CARGO_TARGET_DIR=target/riir-<your-name>   # avoids waiting on other agents' builds
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir   # absolute, on D: (C: is small); one implementer at a time shares it
 cargo build -p <crate>
 riir_test -p <crate>                               # portable tests on Windows (zig links them)
 cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
