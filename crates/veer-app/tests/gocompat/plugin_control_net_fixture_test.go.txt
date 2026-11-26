@@ -1,0 +1,501 @@
+// Copy to internal/app/zz_riir_plugin_control_net_fixture_test.go in a
+// scratch checkout of riir-go-baseline and run from internal/app with the
+// go.mod toolchain (GOTOOLCHAIN=go1.26.11); no root or Linux needed:
+//
+//	RIIR_NET_CASES=cases.json go test -run '^TestRIIRPluginControlNetGenerateCases$' .
+//	RIIR_NET_CASES=cases.json RIIR_NET_RESULTS=results.jsonl go test -run '^TestRIIRPluginControlNetFixtures$' .
+//
+// The first writes crates/veer-app/tests/fixtures/plugin_control_net/cases.json,
+// the second results.jsonl. A "host" case is one net.* host call the way a
+// native plugin makes it (arguments decoded from JSON by
+// decodePluginHostJSONValue, then callPluginHostMethod) on a host without a
+// runtime, with a fresh SQLite test DB (optionally seeded with lease rows)
+// and Go's recording pluginControlNetAdminTest: the result or error and the
+// admin calls are recorded. A "pure" case runs one of the request
+// normalizers, lease keys and name checks the host methods share.
+
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	hv "github.com/Unicode01/veer/internal/hostvalue"
+	"github.com/Unicode01/veer/internal/store"
+)
+
+type riirNetSeed struct {
+	PluginID     string `json:"plugin_id"`
+	ResourceType string `json:"resource_type"`
+	ResourceKey  string `json:"resource_key"`
+	MetadataJSON string `json:"metadata_json"`
+}
+
+type riirNetCase struct {
+	Name        string        `json:"name"`
+	Kind        string        `json:"kind"`
+	Method      string        `json:"method"`
+	Args        string        `json:"args"`
+	Permissions []string      `json:"permissions"`
+	Seed        []riirNetSeed `json:"seed,omitempty"`
+}
+
+type riirNetResult struct {
+	Name      string          `json:"name"`
+	Value     json.RawMessage `json:"value,omitempty"`
+	Undefined bool            `json:"undefined,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Calls     []string        `json:"calls"`
+}
+
+var riirNetDefaultPermissions = []string{"net.admin", "net.namespace"}
+
+func riirNetHost(c riirNetCase) (*pluginControlHost, *pluginControlNetAdminTest) {
+	plugin := LoadedPlugin{PluginManifest: PluginManifest{
+		ID: "probe", Name: "Probe", Version: "1.0.0",
+		Control: &PluginControl{
+			Main: "control.js", Permissions: append([]string(nil), c.Permissions...),
+			NetAccess: []PluginNetAccess{
+				{Interfaces: []string{"veer*", "br*", "host*"}, Operations: []string{"addr.write", "bridge.fdb.read", "link.create", "link.delete", "link.master", "link.offload", "link.read", "link.state", "neigh.read", "neigh.write", "route.write", "rule.write"}},
+				{Interfaces: []string{"eth*"}, Operations: []string{"addr.write", "bridge.fdb.read", "link.read", "neigh.read", "neigh.write", "route.write", "rule.write"}},
+				{Interfaces: []string{"wan*"}, Operations: []string{"link.read"}},
+			},
+			NamespaceAccess: []string{"lab*"},
+		},
+	}}
+	host := &pluginControlHost{vm: hv.New(), plugin: plugin}
+	if err := host.install(); err != nil {
+		panic(err)
+	}
+	admin := &pluginControlNetAdminTest{
+		links: map[string]pluginControlNetLinkInfo{
+			"host0":   {Name: "host0", IfIndex: 50, Kind: "device", MTU: 1500, MAC: "02:00:00:00:00:50", Up: true, ARP: true, Addresses: []string{"192.0.2.1/24", "2001:db8::1/64"}, GSOMaxSize: 65536, GSOMaxSegs: 65535},
+			"veerbr0": {Name: "veerbr0", IfIndex: 60, Kind: "bridge", MTU: 1500, MAC: "02:00:00:00:00:60", Up: false, ARP: true, MasterName: "", Promiscuous: true},
+		},
+		offloads: map[string]map[string]bool{"host0": {"gro": true, "tso": false, "sg": true}},
+		neighbors: []pluginControlNetNeighborInfo{
+			{Interface: "eth0", IP: "192.0.2.2", MAC: "02:00:00:00:00:02", Family: "ipv4", State: "reachable", Flags: 1},
+			{Interface: "eth0", IP: "192.0.2.3", MAC: "02:00:00:00:00:03", Family: "ipv4", State: "stale|noarp", VLAN: 7, FlagsExt: 2, Type: 1},
+			{Interface: "eth0", IP: "2001:db8::2", MAC: "02:00:00:00:00:04", Family: "ipv6", State: "permanent"},
+		},
+		fdbEntries: []pluginControlNetFDBInfo{
+			{Interface: "tap1", Bridge: "br0", MAC: "02:00:00:00:00:01", State: "permanent", VLAN: 1, Flags: 2},
+			{Interface: "tap2", Bridge: "br0", MAC: "02:00:00:00:00:02", State: "reachable", Type: 1},
+		},
+	}
+	host.netAdmin = admin
+	return host, admin
+}
+
+func riirNetRunHost(t *testing.T, c riirNetCase) riirNetResult {
+	host, admin := riirNetHost(c)
+	db := openTestDB(t)
+	for _, seed := range c.Seed {
+		if err := store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: seed.PluginID, ResourceType: seed.ResourceType, ResourceKey: seed.ResourceKey, MetadataJSON: seed.MetadataJSON}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host.db = db
+	result := riirNetResult{Name: c.Name}
+	decoded, err := decodePluginHostJSONValue(json.RawMessage(c.Args))
+	var args []any
+	if err == nil {
+		var ok bool
+		args, ok = decoded.([]any)
+		if !ok && decoded != nil {
+			err = fmt.Errorf("arguments must be a JSON array")
+		}
+	}
+	if err != nil {
+		result.Error = err.Error()
+	} else {
+		value, undefined, callErr := host.callPluginHostMethod(c.Method, args)
+		switch {
+		case callErr != nil:
+			result.Error = callErr.Error()
+		case undefined:
+			result.Undefined = true
+		default:
+			data, marshalErr := json.Marshal(value)
+			if marshalErr != nil {
+				result.Error = "marshal result: " + marshalErr.Error()
+			} else {
+				result.Value = data
+			}
+		}
+	}
+	result.Calls = append([]string{}, admin.calls...)
+	return result
+}
+
+// riirNetPure runs one shared helper; the value is its result as JSON.
+func riirNetPure(c riirNetCase) (any, error) {
+	raw := json.RawMessage(c.Args)
+	switch c.Method {
+	case "validateRoute":
+		var req pluginControlNetRouteRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		normalized, err := validatePluginControlRouteRequest(req)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"request": normalized, "key": pluginControlNetRouteLeaseKey(req), "interfaces": pluginControlNetRouteInterfaces(req)}, nil
+	case "routeKey":
+		var req pluginControlNetRouteRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return map[string]any{"key": pluginControlNetRouteLeaseKey(req), "normalized": normalizePluginControlRouteRequest(req), "interfaces": pluginControlNetRouteInterfaces(req)}, nil
+	case "normalizeRule":
+		var req pluginControlNetRuleRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		normalized, err := normalizePluginControlRuleRequest(req)
+		out := map[string]any{"key": pluginControlNetRuleLeaseKey(req)}
+		if err != nil {
+			out["error"] = err.Error()
+		} else {
+			out["request"] = normalized
+		}
+		return out, nil
+	case "normalizeNeigh":
+		var spec struct {
+			Request    pluginControlNetNeighRequest `json:"request"`
+			RequireMAC bool                         `json:"require_mac"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		normalized, err := normalizePluginControlNeighRequest(spec.Request, spec.RequireMAC)
+		out := map[string]any{"key": pluginControlNetNeighLeaseKey(spec.Request)}
+		if err != nil {
+			out["error"] = err.Error()
+		} else {
+			out["request"] = normalized
+		}
+		return out, nil
+	case "normalizeAddress":
+		var req pluginControlNetAddrRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return normalizePluginControlAddressRequest(req)
+	case "routeForState":
+		var state pluginControlNetRouteState
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return nil, err
+		}
+		return pluginControlNetRouteRequestForState(state)
+	case "routeMatches", "ruleMatches", "neighMatches":
+		var spec struct {
+			Route      pluginControlNetRouteRequest `json:"route"`
+			RouteState pluginControlNetRouteState   `json:"route_state"`
+			Rule       pluginControlNetRuleRequest  `json:"rule"`
+			RuleState  pluginControlNetRuleState    `json:"rule_state"`
+			Neigh      pluginControlNetNeighRequest `json:"neigh"`
+			NeighState pluginControlNetNeighState   `json:"neigh_state"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		switch c.Method {
+		case "routeMatches":
+			return pluginControlRouteRequestMatchesState(spec.Route, spec.RouteState), nil
+		case "ruleMatches":
+			return pluginControlRuleRequestMatchesState(spec.Rule, spec.RuleState), nil
+		}
+		return pluginControlNeighRequestMatchesState(spec.Neigh, spec.NeighState), nil
+	case "unicastMAC":
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		return normalizePluginControlUnicastMAC(value)
+	case "interfaceName":
+		var spec []string
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return nil, validatePluginControlInterfaceName(spec[0], spec[1])
+	case "requestNamespace":
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		return normalizePluginControlRequestNamespace(value)
+	case "scopedKey":
+		var spec []string
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return pluginControlNetScopedResourceKey(spec[0], spec[1]), nil
+	case "linkHasAddress":
+		var spec struct {
+			Addresses []string `json:"addresses"`
+			CIDR      string   `json:"cidr"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return pluginControlNetLinkHasAddress(pluginControlNetLinkInfo{Name: "x", Addresses: spec.Addresses}, spec.CIDR), nil
+	case "linkInfoMap":
+		var spec struct {
+			Name, Alias, Kind, TunMode, Parent, MAC, OperState, PeerName, MasterName, VLANProtocol, Namespace string
+			IfIndex, MTU, PeerIfIndex, MasterIfIndex, GSOMaxSize, GSOMaxSegs, VLANID                         int
+			Created, TunVNetHeader, Up, ARP, Promiscuous                                                    bool
+			VRFTable                                                                                        uint32
+			Addresses                                                                                       []string
+			Statistics                                                                                      *pluginControlNetLinkStatistics
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return pluginControlNetLinkInfoMap(pluginControlNetLinkInfo{
+			Namespace: spec.Namespace, Name: spec.Name, Alias: spec.Alias, Created: spec.Created, IfIndex: spec.IfIndex, Kind: spec.Kind,
+			TunMode: spec.TunMode, TunVNetHeader: spec.TunVNetHeader, Parent: spec.Parent, MTU: spec.MTU, MAC: spec.MAC, Up: spec.Up, ARP: spec.ARP,
+			OperState: spec.OperState, Addresses: spec.Addresses, PeerName: spec.PeerName, PeerIfIndex: spec.PeerIfIndex, MasterName: spec.MasterName,
+			MasterIfIndex: spec.MasterIfIndex, Promiscuous: spec.Promiscuous, GSOMaxSize: spec.GSOMaxSize, GSOMaxSegs: spec.GSOMaxSegs,
+			VLANID: spec.VLANID, VLANProtocol: spec.VLANProtocol, VRFTable: spec.VRFTable, Statistics: spec.Statistics,
+		}), nil
+	}
+	return nil, fmt.Errorf("unknown pure method %s", c.Method)
+}
+
+func riirNetRunPure(c riirNetCase) riirNetResult {
+	result := riirNetResult{Name: c.Name, Calls: []string{}}
+	value, err := riirNetPure(c)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		result.Error = "marshal result: " + err.Error()
+		return result
+	}
+	result.Value = data
+	return result
+}
+
+type riirNetSpec struct {
+	kind        string
+	method      string
+	args        []string
+	permissions []string
+	seed        []riirNetSeed
+}
+
+func riirNetSpecs() []riirNetSpec {
+	other := func(resourceType, key string) []riirNetSeed {
+		return []riirNetSeed{{PluginID: "other_plugin", ResourceType: resourceType, ResourceKey: key, MetadataJSON: `{"name":"x"}`}}
+	}
+	mine := func(resourceType, key, metadata string) []riirNetSeed {
+		return []riirNetSeed{{PluginID: "probe", ResourceType: resourceType, ResourceKey: key, MetadataJSON: metadata}}
+	}
+	host := func(method string, args ...string) riirNetSpec {
+		return riirNetSpec{kind: "host", method: method, args: args}
+	}
+	pure := func(method string, args ...string) riirNetSpec {
+		return riirNetSpec{kind: "pure", method: method, args: args}
+	}
+	noPermission := func(spec riirNetSpec) riirNetSpec {
+		spec.permissions = []string{}
+		return spec
+	}
+	withSeed := func(spec riirNetSpec, seed []riirNetSeed) riirNetSpec {
+		spec.seed = seed
+		return spec
+	}
+	return []riirNetSpec{
+		host("net.link.get", `["eth0"]`, `["host0"]`, `["eth0","host"]`, `["eth0",{"namespace":" HOST "}]`, `["eth0",{"netns":"lab1"}]`, `["eth0","lab1"]`,
+			`["eth0","Bad NS"]`, `["eth0","other"]`, `["eth0","host",1]`, `["wan0"]`, `["xyz0"]`, `[]`, `[null]`, `["  eth0  "]`, `["eth/0"]`, `["eth\t0"]`,
+			`[5]`, `[true]`, `["sixteen-bytes-xx"]`, `["fifteen-bytes-x"]`, `[{"a":1}]`, `[["eth0"]]`, `["eth0",["lab1"]]`, `["eth0",{"namespace":"","netns":"lab2"}]`, `["eth0",5]`),
+		noPermission(host("net.link.get", `["eth0"]`, `[]`, `["eth/0"]`, `["eth0","bad ns"]`)),
+		host("net.link.list", `[]`, `["host"]`, `[{"namespace":"host"}]`, `[null]`, `["lab1"]`, `["Bad"]`),
+		noPermission(host("net.link.list", `[]`)),
+		host("net.link.getOffloads", `["eth0"]`, `["host0"]`, `["wan0"]`, `["xyz0"]`, `[]`),
+		host("net.link.ensureBridge", `[{}]`, `[{"name":"br0","mtu":100}]`, `[{"name":"br 0"}]`, `[null]`, `["x"]`, `[{"name":"xyz0"}]`, `[{"bridge":"br9","mtu":65536}]`,
+			`[{"interface":"br9","namespace":"Bad"}]`, `[{"name":"br9","netns":"other"}]`, `[]`, `[{"name":"veerbr0","mtu":1500}]`),
+		withSeed(host("net.link.ensureBridge", `[{"name":"br7"}]`), other("net.link", "br7")),
+		noPermission(host("net.link.ensureBridge", `[{"name":"br0","mtu":100}]`, `[{"name":"br0","namespace":"Bad"}]`)),
+		host("net.link.ensureVeth", `[{"host":"veer0"}]`, `[{"host":"veer0","peer":"veer0"}]`, `[{"host":"veer0","peer":"veer1","mtu":575}]`, `[{"host":"eth0","peer":"veer1"}]`,
+			`[{"name":"veer0","peer_name":"eth1"}]`, `[{"host_name":"veer0","peer":"veer/1"}]`, `[{"host":"veer0","peer":"veer1","mtu":"x"}]`, `[{"host":"veer0","peer":"veer1","mtu":65536}]`),
+		withSeed(host("net.link.ensureVeth", `[{"host":"veer0","peer":"veer1"}]`), other("net.link", "veer1")),
+		host("net.link.ensureDummy", `[{}]`, `[{"name":"veer0","mtu":575}]`, `[{"interface":"eth0"}]`, `[{"link":"veer 0"}]`),
+		host("net.link.ensureHelperWAN", `[{}]`, `[{"name":"wan0"}]`, `[{"name":"veerw0","mtu":70000}]`),
+		host("net.link.ensureMacvlan", `[{"name":"veer0"}]`, `[{"name":"veer0","parent":"veer0"}]`, `[{"name":"veer0","parent":"eth0","mode":"x"}]`,
+			`[{"name":"veer0","parent":"eth0","mode":"PASSTHRU","mac":"01:00:00:00:00:01"}]`, `[{"name":"veer0","parent":"eth0","mac":"00:00:00:00:00:00"}]`,
+			`[{"name":"veer0","parent":"eth0","mac":"zz"}]`, `[{"name":"veer0","parent":"wan0"}]`, `[{"name":"veer0","parent":"xyz0"}]`, `[{"name":"eth1","parent":"eth0"}]`,
+			`[{"name":"veer0","parent_interface":"eth0","mtu":100}]`),
+		host("net.link.ensureVLAN", `[{"name":"veer0","parent":"eth0"}]`, `[{"name":"veer0","parent":"eth0","vlan_id":4095}]`, `[{"name":"veer0","parent":"eth0","vid":5,"protocol":"QinQ"}]`,
+			`[{"name":"veer0","parent":"eth0","id":5,"protocol":"802.1AD","mtu":100}]`, `[{"name":"veer0","parent":"veer0","vlan_id":5}]`, `[{"name":"veer0","physical_interface":"wan0","vlan_id":5}]`),
+		host("net.link.ensureVRF", `[{"name":"veer0"}]`, `[{"name":"veer0","table":-1}]`, `[{"name":"veer0","table":4294967296}]`, `[{"name":"veer0","table_id":"7"}]`, `[{"name":"eth1","table":7}]`, `[{"table":7}]`),
+		host("net.link.delete", `["veer0"]`, `["eth0"]`, `[]`, `["veer0","lab1"]`),
+		withSeed(host("net.link.delete", `["veer0"]`), other("net.link", "veer0")),
+		host("net.link.release", `["veer0"]`, `["eth0"]`, `["veer0",{"netns":"Bad"}]`),
+		withSeed(host("net.link.release", `["veer0"]`), other("net.link", "veer0")),
+		withSeed(host("net.link.release", `["veer0"]`), mine("net.link", "veer0", `{"name":"veer0","kind":"dummy"}`)),
+		host("net.link.owned", `[]`),
+		noPermission(host("net.link.owned", `[]`)),
+		host("net.link.setMaster", `[{"link":"veer0"}]`, `[{"link":"veer0","master":"veer0"}]`, `[{"interface":"veer0","master":"eth0"}]`, `[{"dev":"eth0","bridge":"br0"}]`,
+			`[{"name":"veer0","master":"br 0"}]`),
+		host("net.link.clearMaster", `["veer0"]`, `["host0"]`, `["eth0"]`, `[]`, `["veer0","lab1"]`),
+		host("net.link.setUp", `["veer0", true]`, `["veer0"]`, `["veer0", null]`, `["host0", true]`, `["eth0", true]`, `["veer0", true, "Bad"]`, `[]`),
+		host("net.link.setMTU", `["veer0", 1492]`, `["host0", 1500]`, `["veer0"]`, `["veer0", null]`, `["veer0", 575]`, `["veer0", "1492"]`, `["veer0", 1492.9]`, `["veer0", 65536]`, `["eth0", 1500]`),
+		host("net.link.setARP", `["veer0", true]`, `["veer0"]`, `["veer0", "false"]`, `["host0", 1]`, `["eth0", true]`),
+		host("net.link.setPromiscuous", `["veer0", false]`, `["veer0"]`, `["veerbr0", 1]`, `["eth0", false]`),
+		host("net.link.setOffloads", `["veer0", {"gro": false}]`, `["veer0", {"tso": true}]`, `["veer0", {"TX": false, "bogus": true}]`, `["veer0", {}]`, `["veer0"]`,
+			`["veer0", "gro"]`, `["host0", {"gro": true, "sg": true}]`, `["host0", {" GRO ": 1}]`, `["eth0", {"gro": false}]`, `["host0", {"lro": false}]`),
+		host("net.link.setGSO", `["veer0", {"max_size": 65536, "max_segs": 64}]`, `["veer0", {"max_size": 1000}]`, `["veer0", {"max_size": 1000, "max_segs": 1, "x": 1}]`,
+			`["veer0"]`, `["veer0", {}]`, `["host0", {"max_size": 65536, "max_segs": 65535}]`, `["host0", {"max_size": 575, "max_segs": 1}]`, `["eth0", {"max_size": 1000, "max_segs": 1}]`),
+		host("net.addr.replace", `[{"interface":"veer0"}]`, `[{"interface":"veer0","cidr":"bogus"}]`, `[{"dev":"host0","address":"192.0.2.1/24"}]`, `[{"link":"host0","addr":"192.0.2.9/24"}]`,
+			`[{"interface":"wan0","cidr":"192.0.2.1/24"}]`, `[{"interface":"veer0","cidr":"192.0.2.1"}]`, `[]`),
+		host("net.addr.delete", `[{"interface":"veer0","cidr":"192.0.2.1/24"}]`, `[{"interface":"veer0","cidr":"2001:DB8::1/64"}]`, `[{"interface":"veer0","cidr":"bad"}]`),
+		host("net.route.replace", `[{"dst":"0.0.0.0/0","gateway":"192.0.2.1"}]`, `[{"dst":"192.0.2.0/24","dev":"wan0"}]`, `[{"dst":"192.0.2.0/24","dev":"veer0","gateway":"2001:db8::1"}]`,
+			`[{"dst":"192.0.2.0/24","nexthops":"x"}]`, `[{"dst":"192.0.2.0/24","nexthops":[]}]`, `[{"dst":"192.0.2.0/24","next_hops":[null]}]`, `[{"dst":"192.0.2.0/24","nexthops":[5]}]`,
+			`[{"dst":"192.0.2.0/24","nexthops":[{"dev":"veer0"},{"dev":"eth0","weight":0}]}]`, `[{"dst":"","dev":"veer0"}]`, `[{"dst":"bogus","dev":"veer0"}]`,
+			`[{"dst":"192.0.2.0/24","dev":"veer0","table":-1}]`, `[{"dst":"192.0.2.0/24","dev":"veer0","metric":2147483648}]`, `[{"dst":"192.0.2.0/24","dev":"veer0","scope":256}]`,
+			`[{"destination":"192.0.2.0/24","interface":"veer0","namespace":"Bad"}]`, `[{"cidr":"192.0.2.0/24","link":"veer0","src":"x"}]`, `[{"dst":"192.0.2.0/24","dev":"veer0","gw":"192.0.2.1","nexthops":[{"dev":"veer1"}]}]`),
+		noPermission(host("net.route.replace", `[{"dst":"0.0.0.0/0","gateway":"192.0.2.1"}]`, `[{"dst":"192.0.2.0/24","dev":"veer0"}]`)),
+		host("net.route.delete", `[{"dst":"192.0.2.0/24"}]`, `[{"dst":"192.0.2.0/24","dev":"xyz0"}]`),
+		host("net.route.transaction", `[]`, `[[]]`, `["x"]`, `[{}]`, `[[null]]`, `[[{"op":"set","request":{}}]]`, `[[{"op":"replace"}]]`,
+			`[[{"op":"Replace","dst":"192.0.2.0/24","dev":"wan0"}]]`, `[[{"operation":"delete","request":{"dst":"192.0.2.0/24","dev":"veer0"}},{"op":"replace","request":{"dst":"192.0.2.0/24","dev":"veer0"}}]]`,
+			`[[{"op":"replace","request":{"dst":"192.0.2.0/24","dev":"veer0","namespace":"lab1"}},{"op":"replace","request":{"dst":"198.51.100.0/24","dev":"veer0"}}]]`),
+		host("net.rule.replace", `[{"family":"ipv4","priority":0,"table":100}]`, `[{"family":"ipv4","priority":32766,"table":100}]`, `[{"family":"ipv4","priority":10,"table":0}]`,
+			`[{"family":"ipv4","priority":10,"table":100,"mask":255}]`, `[{"family":"ipv4","priority":10,"table":100,"mark":-1}]`, `[{"family":"ipv4","priority":10,"table":100,"fwmark":4294967296}]`,
+			`[{"family":"ipv6","priority":10,"table":100,"src":"192.0.2.0/24"}]`, `[{"family":"bogus","priority":10,"table":100}]`, `[{"priority":10,"table":100}]`,
+			`[{"pref":10,"table_id":100,"from":"192.0.2.0/24","iif":"wan0"}]`, `[{"priority":10,"table":100,"to":"bogus"}]`, `[{"family":"inet6","priority":10,"table":100,"iif":"eth 0"}]`,
+			`[{"family":"4","priority":10,"table":100,"oif":"sixteen-bytes-xx"}]`, `[{"family":"ipv4","priority":10,"table":100,"in_interface":"veer0","out_interface":"wan0"}]`),
+		noPermission(host("net.rule.replace", `[{"family":"ipv4","priority":0,"table":100}]`, `[{"family":"ipv4","priority":10,"table":100}]`)),
+		host("net.rule.delete", `[{"family":"ipv4","priority":10,"table":100,"invert":"x","oif":"wan0"}]`),
+		host("net.rule.transaction", `[[{"op":"replace","request":{"family":"ipv4","priority":10,"table":100}},{"op":"delete","request":{"family":"4","priority":10,"table":100}}]]`,
+			`[[{"op":"replace","request":{"family":"ipv4","priority":10,"table":100,"iif":"wan0"}}]]`),
+		host("net.neigh.replace", `[{"interface":"eth0","ip":"192.0.2.1"}]`, `[{"interface":"eth0","ip":"x","mac":"02:00:00:00:00:01"}]`, `[{"interface":"eth0","ip":"192.0.2.1","mac":"01:00:00:00:00:01"}]`,
+			`[{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","state":"stale"}]`, `[{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","vlan":4095}]`,
+			`[{"interface":"wan0","ip":"192.0.2.1","mac":"02:00:00:00:00:01"}]`, `[{"dev":"eth 0","address":"192.0.2.1","lladdr":"02:00:00:00:00:01"}]`, `[{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","namespace":"Bad"}]`),
+		host("net.neigh.delete", `[{"interface":"eth0","ip":"192.0.2.1","state":"stale"}]`, `[{"interface":"wan0","ip":"192.0.2.1"}]`, `[{"interface":"eth0"}]`),
+		host("net.neigh.transaction", `[[{"op":"replace","request":{"interface":"eth0","ip":"192.0.2.1"}}]]`, `[[{"op":"delete","request":{"interface":"eth0","ip":"192.0.2.1"}},{"op":"delete","request":{"interface":"eth0","ip":"192.0.2.1","vlan":0}}]]`,
+			`[[{"op":"delete","request":{"interface":"eth0","ip":"192.0.2.1"}}]]`, `[[{"op":"delete","request":{"interface":"eth0","ip":"192.0.2.1"}},{"op":"delete","request":{"interface":"eth0","ip":"192.0.2.2","namespace":"lab1"}}]]`),
+		host("net.neigh.list", `[{"interface":"eth0"}]`, `[{"interface":"eth0","family":"IPv4","limit":2}]`, `[{"interface":"eth0","family":"6","limit":1}]`, `[{"interface":"eth0","family":"x"}]`,
+			`[{"interface":"eth0","limit":0}]`, `[{"interface":"eth0","limit":4097}]`, `[{"interface":"wan0"}]`, `[{"dev":"eth0","limit":"3"}]`, `[{"link":"eth0","namespace":"lab1"}]`, `[{}]`, `[]`),
+		noPermission(host("net.neigh.list", `[{"interface":"eth0"}]`)),
+		host("net.bridge.fdb.list", `[{"interface":"eth0"}]`, `[{"interface":"eth0","limit":1}]`, `[{"interface":"eth0","limit":5000}]`, `[{"interface":"eth0","family":"x"}]`, `[{"interface":"wan0"}]`),
+		host("net.prefix.subnet", `[{"prefix":"2001:db8::/48","new_length":64,"index":5}]`, `[{"cidr":"2001:db8:1::/48","prefix_length":56,"subnet_index":255}]`,
+			`[{"parent_prefix":"2001:db8::/48","length":48}]`, `[{"prefix":"2001:db8::/48","length":48,"index":1}]`, `[{"prefix":"2001:db8::/48"}]`, `[{"prefix":"2001:db8::/48","new_length":129}]`,
+			`[{"prefix":"2001:db8::/48","new_length":64,"index":-1}]`, `[{"prefix":"2001:db8::/48","new_length":64,"index":65536}]`, `[{"prefix":"2001:db8::/48","new_length":40}]`,
+			`[{"prefix":"192.0.2.0/24","new_length":28}]`, `[{"prefix":"bogus","new_length":64}]`, `[{"new_length":64}]`, `[{"prefix":"2001:db8::/32","new_length":128,"index":3}]`,
+			`[{"prefix":"2001:db8::/32","new_length":100,"index":1e10}]`, `[{"prefix":"2001:db8::1/64","new_length":64}]`, `[]`, `["2001:db8::/48"]`),
+		noPermission(host("net.prefix.subnet", `[{"prefix":"2001:db8::/48","new_length":64,"index":5}]`)),
+		host("net.lease.list", `[]`),
+		noPermission(host("net.lease.list", `[]`)),
+		host("net.lease.restore", `["net.route","x|1|0"]`, `["NET.LINK","veer0"]`, `["net.bogus","x"]`, `[]`, `["net.route"]`, `["net.route",""]`, `[null,"x"]`, `["net.route","`+strings.Repeat("k", 513)+`"]`),
+		pure("validateRoute", `{"dst":"default","metric":10,"nexthops":[{"dev":" host1 ","gateway":"192.0.2.2","weight":2,"onlink":true},{"dev":"host0","gateway":"192.0.2.1"}]}`,
+			`{"dst":"192.0.2.0/24","dev":"host0"}`, `{"dst":"192.0.2.7","dev":"host0"}`, `{"dst":"2001:DB8::7","dev":"host0","table":5}`, `{"dst":"DEFAULT","dev":"host0","gateway":"2001:db8::1"}`,
+			`{"dst":"::/0","dev":"host0"}`, `{"dst":"0.0.0.0/0","dev":"host0","src":"2001:db8::1"}`, `{"dst":"192.0.2.0/24","dev":"host0","namespace":"Lab"}`, `{"dst":"192.0.2.0/24","dev":"host0","namespace":"a b"}`,
+			`{"dst":"192.0.2.0/24"}`, `{"dst":"192.0.2.1/24","dev":"host0"}`, `{"dst":"::ffff:192.0.2.1/120","dev":"host0"}`, `{"dst":"192.0.2.0/24","nexthops":[{"dev":"h0","gateway":"192.0.2.1"},{"dev":"h0","gateway":"192.0.2.1","weight":3}]}`,
+			`{"dst":"192.0.2.0/24","dev":"host0","gateway":"::ffff:192.0.2.1"}`, `{"dst":"192.0.2.0/24","dev":"host0","scope":-1}`, `{"dst":"x/33","dev":"host0"}`, `{"dst":" ","dev":"host0"}`),
+		pure("routeKey", `{"dst":"","gateway":"2001:db8::1"}`, `{"dst":"Default"}`, `{"dst":"10.0.0.1"}`, `{"dst":"10.0.0.1/8","table":0,"metric":3,"namespace":" Lab "}`, `{"dst":"bogus"}`,
+			`{"dst":"10.0.0.0/8","nexthops":[{"dev":"b","gateway":"10.0.0.2"},{"dev":"a","gateway":"10.0.0.1","weight":3},{"dev":"a","gateway":"10.0.0.1","weight":2}]}`),
+		pure("normalizeRule", `{"family":"ipv4","priority":1000,"table":100,"src":"192.0.2.0/24","mark":17,"mask":255,"has_mask":true,"iif":" eth0 "}`,
+			`{"family":"","priority":1,"table":1,"dst":"2001:db8::/32"}`, `{"family":"6","priority":1,"table":1,"src":"all"}`, `{"family":"inet","priority":1,"table":1,"mark":1,"mask":4294967295,"has_mask":true}`,
+			`{"family":"ipv6","priority":1,"table":1,"src":"192.0.2.0/24"}`, `{"family":"ipv4","priority":1,"table":1,"src":"bogus"}`, `{"family":"x","priority":1,"table":1}`,
+			`{"family":"IPV4","priority":1,"table":1,"namespace":"Bad NS"}`, `{"priority":1,"table":1,"mask":5}`, `{"family":"ipv4","priority":1,"table":1,"src":"192.0.2.9/24","dst":"10.0.0.1/8"}`),
+		pure("normalizeNeigh", `{"request":{"interface":" eth0 ","ip":"192.0.2.1","mac":"02-00-00-00-00-01"},"require_mac":true}`, `{"request":{"interface":"eth0","ip":"2001:DB8::1"},"require_mac":false}`,
+			`{"request":{"interface":"eth0","ip":"2001:DB8::1"},"require_mac":true}`, `{"request":{"interface":"eth0","ip":"x"},"require_mac":false}`, `{"request":{"interface":"eth0","ip":"192.0.2.1","state":"NOARP","vlan":7}}`,
+			`{"request":{"interface":"eth0","ip":"192.0.2.1","state":"stale"}}`, `{"request":{"interface":"eth0","ip":"192.0.2.1","vlan":-1}}`, `{"request":{"interface":"eth0","ip":"192.0.2.1","mac":"ff:ff:ff:ff:ff:ff"}}`,
+			`{"request":{"interface":"eth0","ip":"::ffff:192.0.2.1","namespace":"Lab"}}`, `{"request":{"interface":"eth0","ip":"192.0.2.1","namespace":"bad ns"}}`),
+		pure("normalizeAddress", `{"interface":" eth0 ","cidr":"192.0.2.1/24"}`, `{"interface":"eth0","cidr":"2001:DB8::1/64","namespace":"Lab"}`, `{"interface":"eth0","cidr":"::ffff:192.0.2.1/120"}`,
+			`{"interface":"eth0","cidr":"192.0.2.1"}`, `{"interface":"eth0","cidr":" 10.1.2.3/8 "}`, `{"interface":"eth0","cidr":"10.0.0.1/33"}`),
+		pure("routeForState", `{"dst":"198.51.100.0/24","table":100,"metric":10,"nexthops":[{"dev":"host1","gateway":"192.0.3.1","weight":1},{"dev":"host0","gateway":"192.0.2.1","weight":2,"onlink":true}]}`,
+			`{"dst":"0.0.0.0/0","dev":"host0","gateway":"192.0.2.1","table":254}`, `{"dst":"0.0.0.0/0","dev":"host0","table":254,"nexthops":[{"dev":"host1","weight":1}]}`,
+			`{"dst":"0.0.0.0/0","table":254,"nexthops":[{"dev":"host1","weight":0}]}`, `{"dst":"0.0.0.0/0","table":254}`),
+		pure("routeMatches", `{"route":{"dst":"0.0.0.0/0","dev":"host0","gateway":"192.0.2.1","table":100},"route_state":{"dst":"0.0.0.0/0","dev":"host0","gateway":"192.0.2.1","table":100,"protocol":3}}`,
+			`{"route":{"dst":"0.0.0.0/0","dev":"host0","table":100},"route_state":{"dst":"0.0.0.0/0","dev":"host0","gateway":"192.0.2.1","table":100}}`,
+			`{"route":{"dst":"default","dev":"host0"},"route_state":{"dst":"0.0.0.0/0","dev":"host0","table":254}}`,
+			`{"route":{"dst":"10.0.0.0/8","nexthops":[{"dev":"b"},{"dev":"a","weight":2}]},"route_state":{"dst":"10.0.0.0/8","table":254,"nexthops":[{"dev":"a","weight":2},{"dev":"b","weight":1}]}}`),
+		pure("ruleMatches", `{"rule":{"family":"ipv4","priority":10,"table":100,"mark":1,"mask":4294967295,"has_mask":true},"rule_state":{"request":{"family":"inet","priority":10,"table":100,"mark":1}}}`,
+			`{"rule":{"family":"ipv4","priority":10,"table":100},"rule_state":{"request":{"family":"ipv4","priority":10,"table":101}}}`),
+		pure("neighMatches", `{"neigh":{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","namespace":"lab1"},"neigh_state":{"request":{"interface":"eth0","ip":"192.0.2.1","mac":"02-00-00-00-00-01","state":"permanent"}}}`,
+			`{"neigh":{"interface":"eth0","ip":"192.0.2.1"},"neigh_state":{"request":{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01"}}}`,
+			`{"neigh":{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","state":"noarp"},"neigh_state":{"request":{"interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01"}}}`),
+		pure("unicastMAC", `"02-11-22-33-44-55"`, `" 00:11:22:33:44:55 "`, `"0211.2233.4455"`, `"01:00:5e:00:00:01"`, `"00:00:00:00:00:00"`, `"02:00:00:00:00:00:00:01"`, `"x"`, `"02:AA:BB:CC:DD:EE"`),
+		pure("interfaceName", `["eth0","name"]`, `[" ","name"]`, `["  eth0  ","dev"]`, `["a\u0000b","x"]`, `["a/b","x"]`, `["a\\b","x"]`, `["a\nb","x"]`, `["fifteen-bytes-x","x"]`, `["sixteen-bytes-xx","x"]`, `["é123456789abcd","x"]`),
+		pure("requestNamespace", `""`, `"host"`, `" HOST "`, `"Lab-1"`, `"lab_1.x"`, `"a b"`, `".."`, `"`+strings.Repeat("x", 63)+`"`, `"`+strings.Repeat("x", 64)+`"`, `"a*"`, `"é"`),
+		pure("scopedKey", `["","eth0"]`, `["host"," eth0 "]`, `[" Lab ","eth0"]`, `["lab","eth0/192.0.2.1/24"]`),
+		pure("linkHasAddress", `{"addresses":["192.0.2.1/24","bogus"],"cidr":"192.0.2.1/24"}`, `{"addresses":["2001:DB8::1/64"],"cidr":"2001:db8::1/64"}`, `{"addresses":[],"cidr":"192.0.2.1/24"}`,
+			`{"addresses":["::ffff:192.0.2.1/120"],"cidr":"192.0.2.1/24"}`),
+		pure("linkInfoMap", `{"Name":"eth0","IfIndex":7,"Kind":"device","MTU":1500,"MAC":"02:00:00:00:00:01","Up":true,"ARP":true,"OperState":"up"}`,
+			`{"Namespace":" LAB ","Name":"tun0","Kind":"tuntap","TunMode":"tun","TunVNetHeader":true,"Addresses":["10.0.0.1/32"],"VRFTable":4294967295,"Statistics":{"RXBytes":18446744073709551615,"TXDropped":1}}`),
+	}
+}
+
+func TestRIIRPluginControlNetGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_NET_CASES")
+	if path == "" {
+		t.Skip("RIIR_NET_CASES is not set")
+	}
+	cases := make([]riirNetCase, 0)
+	for _, spec := range riirNetSpecs() {
+		permissions := spec.permissions
+		if permissions == nil {
+			permissions = riirNetDefaultPermissions
+		}
+		for i, args := range spec.args {
+			name := fmt.Sprintf("%s/%s/%d", spec.kind, spec.method, i)
+			if len(spec.permissions) == 0 && spec.permissions != nil {
+				name += "/noperm"
+			}
+			if len(spec.seed) > 0 {
+				name += "/seed:" + spec.seed[0].PluginID
+			}
+			cases = append(cases, riirNetCase{Name: name, Kind: spec.kind, Method: spec.method, Args: args, Permissions: permissions, Seed: spec.seed})
+		}
+	}
+	data, err := json.MarshalIndent(cases, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRIIRPluginControlNetFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_NET_CASES")
+	resultsPath := os.Getenv("RIIR_NET_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_NET_CASES and RIIR_NET_RESULTS are not set")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirNetCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, c := range cases {
+		var result riirNetResult
+		if c.Kind == "pure" {
+			result = riirNetRunPure(c)
+		} else {
+			result = riirNetRunHost(t, c)
+		}
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

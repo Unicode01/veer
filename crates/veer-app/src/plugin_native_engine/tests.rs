@@ -4,9 +4,9 @@
 //! The Linux tests run the real worker and the echo example plugin; like
 //! Go's they skip unless VEER_PLUGIN_WORKER and VEER_TEST_NATIVE_ECHO name
 //! them (scripts/build-native-plugins.sh builds both). Left for other
-//! groups: TestNativePluginLocalCallsMatchHost (the worker serves link, L2
-//! and UDP calls only while the host has the real net admin and
-//! transports, 3c-6 and 3c-7; the crypto part runs here),
+//! groups: the L2 and UDP part of TestNativePluginLocalCallsMatchHost (the
+//! worker serves them only while the host has the real transports, 3c-7;
+//! the crypto and link parts run here),
 //! TestNativePluginLocalL2FramesMatchHost and
 //! TestNativePluginLocalUDPMatchesHost (3c-7).
 
@@ -354,6 +354,57 @@ mod linux {
         }
         h.query("kv", r#"{"counted":true}"#).unwrap();
         assert!(h.rt.native_host_call_count("native_echo", "kv.set") > 0, "kv.set is not counted: the host call counter is not wired");
+    }
+
+    /// The link part of Go TestNativePluginLocalCallsMatchHost: with the
+    /// host's own net admin the worker serves net.link.get, list and
+    /// getOffloads itself, with the host's result shape and error texts
+    /// (counters, which move between two reads, left out).
+    #[test]
+    fn native_plugin_local_link_calls_match_host() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let host = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        fn scrub(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("statistics");
+                    map.values_mut().for_each(scrub);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
+                _ => {}
+            }
+        }
+        for (method, args) in [
+            ("net.link.get", r#"["lo"]"#),
+            ("net.link.get", r#"["lo", "host"]"#),
+            ("net.link.get", r#"["veer-nosuch0"]"#),
+            ("net.link.get", "[]"),
+            ("net.link.get", r#"["bad/name"]"#),
+            ("net.link.list", "[]"),
+            ("net.link.getOffloads", r#"["lo"]"#),
+            ("net.link.getOffloads", r#"["veer-nosuch0"]"#),
+        ] {
+            let payload = format!(r#"{{"method": "{method}", "args": {args}}}"#);
+            let worker = h.query("host_call", &payload).unwrap_or_else(|err| panic!("{method}{args} through the worker: {err:#}"));
+            let arguments: Vec<GoValue> = json::from_slice(args.as_bytes()).unwrap();
+            let want = match host.call_plugin_host_method(method, arguments) {
+                Ok((value, _)) => json::marshal(&GoValue::Object([("value".to_string(), value)].into_iter().collect())).unwrap(),
+                Err(err) => json::marshal(&GoValue::Object(
+                    [("error".to_string(), GoValue::String(crate::plugin_host_runtime::bounded_plugin_host_error(&format!("{err:#}"))))].into_iter().collect(),
+                ))
+                .unwrap(),
+            };
+            let mut got: serde_json::Value = serde_json::from_str(&worker).unwrap();
+            let mut expected: serde_json::Value = serde_json::from_slice(&want).unwrap();
+            scrub(&mut got);
+            scrub(&mut expected);
+            assert_eq!(got, expected, "{method}{args}:
+ worker {worker}
+ host   {}", String::from_utf8_lossy(&want));
+        }
+        for method in ["net.link.get", "net.link.list", "net.link.getOffloads"] {
+            assert_eq!(h.rt.native_host_call_count("native_echo", method), 0, "{method} reached the host; the worker should serve it");
+        }
     }
 
     /// Go TestNativePluginQueryAndHostCalls.

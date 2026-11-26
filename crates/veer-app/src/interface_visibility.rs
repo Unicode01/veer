@@ -108,50 +108,7 @@ pub mod pending {
     /// RIIR-NEEDS(3c-8): plugin_resource_ownership.go `pluginOwnedResourceTypeLink`.
     pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK: &str = "net.link";
 
-    /// RIIR-NEEDS(3c-6): plugin_control_net.go `pluginControlNetLinkInfo`
-    /// (faithful fields; Go `int` is i64).
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginControlNetLinkInfo {
-        pub namespace: String,
-        pub name: String,
-        pub alias: String,
-        pub created: bool,
-        pub if_index: i64,
-        pub kind: String,
-        pub tun_mode: String,
-        pub tun_vnet_header: bool,
-        pub parent: String,
-        pub mtu: i64,
-        pub mac: String,
-        pub up: bool,
-        pub arp: bool,
-        pub oper_state: String,
-        pub addresses: Vec<String>,
-        pub peer_name: String,
-        pub peer_if_index: i64,
-        pub master_name: String,
-        pub master_if_index: i64,
-        pub promiscuous: bool,
-        pub gso_max_size: i64,
-        pub gso_max_segs: i64,
-        pub vlan_id: i64,
-        pub vlan_protocol: String,
-        pub vrf_table: u32,
-        pub statistics: Option<PluginControlNetLinkStatistics>,
-    }
-
-    /// RIIR-NEEDS(3c-6): plugin_control_net.go `pluginControlNetLinkStatistics`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginControlNetLinkStatistics {
-        pub rx_packets: u64,
-        pub tx_packets: u64,
-        pub rx_bytes: u64,
-        pub tx_bytes: u64,
-        pub rx_errors: u64,
-        pub tx_errors: u64,
-        pub rx_dropped: u64,
-        pub tx_dropped: u64,
-    }
+    pub use crate::plugin_control_net::{PluginControlNetLinkInfo, PluginControlNetLinkStatistics};
 
     pub use crate::plugin_control::normalize_plugin_control_namespace;
 

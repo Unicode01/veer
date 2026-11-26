@@ -66,6 +66,8 @@ pub struct PluginControlHostState {
     /// Go `l2Transport` and `udpTransport` (3c-7's; from the runtime).
     pub l2_transport: Option<Arc<dyn pending::PluginControlL2Transport>>,
     pub udp_transport: Option<Arc<dyn pending::PluginControlUDPTransport>>,
+    /// Go `netAdmin` (3c-6's; from the runtime).
+    pub net_admin: Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>,
 }
 
 /// Go `pluginControlHost`. Host methods are called on the VM's thread (or
@@ -124,6 +126,7 @@ impl PluginControlHost {
                 controllers: runtime.map(|rt| rt.controllers.clone()).unwrap_or_default(),
                 l2_transport: runtime.and_then(|rt| rt.ext.l2_transport.lock().clone()),
                 udp_transport: runtime.and_then(|rt| rt.ext.udp_transport.lock().clone()),
+                net_admin: runtime.and_then(|rt| rt.ext.net_admin.lock().clone()),
             }),
         })
     }

@@ -125,3 +125,33 @@ pub(super) fn veth_peer_index(name: &str) -> Result<i32> {
     }
     Ok(buffer[1] as i32)
 }
+
+/// `struct ethtool_value`.
+#[repr(C)]
+struct EthtoolValue {
+    cmd: u32,
+    data: u32,
+}
+
+/// One legacy SIOCETHTOOL request that takes a `struct ethtool_value`
+/// (ETHTOOL_[GS]{RXCSUM,TXCSUM,SG,TSO,UFO,GSO,GRO,FLAGS} and the like) for
+/// interface `name` on `fd`, a socket in the network namespace to ask
+/// (AF_INET datagram, as ethtool uses). Returns the value the kernel wrote
+/// back, or the errno.
+pub fn ethtool_value(fd: std::os::fd::BorrowedFd<'_>, name: &str, cmd: u32, data: u32) -> std::result::Result<u32, i32> {
+    if name.is_empty() || name.len() >= IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(libc::EINVAL);
+    }
+    let mut value = EthtoolValue { cmd, data };
+    let mut req = IfReqData { name: [0; IFNAMSIZ], data: (&mut value as *mut EthtoolValue).cast(), _pad: [0; 16] };
+    req.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: SIOCETHTOOL reads the interface name and the ifr_data pointer
+    // from an ifreq (IfReqData is its layout, 40 bytes) and reads and
+    // writes the ethtool_value it points to; both live on this stack frame
+    // for the whole call, and the commands this is for take exactly an
+    // ethtool_value.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut req as *mut IfReqData) } < 0 {
+        return Err(last_errno());
+    }
+    Ok(value.data)
+}

@@ -93,9 +93,9 @@ pub fn validate_plugin_control_namespace_name(value: &str, allow_host: bool) -> 
 
 pub use crate::plugin_control_runtime::{plugin_control_reserved_map_name, PLUGIN_CONTROL_RESERVED_MAP_NAMES};
 
-// ---- plugin_control_net.go (RIIR-NEEDS(3c-6), faithful) ----
+// ---- plugin_control_net.go (3c-6) ----
 
-pub const LINUX_INTERFACE_NAME_MAX_BYTES: usize = 15;
+pub use crate::plugin_control_net::LINUX_INTERFACE_NAME_MAX_BYTES;
 
 // ---- plugin_resource_schema.go (RIIR-NEEDS(3c-8), faithful) ----
 

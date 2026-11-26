@@ -11,13 +11,13 @@ use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{GoMap, GoValue};
 
 use crate::config::go_trim_space;
-use crate::plugin_control::PluginControlNetEndpointPolicy;
 use crate::plugin_control_client::pending::{PLUGIN_CONTROL_SOCKET_DEFAULT_TIMEOUT, PLUGIN_CONTROL_SOCKET_MAX_TIMEOUT};
 use crate::plugin_control_client::{
     plugin_control_http_remote_port, plugin_control_http_response_object, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
     validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES,
     PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES,
 };
+use crate::plugin_control_net::require_net_endpoint_access;
 use crate::plugin_control_runtime::pending::{net_namespace_object_field, require_net_access, require_plugin_network_namespace};
 use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost};
 
@@ -34,19 +34,6 @@ fn field(obj: &hv::Object, name: &str) -> Value {
 }
 
 impl PluginControlHost {
-    /// Go `optionalIntObjectField` (plugin_control_net.go, RIIR-NEEDS(3c-6),
-    /// faithful).
-    pub fn optional_int_object_field(&self, obj: &hv::Object, fallback: i64, fields: &[&str]) -> i64 {
-        for name in fields {
-            let raw = field(obj, name);
-            if raw.is_undefined() || raw.is_null() {
-                continue;
-            }
-            return raw.to_integer();
-        }
-        fallback
-    }
-
     /// Go `socketTimeoutObjectField` (plugin_control_socket_api.go,
     /// RIIR-NEEDS(3c-7), faithful).
     pub fn socket_timeout_object_field(&self, obj: &hv::Object, api: &str) -> HostResult<Duration> {
@@ -61,24 +48,6 @@ impl PluginControlHost {
             timeout = Duration::from_millis(milliseconds as u64);
         }
         self.bounded_transport_timeout(timeout, api)
-    }
-
-    /// Go `requireNetEndpointAccess` (plugin_control_net.go,
-    /// RIIR-NEEDS(3c-6), faithful): the policy the endpoint falls under.
-    pub fn require_net_endpoint_policy(
-        &self,
-        operation: &str,
-        interface_name: &str,
-        host: &str,
-        ip: Option<std::net::IpAddr>,
-        port: i64,
-        api: &str,
-    ) -> HostResult<PluginControlNetEndpointPolicy> {
-        let (policy, result) = crate::plugin_control::plugin_control_net_endpoint_policy_for(&self.plugin(), operation, interface_name, host, ip, port);
-        if let Err(err) = result {
-            throwf!("{api}: {err:#}");
-        }
-        Ok(policy)
     }
 
     /// Go `networkBrokerOrThrow`.
@@ -156,11 +125,11 @@ impl PluginControlHost {
         let remote_host = parsed.hostname();
         let remote_ip = veer_sys::goip::parse_ip(&remote_host);
         let policy_host = if remote_ip.is_some() { String::new() } else { remote_host.clone() };
-        req.endpoint_policy = self.require_net_endpoint_policy("http", &interface_name, &policy_host, remote_ip, plugin_control_http_remote_port(&parsed), API)?;
+        req.endpoint_policy = require_net_endpoint_access(self, "http", &interface_name, &policy_host, remote_ip, plugin_control_http_remote_port(&parsed), API)?;
         if req.resolver_ip.is_some() {
             self.require_permission("net.dns")?;
             require_net_access(self, "dns", &interface_name, API)?;
-            req.resolver_policy = self.require_net_endpoint_policy("dns", &interface_name, &remote_host, req.resolver_ip, req.resolver_port, API)?;
+            req.resolver_policy = require_net_endpoint_access(self, "dns", &interface_name, &remote_host, req.resolver_ip, req.resolver_port, API)?;
         }
         let broker = self.network_broker_or_throw(API)?;
         match broker.http_request(req) {
@@ -201,7 +170,7 @@ impl PluginControlHost {
         if let Err(err) = validate_plugin_control_dns_request(&mut req) {
             throwf!("{API}: {err:#}");
         }
-        req.endpoint_policy = self.require_net_endpoint_policy("dns", &interface_name, &req.name.clone(), req.resolver_ip, req.resolver_port, API)?;
+        req.endpoint_policy = require_net_endpoint_access(self, "dns", &interface_name, &req.name.clone(), req.resolver_ip, req.resolver_port, API)?;
         let broker = self.network_broker_or_throw(API)?;
         let response = match broker.dns_lookup(req) {
             Ok(response) => sorted_plugin_control_dns_records(response),

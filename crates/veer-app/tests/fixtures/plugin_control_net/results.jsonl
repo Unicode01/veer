@@ -1,0 +1,379 @@
+{"name":"host/net.link.get/0","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/1","value":{"addresses":["192.0.2.1/24","2001:db8::1/64"],"alias":"","arp":true,"created":false,"gso_max_segs":65535,"gso_max_size":65536,"ifindex":50,"kind":"device","mac":"02:00:00:00:00:50","master_ifindex":0,"master_name":"","mtu":1500,"name":"host0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:host0"]}
+{"name":"host/net.link.get/2","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/3","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/4","error":"net.link.get: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.get/5","error":"net.link.get: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.get/6","error":"net.link.get: namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"host/net.link.get/7","error":"net.link.get: namespace_access for other is not declared","calls":[]}
+{"name":"host/net.link.get/8","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/9","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"wan0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:wan0"]}
+{"name":"host/net.link.get/10","error":"net.link.get: net_access operation link.read on interface xyz0 is not declared","calls":[]}
+{"name":"host/net.link.get/11","error":"name is required","calls":[]}
+{"name":"host/net.link.get/12","error":"name is required","calls":[]}
+{"name":"host/net.link.get/13","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/14","error":"name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.get/15","error":"name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.get/16","error":"net.link.get: net_access operation link.read on interface 5 is not declared","calls":[]}
+{"name":"host/net.link.get/17","error":"net.link.get: net_access operation link.read on interface true is not declared","calls":[]}
+{"name":"host/net.link.get/18","error":"name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.get/19","error":"net.link.get: net_access operation link.read on interface fifteen-bytes-x is not declared","calls":[]}
+{"name":"host/net.link.get/20","error":"name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.get/21","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:eth0"]}
+{"name":"host/net.link.get/22","error":"net.link.get: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.get/23","error":"net.link.get: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.get/24","error":"net.link.get: namespace_access for 5 is not declared","calls":[]}
+{"name":"host/net.link.get/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.link.get/1/noperm","error":"name is required","calls":[]}
+{"name":"host/net.link.get/2/noperm","error":"name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.get/3/noperm","error":"net.link.get: namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"host/net.link.list/0","value":[{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":101,"kind":"veth","mac":"02:00:00:00:10:01","master_ifindex":0,"master_name":"","mtu":1492,"name":"veerlocal0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veervtap0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}],"calls":["list"]}
+{"name":"host/net.link.list/1","value":[{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":101,"kind":"veth","mac":"02:00:00:00:10:01","master_ifindex":0,"master_name":"","mtu":1492,"name":"veerlocal0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veervtap0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}],"calls":["list"]}
+{"name":"host/net.link.list/2","value":[{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":101,"kind":"veth","mac":"02:00:00:00:10:01","master_ifindex":0,"master_name":"","mtu":1492,"name":"veerlocal0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veervtap0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}],"calls":["list"]}
+{"name":"host/net.link.list/3","value":[{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":101,"kind":"veth","mac":"02:00:00:00:10:01","master_ifindex":0,"master_name":"","mtu":1492,"name":"veerlocal0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veervtap0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}],"calls":["list"]}
+{"name":"host/net.link.list/4","error":"net.link.list: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.list/5","error":"net.link.list: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.link.list/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.link.getOffloads/0","value":{"gro":false},"calls":["getOffloads:eth0"]}
+{"name":"host/net.link.getOffloads/1","value":{"gro":true,"sg":true,"tso":false},"calls":["getOffloads:host0"]}
+{"name":"host/net.link.getOffloads/2","value":{"gro":false},"calls":["getOffloads:wan0"]}
+{"name":"host/net.link.getOffloads/3","error":"net.link.getOffloads: net_access operation link.read on interface xyz0 is not declared","calls":[]}
+{"name":"host/net.link.getOffloads/4","error":"name is required","calls":[]}
+{"name":"host/net.link.ensureBridge/0","error":"net.link.ensureBridge: name is required","calls":[]}
+{"name":"host/net.link.ensureBridge/1","error":"net.link.ensureBridge: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureBridge/2","error":"net.link.ensureBridge: name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.ensureBridge/3","error":"request is required","calls":[]}
+{"name":"host/net.link.ensureBridge/4","error":"net.link.ensureBridge: name is required","calls":[]}
+{"name":"host/net.link.ensureBridge/5","error":"net.link.ensureBridge: net_access operation link.create on interface xyz0 is not declared","calls":[]}
+{"name":"host/net.link.ensureBridge/6","error":"net.link.ensureBridge: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureBridge/7","error":"net.link.ensureBridge: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.link.ensureBridge/8","error":"net.link.ensureBridge: namespace_access for other is not declared","calls":[]}
+{"name":"host/net.link.ensureBridge/9","error":"request is required","calls":[]}
+{"name":"host/net.link.ensureBridge/10","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":60,"kind":"bridge","mac":"02:00:00:00:00:60","master_ifindex":0,"master_name":"","mtu":1500,"name":"veerbr0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":true,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["ensureBridge:veerbr0:1500:true"]}
+{"name":"host/net.link.ensureBridge/0/seed:other_plugin","error":"net.link.ensureBridge: link br7 is owned by plugin other_plugin","calls":[]}
+{"name":"host/net.link.ensureBridge/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.link.ensureBridge/1/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.link.ensureVeth/0","error":"net.link.ensureVeth: peer is required","calls":[]}
+{"name":"host/net.link.ensureVeth/1","error":"net.link.ensureVeth: host and peer must be different","calls":[]}
+{"name":"host/net.link.ensureVeth/2","error":"net.link.ensureVeth: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureVeth/3","error":"net.link.ensureVeth: net_access operation link.create on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.ensureVeth/4","error":"net.link.ensureVeth: net_access operation link.create on interface eth1 is not declared","calls":[]}
+{"name":"host/net.link.ensureVeth/5","error":"net.link.ensureVeth: peer contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.ensureVeth/6","value":{"created":true,"host":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":0,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":102,"peer_name":"veer1","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"peer":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":0,"name":"veer1","namespace":"host","oper_state":"","parent":"","peer_ifindex":102,"peer_name":"veer0","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}},"calls":["ensureVeth:veer0:veer1:0:true"]}
+{"name":"host/net.link.ensureVeth/7","error":"net.link.ensureVeth: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureVeth/0/seed:other_plugin","error":"net.link.ensureVeth: link veer1 is owned by plugin other_plugin","calls":[]}
+{"name":"host/net.link.ensureDummy/0","error":"net.link.ensureDummy: name is required","calls":[]}
+{"name":"host/net.link.ensureDummy/1","error":"net.link.ensureDummy: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureDummy/2","error":"net.link.ensureDummy: net_access operation link.create on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.ensureDummy/3","error":"net.link.ensureDummy: name contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.ensureHelperWAN/0","error":"net.link.ensureHelperWAN: name is required","calls":[]}
+{"name":"host/net.link.ensureHelperWAN/1","error":"net.link.ensureHelperWAN: net_access operation link.create on interface wan0 is not declared","calls":[]}
+{"name":"host/net.link.ensureHelperWAN/2","error":"net.link.ensureHelperWAN: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureMacvlan/0","error":"net.link.ensureMacvlan: parent is required","calls":[]}
+{"name":"host/net.link.ensureMacvlan/1","error":"net.link.ensureMacvlan: name and parent must be different","calls":[]}
+{"name":"host/net.link.ensureMacvlan/2","error":"net.link.ensureMacvlan: mode must be bridge, private, vepa or passthru","calls":[]}
+{"name":"host/net.link.ensureMacvlan/3","error":"net.link.ensureMacvlan: mac must be a unicast address","calls":[]}
+{"name":"host/net.link.ensureMacvlan/4","error":"net.link.ensureMacvlan: mac must not be all zero","calls":[]}
+{"name":"host/net.link.ensureMacvlan/5","error":"net.link.ensureMacvlan: mac must be a 6-byte address","calls":[]}
+{"name":"host/net.link.ensureMacvlan/6","value":{"created":true,"link":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"macvlan","mac":"","master_ifindex":0,"master_name":"","mtu":0,"name":"veer0","namespace":"host","oper_state":"","parent":"wan0","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0}},"calls":["ensureMacvlan:veer0:wan0:bridge::0:true"]}
+{"name":"host/net.link.ensureMacvlan/7","error":"net.link.ensureMacvlan: net_access operation link.read on interface xyz0 is not declared","calls":[]}
+{"name":"host/net.link.ensureMacvlan/8","error":"net.link.ensureMacvlan: net_access operation link.create on interface eth1 is not declared","calls":[]}
+{"name":"host/net.link.ensureMacvlan/9","error":"net.link.ensureMacvlan: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureVLAN/0","error":"net.link.ensureVLAN: vlan_id must be between 1 and 4094","calls":[]}
+{"name":"host/net.link.ensureVLAN/1","error":"net.link.ensureVLAN: vlan_id must be between 1 and 4094","calls":[]}
+{"name":"host/net.link.ensureVLAN/2","error":"net.link.ensureVLAN: protocol must be 802.1q or 802.1ad","calls":[]}
+{"name":"host/net.link.ensureVLAN/3","error":"net.link.ensureVLAN: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.ensureVLAN/4","error":"net.link.ensureVLAN: name and parent must be different","calls":[]}
+{"name":"host/net.link.ensureVLAN/5","value":{"created":true,"link":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"vlan","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":0,"name":"veer0","namespace":"host","oper_state":"","parent":"wan0","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":5,"vlan_protocol":"802.1q","vrf_table":0}},"calls":["ensureVLAN:veer0:wan0:5:802.1q:0:true"]}
+{"name":"host/net.link.ensureVRF/0","error":"net.link.ensureVRF: table must be between 1 and 4294967295","calls":[]}
+{"name":"host/net.link.ensureVRF/1","error":"net.link.ensureVRF: table must be between 1 and 4294967295","calls":[]}
+{"name":"host/net.link.ensureVRF/2","error":"net.link.ensureVRF: table must be between 1 and 4294967295","calls":[]}
+{"name":"host/net.link.ensureVRF/3","value":{"created":true,"link":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"vrf","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":7}},"calls":["ensureVRF:veer0:7:true"]}
+{"name":"host/net.link.ensureVRF/4","error":"net.link.ensureVRF: net_access operation link.create on interface eth1 is not declared","calls":[]}
+{"name":"host/net.link.ensureVRF/5","error":"net.link.ensureVRF: name is required","calls":[]}
+{"name":"host/net.link.delete/0","error":"net.link.delete: only links created and owned by this plugin may be deleted","calls":[]}
+{"name":"host/net.link.delete/1","error":"net.link.delete: net_access operation link.delete on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.delete/2","error":"name is required","calls":[]}
+{"name":"host/net.link.delete/3","error":"net.link.delete: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.delete/0/seed:other_plugin","error":"net.link.delete: link veer0 is owned by plugin other_plugin","calls":[]}
+{"name":"host/net.link.release/0","undefined":true,"calls":[]}
+{"name":"host/net.link.release/1","error":"net.link.release: net_access operation link.create on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.release/2","error":"net.link.release: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.link.release/0/seed:other_plugin","error":"net.link.release: link veer0 is owned by plugin other_plugin","calls":[]}
+{"name":"host/net.link.release/0/seed:probe","undefined":true,"calls":[]}
+{"name":"host/net.link.owned/0","value":[],"calls":[]}
+{"name":"host/net.link.owned/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.link.setMaster/0","error":"net.link.setMaster: master is required","calls":[]}
+{"name":"host/net.link.setMaster/1","error":"net.link.setMaster: link and master must be different","calls":[]}
+{"name":"host/net.link.setMaster/2","error":"net.link.setMaster: net_access operation link.master on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setMaster/3","error":"net.link.setMaster: net_access operation link.master on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setMaster/4","error":"net.link.setMaster: master contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.link.clearMaster/0","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:veer0","clearMaster:veer0"]}
+{"name":"host/net.link.clearMaster/1","value":{"addresses":["192.0.2.1/24","2001:db8::1/64"],"alias":"","arp":true,"created":false,"gso_max_segs":65535,"gso_max_size":65536,"ifindex":50,"kind":"device","mac":"02:00:00:00:00:50","master_ifindex":0,"master_name":"","mtu":1500,"name":"host0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:host0","clearMaster:host0"]}
+{"name":"host/net.link.clearMaster/2","error":"net.link.clearMaster: net_access operation link.master on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.clearMaster/3","error":"name is required","calls":[]}
+{"name":"host/net.link.clearMaster/4","error":"net.link.clearMaster: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.link.setUp/0","undefined":true,"calls":["get:veer0","setUp:veer0:true"]}
+{"name":"host/net.link.setUp/1","undefined":true,"calls":["get:veer0","setUp:veer0:true"]}
+{"name":"host/net.link.setUp/2","undefined":true,"calls":["get:veer0","setUp:veer0:true"]}
+{"name":"host/net.link.setUp/3","undefined":true,"calls":["get:host0","setUp:host0:true"]}
+{"name":"host/net.link.setUp/4","error":"net.link.setUp: net_access operation link.state on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setUp/5","error":"net.link.setUp: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.link.setUp/6","error":"name is required","calls":[]}
+{"name":"host/net.link.setMTU/0","undefined":true,"calls":["get:veer0","setMTU:veer0:1492"]}
+{"name":"host/net.link.setMTU/1","undefined":true,"calls":["get:host0","setMTU:host0:1500"]}
+{"name":"host/net.link.setMTU/2","error":"net.link.setMTU: mtu is required","calls":[]}
+{"name":"host/net.link.setMTU/3","error":"net.link.setMTU: mtu is required","calls":[]}
+{"name":"host/net.link.setMTU/4","error":"net.link.setMTU: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.setMTU/5","undefined":true,"calls":["get:veer0","setMTU:veer0:1492"]}
+{"name":"host/net.link.setMTU/6","undefined":true,"calls":["get:veer0","setMTU:veer0:1492"]}
+{"name":"host/net.link.setMTU/7","error":"net.link.setMTU: mtu must be between 576 and 65535","calls":[]}
+{"name":"host/net.link.setMTU/8","error":"net.link.setMTU: net_access operation link.state on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setARP/0","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:veer0","setARP:veer0:true"]}
+{"name":"host/net.link.setARP/1","error":"net.link.setARP: enabled is required","calls":[]}
+{"name":"host/net.link.setARP/2","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:veer0","setARP:veer0:true"]}
+{"name":"host/net.link.setARP/3","value":{"addresses":["192.0.2.1/24","2001:db8::1/64"],"alias":"","arp":true,"created":false,"gso_max_segs":65535,"gso_max_size":65536,"ifindex":50,"kind":"device","mac":"02:00:00:00:00:50","master_ifindex":0,"master_name":"","mtu":1500,"name":"host0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:host0","setARP:host0:true"]}
+{"name":"host/net.link.setARP/4","error":"net.link.setARP: net_access operation link.state on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setPromiscuous/0","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":102,"kind":"veth","mac":"02:00:00:00:10:02","master_ifindex":0,"master_name":"","mtu":1492,"name":"veer0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:veer0","setPromiscuous:veer0:false"]}
+{"name":"host/net.link.setPromiscuous/1","error":"net.link.setPromiscuous: enabled is required","calls":[]}
+{"name":"host/net.link.setPromiscuous/2","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":60,"kind":"bridge","mac":"02:00:00:00:00:60","master_ifindex":0,"master_name":"","mtu":1500,"name":"veerbr0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":true,"tun_mode":"","tun_vnet_hdr":false,"up":false,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:veerbr0","setPromiscuous:veerbr0:true"]}
+{"name":"host/net.link.setPromiscuous/3","error":"net.link.setPromiscuous: net_access operation link.state on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setOffloads/0","undefined":true,"calls":["get:veer0","getOffloads:veer0"]}
+{"name":"host/net.link.setOffloads/1","error":"net.link.setOffloads: current tso state is unavailable; refusing an untracked host-interface mutation","calls":["get:veer0","getOffloads:veer0"]}
+{"name":"host/net.link.setOffloads/2","error":"net.link.setOffloads: unsupported feature \"bogus\"","calls":[]}
+{"name":"host/net.link.setOffloads/3","error":"net.link.setOffloads: at least one feature is required","calls":[]}
+{"name":"host/net.link.setOffloads/4","error":"net.link.setOffloads: features are required","calls":[]}
+{"name":"host/net.link.setOffloads/5","error":"net.link.setOffloads: at least one feature is required","calls":[]}
+{"name":"host/net.link.setOffloads/6","undefined":true,"calls":["get:host0","getOffloads:host0"]}
+{"name":"host/net.link.setOffloads/7","undefined":true,"calls":["get:host0","getOffloads:host0"]}
+{"name":"host/net.link.setOffloads/8","error":"net.link.setOffloads: net_access operation link.offload on interface eth0 is not declared","calls":[]}
+{"name":"host/net.link.setOffloads/9","error":"net.link.setOffloads: current lro state is unavailable; refusing an untracked host-interface mutation","calls":["get:host0","getOffloads:host0"]}
+{"name":"host/net.link.setGSO/0","error":"net.link.setGSO: current GSO limits are unavailable; refusing an untracked host-interface mutation","calls":["get:veer0"]}
+{"name":"host/net.link.setGSO/1","error":"net.link.setGSO: max_segs must be between 1 and 65535","calls":[]}
+{"name":"host/net.link.setGSO/2","error":"net.link.setGSO: unsupported limit \"x\"","calls":[]}
+{"name":"host/net.link.setGSO/3","error":"net.link.setGSO: limits are required","calls":[]}
+{"name":"host/net.link.setGSO/4","error":"net.link.setGSO: max_size must be between 576 and 65536","calls":[]}
+{"name":"host/net.link.setGSO/5","value":{"addresses":["192.0.2.1/24","2001:db8::1/64"],"alias":"","arp":true,"created":false,"gso_max_segs":65535,"gso_max_size":65536,"ifindex":50,"kind":"device","mac":"02:00:00:00:00:50","master_ifindex":0,"master_name":"","mtu":1500,"name":"host0","namespace":"host","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":["get:host0"]}
+{"name":"host/net.link.setGSO/6","error":"net.link.setGSO: max_size must be between 576 and 65536","calls":[]}
+{"name":"host/net.link.setGSO/7","error":"net.link.setGSO: net_access operation link.offload on interface eth0 is not declared","calls":[]}
+{"name":"host/net.addr.replace/0","error":"net.addr.replace: cidr is required","calls":[]}
+{"name":"host/net.addr.replace/1","error":"net.addr.replace: cidr: invalid CIDR address: bogus","calls":["get:veer0"]}
+{"name":"host/net.addr.replace/2","undefined":true,"calls":["get:host0"]}
+{"name":"host/net.addr.replace/3","undefined":true,"calls":["get:host0","addrReplace:host0:192.0.2.9/24"]}
+{"name":"host/net.addr.replace/4","error":"net.addr.replace: net_access operation addr.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.addr.replace/5","error":"net.addr.replace: cidr: invalid CIDR address: 192.0.2.1","calls":["get:veer0"]}
+{"name":"host/net.addr.replace/6","error":"request is required","calls":[]}
+{"name":"host/net.addr.delete/0","undefined":true,"calls":["get:veer0","addrDelete:veer0:192.0.2.1/24"]}
+{"name":"host/net.addr.delete/1","undefined":true,"calls":["get:veer0","addrDelete:veer0:2001:db8::1/64"]}
+{"name":"host/net.addr.delete/2","error":"net.addr.delete: cidr: invalid CIDR address: bad","calls":["get:veer0"]}
+{"name":"host/net.route.replace/0","error":"net.route.replace: dev is required for route.write net_access","calls":[]}
+{"name":"host/net.route.replace/1","error":"net.route.replace: net_access operation route.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.route.replace/2","error":"net.route.replace: gateway does not match destination address family","calls":[]}
+{"name":"host/net.route.replace/3","error":"net.route.replace: nexthops must be an array","calls":[]}
+{"name":"host/net.route.replace/4","error":"net.route.replace: nexthops count must be between 1 and 64","calls":[]}
+{"name":"host/net.route.replace/5","error":"net.route.replace: nexthop 0 is missing","calls":[]}
+{"name":"host/net.route.replace/6","error":"net.route.replace: nexthop 0 must be an object","calls":[]}
+{"name":"host/net.route.replace/7","undefined":true,"calls":["get:eth0","get:veer0","routeSnapshot:192.0.2.0/24|254|0","get:eth0","get:veer0","routeReplace:192.0.2.0/24:::254:0"]}
+{"name":"host/net.route.replace/8","error":"net.route.replace: dst is required","calls":[]}
+{"name":"host/net.route.replace/9","error":"net.route.replace: dst: invalid CIDR address: bogus","calls":[]}
+{"name":"host/net.route.replace/10","error":"net.route.replace: table out of range","calls":[]}
+{"name":"host/net.route.replace/11","error":"net.route.replace: metric out of range","calls":[]}
+{"name":"host/net.route.replace/12","error":"net.route.replace: scope out of range","calls":[]}
+{"name":"host/net.route.replace/13","error":"net.route.transaction: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.route.replace/14","error":"net.route.replace: src must be an IP address","calls":[]}
+{"name":"host/net.route.replace/15","error":"net.route.replace: dev and gateway cannot be combined with nexthops","calls":[]}
+{"name":"host/net.route.replace/0/noperm","error":"net.route.replace: dev is required for route.write net_access","calls":[]}
+{"name":"host/net.route.replace/1/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.route.delete/0","error":"net.route.delete: dev is required for route.write net_access","calls":[]}
+{"name":"host/net.route.delete/1","error":"net.route.delete: net_access operation route.write on interface xyz0 is not declared","calls":[]}
+{"name":"host/net.route.transaction/0","error":"net.route.transaction: operations are required","calls":[]}
+{"name":"host/net.route.transaction/1","error":"net.route.transaction: operation count must be between 1 and 128","calls":[]}
+{"name":"host/net.route.transaction/2","error":"net.route.transaction: operations must be an array","calls":[]}
+{"name":"host/net.route.transaction/3","error":"net.route.transaction: operations must be an array","calls":[]}
+{"name":"host/net.route.transaction/4","error":"net.route.transaction: operation 0 is missing","calls":[]}
+{"name":"host/net.route.transaction/5","error":"net.route.transaction: operation 0 op must be replace or delete","calls":[]}
+{"name":"host/net.route.transaction/6","error":"net.route.transaction: dev is required for route.write net_access","calls":[]}
+{"name":"host/net.route.transaction/7","error":"net.route.transaction: net_access operation route.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.route.transaction/8","error":"net.route.transaction: duplicate route slot 192.0.2.0/24|254|0","calls":[]}
+{"name":"host/net.route.transaction/9","error":"net.route.transaction: all operations must target the same namespace","calls":[]}
+{"name":"host/net.rule.replace/0","error":"net.rule.replace: priority must be between 1 and 32765","calls":[]}
+{"name":"host/net.rule.replace/1","error":"net.rule.replace: priority must be between 1 and 32765","calls":[]}
+{"name":"host/net.rule.replace/2","error":"net.rule.replace: table must be positive","calls":[]}
+{"name":"host/net.rule.replace/3","error":"net.rule.replace: mask requires mark","calls":[]}
+{"name":"host/net.rule.replace/4","error":"net.rule.replace: mark must be between 0 and 4294967295","calls":[]}
+{"name":"host/net.rule.replace/5","error":"net.rule.replace: fwmark must be between 0 and 4294967295","calls":[]}
+{"name":"host/net.rule.replace/6","error":"net.rule.replace: src does not match family ipv6","calls":[]}
+{"name":"host/net.rule.replace/7","error":"net.rule.replace: family must be ipv4 or ipv6","calls":[]}
+{"name":"host/net.rule.replace/8","error":"net.rule.replace: family must be ipv4 or ipv6","calls":[]}
+{"name":"host/net.rule.replace/9","error":"net.rule.replace: net_access operation rule.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.rule.replace/10","error":"net.rule.replace: dst: invalid CIDR address: bogus","calls":[]}
+{"name":"host/net.rule.replace/11","error":"net.rule.replace: iif contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.rule.replace/12","error":"net.rule.replace: oif contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.rule.replace/13","error":"net.rule.replace: net_access operation rule.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.rule.replace/0/noperm","error":"net.rule.replace: priority must be between 1 and 32765","calls":[]}
+{"name":"host/net.rule.replace/1/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.rule.delete/0","error":"net.rule.delete: net_access operation rule.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.rule.transaction/0","error":"net.rule.transaction: duplicate policy rule slot ipv4|10|100|||0|0|false|||false","calls":[]}
+{"name":"host/net.rule.transaction/1","error":"net.rule.transaction: net_access operation rule.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.neigh.replace/0","error":"net.neigh.replace: mac is required","calls":[]}
+{"name":"host/net.neigh.replace/1","error":"net.neigh.replace: ip is invalid","calls":[]}
+{"name":"host/net.neigh.replace/2","error":"net.neigh.replace: mac must be a unicast address","calls":[]}
+{"name":"host/net.neigh.replace/3","error":"net.neigh.replace: state must be permanent or noarp","calls":[]}
+{"name":"host/net.neigh.replace/4","error":"net.neigh.replace: vlan must be between 0 and 4094","calls":[]}
+{"name":"host/net.neigh.replace/5","error":"net.neigh.replace: net_access operation neigh.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.neigh.replace/6","error":"net.neigh.replace: interface contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"host/net.neigh.replace/7","error":"net.neigh.transaction: namespace_access for bad is not declared","calls":[]}
+{"name":"host/net.neigh.delete/0","error":"net.neigh.delete: state must be permanent or noarp","calls":[]}
+{"name":"host/net.neigh.delete/1","error":"net.neigh.delete: net_access operation neigh.write on interface wan0 is not declared","calls":[]}
+{"name":"host/net.neigh.delete/2","error":"net.neigh.delete: ip is invalid","calls":[]}
+{"name":"host/net.neigh.transaction/0","error":"net.neigh.transaction: mac is required","calls":[]}
+{"name":"host/net.neigh.transaction/1","error":"net.neigh.transaction: duplicate neighbor slot eth0|192.0.2.1|0","calls":[]}
+{"name":"host/net.neigh.transaction/2","value":{"operations":1,"status":"completed"},"calls":["get:eth0","neighSnapshot:eth0|192.0.2.1|0","get:eth0","neighDelete:eth0|192.0.2.1|0"]}
+{"name":"host/net.neigh.transaction/3","error":"net.neigh.transaction: all operations must target the same namespace","calls":[]}
+{"name":"host/net.neigh.list/0","value":{"items":[{"family":"ipv4","flags":1,"flags_ext":0,"interface":"eth0","ip":"192.0.2.2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":0,"vlan":0},{"family":"ipv4","flags":0,"flags_ext":2,"interface":"eth0","ip":"192.0.2.3","mac":"02:00:00:00:00:03","namespace":"host","state":"stale|noarp","type":1,"vlan":7},{"family":"ipv6","flags":0,"flags_ext":0,"interface":"eth0","ip":"2001:db8::2","mac":"02:00:00:00:00:04","namespace":"host","state":"permanent","type":0,"vlan":0}],"truncated":false},"calls":["neigh-list:eth0:all"]}
+{"name":"host/net.neigh.list/1","value":{"items":[{"family":"ipv4","flags":1,"flags_ext":0,"interface":"eth0","ip":"192.0.2.2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":0,"vlan":0},{"family":"ipv4","flags":0,"flags_ext":2,"interface":"eth0","ip":"192.0.2.3","mac":"02:00:00:00:00:03","namespace":"host","state":"stale|noarp","type":1,"vlan":7}],"truncated":true},"calls":["neigh-list:eth0:ipv4"]}
+{"name":"host/net.neigh.list/2","value":{"items":[{"family":"ipv4","flags":1,"flags_ext":0,"interface":"eth0","ip":"192.0.2.2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":0,"vlan":0}],"truncated":true},"calls":["neigh-list:eth0:ipv6"]}
+{"name":"host/net.neigh.list/3","error":"net.neigh.list: family must be all, ipv4, or ipv6","calls":[]}
+{"name":"host/net.neigh.list/4","error":"net.neigh.list: limit must be between 1 and 4096","calls":[]}
+{"name":"host/net.neigh.list/5","error":"net.neigh.list: limit must be between 1 and 4096","calls":[]}
+{"name":"host/net.neigh.list/6","error":"net.neigh.list: net_access operation neigh.read on interface wan0 is not declared","calls":[]}
+{"name":"host/net.neigh.list/7","value":{"items":[{"family":"ipv4","flags":1,"flags_ext":0,"interface":"eth0","ip":"192.0.2.2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":0,"vlan":0},{"family":"ipv4","flags":0,"flags_ext":2,"interface":"eth0","ip":"192.0.2.3","mac":"02:00:00:00:00:03","namespace":"host","state":"stale|noarp","type":1,"vlan":7},{"family":"ipv6","flags":0,"flags_ext":0,"interface":"eth0","ip":"2001:db8::2","mac":"02:00:00:00:00:04","namespace":"host","state":"permanent","type":0,"vlan":0}],"truncated":false},"calls":["neigh-list:eth0:all"]}
+{"name":"host/net.neigh.list/8","error":"net.neigh.list: network provider is unavailable on this platform","calls":[]}
+{"name":"host/net.neigh.list/9","error":"net.neigh.list: interface is required","calls":[]}
+{"name":"host/net.neigh.list/10","error":"request is required","calls":[]}
+{"name":"host/net.neigh.list/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.bridge.fdb.list/0","value":{"items":[{"bridge":"br0","flags":2,"flags_ext":0,"interface":"tap1","mac":"02:00:00:00:00:01","namespace":"host","state":"permanent","type":0,"vlan":1},{"bridge":"br0","flags":0,"flags_ext":0,"interface":"tap2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":1,"vlan":0}],"truncated":false},"calls":["fdb-list:eth0"]}
+{"name":"host/net.bridge.fdb.list/1","value":{"items":[{"bridge":"br0","flags":2,"flags_ext":0,"interface":"tap1","mac":"02:00:00:00:00:01","namespace":"host","state":"permanent","type":0,"vlan":1}],"truncated":true},"calls":["fdb-list:eth0"]}
+{"name":"host/net.bridge.fdb.list/2","error":"net.bridge.fdb.list: limit must be between 1 and 4096","calls":[]}
+{"name":"host/net.bridge.fdb.list/3","value":{"items":[{"bridge":"br0","flags":2,"flags_ext":0,"interface":"tap1","mac":"02:00:00:00:00:01","namespace":"host","state":"permanent","type":0,"vlan":1},{"bridge":"br0","flags":0,"flags_ext":0,"interface":"tap2","mac":"02:00:00:00:00:02","namespace":"host","state":"reachable","type":1,"vlan":0}],"truncated":false},"calls":["fdb-list:eth0"]}
+{"name":"host/net.bridge.fdb.list/4","error":"net.bridge.fdb.list: net_access operation bridge.fdb.read on interface wan0 is not declared","calls":[]}
+{"name":"host/net.prefix.subnet/0","value":"2001:db8:0:5::/64","calls":[]}
+{"name":"host/net.prefix.subnet/1","value":"2001:db8:1:ff00::/56","calls":[]}
+{"name":"host/net.prefix.subnet/2","value":"2001:db8::/48","calls":[]}
+{"name":"host/net.prefix.subnet/3","error":"net.prefix.subnet: subnet_index must be zero when prefix lengths are equal","calls":[]}
+{"name":"host/net.prefix.subnet/4","error":"net.prefix.subnet: new_length must be between 0 and 128","calls":[]}
+{"name":"host/net.prefix.subnet/5","error":"net.prefix.subnet: new_length must be between 0 and 128","calls":[]}
+{"name":"host/net.prefix.subnet/6","error":"net.prefix.subnet: index must not be negative","calls":[]}
+{"name":"host/net.prefix.subnet/7","error":"net.prefix.subnet: subnet_index 65536 exceeds /64 capacity","calls":[]}
+{"name":"host/net.prefix.subnet/8","error":"net.prefix.subnet: assigned_prefix_length must be between /48 and /128","calls":[]}
+{"name":"host/net.prefix.subnet/9","error":"net.prefix.subnet: must be a valid IPv6 CIDR prefix","calls":[]}
+{"name":"host/net.prefix.subnet/10","error":"net.prefix.subnet: must be a valid IPv6 CIDR prefix","calls":[]}
+{"name":"host/net.prefix.subnet/11","error":"net.prefix.subnet: prefix is required","calls":[]}
+{"name":"host/net.prefix.subnet/12","error":"net.prefix.subnet: assigned subnet selection wider than 64 bits is not supported","calls":[]}
+{"name":"host/net.prefix.subnet/13","error":"net.prefix.subnet: assigned subnet selection wider than 64 bits is not supported","calls":[]}
+{"name":"host/net.prefix.subnet/14","value":"2001:db8::/64","calls":[]}
+{"name":"host/net.prefix.subnet/15","error":"request is required","calls":[]}
+{"name":"host/net.prefix.subnet/16","error":"net.prefix.subnet: prefix is required","calls":[]}
+{"name":"host/net.prefix.subnet/0/noperm","value":"2001:db8:0:5::/64","calls":[]}
+{"name":"host/net.lease.list/0","value":[],"calls":[]}
+{"name":"host/net.lease.list/0/noperm","error":"permission net.admin is required","calls":[]}
+{"name":"host/net.lease.restore/0","value":{"key":"x|1|0","restored":false,"type":"net.route"},"calls":[]}
+{"name":"host/net.lease.restore/1","value":{"key":"veer0","restored":false,"type":"net.link"},"calls":[]}
+{"name":"host/net.lease.restore/2","error":"net.lease.restore: unsupported resource type \"net.bogus\"","calls":[]}
+{"name":"host/net.lease.restore/3","error":"net.lease.restore: type is required","calls":[]}
+{"name":"host/net.lease.restore/4","error":"net.lease.restore: key is required","calls":[]}
+{"name":"host/net.lease.restore/5","error":"net.lease.restore: invalid key","calls":[]}
+{"name":"host/net.lease.restore/6","error":"net.lease.restore: type is required","calls":[]}
+{"name":"host/net.lease.restore/7","error":"net.lease.restore: invalid key","calls":[]}
+{"name":"pure/validateRoute/0","value":{"interfaces":["host0","host1"],"key":"0.0.0.0/0|254|10","request":{"namespace":"host","dst":"0.0.0.0/0","table":254,"metric":10,"nexthops":[{"gateway":"192.0.2.1","dev":"host0","weight":1},{"gateway":"192.0.2.2","dev":"host1","weight":2,"onlink":true}]}},"calls":[]}
+{"name":"pure/validateRoute/1","value":{"interfaces":["host0"],"key":"192.0.2.0/24|254|0","request":{"namespace":"host","dst":"192.0.2.0/24","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/2","value":{"interfaces":["host0"],"key":"192.0.2.7/32|254|0","request":{"namespace":"host","dst":"192.0.2.7/32","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/3","value":{"interfaces":["host0"],"key":"2001:db8::7/128|5|0","request":{"namespace":"host","dst":"2001:db8::7/128","dev":"host0","table":5}},"calls":[]}
+{"name":"pure/validateRoute/4","value":{"interfaces":["host0"],"key":"::/0|254|0","request":{"namespace":"host","dst":"::/0","gateway":"2001:db8::1","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/5","value":{"interfaces":["host0"],"key":"::/0|254|0","request":{"namespace":"host","dst":"::/0","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/6","value":{"interfaces":["host0"],"key":"::/0|254|0","request":{"namespace":"host","dst":"::/0","dev":"host0","src":"2001:db8::1","table":254}},"calls":[]}
+{"name":"pure/validateRoute/7","value":{"interfaces":["host0"],"key":"lab/192.0.2.0/24|254|0","request":{"namespace":"lab","dst":"192.0.2.0/24","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/8","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/validateRoute/9","error":"dev is required","calls":[]}
+{"name":"pure/validateRoute/10","value":{"interfaces":["host0"],"key":"192.0.2.0/24|254|0","request":{"namespace":"host","dst":"192.0.2.0/24","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/11","value":{"interfaces":["host0"],"key":"192.0.2.0/24|254|0","request":{"namespace":"host","dst":"192.0.2.0/24","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/12","error":"nexthops[1] duplicates dev/gateway h0/192.0.2.1","calls":[]}
+{"name":"pure/validateRoute/13","value":{"interfaces":["host0"],"key":"192.0.2.0/24|254|0","request":{"namespace":"host","dst":"192.0.2.0/24","gateway":"192.0.2.1","dev":"host0","table":254}},"calls":[]}
+{"name":"pure/validateRoute/14","error":"scope out of range","calls":[]}
+{"name":"pure/validateRoute/15","error":"dst: invalid CIDR address: x/33","calls":[]}
+{"name":"pure/validateRoute/16","error":"dst is required","calls":[]}
+{"name":"pure/routeKey/0","value":{"interfaces":[],"key":"::/0|254|0","normalized":{"namespace":"host","dst":"::/0","gateway":"2001:db8::1","table":254}},"calls":[]}
+{"name":"pure/routeKey/1","value":{"interfaces":[],"key":"0.0.0.0/0|254|0","normalized":{"namespace":"host","dst":"0.0.0.0/0","table":254}},"calls":[]}
+{"name":"pure/routeKey/2","value":{"interfaces":[],"key":"10.0.0.1/32|254|0","normalized":{"namespace":"host","dst":"10.0.0.1/32","table":254}},"calls":[]}
+{"name":"pure/routeKey/3","value":{"interfaces":[],"key":"lab/10.0.0.0/8|254|3","normalized":{"namespace":"lab","dst":"10.0.0.0/8","table":254,"metric":3}},"calls":[]}
+{"name":"pure/routeKey/4","value":{"interfaces":[],"key":"bogus|254|0","normalized":{"namespace":"host","dst":"bogus","table":254}},"calls":[]}
+{"name":"pure/routeKey/5","value":{"interfaces":["a","b"],"key":"10.0.0.0/8|254|0","normalized":{"namespace":"host","dst":"10.0.0.0/8","table":254,"nexthops":[{"gateway":"10.0.0.1","dev":"a","weight":2},{"gateway":"10.0.0.1","dev":"a","weight":3},{"gateway":"10.0.0.2","dev":"b","weight":1}]}},"calls":[]}
+{"name":"pure/normalizeRule/0","value":{"key":"ipv4|1000|100|192.0.2.0/24||17|255|true|eth0||false","request":{"namespace":"host","family":"ipv4","priority":1000,"table":100,"src":"192.0.2.0/24","mark":17,"mask":255,"has_mask":true,"iif":"eth0"}},"calls":[]}
+{"name":"pure/normalizeRule/1","value":{"key":"ipv6|1|1||2001:db8::/32|0|0|false|||false","request":{"namespace":"host","family":"ipv6","priority":1,"table":1,"dst":"2001:db8::/32"}},"calls":[]}
+{"name":"pure/normalizeRule/2","value":{"key":"ipv6|1|1|||0|0|false|||false","request":{"namespace":"host","family":"ipv6","priority":1,"table":1}},"calls":[]}
+{"name":"pure/normalizeRule/3","value":{"key":"ipv4|1|1|||1|0|false|||false","request":{"namespace":"host","family":"ipv4","priority":1,"table":1,"mark":1}},"calls":[]}
+{"name":"pure/normalizeRule/4","value":{"error":"src does not match family ipv6","key":"ipv6|1|1|||0|0|false|||false"},"calls":[]}
+{"name":"pure/normalizeRule/5","value":{"error":"src: invalid CIDR address: bogus","key":"ipv4|1|1|||0|0|false|||false"},"calls":[]}
+{"name":"pure/normalizeRule/6","value":{"error":"family must be ipv4 or ipv6","key":"x|1|1|||0|0|false|||false"},"calls":[]}
+{"name":"pure/normalizeRule/7","value":{"error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","key":"IPV4|1|1|||0|0|false|||false"},"calls":[]}
+{"name":"pure/normalizeRule/8","value":{"error":"family must be ipv4 or ipv6","key":"|1|1|||0|5|false|||false"},"calls":[]}
+{"name":"pure/normalizeRule/9","value":{"key":"ipv4|1|1|192.0.2.0/24|10.0.0.0/8|0|0|false|||false","request":{"namespace":"host","family":"ipv4","priority":1,"table":1,"src":"192.0.2.0/24","dst":"10.0.0.0/8"}},"calls":[]}
+{"name":"pure/normalizeNeigh/0","value":{"key":"eth0|192.0.2.1|0","request":{"namespace":"host","interface":"eth0","ip":"192.0.2.1","mac":"02:00:00:00:00:01","state":"permanent"}},"calls":[]}
+{"name":"pure/normalizeNeigh/1","value":{"key":"eth0|2001:db8::1|0","request":{"namespace":"host","interface":"eth0","ip":"2001:db8::1","state":"permanent"}},"calls":[]}
+{"name":"pure/normalizeNeigh/2","value":{"error":"mac is required","key":"eth0|2001:db8::1|0"},"calls":[]}
+{"name":"pure/normalizeNeigh/3","value":{"error":"ip is invalid","key":"eth0|x|0"},"calls":[]}
+{"name":"pure/normalizeNeigh/4","value":{"key":"eth0|192.0.2.1|7","request":{"namespace":"host","interface":"eth0","ip":"192.0.2.1","state":"noarp","vlan":7}},"calls":[]}
+{"name":"pure/normalizeNeigh/5","value":{"error":"state must be permanent or noarp","key":"eth0|192.0.2.1|0"},"calls":[]}
+{"name":"pure/normalizeNeigh/6","value":{"error":"vlan must be between 0 and 4094","key":"eth0|192.0.2.1|-1"},"calls":[]}
+{"name":"pure/normalizeNeigh/7","value":{"error":"mac must be a unicast address","key":"eth0|192.0.2.1|0"},"calls":[]}
+{"name":"pure/normalizeNeigh/8","value":{"key":"lab/eth0|192.0.2.1|0","request":{"namespace":"lab","interface":"eth0","ip":"192.0.2.1","state":"permanent"}},"calls":[]}
+{"name":"pure/normalizeNeigh/9","value":{"error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","key":"eth0|192.0.2.1|0"},"calls":[]}
+{"name":"pure/normalizeAddress/0","value":{"namespace":"host","interface":"eth0","cidr":"192.0.2.1/24"},"calls":[]}
+{"name":"pure/normalizeAddress/1","value":{"namespace":"lab","interface":"eth0","cidr":"2001:db8::1/64"},"calls":[]}
+{"name":"pure/normalizeAddress/2","value":{"namespace":"host","interface":"eth0","cidr":"192.0.2.1/24"},"calls":[]}
+{"name":"pure/normalizeAddress/3","error":"cidr: invalid CIDR address: 192.0.2.1","calls":[]}
+{"name":"pure/normalizeAddress/4","value":{"namespace":"host","interface":"eth0","cidr":"10.1.2.3/8"},"calls":[]}
+{"name":"pure/normalizeAddress/5","error":"cidr: invalid CIDR address: 10.0.0.1/33","calls":[]}
+{"name":"pure/routeForState/0","value":{"namespace":"host","dst":"198.51.100.0/24","table":100,"metric":10,"nexthops":[{"gateway":"192.0.2.1","dev":"host0","weight":2,"onlink":true},{"gateway":"192.0.3.1","dev":"host1","weight":1}]},"calls":[]}
+{"name":"pure/routeForState/1","value":{"namespace":"host","dst":"0.0.0.0/0","gateway":"192.0.2.1","dev":"host0","table":254},"calls":[]}
+{"name":"pure/routeForState/2","error":"multipath route state contains single-path fields","calls":[]}
+{"name":"pure/routeForState/3","error":"nexthops[0].weight is invalid","calls":[]}
+{"name":"pure/routeForState/4","error":"dev is required","calls":[]}
+{"name":"pure/routeMatches/0","value":true,"calls":[]}
+{"name":"pure/routeMatches/1","value":false,"calls":[]}
+{"name":"pure/routeMatches/2","value":true,"calls":[]}
+{"name":"pure/routeMatches/3","value":true,"calls":[]}
+{"name":"pure/ruleMatches/0","value":true,"calls":[]}
+{"name":"pure/ruleMatches/1","value":false,"calls":[]}
+{"name":"pure/neighMatches/0","value":true,"calls":[]}
+{"name":"pure/neighMatches/1","value":false,"calls":[]}
+{"name":"pure/neighMatches/2","value":false,"calls":[]}
+{"name":"pure/unicastMAC/0","value":"02:11:22:33:44:55","calls":[]}
+{"name":"pure/unicastMAC/1","value":"00:11:22:33:44:55","calls":[]}
+{"name":"pure/unicastMAC/2","value":"02:11:22:33:44:55","calls":[]}
+{"name":"pure/unicastMAC/3","error":"mac must be a unicast address","calls":[]}
+{"name":"pure/unicastMAC/4","error":"mac must not be all zero","calls":[]}
+{"name":"pure/unicastMAC/5","error":"mac must be a 6-byte address","calls":[]}
+{"name":"pure/unicastMAC/6","error":"mac must be a 6-byte address","calls":[]}
+{"name":"pure/unicastMAC/7","value":"02:aa:bb:cc:dd:ee","calls":[]}
+{"name":"pure/interfaceName/0","value":null,"calls":[]}
+{"name":"pure/interfaceName/1","error":"name is required","calls":[]}
+{"name":"pure/interfaceName/2","value":null,"calls":[]}
+{"name":"pure/interfaceName/3","error":"x contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"pure/interfaceName/4","error":"x contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"pure/interfaceName/5","error":"x contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"pure/interfaceName/6","error":"x contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"pure/interfaceName/7","value":null,"calls":[]}
+{"name":"pure/interfaceName/8","error":"x contains invalid characters or exceeds 15 bytes","calls":[]}
+{"name":"pure/interfaceName/9","value":null,"calls":[]}
+{"name":"pure/requestNamespace/0","value":"host","calls":[]}
+{"name":"pure/requestNamespace/1","value":"host","calls":[]}
+{"name":"pure/requestNamespace/2","value":"host","calls":[]}
+{"name":"pure/requestNamespace/3","value":"lab-1","calls":[]}
+{"name":"pure/requestNamespace/4","value":"lab_1.x","calls":[]}
+{"name":"pure/requestNamespace/5","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/requestNamespace/6","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/requestNamespace/7","value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","calls":[]}
+{"name":"pure/requestNamespace/8","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/requestNamespace/9","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/requestNamespace/10","error":"namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens","calls":[]}
+{"name":"pure/scopedKey/0","value":"eth0","calls":[]}
+{"name":"pure/scopedKey/1","value":"eth0","calls":[]}
+{"name":"pure/scopedKey/2","value":"lab/eth0","calls":[]}
+{"name":"pure/scopedKey/3","value":"lab/eth0/192.0.2.1/24","calls":[]}
+{"name":"pure/linkHasAddress/0","value":true,"calls":[]}
+{"name":"pure/linkHasAddress/1","value":true,"calls":[]}
+{"name":"pure/linkHasAddress/2","value":false,"calls":[]}
+{"name":"pure/linkHasAddress/3","value":true,"calls":[]}
+{"name":"pure/linkInfoMap/0","value":{"addresses":null,"alias":"","arp":true,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":7,"kind":"device","mac":"02:00:00:00:00:01","master_ifindex":0,"master_name":"","mtu":1500,"name":"eth0","namespace":"host","oper_state":"up","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"tun_mode":"","tun_vnet_hdr":false,"up":true,"vlan_id":0,"vlan_protocol":"","vrf_table":0},"calls":[]}
+{"name":"pure/linkInfoMap/1","value":{"addresses":["10.0.0.1/32"],"alias":"","arp":false,"created":false,"gso_max_segs":0,"gso_max_size":0,"ifindex":0,"kind":"tuntap","mac":"","master_ifindex":0,"master_name":"","mtu":0,"name":"tun0","namespace":"lab","oper_state":"","parent":"","peer_ifindex":0,"peer_name":"","promiscuous":false,"statistics":{"rx_bytes":18446744073709551615,"rx_dropped":0,"rx_errors":0,"rx_packets":0,"tx_bytes":0,"tx_dropped":1,"tx_errors":0,"tx_packets":0},"tun_mode":"tun","tun_vnet_hdr":true,"up":false,"vlan_id":0,"vlan_protocol":"","vrf_table":4294967295},"calls":[]}

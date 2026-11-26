@@ -265,11 +265,11 @@ impl PluginControlManager {
 pub mod pending {
     use crate::plugin_control_runtime::PluginControlManager;
 
-    /// Go `pluginWorkerCanReplace(rt.netAdmin)` (RIIR-NEEDS(3c-6)): the
-    /// runtime has no net admin until 3c-6 adds it, so link reads stay on
-    /// the host (where they fail as Go's did without one).
-    pub fn net_admin_worker_can_replace(_rt: &PluginControlManager) -> bool {
-        false
+    /// Go `pluginWorkerCanReplace(rt.netAdmin)`: the worker serves the link
+    /// reads only while the runtime's net admin is the plain system one
+    /// (tests that install a fake keep them on the host).
+    pub fn net_admin_worker_can_replace(rt: &PluginControlManager) -> bool {
+        rt.ext.net_admin.lock().as_ref().is_some_and(|admin| admin.worker_can_replace())
     }
 }
 

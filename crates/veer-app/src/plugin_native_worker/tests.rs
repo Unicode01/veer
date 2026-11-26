@@ -89,6 +89,15 @@ fn worker_local_methods_follow_the_host_implementations() {
     let db = crate::plugin_control_runtime::test_support::open_test_db();
     let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config::default()));
     let rt = crate::plugin_control_runtime::test_support::new_test_runtime(&db, &cfg);
+    // The host's own net admin lets the worker serve the link reads (on
+    // Linux; elsewhere the admin refuses everything and they stay here).
+    let mut link_reads = vec!["crypto.md5".to_string(), "crypto.randomBytes".to_string()];
+    if cfg!(target_os = "linux") {
+        link_reads.extend(["net.link.get".to_string(), "net.link.getOffloads".to_string(), "net.link.list".to_string()]);
+    }
+    assert_eq!(rt.native_worker_local_methods(), link_reads);
+    // A recording admin (a test double) keeps them on the host.
+    *rt.ext.net_admin.lock() = Some(Arc::new(crate::plugin_control_net::test_support::PluginControlNetAdminTest::default()));
     assert_eq!(rt.native_worker_local_methods(), vec!["crypto.md5".to_string(), "crypto.randomBytes".to_string()]);
     *rt.ext.udp_transport.lock() = Some(Arc::new(Udp(false)));
     assert_eq!(rt.native_worker_local_methods().len(), 2);

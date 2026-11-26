@@ -891,8 +891,7 @@ pub mod pending {
     /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginDataplaneRuntime`.
     pub trait PluginDataplaneRuntime: Send + Sync {}
 
-    /// RIIR-NEEDS(3c-6): plugin_control_net.go `pluginControlNetAdmin`.
-    pub trait PluginControlNetAdmin: Send + Sync {}
+    pub use crate::plugin_control_net::PluginControlNetAdmin;
 
     // ---- stub functions ----
 
@@ -907,14 +906,11 @@ pub mod pending {
     }
 
     /// RIIR-NEEDS(3c-7): plugin_control_net_journal.go `recoverPendingPluginNetTransactions`.
-    pub fn recover_pending_plugin_net_transactions(_db: &Db, _admin: Box<dyn PluginControlNetAdmin>) -> Result<()> {
+    pub fn recover_pending_plugin_net_transactions(_db: &Db, _admin: std::sync::Arc<dyn PluginControlNetAdmin>) -> Result<()> {
         todo!("RIIR-NEEDS(3c-7): recover_pending_plugin_net_transactions")
     }
 
-    /// RIIR-NEEDS(3c-6): plugin_control_net_{linux,other}.go `newPluginControlNetAdmin`.
-    pub fn new_plugin_control_net_admin() -> Box<dyn PluginControlNetAdmin> {
-        todo!("RIIR-NEEDS(3c-6): new_plugin_control_net_admin")
-    }
+    pub use crate::plugin_control_net::new_plugin_control_net_admin;
 
     /// Go `newManagedNetworkRuntime`, `newIPv6AssignmentRuntime` and
     /// `userspaceWorkerPreserveOnClose` (managed_network_runtime_linux.go,

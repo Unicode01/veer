@@ -25,7 +25,7 @@ use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::log;
 use veer_store::{Db, PluginRecord};
 
-use super::host::{object_field, optional_string_object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
+use super::host::{object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
 use super::{PluginControlControllers, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 use crate::config::go_trim_space;
 use crate::gosync::Mutex;
@@ -518,10 +518,22 @@ pub fn prepare_plugin_resource_mutation(rt: &PluginControlManager, transaction_i
 
 // ======== 3c-8: plugin_resource_ownership.go ========
 
-/// Go `cleanupInactivePluginOwnedResources` (RIIR-NEEDS(3c-8)): Go returns
-/// nothing without a net admin, and the net admin is 3c-6's.
+/// Go `cleanupInactivePluginOwnedResources` (RIIR-NEEDS(3c-8)): faithful
+/// when no inactive plugin owns a network resource.
 pub fn cleanup_inactive_plugin_owned_resources(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) -> Vec<(String, anyhow::Error)> {
-    Vec::new()
+    let Some(db) = rt.db.as_ref() else { return Vec::new() };
+    if rt.ext.net_admin.lock().is_none() {
+        return Vec::new();
+    }
+    let items = match veer_store::get_plugin_owned_resources(db, "") {
+        Ok(items) => items,
+        Err(err) => return vec![("ownership".to_string(), err)],
+    };
+    let owners: std::collections::BTreeSet<&str> = items.iter().map(|item| item.plugin_id.as_str()).filter(|id| !active.contains_key(*id)).collect();
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    todo!("RIIR-NEEDS(3c-8): cleanup_plugin_owned_resources of {}", owners.into_iter().collect::<Vec<_>>().join(","))
 }
 
 // ======== 3c-7: plugin_control_net_journal.go ========
@@ -667,6 +679,8 @@ pub struct PluginControlManagerExt {
     pub native: crate::plugin_native_engine::PluginNativeRuntimeState,
     /// Go `networkBroker` (3c-4; tests replace it).
     pub network_broker: Mutex<Option<Arc<dyn crate::plugin_control_client::PluginControlNetworkBroker>>>,
+    /// Go `netAdmin` (3c-6; tests replace it).
+    pub net_admin: Mutex<Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>>,
 }
 
 impl Default for PluginControlManagerExt {
@@ -685,6 +699,7 @@ impl Default for PluginControlManagerExt {
             native_pool: None,
             native: Default::default(),
             network_broker: Mutex::new(None),
+            net_admin: Mutex::new(None),
         }
     }
 }
@@ -695,7 +710,7 @@ impl PluginControlManagerExt {
         // RIIR-NEEDS(3c-7): newPluginControlL2Transport/newPluginControlUDPTransport;
         // RIIR-NEEDS(3c-11): process registry (the secret store is
         // plugin_control_operations' part of it);
-        // RIIR-NEEDS(3c-7): socket registry; RIIR-NEEDS(3c-6): net admin.
+        // RIIR-NEEDS(3c-7): socket registry.
         PluginControlManagerExt {
             native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
             // RIIR-NEEDS(3c-7): newPluginControlSocketTransport (the host
@@ -705,6 +720,7 @@ impl PluginControlManagerExt {
             ))))),
             secret_store: crate::plugin_control_operations::pending::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
             log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
+            net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
             ..Default::default()
         }
     }
@@ -1171,50 +1187,11 @@ pub fn go_udp_addr_string(addr: &PluginControlUDPAddr) -> String {
     }
 }
 
-/// Go `validatePluginControlInterfaceName` (RIIR-NEEDS(3c-6), faithful).
-pub fn validate_plugin_control_interface_name(value: &str, field: &str) -> Result<()> {
-    let value = go_trim_space(value);
-    if value.is_empty() {
-        return Err(anyhow!("{field} is required"));
-    }
-    let max = crate::plugin_manifest::pending::LINUX_INTERFACE_NAME_MAX_BYTES;
-    if value.contains('\0') || value.contains(['/', '\\', ' ', '\t', '\r', '\n']) || value.len() > max {
-        return Err(anyhow!("{field} contains invalid characters or exceeds {max} bytes"));
-    }
-    Ok(())
-}
-
-/// Go `normalizePluginControlRequestNamespace` (RIIR-NEEDS(3c-6), faithful).
-pub fn normalize_plugin_control_request_namespace(namespace: &str) -> Result<String> {
-    crate::plugin_manifest::pending::validate_plugin_control_namespace_name(namespace, true)
-}
-
-/// Go `netNamespaceObjectField` (RIIR-NEEDS(3c-6), faithful).
-pub fn net_namespace_object_field(host: &PluginControlHost, obj: &hv::Object, operation: &str) -> HostResult<String> {
-    let mut namespace = optional_string_object_field(obj, "namespace");
-    if namespace.is_empty() {
-        namespace = optional_string_object_field(obj, "netns");
-    }
-    match normalize_plugin_control_request_namespace(&namespace) {
-        Ok(namespace) => Ok(namespace),
-        Err(err) => throwf!("{operation}: {err:#}"),
-    }
-}
-
-/// Go `requirePluginNetworkNamespace` (RIIR-NEEDS(3c-6)): faithful for the
-/// host namespace; other namespaces need 3c-7's provider.
-pub fn require_plugin_network_namespace(host: &PluginControlHost, namespace: &str, operation: &str) -> HostResult<String> {
-    let namespace = match normalize_plugin_control_request_namespace(namespace) {
-        Ok(namespace) => namespace,
-        Err(err) => throwf!("{operation}: {err:#}"),
-    };
-    if namespace == "host" {
-        return Ok(namespace);
-    }
-    require_namespace_access(host, &namespace, operation)?;
-    host.require_permission("net.namespace")?;
-    todo!("RIIR-NEEDS(3c-7): network namespace provider lookup of {namespace}")
-}
+pub use crate::plugin_control_net::{
+    net_namespace_object_field, require_net_access, require_net_endpoint_access, require_plugin_network_namespace,
+    validate_plugin_control_interface_name,
+};
+pub use crate::plugin_control_net_scope::normalize_plugin_control_request_namespace;
 
 /// Go `requireNamespaceAccess` (RIIR-NEEDS(3c-7), faithful).
 pub fn require_namespace_access(host: &PluginControlHost, namespace: &str, api: &str) -> HostResult<String> {
@@ -1223,22 +1200,6 @@ pub fn require_namespace_access(host: &PluginControlHost, namespace: &str, api: 
         throwf!("{api}: namespace_access for {namespace} is not declared");
     }
     Ok(namespace)
-}
-
-/// Go `requireNetAccess` (RIIR-NEEDS(3c-6), faithful).
-pub fn require_net_access(host: &PluginControlHost, operation: &str, interface_name: &str, api: &str) -> HostResult<()> {
-    if !plugin_control_has_net_access(&host.plugin(), operation, interface_name) {
-        throwf!("{api}: net_access operation {operation} on interface {interface_name} is not declared");
-    }
-    Ok(())
-}
-
-/// Go `requireNetEndpointAccess` (RIIR-NEEDS(3c-6)).
-pub fn require_net_endpoint_access(host: &PluginControlHost, operation: &str, interface_name: &str, host_name: &str, ip: Option<IpAddr>, port: i64, api: &str) -> HostResult<()> {
-    match plugin_control_net_endpoint_authorized(&host.plugin(), operation, interface_name, host_name, ip, port) {
-        Ok(()) => Ok(()),
-        Err(err) => throwf!("{api}: {err:#}"),
-    }
 }
 
 // ======== host methods of other groups: their gates, then RIIR-NEEDS ========
@@ -1272,16 +1233,10 @@ fn socket_registry_or_throw(host: &PluginControlHost, api: &str) -> HostResult<V
     throwf!("{api}: persistent socket registry is unavailable");
 }
 
-/// Go `netAdminOrThrow` (plugin_control_net.go): no net admin until 3c-6.
-fn net_admin_or_throw(host: &PluginControlHost, operation: &str) -> HostResult<Value> {
-    host.require_permission("net.admin")?;
-    throwf!("{operation}: net.admin controller is unavailable");
-}
-
-/// Go `networkProviderOrThrow` (plugin_control_netns.go): no provider until 3c-7.
-fn network_provider_or_throw(host: &PluginControlHost, permission: &str, operation: &str) -> HostResult<Value> {
-    host.require_permission(permission)?;
-    throwf!("{operation}: network provider is unavailable on this platform");
+/// Go `networkProviderOrThrow` (plugin_control_netns.go, 3c-7's), on the
+/// net admin's provider (plugin_control_net.rs).
+fn network_provider_or_throw(host: &PluginControlHost, permission: &str, operation: &str) -> HostResult<()> {
+    crate::plugin_control_net::pending::network_provider_or_throw(host, permission, operation).map(|_| ())
 }
 
 macro_rules! stub_methods {
@@ -1325,60 +1280,18 @@ stub_methods! {
     socket_watch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watch") };
     socket_unwatch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.unwatch") };
     socket_watch_list => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watchList") };
-    net_prefix_subnet => |h, call| {
-        if h.state.lock().upgrade_phase {
-            throwf!("net.prefix.subnet is unavailable during plugin upgrade snapshot/restore");
-        }
-        needs("3c-6", "net.prefix.subnet")
-    };
-    net_lease_list => |h, call| { net_admin_or_throw(h, "net.lease.list") };
-    net_lease_restore => |h, call| { net_admin_or_throw(h, "net.lease.restore") };
-    net_namespace_get => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.get") };
-    net_namespace_list => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.list") };
-    net_namespace_ensure => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.ensure") };
-    net_namespace_delete => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.delete") };
-    net_namespace_release => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.release") };
-    net_namespace_owned => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.owned") };
-    net_tuntap_ensure => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.ensure") };
-    net_tuntap_close => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.close") };
-    net_tuntap_read => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.read") };
-    net_tuntap_write => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.write") };
-    net_tuntap_list => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.list") };
-    net_tuntap_owned => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.owned") };
-    net_link_get => |h, call| { net_admin_or_throw(h, "net.link.get") };
-    net_link_list => |h, call| { net_admin_or_throw(h, "net.link.list") };
-    net_link_ensure_bridge => |h, call| { net_admin_or_throw(h, "net.link.ensureBridge") };
-    net_link_ensure_veth => |h, call| { net_admin_or_throw(h, "net.link.ensureVeth") };
-    net_link_ensure_helper_wan => |h, call| { net_admin_or_throw(h, "net.link.ensureHelperWAN") };
-    net_link_ensure_dummy => |h, call| { net_admin_or_throw(h, "net.link.ensureDummy") };
-    net_link_ensure_macvlan => |h, call| { net_admin_or_throw(h, "net.link.ensureMacvlan") };
-    net_link_ensure_vlan => |h, call| { net_admin_or_throw(h, "net.link.ensureVLAN") };
-    net_link_ensure_vrf => |h, call| { net_admin_or_throw(h, "net.link.ensureVRF") };
-    net_link_delete => |h, call| { net_admin_or_throw(h, "net.link.delete") };
-    net_link_release => |h, call| { net_admin_or_throw(h, "net.link.release") };
-    net_link_owned => |h, call| { net_admin_or_throw(h, "net.link.owned") };
-    net_link_set_master => |h, call| { net_admin_or_throw(h, "net.link.setMaster") };
-    net_link_clear_master => |h, call| { net_admin_or_throw(h, "net.link.clearMaster") };
-    net_link_set_up => |h, call| { net_admin_or_throw(h, "net.link.setUp") };
-    net_link_set_mtu => |h, call| { net_admin_or_throw(h, "net.link.setMTU") };
-    net_link_set_arp => |h, call| { net_admin_or_throw(h, "net.link.setARP") };
-    net_link_set_promiscuous => |h, call| { net_admin_or_throw(h, "net.link.setPromiscuous") };
-    net_link_get_offloads => |h, call| { net_admin_or_throw(h, "net.link.getOffloads") };
-    net_link_set_offloads => |h, call| { net_admin_or_throw(h, "net.link.setOffloads") };
-    net_link_set_gso => |h, call| { net_admin_or_throw(h, "net.link.setGSO") };
-    net_addr_replace => |h, call| { net_admin_or_throw(h, "net.addr.replace") };
-    net_addr_delete => |h, call| { net_admin_or_throw(h, "net.addr.delete") };
-    net_route_replace => |h, call| { net_admin_or_throw(h, "net.route.replace") };
-    net_route_delete => |h, call| { net_admin_or_throw(h, "net.route.delete") };
-    net_route_transaction => |h, call| { net_admin_or_throw(h, "net.route.transaction") };
-    net_rule_replace => |h, call| { net_admin_or_throw(h, "net.rule.replace") };
-    net_rule_delete => |h, call| { net_admin_or_throw(h, "net.rule.delete") };
-    net_rule_transaction => |h, call| { net_admin_or_throw(h, "net.rule.transaction") };
-    net_neigh_list => |h, call| { net_admin_or_throw(h, "net.neigh.list") };
-    net_neigh_replace => |h, call| { net_admin_or_throw(h, "net.neigh.replace") };
-    net_neigh_delete => |h, call| { net_admin_or_throw(h, "net.neigh.delete") };
-    net_neigh_transaction => |h, call| { net_admin_or_throw(h, "net.neigh.transaction") };
-    net_bridge_fdb_list => |h, call| { net_admin_or_throw(h, "net.bridge.fdb.list") };
+    net_namespace_get => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.get")?; needs("3c-7", "net.namespace.get") };
+    net_namespace_list => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.list")?; needs("3c-7", "net.namespace.list") };
+    net_namespace_ensure => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.ensure")?; needs("3c-7", "net.namespace.ensure") };
+    net_namespace_delete => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.delete")?; needs("3c-7", "net.namespace.delete") };
+    net_namespace_release => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.release")?; needs("3c-7", "net.namespace.release") };
+    net_namespace_owned => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.owned")?; needs("3c-7", "net.namespace.owned") };
+    net_tuntap_ensure => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.ensure")?; needs("3c-7", "net.tuntap.ensure") };
+    net_tuntap_close => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.close")?; needs("3c-7", "net.tuntap.close") };
+    net_tuntap_read => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.read")?; needs("3c-7", "net.tuntap.read") };
+    net_tuntap_write => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.write")?; needs("3c-7", "net.tuntap.write") };
+    net_tuntap_list => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.list")?; needs("3c-7", "net.tuntap.list") };
+    net_tuntap_owned => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.owned")?; needs("3c-7", "net.tuntap.owned") };
 }
 
 #[allow(dead_code)]

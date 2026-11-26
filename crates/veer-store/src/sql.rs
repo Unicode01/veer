@@ -669,6 +669,14 @@ impl fmt::Debug for Db {
     }
 }
 
+impl Db {
+    /// The identity of this pool, shared by its clones: what comparing two
+    /// Go `*sql.DB` pointers tells (map keys per database handle).
+    pub fn pool_id(&self) -> usize {
+        Arc::as_ptr(&self.pool) as usize
+    }
+}
+
 /// A pooled connection; returns itself to the pool when dropped.
 struct PooledConn {
     conn: Option<Connection>,
