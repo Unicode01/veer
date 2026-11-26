@@ -523,17 +523,26 @@ fn root_budgeted_prune_walks_the_map_across_passes() {
     let flows = hash::<TcFlowKeyV4, TcFlowValueV4>("flows_v4", 64);
     invalid_flows(&flows, 10);
     let mut state = KernelFlowPruneState::default();
+    // A hash map's batch returns whole buckets and stops before one that
+    // does not fit, so with the map's random hash seed the first pass can
+    // scan fewer than the budget when keys collide.
     let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
     result.unwrap();
-    assert_eq!((metrics.scanned, metrics.deleted), (4, 4));
+    assert!((1..=4).contains(&metrics.scanned) && metrics.deleted == metrics.scanned, "{metrics:?}");
     assert!(state.batch_supported && state.batch_cursor_open);
+    let mut left = 10 - metrics.deleted;
     let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
     result.unwrap();
     assert!(state.batch_support_known && !state.batch_supported, "the reused cursor switched the bank to the walk");
     assert_eq!(metrics.deleted, 4);
-    let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
-    result.unwrap();
-    assert_eq!(metrics.deleted, 2);
+    left -= 4;
+    // The walk takes exactly the budget.
+    while left > 0 {
+        let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
+        result.unwrap();
+        assert_eq!(metrics.deleted, left.min(4));
+        left -= metrics.deleted;
+    }
     assert_eq!(count_kernel_flow_map_entries(&flows).unwrap(), 0);
 
     // A full scan without state.
