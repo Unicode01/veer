@@ -87,6 +87,16 @@ Only where it crosses one of the compatibility boundaries of §1. Use
   `err.chain()`.
 - **Numbers and hashes**: Go `int` is `i64`, `uint` is `u64`. FNV-1a, fmix64,
   sha256 prefixes and every deterministic ID follow the Go code bit for bit.
+- **Kernel state tied to a thread**: Go's runtime keeps its OS threads, so
+  Go code could ignore which thread did something. Rust threads end
+  (plugin VM threads, blocking pool threads, scoped helpers), and some
+  kernel state follows the thread, not the process: a child's
+  `PR_SET_PDEATHSIG` fires when the thread that forked it exits (3c-4
+  found worker processes killed this way; they now spawn on one launcher
+  thread that never exits), and `setns`/`unshare(CLONE_FS)` change only
+  the calling thread. Fork long-lived children from a thread that lives
+  as long as they should, and run namespace changes on a thread that
+  ends with the operation (Go's `LockOSThread` without unlock).
 
 ## 4. Platform and build
 
