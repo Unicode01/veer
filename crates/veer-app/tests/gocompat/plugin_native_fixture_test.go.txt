@@ -1,0 +1,414 @@
+// Copy to internal/app/zz_riir_plugin_native_fixture_test.go in a scratch
+// checkout of riir-go-baseline and run (portable code; GOTOOLCHAIN=go1.26.11):
+//   RIIR_PLUGIN_NATIVE_CASES=cases.json RIIR_PLUGIN_NATIVE_RESULTS=results.jsonl \
+//     go test -run '^TestRIIRPluginNativeFixtures$' ./internal/app
+// The output is crates/veer-app/tests/fixtures/plugin_native/results.jsonl:
+// the host<->worker frames, message kinds, LOAD configs, required host
+// features and the plugin network client's validation, URL handling and
+// result shapes.
+
+package app
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+)
+
+type riirNativeFrameCase struct {
+	Type     uint8  `json:"type"`
+	Flags    uint8  `json:"flags"`
+	Instance uint32 `json:"instance"`
+	ID       string `json:"id"`
+	Ref      string `json:"ref"`
+	Status   int32  `json:"status"`
+	Name     string `json:"name"`
+	Payload  string `json:"payload"`
+}
+
+type riirNativePluginCase struct {
+	Permissions     []string `json:"permissions"`
+	NamespaceAccess []string `json:"namespace_access"`
+	CompatFeatures  []string `json:"compat_features"`
+	Services        int      `json:"services"`
+	Objects         []struct {
+		Variants      int      `json:"variants"`
+		StatePolicies []string `json:"state_policies"`
+	} `json:"objects"`
+	Hooks []struct {
+		Engine          string   `json:"engine"`
+		Stage           string   `json:"stage"`
+		BindingRequired bool     `json:"binding_required"`
+		Before          []string `json:"before"`
+		After           []string `json:"after"`
+		TCFallback      string   `json:"tc_fallback"`
+		TCEgress        string   `json:"tc_egress"`
+	} `json:"hooks"`
+	Topics []string `json:"topics"`
+}
+
+type riirNativeLoadCase struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Version         string            `json:"version"`
+	Root            string            `json:"root"`
+	SHA             string            `json:"sha"`
+	Instance        uint32            `json:"instance"`
+	Control         bool              `json:"control"`
+	Permissions     []string          `json:"permissions"`
+	NetAccess       []PluginNetAccess `json:"net_access"`
+	NamespaceAccess []string          `json:"namespace_access"`
+	LocalMethods    []string          `json:"local_methods"`
+}
+
+type riirNativeHTTPCase struct {
+	URL              string            `json:"url"`
+	Method           string            `json:"method"`
+	Headers          map[string]string `json:"headers"`
+	TimeoutMS        int64             `json:"timeout_ms"`
+	MaxResponseBytes int               `json:"max_response_bytes"`
+	MaxRedirects     int               `json:"max_redirects"`
+	ResolverIP       string            `json:"resolver_ip"`
+	ResolverPort     int               `json:"resolver_port"`
+	DNSTransport     string            `json:"dns_transport"`
+	BodyLen          int               `json:"body_len"`
+	CertLen          int               `json:"cert_len"`
+	CALen            int               `json:"ca_len"`
+}
+
+type riirNativeDNSCase struct {
+	Name         string `json:"name"`
+	Type         string `json:"type"`
+	Service      string `json:"service"`
+	Protocol     string `json:"protocol"`
+	TimeoutMS    int64  `json:"timeout_ms"`
+	ResolverIP   string `json:"resolver_ip"`
+	ResolverPort int    `json:"resolver_port"`
+	Transport    string `json:"transport"`
+}
+
+type riirNativeCase struct {
+	Op       string                `json:"op"`
+	Frame    *riirNativeFrameCase  `json:"frame"`
+	Input    string                `json:"input"`
+	Max      int                   `json:"max"`
+	Kind     string                `json:"kind"`
+	Plugin   *riirNativePluginCase `json:"plugin"`
+	Load     *riirNativeLoadCase   `json:"load"`
+	URL      string                `json:"url"`
+	Base     string                `json:"base"`
+	Ref      string                `json:"ref"`
+	HTTP     *riirNativeHTTPCase   `json:"http"`
+	DNS      *riirNativeDNSCase    `json:"dns"`
+	Response *struct {
+		StatusCode int                 `json:"status_code"`
+		Status     string              `json:"status"`
+		Headers    map[string][]string `json:"headers"`
+		Body       string              `json:"body"`
+		FinalURL   string              `json:"final_url"`
+	} `json:"response"`
+	Type    string `json:"type"`
+	Records []any  `json:"records"`
+	Count   int    `json:"count"`
+	Size    int    `json:"size"`
+	Key     string `json:"key"`
+	Message string `json:"message"`
+}
+
+type riirNativeDecodedFrame struct {
+	Type     uint8  `json:"type"`
+	Flags    uint8  `json:"flags"`
+	Instance uint32 `json:"instance"`
+	ID       string `json:"id"`
+	Ref      string `json:"ref"`
+	Status   int32  `json:"status"`
+	Name     string `json:"name"`
+	Payload  string `json:"payload"`
+}
+
+type riirNativeURL struct {
+	Scheme     string `json:"scheme"`
+	Opaque     string `json:"opaque"`
+	User       bool   `json:"user"`
+	Host       string `json:"host"`
+	Hostname   string `json:"hostname"`
+	Port       string `json:"port"`
+	Path       string `json:"path"`
+	RawQuery   string `json:"raw_query"`
+	Fragment   string `json:"fragment"`
+	String     string `json:"string"`
+	RequestURI string `json:"request_uri"`
+}
+
+type riirNativeResult struct {
+	Op       string                   `json:"op"`
+	Hex      string                   `json:"hex,omitempty"`
+	Frames   []riirNativeDecodedFrame `json:"frames,omitempty"`
+	Kind     uint32                   `json:"kind,omitempty"`
+	Features []string                 `json:"features,omitempty"`
+	JSON     string                   `json:"json,omitempty"`
+	URL      *riirNativeURL           `json:"url,omitempty"`
+	HTTP     map[string]any           `json:"http,omitempty"`
+	DNS      map[string]any           `json:"dns,omitempty"`
+	Text     string                   `json:"text,omitempty"`
+	Error    string                   `json:"error,omitempty"`
+}
+
+func riirNativeParseIP(value string) net.IP {
+	if value == "" {
+		return nil
+	}
+	return net.ParseIP(value)
+}
+
+func TestRIIRPluginNativeFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PLUGIN_NATIVE_CASES")
+	if casesPath == "" {
+		t.Skip("set RIIR_PLUGIN_NATIVE_CASES and RIIR_PLUGIN_NATIVE_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirNativeCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range cases {
+		result := riirNativeResult{Op: c.Op}
+		switch c.Op {
+		case "encode":
+			f := c.Frame
+			id, _ := strconv.ParseUint(f.ID, 10, 64)
+			ref, _ := strconv.ParseUint(f.Ref, 10, 64)
+			name, _ := hex.DecodeString(f.Name)
+			payload, _ := hex.DecodeString(f.Payload)
+			result.Hex = hex.EncodeToString(encodePluginNativeFrame(pluginNativeFrame{
+				Type: f.Type, Flags: f.Flags, Instance: f.Instance, ID: id, Reference: ref, Status: f.Status, Name: name, Payload: payload,
+			}))
+		case "decode":
+			input, _ := hex.DecodeString(c.Input)
+			reader := newPluginNativeFrameReader(bytes.NewReader(input), c.Max)
+			for {
+				frame, err := reader.Read()
+				if err != nil {
+					result.Error = err.Error()
+					if errors.Is(err, io.EOF) {
+						result.Error = "EOF"
+					}
+					break
+				}
+				result.Frames = append(result.Frames, riirNativeDecodedFrame{
+					Type: frame.Type, Flags: frame.Flags, Instance: frame.Instance, ID: strconv.FormatUint(frame.ID, 10),
+					Ref: strconv.FormatUint(frame.Reference, 10), Status: frame.Status, Name: hex.EncodeToString(frame.Name), Payload: hex.EncodeToString(frame.Payload),
+				})
+			}
+		case "kind":
+			result.Kind = pluginNativeMessageKind(c.Kind)
+		case "required_features":
+			p := c.Plugin
+			plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: "case"}}
+			if len(p.CompatFeatures) > 0 {
+				plugin.Compatibility = &PluginCompatibility{Features: p.CompatFeatures}
+			}
+			if p.Permissions != nil || p.NamespaceAccess != nil {
+				plugin.Control = &PluginControl{Permissions: p.Permissions, NamespaceAccess: p.NamespaceAccess}
+			}
+			for i := 0; i < p.Services; i++ {
+				plugin.Services = append(plugin.Services, PluginService{ID: "s" + strconv.Itoa(i)})
+			}
+			for _, object := range p.Objects {
+				o := PluginObject{ID: "o"}
+				for i := 0; i < object.Variants; i++ {
+					o.Variants = append(o.Variants, PluginObjectVariant{Architecture: "amd64", Path: "x.o"})
+				}
+				for _, policy := range object.StatePolicies {
+					o.StateMaps = append(o.StateMaps, PluginObjectStateMap{Name: "m", Policy: policy})
+				}
+				plugin.Objects = append(plugin.Objects, o)
+			}
+			for _, hook := range p.Hooks {
+				plugin.Hooks = append(plugin.Hooks, PluginHook{
+					ID: "h", Engine: hook.Engine, Stage: hook.Stage, BindingRequired: hook.BindingRequired,
+					Before: hook.Before, After: hook.After, TCFallback: hook.TCFallback, TCEgress: hook.TCEgress,
+				})
+			}
+			for _, topic := range p.Topics {
+				plugin.EventSubscriptions = append(plugin.EventSubscriptions, PluginEventSubscription{ID: "e", Topic: topic})
+			}
+			result.Features = pluginRequiredHostFeatures(plugin)
+		case "load_config":
+			l := c.Load
+			plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: l.ID, Name: l.Name, Version: l.Version}, rootDir: l.Root, nativeLibrarySHA256: l.SHA}
+			if l.Control {
+				plugin.Control = &PluginControl{Permissions: l.Permissions, NetAccess: l.NetAccess, NamespaceAccess: l.NamespaceAccess}
+			}
+			// The map of pluginNativeWorker.load.
+			var permissions []string
+			var netAccess []PluginNetAccess
+			var namespaceAccess []string
+			if plugin.Control != nil {
+				permissions = plugin.Control.Permissions
+				netAccess = plugin.Control.NetAccess
+				namespaceAccess = plugin.Control.NamespaceAccess
+			}
+			config, err := json.Marshal(map[string]any{
+				"plugin":           map[string]any{"id": plugin.ID, "name": plugin.Name, "version": plugin.Version},
+				"root":             plugin.rootDir,
+				"instance":         l.Instance,
+				"library_sha256":   plugin.nativeLibrarySHA256,
+				"permissions":      permissions,
+				"net_access":       netAccess,
+				"namespace_access": namespaceAccess,
+				"worker_methods":   l.LocalMethods,
+			})
+			if err != nil {
+				result.Error = err.Error()
+			}
+			result.JSON = string(config)
+		case "url":
+			parsed, err := url.Parse(c.URL)
+			if err != nil {
+				result.Error = err.Error()
+				break
+			}
+			result.URL = &riirNativeURL{
+				Scheme: parsed.Scheme, Opaque: parsed.Opaque, User: parsed.User != nil, Host: parsed.Host, Hostname: parsed.Hostname(), Port: parsed.Port(),
+				Path: parsed.Path, RawQuery: parsed.RawQuery, Fragment: parsed.Fragment, String: parsed.String(), RequestURI: parsed.RequestURI(),
+			}
+		case "resolve":
+			base, err := url.Parse(c.Base)
+			if err != nil {
+				result.Error = err.Error()
+				break
+			}
+			ref, err := url.Parse(c.Ref)
+			if err != nil {
+				result.Error = err.Error()
+				break
+			}
+			result.Text = base.ResolveReference(ref).String()
+		case "http_validate":
+			h := c.HTTP
+			req := pluginControlHTTPRequest{
+				URL: h.URL, Method: h.Method, Headers: h.Headers, Timeout: time.Duration(h.TimeoutMS) * time.Millisecond,
+				MaxResponseBytes: h.MaxResponseBytes, MaxRedirects: h.MaxRedirects, ResolverIP: riirNativeParseIP(h.ResolverIP),
+				ResolverPort: h.ResolverPort, DNSTransport: h.DNSTransport, Body: make([]byte, h.BodyLen),
+				ClientCertPEM: make([]byte, h.CertLen), CAPEM: make([]byte, h.CALen),
+			}
+			if req.Headers == nil {
+				req.Headers = map[string]string{}
+			}
+			parsed, err := validatePluginControlHTTPRequest(&req)
+			if err != nil {
+				result.Error = err.Error()
+				break
+			}
+			result.HTTP = map[string]any{
+				"method": req.Method, "url": parsed.String(), "hostname": parsed.Hostname(), "headers": req.Headers,
+				"max_response_bytes": req.MaxResponseBytes, "max_redirects": req.MaxRedirects, "resolver_port": req.ResolverPort,
+				"dns_transport": req.DNSTransport, "origin": pluginControlHTTPOrigin(parsed), "remote_port": pluginControlHTTPRemotePort(parsed),
+			}
+		case "dns_validate":
+			d := c.DNS
+			req := pluginControlDNSRequest{
+				Name: d.Name, Type: d.Type, Service: d.Service, Protocol: d.Protocol, Timeout: time.Duration(d.TimeoutMS) * time.Millisecond,
+				ResolverIP: riirNativeParseIP(d.ResolverIP), ResolverPort: d.ResolverPort, Transport: d.Transport,
+			}
+			if err := validatePluginControlDNSRequest(&req); err != nil {
+				result.Error = err.Error()
+				break
+			}
+			result.DNS = map[string]any{
+				"name": req.Name, "type": req.Type, "service": req.Service, "protocol": req.Protocol,
+				"resolver_port": req.ResolverPort, "transport": req.Transport,
+			}
+		case "response_object":
+			r := c.Response
+			body, _ := hex.DecodeString(r.Body)
+			object := pluginControlHTTPResponseObject(pluginControlHTTPResponse{StatusCode: r.StatusCode, Status: r.Status, Headers: r.Headers, Body: body, FinalURL: r.FinalURL})
+			encoded, _ := json.Marshal(object)
+			result.JSON = string(encoded)
+		case "dns_sorted":
+			records := make([]any, 0, len(c.Records))
+			for _, record := range c.Records {
+				if object, ok := record.(map[string]any); ok {
+					converted := map[string]any{}
+					for key, value := range object {
+						if number, ok := value.(float64); ok {
+							converted[key] = uint16(number)
+						} else {
+							converted[key] = value
+						}
+					}
+					records = append(records, converted)
+				} else {
+					records = append(records, record)
+				}
+			}
+			sorted := sortedPluginControlDNSRecords(pluginControlDNSResponse{Name: "n", Type: c.Type, Records: records})
+			encoded, _ := json.Marshal(sorted.Records)
+			result.JSON = string(encoded)
+		case "dns_response":
+			records := make([]any, c.Count)
+			for i := range records {
+				records[i] = string(bytes.Repeat([]byte("r"), c.Size))
+			}
+			if err := validatePluginControlDNSResponse(pluginControlDNSResponse{Type: c.Type, Records: records}); err != nil {
+				result.Error = err.Error()
+			}
+		case "header_key":
+			result.Text = http.CanonicalHeaderKey(c.Key)
+		case "bounded_error":
+			result.Text = boundedPluginHostError(c.Message)
+		}
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_PLUGIN_NATIVE_RESULTS"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRIIRPluginHostFeatureAvailability writes this host's plugin feature
+// availability (kernel capabilities and the Linux probes), the kernel
+// release and the native host triple to RIIR_PLUGIN_HOST_FEATURES. Run it
+// on the test box in the same namespaces as the Rust test
+// (plugin_host_preflight root_plugin_host_feature_availability_matches_go,
+// VEER_GO_HOST_FEATURES=<that file>). Build app.test with -tags veer_kfuncs
+// to compare a veer_kfuncs Rust build (the dataplane.kfuncs.* features
+// differ between the two builds):
+//   RIIR_PLUGIN_HOST_FEATURES=go-features.json ./app.test -test.run '^TestRIIRPluginHostFeatureAvailability$'
+func TestRIIRPluginHostFeatureAvailability(t *testing.T) {
+	path := os.Getenv("RIIR_PLUGIN_HOST_FEATURES")
+	if path == "" {
+		t.Skip("set RIIR_PLUGIN_HOST_FEATURES")
+	}
+	availability := currentPluginHostFeatureAvailability()
+	data, err := json.Marshal(struct {
+		Available     []string                           `json:"available"`
+		Status        map[string]PluginHostFeatureStatus `json:"status"`
+		KernelRelease string                             `json:"kernel_release"`
+		HostTriple    string                             `json:"host_triple"`
+	}{availability.Available, availability.Status, currentPluginKernelRelease(), pluginNativeHostTriple()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -13,6 +13,16 @@
 //! the module source of kernel/source.go `HelperSource`
 //! (kernel/veer_kfuncs/{Kbuild,Makefile,build.sh,veer_kfuncs.c}), copied to
 //! OUT_DIR/veer_kfuncs/.
+//!
+//! The plugin worker (Go internal/app/plugin_native_worker_embed.go,
+//! `//go:embed pluginworker`): release builds place veer-plugin-worker
+//! builds under internal/app/pluginworker/<triple>/ before compiling
+//! (scripts/build-native-plugins.sh), as for the Go build. A Linux build
+//! embeds the ones of its architecture that exist there (gnu and musl; the
+//! host's libc picks one at run time) and lists them in
+//! OUT_DIR/plugin_native_workers.rs; without any, nothing is embedded and
+//! the worker comes from VEER_PLUGIN_WORKER or a file next to the
+//! executable, as in Go.
 
 use std::env;
 use std::fs;
@@ -45,6 +55,41 @@ fn copy_or_empty(src: &Path, dst: &Path, linux: bool, what: &str) {
     fs::write(dst, data).expect("write embedded file");
 }
 
+/// The worker builds a Linux target of `arch` can embed.
+fn plugin_worker_triples(arch: &str) -> Vec<String> {
+    match arch {
+        "x86_64" | "aarch64" => vec![format!("{arch}-linux-gnu"), format!("{arch}-linux-musl")],
+        _ => Vec::new(),
+    }
+}
+
+fn embed_plugin_workers(manifest: &Path, out: &Path, linux: bool) {
+    let dir = manifest.join("..").join("..").join("internal").join("app").join("pluginworker");
+    // The directory (tracked, with its README) changes when a build lands in it.
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let mut entries = String::new();
+    if linux {
+        for triple in plugin_worker_triples(&arch) {
+            let source = dir.join(&triple).join("veer-plugin-worker");
+            let Ok(data) = fs::read(&source) else { continue };
+            if data.is_empty() {
+                continue;
+            }
+            let dest_dir = out.join("pluginworker").join(&triple);
+            fs::create_dir_all(&dest_dir).expect("create OUT_DIR/pluginworker");
+            fs::write(dest_dir.join("veer-plugin-worker"), data).expect("write embedded plugin worker");
+            entries.push_str(&format!(
+                "    ({triple:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pluginworker/{triple}/veer-plugin-worker\"))),\n"
+            ));
+        }
+    }
+    let code = format!(
+        "/// The plugin worker builds embedded at build time: (triple, executable).\npub const EMBEDDED_PLUGIN_NATIVE_WORKERS: &[(&str, &[u8])] = &[\n{entries}];\n"
+    );
+    fs::write(out.join("plugin_native_workers.rs"), code).expect("write plugin_native_workers.rs");
+}
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -57,6 +102,7 @@ fn main() {
     for name in OBJECTS {
         copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
     }
+    embed_plugin_workers(&manifest, &out, linux);
     if kfuncs {
         for name in KFUNCS_OBJECTS {
             copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");

@@ -82,6 +82,13 @@ veer-ebpf = { path = "../veer-ebpf" }
 # file (md-5 through veer-unixcrypt, getrandom through rand).
 md-5 = "0.10"
 getrandom = "0.4"
+# plugin_control_client.rs (3c-4): Go's crypto/tls for the plugins'
+# net.http.request (TLS 1.2+, private CA, client certificates) on the
+# rustls the rewrite chose, with the ring provider (aws-lc-rs needs cmake
+# and a C toolchain cargo-zigbuild does not give it); PEM parsing comes
+# with rustls' pki-types. tokio-rustls drives it under hyper's client.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
@@ -91,7 +98,14 @@ getrandom = "0.4"
 # (Go's TCPConn.ReadFrom), setrlimit(RLIMIT_NOFILE) at worker start (the Go
 # runtime raises it) and kill(2) for preserved worker processes. "event":
 # poll(2) for the plugin catalog's inotify watch (plugin_catalog_watch.rs).
-rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe", "event"] }
+# "net" and "thread" (3c-4): SCM_RIGHTS on the plugin worker's control
+# socket, setns/unshare into the host mount namespace and the effective
+# capabilities of the host feature probes.
+rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe", "event", "net", "thread"] }
+# Go exec.Cmd ExtraFiles for the plugin worker (plugin_native_worker_linux.rs):
+# its control socket becomes the child's fd 3. The crate's pre_exec dup2 is
+# the only way without unsafe code in veer-app.
+command-fds = "0.3"
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

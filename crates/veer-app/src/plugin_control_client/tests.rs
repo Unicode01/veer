@@ -1,0 +1,524 @@
+//! Ports of plugin_control_client_test.go. The broker tests serve HTTP,
+//! HTTPS (a test CA and server certificate in
+//! tests/fixtures/plugin_control_client, embedded) and DNS from threads on
+//! the loopback, as Go's httptest servers did.
+//! TestNormalizePluginControlHTTPAndDNSPermissions,
+//! TestPluginControlNetEndpointPolicyScopesHostCIDRAndPort and
+//! TestNormalizePluginNetEndpointScopes test 3c-1's and 3c-3's code and are
+//! ported with them.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
+
+use super::pending::{PluginControlSocketConn, PluginControlSocketOpenRequest, PluginControlSocketTransport};
+use super::*;
+use crate::model::Config;
+use crate::plugin_control_runtime::test_support::{load_test_plugin_by_id, new_test_runtime, open_test_db, plugins_enabled_test_config, write_plugin_control_script, write_test_plugin, TempDir};
+
+const TEST_CA: &str = include_str!("../../tests/fixtures/plugin_control_client/test-ca.pem");
+const TEST_SERVER_CHAIN: &str = include_str!("../../tests/fixtures/plugin_control_client/test-server-chain.pem");
+const TEST_SERVER_KEY: &str = include_str!("../../tests/fixtures/plugin_control_client/test-server-key.pem");
+
+/// Go `pluginControlNetworkBrokerTest`: records requests, answers canned
+/// responses.
+#[derive(Default)]
+struct TestBroker {
+    http_requests: Mutex<Vec<PluginControlHTTPRequest>>,
+    dns_requests: Mutex<Vec<PluginControlDNSRequest>>,
+    http_response: PluginControlHTTPResponse,
+    dns_response: PluginControlDNSResponse,
+}
+
+impl PluginControlNetworkBroker for TestBroker {
+    fn http_request(&self, req: PluginControlHTTPRequest) -> Result<PluginControlHTTPResponse> {
+        self.http_requests.lock().unwrap().push(req);
+        Ok(self.http_response.clone())
+    }
+
+    fn dns_lookup(&self, req: PluginControlDNSRequest) -> Result<PluginControlDNSResponse> {
+        self.dns_requests.lock().unwrap().push(req);
+        Ok(self.dns_response.clone())
+    }
+}
+
+/// Go `pluginControlDirectNetworkTestTransport`: plain sockets, recorded.
+#[derive(Default)]
+struct DirectTransport {
+    dials: Mutex<Vec<PluginControlSocketOpenRequest>>,
+}
+
+impl PluginControlSocketTransport for DirectTransport {
+    fn dial(&self, req: &PluginControlSocketOpenRequest) -> Result<PluginControlSocketConn> {
+        self.dials.lock().unwrap().push(req.clone());
+        let address = std::net::SocketAddr::new(req.remote_ip.unwrap(), req.remote_port as u16);
+        if req.network.starts_with("udp") {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            socket.connect(address)?;
+            return Ok(PluginControlSocketConn::Udp(socket));
+        }
+        Ok(PluginControlSocketConn::Tcp(TcpStream::connect(address)?))
+    }
+}
+
+fn policy(prefixes: &[&str]) -> PluginControlNetEndpointPolicy {
+    PluginControlNetEndpointPolicy {
+        authorized: true,
+        any_ip: false,
+        prefixes: prefixes.iter().map(|prefix| veer_sys::goip::parse_cidr(prefix).unwrap().1).collect(),
+    }
+}
+
+fn field<'a>(value: &'a GoValue, name: &str) -> &'a GoValue {
+    match value {
+        GoValue::Object(map) => map.get(name).unwrap_or_else(|| panic!("missing {name} in {value:?}")),
+        other => panic!("not an object: {other:?}"),
+    }
+}
+
+/// Go TestPluginControlHTTPAndDNSUseCapabilityBroker.
+#[test]
+fn http_and_dns_use_capability_broker() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_broker",
+        r#"{
+  "api_version": "v1",
+  "id": "client_broker",
+  "name": "Client Broker",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [
+    {"id": "http", "runtime_update": "runtime_query"},
+    {"id": "dns", "runtime_update": "runtime_query"}
+  ],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.dns", "net.http"],
+    "net_access": [{
+      "interfaces": ["eth0"],
+      "operations": ["dns", "http"],
+      "remote_hosts": ["*.example.test", "_service._tcp.example.test"],
+      "remote_cidrs": ["192.0.2.0/24"],
+      "remote_ports": [443, 5353]
+    }]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "client_broker",
+        r#"
+exports.onAction = function (ctx) {
+  if (ctx.action.id === "http") {
+    return net.http.request({
+      interface: "eth0",
+      url: "https://api.example.test/v1/status",
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body_text: "{\"ok\":true}",
+      source_ip: "192.0.2.10",
+      resolver_ip: "192.0.2.53",
+      resolver_port: 5353,
+      dns_transport: "tcp",
+      timeout_ms: 1250,
+      max_response_bytes: 1024,
+      follow_redirects: true,
+      max_redirects: 2,
+      server_name: "api.example.test"
+    });
+  }
+  return net.dns.lookup({
+    interface: "eth0",
+    name: "_service._tcp.example.test",
+    type: "srv",
+    service: "service",
+    protocol: "tcp",
+    resolver_ip: "192.0.2.53",
+    resolver_port: 5353,
+    transport: "tcp",
+    timeout_ms: 750
+  });
+};
+"#,
+    );
+    let broker = Arc::new(TestBroker {
+        http_response: PluginControlHTTPResponse {
+            status_code: 201,
+            status: "201 Created".into(),
+            headers: [("Content-Type".to_string(), vec!["application/json".to_string()])].into_iter().collect(),
+            body: br#"{"created":true}"#.to_vec(),
+            final_url: "https://api.example.test/v1/status".into(),
+        },
+        dns_response: PluginControlDNSResponse {
+            name: "_service._tcp.example.test".into(),
+            record_type: "srv".into(),
+            records: vec![GoValue::Object(
+                [
+                    ("target".to_string(), GoValue::String("backend.example.test.".into())),
+                    ("port".to_string(), GoValue::Uint(8443)),
+                    ("priority".to_string(), GoValue::Uint(10)),
+                    ("weight".to_string(), GoValue::Uint(20)),
+                ]
+                .into_iter()
+                .collect(),
+            )],
+        },
+        ..Default::default()
+    });
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    let plugin = load_test_plugin_by_id(&cfg, "client_broker");
+    let action = |id: &str| plugin.actions.iter().find(|action| action.id == id).cloned().unwrap();
+
+    let value = rt.query_action(&plugin, &action("http"), b"{}").unwrap_or_else(|err| panic!("QueryPluginAction(http) error = {err:#}"));
+    let value: GoValue = veer_gocompat::json::from_slice(&veer_gocompat::json::marshal(&value).unwrap()).unwrap();
+    assert_eq!(field(&value, "status_code").sprint(), "201");
+    assert_eq!(field(&value, "body_text").sprint(), r#"{"created":true}"#);
+    {
+        let requests = broker.http_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert!(req.interface == "eth0" && req.method == "POST" && req.url == "https://api.example.test/v1/status" && req.body == br#"{"ok":true}"#, "{req:?}");
+        assert_eq!(req.source_ip, Some("192.0.2.10".parse().unwrap()));
+        assert_eq!(req.resolver_ip, Some("192.0.2.53".parse().unwrap()));
+        assert!(req.resolver_port == 5353 && req.dns_transport == "tcp", "{req:?}");
+        assert!(req.timeout == Duration::from_millis(1250) && req.max_response_bytes == 1024 && req.follow_redirects && req.max_redirects == 2, "{req:?}");
+        assert!(req.endpoint_policy.allows_ip(Some("192.0.2.80".parse().unwrap())) && !req.endpoint_policy.allows_ip(Some("203.0.113.80".parse().unwrap())));
+        assert!(req.resolver_policy.allows_ip(Some("192.0.2.53".parse().unwrap())) && !req.resolver_policy.allows_ip(Some("203.0.113.53".parse().unwrap())));
+        assert_eq!(req.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    }
+
+    let value = rt.query_action(&plugin, &action("dns"), b"{}").unwrap_or_else(|err| panic!("QueryPluginAction(dns) error = {err:#}"));
+    let value: GoValue = veer_gocompat::json::from_slice(&veer_gocompat::json::marshal(&value).unwrap()).unwrap();
+    assert_eq!(field(&value, "name").sprint(), "_service._tcp.example.test");
+    assert_eq!(field(&value, "type").sprint(), "srv");
+    {
+        let requests = broker.dns_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert!(req.interface == "eth0" && req.name == "_service._tcp.example.test" && req.record_type == "srv" && req.service == "service" && req.protocol == "tcp", "{req:?}");
+        assert!(req.resolver_ip == Some("192.0.2.53".parse().unwrap()) && req.resolver_port == 5353 && req.transport == "tcp" && req.timeout == Duration::from_millis(750), "{req:?}");
+        assert!(req.endpoint_policy.allows_ip(Some("192.0.2.53".parse().unwrap())) && !req.endpoint_policy.allows_ip(Some("203.0.113.53".parse().unwrap())));
+    }
+    rt.close_runtime().unwrap();
+}
+
+/// Go TestPluginControlHTTPRejectsPermissionScopeAndExtraArguments.
+#[test]
+fn http_rejects_permission_scope_and_extra_arguments() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_denied",
+        r#"{
+  "api_version": "v1",
+  "id": "client_denied",
+  "name": "Client Denied",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [{"id": "request", "runtime_update": "runtime_query"}],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.http"],
+    "net_access": [{"interfaces": ["eth1"], "operations": ["http"]}]
+  }
+}"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    let broker = Arc::new(TestBroker::default());
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    for (script, want) in [
+        (r#"exports.onAction = function () { return net.http.request({interface: "eth0", url: "https://example.test"}); };"#, "net_access operation http on interface eth0 is not declared"),
+        (r#"exports.onAction = function () { return net.http.request({interface: "eth1", url: "https://example.test"}, {}); };"#, "net.http.request requires exactly one request object"),
+        (
+            r#"exports.onAction = function () { return net.http.request({interface: "eth1", url: "https://example.test", resolver_ip: "192.0.2.53"}); };"#,
+            "permission net.dns is required",
+        ),
+    ] {
+        write_plugin_control_script(&dir.0, "client_denied", script);
+        let plugin = load_test_plugin_by_id(&cfg, "client_denied");
+        let err = rt.query_action(&plugin, &plugin.actions[0], b"{}").unwrap_err();
+        assert!(format!("{err:#}").contains(want), "error = {err:#}, want {want}");
+        assert!(broker.http_requests.lock().unwrap().is_empty(), "a denied call reached the broker");
+    }
+    rt.close_runtime().unwrap();
+}
+
+/// Go TestDefaultPluginControlNetworkBrokerRequiresEndpointPolicy.
+#[test]
+fn default_broker_requires_endpoint_policy() {
+    let broker = new_plugin_control_network_broker(Some(Arc::new(super::pending::HostPluginControlSocketTransport)));
+    let err = broker.http_request(PluginControlHTTPRequest { url: "https://example.test".into(), timeout: Duration::from_secs(1), ..Default::default() }).unwrap_err();
+    assert!(format!("{err:#}").contains("endpoint policy is required"), "{err:#}");
+    let err = broker
+        .dns_lookup(PluginControlDNSRequest { name: "example.test".into(), record_type: "a".into(), timeout: Duration::from_secs(1), ..Default::default() })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("endpoint policy is required"), "{err:#}");
+}
+
+/// A one-request-per-connection HTTP/1.1 server on the loopback: `handler`
+/// gets the request path and returns the raw response.
+fn serve_http(handler: impl Fn(&str, u16) -> String + Send + Sync + 'static, tls: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    let tls_config = tls.then(|| {
+        use rustls::pki_types::pem::PemObject;
+        let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(TEST_SERVER_CHAIN.as_bytes()).map(|cert| cert.unwrap()).collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY.as_bytes()).unwrap();
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        )
+    });
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let handler = handler.clone();
+            let tls_config = tls_config.clone();
+            std::thread::spawn(move || {
+                let respond = |io: &mut dyn ReadWrite| {
+                    let mut reader = BufReader::new(ReadHalf(io));
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let response = handler(&path, port);
+                    drop(reader);
+                    let _ = io.write_all(response.as_bytes());
+                    let _ = io.flush();
+                };
+                match tls_config {
+                    Some(config) => {
+                        let Ok(connection) = rustls::ServerConnection::new(config) else { return };
+                        let mut tls = rustls::StreamOwned::new(connection, stream);
+                        respond(&mut tls);
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                    }
+                    None => {
+                        let mut stream = stream;
+                        respond(&mut stream);
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+struct ReadHalf<'a>(&'a mut dyn ReadWrite);
+
+impl Read for ReadHalf<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+fn ok_response(body: &str, extra: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}", body.len())
+}
+
+/// Go TestDefaultPluginControlNetworkBrokerHTTPAndTLS.
+#[test]
+fn default_broker_http_and_tls() {
+    let other = serve_http(|_, _| ok_response("wrong origin", ""), false);
+    let server = serve_http(
+        move |path, _| match path {
+            "/redirect" => "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "/cross-origin" => format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            _ => ok_response("broker-ok", "X-Test: bounded\r\n"),
+        },
+        false,
+    );
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let mut request = PluginControlHTTPRequest {
+        url: format!("http://127.0.0.1:{server}/redirect"),
+        interface: "test0".into(),
+        timeout: Duration::from_secs(2),
+        follow_redirects: true,
+        max_redirects: 2,
+        endpoint_policy: policy(&["127.0.0.1/32"]),
+        ..Default::default()
+    };
+    let response = broker.http_request(request.clone()).unwrap_or_else(|err| panic!("HTTPRequest() error = {err:#}"));
+    assert!(response.status_code == 200 && response.body == b"broker-ok" && response.final_url.ends_with("/ok"), "{response:?}");
+    assert_eq!(response.headers.get("X-Test").map(|values| values[0].as_str()), Some("bounded"));
+    assert_eq!(response.status, "200 OK");
+
+    request.url = format!("http://127.0.0.1:{server}/cross-origin");
+    let err = broker.http_request(request.clone()).unwrap_err();
+    assert!(format!("{err:#}").contains("cross-origin"), "{err:#}");
+    assert!(format!("{err:#}").starts_with(&format!("Get \"http://127.0.0.1:{other}/\": ")), "{err:#}");
+
+    let tls_server = serve_http(|_, _| ok_response("tls-ok", ""), true);
+    request.url = format!("https://127.0.0.1:{tls_server}");
+    request.ca_pem = TEST_CA.as_bytes().to_vec();
+    request.follow_redirects = false;
+    let response = broker.http_request(request.clone()).unwrap_or_else(|err| panic!("HTTPS request with private CA error = {err:#}"));
+    assert_eq!(response.body, b"tls-ok");
+    request.ca_pem.clear();
+    assert!(broker.http_request(request.clone()).is_err(), "HTTPS request without trusted CA unexpectedly succeeded");
+
+    let dials = transport.dials.lock().unwrap();
+    assert!(dials.len() >= 4, "network dials = {}", dials.len());
+    assert!(dials.iter().all(|dial| dial.interface == "test0"), "{dials:?}");
+}
+
+/// Go TestDefaultPluginControlNetworkBrokerDNSLookup.
+#[test]
+fn default_broker_dns_lookup() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let (n, client) = socket.recv_from(&mut buf).unwrap();
+        let query = &buf[..n];
+        // The question ends after the name, type and class.
+        let mut off = 12;
+        while query[off] != 0 {
+            off += 1 + query[off] as usize;
+        }
+        let question = &query[12..off + 5];
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&query[..2]);
+        reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(question);
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 55]);
+        socket.send_to(&reply, client).unwrap();
+    });
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let response = broker
+        .dns_lookup(PluginControlDNSRequest {
+            name: "example.test".into(),
+            record_type: "a".into(),
+            interface: "test0".into(),
+            resolver_ip: Some("127.0.0.1".parse().unwrap()),
+            resolver_port: port as i64,
+            transport: "udp".into(),
+            timeout: Duration::from_secs(2),
+            endpoint_policy: policy(&["127.0.0.1/32"]),
+            ..Default::default()
+        })
+        .unwrap_or_else(|err| panic!("DNSLookup() error = {err:#}"));
+    assert_eq!(response.records.len(), 1);
+    assert_eq!(response.records[0].sprint(), "192.0.2.55");
+    server.join().unwrap();
+    let dials = transport.dials.lock().unwrap();
+    assert!(dials.len() == 1 && dials[0].interface == "test0" && dials[0].remote_port == port as i64, "{dials:?}");
+}
+
+/// Go TestValidatePluginControlClientRequests.
+#[test]
+fn validate_plugin_control_client_requests() {
+    let mut http = PluginControlHTTPRequest {
+        url: "https://example.test/path".into(),
+        timeout: Duration::from_secs(1),
+        max_response_bytes: 1024,
+        headers: [("Accept".to_string(), "application/json".to_string())].into_iter().collect(),
+        endpoint_policy: PluginControlNetEndpointPolicy { authorized: true, any_ip: true, prefixes: Vec::new() },
+        ..Default::default()
+    };
+    let parsed = validate_plugin_control_http_request(&mut http).unwrap();
+    assert!(parsed.hostname() == "example.test" && http.method == "GET" && http.dns_transport == "udp", "{http:?}");
+
+    let mut invalid = http.clone();
+    invalid.headers = [("Host".to_string(), "attacker.test".to_string())].into_iter().collect();
+    assert!(format!("{:#}", validate_plugin_control_http_request(&mut invalid).unwrap_err()).contains("reserved"));
+    let mut userinfo = http.clone();
+    userinfo.url = "https://user:pass@example.test/".into();
+    assert!(format!("{:#}", validate_plugin_control_http_request(&mut userinfo).unwrap_err()).contains("userinfo"));
+
+    let mut dns = PluginControlDNSRequest {
+        name: "Example.TEST.".into(),
+        record_type: "AAAA".into(),
+        timeout: Duration::from_secs(1),
+        endpoint_policy: PluginControlNetEndpointPolicy { authorized: true, any_ip: true, prefixes: Vec::new() },
+        ..Default::default()
+    };
+    validate_plugin_control_dns_request(&mut dns).unwrap();
+    assert!(dns.name == "example.test" && dns.record_type == "aaaa" && dns.transport == "udp" && dns.resolver_port == 53, "{dns:?}");
+}
+
+#[test]
+fn canonical_header_keys_like_go() {
+    for (input, want) in [("x-test", "X-Test"), ("content-TYPE", "Content-Type"), ("x_y", "X_y"), ("bad key", "bad key"), ("www-authenticate", "Www-Authenticate")] {
+        assert_eq!(canonical_header_key(input), want);
+    }
+}
+
+/// A DNS server over TCP that answers NXDOMAIN: the lookup fails with Go's
+/// "no such host" error naming the original name.
+#[test]
+fn default_broker_dns_lookup_over_tcp_reports_no_such_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        // One connection per name tried (the search list may add more).
+        listener.set_nonblocking(false).unwrap();
+        let mut answered = 0;
+        while answered < 4 {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut length = [0u8; 2];
+            if stream.read_exact(&mut length).is_err() {
+                return;
+            }
+            let mut query = vec![0u8; u16::from_be_bytes(length) as usize];
+            stream.read_exact(&mut query).unwrap();
+            let mut off = 12;
+            while query[off] != 0 {
+                off += 1 + query[off] as usize;
+            }
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&query[..2]);
+            reply.extend_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            reply.extend_from_slice(&query[12..off + 5]);
+            let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&reply);
+            stream.write_all(&framed).unwrap();
+            answered += 1;
+        }
+    });
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let err = broker
+        .dns_lookup(PluginControlDNSRequest {
+            name: "missing.example.test".into(),
+            record_type: "txt".into(),
+            interface: "test0".into(),
+            resolver_ip: Some("127.0.0.1".parse().unwrap()),
+            resolver_port: port as i64,
+            transport: "tcp".into(),
+            timeout: Duration::from_secs(2),
+            endpoint_policy: policy(&["127.0.0.1/32"]),
+            ..Default::default()
+        })
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.starts_with("lookup missing.example.test on ") && text.ends_with(": no such host"), "{text}");
+    assert!(transport.dials.lock().unwrap().iter().all(|dial| dial.network == "tcp4"));
+    drop(server);
+}

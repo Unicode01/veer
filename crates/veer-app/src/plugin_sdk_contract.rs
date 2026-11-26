@@ -145,23 +145,7 @@ pub mod pending {
         plugin_netfilter_pipeline_capabilities, plugin_packet_metadata_capabilities, plugin_tc_pipeline_capabilities, plugin_xdp_pipeline_capabilities,
     };
 
-    /// RIIR-NEEDS(3c-4): plugin_native_worker.go `pluginNativeWorkerMethods`
-    /// (faithful).
-    pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
-        "crypto.md5",
-        "crypto.randomBytes",
-        "net.l2.exchange",
-        "net.l2.exchangeMany",
-        "net.l2.recv",
-        "net.l2.recvMany",
-        "net.l2.send",
-        "net.link.get",
-        "net.link.getOffloads",
-        "net.link.list",
-        "net.udp.exchange",
-        "net.udp.recv",
-        "net.udp.send",
-    ];
+    pub use crate::plugin_native_worker::PLUGIN_NATIVE_WORKER_METHODS;
 
     /// The host capability table (plugin_host_capabilities.go, 3c-2).
     pub use crate::plugin_host_capabilities::plugin_host_control_capabilities;

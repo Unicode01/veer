@@ -242,11 +242,7 @@ pub fn write_plugin_preflight_report(w: &mut dyn Write, report: &PluginPreflight
 
 /// Items of other groups this module uses.
 pub mod pending {
-    /// RIIR-NEEDS(3c-4): plugin_native_worker_embed.go
-    /// `embeddedPluginNativeWorkers` holds `pluginworker/<triple>/veer-plugin-worker`.
-    pub fn plugin_native_embedded_worker_exists(_triple: &str) -> bool {
-        todo!("RIIR-NEEDS(3c-4): plugin_native_embedded_worker_exists")
-    }
+    pub use crate::plugin_native_worker_embed::plugin_native_embedded_worker_exists;
 }
 
 #[cfg(test)]

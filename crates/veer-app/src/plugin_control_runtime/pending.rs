@@ -26,12 +26,11 @@ use veer_gocompat::log;
 use veer_store::{Db, PluginRecord};
 
 use super::host::{object_field, optional_string_object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
-use super::vm::{PluginControlRequest, PluginControlResult};
 use super::{PluginControlControllers, PluginControlEvent, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 use crate::config::go_trim_space;
 use crate::gosync::Mutex;
 use crate::model::{
-    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginHostFeatureStatus, PluginLogEntry, PluginResource, PluginResourceRecord,
+    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginLogEntry, PluginResource, PluginResourceRecord,
     PluginRuntimeState, PluginRuntimeSurface,
 };
 use crate::plugin_manifest::pending::{
@@ -228,178 +227,17 @@ pub use crate::plugin_services::invoke_plugin_action;
 
 pub use crate::plugin_control_health::{bounded_plugin_control_health_error, plugin_control_circuit_key, PluginControlCircuitRuntime};
 
-// ======== 3c-4: plugin_host_runtime.go, plugin_native_engine.go ========
+// ======== 3c-4: plugin_host_runtime.go, plugin_native_engine.go, plugin_host_preflight.go ========
 
-/// The native instance of a VM (Go `native` and `nativeDeferred`,
-/// RIIR-NEEDS(3c-4)).
-#[derive(Default)]
-pub struct PluginControlVmNative {}
+pub use crate::plugin_host_preflight::{current_plugin_host_feature_availability, PluginHostFeatureAvailability};
+pub use crate::plugin_host_runtime::{note_plugin_host_failure, note_plugin_host_success, plugin_host_fatal_error};
+pub use crate::plugin_native_engine::{drop_native_instance, init_native, run_native_with_timeout, PluginControlVmNative};
 
-/// Go `pluginHostFatalError` (RIIR-NEEDS(3c-4)): only a native instance
-/// fails fatally; scripts never do.
-pub fn plugin_host_fatal_error(err: &anyhow::Error) -> bool {
-    let _ = err;
-    false
-}
-
-/// Go `initNative` (RIIR-NEEDS(3c-4)).
-pub fn init_native(vm: &PluginControlVM, rt: &PluginControlManager, plugin: &LoadedPlugin) -> Result<Arc<PluginControlHost>> {
-    todo!("RIIR-NEEDS(3c-4): init_native")
-}
-
-/// Go `runNativeWithTimeout` (RIIR-NEEDS(3c-4)).
-pub fn run_native_with_timeout(vm: &PluginControlVM, rt: &PluginControlManager, host: &Arc<PluginControlHost>, req: &PluginControlRequest) -> PluginControlResult {
-    todo!("RIIR-NEEDS(3c-4): run_native_with_timeout")
-}
-
-/// Go `dropNativeInstance` (RIIR-NEEDS(3c-4)): nothing to drop without one.
-pub fn drop_native_instance(vm: &PluginControlVM) {}
-
-/// Go `notePluginHostFailure` (RIIR-NEEDS(3c-4), faithful).
-pub fn note_plugin_host_failure(vm: &PluginControlVM, err: Option<&anyhow::Error>) {
-    let Some(err) = err else { return };
-    let mut current = vm.current.lock();
-    current.host_failure_count += 1;
-    let shift = (current.host_failure_count - 1).min(16) as u32;
-    let delay = (Duration::from_millis(250) * (1u32 << shift)).min(Duration::from_secs(30));
-    current.host_restart_after = Some((Instant::now() + delay, veer_gocompat::time::GoTime::now().add(veer_gocompat::time::GoDuration::from_std(delay))));
-    let message = go_trim_space(&format!("{err:#}")).to_string();
-    current.host_last_error = if message.is_empty() {
-        "plugin host request failed".to_string()
-    } else if message.len() <= crate::plugin_host_protocol::PLUGIN_HOST_MAX_ERROR_BYTES {
-        message
-    } else {
-        format!("{}...<truncated>", String::from_utf8_lossy(&message.as_bytes()[..crate::plugin_host_protocol::PLUGIN_HOST_MAX_ERROR_BYTES]))
-    };
-}
-
-/// Go `notePluginHostSuccess` (RIIR-NEEDS(3c-4), faithful).
-pub fn note_plugin_host_success(vm: &PluginControlVM) {
-    let mut current = vm.current.lock();
-    current.host_failure_count = 0;
-    current.host_restart_after = None;
-}
-
-/// Go `closeNativePool` part of `Close` (RIIR-NEEDS(3c-4)): no pool yet.
-pub fn close_native_pool(rt: &PluginControlManager) {}
-
-/// Go `pluginHostFeatureAvailability`.
-#[derive(Debug, Clone, Default)]
-pub struct PluginHostFeatureAvailability {
-    pub available: Vec<String>,
-    pub status: BTreeMap<String, PluginHostFeatureStatus>,
-}
-
-/// Go `currentPluginHostFeatureAvailability` (plugin_host_preflight.go,
-/// RIIR-NEEDS(3c-4)): faithful off Linux; on Linux the kernel capability
-/// checks are faithful, the raw L2, offload, namespace and TUN/TAP probes
-/// are approximations until 3c-4 ports plugin_host_preflight_linux.go.
-pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailability {
-    let mut status: BTreeMap<String, PluginHostFeatureStatus> = BTreeMap::new();
-    for feature in crate::plugin_compatibility::PLUGIN_RUNTIME_FEATURES {
-        status.insert(feature.to_string(), PluginHostFeatureStatus { available: true, reason: String::new() });
+/// Go's `rt.nativePool.Close()` part of `Close`.
+pub fn close_native_pool(rt: &PluginControlManager) {
+    if let Some(pool) = &rt.ext.native_pool {
+        pool.close();
     }
-    #[cfg(not(all(target_os = "linux", feature = "veer_kfuncs")))]
-    use crate::kernel_module_disabled as kmod;
-    #[cfg(all(target_os = "linux", feature = "veer_kfuncs"))]
-    use crate::kernel_module_linux as kmod;
-    status.insert("dataplane.kfuncs.handoff.v1".into(), kmod::optional_kernel_module_feature_status());
-    status.insert("dataplane.kfuncs.handoff_ingress.v1".into(), kmod::optional_kernel_module_ingress_feature_status());
-    status.insert("dataplane.kfuncs.wan.v1".into(), kmod::optional_kernel_module_wan_feature_status());
-    let caps = veer_sys::kernelcap::detect_kernel_capabilities();
-    let mut os_name = go_trim_space(&veer_gocompat::strings::to_lower(&caps.os)).to_string();
-    if os_name.is_empty() {
-        os_name = crate::host_summary::GOOS.to_string();
-    }
-    if os_name != "linux" {
-        for feature in [
-            "control.net_admin",
-            "control.net_offloads.v1",
-            "control.http_client.v1",
-            "control.dns_client.v1",
-            "control.net_events.v1",
-            "control.net_policy_events.v1",
-            "control.net_leases.v1",
-            "control.netns_provider.v1",
-            "control.netns_scoped.v1",
-            "control.net_policy.v1",
-            "control.net_transactions.v1",
-            "control.raw_l2",
-            "control.socket_events.v1",
-            "control.sockets",
-            "control.tuntap_provider.v1",
-            "dataplane.tc_pipeline.v2",
-            "dataplane.kfuncs.handoff.v1",
-            "dataplane.kfuncs.handoff_ingress.v1",
-            "dataplane.kfuncs.wan.v1",
-            "dataplane.xdp_pipeline.v1",
-            "dataplane.xdp_tc_fallback.v1",
-            "dataplane.xdp_tc_egress.v1",
-            "dataplane.netfilter_pipeline.v1",
-            "dataplane.netfilter_skb_dynptr.v1",
-            "ebpf.bounded_reads.v1",
-            "ebpf.map_transactions.v1",
-            "ebpf.private_maps",
-            "ebpf.map_state.v1",
-            "ebpf.map_migration.v1",
-            "ebpf.monotonic_clock.v1",
-        ] {
-            status.insert(feature.to_string(), PluginHostFeatureStatus { available: false, reason: "feature requires Linux".to_string() });
-        }
-        return finalize_feature_availability(status);
-    }
-    let check = |label: &str, checks: &[&veer_model::kernelcap::CapabilityCheck]| -> PluginHostFeatureStatus {
-        let reasons: Vec<String> = checks
-            .iter()
-            .filter(|check| !check.available)
-            .map(|check| {
-                let reason = go_trim_space(&check.reason);
-                if reason.is_empty() { "required kernel capability is unavailable".to_string() } else { reason.to_string() }
-            })
-            .collect();
-        if reasons.is_empty() {
-            PluginHostFeatureStatus { available: true, reason: String::new() }
-        } else {
-            PluginHostFeatureStatus { available: false, reason: format!("{label} unavailable: {}", reasons.join("; ")) }
-        }
-    };
-    let nl = &caps.netlink;
-    status.insert("dataplane.tc_pipeline.v2".into(), check("TC pipeline", &[&caps.tc]));
-    status.insert("dataplane.xdp_pipeline.v1".into(), check("XDP plugin pipeline", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list]));
-    status.insert("dataplane.xdp_tc_fallback.v1".into(), check("XDP plugin TC fallback", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list, &caps.tc]));
-    status.insert("dataplane.xdp_tc_egress.v1".into(), check("XDP plugin TC egress programs", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list, &caps.tc]));
-    status.insert("dataplane.netfilter_pipeline.v1".into(), check("Netfilter plugin pipeline", &[&caps.bpf_netfilter, &caps.netfilter_attach]));
-    status.insert("dataplane.netfilter_skb_dynptr.v1".into(), check("Netfilter skb dynptr access", &[&caps.bpf_netfilter, &caps.bpf_netfilter_dynptr]));
-    let map_status = check(
-        "eBPF private maps",
-        &[&caps.bpf_map_array, &caps.bpf_map_hash, &caps.bpf_map_per_cpu_hash, &caps.bpf_map_per_cpu_array, &caps.bpf_map_prog_array],
-    );
-    for feature in ["ebpf.private_maps", "ebpf.map_state.v1", "ebpf.map_migration.v1", "ebpf.map_transactions.v1"] {
-        status.insert(feature.into(), map_status.clone());
-    }
-    status.insert(
-        "ebpf.bounded_reads.v1".into(),
-        check(
-            "bounded eBPF map reads",
-            &[&caps.bpf_map_array, &caps.bpf_map_hash, &caps.bpf_map_per_cpu_hash, &caps.bpf_map_per_cpu_array, &caps.bpf_map_ring_buf],
-        ),
-    );
-    let net_admin = check("route netlink", &[&nl.route_socket, &nl.link_list, &nl.route_list]);
-    for feature in ["control.net_admin", "control.net_leases.v1", "control.net_policy.v1", "control.net_transactions.v1", "control.net_policy_events.v1"] {
-        status.insert(feature.into(), net_admin.clone());
-    }
-    status.insert(
-        "control.net_events.v1".into(),
-        check("route netlink events", &[&nl.link_subscribe, &nl.address_subscribe, &nl.neighbor_subscribe, &nl.route_subscribe]),
-    );
-    // RIIR-NEEDS(3c-4): plugin_host_preflight_linux.go's probes (AF_PACKET
-    // and AF_INET sockets, capabilities, /dev/net/tun) are left available.
-    finalize_feature_availability(status)
-}
-
-fn finalize_feature_availability(status: BTreeMap<String, PluginHostFeatureStatus>) -> PluginHostFeatureAvailability {
-    let available = status.iter().filter(|(_, item)| item.available).map(|(feature, _)| feature.clone()).collect();
-    PluginHostFeatureAvailability { available, status }
 }
 
 // ======== 3c-3: plugin_control_attachments.go ========
@@ -860,6 +698,12 @@ pub struct PluginControlManagerExt {
     pub logs: Mutex<PluginLogs>,
     pub l2_transport: Mutex<Option<Arc<dyn PluginControlL2Transport>>>,
     pub udp_transport: Mutex<Option<Arc<dyn PluginControlUDPTransport>>>,
+    /// Go `nativePool` (3c-4).
+    pub native_pool: Option<Arc<crate::plugin_native_worker::PluginNativeWorkerPool>>,
+    /// Go `nativeHostCalls` (3c-4).
+    pub native: crate::plugin_native_engine::PluginNativeRuntimeState,
+    /// Go `networkBroker` (3c-4; tests replace it).
+    pub network_broker: Mutex<Option<Arc<dyn crate::plugin_control_client::PluginControlNetworkBroker>>>,
 }
 
 impl PluginControlManagerExt {
@@ -868,8 +712,16 @@ impl PluginControlManagerExt {
         // RIIR-NEEDS(3c-7): newPluginControlL2Transport/newPluginControlUDPTransport;
         // RIIR-NEEDS(3c-11): newPluginSecretStore, process registry;
         // RIIR-NEEDS(3c-7): socket registry; RIIR-NEEDS(3c-6): net admin;
-        // RIIR-NEEDS(3c-5): log persistence; RIIR-NEEDS(3c-4): native pool.
-        PluginControlManagerExt::default()
+        // RIIR-NEEDS(3c-5): log persistence.
+        PluginControlManagerExt {
+            native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
+            // RIIR-NEEDS(3c-7): newPluginControlSocketTransport (the host
+            // namespace transport here dials like Go's Linux one).
+            network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(Arc::new(
+                crate::plugin_control_client::pending::HostPluginControlSocketTransport,
+            ))))),
+            ..Default::default()
+        }
     }
 }
 
@@ -906,8 +758,8 @@ pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
 /// Go's per-plugin additions to `Snapshot` (operations 3c-5, leases 3c-8,
 /// event bus 3c-5, rings 3c-5, health 3c-3, isolation 3c-4, metrics 3c-5).
 pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
-    // RIIR-NEEDS(3c-4, 3c-5, 3c-8): the isolation, event, ring, operation,
-    // lease and metric views of each plugin.
+    // RIIR-NEEDS(3c-5, 3c-8): the event, ring, operation, lease and metric
+    // views of each plugin.
     for plugin_id in plugin_ids {
         let Some(state) = states.get_mut(plugin_id) else { continue };
         let health = rt.plugin_control_health_snapshot(plugin_id);
@@ -915,6 +767,7 @@ pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTr
         if health.calls > 0 || health.rejected > 0 || has_control {
             state.control_health = Some(Box::new(health));
         }
+        state.isolation = Some(Box::new(rt.plugin_host_isolation_snapshot(plugin_id)));
     }
 }
 
@@ -1293,6 +1146,12 @@ pub struct PluginControlL2Frame {
 
 /// Go `pluginControlL2Transport` (RIIR-NEEDS(3c-7)).
 pub trait PluginControlL2Transport: Send + Sync {
+    /// Go's `pluginWorkerReplaceable` assertion (3c-4,
+    /// plugin_native_worker.go): true only for the plain system transport,
+    /// whose methods the plugin worker may then serve itself.
+    fn worker_can_replace(&self) -> bool {
+        false
+    }
     fn send(&self, req: &PluginControlL2SendRequest) -> Result<()>;
     fn recv(&self, req: &PluginControlL2RecvRequest) -> Result<PluginControlL2Frame>;
     fn recv_many(&self, req: &PluginControlL2RecvManyRequest) -> Result<Vec<PluginControlL2Frame>>;
@@ -1372,6 +1231,12 @@ pub struct PluginControlUDPDatagram {
 
 /// Go `pluginControlUDPTransport` (RIIR-NEEDS(3c-7)).
 pub trait PluginControlUDPTransport: Send + Sync {
+    /// Go's `pluginWorkerReplaceable` assertion (3c-4,
+    /// plugin_native_worker.go): true only for the plain system transport,
+    /// whose methods the plugin worker may then serve itself.
+    fn worker_can_replace(&self) -> bool {
+        false
+    }
     fn send(&self, req: &PluginControlUDPSendRequest) -> Result<PluginControlUDPResult>;
     fn recv(&self, req: &PluginControlUDPRecvRequest) -> Result<PluginControlUDPDatagram>;
     fn exchange(&self, req: &PluginControlUDPExchangeRequest) -> Result<PluginControlUDPDatagram>;
@@ -1647,20 +1512,6 @@ stub_methods! {
     socket_watch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watch") };
     socket_unwatch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.unwatch") };
     socket_watch_list => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watchList") };
-    http_request => |h, call| {
-        if call.arguments.len() != 1 {
-            throwf!("net.http.request requires exactly one request object");
-        }
-        h.require_permission("net.http")?;
-        needs("3c-4", "net.http.request")
-    };
-    dns_lookup => |h, call| {
-        if call.arguments.len() != 1 {
-            throwf!("net.dns.lookup requires exactly one request object");
-        }
-        h.require_permission("net.dns")?;
-        needs("3c-4", "net.dns.lookup")
-    };
     net_prefix_subnet => |h, call| {
         if h.state.lock().upgrade_phase {
             throwf!("net.prefix.subnet is unavailable during plugin upgrade snapshot/restore");

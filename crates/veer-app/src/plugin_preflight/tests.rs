@@ -46,7 +46,6 @@ fn run(dir: &TempDir, json: bool) -> String {
 /// Unix only: `--install-dir` is made absolute with Unix rules.
 #[cfg(unix)]
 #[test]
-#[ignore = "RIIR-NEEDS(3c-4): plugin_native_embedded_worker_exists (the blocked verdict checks for a shipped worker)"]
 fn plugin_preflight_blocks_control_scripts() {
     let unloadable = SCRIPT_MANIFEST.replacen("\"v1\"", "\"v0\"", 1).replacen("old_js", "older_js", 1);
     let dir = write_install(r#"{"plugins_enabled": true}"#, &[("old_js", SCRIPT_MANIFEST), ("older_js", &unloadable)]);
@@ -93,7 +92,6 @@ fn plugin_preflight_cli_output() {
 /// Unix only: `--install-dir` is made absolute with Unix rules.
 #[cfg(unix)]
 #[test]
-#[ignore = "RIIR-NEEDS(3c-4): plugin_native_embedded_worker_exists (the blocked verdict checks for a shipped worker)"]
 fn plugin_preflight_absolute_plugins_dir() {
     let plugins = write_install("", &[("old_js", SCRIPT_MANIFEST)]);
     let plugins_dir = join_native(&plugins.0.to_string_lossy(), "plugins");

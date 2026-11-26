@@ -125,37 +125,9 @@ pub use crate::plugin_host_protocol::{
 
 pub const PLUGIN_PACKAGE_MAX_ENTRY_BYTES: i64 = 16 << 20;
 
-// ---- plugin_control_client.go (RIIR-NEEDS(3c-4), faithful) ----
+// ---- plugin_control_client.go (3c-4) ----
 
-/// Go `normalizePluginControlDNSName`.
-pub fn normalize_plugin_control_dns_name(value: &str, address: bool) -> anyhow::Result<String> {
-    let value = go_trim_space(value);
-    if address {
-        if veer_sys::goip::parse_ip(value).is_none() {
-            return Err(anyhow::anyhow!("DNS PTR name must be an IP address"));
-        }
-        return Ok(value.to_string());
-    }
-    let lower = to_lower(value);
-    let value = lower.strip_suffix('.').unwrap_or(&lower);
-    if value.is_empty() || value.len() > 253 || value.contains("..") {
-        return Err(anyhow::anyhow!("DNS name is invalid"));
-    }
-    for label in value.split('.') {
-        if !valid_plugin_control_dns_label(label) {
-            return Err(anyhow::anyhow!("DNS name is invalid"));
-        }
-    }
-    Ok(value.to_string())
-}
-
-fn valid_plugin_control_dns_label(value: &str) -> bool {
-    let b = value.as_bytes();
-    if b.is_empty() || b.len() > 63 || b[0] == b'-' || b[b.len() - 1] == b'-' {
-        return false;
-    }
-    value.chars().all(|r| r.is_ascii_lowercase() || r.is_ascii_digit() || r == '-' || r == '_')
-}
+pub use crate::plugin_control_client::normalize_plugin_control_dns_name;
 
 // ---- plugin_control.go (3c-3) ----
 

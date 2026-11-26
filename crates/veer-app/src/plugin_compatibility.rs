@@ -100,19 +100,7 @@ pub struct PluginHostEnvironment {
     pub features: BTreeSet<String>,
 }
 
-/// Go `currentPluginKernelRelease` (plugin_host_environment_{linux,other}.go):
-/// the trimmed `uname -r`, "" off Linux.
-/// RIIR-NEEDS(3c-4): plugin_host_environment_*.go is 3c-4's (faithful).
-pub fn current_plugin_kernel_release() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        go_trim_space(&crate::kernel_runtime_linux::kernel_release()).to_string()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        String::new()
-    }
-}
+pub use crate::plugin_host_environment::current_plugin_kernel_release;
 
 /// Go `currentPluginHostEnvironment`.
 pub fn current_plugin_host_environment() -> PluginHostEnvironment {
