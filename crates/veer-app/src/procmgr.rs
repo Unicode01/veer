@@ -834,27 +834,19 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 /// `todo!()` stubs. Each names the group that owns it (`RIIR-NEEDS`); the
 /// coordinator moves the real ones in at merge and deletes these.
 pub mod pending {
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
 
     use anyhow::Result;
     use veer_store::Db;
 
     use super::ProcessManager;
-    use crate::model::{Config, PluginCatalog, UserspaceWorkerHandoffRecord};
+    use crate::model::{Config, PluginCatalog};
 
     // ---- placeholder types ----
 
     pub use crate::dataplane::{RangeDataplanePlan, RuleDataplanePlan};
 
-    /// RIIR-NEEDS(3b-8): userspace_hotrestart.go `userspaceWorkerHandoffKey`
-    /// (faithful). The generated `UserspaceWorkerHandoffRecord` lacks Go's
-    /// unexported `process *os.Process`.
-    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct UserspaceWorkerHandoffKey {
-        pub kind: String,
-        pub index: i64,
-    }
+    pub use crate::userspace_hotrestart::UserspaceWorkerHandoffKey;
 
     /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogFingerprintCache`
     /// (files map, fullScanAt).
@@ -1009,13 +1001,7 @@ pub mod pending {
         todo!("RIIR-NEEDS(3c-10): new_plugin_dataplane_runtime")
     }
 
-    /// RIIR-NEEDS(3b-8): userspace_hotrestart_{linux,other}.go `loadUserspaceWorkerHandoff`.
-    pub fn load_userspace_worker_handoff(
-        _sock_path: &str,
-        _enabled: bool,
-    ) -> Result<BTreeMap<UserspaceWorkerHandoffKey, UserspaceWorkerHandoffRecord>> {
-        todo!("RIIR-NEEDS(3b-8): load_userspace_worker_handoff")
-    }
+    pub use crate::userspace_hotrestart::load_userspace_worker_handoff;
 
     pub use crate::kernel_capacity::{current_kernel_adaptive_map_profile, kernel_adaptive_map_profile_log_fields};
 

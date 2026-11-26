@@ -1853,19 +1853,7 @@ pub mod pending {
         todo!("RIIR-NEEDS(3d-1): range_assignment_slices_equal")
     }
 
-    /// RIIR-NEEDS(3b-8): userspace_listen_scope.go `userspaceListenScope`.
-    #[derive(Debug, Default)]
-    pub struct UserspaceListenScope {}
-
-    /// RIIR-NEEDS(3b-8): userspace_listen_scope.go `newUserspaceListenScope`.
-    pub fn new_userspace_listen_scope(rules: &[Rule], ranges: &[PortRange], sites: &[Site]) -> UserspaceListenScope {
-        todo!("RIIR-NEEDS(3b-8): new_userspace_listen_scope")
-    }
-
-    /// RIIR-NEEDS(3b-8): userspace_listen_scope.go `releaseUserspaceListenInterfaces`.
-    pub fn release_userspace_listen_interfaces(rule_assignments: &mut [Vec<Rule>], range_assignments: &mut [Vec<PortRange>], scope: &UserspaceListenScope) {
-        todo!("RIIR-NEEDS(3b-8): release_userspace_listen_interfaces")
-    }
+    pub use crate::userspace_listen_scope::{new_userspace_listen_scope, release_userspace_listen_interfaces, UserspaceListenScope};
 }
 
 #[cfg(test)]

@@ -274,7 +274,7 @@ fn retry_without_runtime_or_matching_owners_is_handled() {
 
 // TestRetryNetlinkTriggeredKernelFallbackOwnersRecoversOwnersIncrementally.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3b-8, 3d-1): the incremental retry reaches the plugin catalog, planning and listen scope stubs"]
+#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3d-1): the incremental retry reaches the plugin catalog, planning and userspace assignment stubs"]
 fn retry_recovers_owners_incrementally() {
     let (_db, rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.10", 10001, "198.51.100.10", 20001), tcp_rule("192.0.2.11", 10002, "198.51.100.11", 20002));
     pm.state.lock().plans.rule_plans.insert(

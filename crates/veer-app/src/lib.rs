@@ -12,6 +12,7 @@ pub mod effective_network_plan;
 pub mod egress_nat;
 pub mod db;
 pub mod goerr;
+pub mod gocontext;
 pub mod gosync;
 pub mod host_network;
 pub mod hot_restart_check;
@@ -135,9 +136,24 @@ pub mod procmgr_kernel_netlink;
 pub mod procmgr_kernel_netlink_linux;
 pub mod procmgr_kernel_retry_partial;
 pub mod procmgr_managed_network_reload;
+pub mod range_worker;
 pub mod runtime_env;
 pub mod runtime_support;
+pub mod shared_proxy;
+pub mod shared_proxy_health;
+pub mod shared_proxy_http;
+pub mod shared_proxy_quic;
+pub mod shared_proxy_quic_initial;
+pub mod shared_proxy_tls;
+pub mod shared_site_domain;
 pub mod system_accounts;
+pub mod userspace_accept;
+pub mod userspace_binding;
+pub mod userspace_hotrestart;
+pub mod userspace_limits;
+pub mod userspace_listen_scope;
+pub mod userspace_transparent_dial;
+pub mod worker;
 
 /// Entry point of the veer binary (Go `app.Main`); filled in by batch 3d.
 pub fn main() {

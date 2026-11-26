@@ -1,0 +1,600 @@
+{"in":". 2001:db8::1:%","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1@B.","host":"","err":"invalid host header","client_ip":""}
+{"in":"BB/\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y801","host":"x.y801","err":"","client_ip":""}
+{"in":"::Ä::","host":"","err":"invalid host header","client_ip":""}
+{"in":"801]@","host":"801]@","err":"","client_ip":""}
+{"in":"Ä1]","host":"ä1]","err":"","client_ip":""}
+{"in":"[80 ","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r\rx.y\r","host":"x.y","err":"","client_ip":""}
+{"in":"B:,Ä]","host":"","err":"invalid host header","client_ip":""}
+{"in":" ,:","host":"","err":"invalid host header","client_ip":""}
+{"in":" [\r1[","host":"","err":"invalid host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"B.%a","host":"b.%a","err":"","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":" 1%@x.y","host":"1%@x.y","err":"","client_ip":""}
+{"in":"\t\t[","host":"","err":"invalid host header","client_ip":""}
+{"in":"\ta","host":"a","err":"","client_ip":""}
+{"in":"::%\r","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"[x.yx.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"\r\r@:.","host":"@","err":"","client_ip":""}
+{"in":"B,,1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"12001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"B/\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"80%%ÄÄ","host":"80%%ää","err":"","client_ip":""}
+{"in":"%/1 a","host":"","err":"invalid host header","client_ip":""}
+{"in":"][","host":"][","err":"","client_ip":""}
+{"in":"] ","host":"]","err":"","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":" \r%[ ","host":"%[","err":"","client_ip":""}
+{"in":"2001:db8::1Bx.y/\r","host":"","err":"invalid host header","client_ip":""}
+{"in":", x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"  ]@","host":"]@","err":"","client_ip":""}
+{"in":"::,","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1","host":"","err":"invalid host header","client_ip":"2001:db8::1"}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"@]%\rx.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t]","host":"]","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"/::","host":"","err":"invalid host header","client_ip":""}
+{"in":"%","host":"%","err":"","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":".1/1","host":"","err":"invalid host header","client_ip":""}
+{"in":"/:1","host":"","err":"invalid host header","client_ip":""}
+{"in":"1@ ","host":"1@","err":"","client_ip":""}
+{"in":",B","host":"","err":"invalid host header","client_ip":""}
+{"in":"%2001:db8::1Ä@]","host":"","err":"invalid host header","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":"\r","host":"","err":"empty host header","client_ip":""}
+{"in":".2001:db8::1,80.","host":"","err":"invalid host header","client_ip":""}
+{"in":"]\t","host":"]","err":"","client_ip":""}
+{"in":"/./\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t, ","host":"","err":"invalid host header","client_ip":""}
+{"in":"[:","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t[B","host":"","err":"invalid host header","client_ip":""}
+{"in":"]:","host":"]:","err":"","client_ip":""}
+{"in":"x.y::/\rÄ","host":"","err":"invalid host header","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"1B","host":"1b","err":"","client_ip":""}
+{"in":"[ @ ,","host":"","err":"invalid host header","client_ip":""}
+{"in":"./[","host":"","err":"invalid host header","client_ip":""}
+{"in":"Äa","host":"äa","err":"","client_ip":""}
+{"in":"a:1","host":"a","err":"","client_ip":""}
+{"in":"::1@[::","host":"","err":"invalid host header","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"\tB::@","host":"","err":"invalid host header","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"a,B:","host":"","err":"invalid host header","client_ip":""}
+{"in":"/","host":"","err":"invalid host header","client_ip":""}
+{"in":"%1","host":"%1","err":"","client_ip":""}
+{"in":"x.y1@,","host":"","err":"invalid host header","client_ip":""}
+{"in":":::","host":"","err":"invalid host header","client_ip":""}
+{"in":"ÄÄ2001:db8::1/B","host":"","err":"invalid host header","client_ip":""}
+{"in":" :B\r","host":"","err":"empty host header","client_ip":""}
+{"in":"a:%80::","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1","host":"","err":"invalid host header","client_ip":"2001:db8::1"}
+{"in":"11[","host":"11[","err":"","client_ip":""}
+{"in":"\rÄ% ,","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ba.","host":"ba.","err":"","client_ip":""}
+{"in":"\t:::","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t@\r","host":"@","err":"","client_ip":""}
+{"in":"BÄ1","host":"bä1","err":"","client_ip":""}
+{"in":"%","host":"%","err":"","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"\r/]","host":"","err":"invalid host header","client_ip":""}
+{"in":"B%/2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":",1 ,a","host":"","err":"invalid host header","client_ip":""}
+{"in":"][","host":"][","err":"","client_ip":""}
+{"in":"2001:db8::1@.","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r:a]","host":":a]","err":"","client_ip":""}
+{"in":": :Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä:\r","host":"ä","err":"","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"%","host":"%","err":"","client_ip":""}
+{"in":"\t/.","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä\t\r:[","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1,x.y80","host":"","err":"invalid host header","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"...11","host":"...11","err":"","client_ip":""}
+{"in":"[\t.","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä80@a1","host":"ä80@a1","err":"","client_ip":""}
+{"in":": a","host":"","err":"invalid host header","client_ip":""}
+{"in":"]::\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1\tÄ80","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä[","host":"ä[","err":"","client_ip":""}
+{"in":"::::%]","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1:,","host":"","err":"invalid host header","client_ip":""}
+{"in":"%802001:db8::1 ","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r[:x.y,","host":"","err":"invalid host header","client_ip":""}
+{"in":"/B2001:db8::12001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä,","host":"","err":"invalid host header","client_ip":""}
+{"in":"1\t/Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"@]1\t","host":"@]1","err":"","client_ip":""}
+{"in":": ]1","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"@[@.","host":"@[@.","err":"","client_ip":""}
+{"in":"2001:db8::1:%[","host":"","err":"invalid host header","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"@%,a1","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1.80","host":"","err":"invalid host header","client_ip":""}
+{"in":"@2001:db8::1/","host":"","err":"invalid host header","client_ip":""}
+{"in":"/ ","host":"","err":"invalid host header","client_ip":""}
+{"in":"::2001:db8::1/.","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r2001:db8::1@ ","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1@","host":"","err":"invalid host header","client_ip":""}
+{"in":"%","host":"%","err":"","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"@/","host":"","err":"invalid host header","client_ip":""}
+{"in":"]@:2001:db8::1B","host":"","err":"invalid host header","client_ip":""}
+{"in":"::\t\r\t","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"x.y[,\t/","host":"","err":"invalid host header","client_ip":""}
+{"in":" ,","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t::\r]1","host":"","err":"invalid host header","client_ip":""}
+{"in":"]::@,","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y%,,","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1[","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r","host":"","err":"empty host header","client_ip":""}
+{"in":",,","host":"","err":"invalid host header","client_ip":""}
+{"in":"[x.yÄ2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"%1a%,","host":"","err":"invalid host header","client_ip":""}
+{"in":"1,.","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":":::2001:db8::1\t80","host":"","err":"invalid host header","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":" B[\t","host":"b[","err":"","client_ip":""}
+{"in":"1a]80B","host":"1a]80b","err":"","client_ip":""}
+{"in":":\t%,80","host":"","err":"invalid host header","client_ip":""}
+{"in":".x.ya%x.y","host":".x.ya%x.y","err":"","client_ip":""}
+{"in":"1@a","host":"1@a","err":"","client_ip":""}
+{"in":"x.y[Ä,.","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r","host":"","err":"empty host header","client_ip":""}
+{"in":"2001:db8::1[","host":"","err":"invalid host header","client_ip":""}
+{"in":"[1,\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\tÄ80","host":"ä80","err":"","client_ip":""}
+{"in":"Ä%x.y","host":"ä%x.y","err":"","client_ip":""}
+{"in":"\rB\r::","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"1\r","host":"1","err":"","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"2001:db8::1","host":"","err":"invalid host header","client_ip":"2001:db8::1"}
+{"in":":\t","host":"","err":"empty host header","client_ip":""}
+{"in":"%\r.","host":"","err":"invalid host header","client_ip":""}
+{"in":"a %\tx.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t\ra/B","host":"","err":"invalid host header","client_ip":""}
+{"in":"::], @","host":"","err":"invalid host header","client_ip":""}
+{"in":"/80","host":"","err":"invalid host header","client_ip":""}
+{"in":"\tÄ/B","host":"","err":"invalid host header","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":".a","host":".a","err":"","client_ip":""}
+{"in":" 80.,","host":"","err":"invalid host header","client_ip":""}
+{"in":"][","host":"][","err":"","client_ip":""}
+{"in":",2001:db8::1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"::\t\t/","host":"","err":"invalid host header","client_ip":""}
+{"in":",@%/.","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y[ [","host":"","err":"invalid host header","client_ip":""}
+{"in":"@\ra","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t [\r\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r11","host":"11","err":"","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":"x.yB\ra ","host":"","err":"invalid host header","client_ip":""}
+{"in":"::@","host":"","err":"invalid host header","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":"Ä80\r","host":"ä80","err":"","client_ip":""}
+{"in":"2001:db8::1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1B80::@","host":"","err":"invalid host header","client_ip":""}
+{"in":"aaa","host":"aaa","err":"","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":":@:]","host":"","err":"invalid host header","client_ip":""}
+{"in":"80\tBB[","host":"","err":"invalid host header","client_ip":""}
+{"in":"[.","host":"","err":"invalid host header","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":":,.a2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":":Ä\t","host":"","err":"empty host header","client_ip":""}
+{"in":"ÄÄ@","host":"ää@","err":"","client_ip":""}
+{"in":"x.ya","host":"x.ya","err":"","client_ip":""}
+{"in":",","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1]]","host":"","err":"invalid host header","client_ip":""}
+{"in":"a/Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"%@/B","host":"","err":"invalid host header","client_ip":""}
+{"in":",/Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":".::","host":"","err":"invalid host header","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"::/80","host":"","err":"invalid host header","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"[Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"%1B ","host":"%1b","err":"","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":".%","host":".%","err":"","client_ip":""}
+{"in":"1/","host":"","err":"invalid host header","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä\r[2001:db8::1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":":::]","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t\t1","host":"1","err":"","client_ip":""}
+{"in":"]/:]","host":"","err":"invalid host header","client_ip":""}
+{"in":"]BÄa%","host":"]bäa%","err":"","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"[2001:db8::12001:db8::1x.y ","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1 2001:db8::1]","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1\t2001:db8::1:\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"%ÄÄ.1","host":"%ää.1","err":"","client_ip":""}
+{"in":"Bx.yx.y[","host":"bx.yx.y[","err":"","client_ip":""}
+{"in":"x.y:","host":"x.y","err":"","client_ip":""}
+{"in":".::@\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y11a","host":"x.y11a","err":"","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r","host":"","err":"empty host header","client_ip":""}
+{"in":"[\r@Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"1a","host":"1a","err":"","client_ip":""}
+{"in":"x.y%..","host":"x.y%..","err":"","client_ip":""}
+{"in":"1a","host":"1a","err":"","client_ip":""}
+{"in":"/x.y[[","host":"","err":"invalid host header","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":" ,::","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"ax.y%/\t","host":"","err":"invalid host header","client_ip":""}
+{"in":".@::@","host":"","err":"invalid host header","client_ip":""}
+{"in":" [\t ","host":"","err":"invalid host header","client_ip":""}
+{"in":"/::Ä[:","host":"","err":"invalid host header","client_ip":""}
+{"in":"%\r%]","host":"","err":"invalid host header","client_ip":""}
+{"in":".Ä\tx.y","host":"","err":"invalid host header","client_ip":""}
+{"in":",,","host":"","err":"invalid host header","client_ip":""}
+{"in":".[%","host":".[%","err":"","client_ip":""}
+{"in":"%x.y","host":"%x.y","err":"","client_ip":""}
+{"in":"%:","host":"%","err":"","client_ip":""}
+{"in":",","host":"","err":"invalid host header","client_ip":""}
+{"in":"a ","host":"a","err":"","client_ip":""}
+{"in":"@[B::a","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::12001:db8::1\t.","host":"","err":"invalid host header","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":"[x.y.2001:db8::1@","host":"","err":"invalid host header","client_ip":""}
+{"in":"B8080[","host":"b8080[","err":"","client_ip":""}
+{"in":" \t Ä","host":"ä","err":"","client_ip":""}
+{"in":"Ä\t[","host":"","err":"invalid host header","client_ip":""}
+{"in":":x.y","host":"","err":"empty host header","client_ip":""}
+{"in":"aÄ]","host":"aä]","err":"","client_ip":""}
+{"in":"::1,/","host":"","err":"invalid host header","client_ip":""}
+{"in":",","host":"","err":"invalid host header","client_ip":""}
+{"in":", ::80x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"[80x.y%","host":"","err":"invalid host header","client_ip":""}
+{"in":"B/./B","host":"","err":"invalid host header","client_ip":""}
+{"in":"@\t.","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r]80::","host":"","err":"invalid host header","client_ip":""}
+{"in":"80.","host":"80.","err":"","client_ip":""}
+{"in":"]@","host":"]@","err":"","client_ip":""}
+{"in":":.","host":"","err":"empty host header","client_ip":""}
+{"in":"[\t","host":"","err":"invalid host header","client_ip":""}
+{"in":",B","host":"","err":"invalid host header","client_ip":""}
+{"in":"1%","host":"1%","err":"","client_ip":""}
+{"in":". 80","host":"","err":"invalid host header","client_ip":""}
+{"in":":\r","host":"","err":"empty host header","client_ip":""}
+{"in":" \tB","host":"b","err":"","client_ip":""}
+{"in":",[","host":"","err":"invalid host header","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"B80 ]@","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"[[,","host":"","err":"invalid host header","client_ip":""}
+{"in":":[ ","host":":[","err":"","client_ip":""}
+{"in":":@BÄ","host":"","err":"empty host header","client_ip":""}
+{"in":"]B2001:db8::1[","host":"","err":"invalid host header","client_ip":""}
+{"in":"1a:","host":"1a","err":"","client_ip":""}
+{"in":"1]","host":"1]","err":"","client_ip":""}
+{"in":",a","host":"","err":"invalid host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"@[]]Ä","host":"@[]]ä","err":"","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"1[2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"80[a","host":"80[a","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"a],::a","host":"","err":"invalid host header","client_ip":""}
+{"in":".%]1,","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä\r1B@","host":"","err":"invalid host header","client_ip":""}
+{"in":"[::","host":"","err":"invalid host header","client_ip":""}
+{"in":",%","host":"","err":"invalid host header","client_ip":""}
+{"in":",802001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":":aa","host":"","err":"empty host header","client_ip":""}
+{"in":"\r\t2001:db8::1","host":"","err":"invalid host header","client_ip":"2001:db8::1"}
+{"in":",\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t/\rÄ","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"%x.y \t","host":"%x.y","err":"","client_ip":""}
+{"in":"\r::]\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"a.","host":"a.","err":"","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"[:B","host":"","err":"invalid host header","client_ip":""}
+{"in":"B.80@","host":"b.80@","err":"","client_ip":""}
+{"in":"\r[B","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":":\r,\r\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"a80:[","host":"a80:[","err":"","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"B Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"]x.y.","host":"]x.y.","err":"","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"::x.y\t","host":"","err":"invalid host header","client_ip":""}
+{"in":",:","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"x.y1[[]","host":"x.y1[[]","err":"","client_ip":""}
+{"in":". ","host":".","err":"","client_ip":""}
+{"in":"2001:db8::1:","host":"","err":"invalid host header","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"\r80]]a","host":"80]]a","err":"","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"\t[%,","host":"","err":"invalid host header","client_ip":""}
+{"in":"%2001:db8::1 :","host":"","err":"invalid host header","client_ip":""}
+{"in":",","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r80,::/","host":"","err":"invalid host header","client_ip":""}
+{"in":"[]","host":"","err":"","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"2001:db8::12001:db8::1%.","host":"","err":"invalid host header","client_ip":""}
+{"in":":\r[","host":"","err":"invalid host header","client_ip":""}
+{"in":"/[::","host":"","err":"invalid host header","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":",Ä,","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"x.y\t2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"@[a[@","host":"@[a[@","err":"","client_ip":""}
+{"in":"x.y[1,","host":"","err":"invalid host header","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":":\t@","host":"","err":"invalid host header","client_ip":""}
+{"in":"1::","host":"","err":"invalid host header","client_ip":"1::"}
+{"in":"::::","host":"","err":"invalid host header","client_ip":""}
+{"in":"::","host":"","err":"invalid host header","client_ip":"::"}
+{"in":"/\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"a1","host":"a1","err":"","client_ip":""}
+{"in":".%[","host":".%[","err":"","client_ip":""}
+{"in":"\t1x.y 80","host":"","err":"invalid host header","client_ip":""}
+{"in":"B:1@ ","host":"b","err":"","client_ip":""}
+{"in":"x.yx.y\r::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"]/]/","host":"","err":"invalid host header","client_ip":""}
+{"in":"::2001:db8::1 /","host":"","err":"invalid host header","client_ip":""}
+{"in":"]:::,/","host":"","err":"invalid host header","client_ip":""}
+{"in":" [%%","host":"","err":"invalid host header","client_ip":""}
+{"in":"/.Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä.","host":"ä.","err":"","client_ip":""}
+{"in":"::[%2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.ya80180","host":"x.ya80180","err":"","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":"a@a","host":"a@a","err":"","client_ip":""}
+{"in":"x.y:.Ä[","host":"x.y:.ä[","err":"","client_ip":""}
+{"in":"/[,","host":"","err":"invalid host header","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"80\r:","host":"","err":"invalid host header","client_ip":""}
+{"in":"1/,::","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y\t/::\t","host":"","err":"invalid host header","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":",.\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"B.","host":"b.","err":"","client_ip":""}
+{"in":"/  [@","host":"","err":"invalid host header","client_ip":""}
+{"in":"1aa","host":"1aa","err":"","client_ip":""}
+{"in":"]Ä[\t,","host":"","err":"invalid host header","client_ip":""}
+{"in":"@x.y","host":"@x.y","err":"","client_ip":""}
+{"in":"x.yÄ80Ä\t","host":"x.yä80ä","err":"","client_ip":""}
+{"in":" //.\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"%\t1,","host":"","err":"invalid host header","client_ip":""}
+{"in":" ]x.y@,","host":"","err":"invalid host header","client_ip":""}
+{"in":"/::Ä ","host":"","err":"invalid host header","client_ip":""}
+{"in":":\r. ","host":"","err":"invalid host header","client_ip":""}
+{"in":"80x.y,\t","host":"","err":"invalid host header","client_ip":""}
+{"in":" .80::[","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1.,1","host":"","err":"invalid host header","client_ip":""}
+{"in":"::2001:db8::11 ","host":"","err":"invalid host header","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":",%]]","host":"","err":"invalid host header","client_ip":""}
+{"in":"1 ::2001:db8::11","host":"","err":"invalid host header","client_ip":""}
+{"in":" ","host":"","err":"empty host header","client_ip":""}
+{"in":"B2001:db8::1[,80","host":"","err":"invalid host header","client_ip":""}
+{"in":"a .","host":"","err":"invalid host header","client_ip":""}
+{"in":"::2001:db8::1x.y[:","host":"","err":"invalid host header","client_ip":""}
+{"in":"/%[ ","host":"","err":"invalid host header","client_ip":""}
+{"in":"a/","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"::\r,:\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"[2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":" Ä]@","host":"ä]@","err":"","client_ip":""}
+{"in":":80x.yB","host":"","err":"empty host header","client_ip":""}
+{"in":"/.","host":"","err":"invalid host header","client_ip":""}
+{"in":":Ba","host":"","err":"empty host header","client_ip":""}
+{"in":"1:]","host":"1:]","err":"","client_ip":""}
+{"in":"Ä,]\r2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":".%:B ","host":".%","err":"","client_ip":""}
+{"in":"1[ 2001:db8::1.","host":"","err":"invalid host header","client_ip":""}
+{"in":"::.","host":"","err":"invalid host header","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"2001:db8::1:% ","host":"","err":"invalid host header","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":":80,,::","host":"","err":"invalid host header","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":"80\t,,x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":",%","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"BÄÄ%]","host":"bää%]","err":"","client_ip":""}
+{"in":"[::","host":"","err":"invalid host header","client_ip":""}
+{"in":"%1x.yx.y1","host":"%1x.yx.y1","err":"","client_ip":""}
+{"in":".%","host":".%","err":"","client_ip":""}
+{"in":"]x.y","host":"]x.y","err":"","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"%%,","host":"","err":"invalid host header","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":"1,80","host":"","err":"invalid host header","client_ip":""}
+{"in":".2001:db8::12001:db8::1 ","host":"","err":"invalid host header","client_ip":""}
+{"in":"..:","host":"..","err":"","client_ip":""}
+{"in":"::a","host":"","err":"invalid host header","client_ip":"::a"}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":"a,","host":"","err":"invalid host header","client_ip":""}
+{"in":":. ","host":"","err":"empty host header","client_ip":""}
+{"in":".\r@","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y,x.y.\t","host":"","err":"invalid host header","client_ip":""}
+{"in":".:80[\t","host":".:80[","err":"","client_ip":""}
+{"in":"@.","host":"@.","err":"","client_ip":""}
+{"in":"/ :: ","host":"","err":"invalid host header","client_ip":""}
+{"in":"[1.:2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":":2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"[/::","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y\r.","host":"","err":"invalid host header","client_ip":""}
+{"in":"a.ax.y[","host":"a.ax.y[","err":"","client_ip":""}
+{"in":"1B@:Ä","host":"1b@","err":"","client_ip":""}
+{"in":"x.y@, ]","host":"","err":"invalid host header","client_ip":""}
+{"in":"::,.","host":"","err":"invalid host header","client_ip":""}
+{"in":"\rÄÄ2001:db8::1\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"B2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"B,","host":"","err":"invalid host header","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"180","host":"180","err":"","client_ip":""}
+{"in":"80","host":"80","err":"","client_ip":""}
+{"in":"@,\t","host":"","err":"invalid host header","client_ip":""}
+{"in":",","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"x.yÄ","host":"x.yä","err":"","client_ip":""}
+{"in":"80%::\r@","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä,/","host":"","err":"invalid host header","client_ip":""}
+{"in":",Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"80Ä:,::","host":"","err":"invalid host header","client_ip":""}
+{"in":"::B ","host":"","err":"invalid host header","client_ip":"::b"}
+{"in":",Ä\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1\tx.y]","host":"","err":"invalid host header","client_ip":""}
+{"in":",,,ÄB","host":"","err":"invalid host header","client_ip":""}
+{"in":"a1B","host":"a1b","err":"","client_ip":""}
+{"in":"[[","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t","host":"","err":"empty host header","client_ip":""}
+{"in":"a@","host":"a@","err":"","client_ip":""}
+{"in":"\r","host":"","err":"empty host header","client_ip":""}
+{"in":"::Ä@::","host":"","err":"invalid host header","client_ip":""}
+{"in":"aBa1@","host":"aba1@","err":"","client_ip":""}
+{"in":"/%ax.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"1x.y]","host":"1x.y]","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":".[","host":".[","err":"","client_ip":""}
+{"in":":::B,@","host":"","err":"invalid host header","client_ip":""}
+{"in":"[2001:db8::1/2001:db8::1,","host":"","err":"invalid host header","client_ip":""}
+{"in":"80]]/]","host":"","err":"invalid host header","client_ip":""}
+{"in":":\r.","host":"","err":"invalid host header","client_ip":""}
+{"in":"/ :@","host":"","err":"invalid host header","client_ip":""}
+{"in":"a ","host":"a","err":"","client_ip":""}
+{"in":"B,%","host":"","err":"invalid host header","client_ip":""}
+{"in":",::[Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"1a::x.y/","host":"","err":"invalid host header","client_ip":""}
+{"in":",.","host":"","err":"invalid host header","client_ip":""}
+{"in":"::80","host":"","err":"invalid host header","client_ip":"::80"}
+{"in":", @Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"][[/","host":"","err":"invalid host header","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":"@ax.y/","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t80\t\r","host":"80","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"a","host":"a","err":"","client_ip":""}
+{"in":"\t[1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":".1.2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"12001:db8::1]Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"] 1","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y\t,.","host":"","err":"invalid host header","client_ip":""}
+{"in":"@2001:db8::1::1@","host":"","err":"invalid host header","client_ip":""}
+{"in":":Ä::","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y\r","host":"x.y","err":"","client_ip":""}
+{"in":":,%x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r@a","host":"@a","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"x.y::2001:db8::1/%","host":"","err":"invalid host header","client_ip":""}
+{"in":"[2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"[::","host":"","err":"invalid host header","client_ip":""}
+{"in":"  /2001:db8::1x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"//::80\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"[%","host":"","err":"invalid host header","client_ip":""}
+{"in":"80Ä180 ","host":"80ä180","err":"","client_ip":""}
+{"in":"@","host":"@","err":"","client_ip":""}
+{"in":" :,","host":"","err":"invalid host header","client_ip":""}
+{"in":"% ::%","host":"","err":"invalid host header","client_ip":""}
+{"in":"1","host":"1","err":"","client_ip":""}
+{"in":"B801[Ä","host":"b801[ä","err":"","client_ip":""}
+{"in":"/1","host":"","err":"invalid host header","client_ip":""}
+{"in":"/","host":"","err":"invalid host header","client_ip":""}
+{"in":"a/B ","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r[Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":"80@ \r[","host":"","err":"invalid host header","client_ip":""}
+{"in":"1]","host":"1]","err":"","client_ip":""}
+{"in":"[B","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä80","host":"ä80","err":"","client_ip":""}
+{"in":"/","host":"","err":"invalid host header","client_ip":""}
+{"in":"B","host":"b","err":"","client_ip":""}
+{"in":"\r[B","host":"","err":"invalid host header","client_ip":""}
+{"in":"B::::a","host":"","err":"invalid host header","client_ip":""}
+{"in":".\r]B@","host":"","err":"invalid host header","client_ip":""}
+{"in":":::\t::\r","host":"","err":"invalid host header","client_ip":""}
+{"in":"\t:Bx.y","host":"","err":"empty host header","client_ip":""}
+{"in":". ","host":".","err":"","client_ip":""}
+{"in":"::80Ä","host":"","err":"invalid host header","client_ip":""}
+{"in":":","host":"","err":"empty host header","client_ip":""}
+{"in":" 80\t%::","host":"","err":"invalid host header","client_ip":""}
+{"in":".]a[\r","host":".]a[","err":"","client_ip":""}
+{"in":"Ä]","host":"ä]","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"aax.y","host":"aax.y","err":"","client_ip":""}
+{"in":"/x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":".80.]1","host":".80.]1","err":"","client_ip":""}
+{"in":".","host":".","err":"","client_ip":""}
+{"in":"[a@","host":"","err":"invalid host header","client_ip":""}
+{"in":"%","host":"%","err":"","client_ip":""}
+{"in":"2001:db8::1::%","host":"","err":"invalid host header","client_ip":""}
+{"in":".@/ ","host":"","err":"invalid host header","client_ip":""}
+{"in":"x.y","host":"x.y","err":"","client_ip":""}
+{"in":"@Ä,::","host":"","err":"invalid host header","client_ip":""}
+{"in":"[","host":"","err":"invalid host header","client_ip":""}
+{"in":"%/ \t","host":"","err":"invalid host header","client_ip":""}
+{"in":"B\t","host":"b","err":"","client_ip":""}
+{"in":"Ä2001:db8::1%","host":"","err":"invalid host header","client_ip":""}
+{"in":"80/ ","host":"","err":"invalid host header","client_ip":""}
+{"in":" ]","host":"]","err":"","client_ip":""}
+{"in":":: Ä2001:db8::1","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::11180","host":"","err":"invalid host header","client_ip":""}
+{"in":"/","host":"","err":"invalid host header","client_ip":""}
+{"in":"]::a%","host":"","err":"invalid host header","client_ip":""}
+{"in":"2001:db8::1[ .\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"B,::.","host":"","err":"invalid host header","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"[1","host":"","err":"invalid host header","client_ip":""}
+{"in":"\r1","host":"1","err":"","client_ip":""}
+{"in":"[[\t","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":"Äx.y80x.y@","host":"äx.y80x.y@","err":"","client_ip":""}
+{"in":"::8080","host":"","err":"invalid host header","client_ip":"::8080"}
+{"in":"80.","host":"80.","err":"","client_ip":""}
+{"in":",Bx.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"B.80","host":"b.80","err":"","client_ip":""}
+{"in":",a::[%","host":"","err":"invalid host header","client_ip":""}
+{"in":"Ä","host":"ä","err":"","client_ip":""}
+{"in":":::","host":"","err":"invalid host header","client_ip":""}
+{"in":"/%a:x.y","host":"","err":"invalid host header","client_ip":""}
+{"in":"\rÄa.","host":"äa.","err":"","client_ip":""}
+{"in":"]","host":"]","err":"","client_ip":""}
+{"in":"%,.%","host":"","err":"invalid host header","client_ip":""}

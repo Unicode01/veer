@@ -38,12 +38,40 @@ veer-netservice = { path = "../veer-netservice" }
 # fingerprint (procmgr_managed_network_reload.rs, all platforms). Already in
 # the lock file through veer-unixcrypt.
 sha2 = "0.10"
+# The user-space workers (worker.rs, shared_proxy*.rs) and their sockets:
+# Go's net.ListenConfig/Dialer socket options (SO_REUSEADDR, V6ONLY,
+# keepalive, backlog) on sockets the workers then hand to tokio. Already in
+# the lock file through tokio and veer-sys.
+socket2 = { version = "0.6", features = ["all"] }
+# shared_proxy_http.rs: Go's net/http server and httputil.ReverseProxy for
+# the sites' HTTP port (HTTP/1.1 framing, keep-alive, pipelining, 100
+# continue, upgrades). hyper-util only for its tokio IO adapter and timer;
+# http-body-util for the empty and full bodies of the proxy's own replies.
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+# shared_proxy_quic_initial.rs: QUIC Initial packets (RFC 9001/9369) are
+# protected with AES-128-GCM and AES-ECB header protection; Go used
+# crypto/aes and crypto/cipher. RustCrypto, pure Rust, on the cipher 0.4
+# the lock file already has (blowfish); HKDF-SHA256 is built on hmac.
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = "0.12"
+# shared_site_domain.rs: Go's golang.org/x/net/idna Lookup.ToASCII (UTS 46
+# mapping, punycode). idna_adapter ~1.1 picks the unicode-rs tables instead
+# of ICU4X (much smaller; the result is then limited to LDH labels anyway).
+idna = "1"
+idna_adapter = "~1.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
 # already. "system" and "time": uname, getrlimit and CLOCK_MONOTONIC for the
 # TC runtime (kernelRelease, kernelMemlockStatus, kernelMonotonicNowNS).
-rustix = { version = "1", features = ["fs", "process", "system", "time"] }
+# "pipe" and "process" for the user-space workers: splice(2) TCP relays
+# (Go's TCPConn.ReadFrom), setrlimit(RLIMIT_NOFILE) at worker start (the Go
+# runtime raises it) and kill(2) for preserved worker processes.
+rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe"] }
 # The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
 # embedded objects, attach and manage their maps with it.
 veer-ebpf = { path = "../veer-ebpf" }

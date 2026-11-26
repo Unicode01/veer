@@ -1,0 +1,547 @@
+{"in":"EXAMPLE.COM","domain":"example.com","err":""}
+{"in":" example.com. ","domain":"example.com","err":""}
+{"in":"","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a..test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"http://example.com","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"example.com:80","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"*.example.com","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"bad_name.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-bad.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Bücher.example","domain":"xn--bcher-kva.example","err":""}
+{"in":"xn--bcher-kva.example","domain":"xn--bcher-kva.example","err":""}
+{"in":"xn--invalid-.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--abc","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ab--cd.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a--b.test","domain":"a--b.test","err":""}
+{"in":"a-.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"..","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a.","domain":"a","err":""}
+{"in":".a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"日本.jp","domain":"xn--wgv71a.jp","err":""}
+{"in":"ǅ.test","domain":"xn--d-toa.test","err":""}
+{"in":"straße.de","domain":"xn--strae-oqa.de","err":""}
+{"in":"ẞ.test","domain":"xn--zca.test","err":""}
+{"in":"١٢.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a١.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אב.test","domain":"xn--4dbc.test","err":""}
+{"in":"אa.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"x‍y.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ｅｘａｍｐｌｅ。ｃｏｍ","domain":"example.com","err":""}
+{"in":"soft­hyphen.test","domain":"softhyphen.test","err":""}
+{"in":"Kelvin.test","domain":"kelvin.test","err":""}
+{"in":"😀.test","domain":"xn--e28h.test","err":""}
+{"in":"à.test","domain":"xn--0ca.test","err":""}
+{"in":"̀a.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--ls8h.test","domain":"xn--ls8h.test","err":""}
+{"in":"XN--BCHER-KVA.EXAMPLE","domain":"xn--bcher-kva.example","err":""}
+{"in":"a_b.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"1.2.3.4","domain":"1.2.3.4","err":""}
+{"in":"a.b.c.d.e.f.g","domain":"a.b.c.d.e.f.g","err":""}
+{"in":"․.test","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a。b","domain":"a.b","err":""}
+{"in":"é.é","domain":"xn--9ca.xn--9ca","err":""}
+{"in":"faß.de","domain":"xn--fa-hia.de","err":""}
+{"in":"ς.test","domain":"xn--3xa.test","err":""}
+{"in":"TEST．COM","domain":"test.com","err":""}
+{"in":"Zא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü‍١--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0。üאü_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--_١。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z0 。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--­- xn--0xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­­Ａ١א0‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ß-。a-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß­‍Z­ßü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--ＡaＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üxn---","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ١üa","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ üüxn--Ａ-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Ａ١אxn--אＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü-‍א。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ١--אß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"00-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אＡ.0-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。0١aZß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".a‍_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-üß.­_.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ZZa-ß.-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_ .-א.ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍_ --","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ_--Ａ‍‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn-- ‍ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß","domain":"xn--zca","err":""}
+{"in":"0Z","domain":"0z","err":""}
+{"in":"Ａß。Ａa","domain":"xn--a-qfa.aa","err":""}
+{"in":"‍Z0--a.Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ-‍0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א","domain":"xn--4db","err":""}
+{"in":"Ａ------。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"---­א。axn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-- ----‍--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".ß_.。0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü.Ａא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a­._­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ß--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"。‍١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א. --_.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_­ xn--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-_١a0ü­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üZ","domain":"xn--z-dha","err":""}
+{"in":"-xn--- .","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。--_000","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z","domain":"z","err":""}
+{"in":"Ａא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-- 。--_。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍0a.a.Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ZZa","domain":"zza","err":""}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Ａ-a‍١a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßאß١‍。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ü_Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。Z-a א_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_ü-­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn---Ａ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a","domain":"a","err":""}
+{"in":"١_Z---a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a١xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א .","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßＡ","domain":"xn--a-pfa","err":""}
+{"in":"0aa-- ١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"  。ü----ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z_Ａ ١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。١Ａ--。ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。-- ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üa_ ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١。ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ü .","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ü","domain":"xn--tda","err":""}
+{"in":"xn--Z­١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אא。","domain":"xn--4dba","err":""}
+{"in":"üßZא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0--。Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn---­_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" Ａ.ü0_­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אxn-- a١a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א","domain":"xn--4db","err":""}
+{"in":"Ａ 0xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａa__ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍Zü­-- a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a","domain":"a","err":""}
+{"in":" ß_ü١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aאxn-- ١0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。--ZZ--١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אaa­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。‍--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_­١-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--‍--ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü","domain":"xn--tda","err":""}
+{"in":"a_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א","domain":"xn--4db","err":""}
+{"in":"--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a.--xn--١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"axn--xn--.‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­--.--١Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍_ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Zא_.אאא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" --ü。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-_Ａ‍אü。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。_‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü_١ß--­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａß。Z","domain":"xn--a-qfa.z","err":""}
+{"in":"--Z­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­١­。a.0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--0ßß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üＡ١xn-- --א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_‍Ａü‍_­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn----ß­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Zאa‍。-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。ü0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-_  . ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。-א‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".。xn--0-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0אＡＡ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z。-Ａ-xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üßxn--.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Zaאß0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­0a.","domain":"0a","err":""}
+{"in":"üＡ.","domain":"xn--a-dha","err":""}
+{"in":"a‍---­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١..a-א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü","domain":"xn--tda","err":""}
+{"in":"Z0aüא--a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ß a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-ßＡ--xn--üZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١--.0Ａ-.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١0١- ­Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" xn---‍‍。ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü0א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z.ＡＡ","domain":"z.aa","err":""}
+{"in":"١üZ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--üאZ_-0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。א--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١。-0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z­。 Ａ‍Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß‍ß.._","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١0。-a.١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aא。ß‍Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".--אZＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a­١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß","domain":"xn--zca","err":""}
+{"in":"­.ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。Ａ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ＡZ..Za","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-١ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üß‍_Ａ0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-אא­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--.‍ü_üZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_aß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١א-Ａ xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" _א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß xn--xn--ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aßא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١‍١ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ü","domain":"xn--tda","err":""}
+{"in":" ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßZ١‍­_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א_-_א-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١-א-Z。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­Ａ١­。_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­Ａü","domain":"xn--a-eha","err":""}
+{"in":"Ａ  --Ａ0Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--ü a١‍-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Za-0--üxn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。Z.-xn---","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".Ａ.axn--­ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_-١אא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_..­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_ü--Z_0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß0.Zß","domain":"xn--0-pfa.xn--z-qfa","err":""}
+{"in":"‍a。א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­­a­_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١-xn----0.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a","domain":"a","err":""}
+{"in":" a.","domain":"a","err":""}
+{"in":"ß‍-Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß0。","domain":"xn--0-pfa","err":""}
+{"in":"Za","domain":"za","err":""}
+{"in":"ü­_--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ßＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßü.Ａ‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١ _ a_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­。Ａxn--.。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-0ß.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"__Z١xn--xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。。a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍Ａa","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z.­Z","domain":"z.z","err":""}
+{"in":"00Z","domain":"00z","err":""}
+{"in":"ß ١Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a","domain":"a","err":""}
+{"in":"üaa.","domain":"xn--aa-wka","err":""}
+{"in":" א。ß‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--..‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--0١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0‍--aＡＡ0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"  ü","domain":"xn--tda","err":""}
+{"in":"--_ a­١-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü xn--.Ａ--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--。١אאü١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א‍‍。xn--‍­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--‍ 0--Ａü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" 0١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。.Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aZ","domain":"az","err":""}
+{"in":"١ZZZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Zß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".ü。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--Z_-- ‍a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".。 ü­.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ü","domain":"xn--tda","err":""}
+{"in":"-- ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א--00Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Ａ._١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn-- _","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_١Ａ‍ü0١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_。­ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-- ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。Z‍ --","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z","domain":"z","err":""}
+{"in":" 。‍。Ａ‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ-­ .","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a--ZßＡ_Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"Ａ-- ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß0---xn--xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ＡZa--١a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--0Z­--。.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-‍_xn--üא。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-ßא_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".Z00 ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z","domain":"z","err":""}
+{"in":"Z‍。a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١-.ßü--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-。ZßZ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-Ａ0Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z  ","domain":"z","err":""}
+{"in":"Z.xn--。‍‍­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_‍。Ａ_.‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١ß.xn--ß-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"Z١­xn----_­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßxn--。١ ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍---Ａ.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" .Ａ.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü","domain":"xn--tda","err":""}
+{"in":"Z_xn--‍_١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z--אＡ--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü‍-א-。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".。‍ß‍--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--Ａ. --","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-. ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" --ß----","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_xn--üＡ‍Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ‍אxn--ßZ0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" 。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a--ü.‍א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".אxn--- ‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z--.a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_‍Z üß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aא--0Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--。。Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"ßZ_0א ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_。_ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａxn--א--aＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß","domain":"xn--zca","err":""}
+{"in":"。_0----","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ.","domain":"a","err":""}
+{"in":"ßאZ‍.אü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0","domain":"0","err":""}
+{"in":".‍00。。א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍א‍0ß­‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ‍-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a","domain":"a","err":""}
+{"in":"ß_a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" 。א_xn-- ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".xn--١_Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".ßZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" Zß。١_ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a-Ａ_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"- ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" א Ａxn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א١א__אZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aZ--_a。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0­Ａ","domain":"0a","err":""}
+{"in":". ١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü.-üZ--א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א١-אaＡ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-.Ａ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".。. 0ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0­xn--üü","domain":"xn--0xn---ovaa","err":""}
+{"in":"xn--ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ZZZ‍-‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--。ü0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ＡＡ١‍­。xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١.Ａ_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-- Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" _-­.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" --..א ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--xn-- 。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"üＡ.אאxn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ_‍--Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ­ß","domain":"xn--zca","err":""}
+{"in":"-..","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü-0xn--ü","domain":"xn---0xn---2yag","err":""}
+{"in":"Zü","domain":"xn--z-eha","err":""}
+{"in":"0xn----","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"__0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。.­­--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-­xn--ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"__aZ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"ßZ‍.א١。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。---‍0‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١_א­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ßxn--。ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_‍xn--Ａ。---","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍üZ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--‍١א-xn---","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0--١-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--xn--­‍a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ßZ‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ.‍。ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--אZ_--ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--Zü-","domain":"xn--z-eha","err":""}
+{"in":"­0.-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aZ١-אא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Zxn--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß‍‍0xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0xn--אü-__","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn---.--0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١‍.-_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a.-- üxn--‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אa-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".。.ßＡüא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-üü。。._","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--xn--.。.-‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".--ß--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-_Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"----Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß0Ａ0­","domain":"xn--0a0-4ka","err":""}
+{"in":"0--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" .‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍אßxn--Z。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍0ß。ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß١אא.א_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-- א‍­_ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א","domain":"xn--4db","err":""}
+{"in":"üＡ。üa","domain":"xn--a-dha.xn--a-dha","err":""}
+{"in":"­üü­","domain":"xn--tdaa","err":""}
+{"in":".אא-0Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü","domain":"xn--tda","err":""}
+{"in":".١aü_a","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"---‍Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Zaü0١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­א١aü0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--‍。0--Z_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"אaא","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。.","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。.xn--א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü‍א Z-‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١ אＡa ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"aaＡＡa","domain":"aaaaa","err":""}
+{"in":"xn-- 0xn--Zxn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍ -١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0א--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z","domain":"z","err":""}
+{"in":"axn-- ßß-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--Ａ-_ü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z_。­‍‍­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--xn--­-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--‍אü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" -","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß­­­אa-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ-。0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"--a-xn--_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"א。a","domain":"xn--4db.a","err":""}
+{"in":"a_א","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。‍­­a­Ａ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ＡＡ--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١Ａ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"‍א­­0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ­ü.üßü","domain":"xn--tda.xn--zca1db","err":""}
+{"in":"_ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａxn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"١xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":" ßxn-- ‍a-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ‍xn--‍א 0","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".0xn--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0","domain":"0","err":""}
+{"in":"١Ａ‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0xn--ü.__","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ü‍üü‍Ａü","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":".","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--ZZ_­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a‍.。‍ ","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ßxn--١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"0ß.--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"a0­ 。","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--。a.xn---","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ZאＡ ..","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn--ü.Z١ß","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Z0xn--xn----","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn-- .Z","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。-ß_‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"Ａ","domain":"a","err":""}
+{"in":"ü --xn--א ­","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"-","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"xn---Zü‍‍","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"。--。ü ١","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­-Za","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß--Ａ‍_","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"ß","domain":"xn--zca","err":""}
+{"in":" ١0ß.--","domain":"","err":"domain must be a valid DNS hostname"}
+{"in":"­ß­","domain":"xn--zca","err":""}
+{"in":" Ａ","domain":"a","err":""}
+{"in":"Z..","domain":"","err":"domain must be a valid DNS hostname"}

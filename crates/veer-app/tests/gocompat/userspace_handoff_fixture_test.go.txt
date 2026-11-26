@@ -1,0 +1,128 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_userspace_handoff_fixture_test.go in a
+// scratch checkout of riir-go-baseline (with the built internal/app/ebpf/*.o
+// copied in for the go:embed lines), cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux:
+//   RIIR_USERSPACE_OUT=. ./app.test -test.run '^TestRIIRUserspaceHandoffFixtures$'
+// It writes handoff_load.jsonl (crates/veer-app/tests/fixtures/userspace/):
+// what loadUserspaceWorkerHandoff makes of handoff files: the slots it
+// adopts, or its error. In the case texts SELF_PID and SELF_TICKS stand
+// for the running test's pid and start ticks (a live process), DEAD_PID for
+// a pid that does not exist; the Rust test substitutes its own.
+
+package app
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type riir3b8HandoffCase struct {
+	In    string   `json:"in"`
+	Mode  uint32   `json:"mode"`
+	Slots []string `json:"slots"`
+	Err   string   `json:"err"`
+}
+
+func riir3b8HandoffInputs() []riir3b8HandoffCase {
+	rec := func(kind string, index int, pid, ticks string, hash string) string {
+		s := `{"kind":"` + kind + `","index":` + strconv.Itoa(index) + `,"pid":` + pid + `,"start_ticks":` + ticks
+		if hash != "" {
+			s += `,"binary_hash":"` + hash + `"`
+		}
+		return s + "}"
+	}
+	state := func(version string, records ...string) string {
+		return `{"format_version":` + version + `,"owner_pid":1,"created_at":"2026-11-25T10:00:00.123456789Z","workers":[` + strings.Join(records, ",") + `]}`
+	}
+	alive := func(kind string, index int) string { return rec(kind, index, "SELF_PID", "SELF_TICKS", "h") }
+	dead := func(kind string, index int) string { return rec(kind, index, "DEAD_PID", "5", "") }
+	var many []string
+	for i := 0; i < 4097; i++ {
+		many = append(many, dead("rule", i))
+	}
+	cases := []riir3b8HandoffCase{
+		{In: state("1", alive("rule", 3)), Mode: 0o600},
+		{In: state("1", alive("rule", 0), alive("range", 0), alive("shared", 7)), Mode: 0o600},
+		{In: state("1", dead("rule", 1), alive("range", 2)), Mode: 0o600},
+		{In: state("1", rec("rule", 1, "SELF_PID", "6", "")), Mode: 0o600},
+		{In: state("1"), Mode: 0o600},
+		{In: `{"format_version":1}`, Mode: 0o600},
+		{In: state("2", alive("rule", 3)), Mode: 0o600},
+		{In: state("0"), Mode: 0o600},
+		{In: state("1", alive("rule", 3)), Mode: 0o644},
+		{In: state("1", alive("rule", 3)), Mode: 0o640},
+		{In: state("1", alive("rule", 3)), Mode: 0o700},
+		{In: state("1", alive("rule", 3)), Mode: 0o400},
+		{In: state("1", alive("rule", 3), alive("rule", 3)), Mode: 0o600},
+		{In: state("1", dead("rule", 3), dead("rule", 3)), Mode: 0o600},
+		{In: state("1", dead("rule", 3), alive("rule", 3)), Mode: 0o600},
+		{In: state("1", alive("shared", 0), alive("shared", 1)), Mode: 0o600},
+		{In: state("1", alive("bogus", 0)), Mode: 0o600},
+		{In: state("1", alive("rule", -1)), Mode: 0o600},
+		{In: state("1", rec("rule", 1, "0", "SELF_TICKS", "")), Mode: 0o600},
+		{In: state("1", rec("rule", 1, "-4", "SELF_TICKS", "")), Mode: 0o600},
+		{In: state("1", rec("rule", 1, "SELF_PID", "0", "")), Mode: 0o600},
+		{In: state("1", many...), Mode: 0o600},
+		{In: state("1", many[:4096]...), Mode: 0o600},
+		{In: ``, Mode: 0o600},
+		{In: `{`, Mode: 0o600},
+		{In: `[]`, Mode: 0o600},
+		{In: `null`, Mode: 0o600},
+		{In: `{"format_version":"1"}`, Mode: 0o600},
+		{In: `{"FORMAT_VERSION":1,"Workers":[` + alive("rule", 9) + `]}`, Mode: 0o600},
+		{In: `{"format_version":1,"workers":[` + alive("rule", 9) + `],"extra":true}`, Mode: 0o600},
+		{In: `{"format_version":1,"workers":[{"kind":"rule","index":2,"pid":SELF_PID,"start_ticks":SELF_TICKS,"pid":DEAD_PID}]}`, Mode: 0o600},
+		{In: `{"format_version":1,"workers":null}`, Mode: 0o600},
+		{In: `{"format_version":1,"created_at":"yesterday"}`, Mode: 0o600},
+		{In: `{"format_version":1,"workers":[{"kind":"rule","index":1.5,"pid":SELF_PID,"start_ticks":SELF_TICKS}]}`, Mode: 0o600},
+		{In: `{"format_version":1} trailing`, Mode: 0o600},
+		{In: state("1", alive("rule", 1)) + strings.Repeat(" ", 1<<20), Mode: 0o600},
+	}
+	return cases
+}
+
+func TestRIIRUserspaceHandoffFixtures(t *testing.T) {
+	dir := os.Getenv("RIIR_USERSPACE_OUT")
+	if dir == "" {
+		t.Skip("RIIR_USERSPACE_OUT not set")
+	}
+	ticks, err := kernelProcessStartTicks(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := newRIIR3b8Writer(t, dir, "handoff_load.jsonl")
+	for _, c := range riir3b8HandoffInputs() {
+		text := strings.NewReplacer("SELF_PID", strconv.Itoa(os.Getpid()), "SELF_TICKS", strconv.FormatUint(ticks, 10), "DEAD_PID", "2147483000").Replace(c.In)
+		sock := filepath.Join(t.TempDir(), "control.sock")
+		path := userspaceWorkerHandoffPath(sock)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, os.FileMode(c.Mode)); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := loadUserspaceWorkerHandoff(sock, true)
+		c.Slots = []string{}
+		if err != nil {
+			c.Err = err.Error()
+		}
+		for key, record := range loaded {
+			c.Slots = append(c.Slots, key.Kind+"/"+strconv.Itoa(key.Index)+"/"+record.BinaryHash)
+		}
+		sort.Strings(c.Slots)
+		if len(c.In) > 4096 {
+			c.In = "LONG:" + strconv.Itoa(len(c.In))
+		}
+		out.line(c)
+	}
+	out.close()
+	_ = json.Marshal
+}
