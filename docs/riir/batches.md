@@ -48,7 +48,7 @@ Status: `todo` → `running` → `merged` (with commit).
 
 | Group | Go files | Lines | Status |
 |---|---|---|---|
-| 3c-1 manifest and catalog | plugin_manifest.go, plugin_native_manifest.go, plugin_schema.go, plugin_action_schema.go, plugin_sdk_contract.go, plugin_compatibility.go, plugin_catalog_{cache,watch_linux,watch_other}.go, plugin_object.go, plugin_object_summary.go, plugin_preflight.go, plugin_assets.go, plugin_hook_{bindings,capacity,order}.go | ~5.1k | todo |
+| 3c-1 manifest and catalog | plugin_manifest.go, plugin_native_manifest.go, plugin_schema.go, plugin_action_schema.go, plugin_sdk_contract.go, plugin_compatibility.go, plugin_catalog_{cache,watch_linux,watch_other}.go, plugin_object.go, plugin_object_summary.go, plugin_preflight.go, plugin_assets.go, plugin_hook_{bindings,capacity,order}.go | ~5.1k | running |
 | 3c-2 control runtime | plugin_control_runtime.go | ~5.9k | todo |
 | 3c-3 runtime orchestration | plugin_runtime.go, plugin_runtime_update.go, plugin_hot_reload.go, plugin_mutation_gate.go, plugin_control.go, plugin_control_lifecycle.go, plugin_control_script.go, plugin_control_attachments.go, plugin_control_health.go, plugin_services.go, plugin_control_clock{,_linux,_other}.go | ~4.9k | todo |
 | 3c-4 native worker and host protocol | plugin_native_{engine,instance,protocol,worker,worker_embed,worker_linux,worker_other}.go, plugin_host_*.go (12 files), plugin_control_client{,_api}.go, plugin_control_mountns_linux.go | ~4.0k | todo |
