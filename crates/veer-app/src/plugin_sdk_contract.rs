@@ -142,7 +142,7 @@ pub fn decode_plugin_sdk_api_contract(data: &[u8]) -> Result<PluginSDKAPIContrac
 /// Items of other groups the contract is built from (faithful copies).
 pub mod pending {
     use crate::model::{
-        PluginHostControlCapability, PluginNetfilterPipelineCapabilities, PluginPacketMetadataCapabilities, PluginTCPipelineCapabilities,
+        PluginNetfilterPipelineCapabilities, PluginPacketMetadataCapabilities, PluginTCPipelineCapabilities,
         PluginXDPPipelineCapabilities,
     };
     use crate::plugin_manifest::pending::*;
@@ -234,141 +234,13 @@ pub mod pending {
         "net.udp.send",
     ];
 
-    const REGISTRATION: &[&str] = &["registration"];
-    const RUNTIME: &[&str] = &["runtime"];
-    const RUNTIME_AND_DATAPLANE_MIGRATION: &[&str] = &["runtime", "dataplane_migration"];
-    const REGISTRATION_AND_RUNTIME: &[&str] = &["registration", "runtime"];
-    const ALL_PHASES: &[&str] = &["registration", "runtime", "migration", "dataplane_migration", "upgrade"];
-    const MAIN_AND_WORKER: &[&str] = &["main", "worker"];
-    const MAIN_ONLY: &[&str] = &["main"];
-    const NAMESPACE_CONDITIONAL: &[&str] = &["net.namespace"];
+    /// The host capability table (plugin_host_capabilities.go, 3c-2).
+    pub use crate::plugin_host_capabilities::plugin_host_control_capabilities;
 
-    #[derive(Default)]
-    struct Options {
-        permissions: &'static [&'static str],
-        any_permissions: &'static [&'static str],
-        conditional_permissions: &'static [&'static str],
-        phases: &'static [&'static str],
-        contexts: &'static [&'static str],
-    }
-
-    /// RIIR-NEEDS(3c-4): plugin_host_capabilities.go
-    /// `pluginHostControlCapabilities` (faithful): every host method with
-    /// its permissions, phases and contexts, sorted by method.
-    pub fn plugin_host_control_capabilities() -> Vec<PluginHostControlCapability> {
-        let mut capabilities = Vec::with_capacity(176);
-        let mut add = |methods: &[&str], options: Options| {
-            let phases = if options.phases.is_empty() { RUNTIME } else { options.phases };
-            let contexts = if options.contexts.is_empty() { MAIN_AND_WORKER } else { options.contexts };
-            for method in methods {
-                capabilities.push(PluginHostControlCapability {
-                    method: method.to_string(),
-                    permissions: veer_gocompat::json::GoSlice::appended(strings(options.permissions).into_vec()),
-                    any_permissions: veer_gocompat::json::GoSlice::appended(strings(options.any_permissions).into_vec()),
-                    conditional_permissions: veer_gocompat::json::GoSlice::appended(strings(options.conditional_permissions).into_vec()),
-                    phases: strings(phases),
-                    contexts: strings(contexts),
-                    max_request_bytes: PLUGIN_HOST_MAX_CHILD_FRAME_BYTES,
-                    max_response_bytes: PLUGIN_HOST_MAX_PARENT_FRAME_BYTES,
-                });
-            }
-        };
-        let o = Options::default;
-        add(&["plugin.host"], Options { phases: ALL_PHASES, ..o() });
-        add(&["plugin.attachments"], o());
-        add(&["process.exec"], Options { permissions: &["exec"], ..o() });
-        add(&["process.start", "process.status", "process.stop", "process.restart", "process.list", "process.logs"], Options { permissions: &["exec"], contexts: MAIN_ONLY, ..o() });
-        add(&["process.binaryInstall", "process.binaryStatus", "process.binarySelect", "process.binaryRemove"], Options { permissions: &["exec"], contexts: MAIN_ONLY, ..o() });
-        add(
-            &["plugin.capabilities", "plugin.resource", "plugin.action", "plugin.service", "plugin.virtualInterface", "plugin.pipelineNode", "plugin.handoff", "pipeline.node", "pipeline.handoff"],
-            Options { permissions: &["plugin.register"], phases: REGISTRATION, ..o() },
-        );
-        add(&["pipeline.attach", "hooks.attach"], Options { permissions: &["hook.attach"], phases: REGISTRATION, ..o() });
-        add(&["ebpf.loadObject"], Options { permissions: &["ebpf.load"], phases: REGISTRATION, ..o() });
-        add(&["ui.register"], Options { permissions: &["ui"], phases: REGISTRATION, ..o() });
-        add(&["events.subscribe"], Options { permissions: &["event", "worker"], phases: REGISTRATION, ..o() });
-        add(&["ebpf.ringSubscribe"], Options { permissions: &["ebpf.load", "ebpf.map_read", "worker"], phases: REGISTRATION, ..o() });
-
-        add(&["kv.get", "kv.set", "kv.delete", "kv.list"], Options { permissions: &["kv"], ..o() });
-        add(&["resources.get", "resources.set", "resources.delete", "resources.list", "resources.transaction"], Options { permissions: &["resource"], ..o() });
-        add(
-            &[
-                "operations.begin", "operations.get", "operations.getByKey", "operations.list", "operations.claim", "operations.checkpoint", "operations.complete",
-                "operations.retry", "operations.fail", "operations.cancel", "operations.remove", "operations.stats",
-            ],
-            Options { permissions: &["operation"], contexts: MAIN_ONLY, ..o() },
-        );
-        add(
-            &["plugins.resources.get", "plugins.resources.list", "plugins.resources.set", "plugins.resources.delete", "plugins.resources.transaction"],
-            Options { permissions: &["plugin.resource"], ..o() },
-        );
-        add(&["plugins.actions.call"], Options { permissions: &["plugin.action"], ..o() });
-        add(&["plugins.services.list", "plugins.services.resolve"], Options { any_permissions: &["plugin.action", "plugin.resource"], ..o() });
-        add(&["plugins.services.call"], Options { permissions: &["plugin.action"], ..o() });
-        add(&["ebpf.mapPut", "ebpf.mapTransaction", "ebpf.mapDelete", "ebpf.mapClear"], Options { permissions: &["ebpf.map_write"], phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() });
-        add(
-            &["ebpf.mapGet", "ebpf.mapGetPerCPU", "ebpf.mapScan", "ebpf.ringRead", "ebpf.ringStats"],
-            Options { permissions: &["ebpf.map_read"], phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() },
-        );
-        add(&["ebpf.monotonicMs"], Options { phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() });
-
-        add(&["net.l2.send", "net.l2.recv", "net.l2.recvMany", "net.l2.exchange", "net.l2.exchangeMany"], Options { permissions: &["net.l2"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() });
-        add(&["net.udp.send", "net.udp.recv", "net.udp.exchange"], Options { permissions: &["net.udp"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() });
-        add(
-            &["net.socket.open", "net.socket.listen", "net.socket.accept", "net.socket.read", "net.socket.write", "net.socket.close", "net.socket.status", "net.socket.list"],
-            Options { any_permissions: &["net.tcp", "net.udp"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() },
-        );
-        add(
-            &["net.socket.watch", "net.socket.unwatch", "net.socket.watchList"],
-            Options { permissions: &["worker"], any_permissions: &["net.tcp", "net.udp"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() },
-        );
-        add(&["net.http.request"], Options { permissions: &["net.http"], conditional_permissions: &["net.dns", "net.namespace"], ..o() });
-        add(&["net.dns.lookup"], Options { permissions: &["net.dns"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() });
-        add(&["net.prefix.subnet"], Options { phases: &["registration", "runtime", "migration"], ..o() });
-        add(&["net.lease.list", "net.lease.restore"], Options { permissions: &["net.admin"], ..o() });
-        add(
-            &["net.namespace.get", "net.namespace.list", "net.namespace.ensure", "net.namespace.delete", "net.namespace.release", "net.namespace.owned"],
-            Options { permissions: &["net.namespace"], ..o() },
-        );
-        add(
-            &["net.tuntap.ensure", "net.tuntap.close", "net.tuntap.read", "net.tuntap.write", "net.tuntap.list", "net.tuntap.owned"],
-            Options { permissions: &["net.tuntap"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() },
-        );
-        add(
-            &[
-                "net.link.get", "net.link.list", "net.link.ensureBridge", "net.link.ensureVeth", "net.link.ensureDummy", "net.link.ensureHelperWAN",
-                "net.link.ensureMacvlan", "net.link.ensureVLAN", "net.link.ensureVRF", "net.link.delete", "net.link.release", "net.link.owned",
-                "net.link.setMaster", "net.link.clearMaster", "net.link.setUp", "net.link.setMTU", "net.link.setARP", "net.link.setPromiscuous",
-                "net.link.getOffloads", "net.link.setOffloads", "net.link.setGSO", "net.addr.replace", "net.addr.delete", "net.route.replace",
-                "net.route.delete", "net.route.transaction", "net.rule.replace", "net.rule.delete", "net.rule.transaction", "net.neigh.list",
-                "net.neigh.replace", "net.neigh.delete", "net.neigh.transaction", "net.bridge.fdb.list",
-            ],
-            Options { permissions: &["net.admin"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() },
-        );
-
-        add(&["timer.setTimeout", "timer.setInterval", "timer.clear", "timer.list"], Options { permissions: &["timer"], ..o() });
-        add(&["worker.call", "worker.dispatch"], Options { permissions: &["worker"], contexts: MAIN_ONLY, ..o() });
-        add(&["worker.list", "worker.stats"], Options { permissions: &["worker"], ..o() });
-        add(&["events.publish", "events.deadLetters", "events.retry", "events.discard"], Options { permissions: &["event"], ..o() });
-        add(&["events.stats"], Options { permissions: &["event"], phases: REGISTRATION_AND_RUNTIME, ..o() });
-        add(&["metrics.counter", "metrics.gauge", "metrics.delete", "metrics.clear", "metrics.list"], Options { permissions: &["metrics"], ..o() });
-        add(&["crypto.md5", "crypto.randomBytes"], Options { permissions: &["crypto"], ..o() });
-        add(&["crypto.sha256File"], Options { permissions: &["crypto"], phases: REGISTRATION_AND_RUNTIME, ..o() });
-        add(&["secret.get", "secret.set", "secret.delete"], Options { permissions: &["secret"], ..o() });
-        add(
-            &["blob.begin", "blob.write", "blob.commit", "blob.abort", "blob.put", "blob.read", "blob.stat", "blob.list", "blob.delete", "blob.verify"],
-            Options { permissions: &["blob"], ..o() },
-        );
-        add(&["log.info", "log.error", "log.warn", "log.debug"], Options { phases: ALL_PHASES, ..o() });
-        capabilities.sort_by(|a, b| a.method.cmp(&b.method));
-        capabilities
-    }
-
-    /// RIIR-NEEDS(3c-4): plugin_host_protocol.go `pluginHostControlMethods`
-    /// (faithful: the sorted capability methods, which Go checks equal the
-    /// installed bindings).
+    /// Go `pluginHostControlMethods` (plugin_host_protocol.go, 3c-2): the
+    /// sorted methods the bindings install, equal to the capability table.
     pub fn plugin_host_control_methods() -> Vec<String> {
-        plugin_host_control_capabilities().into_iter().map(|capability| capability.method).collect()
+        crate::plugin_host_protocol::plugin_host_control_methods().to_vec()
     }
 }
 

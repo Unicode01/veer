@@ -230,13 +230,12 @@ pub const PLUGIN_OPERATION_DEFAULT_LIST_LIMIT: i64 = 100;
 pub const PLUGIN_OPERATION_MAX_LIST_LIMIT: i64 = 500;
 pub const PLUGIN_OPERATION_MAX_RETRY_DELAY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-// ---- plugin_host_protocol.go (RIIR-NEEDS(3c-4), faithful) ----
+// ---- plugin_host_protocol.go (3c-2) ----
 
-pub const PLUGIN_HOST_PROTOCOL_VERSION: i64 = 1;
-pub const PLUGIN_HOST_MAX_PARENT_FRAME_BYTES: i64 = 72 << 20;
-pub const PLUGIN_HOST_MAX_CHILD_FRAME_BYTES: i64 = 20 << 20;
-pub const PLUGIN_HOST_MAX_CALLS_PER_EVENT: i64 = 4096;
-pub const PLUGIN_HOST_MAX_JSON_DEPTH: i64 = crate::plugin_json::PLUGIN_JSON_MAX_DEPTH;
+pub use crate::plugin_host_protocol::{
+    PLUGIN_HOST_MAX_CALLS_PER_EVENT, PLUGIN_HOST_MAX_CHILD_FRAME_BYTES, PLUGIN_HOST_MAX_JSON_DEPTH, PLUGIN_HOST_MAX_PARENT_FRAME_BYTES,
+    PLUGIN_HOST_PROTOCOL_VERSION,
+};
 
 // ---- plugin_package_types.go (RIIR-NEEDS(3c-12), faithful) ----
 
@@ -285,8 +284,7 @@ pub fn normalize_plugin_control_namespace(namespace: &str) -> String {
     namespace
 }
 
-pub const PLUGIN_CONTROL_KV_RESOURCE_ID: &str = "__kv";
-pub const PLUGIN_CONTROL_SECRET_RESOURCE_ID: &str = "__secret";
+pub use crate::plugin_control_runtime::{PLUGIN_CONTROL_KV_RESOURCE_ID, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 
 /// Go `pluginControlReservedResourceID`.
 pub fn plugin_control_reserved_resource_id(resource_id: &str) -> bool {
@@ -319,32 +317,9 @@ pub fn validate_plugin_control_namespace_name(value: &str, allow_host: bool) -> 
     Ok(value)
 }
 
-// ---- plugin_control_runtime.go (RIIR-NEEDS(3c-2), faithful) ----
+// ---- plugin_control_runtime.go (3c-2) ----
 
-/// Go `pluginControlReservedMapNames` (name -> what Veer uses it for).
-pub const PLUGIN_CONTROL_RESERVED_MAP_NAMES: &[(&str, &str)] = &[
-    ("tc_prog_chain_v4", "shared Veer TC tail-call chain"),
-    ("tc_plugin_hooks_v4", "host-managed Veer TC plugin hook slots"),
-    ("tc_plugin_config_v4", "shared Veer TC pipeline configuration"),
-    ("tc_plugin_interfaces_v4", "shared Veer TC interface masks"),
-    ("tc_dispatch_scratch_v4", "shared Veer TC dispatch scratch"),
-    ("tc_dispatch_scratch_v6", "shared Veer TC IPv6 dispatch scratch"),
-    ("tc_plugin_ctx_v4", "shared Veer TC packet context"),
-    ("tc_plugin_ctx_v6", "shared Veer TC IPv6 packet context"),
-    ("tc_plugin_metrics", "shared Veer TC plugin metrics"),
-    ("tc_packet_meta_bindings_v1", "host-managed Veer packet metadata bindings"),
-    ("tc_packet_meta_generation_v4", "shared Veer IPv4 packet metadata generation"),
-    ("tc_packet_meta_generation_v6", "shared Veer IPv6 packet metadata generation"),
-    ("tc_packet_meta_v4", "shared Veer IPv4 packet metadata"),
-    ("tc_packet_meta_v6", "shared Veer IPv6 packet metadata"),
-    ("xdp_prog_chain", "shared XDP tail-call chain"),
-    ("xdp_plugin_hooks", "host-managed XDP plugin hook slots"),
-];
-
-/// Whether `name` is in Go `pluginControlReservedMapNames`.
-pub fn plugin_control_reserved_map_name(name: &str) -> bool {
-    PLUGIN_CONTROL_RESERVED_MAP_NAMES.iter().any(|(reserved, _)| *reserved == name)
-}
+pub use crate::plugin_control_runtime::{plugin_control_reserved_map_name, PLUGIN_CONTROL_RESERVED_MAP_NAMES};
 
 // ---- plugin_control_net.go (RIIR-NEEDS(3c-6), faithful) ----
 

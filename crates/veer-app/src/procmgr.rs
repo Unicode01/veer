@@ -834,7 +834,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 /// `todo!()` stubs. Each names the group that owns it (`RIIR-NEEDS`); the
 /// coordinator moves the real ones in at merge and deletes these.
 pub mod pending {
-    use std::sync::{Arc, Weak};
+    use std::sync::Arc;
 
     use anyhow::Result;
     use veer_store::Db;
@@ -893,10 +893,7 @@ pub mod pending {
     #[derive(Debug, Default)]
     pub struct WorkerConn {}
 
-    /// RIIR-NEEDS(3c-2): plugin_control_runtime.go's concrete
-    /// `*pluginControlManager`.
-    #[derive(Debug, Default)]
-    pub struct PluginControlManager {}
+    pub use crate::plugin_control_runtime::PluginControlManager;
 
     /// RIIR-NEEDS(3c-11): plugin_secrets.go's secret store.
     #[derive(Debug, Default)]
@@ -909,10 +906,7 @@ pub mod pending {
     pub use crate::ipv6_assignment_runtime::Ipv6AssignmentRuntime;
     pub use crate::managed_network_runtime::ManagedNetworkRuntime;
 
-    /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `pluginControlRuntime`.
-    pub trait PluginControlRuntime: Send + Sync {
-        fn close(&self) -> Result<()>;
-    }
+    pub use crate::plugin_control_runtime::PluginControlRuntime;
 
     /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginDataplaneRuntime`.
     pub trait PluginDataplaneRuntime: Send + Sync {}
@@ -953,18 +947,9 @@ pub mod pending {
     pub use crate::managed_network_runtime_linux::{new_managed_network_runtime, userspace_worker_preserve_on_close};
 
 
-    /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `newPluginControlRuntime`;
-    /// Go passes the manager as its `pluginEBPFMapController`, here as a
-    /// weak reference (the manager owns the runtime).
-    pub fn new_plugin_control_runtime(_db: &Db, _cfg: &Config, _pm: Weak<ProcessManager>) -> Arc<dyn PluginControlRuntime> {
-        todo!("RIIR-NEEDS(3c-2): new_plugin_control_runtime")
-    }
+    pub use crate::plugin_control_runtime::new_plugin_control_runtime;
 
-    /// RIIR-NEEDS(3c-2): Go's type assertion
-    /// `pm.pluginControlRuntime.(*pluginControlManager)`.
-    pub fn plugin_control_manager(_runtime: &dyn PluginControlRuntime) -> Option<&PluginControlManager> {
-        todo!("RIIR-NEEDS(3c-2): plugin_control_manager")
-    }
+    pub use crate::plugin_control_runtime::plugin_control_manager;
 
     impl PluginControlManager {
         /// RIIR-NEEDS(3c-11): `requirePluginSecretStore`.

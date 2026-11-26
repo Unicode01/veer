@@ -77,6 +77,11 @@ serde_json = { workspace = true }
 # embedded objects, attach and manage their maps with it. Its object parser
 # (CollectionSpec) builds on every host, which plugin_object.rs uses there.
 veer-ebpf = { path = "../veer-ebpf" }
+# plugin_control_runtime.rs: the host methods crypto.md5 (Go crypto/md5, for
+# CHAP) and crypto.randomBytes (Go crypto/rand). Both already in the lock
+# file (md-5 through veer-unixcrypt, getrandom through rand).
+md-5 = "0.10"
+getrandom = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
@@ -92,6 +97,11 @@ rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe",
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
 # same crate and features veer-store builds, so nothing extra compiles).
 rusqlite = { workspace = true }
+# Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
+# host's tests drive the plugin host API with small JavaScript plugins, as
+# the Go tests did with goja. Pure Rust; no default features (Temporal,
+# float16 and xsum are not needed by the test plugins).
+boa_engine = { version = "0.22", default-features = false }
 
 [features]
 # Go build tag `veer_kfuncs`: embed the optional veer_kfuncs kernel module's

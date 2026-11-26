@@ -987,18 +987,7 @@ pub mod pending {
     #[derive(Debug, Clone, Default)]
     pub struct PluginEBPFRingReadResult {}
 
-    /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `pluginEBPFMapController`.
-    pub trait PluginEBPFMapController {
-        fn get_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<u8>>;
-        fn put_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8], value: &[u8]) -> Result<()>;
-        fn delete_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<()>;
-        fn clear_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<()>;
-    }
-
-    /// RIIR-NEEDS(3c-2): `pluginEBPFPerCPUMapController`.
-    pub trait PluginEBPFPerCPUMapController {
-        fn get_plugin_map_per_cpu_values(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<Vec<u8>>>;
-    }
+    pub use crate::plugin_control_runtime::{PluginEBPFMapController, PluginEBPFPerCPUMapController};
 
     /// RIIR-NEEDS(3c-10): plugin_ebpf_maps.go `pluginEBPFMapTransactionController`.
     pub trait PluginEBPFMapTransactionController {
