@@ -151,7 +151,9 @@ a fixture (`tests/fixtures/<area>/cases.json`), add a Go test that runs the
 real Go function on each case and writes one JSON line per case (stored as
 `tests/gocompat/<area>_fixture_test.go.txt`, copied into a scratch
 `git archive riir-go-baseline` checkout, cross-built with `GOOS=linux go test -c`
-and run on the test box when the code is Linux-only), commit its output
+and run on the test box when the code is Linux-only). Build and run the Go side with `GOTOOLCHAIN=go1.26.11`, the go.mod toolchain
+that CI and releases use: a newer local Go (1.27) changes encoding/json error
+texts (`jsontext.Value` for `json.RawMessage`). Then commit its output
 (`results.jsonl`), and have the Rust test produce the same lines with
 `go_json_struct!` and compare byte for byte. Examples:
 crates/veer-app/tests/config_fixtures.rs (60 config files) and
