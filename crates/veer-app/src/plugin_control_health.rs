@@ -291,9 +291,9 @@ pub fn plugin_control_circuit_snapshot(circuit: &PluginControlCircuitRuntime, no
 pub mod pending {
     use super::*;
 
-    /// Go `pluginLogState`'s entry and drop counts (plugin_control_logs.go,
-    /// RIIR-NEEDS(3c-5), faithful without persistence).
+    /// Go `pluginLogState`'s entry and drop counts (plugin_control_logs.go).
     pub fn plugin_log_counts(rt: &PluginControlManager, plugin_id: &str) -> (u64, u64) {
-        rt.ext.logs.lock().buffers.get(plugin_id).map(|buffer| (buffer.total_entries, buffer.dropped)).unwrap_or((0, 0))
+        let state = crate::plugin_control_logs::plugin_log_state(rt, plugin_id);
+        (state.entries, state.dropped)
     }
 }

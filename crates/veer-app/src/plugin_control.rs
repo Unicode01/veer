@@ -348,9 +348,5 @@ pub fn plugin_interface_pattern_matches(pattern: &str, interface_name: &str) -> 
 
 /// Items of other groups' Go files the grant checks call.
 pub mod pending {
-    /// Go `pluginEventTopicWithinPrefix` (plugin_control_events.go,
-    /// RIIR-NEEDS(3c-5), faithful).
-    pub fn plugin_event_topic_within_prefix(topic: &str, prefix: &str) -> bool {
-        topic == prefix || topic.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))
-    }
+    pub use crate::plugin_control_events::plugin_event_topic_within_prefix;
 }

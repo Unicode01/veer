@@ -296,3 +296,73 @@ pub fn kv_data(db: &Db, plugin_id: &str, key: &str) -> Option<String> {
     veer_store::get_plugin_record(db, plugin_id, super::PLUGIN_CONTROL_KV_RESOURCE_ID, key).ok().map(|record| record.data_json)
 }
 
+
+/// Go's test hosts `&pluginControlHost{vm: hv.New(), db: runtime.db, cfg:
+/// runtime.cfg, runtime: runtime, plugin: plugin, workerVM: worker}` after
+/// `install()`: a host bound to the runtime outside any handler. It is
+/// built through a throwaway VM (stopped at once), then given `plugin` and
+/// taken out of the registration phase.
+pub fn runtime_test_host(rt: &Arc<PluginControlManager>, plugin: &LoadedPlugin, worker: bool) -> Arc<super::PluginControlHost> {
+    let mut keyed = plugin.clone();
+    if keyed.control_main_path.is_empty() {
+        keyed.control_main_path = "unused".to_string();
+    }
+    let control = keyed.plugin_manifest__control.get_or_insert_with(Default::default);
+    if control.resolved_sha256.is_empty() {
+        control.resolved_sha256 = "0".repeat(64);
+    }
+    let (mode, worker_name) = if worker { ("worker", "test") } else { ("control", "") };
+    let vm = super::PluginControlVM::new(rt, plugin.id(), "k", mode, worker_name);
+    let host = super::PluginControlHost::new_for_vm(&vm, rt, &keyed).expect("bind the test host");
+    vm.stop_vm();
+    host.set_plugin(plugin.clone());
+    host.set_registration_phase(false);
+    host
+}
+
+/// Go `pluginByIDForTest`.
+pub fn plugin_by_id_for_test(catalog: &PluginCatalog, id: &str) -> LoadedPlugin {
+    catalog.plugins.iter().find(|plugin| plugin.id() == id).cloned().unwrap_or_else(|| panic!("plugin {id} not found in catalog"))
+}
+
+/// Go `pluginWithRuntimeSurfaceForTest`: the plugin with its registered
+/// surface applied.
+pub fn plugin_with_runtime_surface_for_test(plugin: &LoadedPlugin) -> LoadedPlugin {
+    if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE || plugin.control_main_path.is_empty() {
+        return plugin.clone();
+    }
+    let rt = new_plugin_control_manager(None, Some(Arc::new(plugins_enabled_test_config(Config::default()))), PluginControlControllers::default())
+        .expect("plugins are enabled");
+    let surface = rt
+        .run_plugin_control_with_surface(plugin, super::PluginControlEvent::kind("register"), true)
+        .unwrap_or_else(|err| panic!("register plugin {} runtime surface: {err:#}", plugin.id()));
+    let _ = rt.close_runtime();
+    let mut out = plugin.clone();
+    super::pending::apply_plugin_runtime_surface(&mut out, &surface);
+    out
+}
+
+/// Go `pluginActionByIDForTest`.
+pub fn plugin_action_by_id_for_test(plugin: &LoadedPlugin, id: &str) -> crate::model::PluginAction {
+    if let Some(action) = plugin.actions.iter().find(|action| action.id == id) {
+        return action.clone();
+    }
+    let plugin = plugin_with_runtime_surface_for_test(plugin);
+    plugin.actions.iter().find(|action| action.id == id).cloned().unwrap_or_else(|| panic!("plugin {} action {id} not found", plugin.id()))
+}
+
+/// Go `loadPluginCatalogWithControlRegistrationAndState` (3c-10's) for the
+/// tests: the stored states, the registered surfaces, the relationships
+/// resolved again.
+pub fn load_plugin_catalog_with_control_registration_and_state_for_test(cfg: &Config, db: &Db) -> PluginCatalog {
+    super::pending::load_plugin_catalog_with_control_registration_and_state(Some(cfg), Some(db))
+}
+
+/// Waits until `check` holds (polling every 10 ms) or panics with `what`.
+pub fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

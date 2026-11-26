@@ -3,10 +3,6 @@
 //! its differential tests work before the owning group lands; the owner
 //! replaces it with a `pub use` of its real item.
 
-use veer_gocompat::strings::to_lower;
-
-use crate::config::go_trim_space;
-
 // ---- plugin_runtime.go (3c-3) ----
 
 pub use crate::plugin_runtime::{
@@ -32,87 +28,25 @@ pub use crate::plugin_runtime::{
     PLUGIN_BPF_MAP_PATTERN, plugin_id_matches, plugin_token_matches, plugin_hash_matches, plugin_bpf_map_matches,
 };
 
-// ---- plugin_control_events.go (RIIR-NEEDS(3c-5), faithful) ----
+// ---- plugin_control_events.go, plugin_control_ring.go, plugin_control_operations.go (3c-5) ----
 
-pub const PLUGIN_EVENT_DEFAULT_QUEUE_SIZE: i64 = 64;
-pub const PLUGIN_EVENT_MAX_QUEUE_SIZE: i64 = 256;
-pub const PLUGIN_EVENT_MAX_SUBSCRIPTIONS: i64 = 64;
-pub const PLUGIN_EVENT_MAX_ACCESS_ENTRIES: usize = 64;
-pub const PLUGIN_EVENT_MAX_ACCESS_TOPICS: usize = 256;
-pub const PLUGIN_EVENT_MAX_PAYLOAD_BYTES: i64 = 64 << 10;
-pub const PLUGIN_EVENT_DURABLE_MAX_ATTEMPTS: i64 = 16;
-pub const PLUGIN_EVENT_DURABLE_PER_PLUGIN_MAX: i64 = 2048;
-pub const PLUGIN_EVENT_DURABLE_GLOBAL_MAX: i64 = 16_384;
-pub const PLUGIN_EVENT_TOPIC_NET_LINK: &str = "net.link";
-pub const PLUGIN_EVENT_TOPIC_NET_ADDR: &str = "net.addr";
-pub const PLUGIN_EVENT_TOPIC_NET_NEIGH: &str = "net.neigh";
-pub const PLUGIN_EVENT_TOPIC_NET_ROUTE: &str = "net.route";
-pub const PLUGIN_EVENT_TOPIC_NET_RULE: &str = "net.rule";
-pub const PLUGIN_EVENT_TOPIC_NET_OFFLOAD: &str = "net.offload";
-pub const PLUGIN_EVENT_TOPIC_PROCESS_STATE: &str = "process.state";
-pub const PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED: &str = "resource.changed";
-pub const PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE: &str = "plugin.lifecycle";
-
-/// Go `normalizePluginEventTopic`.
-pub fn normalize_plugin_event_topic(value: &str) -> String {
-    to_lower(go_trim_space(value)).trim_matches('.').to_string()
-}
-
-/// Go `pluginCustomEventSource`.
-pub fn plugin_custom_event_source(topic: &str) -> Option<String> {
-    if topic == PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE || !valid_plugin_event_topic(topic) {
-        return None;
-    }
-    let parts: Vec<&str> = topic.split('.').collect();
-    if parts.len() < 2 || parts[0] != "plugin" || !plugin_id_matches(parts[1]) || reserved_builtin_plugin_id(parts[1]) {
-        return None;
-    }
-    Some(parts[1].to_string())
-}
-
-/// Go `validPluginEventTopic`.
-pub fn valid_plugin_event_topic(value: &str) -> bool {
-    if value.is_empty() || value.len() > 128 || value.contains("..") {
-        return false;
-    }
-    for part in value.split('.') {
-        if part.is_empty() || part.len() > 64 {
-            return false;
-        }
-        for (i, r) in part.char_indices() {
-            if r.is_ascii_lowercase() || r.is_ascii_digit() {
-                continue;
-            }
-            if i > 0 && (r == '_' || r == '-') {
-                continue;
-            }
-            return false;
-        }
-    }
-    true
-}
-
-// ---- plugin_control_ring.go (RIIR-NEEDS(3c-5), faithful) ----
-
-pub const PLUGIN_RING_MAX_SUBSCRIPTIONS: i64 = 16;
-pub const PLUGIN_RING_DEFAULT_QUEUE_SIZE: i64 = 16;
-pub const PLUGIN_RING_MAX_QUEUE_SIZE: i64 = 64;
-pub const PLUGIN_RING_DEFAULT_BATCH_RECORDS: i64 = 64;
-pub const PLUGIN_RING_MAX_BATCH_RECORDS: i64 = 128;
-pub const PLUGIN_RING_DEFAULT_BATCH_BYTES: i64 = 64 << 10;
-pub const PLUGIN_RING_MAX_BATCH_BYTES: i64 = 256 << 10;
-pub const PLUGIN_RING_DEFAULT_POLL_TIMEOUT_MS: i64 = 500;
-pub const PLUGIN_RING_MAX_POLL_TIMEOUT_MS: i64 = 1000;
-pub const PLUGIN_RING_PLUGIN_PENDING_BYTE_LIMIT: i64 = 16 << 20;
-
-// ---- plugin_control_operations.go (RIIR-NEEDS(3c-5), faithful) ----
-
-pub const PLUGIN_OPERATION_MAX_RECORDS_PER_PLUGIN: i64 = 1024;
-pub const PLUGIN_OPERATION_MAX_FIELD_BYTES: i64 = 256 << 10;
-pub const PLUGIN_OPERATION_MAX_PLUGIN_BYTES: i64 = 64 << 20;
-pub const PLUGIN_OPERATION_DEFAULT_LIST_LIMIT: i64 = 100;
-pub const PLUGIN_OPERATION_MAX_LIST_LIMIT: i64 = 500;
-pub const PLUGIN_OPERATION_MAX_RETRY_DELAY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub use crate::plugin_control_events::{
+    normalize_plugin_event_topic, plugin_custom_event_source, valid_plugin_event_topic, PLUGIN_EVENT_DEFAULT_QUEUE_SIZE,
+    PLUGIN_EVENT_DURABLE_GLOBAL_MAX, PLUGIN_EVENT_DURABLE_MAX_ATTEMPTS, PLUGIN_EVENT_DURABLE_PER_PLUGIN_MAX, PLUGIN_EVENT_MAX_ACCESS_ENTRIES,
+    PLUGIN_EVENT_MAX_ACCESS_TOPICS, PLUGIN_EVENT_MAX_PAYLOAD_BYTES, PLUGIN_EVENT_MAX_QUEUE_SIZE, PLUGIN_EVENT_MAX_SUBSCRIPTIONS,
+    PLUGIN_EVENT_TOPIC_NET_ADDR, PLUGIN_EVENT_TOPIC_NET_LINK, PLUGIN_EVENT_TOPIC_NET_NEIGH, PLUGIN_EVENT_TOPIC_NET_OFFLOAD,
+    PLUGIN_EVENT_TOPIC_NET_ROUTE, PLUGIN_EVENT_TOPIC_NET_RULE, PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE, PLUGIN_EVENT_TOPIC_PROCESS_STATE,
+    PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED,
+};
+pub use crate::plugin_control_operations::{
+    PLUGIN_OPERATION_DEFAULT_LIST_LIMIT, PLUGIN_OPERATION_MAX_FIELD_BYTES, PLUGIN_OPERATION_MAX_LIST_LIMIT, PLUGIN_OPERATION_MAX_PLUGIN_BYTES,
+    PLUGIN_OPERATION_MAX_RECORDS_PER_PLUGIN, PLUGIN_OPERATION_MAX_RETRY_DELAY_MS,
+};
+pub use crate::plugin_control_ring::{
+    PLUGIN_RING_DEFAULT_BATCH_BYTES, PLUGIN_RING_DEFAULT_BATCH_RECORDS, PLUGIN_RING_DEFAULT_POLL_TIMEOUT_MS, PLUGIN_RING_DEFAULT_QUEUE_SIZE,
+    PLUGIN_RING_MAX_BATCH_BYTES, PLUGIN_RING_MAX_BATCH_RECORDS, PLUGIN_RING_MAX_POLL_TIMEOUT_MS, PLUGIN_RING_MAX_QUEUE_SIZE,
+    PLUGIN_RING_MAX_SUBSCRIPTIONS, PLUGIN_RING_PLUGIN_PENDING_BYTE_LIMIT,
+};
 
 // ---- plugin_host_protocol.go (3c-2) ----
 

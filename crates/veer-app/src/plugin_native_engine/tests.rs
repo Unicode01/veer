@@ -3,13 +3,11 @@
 //!
 //! The Linux tests run the real worker and the echo example plugin; like
 //! Go's they skip unless VEER_PLUGIN_WORKER and VEER_TEST_NATIVE_ECHO name
-//! them (scripts/build-native-plugins.sh builds both). The echo manifest
-//! here leaves out Go's `subscriptions` entry: event subscriptions are
-//! 3c-5's (RIIR-NEEDS(3c-5)). Left for other groups:
-//! TestNativePluginLocalCallsMatchHost (the worker serves link, L2 and UDP
-//! calls only while the host has the real net admin and transports, 3c-6
-//! and 3c-7; the crypto part runs here), TestNativePluginEventLatency
-//! (3c-5), TestNativePluginLocalL2FramesMatchHost and
+//! them (scripts/build-native-plugins.sh builds both). Left for other
+//! groups: TestNativePluginLocalCallsMatchHost (the worker serves link, L2
+//! and UDP calls only while the host has the real net admin and
+//! transports, 3c-6 and 3c-7; the crypto part runs here),
+//! TestNativePluginLocalL2FramesMatchHost and
 //! TestNativePluginLocalUDPMatchesHost (3c-7).
 
 use std::sync::Arc;
@@ -227,8 +225,7 @@ mod linux {
   {"id": "host_call", "runtime_update": "runtime_query"}
 ]"#;
 
-    /// Go `writeNativeEchoPlugin` (without the subscription; see the
-    /// module docs).
+    /// Go `writeNativeEchoPlugin`.
     fn write_native_echo_plugin(plugins_dir: &std::path::Path, library: &str, worker: &str) {
         let lib_dir = plugins_dir.join("native_echo").join("lib");
         std::fs::create_dir_all(&lib_dir).unwrap();
@@ -251,7 +248,8 @@ mod linux {
     ],
     "register": {{
       "actions": {NATIVE_ECHO_ACTIONS},
-      "resources": [{{"id": "items", "methods": ["list", "get"]}}]
+      "resources": [{{"id": "items", "methods": ["list", "get"]}}],
+      "subscriptions": [{{"id": "items_changed", "topic": "resource.changed", "handler": "onCount", "queue_size": 256}}]
     }}
   }}
 }}"#,
@@ -474,6 +472,69 @@ mod linux {
         }
         let per_kv = started.elapsed() / (ROUNDS / 4);
         eprintln!("native message round trip: {per_message:?}; with kv.set+kv.get: {per_kv:?}");
+    }
+
+    /// Go TestNativePluginEventLatency: `resource.changed` events reach the
+    /// echo plugin's `onCount` one at a time and in bursts (a burst goes
+    /// out in batches of up to 64 per message).
+    #[test]
+    fn native_plugin_event_latency() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let count = || -> u64 {
+            let value = h.query("count", "{}").unwrap_or_else(|err| panic!("count: {err:#}"));
+            value.parse::<f64>().unwrap_or_else(|_| panic!("count result {value}")) as u64
+        };
+        let resource = h.plugin.resources[0].clone();
+        let sub = || h.rt.plugin_event_subscriptions("native_echo").into_iter().next();
+        wait_for("subscription", || sub().is_some());
+        let _ = count();
+        let sub = sub().unwrap();
+        let delivered = || sub.delivered.load(std::sync::atomic::Ordering::SeqCst);
+        let worker_pid = h.rt.ext.native_pool.as_ref().unwrap().snapshot().last().map(|state| state.pid).unwrap_or(0);
+        let cpu = || -> Duration {
+            let ticks = |path: String| -> u64 {
+                let Ok(data) = std::fs::read_to_string(path) else { return 0 };
+                let Some(end) = data.rfind(')') else { return 0 };
+                let fields: Vec<&str> = data[end + 2..].split_whitespace().collect();
+                if fields.len() > 12 {
+                    fields[11].parse::<u64>().unwrap_or(0) + fields[12].parse::<u64>().unwrap_or(0)
+                } else {
+                    0
+                }
+            };
+            Duration::from_millis((ticks("/proc/self/stat".to_string()) + ticks(format!("/proc/{worker_pid}/stat"))) * 10)
+        };
+        let base = delivered();
+        const SINGLE: u64 = 2000;
+        let cpu_before = cpu();
+        let started = Instant::now();
+        for i in 0..SINGLE {
+            let target = base + i + 1;
+            crate::plugin_control_events::publish_plugin_resource_changed(Some(&h.rt), "native_echo", &h.plugin, &resource, "update", "k");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while delivered() < target {
+                assert!(Instant::now() < deadline, "event {i} was not delivered; errors={}", sub.errors.load(std::sync::atomic::Ordering::SeqCst));
+                std::thread::sleep(Duration::from_micros(5));
+            }
+        }
+        let per_event = started.elapsed() / SINGLE as u32;
+        let cpu_single = (cpu() - cpu_before) / SINGLE as u32;
+        const ROUNDS: u64 = 20;
+        const BURST: u64 = 200;
+        let cpu_before = cpu();
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            let base = delivered();
+            for _ in 0..BURST {
+                crate::plugin_control_events::publish_plugin_resource_changed(Some(&h.rt), "native_echo", &h.plugin, &resource, "update", "k");
+            }
+            wait_for("burst", || delivered() >= base + BURST);
+        }
+        let per_burst_event = started.elapsed() / (ROUNDS * BURST) as u32;
+        let cpu_burst = (cpu() - cpu_before) / (ROUNDS * BURST) as u32;
+        let got = count();
+        assert!(got >= SINGLE + ROUNDS * BURST, "plugin counted {got} events, want at least {}", SINGLE + ROUNDS * BURST);
+        eprintln!("native event delivery: one at a time {per_event:?} (CPU {cpu_single:?}); in bursts of {BURST} {per_burst_event:?} (CPU {cpu_burst:?}) per event");
     }
 
     /// Go TestNativePluginRawExchangeLatency.

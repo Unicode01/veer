@@ -780,42 +780,15 @@ pub fn note_netservice_interface_change() {
 pub mod pending {
     use std::sync::Arc;
 
-    use veer_gocompat::json::GoValue;
-
     use crate::procmgr::{Latch, ProcessManager};
 
-    /// RIIR-NEEDS(3c-5): plugin_control_events.go `pluginEventTopicNetLink`
-    /// (faithful).
-    pub const PLUGIN_EVENT_TOPIC_NET_LINK: &str = "net.link";
-    /// RIIR-NEEDS(3c-5): `pluginEventTopicNetAddr` (faithful).
-    pub const PLUGIN_EVENT_TOPIC_NET_ADDR: &str = "net.addr";
-    /// RIIR-NEEDS(3c-5): `pluginEventTopicNetNeigh` (faithful).
-    pub const PLUGIN_EVENT_TOPIC_NET_NEIGH: &str = "net.neigh";
-    /// RIIR-NEEDS(3c-5): `pluginEventTopicNetRoute` (faithful).
-    pub const PLUGIN_EVENT_TOPIC_NET_ROUTE: &str = "net.route";
+    pub use crate::plugin_control_events::{
+        PLUGIN_EVENT_TOPIC_NET_ADDR, PLUGIN_EVENT_TOPIC_NET_LINK, PLUGIN_EVENT_TOPIC_NET_NEIGH, PLUGIN_EVENT_TOPIC_NET_ROUTE,
+    };
 
     pub use crate::procmgr_managed_network_reload::unique_managed_network_runtime_interface_names;
 
     impl ProcessManager {
-        /// RIIR-NEEDS(3c-5): plugin_control_events.go
-        /// `publishPluginSystemEventFor` (its nil-runtime guard is faithful;
-        /// the rest is the stub): publishes the payload built by `build`
-        /// when some plugin subscribes to `topic`.
-        pub fn publish_plugin_system_event_for<F: FnOnce() -> GoValue>(&self, topic: &str, build: F) {
-            if self.plugin_control_runtime().is_none() {
-                return;
-            }
-            todo!("RIIR-NEEDS(3c-5): publish_plugin_system_event_for")
-        }
-
-        /// RIIR-NEEDS(3c-5): plugin_control_events.go `publishPluginNetResync`
-        /// (faithful over the stub above).
-        pub fn publish_plugin_net_resync(&self, reason: &str) {
-            self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_LINK, || {
-                GoValue::Object([("operation".to_string(), "resync".into()), ("reason".to_string(), reason.into())].into())
-            });
-        }
-
         /// RIIR-NEEDS(3c-10): procmgr_plugin_netevents_linux.go
         /// `startPluginNetEventMonitors` (the rule and offload monitors).
         pub fn start_plugin_net_event_monitors(self: &Arc<Self>, stop: Arc<Latch>) {

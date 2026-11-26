@@ -110,7 +110,7 @@ mod tests {
     }
 
     /// Go TestPluginActionAndEventSchemaVersionsAreImmutable (the action
-    /// half; event subscriptions are 3c-5's).
+    /// half; the event half is in plugin_control_events' tests).
     #[test]
     fn plugin_action_schema_versions_are_immutable() {
         let mut non_query =

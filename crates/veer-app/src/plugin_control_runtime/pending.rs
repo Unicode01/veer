@@ -26,11 +26,11 @@ use veer_gocompat::log;
 use veer_store::{Db, PluginRecord};
 
 use super::host::{object_field, optional_string_object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
-use super::{PluginControlControllers, PluginControlEvent, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
+use super::{PluginControlControllers, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 use crate::config::go_trim_space;
 use crate::gosync::Mutex;
 use crate::model::{
-    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginLogEntry, PluginResource, PluginResourceRecord,
+    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginResource, PluginResourceRecord,
     PluginRuntimeState, PluginRuntimeSurface,
 };
 use crate::plugin_manifest::pending::{
@@ -86,9 +86,7 @@ pub use crate::plugin_runtime::disabled_plugin_runtime_state;
 
 /// Go `applyPluginRuntimeSurface` (RIIR-NEEDS(3c-10)): the surface copied
 /// in, then `finalizePluginRuntimeSurface`, faithful for the checks this
-/// crate already has and for surfaces without services, event or ring
-/// subscriptions or UI access (the other checks are 3c-3's, 3c-5's and
-/// 3c-10's).
+/// crate already has (the aggregate object limits are 3c-10's).
 pub fn apply_plugin_runtime_surface(plugin: &mut LoadedPlugin, surface: &PluginRuntimeSurface) {
     if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE {
         return;
@@ -116,8 +114,8 @@ fn finalize_plugin_runtime_surface(plugin: &mut LoadedPlugin) {
     let checks: [fn(&mut LoadedPlugin) -> Result<()>; 9] = [
         validate_plugin_surface_definition_limits,
         crate::plugin_services::validate_plugin_services,
-        |p| if p.event_subscriptions.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-5): validate_plugin_event_subscriptions") },
-        |p| if p.ring_subscriptions.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-5): validate_plugin_ring_subscriptions") },
+        crate::plugin_control_events::validate_plugin_event_subscriptions,
+        crate::plugin_control_ring::validate_plugin_ring_subscriptions,
         validate_plugin_ui_access,
         crate::plugin_object::resolve_plugin_objects,
         |p| if p.objects.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-10): validate_plugin_aggregate_object_limits") },
@@ -540,66 +538,17 @@ pub fn recover_pending_plugin_net_transactions(db: Option<&Db>, ext: &PluginCont
 
 // ======== 3c-5: plugin_control_events.go, plugin_control_ring.go, plugin_control_metrics.go ========
 
-/// Go `pluginControlBusEvent` (RIIR-NEEDS(3c-5), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlBusEvent {
-    pub topic: String,
-    pub subscription_id: String,
-    pub sequence: u64,
-    pub published_at: String,
-    pub source_plugin: String,
-    pub target_plugin: String,
-    pub resource_id: String,
-    pub schema_version: i64,
-    pub payload: Vec<u8>,
-    pub delivery_id: String,
-    pub delivery_attempt: i64,
-    pub delivery_max_attempts: i64,
-    pub durable: bool,
+pub use crate::plugin_control_events::{publish_plugin_lifecycle_changes, publish_plugin_resource_changed, reconcile_plugin_event_subscriptions, PluginControlBusEvent};
+pub use crate::plugin_control_ring::{plugin_ring_read_conflict_error, reconcile_plugin_ring_subscriptions, stop_all_plugin_ring_subscriptions};
+
+/// Go `clearInactivePluginMetrics`.
+pub fn clear_inactive_plugin_metrics(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
+    rt.clear_inactive_plugin_metrics(active);
 }
 
-/// Go `reconcilePluginEventSubscriptions` (RIIR-NEEDS(3c-5)): faithful
-/// when no plugin subscribes.
-pub fn reconcile_plugin_event_subscriptions(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
-    if active.values().all(|plugin| plugin.event_subscriptions.is_empty()) {
-        return;
-    }
-    todo!("RIIR-NEEDS(3c-5): reconcile_plugin_event_subscriptions")
-}
-
-/// Go `stopAllPluginRingSubscriptions` (RIIR-NEEDS(3c-5)): none run yet.
-pub fn stop_all_plugin_ring_subscriptions(rt: &PluginControlManager) {}
-
-/// Go `reconcilePluginRingSubscriptions` (RIIR-NEEDS(3c-5)): faithful when
-/// no plugin subscribes.
-pub fn reconcile_plugin_ring_subscriptions(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, snapshot: &PluginRuntimeSnapshot) {
-    if plugins.values().all(|plugin| plugin.ring_subscriptions.is_empty()) {
-        return;
-    }
-    todo!("RIIR-NEEDS(3c-5): reconcile_plugin_ring_subscriptions")
-}
-
-/// Go `publishPluginLifecycleChanges` (RIIR-NEEDS(3c-5)): no subscriber
-/// can exist before 3c-5's event bus.
-pub fn publish_plugin_lifecycle_changes(rt: &PluginControlManager, previous: Option<&BTreeMap<String, LoadedPlugin>>, active: &BTreeMap<String, LoadedPlugin>) {}
-
-/// Go `publishPluginResourceChanged` (RIIR-NEEDS(3c-5)): no subscriber
-/// can exist before 3c-5's event bus.
-pub fn publish_plugin_resource_changed(rt: Option<&PluginControlManager>, source: &str, plugin: &LoadedPlugin, resource: &PluginResource, operation: &str, key: &str) {}
-
-/// Go `clearInactivePluginMetrics` (RIIR-NEEDS(3c-5)): no metrics yet.
-pub fn clear_inactive_plugin_metrics(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {}
-
-/// Go `clearPluginMetrics` (RIIR-NEEDS(3c-5)): no metrics yet.
-pub fn clear_plugin_metrics(rt: &PluginControlManager, plugin_id: &str) {}
-
-/// Go `pluginRingReadConflictError` (RIIR-NEEDS(3c-5)): faithful when the
-/// plugin has no ring subscriptions.
-pub fn plugin_ring_read_conflict_error(plugin: &LoadedPlugin, object_id: &str, map_name: &str) -> Result<()> {
-    if plugin.ring_subscriptions.is_empty() {
-        return Ok(());
-    }
-    todo!("RIIR-NEEDS(3c-5): plugin_ring_read_conflict_error")
+/// Go `clearPluginMetrics`.
+pub fn clear_plugin_metrics(rt: &PluginControlManager, plugin_id: &str) {
+    rt.clear_plugin_metrics(plugin_id);
 }
 
 pub const PLUGIN_CONTROL_MAP_SCAN_DEFAULT_ENTRIES: i64 = 64;
@@ -671,8 +620,10 @@ pub trait PluginEBPFRingReadController: Send + Sync {
 }
 
 /// Go `pluginEBPFMapTransactionController` (RIIR-NEEDS(3c-10)); the
-/// request is 3c-5's (plugin_control_ebpf_transaction.go).
-pub trait PluginEBPFMapTransactionController: Send + Sync {}
+/// request types are in plugin_control_ebpf_transaction.rs.
+pub trait PluginEBPFMapTransactionController: Send + Sync {
+    fn transaction_plugin_maps(&self, plugin_id: &str, request: &crate::plugin_control_ebpf_transaction::PluginEBPFMapTransactionRequest) -> Result<()>;
+}
 
 /// Go `pluginControlSocketEvent` (RIIR-NEEDS(3c-7)): the payload the worker
 /// queue budgets count; the rest is 3c-7's.
@@ -689,13 +640,25 @@ pub fn plugin_control_socket_event_object(event: &PluginControlSocketEvent) -> G
 // ======== the parts of the manager other groups own ========
 
 /// What later groups add to `pluginControlManager` (Go fields `circuitMu`
-/// and `controlCircuits` (3c-3), `logMu` and the log buffers (3c-5), the
-/// transports and registries (3c-6/3c-7/3c-11), the secret and blob stores
-/// (3c-11), the native worker pool (3c-4)).
-#[derive(Default)]
+/// and `controlCircuits` (3c-3), the event bus, rings, logs, metrics and
+/// their persistence (3c-5), the transports and registries
+/// (3c-6/3c-7/3c-11), the secret and blob stores (3c-11; 3c-5 holds the
+/// part operations need), the native worker pool (3c-4)).
 pub struct PluginControlManagerExt {
     pub circuits: Mutex<HashMap<String, PluginControlCircuitRuntime>>,
     pub logs: Mutex<PluginLogs>,
+    /// Go `logPersistence` (None without a database).
+    pub log_persistence: Option<crate::plugin_control_log_persistence::PluginLogPersistence>,
+    /// Go `eventMu`, `eventSubscriptions`, `eventSequence`.
+    pub events: crate::plugin_control_events::PluginEventBus,
+    /// Go `ringMu`, `ringSubscriptions`, `ringPendingBytes`.
+    pub rings: crate::plugin_control_ring::PluginRingBus,
+    /// Go `metricMu`, `pluginMetrics`.
+    pub metrics: crate::plugin_control_metrics::PluginMetrics,
+    /// Go `secretStore` and `secretStoreErr` (the error as its text).
+    pub secret_store: std::result::Result<Option<Arc<crate::plugin_control_operations::PluginSecretStore>>, String>,
+    /// Go `blobMu` and `blobStore` (opened on first use).
+    pub blob_store: Mutex<Option<Arc<dyn crate::plugin_control_blob_api::PluginBlobStore>>>,
     pub l2_transport: Mutex<Option<Arc<dyn PluginControlL2Transport>>>,
     pub udp_transport: Mutex<Option<Arc<dyn PluginControlUDPTransport>>>,
     /// Go `nativePool` (3c-4).
@@ -706,13 +669,33 @@ pub struct PluginControlManagerExt {
     pub network_broker: Mutex<Option<Arc<dyn crate::plugin_control_client::PluginControlNetworkBroker>>>,
 }
 
+impl Default for PluginControlManagerExt {
+    fn default() -> Self {
+        PluginControlManagerExt {
+            circuits: Mutex::default(),
+            logs: Mutex::default(),
+            log_persistence: None,
+            events: Default::default(),
+            rings: Default::default(),
+            metrics: Mutex::default(),
+            secret_store: Ok(None),
+            blob_store: Mutex::new(None),
+            l2_transport: Mutex::new(None),
+            udp_transport: Mutex::new(None),
+            native_pool: None,
+            native: Default::default(),
+            network_broker: Mutex::new(None),
+        }
+    }
+}
+
 impl PluginControlManagerExt {
     /// Go's construction of these fields in `newPluginControlRuntime`.
     pub fn new(db: Option<&Db>, cfg: Option<&Config>) -> PluginControlManagerExt {
         // RIIR-NEEDS(3c-7): newPluginControlL2Transport/newPluginControlUDPTransport;
-        // RIIR-NEEDS(3c-11): newPluginSecretStore, process registry;
-        // RIIR-NEEDS(3c-7): socket registry; RIIR-NEEDS(3c-6): net admin;
-        // RIIR-NEEDS(3c-5): log persistence.
+        // RIIR-NEEDS(3c-11): process registry (the secret store is
+        // plugin_control_operations' part of it);
+        // RIIR-NEEDS(3c-7): socket registry; RIIR-NEEDS(3c-6): net admin.
         PluginControlManagerExt {
             native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
             // RIIR-NEEDS(3c-7): newPluginControlSocketTransport (the host
@@ -720,6 +703,8 @@ impl PluginControlManagerExt {
             network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(Arc::new(
                 crate::plugin_control_client::pending::HostPluginControlSocketTransport,
             ))))),
+            secret_store: crate::plugin_control_operations::pending::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
+            log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
             ..Default::default()
         }
     }
@@ -728,54 +713,117 @@ impl PluginControlManagerExt {
 /// Go's `processRegistry.setStateNotifier` wiring (RIIR-NEEDS(3c-11)).
 pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {}
 
-/// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active
-/// (process, socket registries and blob uploads; RIIR-NEEDS(3c-11, 3c-7,
-/// 3c-5)): none exist yet.
-pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {}
+/// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
+/// its blob uploads (the process and socket registries are
+/// RIIR-NEEDS(3c-11, 3c-7)).
+pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_plugin(plugin_id);
+    }
+}
 
-/// Go's `socketRegistry.CloseInactive` and blob `AbortPlugin` of
-/// `Reconcile` (RIIR-NEEDS(3c-7, 3c-5)): none exist yet.
-pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>, previous: Option<&BTreeMap<String, LoadedPlugin>>) {}
+/// Go's `socketRegistry.CloseInactive` (RIIR-NEEDS(3c-7)) and the blob
+/// `AbortPlugin` of `Reconcile` for plugins no longer active.
+pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>, previous: Option<&BTreeMap<String, LoadedPlugin>>) {
+    if let (Some(store), Some(previous)) = (rt.current_plugin_blob_store(), previous) {
+        for plugin_id in previous.keys() {
+            if !active.contains_key(plugin_id) {
+                store.abort_plugin(plugin_id);
+            }
+        }
+    }
+}
 
 /// Go's `socketRegistry.CloseInactive` (RIIR-NEEDS(3c-7)).
 pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {}
 
 /// Go's per-plugin cleanup of `deactivatePluginControl` (event and ring
-/// subscriptions, circuits, processes, sockets, blobs).
+/// subscriptions, circuits, blob uploads; processes and sockets are
+/// RIIR-NEEDS(3c-11, 3c-7)).
 pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    rt.stop_plugin_event_subscriptions(plugin_id);
+    rt.stop_plugin_ring_subscriptions(plugin_id);
     rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
-}
-
-/// Go's socket and blob generation cleanup of a replaced VM (RIIR-NEEDS(3c-7, 3c-5)).
-pub fn close_plugin_generation(rt: &PluginControlManager, plugin_id: &str, key: &str) {}
-
-/// Go's cleanup of `Close` for the parts other groups own.
-pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
-    rt.ext.circuits.lock().clear();
-    rt.ext.logs.lock().buffers.clear();
-}
-
-/// Go's per-plugin additions to `Snapshot` (operations 3c-5, leases 3c-8,
-/// event bus 3c-5, rings 3c-5, health 3c-3, isolation 3c-4, metrics 3c-5).
-pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
-    // RIIR-NEEDS(3c-5, 3c-8): the event, ring, operation, lease and metric
-    // views of each plugin.
-    for plugin_id in plugin_ids {
-        let Some(state) = states.get_mut(plugin_id) else { continue };
-        let health = rt.plugin_control_health_snapshot(plugin_id);
-        let has_control = plugins.get(plugin_id).is_some_and(|plugin| plugin.control().is_some());
-        if health.calls > 0 || health.rejected > 0 || has_control {
-            state.control_health = Some(Box::new(health));
-        }
-        state.isolation = Some(Box::new(rt.plugin_host_isolation_snapshot(plugin_id)));
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_plugin(plugin_id);
     }
 }
 
+/// Go's blob generation cleanup of a replaced VM (the sockets are
+/// RIIR-NEEDS(3c-7)).
+pub fn close_plugin_generation(rt: &PluginControlManager, plugin_id: &str, key: &str) {
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_generation(plugin_id, key);
+    }
+}
+
+/// Go's cleanup of `Close` for the parts other groups own: subscriptions,
+/// circuits, the log writer (flushed), logs, metrics and the blob store
+/// (process and socket registries: RIIR-NEEDS(3c-11, 3c-7)).
+pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
+    rt.stop_all_plugin_event_subscriptions();
+    crate::plugin_control_ring::stop_all_plugin_ring_subscriptions(rt);
+    rt.ext.circuits.lock().clear();
+    if let Some(persistence) = &rt.ext.log_persistence {
+        if !persistence.close_and_flush(crate::plugin_control_log_persistence::PLUGIN_LOG_PERSIST_TIMEOUT) {
+            log::printf!("plugin log persistence shutdown timed out");
+        }
+    }
+    crate::plugin_control_logs::clear_all_plugin_logs(rt);
+    rt.clear_all_plugin_metrics();
+    if let Some(store) = rt.current_plugin_blob_store() {
+        let _ = store.close();
+    }
+}
+
+/// Go's per-plugin additions to `Snapshot`: operations, event bus, rings,
+/// health (3c-3), isolation (3c-4), metrics (leases: RIIR-NEEDS(3c-8)).
+pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
+    let mut operation_states = BTreeMap::new();
+    if let Some(db) = rt.db.as_ref() {
+        let operation_plugin_ids: Vec<String> = plugin_ids
+            .iter()
+            .filter(|plugin_id| plugins.get(*plugin_id).is_some_and(|plugin| plugin_control_has_permission(plugin, "operation")))
+            .cloned()
+            .collect();
+        match crate::plugin_control_operations::plugin_operation_runtime_snapshots(db, &operation_plugin_ids) {
+            Ok(summaries) => operation_states = summaries,
+            Err(err) => log::printf!("plugin operation snapshot failed: {:#}", err),
+        }
+        // RIIR-NEEDS(3c-8): pluginOwnedResourceLeaseStatesByPlugin.
+    }
+    let empty = LoadedPlugin::default();
+    for plugin_id in plugin_ids {
+        let Some(state) = states.get_mut(plugin_id) else { continue };
+        let plugin = plugins.get(plugin_id).unwrap_or(&empty);
+        let events = rt.plugin_event_bus_snapshot(plugin_id);
+        if events.subscription_count > 0 || plugin_control_has_permission(plugin, "event") {
+            state.event_bus = Some(Box::new(events));
+        }
+        let rings = rt.plugin_ring_bus_snapshot(plugin_id);
+        if rings.subscription_count > 0 || !plugin.ring_subscriptions.is_empty() {
+            state.ring_buffers = Some(Box::new(rings));
+        }
+        let health = rt.plugin_control_health_snapshot(plugin_id);
+        if health.calls > 0 || health.rejected > 0 || plugin.control().is_some() {
+            state.control_health = Some(Box::new(health));
+        }
+        state.isolation = Some(Box::new(rt.plugin_host_isolation_snapshot(plugin_id)));
+        state.metrics = rt.plugin_metric_snapshot(plugin_id).into();
+        if rt.db.is_some() {
+            if let Some(operations) = operation_states.get(plugin_id) {
+                state.operations = Some(Box::new(operations.clone()));
+            }
+        }
+    }
+}
 
 // ======== 3c-11: plugin_secrets.go ========
 
 /// Go `migratePluginSecretsForPlugin` step of `Reconcile` (RIIR-NEEDS(3c-11)):
-/// Go skipped it without a store; there is none until 3c-11.
+/// re-encrypts what a rotated key or new secret fields left behind; with
+/// the one-key store operations use (plugin_control_operations) there is
+/// nothing to migrate until 3c-11's rotation lands.
 pub fn migrate_plugin_secrets_for_plugin(rt: &PluginControlManager, plugin: &LoadedPlugin) -> std::result::Result<(), (&'static str, String)> {
     Ok(())
 }
@@ -819,191 +867,11 @@ pub fn encrypt_plugin_record_data(host: &PluginControlHost, plugin_id: &str, res
     unreachable!()
 }
 
-// ======== 3c-5: plugin_control_logs.go (faithful, without persistence) ========
+// ======== 3c-5: plugin_control_logs.go ========
 
-const PLUGIN_LOG_MAX_ENTRIES_PER_PLUGIN: usize = 500;
-const PLUGIN_LOG_MAX_FIELDS_BYTES: usize = 8 << 10;
-const PLUGIN_LOG_RATE_WINDOW: Duration = Duration::from_secs(1);
-const PLUGIN_LOG_RATE_LIMIT: i64 = 100;
-const PLUGIN_LOG_DEFAULT_LIST_LIMIT: usize = 100;
-const PLUGIN_LOG_MAX_LIST_LIMIT: usize = 500;
-
-/// Go `pluginLogBuffer`.
-#[derive(Default)]
-pub struct PluginLogBuffer {
-    pub entries: Vec<PluginLogEntry>,
-    pub dropped: u64,
-    pub total_entries: u64,
-    window_start: Option<Instant>,
-    window_count: i64,
-}
-
-/// Go's log fields of the manager (`logMu`, `pluginLogs`, `pluginLogSequence`).
-#[derive(Default)]
-pub struct PluginLogs {
-    pub buffers: HashMap<String, PluginLogBuffer>,
-    pub sequence: u64,
-}
-
-/// Go `appendPluginLog` (RIIR-NEEDS(3c-5), faithful; persistence is 3c-5's).
-pub fn append_plugin_log(rt: &PluginControlManager, mut entry: PluginLogEntry) -> bool {
-    if entry.plugin_id.is_empty() {
-        return false;
-    }
-    let now = Instant::now();
-    let mut logs = rt.ext.logs.lock();
-    let buffer = logs.buffers.entry(entry.plugin_id.clone()).or_default();
-    if buffer.window_start.is_none_or(|start| now.duration_since(start) >= PLUGIN_LOG_RATE_WINDOW) {
-        buffer.window_start = Some(now);
-        buffer.window_count = 0;
-    }
-    if buffer.window_count >= PLUGIN_LOG_RATE_LIMIT {
-        buffer.dropped += 1;
-        return false;
-    }
-    buffer.window_count += 1;
-    logs.sequence += 1;
-    entry.sequence = logs.sequence;
-    entry.created_at = veer_gocompat::time::GoTime::now().utc().format_rfc3339_nano();
-    entry.level = normalize_plugin_log_level(&entry.level);
-    entry.message = bounded_plugin_control_health_error(&entry.message);
-    entry.fields = sanitize_plugin_log_fields(Some(entry.fields.clone().into_map()), 0).map(Into::into).unwrap_or_else(json::GoMap::nil);
-    let buffer = logs.buffers.get_mut(&entry.plugin_id).expect("inserted above");
-    buffer.total_entries += 1;
-    if buffer.entries.len() >= PLUGIN_LOG_MAX_ENTRIES_PER_PLUGIN {
-        buffer.entries.remove(0);
-    }
-    buffer.entries.push(entry);
-    true
-}
-
-/// Go `pluginLogEntries` (RIIR-NEEDS(3c-5), faithful without persistence):
-/// the newest `limit` entries at `level` (or all levels).
-pub fn plugin_log_entries(rt: &PluginControlManager, plugin_id: &str, level: &str, limit: usize) -> Vec<PluginLogEntry> {
-    let limit = if limit == 0 || limit > PLUGIN_LOG_MAX_LIST_LIMIT { PLUGIN_LOG_DEFAULT_LIST_LIMIT } else { limit };
-    let level = go_trim_space(&veer_gocompat::strings::to_lower(level)).to_string();
-    let logs = rt.ext.logs.lock();
-    let Some(buffer) = logs.buffers.get(plugin_id) else { return Vec::new() };
-    let mut out: Vec<PluginLogEntry> = buffer.entries.iter().rev().filter(|entry| level.is_empty() || entry.level == level).take(limit).cloned().collect();
-    out.reverse();
-    out
-}
-
-/// Go `pluginControlFailureLogEntry` (RIIR-NEEDS(3c-5), faithful).
-pub fn plugin_control_failure_log_entry(plugin: &LoadedPlugin, worker: &str, event: &PluginControlEvent, err: &anyhow::Error) -> PluginLogEntry {
-    let mut fields = json::GoMap::new();
-    fields.insert("kind".to_string(), GoValue::String(event.kind.clone()));
-    PluginLogEntry {
-        plugin_id: plugin.id().to_string(),
-        level: "error".to_string(),
-        message: format!("{err:#}"),
-        event: plugin_control_circuit_key(event),
-        worker: worker.to_string(),
-        fields,
-        ..Default::default()
-    }
-}
-
-fn normalize_plugin_log_level(level: &str) -> String {
-    let level = go_trim_space(&veer_gocompat::strings::to_lower(level)).to_string();
-    match level.as_str() {
-        "debug" | "info" | "warn" | "error" => level,
-        _ => "info".to_string(),
-    }
-}
-
-fn plugin_log_sensitive_field(key: &str) -> bool {
-    let key = go_trim_space(&veer_gocompat::strings::to_lower(key)).replace('-', "_");
-    matches!(
-        key.as_str(),
-        "authorization" | "cookie" | "password" | "passwd" | "private_key" | "secret" | "token" | "api_key" | "web_token" | "access_token" | "refresh_token"
-    ) || key.ends_with("_password")
-        || key.ends_with("_secret")
-        || key.ends_with("_token")
-}
-
-/// Go `sanitizePluginLogFields`.
-fn sanitize_plugin_log_fields(fields: Option<BTreeMap<String, GoValue>>, depth: i64) -> Option<BTreeMap<String, GoValue>> {
-    let fields = fields?;
-    if depth > 8 {
-        return None;
-    }
-    Some(
-        fields
-            .into_iter()
-            .map(|(key, value)| {
-                if plugin_log_sensitive_field(&key) {
-                    (key, GoValue::String("__redacted__".to_string()))
-                } else {
-                    (key, sanitize_plugin_log_value(value, depth + 1))
-                }
-            })
-            .collect(),
-    )
-}
-
-fn sanitize_plugin_log_value(value: GoValue, depth: i64) -> GoValue {
-    if depth > 8 {
-        return GoValue::String("__truncated__".to_string());
-    }
-    match value {
-        GoValue::Object(map) => sanitize_plugin_log_fields(Some(map), depth).map(GoValue::Object).unwrap_or(GoValue::Nil),
-        GoValue::Array(items) => GoValue::Array(items.into_iter().map(|item| sanitize_plugin_log_value(item, depth + 1)).collect()),
-        other => other,
-    }
-}
-
-/// Go `structuredPluginLogMessage`.
-fn structured_plugin_log_message(call: &FunctionCall) -> (String, Option<BTreeMap<String, GoValue>>) {
-    let mut arguments: &[Value] = &call.arguments;
-    let mut fields: Option<BTreeMap<String, GoValue>> = None;
-    if arguments.len() > 1 {
-        if let GoValue::Object(candidate) = arguments[arguments.len() - 1].export() {
-            fields = sanitize_plugin_log_fields(Some(candidate), 0);
-            arguments = &arguments[..arguments.len() - 1];
-        }
-    }
-    let parts: Vec<String> = arguments.iter().filter(|arg| !arg.is_undefined()).map(|arg| arg.string()).collect();
-    let mut message = bounded_plugin_control_health_error(&parts.join(" "));
-    if message.is_empty() {
-        message = "plugin log".to_string();
-    }
-    if let Some(map) = &fields {
-        if !map.is_empty() {
-            match json::marshal(&GoValue::Object(map.clone())) {
-                Ok(raw) if raw.len() <= PLUGIN_LOG_MAX_FIELDS_BYTES => {}
-                _ => fields = Some([("_truncated".to_string(), GoValue::Bool(true))].into_iter().collect()),
-            }
-        }
-    }
-    (message, fields)
-}
-
-/// Go `writePluginLog` (RIIR-NEEDS(3c-5), faithful).
-pub fn write_plugin_log(host: &PluginControlHost, level: &str, call: &FunctionCall) {
-    let (message, fields) = structured_plugin_log_message(call);
-    let plugin = host.plugin();
-    let event = host.state.lock().event_stack.last().cloned().unwrap_or_default();
-    let entry = PluginLogEntry {
-        plugin_id: plugin.id().to_string(),
-        level: level.to_string(),
-        message: message.clone(),
-        fields: fields.clone().map(Into::into).unwrap_or_else(json::GoMap::nil),
-        worker: host.worker_name.clone(),
-        event,
-        ..Default::default()
-    };
-    if let Some(rt) = host.runtime() {
-        append_plugin_log(&rt, entry);
-    }
-    match fields.filter(|fields| !fields.is_empty()) {
-        None => log::printf!("plugin {} {}: {}", plugin.id(), level, message),
-        Some(fields) => {
-            let raw = json::marshal(&GoValue::Object(fields)).unwrap_or_default();
-            log::printf!("plugin {} {}: {} fields={}", plugin.id(), level, message, String::from_utf8_lossy(&raw));
-        }
-    }
-}
+pub use crate::plugin_control_logs::{
+    append_plugin_log, plugin_control_failure_log_entry, plugin_log_entries, write_plugin_log, PluginLogBuffer, PluginLogs,
+};
 
 // ======== crypto (Go standard library) ========
 
@@ -1404,35 +1272,6 @@ fn socket_registry_or_throw(host: &PluginControlHost, api: &str) -> HostResult<V
     throwf!("{api}: persistent socket registry is unavailable");
 }
 
-/// Go `requireOperationAPI` (plugin_control_operations.go, faithful).
-fn require_operation_api(host: &PluginControlHost, api: &str) -> HostResult<()> {
-    host.require_permission("operation")?;
-    if host.worker_vm {
-        throwf!("{api} is only available in the plugin main VM");
-    }
-    if host.db().is_none() {
-        throwf!("{api}: plugin operation store is unavailable");
-    }
-    Ok(())
-}
-
-/// Go `pluginBlobStoreOrThrow` (plugin_control_blob_api.go, faithful gate).
-fn plugin_blob_store_or_throw(host: &PluginControlHost, api: &str) -> HostResult<Value> {
-    host.require_permission("blob")?;
-    if host.runtime().is_none() {
-        throwf!("{api}: plugin blob runtime is unavailable");
-    }
-    needs("3c-5", api)
-}
-
-/// Go `metricRuntime` (plugin_control_metrics.go, faithful gate).
-fn metric_runtime(host: &PluginControlHost, api: &str) -> HostResult<Value> {
-    if host.runtime().is_none() {
-        throwf!("plugin metrics runtime is unavailable");
-    }
-    needs("3c-5", api)
-}
-
 /// Go `netAdminOrThrow` (plugin_control_net.go): no net admin until 3c-6.
 fn net_admin_or_throw(host: &PluginControlHost, operation: &str) -> HostResult<Value> {
     host.require_permission("net.admin")?;
@@ -1475,32 +1314,6 @@ stub_methods! {
     process_binary_remove => |h, call| { managed_process_registry(h, "process.binaryRemove")?; needs("3c-11", "process.binaryRemove") };
     resource_transaction => |h, call| { h.require_permission("resource")?; needs("3c-8", "resources.transaction") };
     plugin_resource_transaction => |h, call| { h.require_permission("plugin.resource")?; needs("3c-8", "plugins.resources.transaction") };
-    ebpf_map_transaction => |h, call| {
-        h.require_permission("ebpf.map_write")?;
-        if h.state.lock().controllers.transaction.is_none() {
-            throwf!("ebpf.mapTransaction: eBPF map transaction controller is unavailable");
-        }
-        needs("3c-5", "ebpf.mapTransaction")
-    };
-    ebpf_ring_subscribe => |h, call| {
-        h.require_registration_permission("ebpf.load", "ebpf.ringSubscribe")?;
-        if !plugin_control_has_permission(&h.plugin(), "ebpf.map_read") {
-            throwf!("ebpf.ringSubscribe requires ebpf.map_read permission");
-        }
-        if !crate::plugin_native_manifest::plugin_handles_async_events(&h.plugin()) {
-            throwf!("ebpf.ringSubscribe requires worker permission");
-        }
-        needs("3c-5", "ebpf.ringSubscribe")
-    };
-    ebpf_ring_stats => |h, call| {
-        h.require_permission("ebpf.map_read")?;
-        if h.runtime().is_none() {
-            let mut state = BTreeMap::new();
-            state.insert("subscription_count".to_string(), GoValue::Int(0));
-            needs("3c-5", "ebpf.ringStats (PluginRingBusState of a runtime-less host)")
-        }
-        needs("3c-5", "ebpf.ringStats")
-    };
     socket_open => |h, call| { socket_registry_or_throw(h, "net.socket.open") };
     socket_listen => |h, call| { socket_registry_or_throw(h, "net.socket.listen") };
     socket_accept => |h, call| { socket_registry_or_throw(h, "net.socket.accept") };
@@ -1566,93 +1379,6 @@ stub_methods! {
     net_neigh_delete => |h, call| { net_admin_or_throw(h, "net.neigh.delete") };
     net_neigh_transaction => |h, call| { net_admin_or_throw(h, "net.neigh.transaction") };
     net_bridge_fdb_list => |h, call| { net_admin_or_throw(h, "net.bridge.fdb.list") };
-    event_subscribe => |h, call| { h.require_registration_permission("event", "events.subscribe")?; needs("3c-5", "events.subscribe") };
-    event_publish => |h, call| {
-        h.require_permission("event")?;
-        if h.registration_phase() {
-            throwf!("events.publish is unavailable during plugin registration");
-        }
-        needs("3c-5", "events.publish")
-    };
-    event_stats => |h, call| { h.require_permission("event")?; needs("3c-5", "events.stats") };
-    event_dead_letters => |h, call| {
-        h.require_permission("event")?;
-        if h.registration_phase() {
-            throwf!("events.deadLetters is unavailable during plugin registration");
-        }
-        needs("3c-5", "events.deadLetters")
-    };
-    event_retry => |h, call| {
-        h.require_permission("event")?;
-        if h.registration_phase() {
-            throwf!("events.retry is unavailable during plugin registration");
-        }
-        needs("3c-5", "events.retry")
-    };
-    event_discard => |h, call| {
-        h.require_permission("event")?;
-        if h.registration_phase() {
-            throwf!("events.discard is unavailable during plugin registration");
-        }
-        needs("3c-5", "events.discard")
-    };
-    operation_begin => |h, call| { require_operation_api(h, "operations.begin")?; needs("3c-5", "operations.begin") };
-    operation_get => |h, call| { require_operation_api(h, "operations.get")?; needs("3c-5", "operations.get") };
-    operation_get_by_key => |h, call| { require_operation_api(h, "operations.getByKey")?; needs("3c-5", "operations.getByKey") };
-    operation_list => |h, call| { require_operation_api(h, "operations.list")?; needs("3c-5", "operations.list") };
-    operation_claim => |h, call| { require_operation_api(h, "operations.claim")?; needs("3c-5", "operations.claim") };
-    operation_checkpoint => |h, call| { require_operation_api(h, "operations.checkpoint")?; needs("3c-5", "operations.checkpoint") };
-    operation_complete => |h, call| { require_operation_api(h, "operations.complete")?; needs("3c-5", "operations.complete") };
-    operation_retry => |h, call| { require_operation_api(h, "operations.retry")?; needs("3c-5", "operations.retry") };
-    operation_fail => |h, call| { require_operation_api(h, "operations.fail")?; needs("3c-5", "operations.fail") };
-    operation_cancel => |h, call| { require_operation_api(h, "operations.cancel")?; needs("3c-5", "operations.cancel") };
-    operation_remove => |h, call| { require_operation_api(h, "operations.remove")?; needs("3c-5", "operations.remove") };
-    operation_stats => |h, call| { require_operation_api(h, "operations.stats")?; needs("3c-5", "operations.stats") };
-    metric_counter => |h, call| {
-        h.require_permission("metrics")?;
-        if call.arguments.is_empty() || call.arguments.len() > 3 {
-            throwf!("metrics.counter: expected name, optional delta, and optional labels");
-        }
-        metric_runtime(h, "metrics.counter")
-    };
-    metric_gauge => |h, call| {
-        h.require_permission("metrics")?;
-        if call.arguments.len() < 2 || call.arguments.len() > 3 {
-            throwf!("metrics.gauge: expected name, value, and optional labels");
-        }
-        metric_runtime(h, "metrics.gauge")
-    };
-    metric_delete => |h, call| {
-        h.require_permission("metrics")?;
-        if call.arguments.is_empty() || call.arguments.len() > 2 {
-            throwf!("metrics.delete: expected name and optional labels");
-        }
-        metric_runtime(h, "metrics.delete")
-    };
-    metric_clear => |h, call| {
-        h.require_permission("metrics")?;
-        if !call.arguments.is_empty() {
-            throwf!("metrics.clear: no arguments are accepted");
-        }
-        metric_runtime(h, "metrics.clear")
-    };
-    metric_list => |h, call| {
-        h.require_permission("metrics")?;
-        if !call.arguments.is_empty() {
-            throwf!("metrics.list: no arguments are accepted");
-        }
-        metric_runtime(h, "metrics.list")
-    };
-    blob_begin => |h, call| { plugin_blob_store_or_throw(h, "blob.begin") };
-    blob_write => |h, call| { plugin_blob_store_or_throw(h, "blob.write") };
-    blob_commit => |h, call| { plugin_blob_store_or_throw(h, "blob.commit") };
-    blob_abort => |h, call| { plugin_blob_store_or_throw(h, "blob.abort") };
-    blob_put => |h, call| { plugin_blob_store_or_throw(h, "blob.put") };
-    blob_read => |h, call| { plugin_blob_store_or_throw(h, "blob.read") };
-    blob_stat => |h, call| { plugin_blob_store_or_throw(h, "blob.stat") };
-    blob_list => |h, call| { plugin_blob_store_or_throw(h, "blob.list") };
-    blob_delete => |h, call| { plugin_blob_store_or_throw(h, "blob.delete") };
-    blob_verify => |h, call| { plugin_blob_store_or_throw(h, "blob.verify") };
 }
 
 #[allow(dead_code)]

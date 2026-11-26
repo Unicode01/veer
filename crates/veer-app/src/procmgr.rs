@@ -875,9 +875,9 @@ pub mod pending {
 
     pub use crate::plugin_control_runtime::PluginControlManager;
 
-    /// RIIR-NEEDS(3c-11): plugin_secrets.go's secret store.
-    #[derive(Debug, Default)]
-    pub struct PluginSecretStore {}
+    /// plugin_secrets.go's secret store (3c-5 holds the part operations
+    /// need; the rest is RIIR-NEEDS(3c-11)).
+    pub use crate::plugin_control_operations::PluginSecretStore;
 
     pub use crate::kernel_capacity::KernelAdaptiveMapProfile;
 
@@ -930,13 +930,6 @@ pub mod pending {
     pub use crate::plugin_control_runtime::new_plugin_control_runtime;
 
     pub use crate::plugin_control_runtime::plugin_control_manager;
-
-    impl PluginControlManager {
-        /// RIIR-NEEDS(3c-11): `requirePluginSecretStore`.
-        pub fn require_plugin_secret_store(&self) -> Result<Arc<PluginSecretStore>> {
-            todo!("RIIR-NEEDS(3c-11): require_plugin_secret_store")
-        }
-    }
 
     impl PluginSecretStore {
         /// RIIR-NEEDS(3c-11): `migratePluginSecrets`.

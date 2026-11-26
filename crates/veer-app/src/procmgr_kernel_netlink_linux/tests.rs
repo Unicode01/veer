@@ -1,8 +1,8 @@
 //! Port of procmgr_kernel_netlink_linux_test.go and
 //! procmgr_kernel_netlink_resubscribe_linux_test.go, with root tests of
-//! the subscriptions and the link snapshot. TestPluginNetlinkMonitor
-//! DeliversAuthorizedRouteEvent runs a plugin through the control runtime
-//! and moves with it (3c-2/3c-5).
+//! the subscriptions and the link snapshot, and (3c-5)
+//! TestPluginNetlinkMonitorDeliversAuthorizedRouteEvent, which runs a
+//! plugin through the control runtime.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -290,4 +290,74 @@ fn root_kernel_netlink_monitor_follows_the_inventory() {
     let pm = ProcessManager::bare();
     assert!(pm.should_handle_kernel_netlink_link_update(&update));
     stop.close();
+}
+
+/// Go TestPluginNetlinkMonitorDeliversAuthorizedRouteEvent: a route on a
+/// link the plugin may read reaches its `net.route` subscription with the
+/// monitor's payload.
+#[test]
+#[ignore = "needs root and a private network namespace"]
+fn root_plugin_netlink_monitor_delivers_authorized_route_event() {
+    use crate::plugin_control_runtime::test_support::{
+        load_plugin_catalog_with_control_registration_and_state_for_test, new_test_runtime, open_test_db, test_config,
+        wait_for_plugin_record_for_test, write_plugin_control_script, write_test_plugin, TempDir,
+    };
+    use crate::plugin_control_runtime::{PluginControlRuntime, PLUGIN_CONTROL_KV_RESOURCE_ID};
+
+    let name = format!("vrtevt{}", std::process::id() % 100000);
+    let dummy = DummyLink::add(&name);
+    netlink::link_set_up(&dummy.link()).expect("set disposable dummy link up");
+    let (_, destination) = veer_sys::goip::parse_cidr("198.51.100.0/24").unwrap();
+    let route = Route { link_index: dummy.link().attrs.index, dst: Some(destination), table: 49001, priority: 77, ..Default::default() };
+
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "route_events",
+        &format!(
+            r#"{{
+  "api_version": "v1",
+  "id": "route_events",
+  "name": "Route Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {{
+    "main": "control.js",
+    "permissions": ["event", "kv", "net.admin", "plugin.register", "worker"],
+    "net_access": [{{"interfaces":["{name}"],"operations":["link.read"]}}]
+  }}
+}}"#
+        ),
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "route_events",
+        r#"
+events.subscribe({id:'routes',topic:'net.route',worker:'routes'});
+// The monitor's resync on (re)subscribing is not the route under test.
+exports.onEvent = function (ctx) { if (ctx.event.payload.operation !== 'resync') kv.set('last_route', ctx.event.payload); };
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let snapshot = rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    let state = snapshot.state_for("route_events").expect("route event plugin state");
+    assert!(state.error.is_empty(), "route event plugin reconcile state = {state:?}");
+
+    let pm = Arc::new(ProcessManager::bare());
+    let _ = pm.plugin_control_runtime.set(rt.clone() as Arc<dyn PluginControlRuntime>);
+    let stop = Arc::new(Latch::new());
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let task = runtime.spawn(pm.clone().run_kernel_netlink_monitor(stop.clone()));
+    std::thread::sleep(Duration::from_millis(150));
+    netlink::route_replace(&route).expect("create disposable route");
+    let record = wait_for_plugin_record_for_test(&db, "route_events", PLUGIN_CONTROL_KV_RESOURCE_ID, "last_route", Duration::from_secs(2));
+    for want in [r#""operation":"update""#.to_string(), r#""destination":"198.51.100.0/24""#.to_string(), format!(r#""interface":"{name}""#), r#""table":49001"#.to_string()] {
+        assert!(record.data_json.contains(&want), "route event data = {}, want {want}", record.data_json);
+    }
+    stop.close();
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), task).await }).expect("netlink monitor did not stop").unwrap();
+    let _ = netlink::route_del(&route);
+    let _ = rt.close_runtime();
 }

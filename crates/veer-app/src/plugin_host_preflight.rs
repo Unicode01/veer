@@ -315,11 +315,7 @@ pub fn check_plugin_host_prerequisites(plugin: &LoadedPlugin) -> Result<()> {
 
 /// Items of later groups this module uses (faithful copies).
 pub mod pending {
-    /// Go `pluginEventTopicRequiresNetAdmin` (plugin_control_events.go,
-    /// RIIR-NEEDS(3c-5), faithful).
-    pub fn plugin_event_topic_requires_net_admin(topic: &str) -> bool {
-        topic == "net" || topic.starts_with("net.")
-    }
+    pub use crate::plugin_control_events::plugin_event_topic_requires_net_admin;
 }
 
 #[cfg(test)]

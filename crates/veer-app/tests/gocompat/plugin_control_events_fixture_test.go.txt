@@ -1,0 +1,738 @@
+// Copy to internal/app/zz_riir_plugin_control_events_fixture_test.go in a
+// scratch checkout of riir-go-baseline and run from internal/app with the
+// go.mod toolchain (portable code; GOTOOLCHAIN=go1.26.11):
+//
+//	RIIR_EVENTS_CASES=cases.json RIIR_EVENTS_RESULTS=results.jsonl go test -run '^TestRIIRPluginControlEventsFixtures$' .
+//
+// cases.json is crates/veer-app/tests/fixtures/plugin_control_events/cases.json;
+// the output is results.jsonl next to it, one line per case. The cases
+// cover group 3c-5: event topics, subscription normalization and
+// validation, topic matching, delivery authorization (custom, system and
+// net.* topics), the durable retry schedule, the context a stored durable
+// delivery gives a handler, the dead-letter public state, the host
+// methods (events.*, ebpf.ringSubscribe/ringStats/mapTransaction,
+// metrics.*, blob.* and operations.* gates, log.*) called the way a native
+// plugin calls them, operation JSON normalization and script view, secret
+// envelopes (encrypted with a fixed key and nonce, and Go's own random
+// envelopes the Rust side decrypts), structured log messages, the log
+// buffer and its persisted rows, the logs API over a database, metric
+// sequences, and ring batch payloads.
+
+package app
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	hv "github.com/Unicode01/veer/internal/hostvalue"
+	"github.com/Unicode01/veer/internal/store"
+)
+
+type riirEvCase struct {
+	Name  string          `json:"name"`
+	Kind  string          `json:"kind"`
+	Input json.RawMessage `json:"input"`
+}
+
+type riirEvResult struct {
+	Name   string          `json:"name"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+type riirEvPlugin struct {
+	ID                string                   `json:"id"`
+	Permissions       []string                 `json:"permissions"`
+	NetAccess         []PluginNetAccess        `json:"net_access"`
+	EventAccess       []PluginEventAccess      `json:"event_access"`
+	ResourceAccess    []PluginResourceAccess   `json:"resource_access"`
+	Dependencies      []string                 `json:"dependencies"`
+	Objects           []string                 `json:"objects"`
+	RingSubscriptions []PluginRingSubscription `json:"ring_subscriptions"`
+	Native            bool                     `json:"native"`
+}
+
+func (p riirEvPlugin) loaded() LoadedPlugin {
+	id := p.ID
+	if id == "" {
+		id = "probe"
+	}
+	control := &PluginControl{
+		Permissions: append([]string(nil), p.Permissions...), NetAccess: p.NetAccess,
+		EventAccess: p.EventAccess, ResourceAccess: p.ResourceAccess,
+	}
+	if p.Native {
+		control.Library = map[string]PluginNativeLibrary{"x86_64-linux-gnu": {Path: "lib/libprobe.so"}}
+	} else {
+		control.Main = "control.js"
+	}
+	plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: id, Name: "Probe", Version: "1.0.0", Control: control}}
+	for _, dependency := range p.Dependencies {
+		plugin.Dependencies = append(plugin.Dependencies, PluginDependency{ID: dependency})
+	}
+	for _, object := range p.Objects {
+		plugin.Objects = append(plugin.Objects, PluginObject{ID: object})
+	}
+	plugin.RingSubscriptions = p.RingSubscriptions
+	return plugin
+}
+
+type riirEvEvent struct {
+	Topic         string          `json:"topic"`
+	SourcePlugin  string          `json:"source_plugin"`
+	TargetPlugin  string          `json:"target_plugin"`
+	ResourceID    string          `json:"resource_id"`
+	SchemaVersion int             `json:"schema_version"`
+	Payload       json.RawMessage `json:"payload"`
+}
+
+func (e riirEvEvent) bus() pluginControlBusEvent {
+	return pluginControlBusEvent{
+		Topic: e.Topic, SourcePlugin: e.SourcePlugin, TargetPlugin: e.TargetPlugin,
+		ResourceID: e.ResourceID, SchemaVersion: e.SchemaVersion, Payload: e.Payload,
+	}
+}
+
+// The store rows as the cases write them (store types have no JSON tags).
+type riirEvDelivery struct {
+	ID                int64  `json:"id"`
+	DeliveryID        string `json:"delivery_id"`
+	PluginID          string `json:"plugin_id"`
+	SubscriptionID    string `json:"subscription_id"`
+	Topic             string `json:"topic"`
+	Sequence          uint64 `json:"sequence"`
+	PublishedAt       string `json:"published_at"`
+	SourcePlugin      string `json:"source_plugin"`
+	TargetPlugin      string `json:"target_plugin"`
+	ResourceID        string `json:"resource_id"`
+	SchemaVersion     int    `json:"schema_version"`
+	PayloadJSON       string `json:"payload_json"`
+	Attempts          int    `json:"attempts"`
+	MaxAttempts       int    `json:"max_attempts"`
+	NextAttemptUnixMS int64  `json:"next_attempt_unix_ms"`
+	Status            string `json:"status"`
+	LastError         string `json:"last_error"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+func (d riirEvDelivery) store() store.PluginEventDelivery {
+	return store.PluginEventDelivery{
+		ID: d.ID, DeliveryID: d.DeliveryID, PluginID: d.PluginID, SubscriptionID: d.SubscriptionID, Topic: d.Topic,
+		Sequence: d.Sequence, PublishedAt: d.PublishedAt, SourcePlugin: d.SourcePlugin, TargetPlugin: d.TargetPlugin,
+		ResourceID: d.ResourceID, SchemaVersion: d.SchemaVersion, PayloadJSON: d.PayloadJSON, Attempts: d.Attempts,
+		MaxAttempts: d.MaxAttempts, NextAttemptUnixMS: d.NextAttemptUnixMS, Status: d.Status, LastError: d.LastError,
+		CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+	}
+}
+
+type riirEvOperation struct {
+	ID                int64  `json:"id"`
+	OperationID       string `json:"operation_id"`
+	PluginID          string `json:"plugin_id"`
+	OperationKey      string `json:"operation_key"`
+	Kind              string `json:"kind"`
+	Status            string `json:"status"`
+	Phase             string `json:"phase"`
+	InputJSON         string `json:"input_json"`
+	StateJSON         string `json:"state_json"`
+	ResultJSON        string `json:"result_json"`
+	ErrorJSON         string `json:"error_json"`
+	Attempts          int    `json:"attempts"`
+	Revision          int64  `json:"revision"`
+	NextAttemptUnixMS int64  `json:"next_attempt_unix_ms"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+func (o riirEvOperation) store() store.PluginOperation {
+	return store.PluginOperation{
+		ID: o.ID, OperationID: o.OperationID, PluginID: o.PluginID, OperationKey: o.OperationKey, Kind: o.Kind,
+		Status: o.Status, Phase: o.Phase, InputJSON: o.InputJSON, StateJSON: o.StateJSON, ResultJSON: o.ResultJSON,
+		ErrorJSON: o.ErrorJSON, Attempts: o.Attempts, Revision: o.Revision, NextAttemptUnixMS: o.NextAttemptUnixMS,
+		CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt,
+	}
+}
+
+type riirEvLogRow struct {
+	PluginID   string `json:"plugin_id"`
+	Level      string `json:"level"`
+	Message    string `json:"message"`
+	FieldsJSON string `json:"fields_json"`
+	Event      string `json:"event"`
+	Worker     string `json:"worker"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// riirEvTransactionController records the request it is given.
+type riirEvTransactionController struct {
+	request *pluginEBPFMapTransactionRequest
+	err     error
+}
+
+func (c *riirEvTransactionController) TransactionPluginMaps(_ string, request pluginEBPFMapTransactionRequest) error {
+	copied := request
+	c.request = &copied
+	return c.err
+}
+
+func (c *riirEvTransactionController) GetPluginMapValue(string, string, string, []byte) ([]byte, error) {
+	return nil, fmt.Errorf("unused")
+}
+
+func (c *riirEvTransactionController) PutPluginMapValue(string, string, string, []byte, []byte) error {
+	return fmt.Errorf("unused")
+}
+
+func (c *riirEvTransactionController) DeletePluginMapValue(string, string, string, []byte) error {
+	return fmt.Errorf("unused")
+}
+
+func (c *riirEvTransactionController) ClearPluginMap(string, string, string) error {
+	return fmt.Errorf("unused")
+}
+
+func riirEvTransactionJSON(request *pluginEBPFMapTransactionRequest) any {
+	if request == nil {
+		return nil
+	}
+	mutation := func(m pluginEBPFMapMutation) map[string]any {
+		return map[string]any{"op": m.Operation, "object": m.ObjectID, "map": m.MapName, "key": hex.EncodeToString(m.Key), "value": hex.EncodeToString(m.Value)}
+	}
+	operations := make([]any, 0, len(request.Operations))
+	for _, m := range request.Operations {
+		operations = append(operations, mutation(m))
+	}
+	out := map[string]any{"operations": operations}
+	if request.Commit != nil {
+		out["commit"] = mutation(*request.Commit)
+	}
+	return out
+}
+
+// riirEvMask replaces wall-clock times with a marker.
+func riirEvMask(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			switch key {
+			case "created_at", "updated_at", "published_at", "read_at", "last_event_at", "last_read_at", "last_delivery_at":
+				if s, ok := item.(string); ok && s != "" {
+					out[key] = "<time>"
+					continue
+				}
+			}
+			out[key] = riirEvMask(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i := range typed {
+			out[i] = riirEvMask(typed[i])
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func riirEvMaskedJSON(value any) (json.RawMessage, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return nil, err
+	}
+	return json.Marshal(riirEvMask(decoded))
+}
+
+type riirEvHostInput struct {
+	Plugin      riirEvPlugin `json:"plugin"`
+	Method      string       `json:"method"`
+	Args        string       `json:"args"`
+	Phase       string       `json:"phase"`
+	Worker      bool         `json:"worker"`
+	Runtime     bool         `json:"runtime"`
+	Transaction string       `json:"transaction"`
+	Calls       []struct {
+		Method string `json:"method"`
+		Args   string `json:"args"`
+	} `json:"calls"`
+}
+
+func riirEvHost(in riirEvHostInput, runtime *pluginControlManager) (*pluginControlHost, *riirEvTransactionController) {
+	host := &pluginControlHost{vm: hv.New(), plugin: in.Plugin.loaded()}
+	if runtime != nil {
+		host.runtime = runtime
+	}
+	if err := host.install(); err != nil {
+		panic(err)
+	}
+	controller := &riirEvTransactionController{}
+	if in.Transaction == "fail" {
+		controller.err = fmt.Errorf("injected transaction failure")
+	}
+	if in.Transaction != "" {
+		host.mapController = controller
+	}
+	switch in.Phase {
+	case "registration":
+		host.registrationPhase = true
+	case "migration":
+		host.migrationPhase = true
+	case "dataplane_migration":
+		host.ebpfMigrationPhase = true
+	case "upgrade":
+		host.upgradePhase = true
+	}
+	host.workerVM = in.Worker
+	if in.Worker {
+		host.workerName = "bg"
+	}
+	return host, controller
+}
+
+func riirEvCall(host *pluginControlHost, method, args string) map[string]any {
+	out := map[string]any{}
+	decoded, err := decodePluginHostJSONValue(json.RawMessage(args))
+	var arguments []any
+	if err == nil {
+		var ok bool
+		arguments, ok = decoded.([]any)
+		if !ok && decoded != nil {
+			err = fmt.Errorf("arguments must be a JSON array")
+		}
+	}
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	value, undefined, err := host.callPluginHostMethod(method, arguments)
+	switch {
+	case err != nil:
+		out["error"] = err.Error()
+	case undefined:
+		out["undefined"] = true
+	default:
+		masked, maskErr := riirEvMaskedJSON(value)
+		if maskErr != nil {
+			out["error"] = "marshal result: " + maskErr.Error()
+		} else {
+			out["value"] = masked
+		}
+	}
+	return out
+}
+
+func riirEvRun(t *testing.T, c riirEvCase) (any, error) {
+	switch c.Kind {
+	case "topic":
+		var topic string
+		if err := json.Unmarshal(c.Input, &topic); err != nil {
+			return nil, err
+		}
+		normalized := normalizePluginEventTopic(topic)
+		source, sourceOK := pluginCustomEventSource(normalized)
+		return map[string]any{
+			"normalized": normalized, "valid": validPluginEventTopic(normalized), "source": source, "source_ok": sourceOK,
+			"net_admin": pluginEventTopicRequiresNetAdmin(normalized),
+			"system_exact":  validPluginSystemEventSubscriptionTopic(normalized, pluginEventMatchExact),
+			"system_prefix": validPluginSystemEventSubscriptionTopic(normalized, pluginEventMatchPrefix),
+		}, nil
+	case "host", "host_runtime":
+		var in riirEvHostInput
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		var runtime *pluginControlManager
+		if c.Kind == "host_runtime" {
+			runtime = &pluginControlManager{pluginMetrics: make(map[string]map[string]pluginMetricSeries)}
+		}
+		host, controller := riirEvHost(in, runtime)
+		calls := in.Calls
+		if in.Method != "" {
+			calls = append(calls, struct {
+				Method string `json:"method"`
+				Args   string `json:"args"`
+			}{in.Method, in.Args})
+		}
+		results := make([]any, 0, len(calls))
+		for _, call := range calls {
+			results = append(results, riirEvCall(host, call.Method, call.Args))
+		}
+		out := map[string]any{"calls": results, "surface": host.surface, "transaction": riirEvTransactionJSON(controller.request)}
+		if runtime != nil {
+			out["metrics"] = runtime.pluginMetricSnapshot(host.plugin.ID)
+		}
+		return riirEvMaskedJSON(out)
+	case "subscriptions":
+		var in struct {
+			Plugin        riirEvPlugin      `json:"plugin"`
+			Subscriptions []json.RawMessage `json:"subscriptions"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		plugin := in.Plugin.loaded()
+		for _, raw := range in.Subscriptions {
+			var spec PluginEventSubscription
+			if err := json.Unmarshal(raw, &spec); err != nil {
+				return nil, err
+			}
+			plugin.EventSubscriptions = append(plugin.EventSubscriptions, spec)
+		}
+		if err := validatePluginEventSubscriptions(&plugin); err != nil {
+			return nil, err
+		}
+		return plugin.EventSubscriptions, nil
+	case "ring_subscriptions":
+		var in struct {
+			Plugin riirEvPlugin `json:"plugin"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		plugin := in.Plugin.loaded()
+		if err := validatePluginRingSubscriptions(&plugin); err != nil {
+			return nil, err
+		}
+		return plugin.RingSubscriptions, nil
+	case "match":
+		var in struct {
+			Topic string `json:"topic"`
+			Match string `json:"match"`
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		return pluginEventSubscriptionMatches(PluginEventSubscription{Topic: in.Topic, Match: in.Match}, in.Event), nil
+	case "delivery":
+		var in struct {
+			Plugin riirEvPlugin `json:"plugin"`
+			Event  riirEvEvent  `json:"event"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		plugin := in.Plugin.loaded()
+		event := in.Event.bus()
+		return map[string]any{
+			"allowed": pluginEventDeliveryAllowed(plugin, event),
+			"net":     pluginEventNetAccessAllowed(plugin, event.Payload),
+			"rule":    pluginEventRuleAccessAllowed(plugin, event.Payload),
+		}, nil
+	case "payload":
+		var in struct {
+			Subscription PluginEventSubscription `json:"subscription"`
+			Event        riirEvEvent             `json:"event"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		if err := normalizePluginSchema(&in.Subscription.SchemaVersion, &in.Subscription.Schema, &in.Subscription.SchemaDigest); err != nil {
+			return nil, err
+		}
+		return nil, validatePluginEventPayload(in.Subscription, in.Event.bus())
+	case "retry_delay":
+		var in struct {
+			Base    int `json:"base"`
+			Attempt int `json:"attempt"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		return pluginDurableEventRetryDelay(in.Base, in.Attempt).Milliseconds(), nil
+	case "delivery_state":
+		var row riirEvDelivery
+		if err := json.Unmarshal(c.Input, &row); err != nil {
+			return nil, err
+		}
+		item := row.store()
+		return map[string]any{
+			"public":  pluginEventDeliveryPublicState(item),
+			"context": pluginControlBusEventContext(pluginControlBusEventFromStore(item), pluginControlRawJSON),
+		}, nil
+	case "operation_json":
+		var in struct {
+			Raw   string `json:"raw"`
+			Label string `json:"label"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		normalized, err := normalizePluginOperationJSON(json.RawMessage(in.Raw), in.Label)
+		if err != nil {
+			return nil, err
+		}
+		return string(normalized), nil
+	case "operation_script":
+		var row riirEvOperation
+		if err := json.Unmarshal(c.Input, &row); err != nil {
+			return nil, err
+		}
+		return (&pluginControlHost{}).pluginOperationForScript(row.store()), nil
+	case "secret":
+		var in struct {
+			Key       string `json:"key"`
+			Nonce     string `json:"nonce"`
+			Plugin    string `json:"plugin"`
+			Resource  string `json:"resource"`
+			Record    string `json:"record"`
+			Path      string `json:"path"`
+			Plaintext string `json:"plaintext"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		key, _ := hex.DecodeString(in.Key)
+		nonce, _ := hex.DecodeString(in.Nonce)
+		secrets := &pluginSecretStore{activeID: pluginSecretKeyID(key), keys: map[string][]byte{pluginSecretKeyID(key): key}}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aead, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		sealed := aead.Seal(nil, nonce, []byte(in.Plaintext), pluginSecretAAD(in.Plugin, in.Resource, in.Record, in.Path))
+		envelope, err := json.Marshal(pluginSecretEnvelopeObject{Secret: &pluginSecretEnvelope{
+			Version: pluginSecretEnvelopeVersion, KeyID: secrets.activeID,
+			Nonce: base64.StdEncoding.EncodeToString(nonce), Ciphertext: base64.StdEncoding.EncodeToString(sealed),
+		}})
+		if err != nil {
+			return nil, err
+		}
+		goEnvelope, err := secrets.encryptJSON(in.Plugin, in.Resource, in.Record, in.Path, []byte(in.Plaintext))
+		if err != nil {
+			return nil, err
+		}
+		plain, encrypted, err := secrets.decryptJSON(in.Plugin, in.Resource, in.Record, in.Path, envelope)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"envelope": string(envelope), "go_envelope": string(goEnvelope), "decrypted": string(plain), "encrypted": encrypted}, nil
+	case "secret_decrypt":
+		var in struct {
+			Key      string `json:"key"`
+			Plugin   string `json:"plugin"`
+			Resource string `json:"resource"`
+			Record   string `json:"record"`
+			Path     string `json:"path"`
+			Value    string `json:"value"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		key, _ := hex.DecodeString(in.Key)
+		secrets := &pluginSecretStore{activeID: pluginSecretKeyID(key), keys: map[string][]byte{pluginSecretKeyID(key): key}}
+		plain, encrypted, err := secrets.decryptJSON(in.Plugin, in.Resource, in.Record, in.Path, json.RawMessage(in.Value))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"plain": string(plain), "encrypted": encrypted}, nil
+	case "log_message":
+		host := &pluginControlHost{vm: hv.New(), plugin: LoadedPlugin{PluginManifest: PluginManifest{ID: "probe"}}}
+		decoded, err := decodePluginHostJSONValue(c.Input)
+		if err != nil {
+			return nil, err
+		}
+		items, _ := decoded.([]any)
+		call := hv.FunctionCall{}
+		for _, item := range items {
+			call.Arguments = append(call.Arguments, hv.ToValue(item))
+		}
+		message, fields := host.structuredPluginLogMessage(call)
+		return map[string]any{"message": message, "fields": fields}, nil
+	case "log_append":
+		var in struct {
+			Entries []PluginLogEntry `json:"entries"`
+			Level   string           `json:"level"`
+			Limit   int              `json:"limit"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		rt := &pluginControlManager{}
+		appended := make([]bool, 0, len(in.Entries))
+		for _, entry := range in.Entries {
+			appended = append(appended, rt.appendPluginLog(entry))
+		}
+		pluginID := ""
+		if len(in.Entries) > 0 {
+			pluginID = in.Entries[0].PluginID
+		}
+		logs, state := rt.pluginLogEntries(pluginID, in.Level, in.Limit)
+		rows := make([]string, 0, len(logs))
+		for _, entry := range logs {
+			fieldsJSON := "{}"
+			if len(entry.Fields) > 0 {
+				if raw, err := json.Marshal(entry.Fields); err == nil {
+					fieldsJSON = string(raw)
+				}
+			}
+			rows = append(rows, fieldsJSON)
+		}
+		return riirEvMaskedJSON(map[string]any{"appended": appended, "logs": logs, "state": state, "rows": rows})
+	case "logs_api":
+		var in struct {
+			Rows    []riirEvLogRow `json:"rows"`
+			Queries []struct {
+				Method string `json:"method"`
+				Query  string `json:"query"`
+				Path   string `json:"path"`
+			} `json:"queries"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		dir := t.TempDir()
+		pluginDir := filepath.Join(dir, "plugins", "api_logs")
+		if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+			return nil, err
+		}
+		manifest := `{"api_version":"v1","id":"api_logs","name":"API Logs","version":"1.0.0","kind":"control","control":{"main":"control.js"}}`
+		if err := os.WriteFile(filepath.Join(pluginDir, pluginManifestFile), []byte(manifest), 0o644); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "control.js"), []byte("exports.onReconcile = function () {};\n"), 0o644); err != nil {
+			return nil, err
+		}
+		cfg := pluginsEnabledTestConfig(&Config{PluginsDir: filepath.Join(dir, "plugins")})
+		var db *sql.DB
+		if in.Rows != nil {
+			db = openTestDB(t)
+			rows := make([]store.PluginLog, 0, len(in.Rows))
+			for _, row := range in.Rows {
+				rows = append(rows, store.PluginLog{PluginID: row.PluginID, Level: row.Level, Message: row.Message, FieldsJSON: row.FieldsJSON, Event: row.Event, Worker: row.Worker, CreatedAt: row.CreatedAt})
+			}
+			if err := store.AddPluginLogs(db, rows); err != nil {
+				return nil, err
+			}
+		}
+		responses := make([]any, 0, len(in.Queries))
+		for _, query := range in.Queries {
+			path := query.Path
+			if path == "" {
+				path = "api_logs/logs"
+			}
+			req := httptest.NewRequest(query.Method, "/api/plugins/"+path+"?"+query.Query, nil)
+			if _, err := url.ParseQuery(query.Query); err != nil {
+				return nil, err
+			}
+			rec := httptest.NewRecorder()
+			handlePluginLogsAPI(rec, req, cfg, db, nil, strings.Split(path, "/"))
+			responses = append(responses, map[string]any{"status": rec.Code, "content_type": rec.Header().Get("Content-Type"), "body": rec.Body.String()})
+		}
+		return responses, nil
+	case "ring_payload":
+		var in struct {
+			Spec    PluginRingSubscription `json:"spec"`
+			Records []struct {
+				Data      string `json:"data"`
+				Remaining int    `json:"remaining"`
+			} `json:"records"`
+			Bytes          int    `json:"bytes"`
+			DroppedRecords int    `json:"dropped_records"`
+			Remaining      int    `json:"remaining"`
+			LimitReached   bool   `json:"limit_reached"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			return nil, err
+		}
+		result := pluginEBPFRingReadResult{Bytes: in.Bytes, DroppedRecords: in.DroppedRecords, Remaining: in.Remaining, LimitReached: in.LimitReached}
+		for _, record := range in.Records {
+			raw, _ := hex.DecodeString(record.Data)
+			result.Records = append(result.Records, pluginEBPFRingRecord{RawSample: raw, Remaining: record.Remaining})
+		}
+		payload, err := pluginRingBatchPayload(in.Spec, result)
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &fields); err != nil {
+			return nil, err
+		}
+		if _, ok := fields["read_at"]; !ok {
+			return nil, fmt.Errorf("payload has no read_at")
+		}
+		delete(fields, "read_at")
+		stripped, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		return string(stripped), nil
+	}
+	return nil, fmt.Errorf("unknown case kind %q", c.Kind)
+}
+
+func TestRIIRPluginControlEventsFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_EVENTS_CASES")
+	resultsPath := os.Getenv("RIIR_EVENTS_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_EVENTS_CASES and RIIR_EVENTS_RESULTS are required")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirEvCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range cases {
+		result := riirEvResult{Name: c.Name}
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result.Error = fmt.Sprintf("panic: %v", recovered)
+				}
+			}()
+			value, err := riirEvRun(t, c)
+			if err != nil {
+				result.Error = err.Error()
+				return
+			}
+			if raw, ok := value.(json.RawMessage); ok {
+				result.Result = raw
+				return
+			}
+			raw, err := json.Marshal(value)
+			if err != nil {
+				result.Error = "marshal: " + err.Error()
+				return
+			}
+			result.Result = raw
+		}()
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = time.Second
+	_ = http.MethodGet
+}

@@ -1082,7 +1082,7 @@ fn control_log_methods_record_entries() {
         "exports.onAction = function () {\n  log.info('hello', 'world', {token: 'x', count: 2});\n  log.warn('careful');\n};\n",
     );
     js.apply().unwrap();
-    let entries = plugin_log_entries(&js.rt, "control_plugin", "", 10);
+    let (entries, _) = plugin_log_entries(&js.rt, "control_plugin", "", 10);
     let info = entries.iter().find(|entry| entry.level == "info").expect("info entry");
     assert_eq!(info.message, "hello world");
     assert_eq!(info.event, "action:apply");
