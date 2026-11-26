@@ -11,7 +11,6 @@ use crate::kernel_runtime_xdp_linux::new_xdp_kernel_rule_runtime;
 
 // TestActiveOwnerRulesMatchEgressNATRejectsConfigurationChanges.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): activeOwnerRulesMatchEgressNAT and buildEgressNATSyntheticRule (egress_nat.go)"]
 fn active_owner_rules_match_egress_nat_rejects_configuration_changes() {
     let item = EgressNAT { id: 10, protocol: "tcp+udp".into(), enabled: true, ..Default::default() };
     assert!(!active_owner_rules_match_egress_nat(&[], &item));

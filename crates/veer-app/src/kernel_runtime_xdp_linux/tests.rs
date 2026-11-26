@@ -58,7 +58,6 @@ fn map_mirrors_match_the_c_layouts() {
 
 // TestPrepareXDPKernelRulesDoesNotPreReject{FullNAT,EgressNATTCP,EgressNATFullCone,EgressNATICMP}.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
 fn prepare_xdp_kernel_rules_does_not_pre_reject() {
     let forward = Rule {
         id: 1,
@@ -451,7 +450,6 @@ fn prepared_xdp_kernel_rules_need_nat_map_for_every_nat_rule() {
 
 // TestBuildXDPKernelLocalMACMapIncludesWildcardTransparentRule.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
 fn build_xdp_kernel_local_mac_map_includes_wildcard_transparent_rule() {
     let ingress_mac = [0x02, 0, 0, 0, 0, 0x30];
     let prepared = vec![PreparedXDPKernelRule {
@@ -705,7 +703,6 @@ fn stable_xdp_rule_avoids_a_purge() {
 
 // kernel_port_validation_linux_test.go TestKernelPreparersRejectPortTruncation (the XDP half).
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
 fn xdp_preparer_rejects_port_truncation() {
     for (in_port, out_port) in [(0, 22), (22, 0), (65536, 22), (22, 65536), (-1, 22)] {
         let rule = Rule { id: 1, in_ip: "127.0.0.1".into(), out_ip: "127.0.0.1".into(), in_port, out_port, protocol: "tcp".into(), ..Default::default() };
@@ -1163,8 +1160,8 @@ fn root_resolve_xdp_bridge_target_through_the_fdb() {
 // MACs, a wildcard transparent forward with its local MAC guard, an egress
 // NAT takeover and an IPv6 forward.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub (then: needs root and a private network namespace, rename it root_*)"]
-fn prepare_xdp_kernel_rules_on_veth_pairs() {
+#[ignore = "needs root and a private network namespace"]
+fn root_prepare_xdp_kernel_rules_on_veth_pairs() {
     veth_pair("xpi0", "xpi1");
     veth_pair("xpr0", "xpr1");
     run(&["ip", "link", "set", "xpi0", "address", "02:00:00:00:40:01"]);

@@ -520,7 +520,6 @@ fn collect_prepared_kernel_rule_flow_purge_ids_ignores_traffic_stats_flag_change
 
 // TestPreparedKernelRulesNeedAttachmentResetForEgressNATChanges.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule (egress_nat.go) is a stub"]
 fn prepared_kernel_rules_need_attachment_reset_for_egress_nat_changes() {
     let main = PreparedKernelRule {
         rule: Rule { id: 61, protocol: "tcp".into(), ..Default::default() },

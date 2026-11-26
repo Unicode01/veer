@@ -136,23 +136,8 @@ pub fn format_kernel_local_net_key_v4(key: &KernelLocalNetKeyV4) -> String {
 }
 
 /// Items of other groups' files this module uses.
-#[allow(unused_variables)]
 pub mod pending {
-    use std::collections::BTreeMap;
-
-    use super::KernelLocalNetPrefix;
-    use crate::kernel_runtime_linux::KernelEgressNATLocalInventory;
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `kernelEgressNATLocalInventory.Addrs`
-    /// (`map[uint32]uint8`, host-order addresses) and `.Networks`
-    /// (`map[netip.Prefix]bool`); the placeholder has no fields yet. 3b-7
-    /// gives the type those fields (the networks keyed by
-    /// [`KernelLocalNetPrefix`]) and replaces this with them.
-    pub fn kernel_egress_nat_local_inventory_parts(
-        inv: &KernelEgressNATLocalInventory,
-    ) -> (BTreeMap<u32, u8>, BTreeMap<KernelLocalNetPrefix, bool>) {
-        todo!("RIIR-NEEDS(3b-7): KernelEgressNATLocalInventory addrs/networks")
-    }
+    pub use crate::egress_nat::kernel_egress_nat_local_inventory_parts;
 }
 
 #[cfg(test)]

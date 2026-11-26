@@ -142,7 +142,6 @@ fn wait_until(deadline: Instant, what: &str, mut done: impl FnMut() -> bool) {
 
 // TestKernelNetlinkMonitorResubscribesAnEndedSubscription.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): request_managed_network_runtime_reload_with_source is a stub"]
 fn kernel_netlink_monitor_resubscribes_an_ended_subscription() {
     let (first_tx, first) = mpsc::channel(1);
     let (_second_tx, second) = mpsc::channel(1);

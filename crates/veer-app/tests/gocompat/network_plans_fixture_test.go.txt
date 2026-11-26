@@ -1,0 +1,579 @@
+// Copy to internal/app/zz_riir_network_plans_fixture_test.go in a scratch
+// checkout of riir-go-baseline and run (any OS; nothing here touches the
+// host: the interface inventories are made up, and the planner's host
+// addresses do not matter for egress NAT rules):
+//   RIIR_NETWORK_PLANS_RESULTS=results.jsonl go test -run '^TestRIIRNetworkPlansFixtures$' ./internal/app
+// The output is crates/veer-app/tests/fixtures/network_plans/results.jsonl.
+// The cases come from the LCG below, which the Rust side
+// (crates/veer-app/tests/network_plans_fixtures.rs) runs the same way.
+// Every slice in the output is non-nil and every map has string keys, so
+// the lines do not depend on Go's nil/empty distinction.
+
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"testing"
+	"time"
+)
+
+type riir3b7LCG struct{ state uint64 }
+
+func (g *riir3b7LCG) next() uint64 {
+	g.state = g.state*6364136223846793005 + 1442695040888963407
+	return g.state >> 11
+}
+
+func (g *riir3b7LCG) pick(n int) int { return int(g.next() % uint64(n)) }
+
+func (g *riir3b7LCG) one(values []string) string { return values[g.pick(len(values))] }
+
+// some picks each value with probability 1/3, in list order.
+func (g *riir3b7LCG) some(values []string) []string {
+	out := []string{}
+	for _, v := range values {
+		if g.pick(3) == 0 {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+var (
+	r7Protocols     = []string{"tcp", "udp", "icmp", " TCP+udp ", "tcp, icmp", "udp|tcp", "tcp+sctp", "", "+", "icmp/udp", "udp tcp\ticmp", "tcp+udp+icmp", "gre"}
+	r7NATTypes      = []string{"", "symmetric", "full_cone", "FULL_CONE", " Symmetric ", "port_restricted"}
+	r7RedirectModes = []string{"", "auto", "vtap", "raw_l2", "prepared_l2", " VTAP ", "other"}
+	r7Names         = []string{"vmbr0", "vmbr1", "tap100i0", "tap101i0", "fwpr100p0", "fwln100i0", "veth100i0", "veth200i0", "eno1", "eth0", "wg0", "lo", "veervpn1", " tap102i0 ", "tap7"}
+	r7Kinds         = []string{"bridge", "device", "tuntap", "veth", "wireguard", "dummy", "", "Bridge", "DEVICE"}
+	r7Parents       = []string{"", "", "vmbr0", "vmbr1", " vmbr0 ", "eno1"}
+	r7Addrs         = []string{"192.0.2.1", "10.0.0.1", "127.0.0.1", "::1", "2001:db8::1", "bad", "0.0.0.0", "198.51.100.10", " 10.0.0.1 ", "::ffff:192.0.2.9"}
+	r7Networks      = []string{"10.0.0.0/24", "10.0.0.1/24", "192.168.0.0/16", "10.0.0.5/32", "127.0.0.0/8", "2001:db8::/64", "bad", "10.20.0.0/24", "10.0.0.0/8", " 192.0.2.0/24 "}
+	r7Sources       = []string{"", "198.51.100.10"}
+
+	r7V6Parents    = []string{"2001:db8::/48", "2001:db8:1::/64", "2001:db8::/64", "fd00::/48", "bad", "2001:db8::1/48", "", " 2001:db8::/48 ", "10.0.0.0/8", "2001:db8::/127"}
+	r7V6Assigned   = []string{"2001:db8::10/128", "2001:db8:0:1::/64", "2001:db8:1::5/128", "2001:db8::/48", "", "bad", "fd00::1/128", "2001:db8:0:1::/56", "2001:db9::10/128", " 2001:DB8::20/128 "}
+	r7V6Addresses  = []string{"", "2001:db8::10", "2001:db8::10/128", "::1", "10.0.0.1", "2001:db8:0:2::", "fd00::5", "::"}
+	r7V6PrefixLens = []int{0, 64, 128, 129, -1, 48}
+	r7V6Ifaces     = []string{"vmbr0", "eno1", "", " eno1 ", "tap100i0", "tap101i0", "missing"}
+	r7V6HostCIDRs  = []string{"2001:db8::/48", "2001:db9::/48", "fd00::/48", "fd01::/48", "2001:db8:1::/64", "2001:db8::/64", "192.0.2.0/24"}
+	r7V6HostIPs    = []string{"2001:db8::1", "2001:db8::10", "fd00::1", "192.0.2.1"}
+	r7V6Modes      = []string{"", "single_128", "prefix_64", "prefix", "SINGLE", "bogus"}
+	r7BridgeModes  = []string{"", "create", "existing", "EXISTING", "weird"}
+	r7IPv4CIDRs    = []string{"192.0.2.1/24", "10.0.0.1/24", "bad", "", "192.0.2.0/24"}
+	r7DNS          = []string{"", "1.1.1.1", "1.1.1.1, 8.8.8.8", "2001:db8::53"}
+	r7MNChildren   = []string{"tap100i0", "fwpr100p0", "fwln100i0", "veth100i0", "tap101i0", "veth200i0", "eth0", "eno1", "fwpr101p1", "tap101i1"}
+	r7MNChildKinds = []string{"tuntap", "veth", "device", "bridge", ""}
+)
+
+type r7Runtime struct{ available bool }
+
+func (rt r7Runtime) Available() (bool, string) {
+	if rt.available {
+		return true, ""
+	}
+	return false, "kernel dataplane is unavailable for the fixture"
+}
+
+func (rt r7Runtime) SupportsRule(rule Rule) (bool, string) {
+	if rule.OutInterface == "wg0" {
+		return false, "selected exit is unavailable"
+	}
+	return true, ""
+}
+func (rt r7Runtime) Reconcile(rules []Rule) (map[int64]kernelRuleApplyResult, error) {
+	return map[int64]kernelRuleApplyResult{}, nil
+}
+func (rt r7Runtime) SnapshotStats() (kernelRuleStatsSnapshot, error) {
+	return emptyKernelRuleStatsSnapshot(), nil
+}
+func (rt r7Runtime) Maintain() error                     { return nil }
+func (rt r7Runtime) SnapshotAssignments() map[int64]string { return map[int64]string{} }
+func (rt r7Runtime) Close() error                        { return nil }
+
+func r7Strs(items []string) []string { return append([]string{}, items...) }
+
+func r7Errs(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// r7TopologyInfos is a plausible host: two bridges with guest ports and an
+// uplink device, a VPN exit and loopback.
+func r7TopologyInfos(g *riir3b7LCG) []InterfaceInfo {
+	out := []InterfaceInfo{
+		{Name: "vmbr0", Kind: "bridge", Addrs: g.some(r7Addrs), IPv4Networks: g.some(r7Networks)},
+		{Name: "vmbr1", Kind: "bridge", Addrs: g.some(r7Addrs), IPv4Networks: g.some(r7Networks)},
+		{Name: "lo", Kind: "device", Addrs: []string{"127.0.0.1"}, IPv4Networks: []string{"127.0.0.0/8"}},
+	}
+	for _, name := range g.some([]string{"tap100i0", "tap101i0", "fwpr100p0", "fwln100i0", "veth100i0", "eth0"}) {
+		out = append(out, InterfaceInfo{Name: name, Kind: g.one([]string{"tuntap", "veth", "device", "tuntap"}), Parent: g.one([]string{"vmbr0", "vmbr1", "vmbr0", ""})})
+	}
+	out = append(out, InterfaceInfo{Name: "eno1", Kind: "device", Parent: g.one([]string{"", "vmbr0"}), Addrs: g.some(r7Addrs), IPv4Networks: g.some(r7Networks)})
+	if g.pick(2) == 0 {
+		out = append(out, InterfaceInfo{Name: "wg0", Kind: "wireguard", Addrs: []string{"10.77.0.1"}, IPv4Networks: []string{"10.77.0.0/24"}})
+	}
+	return out
+}
+
+func r7Infos(g *riir3b7LCG) []InterfaceInfo {
+	if g.pick(8) != 0 {
+		return r7TopologyInfos(g)
+	}
+	n := g.pick(7) + 1
+	out := make([]InterfaceInfo, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, InterfaceInfo{
+			Name:         g.one(r7Names),
+			Kind:         g.one(r7Kinds),
+			Parent:       g.one(r7Parents),
+			Addrs:        g.some(r7Addrs),
+			IPv4Networks: g.some(r7Networks),
+		})
+	}
+	return out
+}
+
+func r7InfoOut(info InterfaceInfo) map[string]any {
+	return map[string]any{"name": info.Name, "kind": info.Kind, "parent": info.Parent}
+}
+
+func r7EgressNAT(g *riir3b7LCG) EgressNAT {
+	if g.pick(5) != 0 {
+		// A NAT of the topology: a bridge (or a port of one) out of the
+		// uplink or the VPN exit, maybe one child selected.
+		item := EgressNAT{
+			ID:              int64(g.pick(5) + 1),
+			ParentInterface: g.one([]string{"vmbr0", "vmbr1", "vmbr0", "tap100i0", " vmbr0 "}),
+			OutInterface:    g.one([]string{"eno1", "wg0", "eno1"}),
+			OutSourceIP:     g.one(r7Sources),
+			Protocol:        g.one([]string{"tcp+udp+icmp", "tcp", "udp", "", "icmp", "tcp+icmp"}),
+			NATType:         g.one(r7NATTypes),
+			RedirectMode:    g.one(r7RedirectModes),
+			Enabled:         g.pick(5) != 0,
+		}
+		if g.pick(3) == 0 {
+			item.ChildInterface = g.one([]string{"tap100i0", "tap101i0", "fwln100i0", "eth0", "missing0"})
+		}
+		return item
+	}
+	item := EgressNAT{
+		ID:              int64(g.pick(5) + 1),
+		ParentInterface: g.one(r7Names),
+		OutInterface:    g.one(r7Names),
+		OutSourceIP:     g.one(r7Sources),
+		Protocol:        g.one(r7Protocols),
+		NATType:         g.one(r7NATTypes),
+		RedirectMode:    g.one(r7RedirectModes),
+		Enabled:         g.pick(4) != 0,
+	}
+	if g.pick(2) == 0 {
+		item.ChildInterface = g.one(r7Names)
+	}
+	return item
+}
+
+func r7NATOut(item EgressNAT) map[string]any {
+	overrides := map[string]any{}
+	for name, mask := range item.subsetOverrides {
+		overrides[name] = mask
+	}
+	return map[string]any{
+		"id": item.ID, "parent": item.ParentInterface, "child": item.ChildInterface, "out": item.OutInterface,
+		"source": item.OutSourceIP, "protocol": item.Protocol, "nat_type": item.NATType, "redirect": item.RedirectMode,
+		"enabled": item.Enabled, "overrides": overrides,
+	}
+}
+
+func r7PlanOut(plan ruleDataplanePlan) map[string]any {
+	return map[string]any{
+		"preferred": plan.PreferredEngine, "effective": plan.EffectiveEngine, "eligible": plan.KernelEligible,
+		"kernel_reason": plan.KernelReason, "fallback": plan.FallbackReason,
+		"transient": []string{plan.TransientFallback.ReasonClass, plan.TransientFallback.OutInterface, plan.TransientFallback.BackendIP, plan.TransientFallback.BackendMAC},
+		"refresh":   []string{plan.AddrRefresh.OutInterface, plan.AddrRefresh.Family},
+	}
+}
+
+func r7RuleOut(rule Rule) map[string]any {
+	return map[string]any{
+		"id": rule.ID, "in": rule.InInterface, "in_ip": rule.InIP, "out": rule.OutInterface, "out_ip": rule.OutIP,
+		"source": rule.OutSourceIP, "protocol": rule.Protocol, "enabled": rule.Enabled, "engine": rule.EnginePreference,
+		"mode": rule.kernelMode, "nat_type": rule.kernelNATType, "redirect": rule.kernelRedirectMode,
+		"unavailable": rule.kernelUnavailable, "log_kind": rule.kernelLogKind, "log_owner": rule.kernelLogOwnerID,
+	}
+}
+
+func r7ProtocolCase(g *riir3b7LCG) map[string]any {
+	protocol := g.one(r7Protocols)
+	if g.pick(3) == 0 {
+		protocol = g.one(r7Protocols) + g.one([]string{"+", ",", " ", "/"}) + g.one(r7Protocols)
+	}
+	natType := g.one(r7NATTypes)
+	mode := g.one(r7RedirectModes)
+	return map[string]any{
+		"kind": "protocol", "protocol": protocol, "mask": protocolMaskFromString(protocol),
+		"names": r7Strs(protocolNamesFromMask(protocolMaskFromString(protocol))), "normalized": normalizeEgressNATProtocol(protocol),
+		"valid": isValidEgressNATProtocol(protocol), "nat_type": natType, "nat_type_normalized": normalizeEgressNATType(natType),
+		"nat_type_valid": isValidEgressNATType(natType), "mode": mode, "mode_normalized": normalizeEgressNATRedirectMode(mode),
+		"mode_valid": isValidEgressNATRedirectMode(mode),
+	}
+}
+
+func r7EgressCase(g *riir3b7LCG) map[string]any {
+	infos := r7Infos(g)
+	n := g.pick(4) + 1
+	items := make([]EgressNAT, 0, n)
+	for i := 0; i < n; i++ {
+		items = append(items, r7EgressNAT(g))
+	}
+	snapshot := newEgressNATInterfaceSnapshot(infos, nil)
+	failed := g.pick(8) == 0
+	if failed {
+		snapshot = newEgressNATInterfaceSnapshot(nil, fmt.Errorf("netlink dump interrupted"))
+	}
+	limit := []int{0, 2, 5}[g.pick(3)]
+	reserved := []int{0, 1, 3}[g.pick(3)]
+	nextID := int64([]int{1, 0, 4294967295}[g.pick(3)])
+	planner := newRuleDataplanePlanner(r7Runtime{available: g.pick(5) != 0}, ruleEngineKernel)
+
+	compiled := compileEgressNATSubsets(items, snapshot)
+	compiledOut := []any{}
+	for _, item := range compiled {
+		compiledOut = append(compiledOut, r7NATOut(item))
+	}
+	targets := []any{}
+	for _, item := range items {
+		resolved, err := resolveEgressNATTargetInterfaces(item, infos)
+		names := []string{}
+		for _, info := range resolved {
+			names = append(names, info.Name)
+		}
+		scope := normalizeEgressNATScope(item, buildInterfaceInfoMap(infos))
+		targets = append(targets, map[string]any{"names": names, "err": r7Errs(err), "parent": scope.ParentInterface, "child": scope.ChildInterface})
+	}
+	parents := []string{}
+	for name := range collectDynamicEgressNATParentsWithSnapshot(items, snapshot) {
+		parents = append(parents, name)
+	}
+	sort.Strings(parents)
+	candidates, plans := buildEgressNATKernelCandidatesWithSnapshot(items, planner, limit, reserved, &nextID, snapshot)
+	candidatesOut := []any{}
+	for _, candidate := range candidates {
+		candidatesOut = append(candidatesOut, map[string]any{"owner": []any{candidate.owner.kind, candidate.owner.id}, "rule": r7RuleOut(candidate.rule)})
+	}
+	plansOut := map[string]any{}
+	for id, plan := range plans {
+		plansOut[fmt.Sprint(id)] = r7PlanOut(plan)
+	}
+	matches := []bool{}
+	for _, item := range compiled {
+		rules := []Rule{}
+		for _, candidate := range candidates {
+			if candidate.owner.id == item.ID {
+				rules = append(rules, candidate.rule)
+			}
+		}
+		matches = append(matches, activeOwnerRulesMatchEgressNAT(rules, item))
+	}
+	rules := []Rule{}
+	for _, candidate := range candidates {
+		rules = append(rules, candidate.rule)
+	}
+	if g.pick(2) == 0 {
+		rules = append(rules, Rule{ID: 99, OutInterface: g.one(r7Names), kernelMode: kernelModeEgressNAT})
+	}
+	inv, invErr := buildKernelEgressNATLocalInventoryWithSnapshot(rules, snapshot)
+	addrs := []string{}
+	for value := range inv.Addrs {
+		addrs = append(addrs, fmt.Sprint(value))
+	}
+	sort.Strings(addrs)
+	networks := map[string]any{}
+	for prefix, routed := range inv.Networks {
+		networks[prefix.String()] = routed
+	}
+	infosOut := []any{}
+	for _, info := range infos {
+		infosOut = append(infosOut, r7InfoOut(info))
+	}
+	itemsOut := []any{}
+	for _, item := range items {
+		itemsOut = append(itemsOut, r7NATOut(item))
+	}
+	return map[string]any{
+		"kind": "egress", "infos": infosOut, "items": itemsOut, "failed": failed, "limit": limit, "reserved": reserved,
+		"compiled": compiledOut, "targets": targets, "dynamic_parents": parents, "candidates": candidatesOut, "plans": plansOut,
+		"next_id": nextID, "matches": matches, "bypass": r7Strs(listEgressNATBypassIPv4s(infos)),
+		"local_addrs": addrs, "local_networks": networks, "local_err": r7Errs(invErr), "local_empty": inv.empty(),
+	}
+}
+
+func r7Assignment(g *riir3b7LCG) IPv6Assignment {
+	if g.pick(3) != 0 {
+		// A coherent assignment under the parent's stored prefix, which the
+		// host may have rotated.
+		parent := g.one([]string{"2001:db8::/48", "fd00::/48", "2001:db8:1::/64"})
+		assigned := map[string][]string{
+			"2001:db8::/48":   {"2001:db8::10/128", "2001:db8:0:1::/64", "2001:db8:0:100::/56", "2001:db8::ffff/128"},
+			"fd00::/48":       {"fd00::1/128", "fd00:0:0:7::/64"},
+			"2001:db8:1::/64": {"2001:db8:1::5/128", "2001:db8:1::/64", "2001:db8:1::40/122"},
+		}[parent]
+		item := IPv6Assignment{
+			ID:              int64(g.pick(4) + 1),
+			ParentInterface: g.one([]string{"eno1", "vmbr0"}),
+			TargetInterface: g.one([]string{"tap100i0", "tap101i0"}),
+			ParentPrefix:    parent,
+			AssignedPrefix:  g.one(assigned),
+			Enabled:         g.pick(5) != 0,
+		}
+		if g.pick(4) == 0 {
+			item.Address = item.AssignedPrefix[:len(item.AssignedPrefix)-4]
+			item.AssignedPrefix = ""
+		}
+		return item
+	}
+	item := IPv6Assignment{
+		ID:              int64(g.pick(4)),
+		ParentInterface: g.one(r7V6Ifaces),
+		TargetInterface: g.one(r7V6Ifaces),
+		ParentPrefix:    g.one(r7V6Parents),
+		Remark:          g.one([]string{"", " lab "}),
+		Enabled:         g.pick(4) != 0,
+		upstreamRouted:  g.pick(6) == 0,
+	}
+	if g.pick(3) != 0 {
+		item.AssignedPrefix = g.one(r7V6Assigned)
+	}
+	if g.pick(2) == 0 {
+		item.Address = g.one(r7V6Addresses)
+		item.PrefixLen = r7V6PrefixLens[g.pick(len(r7V6PrefixLens))]
+	}
+	if g.pick(4) == 0 {
+		item.gatewayCIDR = " 2001:db8::1/48 "
+		item.rejectPrefix = "2001:db8::/48"
+		item.dnsServers = []string{"2001:db8::53"}
+		item.prefixPreferredUntil = time.Unix(1700000000+int64(g.pick(1000)), 0)
+	}
+	return item
+}
+
+func r7AssignmentOut(item IPv6Assignment) map[string]any {
+	return map[string]any{
+		"id": item.ID, "parent": item.ParentInterface, "target": item.TargetInterface, "parent_prefix": item.ParentPrefix,
+		"assigned": item.AssignedPrefix, "address": item.Address, "prefix_len": item.PrefixLen, "remark": item.Remark, "enabled": item.Enabled,
+	}
+}
+
+func r7HostIfaces(g *riir3b7LCG) []HostNetworkInterface {
+	out := []HostNetworkInterface{}
+	for _, name := range []string{"vmbr0", "eno1", "tap100i0"} {
+		if g.pick(4) == 0 {
+			continue
+		}
+		iface := HostNetworkInterface{Name: name}
+		for _, cidr := range g.some(r7V6HostCIDRs) {
+			family := ipFamilyIPv6
+			if cidr == "192.0.2.0/24" {
+				family = ipFamilyIPv4
+			}
+			iface.Addresses = append(iface.Addresses, HostInterfaceAddress{Family: family, CIDR: cidr, IP: g.one(r7V6HostIPs)})
+		}
+		out = append(out, iface)
+	}
+	return out
+}
+
+func r7IPv6Case(g *riir3b7LCG) map[string]any {
+	item := r7Assignment(g)
+	hostIfaces := r7HostIfaces(g)
+	ifaceByName := buildHostNetworkInterfaceMap(hostIfaces)
+	existing := []IPv6Assignment{}
+	for i := g.pick(3); i > 0; i-- {
+		existing = append(existing, r7Assignment(g))
+	}
+
+	hydrated := item
+	hydrateIPv6AssignmentCompatibilityFields(&hydrated)
+	normalized, prefix, field, err := normalizeIPv6AssignmentRequestedPrefix(item)
+	intent := classifyIPv6AssignmentIntent(prefix)
+	validated, issues := normalizeAndValidateIPv6Assignment(item, "update", g.pick(2) == 0, ifaceByName, hostIfaces, existing)
+	issuesOut := []any{}
+	for _, issue := range issues {
+		issuesOut = append(issuesOut, []any{issue.Scope, issue.Index, issue.ID, issue.Field, issue.Message})
+	}
+	resolved, changed, resolveErr := resolveIPv6AssignmentForCurrentHost(item, ifaceByName)
+	resolvedAll, warnings := resolveIPv6AssignmentsForCurrentHost(append([]IPv6Assignment{item}, existing...), ifaceByName)
+	resolvedAllOut := []any{}
+	for _, current := range resolvedAll {
+		resolvedAllOut = append(resolvedAllOut, r7AssignmentOut(current))
+	}
+	plan, planErr := buildIPv6AssignmentRuntimePlan(item)
+	planOut := map[string]any{
+		"id": plan.ID, "parent": plan.ParentInterface, "target": plan.TargetInterface, "parent_prefix": plan.ParentPrefix,
+		"assigned": plan.AssignedPrefix, "proxy": plan.ProxyAddress, "intent": []any{plan.Intent.kind, plan.Intent.addressing, plan.Intent.prefixLen},
+		"forwarding": plan.NeedsForwarding, "proxy_ndp": plan.NeedsProxyNDP, "ra": plan.NeedsRADvertise, "gateway": plan.GatewayCIDR,
+		"reject": plan.RejectPrefix, "dns": r7Strs(plan.DNSServers), "preferred_ms": unixMilliOrZero(plan.PrefixPreferredUntil),
+	}
+	selected := ""
+	selectErr := ""
+	if parent := ifaceByName[item.ParentInterface]; parent.Name != "" {
+		if _, stored, err := normalizeIPv6Prefix(item.ParentPrefix); err == nil {
+			text, _, err := selectCurrentIPv6ParentPrefix(parent, stored)
+			selected, selectErr = text, r7Errs(err)
+		}
+	}
+	return map[string]any{
+		"kind": "ipv6", "item": r7AssignmentOut(item), "hydrated": r7AssignmentOut(hydrated),
+		"requested": []any{normalized, field, r7Errs(err)}, "route_key": ipv6AssignmentRouteKey(prefix),
+		"intent": []any{intent.kind, intent.addressing, intent.prefixLen},
+		"validated": r7AssignmentOut(validated), "issues": issuesOut,
+		"resolved": r7AssignmentOut(resolved), "changed": changed, "resolve_err": r7Errs(resolveErr),
+		"resolved_all": resolvedAllOut, "warnings": r7Strs(warnings), "plan": planOut, "plan_err": r7Errs(planErr),
+		"selected": selected, "select_err": selectErr, "in_use": r7Strs(r7Keys(ipv6AssignmentRoutePrefixesInUse(append([]IPv6Assignment{item}, existing...)))),
+	}
+}
+
+func r7Keys(m map[string]struct{}) []string {
+	out := []string{}
+	for key := range m {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func r7ManagedInfos(g *riir3b7LCG) []InterfaceInfo {
+	out := []InterfaceInfo{{Name: "vmbr0", Kind: "bridge"}, {Name: "vmbr1", Kind: "bridge"}}
+	for _, name := range g.some(r7MNChildren) {
+		out = append(out, InterfaceInfo{Name: name, Kind: g.one(r7MNChildKinds), Parent: g.one([]string{"vmbr0", "vmbr1", "", "vmbr0"}), Addrs: g.some([]string{"192.0.2.1", "10.0.0.1"})})
+	}
+	for _, name := range g.some([]string{"tap100i0", "veth100i0", "tap101i1"}) {
+		out = append(out, InterfaceInfo{Name: name, Kind: g.one(r7MNChildKinds)})
+	}
+	return out
+}
+
+func r7ManagedNetwork(g *riir3b7LCG) ManagedNetwork {
+	return ManagedNetwork{
+		ID:                  int64(g.pick(4) + 1),
+		Name:                g.one([]string{"lab", "", " prod "}),
+		BridgeMode:          g.one(r7BridgeModes),
+		Bridge:              g.one([]string{"vmbr0", "vmbr1", "", " vmbr0 "}),
+		BridgeMTU:           []int{0, 1500}[g.pick(2)],
+		BridgeVLANAware:     g.pick(3) == 0,
+		UplinkInterface:     g.one([]string{"eno1", "", "eth0", "tap100i0"}),
+		IPv4Enabled:         g.pick(2) == 0,
+		IPv4CIDR:            g.one(r7IPv4CIDRs),
+		IPv4PoolStart:       g.one([]string{"", "192.0.2.10"}),
+		IPv4PoolEnd:         g.one([]string{"", "192.0.2.20"}),
+		IPv4DNSServers:      g.one(r7DNS),
+		IPv6Enabled:         g.pick(3) != 0,
+		IPv6ParentInterface: g.one([]string{"eno1", "eno1", "", "vmbr0"}),
+		IPv6ParentPrefix:    g.one(append([]string{"2001:db8::/48", "2001:db8:1::/64", "fd00::/48", "2001:db8::/56"}, r7V6Parents...)),
+		IPv6AssignmentMode:  g.one(r7V6Modes),
+		AutoEgressNAT:       g.pick(2) == 0,
+		Enabled:             g.pick(5) != 0,
+		skipIPv4AddressManagement: g.pick(4) == 0,
+	}
+}
+
+func r7ManagedCase(g *riir3b7LCG) map[string]any {
+	infos := r7ManagedInfos(g)
+	networks := []ManagedNetwork{}
+	for i := g.pick(3) + 1; i > 0; i-- {
+		networks = append(networks, r7ManagedNetwork(g))
+	}
+	explicitIPv6 := []IPv6Assignment{}
+	for i := g.pick(3); i > 0; i-- {
+		item := IPv6Assignment{ID: int64(g.pick(5) + 1), ParentInterface: "eno1", TargetInterface: g.one(r7MNChildren), ParentPrefix: "2001:db8::/48", Enabled: g.pick(4) != 0}
+		item.AssignedPrefix = g.one([]string{"2001:db8::10/128", "2001:db8:0:5::/64", "", "bad"})
+		explicitIPv6 = append(explicitIPv6, item)
+	}
+	explicitNATs := []EgressNAT{}
+	for i := g.pick(3); i > 0; i-- {
+		explicitNATs = append(explicitNATs, EgressNAT{
+			ID: int64(g.pick(5) + 1), ParentInterface: g.one([]string{"vmbr0", "vmbr1", "tap100i0"}), ChildInterface: g.one([]string{"", "tap100i0", "eth0"}),
+			OutInterface: "eno1", Protocol: g.one(r7Protocols), Enabled: g.pick(4) != 0,
+		})
+	}
+	reservations := []ManagedNetworkReservation{}
+	for i := g.pick(3); i > 0; i-- {
+		reservations = append(reservations, ManagedNetworkReservation{ID: int64(i), ManagedNetworkID: int64(g.pick(4)), MACAddress: g.one([]string{"02:00:00:00:00:01", " 02:00:00:00:00:02 "}), IPv4Address: g.one([]string{"192.0.2.15", "192.0.2.99", ""})})
+	}
+
+	compiled := compileManagedNetworkRuntime(networks, explicitIPv6, explicitNATs, infos)
+	ipv6Out := []any{}
+	for _, item := range compiled.IPv6Assignments {
+		ipv6Out = append(ipv6Out, r7AssignmentOut(item))
+	}
+	natsOut := []any{}
+	for _, item := range compiled.EgressNATs {
+		natsOut = append(natsOut, r7NATOut(item))
+	}
+	previews := map[string]any{}
+	for id, preview := range compiled.Previews {
+		ids := []any{}
+		for _, generated := range preview.GeneratedIPv6AssignmentIDs {
+			ids = append(ids, generated)
+		}
+		previews[fmt.Sprint(id)] = map[string]any{
+			"children": r7Strs(preview.ChildInterfaces), "count": preview.GeneratedIPv6AssignmentCount, "ids": ids,
+			"egress_nat": preview.GeneratedEgressNAT, "warnings": r7Strs(preview.Warnings),
+		}
+	}
+	scopes := []any{}
+	for _, scope := range managedNetworkIPv6RouteSweepScopes(networks) {
+		scopes = append(scopes, []any{scope.Bridge, scope.ParentPrefix.String(), scope.PrefixLen})
+	}
+	effectiveIPv6 := append(append([]IPv6Assignment(nil), explicitIPv6...), compiled.IPv6Assignments...)
+	effectiveNATs := append(append([]EgressNAT(nil), explicitNATs...), compiled.EgressNATs...)
+	networksOut := []any{}
+	for _, network := range networks {
+		networksOut = append(networksOut, map[string]any{"id": network.ID, "bridge": network.Bridge, "mode": network.IPv6AssignmentMode})
+	}
+	return map[string]any{
+		"kind": "managed", "networks": networksOut,
+		"ipv6": ipv6Out, "egress_nats": natsOut, "redistribute": r7Strs(r7Keys(compiled.RedistributeIfaces)), "previews": previews,
+		"warnings": r7Strs(compiled.Warnings), "scopes": scopes,
+		"fingerprint": buildManagedNetworkRuntimeReloadFingerprint(networks, reservations, effectiveIPv6, effectiveNATs, infos),
+		"summary":     summarizeManagedNetworkRuntimeReload(networks, reservations, effectiveIPv6, compiled.EgressNATs),
+		"touched":     r7Strs(collectManagedNetworkRuntimeTouchedInterfaces(networks, effectiveIPv6, compiled)),
+		"synthetic":   []any{managedNetworkSyntheticID("ipv6", networks[0].ID, "tap100i0"), managedNetworkSyntheticID("egress_nat", networks[0].ID, " vmbr0 "), managedNetworkHash(networks[0].ID, "tap100i0")},
+	}
+}
+
+func TestRIIRNetworkPlansFixtures(t *testing.T) {
+	path := os.Getenv("RIIR_NETWORK_PLANS_RESULTS")
+	if path == "" {
+		t.Skip("RIIR_NETWORK_PLANS_RESULTS is not set")
+	}
+	g := &riir3b7LCG{state: 20261126}
+	out := []byte{}
+	for i := 0; i < 1200; i++ {
+		var line map[string]any
+		switch i % 4 {
+		case 0:
+			line = r7ProtocolCase(g)
+		case 1:
+			line = r7EgressCase(g)
+		case 2:
+			line = r7IPv6Case(g)
+		default:
+			line = r7ManagedCase(g)
+		}
+		line["case"] = i
+		data, err := json.Marshal(line)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		out = append(out, data...)
+		out = append(out, '\n')
+	}
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

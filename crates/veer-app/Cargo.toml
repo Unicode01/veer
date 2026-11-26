@@ -13,7 +13,8 @@ anyhow = { workspace = true }
 veer-sys = { path = "../veer-sys" }
 # internal/store (db.go wraps it; the ProcessManager holds the pool).
 veer-store = { path = "../veer-store" }
-# internal/managednet (runtime_support.go's addr-reload check).
+# internal/managednet (runtime_support.go's addr-reload check, the managed
+# network runtime and its support files).
 veer-managednet = { path = "../veer-managednet" }
 # The daemon's async runtime: the ProcessManager's wakeups (Notify), latches
 # and background loops.
@@ -26,6 +27,17 @@ cap-std = "4"
 # the veer_kfuncs module `veer kfuncs build/status` checks. Already in the
 # lock file through aya-obj.
 object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+# internal/netservice: the IPv6 assignment runtime (ipv6_assignment_runtime.rs,
+# all platforms: Go aliases its types), and on Linux the netlink monitor
+# (procmgr_kernel_netlink_linux.rs) tells the DHCP and RA servers when
+# interface events are followed.
+veer-netservice = { path = "../veer-netservice" }
+# SHA-256 of the kernel rule flow contract (kernel_dualstack_maps_linux.rs,
+# Go hashKernelRuleFlowContract): the rule revision stored in every flow
+# entry and compared across hot restarts; and the managed network reload
+# fingerprint (procmgr_managed_network_reload.rs, all platforms). Already in
+# the lock file through veer-unixcrypt.
+sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
@@ -35,14 +47,6 @@ rustix = { version = "1", features = ["fs", "process", "system", "time"] }
 # The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
 # embedded objects, attach and manage their maps with it.
 veer-ebpf = { path = "../veer-ebpf" }
-# internal/netservice: the netlink monitor (procmgr_kernel_netlink_linux.rs)
-# tells the DHCP and RA servers when interface events are followed.
-veer-netservice = { path = "../veer-netservice" }
-# SHA-256 of the kernel rule flow contract (kernel_dualstack_maps_linux.rs,
-# Go hashKernelRuleFlowContract): the rule revision stored in every flow
-# entry and compared across hot restarts. Already in the lock file through
-# veer-unixcrypt.
-sha2 = "0.10"
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

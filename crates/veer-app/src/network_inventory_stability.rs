@@ -184,37 +184,15 @@ impl PmState {
 /// Types and functions of later groups this module uses; the coordinator
 /// replaces them with the real ports at merge.
 pub mod pending {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use crate::host_network::{build_interface_info_map, InterfaceInfo};
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `egressNATInterfaceSnapshot`
-    /// (faithful). The error is shared so the snapshot stays cloneable.
-    #[derive(Debug, Clone, Default)]
-    pub struct EgressNATInterfaceSnapshot {
-        pub infos: Vec<InterfaceInfo>,
-        pub iface_by_name: BTreeMap<String, InterfaceInfo>,
-        pub err: Option<Arc<anyhow::Error>>,
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `newEgressNATInterfaceSnapshot`
-    /// (faithful): with an error, the snapshot carries only the error.
-    pub fn new_egress_nat_interface_snapshot(infos: Vec<InterfaceInfo>, err: Option<Arc<anyhow::Error>>) -> EgressNATInterfaceSnapshot {
-        if err.is_some() {
-            return EgressNATInterfaceSnapshot { err, ..Default::default() };
-        }
-        let iface_by_name = build_interface_info_map(&infos);
-        EgressNATInterfaceSnapshot { infos, iface_by_name, err: None }
-    }
+    pub use crate::egress_nat::{new_egress_nat_interface_snapshot, EgressNATInterfaceSnapshot};
 }
 
 #[cfg(test)]
 mod tests {
-    //! Port of network_inventory_stability_test.go. The last two Go tests
+    //! Port of network_inventory_stability_test.go. Two Go tests
     //! (the Proxmox guest association and the managed network IPv6
     //! assignments) check the managed network compiler against the stable
-    //! inventory and move with managed_network_runtime.go (group 3b-7).
+    //! inventory: they are in managed_network_runtime/tests.rs.
 
     use std::sync::Arc;
 

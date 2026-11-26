@@ -303,15 +303,7 @@ pub fn active_owner_rules_match_range(items: &[Rule], pr: &PortRange) -> bool {
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use crate::model::{EgressNAT, Rule};
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `workerKindEgressNAT` (faithful).
-    pub const WORKER_KIND_EGRESS_NAT: &str = "egress_nat";
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `activeOwnerRulesMatchEgressNAT`.
-    pub fn active_owner_rules_match_egress_nat(items: &[Rule], item: &EgressNAT) -> bool {
-        todo!("RIIR-NEEDS(3b-7): active_owner_rules_match_egress_nat")
-    }
+    pub use crate::egress_nat::{active_owner_rules_match_egress_nat, WORKER_KIND_EGRESS_NAT};
 
     /// RIIR-NEEDS(3d-1): procmgr.go `kernelProtocolVariants` (faithful).
     pub fn kernel_protocol_variants(protocol: &str) -> &'static [&'static str] {

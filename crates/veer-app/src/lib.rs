@@ -8,6 +8,8 @@ pub mod config;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
+pub mod effective_network_plan;
+pub mod egress_nat;
 pub mod db;
 pub mod goerr;
 pub mod gosync;
@@ -17,6 +19,10 @@ pub mod hot_restart_cli;
 pub mod host_summary;
 pub mod interface_visibility;
 pub mod ip_family;
+pub mod ipv6_assignment;
+pub mod ipv6_assignment_runtime;
+#[cfg(target_os = "linux")]
+pub mod ipv6_assignment_runtime_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_bridge_neighbor_keepalive_linux;
 #[cfg(target_os = "linux")]
@@ -110,6 +116,10 @@ pub mod kernel_tc_tcx_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tcp_idle_timeout_linux;
 pub mod listener_set;
+pub mod managed_network_runtime;
+#[cfg(target_os = "linux")]
+pub mod managed_network_runtime_linux;
+pub mod managed_network_support;
 pub mod network_inventory_stability;
 pub mod panel_relay;
 pub mod plugin_json;
@@ -124,6 +134,7 @@ pub mod procmgr_kernel_netlink;
 #[cfg(target_os = "linux")]
 pub mod procmgr_kernel_netlink_linux;
 pub mod procmgr_kernel_retry_partial;
+pub mod procmgr_managed_network_reload;
 pub mod runtime_env;
 pub mod runtime_support;
 pub mod system_accounts;

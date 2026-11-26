@@ -5521,7 +5521,7 @@ pub mod pending {
     use veer_ebpf::netlink::BpfFilter;
 
     use super::{KernelCollectionPieces, TcRuntimeState};
-    use crate::model::{Config, PluginCatalog, PluginRuntimeState, Rule};
+    use crate::model::{Config, PluginCatalog, PluginRuntimeState};
 
     // ======== 3c-3: plugin_runtime.go ========
 
@@ -5735,48 +5735,12 @@ pub mod pending {
         todo!("RIIR-NEEDS(3c-10): load_plugin_catalog_with_control_registration")
     }
 
-    // ======== 3b-7: egress_nat.go ========
+    // ======== 3b-7: egress_nat.go (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3b-7): `egressNATTypeFullCone`.
-    pub const EGRESS_NAT_TYPE_FULL_CONE: &str = "full_cone";
-    /// RIIR-NEEDS(3b-7): `egressNATRedirectModePreparedL2`.
-    pub const EGRESS_NAT_REDIRECT_MODE_PREPARED_L2: &str = "prepared_l2";
-
-    /// RIIR-NEEDS(3b-7): `kernelEgressNATLocalInventory` (Addrs, Networks).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelEgressNATLocalInventory {}
-
-    impl KernelEgressNATLocalInventory {
-        /// RIIR-NEEDS(3b-7): `empty`.
-        pub fn empty(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-7): KernelEgressNATLocalInventory::empty")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-7): `buildKernelEgressNATLocalInventory`.
-    pub fn build_kernel_egress_nat_local_inventory(rules: &[Rule]) -> Result<KernelEgressNATLocalInventory> {
-        todo!("RIIR-NEEDS(3b-7): build_kernel_egress_nat_local_inventory")
-    }
-
-    /// RIIR-NEEDS(3b-7): `isKernelEgressNATRule`.
-    pub fn is_kernel_egress_nat_rule(rule: &Rule) -> bool {
-        todo!("RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule")
-    }
-
-    /// RIIR-NEEDS(3b-7): `isKernelEgressNATPassthroughRule`.
-    pub fn is_kernel_egress_nat_passthrough_rule(rule: &Rule) -> bool {
-        todo!("RIIR-NEEDS(3b-7): is_kernel_egress_nat_passthrough_rule")
-    }
-
-    /// RIIR-NEEDS(3b-7): `normalizeEgressNATType`.
-    pub fn normalize_egress_nat_type(nat_type: &str) -> String {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_type")
-    }
-
-    /// RIIR-NEEDS(3b-7): `normalizeEgressNATRedirectMode`.
-    pub fn normalize_egress_nat_redirect_mode(mode: &str) -> String {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_redirect_mode")
-    }
+    pub use crate::egress_nat::{
+        build_kernel_egress_nat_local_inventory, is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule, normalize_egress_nat_redirect_mode,
+        normalize_egress_nat_type, KernelEgressNATLocalInventory, EGRESS_NAT_REDIRECT_MODE_PREPARED_L2, EGRESS_NAT_TYPE_FULL_CONE,
+    };
 
     // ======== 3b-6: dataplane.go (ported; re-exported for the code above) ========
 
@@ -6416,7 +6380,6 @@ mod tests {
 
     // kernel_port_validation_linux_test.go TestKernelPreparersRejectPortTruncation (TC half).
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn kernel_preparers_reject_port_truncation() {
         for (in_port, out_port) in [(0, 22), (22, 0), (65536, 22), (22, 65536), (-1, 22)] {
             let rule = Rule { id: 1, in_ip: "127.0.0.1".into(), out_ip: "127.0.0.1".into(), in_port, out_port, protocol: "tcp".into(), ..Default::default() };
@@ -6427,7 +6390,6 @@ mod tests {
 
     // kernel_prepared_rule_test.go TestPrepareKernelRuleWildcardFullNATLocalMACGuard.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): prepare_kernel_rule reaches the egress NAT stubs"]
     fn prepare_kernel_rule_wildcard_full_nat_local_mac_guard() {
         let mut ctx = new_kernel_prepare_context(false, false, false);
         let ingress_mac = [0x02, 0, 0, 0, 0, 0x10];
@@ -6460,17 +6422,16 @@ mod tests {
 
     // kernel_egress_drop_linux_test.go TestEgressNATPreparationGuardsExitLostAfterPreflight.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): prepare_kernel_rules reaches its egress NAT stubs (and Go's buildEgressNATSyntheticRule)"]
     fn egress_nat_preparation_guards_exit_lost_after_preflight() {
-        let rule = Rule {
-            id: 7,
-            in_interface: "lo".into(),
-            in_ip: "0.0.0.0".into(),
-            out_interface: "missing-vpn".into(),
-            protocol: "udp".into(),
-            kernel_log_kind: "egress_nat".into(),
-            ..Default::default()
-        };
+        // The public NAT API has no plugin-only redirect metadata. The exit
+        // may disappear after the planner accepted it but before map
+        // preparation.
+        let rule = crate::egress_nat::build_egress_nat_synthetic_rule(
+            &crate::model::EgressNAT { out_interface: "missing-vpn".into(), enabled: true, ..Default::default() },
+            "lo",
+            7,
+            "udp",
+        );
         let out = prepare_kernel_rules(&[rule], &[], false, false, true, false);
         assert_eq!((out.prepared.len(), out.forward_if_rules.len(), out.reply_if_rules.len(), out.results.len()), (1, 1, 1, 0));
         assert!(out.prepared[0].value.flags & KERNEL_RULE_FLAG_DROP != 0, "missing exit did not produce a drop selector");
@@ -6543,7 +6504,6 @@ mod tests {
 
     // TestPreparedKernelRulesNeedAttachmentResetWhenDispatchRequirementChanges.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): the egress NAT checks are stubs"]
     fn prepared_kernel_rules_need_attachment_reset_when_dispatch_requirement_changes() {
         let mut transparent = v4_rule(
             81,

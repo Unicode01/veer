@@ -274,7 +274,7 @@ fn retry_without_runtime_or_matching_owners_is_handled() {
 
 // TestRetryNetlinkTriggeredKernelFallbackOwnersRecoversOwnersIncrementally.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3b-7, 3b-8, 3d-1): the incremental retry reaches the plugin catalog, planning and listen scope stubs"]
+#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3b-8, 3d-1): the incremental retry reaches the plugin catalog, planning and listen scope stubs"]
 fn retry_recovers_owners_incrementally() {
     let (_db, rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.10", 10001, "198.51.100.10", 20001), tcp_rule("192.0.2.11", 10002, "198.51.100.11", 20002));
     pm.state.lock().plans.rule_plans.insert(
@@ -347,7 +347,6 @@ fn kernel_netlink_owner_retry_cooldown_duration_backs_off() {
 
 // TestEgressNATInterfaceInventoryTransientFallsBackToSnapshotInfos.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): resolve_egress_nat_target_interfaces (egress_nat.go) is a stub"]
 fn egress_nat_interface_inventory_transient_falls_back_to_snapshot_infos() {
     let item = EgressNAT {
         parent_interface: "vmbr1".into(),
@@ -370,7 +369,6 @@ fn egress_nat_interface_inventory_transient_falls_back_to_snapshot_infos() {
 
 // TestBuildTransientEgressNATRetentionsUsesMatchingRuntimeStateWhenInitialInventoryFails.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7, 3d-1): build_egress_nat_synthetic_rule and annotate_kernel_candidate_rule are stubs"]
 fn build_transient_egress_nat_retentions_uses_matching_runtime_state_when_initial_inventory_fails() {
     let mut item = EgressNAT {
         id: 77,
@@ -405,7 +403,6 @@ fn build_transient_egress_nat_retentions_uses_matching_runtime_state_when_initia
 
 // procmgr_kernel_netlink_test.go TestCollectDynamicEgressNATOwnersForTriggerFollowsChildScopedLinks.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-7): collect_dynamic_egress_nat_parents_with_snapshot and normalize_egress_nat_scope are stubs"]
 fn collect_dynamic_egress_nat_owners_for_trigger_follows_child_scoped_links() {
     let snapshot = EgressNATInterfaceSnapshot::default();
     let nat = |id: i64, parent: &str, child: &str, enabled: bool| EgressNAT {

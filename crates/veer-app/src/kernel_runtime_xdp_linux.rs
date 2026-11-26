@@ -3485,10 +3485,9 @@ pub fn format_xdp_mac(mac: &[u8; 6]) -> String {
 /// can be tested, the others `todo!()` stubs.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    // ======== 3b-7: egress_nat.go ========
+    // ======== 3b-7: egress_nat.go (ported; re-exported here) ========
 
-    /// RIIR-NEEDS(3b-7): egress_nat.go `egressNATTypeSymmetric` (faithful).
-    pub const EGRESS_NAT_TYPE_SYMMETRIC: &str = "symmetric";
+    pub use crate::egress_nat::EGRESS_NAT_TYPE_SYMMETRIC;
 
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 

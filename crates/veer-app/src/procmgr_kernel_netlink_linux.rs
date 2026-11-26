@@ -781,7 +781,6 @@ pub mod pending {
     use std::sync::Arc;
 
     use veer_gocompat::json::GoValue;
-    use veer_gocompat::time::GoDuration;
 
     use crate::procmgr::{Latch, ProcessManager};
 
@@ -795,19 +794,7 @@ pub mod pending {
     /// RIIR-NEEDS(3c-5): `pluginEventTopicNetRoute` (faithful).
     pub const PLUGIN_EVENT_TOPIC_NET_ROUTE: &str = "net.route";
 
-    /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
-    /// `uniqueManagedNetworkRuntimeInterfaceNames` (faithful): trimmed,
-    /// non-empty, first occurrence kept.
-    pub fn unique_managed_network_runtime_interface_names(names: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = Vec::with_capacity(names.len());
-        for name in names {
-            let name = crate::config::go_trim_space(name);
-            if !name.is_empty() && !out.iter().any(|seen| seen == name) {
-                out.push(name.to_string());
-            }
-        }
-        out
-    }
+    pub use crate::procmgr_managed_network_reload::unique_managed_network_runtime_interface_names;
 
     impl ProcessManager {
         /// RIIR-NEEDS(3c-5): plugin_control_events.go
@@ -833,49 +820,6 @@ pub mod pending {
         /// `startPluginNetEventMonitors` (the rule and offload monitors).
         pub fn start_plugin_net_event_monitors(self: &Arc<Self>, stop: Arc<Latch>) {
             todo!("RIIR-NEEDS(3c-10): start_plugin_net_event_monitors")
-        }
-
-        /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
-        /// `noteManagedRuntimeInputsChanged` (faithful).
-        pub fn note_managed_runtime_inputs_changed(&self) {
-            self.managed_runtime_drift_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        /// RIIR-NEEDS(3b-7): `requestManagedNetworkRuntimeReloadWithSource`.
-        pub fn request_managed_network_runtime_reload_with_source(&self, delay: GoDuration, source: &str, names: &[String]) {
-            todo!("RIIR-NEEDS(3b-7): request_managed_network_runtime_reload_with_source")
-        }
-
-        /// RIIR-NEEDS(3b-7): `noteManagedRuntimeLinkLifecycle` (faithful):
-        /// records the instance of interface `name`; true when this event
-        /// created, removed or re-parented it.
-        pub fn note_managed_runtime_link_lifecycle(&self, name: &str, ifindex: i64, master_index: i64, deleted: bool) -> bool {
-            let name = crate::config::go_trim_space(name);
-            if name.is_empty() {
-                return false;
-            }
-            let mut st = self.state.lock();
-            let instances = &mut st.managed.managed_runtime_link_instances;
-            if deleted {
-                instances.remove(name);
-                return true;
-            }
-            let current = crate::procmgr::pending::ManagedRuntimeLinkInstance { ifindex, master_index };
-            instances.insert(name.to_string(), current) != Some(current)
-        }
-
-        /// RIIR-NEEDS(3b-7): `clearManagedNetworkRuntimeReloadSuppression`
-        /// (faithful).
-        pub fn clear_managed_network_runtime_reload_suppression(&self, names: &[String]) {
-            let mut st = self.state.lock();
-            for name in names {
-                st.managed.managed_runtime_reload_suppress_until.remove(crate::config::go_trim_space(name));
-            }
-        }
-
-        /// RIIR-NEEDS(3b-7): `requestManagedNetworkRuntimeReloadForRelevantInterfaces`.
-        pub fn request_managed_network_runtime_reload_for_relevant_interfaces(&self, source: &str, names: &[String]) -> bool {
-            todo!("RIIR-NEEDS(3b-7): request_managed_network_runtime_reload_for_relevant_interfaces")
         }
     }
 }

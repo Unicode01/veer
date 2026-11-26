@@ -616,27 +616,11 @@ pub fn db_get_managed_network_reservation(db: &dyn SqlRuleStore, id: i64) -> Res
 /// Functions of later groups this module calls; the coordinator replaces
 /// these stubs with the real ports at merge.
 pub(crate) mod pending {
-    use crate::model::{IPv6Assignment, ManagedNetwork};
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `normalizeEgressNATProtocol`.
-    pub fn normalize_egress_nat_protocol(_protocol: &str) -> String {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_protocol")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `normalizeEgressNATType`.
-    pub fn normalize_egress_nat_type(_nat_type: &str) -> String {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_type")
-    }
-
-    /// RIIR-NEEDS(3b-7): ipv6_assignment.go `hydrateIPv6AssignmentCompatibilityFields`.
-    pub fn hydrate_ipv6_assignment_compatibility_fields(_item: &mut IPv6Assignment) {
-        todo!("RIIR-NEEDS(3b-7): hydrate_ipv6_assignment_compatibility_fields")
-    }
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go `normalizeManagedNetwork`.
-    pub fn normalize_managed_network(_item: ManagedNetwork) -> ManagedNetwork {
-        todo!("RIIR-NEEDS(3d-3): normalize_managed_network")
-    }
+    pub use crate::egress_nat::{normalize_egress_nat_protocol, normalize_egress_nat_type};
+    pub use crate::ipv6_assignment::hydrate_ipv6_assignment_compatibility_fields;
+    /// api_managed_networks.go `normalizeManagedNetwork` (3d-3): the
+    /// faithful copy in managed_network_runtime.rs's `pending`.
+    pub use crate::managed_network_runtime::normalize_managed_network;
 }
 
 /// Go's `openTestDB` (rule_source_ip_test.go) for the crate's unit tests:
@@ -925,7 +909,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): normalize_egress_nat_protocol/type are stubs until egress_nat.go is ported"]
     fn db_get_egress_nats_by_ids_batches_large_input() {
         let db = open_test_db();
         let ids: Vec<i64> = (0..DB_BY_ID_QUERY_CHUNK_SIZE + 25)

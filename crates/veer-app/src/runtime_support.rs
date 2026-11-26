@@ -148,19 +148,7 @@ pub fn write_udp_with_reply_info<S: AsSock>(
 /// Functions of later groups this module calls; the coordinator replaces
 /// these stubs with the real ports at merge.
 pub(crate) mod pending {
-    use crate::model::{ManagedNetwork, ManagedNetworkReservation};
-
-    /// RIIR-NEEDS(3b-7): managed_network_support.go `toManagedNetManagedNetworks`.
-    pub fn to_managed_net_managed_networks(_items: &[ManagedNetwork]) -> Vec<veer_managednet::ManagedNetwork> {
-        todo!("RIIR-NEEDS(3b-7): to_managed_net_managed_networks")
-    }
-
-    /// RIIR-NEEDS(3b-7): managed_network_support.go `toManagedNetManagedNetworkReservations`.
-    pub fn to_managed_net_managed_network_reservations(
-        _items: &[ManagedNetworkReservation],
-    ) -> Vec<veer_managednet::ManagedNetworkReservation> {
-        todo!("RIIR-NEEDS(3b-7): to_managed_net_managed_network_reservations")
-    }
+    pub use crate::managed_network_support::{to_managed_net_managed_network_reservations, to_managed_net_managed_networks};
 }
 
 #[cfg(test)]

@@ -92,28 +92,10 @@ impl ProcessManager {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    /// RIIR-NEEDS(3d-2): api.go `ruleProtocolMask` over egress_nat.go
-    /// `protocolMaskFromString` (3b-7) (faithful): tcp 1, udp 2, icmp 4,
-    /// joined by `+ , / |` or whitespace; 0 for anything else.
+    /// RIIR-NEEDS(3d-2): api.go `ruleProtocolMask` (faithful): egress_nat.go
+    /// `protocolMaskFromString`.
     pub fn rule_protocol_mask(protocol: &str) -> i64 {
-        let text = crate::config::go_trim_space(protocol).to_lowercase();
-        if text.is_empty() {
-            return 0;
-        }
-        let fields: Vec<&str> = text.split(|c: char| matches!(c, '+' | ',' | '/' | '|' | ' ' | '\t' | '\n' | '\r')).filter(|f| !f.is_empty()).collect();
-        if fields.is_empty() {
-            return 0;
-        }
-        let mut mask = 0;
-        for field in fields {
-            mask |= match crate::config::go_trim_space(field) {
-                "tcp" => 1,
-                "udp" => 2,
-                "icmp" => 4,
-                _ => return 0,
-            };
-        }
-        mask
+        crate::egress_nat::protocol_mask_from_string(protocol)
     }
 }
 

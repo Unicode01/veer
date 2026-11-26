@@ -280,10 +280,10 @@ pub use crate::kernel_runtime_linux::resolve_kernel_transient_fallback_backend_m
 #[cfg(not(target_os = "linux"))]
 pub use other::*;
 
-/// The rest of kernel_runtime_other.go. Its `newManagedNetworkRuntime`,
-/// `newIPv6AssignmentRuntime` and `userspaceWorkerPreserveOnClose` are
-/// stubs in procmgr.rs's `pending` for both platforms (group 3b-7); the
-/// free functions below are the non-Linux behaviour they route to. The
+/// The rest of kernel_runtime_other.go, with its `newManagedNetworkRuntime`,
+/// `newIPv6AssignmentRuntime` and `userspaceWorkerPreserveOnClose` (procmgr.rs
+/// re-exports them; on Linux they are managed_network_runtime_linux.rs and
+/// ipv6_assignment_runtime_linux.rs). The
 /// ProcessManager's `startKernelNetlinkMonitor`/`stopKernelNetlinkMonitor`
 /// are the no-ops below (Linux: procmgr_kernel_netlink_linux.rs).
 #[cfg(not(target_os = "linux"))]
@@ -294,7 +294,9 @@ mod other {
     use anyhow::Result;
 
     use super::*;
-    use crate::procmgr::pending::{Ipv6AssignmentRuntime, KernelNetlinkRecoveryTrigger, ManagedNetworkRuntime};
+    use crate::ipv6_assignment_runtime::Ipv6AssignmentRuntime;
+    use crate::managed_network_runtime::ManagedNetworkRuntime;
+    use crate::procmgr::pending::KernelNetlinkRecoveryTrigger;
 
     /// Go `unavailableKernelRuleRuntime`.
     #[derive(Debug, Clone, Default)]

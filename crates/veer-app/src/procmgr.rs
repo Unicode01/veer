@@ -761,8 +761,8 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         sock_path: sock_path.clone(),
         binary_hash: binary_hash.to_string(),
         kernel_maintenance_every: configured_kernel_maintenance_interval(),
-        managed_network_runtime: Some(new_managed_network_runtime()),
-        ipv6_runtime: Some(new_ipv6_assignment_runtime()),
+        managed_network_runtime: new_managed_network_runtime(),
+        ipv6_runtime: new_ipv6_assignment_runtime(),
         kernel_runtime: new_kernel_rule_runtime(&cfg),
         listener: Mutex::new(Some(ln)),
         ..ProcessManager::bare()
@@ -899,13 +899,7 @@ pub mod pending {
 
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureSnapshot;
 
-    /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
-    /// `managedRuntimeLinkInstance` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct ManagedRuntimeLinkInstance {
-        pub ifindex: i64,
-        pub master_index: i64,
-    }
+    pub use crate::procmgr_managed_network_reload::ManagedRuntimeLinkInstance;
 
     /// RIIR-NEEDS(3d-1): a worker's control connection: an id for Go's
     /// `wi.conn == conn` comparisons, the write half behind a tokio Mutex
@@ -926,11 +920,8 @@ pub mod pending {
 
     // ---- placeholder traits (Go interfaces) ----
 
-    /// RIIR-NEEDS(3b-7): managed_network_runtime.go `managedNetworkRuntime`.
-    pub trait ManagedNetworkRuntime: Send + Sync {}
-
-    /// RIIR-NEEDS(3b-7): ipv6_assignment_runtime.go `ipv6AssignmentRuntime`.
-    pub trait Ipv6AssignmentRuntime: Send + Sync {}
+    pub use crate::ipv6_assignment_runtime::Ipv6AssignmentRuntime;
+    pub use crate::managed_network_runtime::ManagedNetworkRuntime;
 
     /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `pluginControlRuntime`.
     pub trait PluginControlRuntime: Send + Sync {
@@ -965,17 +956,15 @@ pub mod pending {
         todo!("RIIR-NEEDS(3c-6): new_plugin_control_net_admin")
     }
 
-    /// RIIR-NEEDS(3b-7): managed_network_runtime_linux.go / kernel_runtime_other.go
-    /// `newManagedNetworkRuntime`.
-    pub fn new_managed_network_runtime() -> Arc<dyn ManagedNetworkRuntime> {
-        todo!("RIIR-NEEDS(3b-7): new_managed_network_runtime")
-    }
-
-    /// RIIR-NEEDS(3b-7): ipv6_assignment_runtime_linux.go / kernel_runtime_other.go
-    /// `newIPv6AssignmentRuntime`.
-    pub fn new_ipv6_assignment_runtime() -> Arc<dyn Ipv6AssignmentRuntime> {
-        todo!("RIIR-NEEDS(3b-7): new_ipv6_assignment_runtime")
-    }
+    /// Go `newManagedNetworkRuntime`, `newIPv6AssignmentRuntime` and
+    /// `userspaceWorkerPreserveOnClose` (managed_network_runtime_linux.go,
+    /// ipv6_assignment_runtime_linux.go; kernel_runtime_other.go elsewhere).
+    #[cfg(target_os = "linux")]
+    pub use crate::ipv6_assignment_runtime_linux::new_ipv6_assignment_runtime;
+    #[cfg(not(target_os = "linux"))]
+    pub use crate::kernel_runtime::{new_ipv6_assignment_runtime, new_managed_network_runtime, userspace_worker_preserve_on_close};
+    #[cfg(target_os = "linux")]
+    pub use crate::managed_network_runtime_linux::{new_managed_network_runtime, userspace_worker_preserve_on_close};
 
 
     /// RIIR-NEEDS(3c-2): plugin_control_runtime.go `newPluginControlRuntime`;
@@ -1028,12 +1017,6 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-8): load_userspace_worker_handoff")
     }
 
-    /// RIIR-NEEDS(3b-7): managed_network_runtime_linux.go / kernel_runtime_other.go
-    /// `userspaceWorkerPreserveOnClose`.
-    pub fn userspace_worker_preserve_on_close() -> bool {
-        todo!("RIIR-NEEDS(3b-7): userspace_worker_preserve_on_close")
-    }
-
     pub use crate::kernel_capacity::{current_kernel_adaptive_map_profile, kernel_adaptive_map_profile_log_fields};
 
     // ---- stub methods ----
@@ -1053,12 +1036,6 @@ pub mod pending {
         /// RIIR-NEEDS(3d-1): procmgr.go `monitorLoop` (a tokio task).
         pub async fn monitor_loop(self: Arc<Self>) {
             todo!("RIIR-NEEDS(3d-1): monitor_loop")
-        }
-
-        /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
-        /// `managedRuntimeReloadLoop` (a tokio task).
-        pub async fn managed_runtime_reload_loop(self: Arc<Self>) {
-            todo!("RIIR-NEEDS(3b-7): managed_runtime_reload_loop")
         }
 
         /// RIIR-NEEDS(3d-1): procmgr.go `redistributeLoop` (a tokio task).

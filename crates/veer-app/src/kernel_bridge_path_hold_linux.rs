@@ -379,7 +379,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn bridge_path_hold_keeps_the_bridge_path_only_for_its_own_sessions() {
         let member = member();
         let member_revision = prepared_kernel_rule_flow_revision(&member).unwrap();

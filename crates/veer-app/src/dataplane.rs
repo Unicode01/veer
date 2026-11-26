@@ -593,27 +593,11 @@ pub fn is_valid_rule_engine_preference(value: &str) -> bool {
 /// Items of other groups' files this module uses.
 pub mod pending {
     use super::HostInterfaceAddrs;
-    #[cfg(not(target_os = "linux"))]
-    use crate::model::Rule;
 
-    /// The egress NAT predicates (egress_nat.go, group 3b-7) and the TC
-    /// runtime's backend MAC lookup.
+    /// The egress NAT predicates (egress_nat.go) and the TC runtime's
+    /// backend MAC lookup.
+    pub use crate::egress_nat::{is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule};
     pub use crate::kernel_runtime::resolve_kernel_transient_fallback_backend_mac;
-    #[cfg(target_os = "linux")]
-    pub use crate::kernel_runtime_linux::pending::{is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule};
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `isKernelEgressNATRule` (the Linux
-    /// stub in kernel_runtime_linux::pending is the one to replace).
-    #[cfg(not(target_os = "linux"))]
-    pub fn is_kernel_egress_nat_rule(_rule: &Rule) -> bool {
-        todo!("RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `isKernelEgressNATPassthroughRule`.
-    #[cfg(not(target_os = "linux"))]
-    pub fn is_kernel_egress_nat_passthrough_rule(_rule: &Rule) -> bool {
-        todo!("RIIR-NEEDS(3b-7): is_kernel_egress_nat_passthrough_rule")
-    }
 
     /// RIIR-NEEDS(3d-2): api.go `hostHasIP` (faithful).
     pub fn host_has_ip(host_addrs: &HostInterfaceAddrs, iface_name: &str, ip: &str) -> bool {
@@ -729,7 +713,6 @@ mod tests {
     // TestRuleDataplanePlannerUsesKernelRuntimeSupporter. The plan checks
     // is_kernel_egress_nat_*_rule (egress_nat.go) first.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn rule_dataplane_planner_uses_kernel_runtime_supporter() {
         let plan = planner(true, "").plan(&rule("missing-in", "missing-out"));
         assert!(plan.kernel_eligible);
@@ -740,7 +723,6 @@ mod tests {
 
     // TestRuleDataplanePlannerPrefersKernelRuntimeSupportReason.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn rule_dataplane_planner_prefers_kernel_runtime_support_reason() {
         let want = "xdp: needs learned neighbor; tc: skipped";
         let plan = planner(false, want).plan(&rule("eno1", "eno2"));
@@ -764,9 +746,8 @@ mod tests {
         }
     }
 
-    // The TC checks run is_kernel_egress_nat_*_rule first (3b-7 stubs).
+    // The TC checks (they run is_kernel_egress_nat_*_rule first).
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn tc_checks_follow_go() {
         let addrs: HostInterfaceAddrs = BTreeMap::from([
             ("eno1".to_string(), ["192.0.2.10".to_string()].into()),
@@ -796,9 +777,8 @@ mod tests {
         assert_eq!(broken.supports_rule(&base).1, "kernel dataplane could not inspect host interfaces");
     }
 
-    // The local backend check runs is_kernel_egress_nat_*_rule first (3b-7).
+    // The local backend check (it runs is_kernel_egress_nat_*_rule first).
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-7): is_kernel_egress_nat_rule is a stub"]
     fn planner_falls_back_for_local_backends() {
         let addrs: HostInterfaceAddrs = BTreeMap::from([("eno1".to_string(), ["192.0.2.10".to_string()].into())]);
         let unavailable = new_rule_dataplane_planner_with_addrs(None, RULE_ENGINE_AUTO, addrs, String::new());

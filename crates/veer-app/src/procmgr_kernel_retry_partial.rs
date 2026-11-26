@@ -464,7 +464,7 @@ impl ProcessManager {
             Ok(items) => items,
             Err(err) => return fail(result, format!("load egress nats: {err:#}")),
         };
-        let plugin_egress_nat_plan_records = match load_active_plugin_egress_nat_plan_records_with_catalog(&db, plugin_cfg.as_ref(), &plugin_catalog) {
+        let plugin_egress_nat_plan_records = match load_active_plugin_egress_nat_plan_records_with_catalog(&db, plugin_cfg.as_ref(), Some(&plugin_catalog)) {
             Ok(records) => records,
             Err(err) => return fail(result, format!("load plugin egress nat plans: {err:#}")),
         };
@@ -1658,23 +1658,35 @@ pub fn count_kernel_candidate_owners_by_kind(candidates: &[KernelCandidateRule])
 /// the rest are `todo!()` stubs.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use anyhow::Result;
-    use veer_store::{Db, PluginRecord};
+    use veer_store::Db;
 
     use super::{Owner, Plans};
     use crate::dataplane::{KernelTransientFallbackMetadata, RuleDataplanePlanner};
-    use crate::host_network::InterfaceInfo;
     use crate::kernel_rule_id::pending::KernelCandidateRule;
     use crate::kernel_runtime::KernelRuleApplyResults;
     use crate::kernel_runtime_pressure::KernelRuntimePressureSnapshot;
-    use crate::model::{Config, EgressNAT, ManagedNetwork, PluginCatalog, PortRange, Rule, Site};
-    use crate::network_inventory_stability::EgressNATInterfaceSnapshot;
+    use crate::model::{Config, PluginCatalog, PortRange, Rule, Site};
     use crate::procmgr::{ProcessManager, WORKER_KIND_RULE};
 
-    /// RIIR-NEEDS(3b-7): egress_nat.go `workerKindEgressNAT` (faithful).
-    pub const WORKER_KIND_EGRESS_NAT: &str = "egress_nat";
+    pub use crate::egress_nat::{
+        build_egress_nat_kernel_candidates_with_snapshot, build_egress_nat_synthetic_rule, collect_dynamic_egress_nat_parents_with_snapshot,
+        compile_egress_nat_subsets, egress_nat_target_protocol_enabled, expand_egress_nat_protocols, load_egress_nat_interface_snapshot,
+        normalize_egress_nat_items_with_snapshot, normalize_egress_nat_scope, resolve_egress_nat_target_interfaces, WORKER_KIND_EGRESS_NAT,
+    };
+    pub use crate::managed_network_runtime::{compile_managed_network_runtime, ManagedNetworkRuntimeCompilation};
+    pub use crate::procmgr_managed_network_reload::merge_kernel_candidate_groups;
+    /// The egress NAT predicate of egress_nat.go.
+    pub use crate::egress_nat::active_owner_rules_match_egress_nat;
+    /// procmgr.go `annotateKernelCandidateRule` (3d-1): the faithful copy in
+    /// egress_nat.rs's `pending`.
+    pub use crate::egress_nat::annotate_kernel_candidate_rule;
+    /// The plugin egress NAT plan loader and compiler (3c-10): the copies in
+    /// effective_network_plan.rs's `pending`, faithful up to their early
+    /// returns.
+    pub use crate::effective_network_plan::{compile_plugin_egress_nat_plans_with_warnings, load_active_plugin_egress_nat_plan_records_with_catalog};
 
     /// RIIR-NEEDS(3d-1): procmgr.go `kernelOwnerEffectiveEngine` (faithful).
     pub fn kernel_owner_effective_engine(owner: &Owner, rule_plans: &Plans, range_plans: &Plans, egress_nat_plans: &Plans) -> String {
@@ -1705,30 +1717,9 @@ pub mod pending {
         candidates.iter().map(|candidate| candidate.rule.clone()).collect()
     }
 
-    /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
-    /// `mergeKernelCandidateGroups` (faithful).
-    pub fn merge_kernel_candidate_groups(
-        base: &BTreeMap<Owner, Vec<KernelCandidateRule>>,
-        extra: &BTreeMap<Owner, Vec<KernelCandidateRule>>,
-    ) -> BTreeMap<Owner, Vec<KernelCandidateRule>> {
-        let mut merged = base.clone();
-        merged.extend(extra.iter().map(|(owner, candidates)| (owner.clone(), candidates.clone())));
-        merged
-    }
-
     /// RIIR-NEEDS(3c-10): plugin_forward_rule_plan.go `maxRuleID` (faithful).
     pub fn max_rule_id(rules: &[Rule]) -> i64 {
         rules.iter().map(|rule| rule.id).fold(0, i64::max)
-    }
-
-    /// The egress NAT predicate of egress_nat.go (3b-7).
-    #[cfg(target_os = "linux")]
-    pub use crate::kernel_runtime_handoff_linux::pending::active_owner_rules_match_egress_nat;
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `activeOwnerRulesMatchEgressNAT`.
-    #[cfg(not(target_os = "linux"))]
-    pub fn active_owner_rules_match_egress_nat(items: &[Rule], item: &EgressNAT) -> bool {
-        todo!("RIIR-NEEDS(3b-7): active_owner_rules_match_egress_nat")
     }
 
     /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogConfigForProcess`.
@@ -1775,99 +1766,6 @@ pub mod pending {
         next_id: &mut i64,
     ) -> Result<(Vec<Rule>, Vec<String>)> {
         todo!("RIIR-NEEDS(3c-10): load_plugin_forward_rules_with_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_egress_nat_plan.go `loadActivePluginEgressNATPlanRecordsWithCatalog`.
-    pub fn load_active_plugin_egress_nat_plan_records_with_catalog(db: &Db, cfg: Option<&Config>, catalog: &PluginCatalog) -> Result<Vec<PluginRecord>> {
-        todo!("RIIR-NEEDS(3c-10): load_active_plugin_egress_nat_plan_records_with_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_egress_nat_plan.go `compilePluginEgressNATPlansWithWarnings`.
-    pub fn compile_plugin_egress_nat_plans_with_warnings(
-        records: &[PluginRecord],
-        existing: &[EgressNAT],
-        snapshot: &EgressNATInterfaceSnapshot,
-    ) -> (Vec<EgressNAT>, Vec<String>) {
-        todo!("RIIR-NEEDS(3c-10): compile_plugin_egress_nat_plans_with_warnings")
-    }
-
-    /// RIIR-NEEDS(3b-7): managed_network_runtime.go
-    /// `managedNetworkRuntimeCompilation` (only the field this module reads).
-    #[derive(Debug, Clone, Default)]
-    pub struct ManagedNetworkRuntimeCompilation {
-        pub egress_nats: Vec<EgressNAT>,
-    }
-
-    /// RIIR-NEEDS(3b-7): managed_network_runtime.go `compileManagedNetworkRuntime`.
-    pub fn compile_managed_network_runtime(
-        managed_networks: &[ManagedNetwork],
-        explicit_ipv6: &[crate::model::IPv6Assignment],
-        explicit_egress_nats: &[EgressNAT],
-        infos: &[InterfaceInfo],
-    ) -> ManagedNetworkRuntimeCompilation {
-        todo!("RIIR-NEEDS(3b-7): compile_managed_network_runtime")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `loadEgressNATInterfaceSnapshot`.
-    pub fn load_egress_nat_interface_snapshot() -> EgressNATInterfaceSnapshot {
-        todo!("RIIR-NEEDS(3b-7): load_egress_nat_interface_snapshot")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `normalizeEgressNATItemsWithSnapshot`.
-    pub fn normalize_egress_nat_items_with_snapshot(items: Vec<EgressNAT>, snapshot: &EgressNATInterfaceSnapshot) -> Vec<EgressNAT> {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_items_with_snapshot")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `compileEgressNATSubsets`.
-    pub fn compile_egress_nat_subsets(items: Vec<EgressNAT>, snapshot: &EgressNATInterfaceSnapshot) -> Vec<EgressNAT> {
-        todo!("RIIR-NEEDS(3b-7): compile_egress_nat_subsets")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `collectDynamicEgressNATParentsWithSnapshot`.
-    pub fn collect_dynamic_egress_nat_parents_with_snapshot(items: &[EgressNAT], snapshot: &EgressNATInterfaceSnapshot) -> BTreeSet<String> {
-        todo!("RIIR-NEEDS(3b-7): collect_dynamic_egress_nat_parents_with_snapshot")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `buildEgressNATKernelCandidatesWithSnapshot`.
-    pub fn build_egress_nat_kernel_candidates_with_snapshot(
-        items: &[EgressNAT],
-        planner: &RuleDataplanePlanner,
-        configured_kernel_rules_map_limit: i64,
-        reserved_kernel_entries: i64,
-        next_synthetic_id: &mut i64,
-        snapshot: &EgressNATInterfaceSnapshot,
-    ) -> (Vec<KernelCandidateRule>, Plans) {
-        todo!("RIIR-NEEDS(3b-7): build_egress_nat_kernel_candidates_with_snapshot")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `resolveEgressNATTargetInterfaces`.
-    pub fn resolve_egress_nat_target_interfaces(item: &EgressNAT, infos: &[InterfaceInfo]) -> Result<Vec<InterfaceInfo>> {
-        todo!("RIIR-NEEDS(3b-7): resolve_egress_nat_target_interfaces")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `expandEgressNATProtocols`.
-    pub fn expand_egress_nat_protocols(protocol: &str) -> Vec<String> {
-        todo!("RIIR-NEEDS(3b-7): expand_egress_nat_protocols")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `egressNATTargetProtocolEnabled`.
-    pub fn egress_nat_target_protocol_enabled(item: &EgressNAT, target: &str, protocol: &str) -> bool {
-        todo!("RIIR-NEEDS(3b-7): egress_nat_target_protocol_enabled")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `buildEgressNATSyntheticRule`.
-    pub fn build_egress_nat_synthetic_rule(item: &EgressNAT, target: &str, id: i64, protocol: &str) -> Rule {
-        todo!("RIIR-NEEDS(3b-7): build_egress_nat_synthetic_rule")
-    }
-
-    /// RIIR-NEEDS(3b-7): egress_nat.go `normalizeEgressNATScope`.
-    pub fn normalize_egress_nat_scope(item: EgressNAT, iface_by_name: &BTreeMap<String, InterfaceInfo>) -> EgressNAT {
-        todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_scope")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `annotateKernelCandidateRule`.
-    pub fn annotate_kernel_candidate_rule(rule: &mut Rule, owner: &Owner) {
-        todo!("RIIR-NEEDS(3d-1): annotate_kernel_candidate_rule")
     }
 
     /// RIIR-NEEDS(3d-1): procmgr.go `buildKernelCandidateRulesWithReservedEntries`.
