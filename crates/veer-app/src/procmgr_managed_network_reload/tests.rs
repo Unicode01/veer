@@ -43,6 +43,7 @@ fn strings(names: &[&str]) -> Vec<String> {
 // TestProcessManagerShouldReloadManagedNetworkRuntimeForInterface.
 #[test]
 fn should_reload_managed_network_runtime_for_interface() {
+    let _guards = loop_test_guards();
     let pm = ProcessManager::bare();
     {
         let mut st = pm.state.lock();
@@ -507,6 +508,7 @@ fn calls(counter: &AtomicUsize) -> usize {
 // TestManagedRuntimeReloadLoopFallbackQueuesRedistribute.
 #[test]
 fn reload_loop_fallback_queues_redistribute() {
+    let _guards = loop_test_guards();
     let harness = LoopHarness::start(ProcessManager::bare());
     harness.pm.request_managed_network_runtime_reload_with_source(GoDuration(0), "link_change", &strings(&["vmbr1"]));
     harness.wait_for(Duration::from_secs(2), "managed runtime reload fallback", |pm| {
@@ -539,6 +541,7 @@ fn reload_loop_stops_promptly_during_pending_delay() {
 
 #[test]
 fn reload_loop_drops_a_reload_whose_interfaces_are_all_suppressed() {
+    let _guards = loop_test_guards();
     let harness = LoopHarness::start(ProcessManager::bare());
     harness.pm.suppress_managed_network_runtime_reload_for_interfaces(GoDuration::from_secs(60), &strings(&["vmbr1"]));
     harness.pm.request_managed_network_runtime_reload_with_source(GoDuration(0), "addr_change", &strings(&["vmbr1"]));
@@ -550,8 +553,8 @@ fn reload_loop_drops_a_reload_whose_interfaces_are_all_suppressed() {
 
 // TestManagedRuntimeReloadLoopAppliesQueuedReload.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_applies_queued_reload() {
+    let _guards = loop_test_guards();
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let (_db, pm) = loop_pm(auto_repair(Some(false)), managed.clone(), ipv6.clone());
     let harness = LoopHarness::start(pm);
@@ -572,8 +575,8 @@ fn reload_loop_applies_queued_reload() {
 
 // TestManagedRuntimeReloadLoopLinkChangeExtendsInterfaceSuppression.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_link_change_extends_interface_suppression() {
+    let _guards = loop_test_guards();
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let (_db, pm) = loop_pm(auto_repair(Some(false)), managed.clone(), ipv6);
     let harness = LoopHarness::start(pm);
@@ -590,8 +593,8 @@ fn reload_loop_link_change_extends_interface_suppression() {
 
 // TestManagedRuntimeReloadLoopDropsQueuedSuppressedLinkChangeReload.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_drops_queued_suppressed_link_change_reload() {
+    let _guards = loop_test_guards();
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let (_db, pm) = loop_pm(auto_repair(Some(false)), managed.clone(), ipv6.clone());
     let harness = LoopHarness::start(pm);
@@ -608,8 +611,8 @@ fn reload_loop_drops_queued_suppressed_link_change_reload() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenManagedRuntimeReconcileFails.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
+    let _guards = loop_test_guards();
     let managed = Arc::new(FakeManagedRuntime { reconcile_err: Some("apply failed".into()), ..Default::default() });
     let ipv6 = Arc::new(FakeIpv6Runtime::default());
     let (_db, pm) = loop_pm(auto_repair(None), managed.clone(), ipv6.clone());
@@ -626,9 +629,8 @@ fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenInterfaceInventoryUnavailable.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_marks_partial_when_interface_inventory_unavailable() {
-    let _hook = egress_nat_test_hook_guard();
+    let _guards = loop_test_guards();
     set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| Err(anyhow!("inventory failed")))));
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let (_db, pm) = loop_pm(auto_repair(None), managed.clone(), ipv6.clone());
@@ -662,9 +664,8 @@ fn repair_hook(result: ManagedNetworkRepairResult, err: Option<&'static str>, do
 
 // TestManagedRuntimeReloadLoopLinkChangeAutoRepairsBeforeReload.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_link_change_auto_repairs_before_reload() {
-    let _guard = managed_network_test_hook_guard();
+    let _guards = loop_test_guards();
     let done = Arc::new(AtomicUsize::new(0));
     let (repairs, hooks) = repair_hook(ManagedNetworkRepairResult { bridges: strings(&["vmbr1"]), ..Default::default() }, None, Some(done.clone()));
     set_managed_network_test_hooks(Some(hooks));
@@ -682,9 +683,8 @@ fn reload_loop_link_change_auto_repairs_before_reload() {
 
 // TestManagedRuntimeReloadLoopLinkChangeMarksPartialWhenAutoRepairFails.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_link_change_marks_partial_when_auto_repair_fails() {
-    let _guard = managed_network_test_hook_guard();
+    let _guards = loop_test_guards();
     let (repairs, hooks) = repair_hook(ManagedNetworkRepairResult::default(), Some("repair failed"), None);
     set_managed_network_test_hooks(Some(hooks));
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
@@ -703,7 +703,7 @@ fn reload_loop_link_change_marks_partial_when_auto_repair_fails() {
 /// TestManagedRuntimeReloadLoopLinkChangeCanDisableAutoRepair,
 /// ...ManualReloadSkipsAutoRepair and ...AddrChangeSkipsAutoRepair.
 fn reload_loop_skips_auto_repair(cfg: Arc<Config>, source: &str) {
-    let _guard = managed_network_test_hook_guard();
+    let _guards = loop_test_guards();
     let (repairs, hooks) = repair_hook(ManagedNetworkRepairResult { bridges: strings(&["vmbr1"]), ..Default::default() }, None, None);
     set_managed_network_test_hooks(Some(hooks));
     let managed = Arc::new(FakeManagedRuntime::default());
@@ -718,28 +718,24 @@ fn reload_loop_skips_auto_repair(cfg: Arc<Config>, source: &str) {
 }
 
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_link_change_can_disable_auto_repair() {
     reload_loop_skips_auto_repair(auto_repair(Some(false)), "link_change");
 }
 
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_manual_reload_skips_auto_repair() {
     reload_loop_skips_auto_repair(auto_repair(None), "");
 }
 
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_addr_change_skips_auto_repair() {
     reload_loop_skips_auto_repair(auto_repair(None), "addr_change");
 }
 
 // TestManagedRuntimeReloadLoopAddrChangeSkipsUnchangedEffectiveState.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_loop_addr_change_skips_unchanged_effective_state() {
-    let _guard = managed_network_test_hook_guard();
+    let _guards = loop_test_guards();
     set_managed_network_addr_reload_skip_check(Some(Arc::new(|_: &[ManagedNetwork], _: &[ManagedNetworkReservation]| true)));
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let db = open_test_db();
@@ -764,9 +760,8 @@ fn reload_loop_addr_change_skips_unchanged_effective_state() {
 
 // TestReloadManagedNetworkRuntimeOnlyPreservesIPv6RuntimeWhenHostInventoryFails.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): the targeted reload reaches plugin_catalog_config_for_process (plugin_hot_reload.go)"]
 fn reload_only_preserves_ipv6_runtime_when_host_inventory_fails() {
-    let _guard = crate::ipv6_assignment::ipv6_assignment_test_hook_guard();
+    let _guards = loop_test_guards();
     crate::ipv6_assignment::set_load_host_network_interfaces_for_ipv6_assignment_tests(Some(Arc::new(|| Err(anyhow!("inventory unavailable")))));
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
     let db = open_test_db();
@@ -805,4 +800,14 @@ fn reload_only_preserves_ipv6_runtime_when_host_inventory_fails() {
     }
     let status = pm.snapshot_managed_network_runtime_reload_status();
     assert!(status.last_result == "partial" && status.last_error.contains("resolve ipv6 assignments"), "{status:?}");
+}
+
+/// The test hooks the reload loop reads (managed network support, IPv6
+/// assignment inventory, egress NAT inventory), held in one order so the
+/// loop tests do not see each other's hooks.
+fn loop_test_guards() -> (crate::gosync::MutexGuard<'static, ()>, crate::gosync::MutexGuard<'static, ()>, crate::gosync::MutexGuard<'static, ()>) {
+    let managed = managed_network_test_hook_guard();
+    let ipv6 = crate::ipv6_assignment::ipv6_assignment_test_hook_guard();
+    let egress = egress_nat_test_hook_guard();
+    (managed, ipv6, egress)
 }

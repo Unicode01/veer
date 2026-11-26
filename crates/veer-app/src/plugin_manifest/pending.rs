@@ -7,146 +7,30 @@ use veer_gocompat::strings::to_lower;
 
 use crate::config::go_trim_space;
 
-// ---- plugin_runtime.go (RIIR-NEEDS(3c-3), faithful) ----
+// ---- plugin_runtime.go (3c-3) ----
 
-pub const DEFAULT_PLUGINS_DIR: &str = crate::plugin_runtime::DEFAULT_PLUGINS_DIR;
-pub const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
-pub const PLUGIN_MANIFEST_MAX_SIZE: i64 = 1 << 20;
-pub const PLUGIN_OBJECT_MAX_SIZE: i64 = 16 << 20;
-pub const PLUGIN_CONTROL_MAX_SIZE: i64 = 1 << 20;
-
-pub const PLUGIN_STATUS_ACTIVE: &str = "active";
-pub const PLUGIN_STATUS_BUILTIN: &str = "builtin";
-pub const PLUGIN_STATUS_DISABLED: &str = "disabled";
-pub const PLUGIN_STATUS_ERROR: &str = "error";
-
-pub const PLUGIN_RUNTIME_MODE_BUILTIN: &str = "builtin";
-pub const PLUGIN_RUNTIME_MODE_DATAPLANE: &str = "dataplane";
-pub const PLUGIN_RUNTIME_MODE_CONTROL: &str = "control";
-pub const PLUGIN_RUNTIME_MODE_DISABLED: &str = "disabled";
-pub const PLUGIN_RUNTIME_MODE_ERROR: &str = "error";
-pub const PLUGIN_RUNTIME_MODE_REGISTERED: &str = "registered";
-pub const PLUGIN_RUNTIME_MODE_INVALID: &str = "invalid";
-
-pub const PLUGIN_OBJECT_STATUS_BUILTIN: &str = "builtin";
-pub const PLUGIN_OBJECT_STATUS_VERIFIED: &str = "verified";
-pub const PLUGIN_OBJECT_STATUS_ERROR: &str = "error";
-pub const PLUGIN_OBJECT_MAP_PRESERVE: &str = "preserve";
-pub const PLUGIN_OBJECT_MAP_RESET: &str = "reset";
-pub const PLUGIN_OBJECT_MAP_MIGRATE: &str = "migrate";
-
-pub const PLUGIN_API_VERSION_V1: &str = "v1";
-pub const PLUGIN_RUNTIME_VERSION: &str = "1.0.0";
-pub const PLUGIN_CONTROL_API_ABI: i64 = 1;
-pub const PLUGIN_TC_PIPELINE_ABI: i64 = 2;
-
-pub const PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES: i64 = 111;
-pub const PLUGIN_TC_PIPELINE_STAGE_HOOK_LIMIT: i64 = 8;
-pub const PLUGIN_TC_PIPELINE_DIRECTION_HOOK_LIMIT: i64 = 14;
-pub const PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY: i64 = 32;
-pub const PLUGIN_HOOK_LIMIT_SCOPE_INTERFACE: &str = "interface";
-pub const PLUGIN_XDP_PIPELINE_PROGRAM_ARRAY_ENTRIES: i64 = 24;
-pub const PLUGIN_XDP_PIPELINE_HOOK_LIMIT: i64 = 14;
-pub const PLUGIN_XDP_PIPELINE_HOOK_CAPACITY: i64 = 32;
-pub const PLUGIN_NETFILTER_PIPELINE_HOOK_LIMIT: i64 = 8;
-pub const PLUGIN_NETFILTER_PIPELINE_GROUP_LIMIT: i64 = 64;
-
-pub const PLUGIN_ENGINE_NETFILTER: &str = "netfilter";
-
-pub const PLUGIN_PIPELINE_DIRECTION_FORWARD: &str = "forward";
-pub const PLUGIN_PIPELINE_DIRECTION_REPLY: &str = "reply";
-pub const PLUGIN_PIPELINE_PHASE_AROUND_CORE: &str = "around_core";
-pub const PLUGIN_PIPELINE_PHASE_AFTER_APPLY: &str = "after_apply";
-pub const PLUGIN_PIPELINE_STAGE_PRE_FORWARD: &str = "pre_forward";
-pub const PLUGIN_PIPELINE_STAGE_POST_LOOKUP: &str = "post_lookup";
-pub const PLUGIN_PIPELINE_STAGE_POST_APPLY: &str = "post_apply";
-pub const PLUGIN_PIPELINE_STAGE_PRE_REPLY: &str = "pre_reply";
-pub const PLUGIN_PIPELINE_STAGE_POST_REPLY: &str = "post_reply";
-pub const PLUGIN_PIPELINE_STAGE_REPLY_APPLY: &str = "post_reply_apply";
-
-pub const BUILTIN_PLUGIN_ID: &str = "veer_core";
-pub const BUILTIN_PLUGIN_PIPELINE_ID: &str = "veer";
-
-pub const PLUGIN_PIPELINE_CORE_PRIORITY: i64 = 1000;
-
-pub const PLUGIN_STABILITY_LAB: &str = "lab";
-pub const PLUGIN_STABILITY_PREVIEW: &str = "preview";
-pub const PLUGIN_STABILITY_STABLE: &str = "stable";
-pub const PLUGIN_STABILITY_DEPRECATED: &str = "deprecated";
-
-pub const PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS: i64 = 1000;
-pub const PLUGIN_RESOURCE_HARD_MAX_RECORDS: i64 = 100000;
-pub const PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES: i64 = 64 << 10;
-pub const PLUGIN_RESOURCE_HARD_MAX_RECORD_BYTES: i64 = 1 << 20;
-pub const PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES: i64 = 64 << 10;
-pub const PLUGIN_ACTION_HARD_MAX_PAYLOAD_BYTES: i64 = 1 << 20;
-pub const PLUGIN_OBJECT_STATE_MAP_LIMIT: usize = 128;
-pub const PLUGIN_OBJECT_MAP_SCHEMA_VERSION_MAX: i64 = 1_000_000;
-pub const PLUGIN_PACKET_METADATA_BINDING_LIMIT: i64 = 16;
-pub const PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT: i64 = 32;
-pub const PLUGIN_PACKET_METADATA_PAYLOAD_MAX_BYTES: i64 = 64;
-
-pub const PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V4: &str = "tc_plugin_ctx_v4";
-pub const PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V6: &str = "tc_plugin_ctx_v6";
-pub const PLUGIN_PACKET_METADATA_ACCESS_READ: &str = "read";
-pub const PLUGIN_PACKET_METADATA_ACCESS_READ_WRITE: &str = "read_write";
-
-/// Go `reservedBuiltinPluginID`.
-pub fn reserved_builtin_plugin_id(id: &str) -> bool {
-    id == BUILTIN_PLUGIN_ID || id == BUILTIN_PLUGIN_PIPELINE_ID
-}
-
-/// The text of Go `pluginIDPattern.String()`.
-pub const PLUGIN_ID_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,63}$";
-/// The text of Go `pluginTokenPattern.String()`.
-pub const PLUGIN_TOKEN_PATTERN: &str = "^[a-z0-9][a-z0-9_.-]{0,63}$";
-/// The text of Go `pluginHashPattern.String()`.
-pub const PLUGIN_HASH_PATTERN: &str = "^[a-f0-9]{64}$";
-/// The text of Go `pluginBPFMapPattern.String()`.
-pub const PLUGIN_BPF_MAP_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]{0,63}$";
-
-fn match_class(value: &str, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool, max_rest: usize) -> bool {
-    // The patterns are ASCII classes anchored at both ends, so a byte-wise
-    // check is exactly what Go's regexp matches (a non-ASCII rune never
-    // matches a class, and `$` only matches at the end of the text).
-    let b = value.as_bytes();
-    !b.is_empty() && b.len() <= max_rest + 1 && first(b[0]) && b[1..].iter().all(|&c| rest(c))
-}
-
-/// Go `pluginIDPattern.MatchString`.
-pub fn plugin_id_matches(value: &str) -> bool {
-    match_class(
-        value,
-        |c| c.is_ascii_lowercase() || c.is_ascii_digit(),
-        |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-',
-        63,
-    )
-}
-
-/// Go `pluginTokenPattern.MatchString`.
-pub fn plugin_token_matches(value: &str) -> bool {
-    match_class(
-        value,
-        |c| c.is_ascii_lowercase() || c.is_ascii_digit(),
-        |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.' || c == b'-',
-        63,
-    )
-}
-
-/// Go `pluginHashPattern.MatchString`.
-pub fn plugin_hash_matches(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
-/// Go `pluginBPFMapPattern.MatchString`.
-pub fn plugin_bpf_map_matches(value: &str) -> bool {
-    match_class(
-        value,
-        |c| c.is_ascii_alphabetic() || c == b'_',
-        |c| c.is_ascii_alphanumeric() || c == b'_',
-        63,
-    )
-}
+pub use crate::plugin_runtime::{
+    DEFAULT_PLUGINS_DIR, PLUGIN_MANIFEST_FILE, PLUGIN_MANIFEST_MAX_SIZE, PLUGIN_OBJECT_MAX_SIZE, PLUGIN_CONTROL_MAX_SIZE,
+    PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_BUILTIN, PLUGIN_STATUS_DISABLED, PLUGIN_STATUS_ERROR, PLUGIN_RUNTIME_MODE_BUILTIN,
+    PLUGIN_RUNTIME_MODE_DATAPLANE, PLUGIN_RUNTIME_MODE_CONTROL, PLUGIN_RUNTIME_MODE_DISABLED, PLUGIN_RUNTIME_MODE_ERROR,
+    PLUGIN_RUNTIME_MODE_REGISTERED, PLUGIN_RUNTIME_MODE_INVALID, PLUGIN_OBJECT_STATUS_BUILTIN, PLUGIN_OBJECT_STATUS_VERIFIED,
+    PLUGIN_OBJECT_STATUS_ERROR, PLUGIN_OBJECT_MAP_PRESERVE, PLUGIN_OBJECT_MAP_RESET, PLUGIN_OBJECT_MAP_MIGRATE, PLUGIN_API_VERSION_V1,
+    PLUGIN_RUNTIME_VERSION, PLUGIN_CONTROL_API_ABI, PLUGIN_TC_PIPELINE_ABI, PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES,
+    PLUGIN_TC_PIPELINE_STAGE_HOOK_LIMIT, PLUGIN_TC_PIPELINE_DIRECTION_HOOK_LIMIT, PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY,
+    PLUGIN_HOOK_LIMIT_SCOPE_INTERFACE, PLUGIN_XDP_PIPELINE_PROGRAM_ARRAY_ENTRIES, PLUGIN_XDP_PIPELINE_HOOK_LIMIT,
+    PLUGIN_XDP_PIPELINE_HOOK_CAPACITY, PLUGIN_NETFILTER_PIPELINE_HOOK_LIMIT, PLUGIN_NETFILTER_PIPELINE_GROUP_LIMIT, PLUGIN_ENGINE_NETFILTER,
+    PLUGIN_PIPELINE_DIRECTION_FORWARD, PLUGIN_PIPELINE_DIRECTION_REPLY, PLUGIN_PIPELINE_PHASE_AROUND_CORE,
+    PLUGIN_PIPELINE_PHASE_AFTER_APPLY, PLUGIN_PIPELINE_STAGE_PRE_FORWARD, PLUGIN_PIPELINE_STAGE_POST_LOOKUP,
+    PLUGIN_PIPELINE_STAGE_POST_APPLY, PLUGIN_PIPELINE_STAGE_PRE_REPLY, PLUGIN_PIPELINE_STAGE_POST_REPLY, PLUGIN_PIPELINE_STAGE_REPLY_APPLY,
+    BUILTIN_PLUGIN_ID, BUILTIN_PLUGIN_PIPELINE_ID, PLUGIN_PIPELINE_CORE_PRIORITY, PLUGIN_STABILITY_LAB, PLUGIN_STABILITY_PREVIEW,
+    PLUGIN_STABILITY_STABLE, PLUGIN_STABILITY_DEPRECATED, PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS, PLUGIN_RESOURCE_HARD_MAX_RECORDS,
+    PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES, PLUGIN_RESOURCE_HARD_MAX_RECORD_BYTES, PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES,
+    PLUGIN_ACTION_HARD_MAX_PAYLOAD_BYTES, PLUGIN_OBJECT_STATE_MAP_LIMIT, PLUGIN_OBJECT_MAP_SCHEMA_VERSION_MAX,
+    PLUGIN_PACKET_METADATA_BINDING_LIMIT, PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT, PLUGIN_PACKET_METADATA_PAYLOAD_MAX_BYTES,
+    PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V4, PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V6, PLUGIN_PACKET_METADATA_ACCESS_READ,
+    PLUGIN_PACKET_METADATA_ACCESS_READ_WRITE, reserved_builtin_plugin_id, PLUGIN_ID_PATTERN, PLUGIN_TOKEN_PATTERN, PLUGIN_HASH_PATTERN,
+    PLUGIN_BPF_MAP_PATTERN, plugin_id_matches, plugin_token_matches, plugin_hash_matches, plugin_bpf_map_matches,
+};
 
 // ---- plugin_control_events.go (RIIR-NEEDS(3c-5), faithful) ----
 
@@ -273,28 +157,10 @@ fn valid_plugin_control_dns_label(value: &str) -> bool {
     value.chars().all(|r| r.is_ascii_lowercase() || r.is_ascii_digit() || r == '-' || r == '_')
 }
 
-// ---- plugin_control.go (RIIR-NEEDS(3c-3), faithful) ----
+// ---- plugin_control.go (3c-3) ----
 
-/// Go `normalizePluginControlNamespace`.
-pub fn normalize_plugin_control_namespace(namespace: &str) -> String {
-    let namespace = go_trim_space(&to_lower(namespace)).to_string();
-    if namespace.is_empty() {
-        return "host".to_string();
-    }
-    namespace
-}
-
+pub use crate::plugin_control::{normalize_plugin_control_namespace, plugin_control_has_permission, plugin_control_reserved_resource_id};
 pub use crate::plugin_control_runtime::{PLUGIN_CONTROL_KV_RESOURCE_ID, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
-
-/// Go `pluginControlReservedResourceID`.
-pub fn plugin_control_reserved_resource_id(resource_id: &str) -> bool {
-    resource_id == PLUGIN_CONTROL_KV_RESOURCE_ID || resource_id == PLUGIN_CONTROL_SECRET_RESOURCE_ID
-}
-
-/// Go `pluginControlHasPermission`.
-pub fn plugin_control_has_permission(plugin: &crate::model::LoadedPlugin, permission: &str) -> bool {
-    plugin.plugin_manifest__control.as_ref().is_some_and(|control| control.permissions.iter().any(|value| value == permission))
-}
 
 // ---- plugin_control_netns.go (RIIR-NEEDS(3c-7), faithful) ----
 

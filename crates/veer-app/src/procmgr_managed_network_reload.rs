@@ -497,7 +497,7 @@ impl ProcessManager {
     /// an error (no fingerprint from a partial view).
     pub fn current_managed_network_runtime_fingerprint(&self) -> Result<(String, Vec<String>)> {
         let Some(db) = &self.db else { return Ok((String::new(), Vec::new())) };
-        let plugin_cfg = plugin_catalog_config_for_process(self, self.cfg.as_deref());
+        let plugin_cfg = plugin_catalog_config_for_process(Some(self), self.cfg.as_deref());
         let plugin_catalog =
             if plugin_cfg.as_ref().is_some_and(|cfg| cfg.plugins_enabled()) { Some(self.plugin_catalog_with_control_surface(self.cfg.as_deref())) } else { None };
         let stabilize = |snapshot: EgressNATInterfaceSnapshot| self.stabilize_network_interface_snapshot(snapshot);
@@ -676,7 +676,7 @@ impl ProcessManager {
             return Err(anyhow!("managed network runtime reload requires database access"));
         };
         let _redistribute = self.redistribute_mu.lock();
-        let plugin_cfg = plugin_catalog_config_for_process(self, self.cfg.as_deref());
+        let plugin_cfg = plugin_catalog_config_for_process(Some(self), self.cfg.as_deref());
         let plugin_catalog = if plugin_cfg.as_ref().is_some_and(|cfg| cfg.plugins_enabled()) || self.kernel_runtime.is_some() {
             Some(self.plugin_catalog_with_control_surface(self.cfg.as_deref()))
         } else {
@@ -856,7 +856,7 @@ impl ProcessManager {
         plugin_catalog: Option<PluginCatalog>,
     ) -> Result<()> {
         let (Some(runtime), Some(cfg), Some(db)) = (&self.kernel_runtime, &self.cfg, &self.db) else { return Ok(()) };
-        let plugin_cfg = plugin_catalog_config_for_process(self, Some(cfg));
+        let plugin_cfg = plugin_catalog_config_for_process(Some(self), Some(cfg));
         let mut rules = db_get_rules(db).map_err(|err| anyhow!("load rules: {err:#}"))?;
         let ranges = db_get_ranges(db).map_err(|err| anyhow!("load ranges: {err:#}"))?;
         let sites = db_get_sites(db).map_err(|err| anyhow!("load sites: {err:#}"))?;

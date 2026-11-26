@@ -137,9 +137,98 @@ fn applied_source_points_at_the_snapshot() {
     assert!(fallback.fixed && fallback.source_dir == "plugins");
 }
 
+// ---- Go TestPluginCatalogCache* over real plugin directories (through
+// `plugin_catalog_with_state`, the cache read Go's pluginCatalogWithControlSurface
+// and pluginCatalogWithConfig make; those two are 3c-10's/3d's).
+// TestPluginCatalogCacheFollowsAppliedUpdate applies an update, which runs
+// a reconcile pass (3c-10's).
+
+fn cached_manifest(version: &str) -> String {
+    format!(r#"{{"api_version":"v1","id":"cached_plugin","name":"Cached Plugin","version":"{version}","kind":"pipeline"}}"#)
+}
+
+struct CachedManager {
+    dir: crate::plugin_control_runtime::test_support::TempDir,
+    _db: crate::plugin_control_runtime::test_support::TestDb,
+    pm: ProcessManager,
+}
+
+impl Drop for CachedManager {
+    fn drop(&mut self) {
+        self.pm.cleanup_plugin_catalog_snapshot();
+    }
+}
+
+fn cached_manager(snapshot: bool) -> CachedManager {
+    use crate::plugin_control_runtime::test_support::{open_test_db, plugins_enabled_test_config, write_test_plugin, TempDir};
+    let dir = TempDir::new();
+    write_test_plugin(&dir.0, "cached_plugin", &cached_manifest("1.0.0"));
+    let db = open_test_db();
+    let cfg = plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() });
+    let pm = ProcessManager { db: Some(db.db.clone()), cfg: Some(std::sync::Arc::new(cfg)), ..ProcessManager::bare() };
+    if snapshot {
+        pm.initialize_plugin_catalog_snapshot();
+        assert!(!pm.state.lock().plugin_catalog.plugin_catalog_applied_dir.is_empty(), "initializePluginCatalogSnapshot() left no applied snapshot");
+    }
+    CachedManager { dir, _db: db, pm }
+}
+
+fn cached_plugin(pm: &ProcessManager) -> LoadedPlugin {
+    let (catalog, _, _) = pm.plugin_catalog_with_state(pm.cfg.as_deref());
+    catalog.plugins.iter().find(|plugin| plugin.id() == "cached_plugin").cloned().expect("catalog has no cached_plugin")
+}
+
+/// Go TestPluginCatalogCacheReadsAppliedSnapshotOnce.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): Go TestPluginCatalogCache* read real plugin directories through loadPluginCatalog and the applied snapshot"]
 fn plugin_catalog_cache_reads_applied_snapshot_once() {
-    let pm = ProcessManager::bare();
-    let _ = pm.plugin_catalog_with_state(None);
+    let fx = cached_manager(true);
+    let first = cached_plugin(&fx.pm);
+    assert!(first.plugin_manifest__version == "1.0.0" && first.status == "active", "first read = {} {}", first.plugin_manifest__version, first.status);
+    // The applied snapshot is private and never edited in place; editing it
+    // here shows whether a read goes back to disk.
+    let applied = fx.pm.state.lock().plugin_catalog.plugin_catalog_applied_dir.clone();
+    crate::plugin_control_runtime::test_support::write_test_plugin(std::path::Path::new(&applied), "cached_plugin", &cached_manifest("9.9.9"));
+    assert_eq!(cached_plugin(&fx.pm).plugin_manifest__version, "1.0.0", "a cached read went back to disk");
+    fx.pm.invalidate_plugin_catalog_cache();
+    assert_eq!(cached_plugin(&fx.pm).plugin_manifest__version, "9.9.9");
+}
+
+/// Go TestPluginCatalogCacheFollowsEnabledState.
+#[test]
+fn plugin_catalog_cache_follows_enabled_state() {
+    let fx = cached_manager(true);
+    assert!(cached_plugin(&fx.pm).enabled);
+    let db = fx.pm.db.clone().unwrap();
+    veer_store::set_plugin_enabled(&db, "cached_plugin", false).unwrap();
+    let plugin = cached_plugin(&fx.pm);
+    assert!(!plugin.enabled && plugin.status == "disabled", "after disable = {} {}", plugin.enabled, plugin.status);
+    veer_store::set_plugin_enabled(&db, "cached_plugin", true).unwrap();
+    let plugin = cached_plugin(&fx.pm);
+    assert!(plugin.enabled && plugin.status == "active", "after enable = {} {}", plugin.enabled, plugin.status);
+}
+
+/// Go TestPluginCatalogCacheCopiesAreIndependent.
+#[test]
+fn plugin_catalog_cache_copies_are_independent() {
+    let fx = cached_manager(true);
+    let (mut catalog, _, _) = fx.pm.plugin_catalog_with_state(fx.pm.cfg.as_deref());
+    for plugin in catalog.plugins.iter_mut() {
+        plugin.plugin_manifest__name = "changed".into();
+        plugin.capabilities = vec!["changed".to_string()].into();
+        if let Some(hook) = plugin.hooks.first_mut() {
+            hook.id = "changed".into();
+        }
+    }
+    let (next, _, _) = fx.pm.plugin_catalog_with_state(fx.pm.cfg.as_deref());
+    assert_eq!(cached_plugin(&fx.pm).plugin_manifest__name, "Cached Plugin");
+    assert_ne!(next.plugins[0].hooks[0].id, "changed", "built-in hook changed in the cache through a caller's copy");
+}
+
+/// Go TestPluginCatalogCacheReadsConfiguredDirectoryWithoutSnapshot.
+#[test]
+fn plugin_catalog_cache_reads_configured_directory_without_snapshot() {
+    let fx = cached_manager(false);
+    assert_eq!(cached_plugin(&fx.pm).plugin_manifest__version, "1.0.0");
+    crate::plugin_control_runtime::test_support::write_test_plugin(&fx.dir.0, "cached_plugin", &cached_manifest("1.1.0"));
+    assert_eq!(cached_plugin(&fx.pm).plugin_manifest__version, "1.1.0", "an edit was not read from the configured directory");
 }

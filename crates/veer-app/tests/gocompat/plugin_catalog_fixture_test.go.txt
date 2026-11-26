@@ -1,0 +1,1109 @@
+// Copy to internal/app/zz_riir_plugin_catalog_fixture_test.go in a scratch
+// checkout of riir-go-baseline and run on Linux (modes, symlinks and the
+// native host triple are part of the results), from internal/app:
+//
+//	RIIR_PLUGIN_CATALOG_CASES=cases.json go test -run '^TestRIIRPluginCatalogGenerateCases$' .
+//	RIIR_PLUGIN_CATALOG_CASES=cases.json RIIR_PLUGIN_CATALOG_RESULTS=results.jsonl go test -run '^TestRIIRPluginCatalogFixtures$' .
+//
+// (or cross-build with GOOS=linux go test -c and run the binary there). The
+// first writes crates/veer-app/tests/fixtures/plugin_catalog/cases.json,
+// the second results.jsonl. Paths of the temporary directories the cases
+// build are written as $DIR, $APPLIED, $DETECTED; the host-dependent parts
+// of the runtime capabilities are masked.
+
+package app
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+func riirUnixNano(ns int64) time.Time { return time.Unix(0, ns) }
+
+func riirSHA256Hex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+type riirCatalogCase struct {
+	Op        string          `json:"op"`
+	Name      string          `json:"name"`
+	LinuxOnly bool            `json:"linux_only,omitempty"`
+	Data      json.RawMessage `json:"data"`
+}
+
+type riirCatalogResult struct {
+	Op     string          `json:"op"`
+	Name   string          `json:"name"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+type riirTreeEntry struct {
+	Path       string `json:"path"`
+	Dir        bool   `json:"dir,omitempty"`
+	Content    string `json:"content,omitempty"`
+	Mode       uint32 `json:"mode,omitempty"`
+	Symlink    string `json:"symlink,omitempty"`
+	MtimeNanos int64  `json:"mtime_ns,omitempty"`
+	// Fill repeated Repeat times, then Content (big files stay small here).
+	Fill   string `json:"fill,omitempty"`
+	Repeat int    `json:"repeat,omitempty"`
+}
+
+func (e riirTreeEntry) content() string {
+	return strings.Repeat(e.Fill, e.Repeat) + e.Content
+}
+
+// riirRecord is a stored plugin record; with Repeat > 0 its data is a JSON
+// string of that many 'z'.
+type riirRecord struct {
+	PluginID   string `json:"plugin_id"`
+	ResourceID string `json:"resource_id"`
+	RecordKey  string `json:"record_key"`
+	DataJSON   string `json:"data_json"`
+	Enabled    bool   `json:"enabled"`
+	Repeat     int    `json:"repeat,omitempty"`
+}
+
+type riirTree struct {
+	Missing bool            `json:"missing,omitempty"`
+	File    bool            `json:"file,omitempty"`
+	Entries []riirTreeEntry `json:"entries"`
+}
+
+type riirCatalogInput struct {
+	Config  json.RawMessage      `json:"config"`
+	Tree    riirTree             `json:"tree"`
+	WithDB  bool                 `json:"with_db"`
+	States  []store.PluginState  `json:"states,omitempty"`
+	Records []riirRecord         `json:"records,omitempty"`
+}
+
+type riirUpdatesInput struct {
+	Applied  riirTree `json:"applied"`
+	Detected riirTree `json:"detected"`
+	Selected []string `json:"selected,omitempty"`
+}
+
+type riirSelectionInput struct {
+	IDs     []string              `json:"ids"`
+	Updates []PluginCatalogUpdate `json:"updates"`
+}
+
+type riirServicesInput struct {
+	Plugin    json.RawMessage `json:"plugin"`
+	Candidate json.RawMessage `json:"candidate,omitempty"`
+}
+
+type riirCorePlansInput struct {
+	Plugin   json.RawMessage `json:"plugin"`
+	Resource PluginResource  `json:"resource"`
+	Config   json.RawMessage `json:"config"`
+}
+
+type riirNetPolicyInput struct {
+	Control   json.RawMessage `json:"control"`
+	Operation string          `json:"operation"`
+	Interface string          `json:"interface"`
+	Host      string          `json:"host"`
+	IP        string          `json:"ip"`
+	Port      int             `json:"port"`
+}
+
+// riirPluginJSON is a LoadedPlugin's test description: the manifest part
+// and the registered surface (Go's LoadedPlugin decode fills only the
+// manifest).
+type riirPluginJSON struct {
+	ID        string           `json:"id"`
+	Version   string           `json:"version"`
+	Stability string           `json:"stability"`
+	Status    string           `json:"status"`
+	Actions   []PluginAction   `json:"actions"`
+	Resources []PluginResource `json:"resources"`
+	Services  []PluginService  `json:"services"`
+}
+
+func (p riirPluginJSON) plugin() LoadedPlugin {
+	out := LoadedPlugin{PluginManifest: PluginManifest{ID: p.ID, Version: p.Version, Stability: p.Stability}}
+	out.Status = p.Status
+	out.Actions = p.Actions
+	out.Resources = p.Resources
+	out.Services = p.Services
+	return out
+}
+
+func riirDecodePlugin(raw json.RawMessage) (LoadedPlugin, error) {
+	var p riirPluginJSON
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return LoadedPlugin{}, err
+	}
+	return p.plugin(), nil
+}
+
+// ---- trees ----
+
+// riirGoFileMode is a Unix mode (0o4755) as Go's os.FileMode bits, which
+// os.Chmod needs to set setuid, setgid and sticky.
+func riirGoFileMode(mode uint32) os.FileMode {
+	m := os.FileMode(mode & 0o777)
+	if mode&0o4000 != 0 {
+		m |= os.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		m |= os.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		m |= os.ModeSticky
+	}
+	return m
+}
+
+func riirWriteTree(t *testing.T, root string, tree riirTree) {
+	t.Helper()
+	if tree.Missing {
+		return
+	}
+	if tree.File {
+		if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := riirUnixNano(1_700_000_000_000_000_000)
+		if err := os.Chtimes(root, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range tree.Entries {
+		path := filepath.Join(root, filepath.FromSlash(entry.Path))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case entry.Dir:
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		case entry.Symlink != "":
+			if err := os.Symlink(entry.Symlink, path); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		default:
+			if err := os.WriteFile(path, []byte(entry.content()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mode := entry.Mode
+		if mode == 0 {
+			mode = 0o644
+			if entry.Dir {
+				mode = 0o755
+			}
+		}
+		if err := os.Chmod(path, riirGoFileMode(mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Fixed mtimes, parents last.
+	paths := make([]string, 0, len(tree.Entries))
+	for _, entry := range tree.Entries {
+		if entry.Symlink == "" {
+			paths = append(paths, entry.Path)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	for _, rel := range paths {
+		var mtime int64 = 1_700_000_000_000_000_000
+		for _, entry := range tree.Entries {
+			if entry.Path == rel && entry.MtimeNanos != 0 {
+				mtime = entry.MtimeNanos
+			}
+		}
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		ts := riirUnixNano(mtime)
+		if err := os.Chtimes(path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// ---- generation ----
+
+func riirManifest(fields map[string]any) string {
+	data, _ := json.Marshal(fields)
+	return string(data)
+}
+
+func riirBaseManifest(id string) map[string]any {
+	return map[string]any{"api_version": "v1", "id": id, "name": "Plugin " + id, "version": "1.0.0", "kind": "control"}
+}
+
+func riirFileEntry(path, content string) riirTreeEntry {
+	return riirTreeEntry{Path: path, Content: content}
+}
+
+func riirPluginEntries(dir string, manifest map[string]any, extra ...riirTreeEntry) []riirTreeEntry {
+	entries := []riirTreeEntry{riirFileEntry(dir+"/plugin.json", riirManifest(manifest))}
+	return append(entries, extra...)
+}
+
+func riirGenerateCatalogCases() []riirCatalogCase {
+	enabled := json.RawMessage(`{"plugins_enabled":true,"plugins_min_sandbox_level":"none","plugins_require_signed_packages":false}`)
+	var cases []riirCatalogCase
+	add := func(name string, linuxOnly bool, input riirCatalogInput) {
+		if input.Config == nil {
+			input.Config = enabled
+		}
+		data, _ := json.Marshal(input)
+		cases = append(cases, riirCatalogCase{Op: "catalog", Name: name, LinuxOnly: linuxOnly, Data: data})
+	}
+	add("disabled", false, riirCatalogInput{Config: json.RawMessage(`{}`), Tree: riirTree{Entries: riirPluginEntries("a", riirBaseManifest("a"))}})
+	add("missing_dir", false, riirCatalogInput{Tree: riirTree{Missing: true}})
+	add("file_root", true, riirCatalogInput{Tree: riirTree{File: true}})
+	add("empty_dir", false, riirCatalogInput{Tree: riirTree{}})
+	add("non_plugin_dirs", false, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{
+		riirFileEntry("include/helper.h", "#pragma once\n"), riirFileEntry("loose.txt", "x"),
+		riirFileEntry("p/plugin.json", riirManifest(riirBaseManifest("p"))),
+	}}})
+	add("dataplane_and_limits", false, riirCatalogInput{
+		Config: json.RawMessage(`{"plugins_enabled":true,"plugins_dataplane_enabled":true,"plugins_remote_install_enabled":true,"plugins_min_sandbox_level":"Partial","plugins_resource_limits":{"objects_per_plugin":4,"plugin_database_mb":1}}`),
+		Tree:   riirTree{Entries: riirPluginEntries("one", riirBaseManifest("one"))},
+	})
+
+	// Manifests: valid and broken.
+	manifests := []struct {
+		name   string
+		fields map[string]any
+		raw    string
+	}{
+		{name: "minimal", fields: riirBaseManifest("minimal")},
+		{name: "full", fields: map[string]any{"api_version": "v1", "id": "full", "name": " Full ", "version": "1.2.3", "description": "d", "kind": "pipeline", "stability": "preview",
+			"dependencies": []any{map[string]any{"id": "dep_plugin", "version": "^1.0.0", "optional": true}}, "conflicts": []any{map[string]any{"id": "other_plugin"}}}},
+		{name: "reserved_id", fields: map[string]any{"id": "veer_core", "name": "x", "version": "1.0.0"}},
+		{name: "reserved_pipeline_id", fields: map[string]any{"id": "veer", "name": "x", "version": "1.0.0"}},
+		{name: "bad_id", fields: map[string]any{"id": "Bad ID", "name": "x", "version": "1.0.0"}},
+		{name: "upper_id", fields: map[string]any{"id": "UPPER", "name": "x", "version": "1.0.0"}},
+		{name: "bad_version", fields: map[string]any{"id": "bv", "name": "x", "version": "1.0"}},
+		{name: "no_name", fields: map[string]any{"id": "nn", "version": "1.0.0"}},
+		{name: "bad_kind", fields: map[string]any{"id": "bk", "name": "x", "version": "1.0.0", "kind": "weird"}},
+		{name: "bad_stability", fields: map[string]any{"id": "bs", "name": "x", "version": "1.0.0", "stability": "beta"}},
+		{name: "deprecated", fields: map[string]any{"id": "dep", "name": "x", "version": "1.0.0", "stability": "deprecated"}},
+		{name: "runtime_owned", fields: map[string]any{"id": "ro", "name": "x", "version": "1.0.0", "hooks": []any{}}},
+		{name: "unknown_field", fields: map[string]any{"id": "uf", "name": "x", "version": "1.0.0", "colour": "red"}},
+		{name: "duplicate_key", raw: `{"id":"dk","id":"dk2","name":"x","version":"1.0.0"}`},
+		{name: "not_json", raw: `{not json`},
+		{name: "empty_file", raw: ``},
+		{name: "array", raw: `[]`},
+		{name: "self_dependency", fields: map[string]any{"id": "sd", "name": "x", "version": "1.0.0", "dependencies": []any{map[string]any{"id": "sd"}}}},
+		{name: "dep_and_conflict", fields: map[string]any{"id": "dc", "name": "x", "version": "1.0.0", "dependencies": []any{map[string]any{"id": "z"}}, "conflicts": []any{map[string]any{"id": "z"}}}},
+		{name: "control_permissions", fields: map[string]any{"id": "cp", "name": "x", "version": "1.0.0", "control": map[string]any{"main": "control.js", "permissions": []any{"kv", "timer", "kv"}}}},
+		{name: "control_bad_permission", fields: map[string]any{"id": "cbp", "name": "x", "version": "1.0.0", "control": map[string]any{"main": "control.js", "permissions": []any{"root"}}}},
+		{name: "control_traversal", fields: map[string]any{"id": "ct", "name": "x", "version": "1.0.0", "control": map[string]any{"main": "../control.js"}}},
+		{name: "control_empty", fields: map[string]any{"id": "ce", "name": "x", "version": "1.0.0", "control": map[string]any{}}},
+		{name: "compat_runtime_ok", fields: map[string]any{"id": "cro", "name": "x", "version": "1.0.0", "compatibility": map[string]any{"runtime": ">=1.0.0", "control_api_abi": 1}}},
+		{name: "compat_runtime_bad", fields: map[string]any{"id": "crb", "name": "x", "version": "1.0.0", "compatibility": map[string]any{"runtime": ">=9.0.0"}}},
+		{name: "compat_abi_bad", fields: map[string]any{"id": "cab", "name": "x", "version": "1.0.0", "compatibility": map[string]any{"tc_pipeline_abi": 7}}},
+		{name: "compat_unknown_feature", fields: map[string]any{"id": "cuf", "name": "x", "version": "1.0.0", "compatibility": map[string]any{"features": []any{"no.such.feature"}}}},
+	}
+	for _, m := range manifests {
+		content := m.raw
+		if m.fields != nil {
+			content = riirManifest(m.fields)
+		}
+		entries := []riirTreeEntry{riirFileEntry("p_"+m.name+"/plugin.json", content)}
+		if m.fields != nil {
+			if control, ok := m.fields["control"].(map[string]any); ok {
+				if main, ok := control["main"].(string); ok && !strings.Contains(main, "..") {
+					entries = append(entries, riirFileEntry("p_"+m.name+"/"+main, "exports.onReconcile = function () {};\n"))
+				}
+			}
+		}
+		add("manifest_"+m.name, false, riirCatalogInput{Tree: riirTree{Entries: entries}})
+	}
+	// Host-dependent compatibility (os, arch, kernel).
+	for _, compat := range []map[string]any{
+		{"os": []any{"linux"}}, {"os": []any{"windows"}}, {"architectures": []any{"amd64"}}, {"architectures": []any{"arm64"}},
+		{"kernel": ">=5.0.0"}, {"kernel": "<4.0.0"}, {"features": []any{"control.native.v1"}},
+	} {
+		fields := riirBaseManifest("hostc")
+		fields["compatibility"] = compat
+		data, _ := json.Marshal(compat)
+		add("compat_host_"+strings.NewReplacer("{", "", "}", "", `"`, "", ":", "_", "[", "", "]", "", ",", "_", ">", "gt", "<", "lt", "=", "eq", ".", "_").Replace(string(data)), true,
+			riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("hostc", fields)}})
+	}
+
+	// Control scripts: hashes by stability.
+	for _, stability := range []string{"lab", "preview", "stable", ""} {
+		for _, sha := range []string{"", "right", "wrong"} {
+			fields := riirBaseManifest("ctl")
+			if stability != "" {
+				fields["stability"] = stability
+			}
+			control := map[string]any{"main": "control.js"}
+			switch sha {
+			case "right":
+				control["sha256"] = riirSHA256Hex("exports.onAction = function () {};\n")
+			case "wrong":
+				control["sha256"] = riirSHA256Hex("other")
+			}
+			fields["control"] = control
+			add(fmt.Sprintf("control_sha_%s_%s", stability, sha), false, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("ctl", fields,
+				riirFileEntry("ctl/control.js", "exports.onAction = function () {};\n"))}})
+		}
+	}
+	{
+		fields := riirBaseManifest("nomain")
+		fields["control"] = map[string]any{"main": "missing.js"}
+		add("control_main_missing", false, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("nomain", fields)}})
+		fields = riirBaseManifest("dirmain")
+		fields["control"] = map[string]any{"main": "sub"}
+		add("control_main_directory", false, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("dirmain", fields, riirTreeEntry{Path: "dirmain/sub", Dir: true})}})
+		fields = riirBaseManifest("linkmain")
+		fields["control"] = map[string]any{"main": "control.js"}
+		add("control_main_symlink_escape", true, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("linkmain", fields,
+			riirFileEntry("outside.js", "exports.x = 1;\n"), riirTreeEntry{Path: "linkmain/control.js", Symlink: "../outside.js"})}})
+		add("control_main_symlink_inside", true, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("linkmain", fields,
+			riirFileEntry("linkmain/real.js", "exports.x = 1;\n"), riirTreeEntry{Path: "linkmain/control.js", Symlink: "real.js"})}})
+		add("manifest_symlink_escape", true, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{
+			riirFileEntry("outside.json", riirManifest(riirBaseManifest("ms"))), {Path: "ms", Dir: true}, {Path: "ms/plugin.json", Symlink: "../outside.json"}}}})
+		add("manifest_symlink_dangling", true, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{{Path: "md", Dir: true}, {Path: "md/plugin.json", Symlink: "nowhere.json"}}}})
+		add("manifest_is_directory", false, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{{Path: "mdir/plugin.json", Dir: true}}}})
+		add("manifest_unreadable_mode", true, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{{Path: "mu/plugin.json", Content: riirManifest(riirBaseManifest("mu")), Mode: 0o200}}}})
+		add("plugin_dir_symlink", true, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{
+			riirFileEntry("real/plugin.json", riirManifest(riirBaseManifest("real"))), {Path: "alias", Symlink: "real"}}}})
+		add("manifest_oversized", false, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{{Path: "big/plugin.json", Fill: " ", Repeat: 1 << 20, Content: riirManifest(riirBaseManifest("big"))}}}})
+	}
+
+	// Native libraries (the host triple decides which is loaded).
+	for _, variant := range []string{"present", "missing", "sha_wrong", "two_triples", "register"} {
+		fields := riirBaseManifest("native")
+		library := map[string]any{"x86_64-linux-gnu": map[string]any{"path": "lib/libnative.so"}}
+		entries := []riirTreeEntry{riirFileEntry("native/lib/libnative.so", "\x7fELF fake library")}
+		control := map[string]any{"library": library, "permissions": []any{"kv"}}
+		switch variant {
+		case "missing":
+			entries = nil
+		case "sha_wrong":
+			library["x86_64-linux-gnu"] = map[string]any{"path": "lib/libnative.so", "sha256": riirSHA256Hex("x")}
+		case "two_triples":
+			library["aarch64-linux-gnu"] = map[string]any{"path": "lib/arm.so"}
+			entries = append(entries, riirFileEntry("native/lib/arm.so", "arm"))
+		case "register":
+			control["permissions"] = []any{"plugin.register", "ebpf.load"}
+			control["register"] = map[string]any{
+				"actions":      []any{map[string]any{"id": "go", "runtime_update": "runtime_query"}},
+				"ebpf_objects": []any{map[string]any{"id": "obj", "path": "obj.o"}},
+			}
+			entries = append(entries, riirFileEntry("native/obj.o", "fake object bytes"))
+		}
+		fields["control"] = control
+		add("native_"+variant, true, riirCatalogInput{Tree: riirTree{Entries: riirPluginEntries("native", fields, entries...)}})
+	}
+
+	// Duplicates, ordering, relationships.
+	add("duplicate_ids", false, riirCatalogInput{Tree: riirTree{Entries: append(
+		riirPluginEntries("b_src", riirBaseManifest("dup")), riirPluginEntries("a_src", riirBaseManifest("dup"))...)}})
+	add("duplicate_with_errors", false, riirCatalogInput{Tree: riirTree{Entries: []riirTreeEntry{
+		riirFileEntry("z1/plugin.json", "{"), riirFileEntry("z2/plugin.json", "{"), riirFileEntry("m/plugin.json", riirManifest(riirBaseManifest("veer_core")))}}})
+	{
+		a := riirBaseManifest("alpha")
+		a["dependencies"] = []any{map[string]any{"id": "beta", "version": "^1.0.0"}}
+		b := riirBaseManifest("beta")
+		b["version"] = "2.0.0"
+		c := riirBaseManifest("gamma")
+		c["dependencies"] = []any{map[string]any{"id": "delta"}}
+		d := riirBaseManifest("delta")
+		d["dependencies"] = []any{map[string]any{"id": "gamma"}}
+		e := riirBaseManifest("epsilon")
+		e["conflicts"] = []any{map[string]any{"id": "zeta", "version": "*"}}
+		f := riirBaseManifest("zeta")
+		g := riirBaseManifest("eta")
+		g["dependencies"] = []any{map[string]any{"id": "missing_plugin"}, map[string]any{"id": "optional_missing", "optional": true}}
+		entries := append(riirPluginEntries("alpha", a), riirPluginEntries("beta", b)...)
+		entries = append(entries, riirPluginEntries("gamma", c)...)
+		entries = append(entries, riirPluginEntries("delta", d)...)
+		entries = append(entries, riirPluginEntries("epsilon", e)...)
+		entries = append(entries, riirPluginEntries("zeta", f)...)
+		entries = append(entries, riirPluginEntries("eta", g)...)
+		add("relationships", false, riirCatalogInput{Tree: riirTree{Entries: entries}})
+		add("relationships_disabled_states", false, riirCatalogInput{Tree: riirTree{Entries: entries}, WithDB: true,
+			States: []store.PluginState{{PluginID: "beta", Enabled: false}, {PluginID: " ZETA ", Enabled: false}, {PluginID: "veer_core", Enabled: false}, {PluginID: "gamma", Enabled: true}}})
+	}
+	// States and database usage.
+	{
+		entries := append(riirPluginEntries("one", riirBaseManifest("one")), riirPluginEntries("two", riirBaseManifest("two"))...)
+		add("db_empty", false, riirCatalogInput{Tree: riirTree{Entries: entries}, WithDB: true})
+		add("db_records", false, riirCatalogInput{Tree: riirTree{Entries: entries}, WithDB: true,
+			Records: []riirRecord{
+				{PluginID: "one", ResourceID: "res", RecordKey: "a", DataJSON: `{"x":1}`, Enabled: true},
+				{PluginID: "one", ResourceID: "res", RecordKey: "b", DataJSON: `{"x":"` + strings.Repeat("y", 300) + `"}`, Enabled: false},
+				{PluginID: "gone", ResourceID: "res", RecordKey: "c", DataJSON: `[]`, Enabled: true},
+			}})
+		add("db_records_over_limit", false, riirCatalogInput{
+			Config: json.RawMessage(`{"plugins_enabled":true,"plugins_resource_limits":{"plugin_database_mb":1,"global_database_mb":1}}`),
+			Tree:   riirTree{Entries: entries}, WithDB: true,
+			Records: []riirRecord{{PluginID: "two", ResourceID: "res", RecordKey: "big", Repeat: 1100000, Enabled: true}}})
+		add("db_disabled_states", false, riirCatalogInput{Tree: riirTree{Entries: entries}, WithDB: true,
+			States: []store.PluginState{{PluginID: "two", Enabled: false}, {PluginID: "", Enabled: false}}})
+	}
+	// Random mixtures.
+	rng := rand.New(rand.NewSource(33))
+	for i := 0; i < 40; i++ {
+		var entries []riirTreeEntry
+		n := 1 + rng.Intn(5)
+		for j := 0; j < n; j++ {
+			id := fmt.Sprintf("r%d", rng.Intn(6))
+			src := fmt.Sprintf("src%d_%d", j, rng.Intn(3))
+			fields := riirBaseManifest(id)
+			fields["version"] = fmt.Sprintf("%d.%d.0", 1+rng.Intn(2), rng.Intn(3))
+			switch rng.Intn(6) {
+			case 0:
+				fields["dependencies"] = []any{map[string]any{"id": fmt.Sprintf("r%d", rng.Intn(6)), "version": "^1.0.0"}}
+			case 1:
+				fields["conflicts"] = []any{map[string]any{"id": fmt.Sprintf("r%d", rng.Intn(6))}}
+			case 2:
+				fields["stability"] = []string{"lab", "preview", "stable", "deprecated"}[rng.Intn(4)]
+			case 3:
+				delete(fields, "name")
+			}
+			entries = append(entries, riirPluginEntries(src, fields)...)
+		}
+		var states []store.PluginState
+		if rng.Intn(2) == 0 {
+			states = append(states, store.PluginState{PluginID: fmt.Sprintf("r%d", rng.Intn(6)), Enabled: false})
+		}
+		add(fmt.Sprintf("random_%02d", i), false, riirCatalogInput{Tree: riirTree{Entries: entries}, WithDB: len(states) > 0, States: states})
+	}
+	return cases
+}
+
+func riirGenerateFingerprintCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	add := func(name string, tree riirTree) {
+		data, _ := json.Marshal(tree)
+		cases = append(cases, riirCatalogCase{Op: "fingerprint", Name: name, LinuxOnly: true, Data: data})
+	}
+	add("missing", riirTree{Missing: true})
+	add("file", riirTree{File: true})
+	add("empty", riirTree{})
+	add("one_file", riirTree{Entries: []riirTreeEntry{riirFileEntry("a/plugin.json", "{}")}})
+	add("modes", riirTree{Entries: []riirTreeEntry{{Path: "a/x", Content: "x", Mode: 0o600}, {Path: "a/y", Content: "y", Mode: 0o755}, {Path: "a/sub", Dir: true, Mode: 0o700},
+		{Path: "b", Dir: true, Mode: 0o2775}, {Path: "c", Dir: true, Mode: 0o1777}, {Path: "d", Content: "z", Mode: 0o4755}}})
+	add("symlinks", riirTree{Entries: []riirTreeEntry{riirFileEntry("a/real", "r"), {Path: "a/link", Symlink: "real"}, {Path: "a/abs", Symlink: "/etc/hostname"}, {Path: "dangling", Symlink: "nowhere"}}})
+	add("unreadable", riirTree{Entries: []riirTreeEntry{{Path: "a/secret", Content: "s", Mode: 0o000}, riirFileEntry("a/ok", "ok")}})
+	add("nested_order", riirTree{Entries: []riirTreeEntry{riirFileEntry("b/z", "1"), riirFileEntry("a/b/c/d", "2"), riirFileEntry("a-b/x", "3"), riirFileEntry("a.b", "4"), riirFileEntry("A", "5")}})
+	add("unicode_names", riirTree{Entries: []riirTreeEntry{riirFileEntry("ü/文件", "x"), riirFileEntry("sp ace/f", "y")}})
+	add("big_file", riirTree{Entries: []riirTreeEntry{{Path: "big/blob", Fill: "b", Repeat: (16 << 20) + 1, MtimeNanos: 1_600_000_000_123_456_789}}})
+	add("exact_limit", riirTree{Entries: []riirTreeEntry{{Path: "big/blob", Fill: "c", Repeat: 16 << 20}}})
+	rng := rand.New(rand.NewSource(7))
+	for i := 0; i < 20; i++ {
+		var entries []riirTreeEntry
+		for j := 0; j < 1+rng.Intn(8); j++ {
+			path := fmt.Sprintf("p%d/f%d", rng.Intn(3), rng.Intn(5))
+			entries = append(entries, riirTreeEntry{Path: path, Content: fmt.Sprintf("content %d", rng.Intn(4)), Mode: []uint32{0o644, 0o600, 0o755}[rng.Intn(3)]})
+		}
+		add(fmt.Sprintf("random_%02d", i), riirTree{Entries: entries})
+	}
+	return cases
+}
+
+func riirGenerateUpdateCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	add := func(name string, linuxOnly bool, in riirUpdatesInput) {
+		data, _ := json.Marshal(in)
+		cases = append(cases, riirCatalogCase{Op: "updates", Name: name, LinuxOnly: linuxOnly, Data: data})
+		if len(in.Selected) > 0 || name == "classify" {
+			cases = append(cases, riirCatalogCase{Op: "merge", Name: name, LinuxOnly: true, Data: data})
+		}
+	}
+	manifest := func(id, version string) string {
+		m := riirBaseManifest(id)
+		m["version"] = version
+		return riirManifest(m)
+	}
+	classify := riirUpdatesInput{
+		Applied: riirTree{Entries: []riirTreeEntry{riirFileEntry("modified_plugin/plugin.json", manifest("modified_plugin", "1.0.0")),
+			riirFileEntry("removed_plugin/plugin.json", manifest("removed_plugin", "1.0.0")), riirFileEntry("stable_plugin/plugin.json", manifest("stable_plugin", "1.0.0"))}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("added_plugin/plugin.json", manifest("added_plugin", "1.0.0")),
+			riirFileEntry("modified_plugin/plugin.json", manifest("modified_plugin", "2.0.0")), riirFileEntry("stable_plugin/plugin.json", manifest("stable_plugin", "1.0.0"))}},
+	}
+	add("classify", false, classify)
+	sel := classify
+	sel.Selected = []string{"added_plugin"}
+	add("select_added", false, sel)
+	sel.Selected = []string{"removed_plugin", "modified_plugin"}
+	add("select_removed_modified", false, sel)
+	add("empty_applied", false, riirUpdatesInput{Applied: riirTree{Missing: true}, Detected: classify.Detected})
+	add("moved_source", false, riirUpdatesInput{
+		Applied:  riirTree{Entries: []riirTreeEntry{riirFileEntry("old_dir/plugin.json", manifest("mover", "1.0.0"))}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("new_dir/plugin.json", manifest("mover", "1.0.0"))}},
+		Selected: []string{"mover"},
+	})
+	add("content_only_change", false, riirUpdatesInput{
+		Applied:  riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.0.0")), riirFileEntry("p/ui/index.html", "one")}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.0.0")), riirFileEntry("p/ui/index.html", "two")}},
+		Selected: []string{"p"},
+	})
+	add("mode_only_change", true, riirUpdatesInput{
+		Applied:  riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.0.0")), {Path: "p/run.sh", Content: "x", Mode: 0o644}}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.0.0")), {Path: "p/run.sh", Content: "x", Mode: 0o755}}},
+	})
+	add("broken_manifests", false, riirUpdatesInput{
+		Applied:  riirTree{Entries: []riirTreeEntry{riirFileEntry("bad/plugin.json", "{"), riirFileEntry("ok/plugin.json", manifest("ok", "1.0.0"))}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("bad/plugin.json", "{ "), riirFileEntry("ok/plugin.json", manifest("ok", "1.0.1"))}},
+		Selected: []string{"ok", "invalid-1"},
+	})
+	add("symlink_in_plugin", true, riirUpdatesInput{
+		Applied:  riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.0.0"))}},
+		Detected: riirTree{Entries: []riirTreeEntry{riirFileEntry("p/plugin.json", manifest("p", "1.1.0")), riirFileEntry("p/lib/a.so", "a"), {Path: "p/lib/current.so", Symlink: "a.so"}}},
+		Selected: []string{"p"},
+	})
+	rng := rand.New(rand.NewSource(11))
+	for i := 0; i < 30; i++ {
+		var applied, detected []riirTreeEntry
+		ids := map[string]bool{}
+		for j := 0; j < 5; j++ {
+			id := fmt.Sprintf("u%d", j)
+			src := fmt.Sprintf("s%d", j)
+			v := rng.Intn(4)
+			if v != 0 {
+				applied = append(applied, riirFileEntry(src+"/plugin.json", manifest(id, fmt.Sprintf("1.%d.0", rng.Intn(2)))))
+			}
+			w := rng.Intn(4)
+			if w != 0 {
+				dsrc := src
+				if rng.Intn(4) == 0 {
+					dsrc = src + "_moved"
+				}
+				detected = append(detected, riirFileEntry(dsrc+"/plugin.json", manifest(id, fmt.Sprintf("1.%d.0", rng.Intn(2)))))
+			}
+			if v != 0 || w != 0 {
+				ids[id] = true
+			}
+		}
+		var selected []string
+		for j := 0; j < 5; j++ {
+			if id := fmt.Sprintf("u%d", j); ids[id] && rng.Intn(2) == 0 {
+				selected = append(selected, id)
+			}
+		}
+		add(fmt.Sprintf("random_%02d", i), false, riirUpdatesInput{Applied: riirTree{Entries: applied}, Detected: riirTree{Entries: detected}, Selected: selected})
+	}
+	return cases
+}
+
+func riirGenerateSelectionCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	updates := []PluginCatalogUpdate{{PluginID: "alpha", Change: "added"}, {PluginID: "beta", Change: "removed"}, {PluginID: "veer_core", Change: "modified"}}
+	for i, ids := range [][]string{
+		{"alpha"}, {" ALPHA ", "beta", "alpha"}, {}, nil, {"gamma"}, {"veer_core"}, {"veer"}, {"Bad ID"}, {""}, {"beta", "Bad"}, {"alpha", "gamma"},
+		{strings.Repeat("a", 64)}, {strings.Repeat("a", 65)}, {"-x"}, {"a_b-c"}, {"a.b"},
+	} {
+		data, _ := json.Marshal(riirSelectionInput{IDs: ids, Updates: updates})
+		cases = append(cases, riirCatalogCase{Op: "selection", Name: fmt.Sprintf("case_%02d", i), Data: data})
+	}
+	return cases
+}
+
+func riirGenerateCapabilityCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	for i, cfg := range []string{
+		"", `{}`, `{"plugins_enabled":true}`, `{"plugins_enabled":true,"plugins_dataplane_enabled":true}`, `{"plugins_dataplane_enabled":true}`,
+		`{"plugins_remote_install_enabled":true}`, `{"plugins_min_sandbox_level":"MINIMAL"}`, `{"plugins_min_sandbox_level":"bogus"}`,
+		`{"plugins_require_signed_packages":false}`, `{"plugins_resource_limits":{"objects_per_plugin":0,"hooks_per_plugin":5000,"map_memory_mb":2}}`,
+	} {
+		data, _ := json.Marshal(map[string]any{"config": json.RawMessage(nonEmptyJSON(cfg)), "nil": cfg == ""})
+		cases = append(cases, riirCatalogCase{Op: "capabilities", Name: fmt.Sprintf("case_%02d", i), Data: data})
+	}
+	return cases
+}
+
+func nonEmptyJSON(value string) string {
+	if value == "" {
+		return "{}"
+	}
+	return value
+}
+
+func riirGenerateServiceCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	addValidate := func(name string, p riirPluginJSON) {
+		raw, _ := json.Marshal(p)
+		data, _ := json.Marshal(riirServicesInput{Plugin: raw})
+		cases = append(cases, riirCatalogCase{Op: "services", Name: name, Data: data})
+	}
+	addUpgrade := func(name string, previous, candidate riirPluginJSON) {
+		a, _ := json.Marshal(previous)
+		b, _ := json.Marshal(candidate)
+		data, _ := json.Marshal(riirServicesInput{Plugin: a, Candidate: b})
+		cases = append(cases, riirCatalogCase{Op: "service_upgrade", Name: name, Data: data})
+	}
+	actions := []PluginAction{{ID: "apply", RuntimeUpdate: "runtime_apply", MaxPayloadBytes: 1024}, {ID: "status", RuntimeUpdate: "runtime_query", RequestSchemaVersion: 2, RequestSchemaDigest: "abc"}}
+	resources := []PluginResource{{ID: "cfg", Methods: []string{"list", "get"}, RuntimeUpdate: "manual", MaxRecords: 10, SecretFields: []string{"password"}}, {ID: "empty"}}
+	base := riirPluginJSON{ID: "provider", Version: "1.0.0", Actions: actions, Resources: resources}
+	for i, services := range [][]PluginService{
+		nil,
+		{{ID: "wan.adapter", Version: "1.0.0", Actions: []string{"apply"}}},
+		{{ID: " WAN.Adapter ", Version: "v1.0.0", Actions: []string{"status", "apply", "apply"}, Resources: []string{"cfg"}}},
+		{{ID: "bad id", Version: "1.0.0", Actions: []string{"apply"}}},
+		{{ID: "svc", Version: "1.0", Actions: []string{"apply"}}},
+		{{ID: "svc", Version: "", Actions: []string{"apply"}}},
+		{{ID: "svc", Version: "1.0.0"}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"missing"}}},
+		{{ID: "svc", Version: "1.0.0", Resources: []string{"missing"}}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"apply"}}, {ID: "svc", Version: "2.0.0", Actions: []string{"apply"}}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"Bad Action"}}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"apply"}, Description: strings.Repeat("d", 1025)}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"apply"}, Description: "a\x00b"}},
+		{{ID: "svc", Version: "1.0.0", Actions: []string{"apply"}, Description: "  padded  "}},
+		{{ID: "svc", Version: "1.0.0-rc.1+build", Actions: []string{"apply"}}},
+		{{ID: "ok", Version: "1.0.0", Actions: []string{"apply"}}, {ID: "bad", Version: "x", Actions: []string{"apply"}}},
+	} {
+		p := base
+		p.Services = services
+		addValidate(fmt.Sprintf("validate_%02d", i), p)
+	}
+	many := make([]string, 65)
+	for i := range many {
+		many[i] = fmt.Sprintf("a%d", i)
+	}
+	p := base
+	p.Services = []PluginService{{ID: "svc", Version: "1.0.0", Actions: many}}
+	addValidate("validate_too_many", p)
+
+	svc := func(id, version string, actions ...string) PluginService {
+		return PluginService{ID: id, Version: version, Actions: actions, Resources: []string{"cfg"}}
+	}
+	prev := base
+	prev.Services = []PluginService{svc("wan", "1.0.0", "apply", "status")}
+	for i, tc := range []struct {
+		version  string
+		services []PluginService
+		mutate   func(*riirPluginJSON)
+	}{
+		{"1.0.0", []PluginService{svc("wan", "1.0.0", "apply", "status")}, nil},
+		{"1.1.0", []PluginService{svc("wan", "1.0.0", "apply", "status")}, func(p *riirPluginJSON) { p.Actions = append([]PluginAction(nil), p.Actions...); p.Actions[0].MaxPayloadBytes = 2048 }},
+		{"1.1.0", []PluginService{svc("wan", "1.1.0", "apply", "status")}, func(p *riirPluginJSON) { p.Actions = append([]PluginAction(nil), p.Actions...); p.Actions[0].MaxPayloadBytes = 2048 }},
+		{"1.1.0", []PluginService{svc("wan", "1.1.0", "apply")}, nil},
+		{"1.1.0", []PluginService{svc("wan", "2.0.0", "apply")}, nil},
+		{"1.1.0", nil, nil},
+		{"2.0.0", nil, nil},
+		{"1.1.0", []PluginService{svc("wan", "0.9.0", "apply", "status")}, nil},
+		{"1.1.0", []PluginService{svc("wan", "bogus", "apply", "status")}, nil},
+		{"x", nil, nil},
+		{"1.1.0", []PluginService{svc("wan", "1.0.1", "apply", "status", "extra")}, func(p *riirPluginJSON) {
+			p.Actions = append(append([]PluginAction(nil), p.Actions...), PluginAction{ID: "extra"})
+		}},
+		{"1.1.0", []PluginService{svc("wan", "1.0.0", "apply", "status")}, func(p *riirPluginJSON) {
+			p.Resources = append([]PluginResource(nil), p.Resources...)
+			p.Resources[0].SecretFields = nil
+		}},
+	} {
+		cand := base
+		cand.Version = tc.version
+		cand.Services = tc.services
+		if tc.mutate != nil {
+			tc.mutate(&cand)
+		}
+		addUpgrade(fmt.Sprintf("upgrade_%02d", i), prev, cand)
+	}
+	return cases
+}
+
+func riirGenerateCorePlanCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	for i, tc := range []struct {
+		stability string
+		resources []string
+		target    string
+		cfg       string
+	}{
+		{"", nil, "egress_nat_plans", "{}"}, {"lab", []string{"egress_nat_plans"}, "egress_nat_plans", "{}"}, {"deprecated", []string{"forward_rule_plans"}, "forward_rule_plans", "{}"},
+		{"stable", []string{"ipv6_assignment_plans"}, "other", "{}"}, {"preview", []string{"dhcpv4_plans"}, "dhcpv4_plans", "{}"}, {"weird", []string{"dhcpv4_plans"}, "dhcpv4_plans", "{}"},
+		{" STABLE ", []string{"x"}, "forward_rule_plans", "{}"},
+	} {
+		p := riirPluginJSON{ID: "p", Stability: tc.stability, Status: "active"}
+		for _, id := range tc.resources {
+			p.Resources = append(p.Resources, PluginResource{ID: id})
+		}
+		raw, _ := json.Marshal(p)
+		data, _ := json.Marshal(riirCorePlansInput{Plugin: raw, Resource: PluginResource{ID: tc.target, RuntimeUpdate: []string{"", "manual", "runtime_apply", "none", "plugin_reconcile"}[i%5]}, Config: json.RawMessage(tc.cfg)})
+		cases = append(cases, riirCatalogCase{Op: "core_plans", Name: fmt.Sprintf("case_%02d", i), Data: data})
+	}
+	return cases
+}
+
+func riirGenerateNetPolicyCases() []riirCatalogCase {
+	var cases []riirCatalogCase
+	controls := []string{
+		`null`,
+		`{"net_access":[{"interfaces":["eth*"],"operations":["udp","tcp"]}]}`,
+		`{"net_access":[{"interfaces":["*"],"operations":["dns","http"],"remote_hosts":["example.com","*.example.org"],"remote_ports":[443]}]}`,
+		`{"net_access":[{"interfaces":["wan0"],"operations":["udp"],"remote_cidrs":["10.0.0.0/8","2001:db8::/32"]},{"interfaces":["wan*"],"operations":["udp"],"remote_ports":[53],"remote_cidrs":["192.168.1.0/24"]}]}`,
+		`{"net_access":[{"interfaces":["br-*-lan"],"operations":["http"]}]}`,
+	}
+	requests := []riirNetPolicyInput{
+		{Operation: "udp", Interface: "eth0", IP: "10.1.2.3", Port: 53},
+		{Operation: "tcp", Interface: "wan0", IP: "10.1.2.3", Port: 80},
+		{Operation: "http", Interface: "any", Host: "Example.COM.", Port: 443},
+		{Operation: "http", Interface: "any", Host: "a.example.org", Port: 443},
+		{Operation: "http", Interface: "any", Host: "example.org", Port: 443},
+		{Operation: "dns", Interface: "any", Host: "", Port: 0},
+		{Operation: "udp", Interface: "wan0", IP: "::ffff:10.9.9.9", Port: 9},
+		{Operation: "udp", Interface: "wan0", IP: "2001:db8::1", Port: 9},
+		{Operation: "udp", Interface: "wan1", IP: "192.168.1.5", Port: 53},
+		{Operation: "udp", Interface: "wan1", IP: "192.168.2.5", Port: 53},
+		{Operation: "udp", Interface: "wan1", IP: "192.168.1.5", Port: 54},
+		{Operation: "http", Interface: "br-x-lan", Host: "h", Port: 8080},
+		{Operation: "http", Interface: "br-lan", Host: "h", Port: 8080},
+		{Operation: "udp", Interface: "eth0", IP: "fe80::1", Port: 1},
+	}
+	for i, control := range controls {
+		for j, req := range requests {
+			req.Control = json.RawMessage(control)
+			data, _ := json.Marshal(req)
+			cases = append(cases, riirCatalogCase{Op: "net_policy", Name: fmt.Sprintf("c%d_r%02d", i, j), Data: data})
+		}
+	}
+	return cases
+}
+
+func TestRIIRPluginCatalogGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_PLUGIN_CATALOG_CASES")
+	if path == "" {
+		t.Skip("RIIR_PLUGIN_CATALOG_CASES is not set")
+	}
+	var cases []riirCatalogCase
+	cases = append(cases, riirGenerateCatalogCases()...)
+	cases = append(cases, riirGenerateFingerprintCases()...)
+	cases = append(cases, riirGenerateUpdateCases()...)
+	cases = append(cases, riirGenerateSelectionCases()...)
+	cases = append(cases, riirGenerateCapabilityCases()...)
+	cases = append(cases, riirGenerateServiceCases()...)
+	cases = append(cases, riirGenerateCorePlanCases()...)
+	cases = append(cases, riirGenerateNetPolicyCases()...)
+	data, err := json.MarshalIndent(cases, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- results ----
+
+func riirMaskCapabilities(caps *PluginRuntimeCapabilities) {
+	caps.HostOS = "$OS"
+	caps.HostArch = "$ARCH"
+	caps.KernelRelease = ""
+	caps.AvailableFeatures = nil
+	caps.FeatureStatus = nil
+}
+
+func riirCatalogResultFor(t *testing.T, c riirCatalogCase) riirCatalogResult {
+	out := riirCatalogResult{Op: c.Op, Name: c.Name}
+	setResult := func(v any, replacements ...string) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		for i := 0; i+1 < len(replacements); i += 2 {
+			text = strings.ReplaceAll(text, replacements[i], replacements[i+1])
+		}
+		out.Result = json.RawMessage(text)
+	}
+	setError := func(err error, replacements ...string) {
+		text := err.Error()
+		for i := 0; i+1 < len(replacements); i += 2 {
+			text = strings.ReplaceAll(text, replacements[i], replacements[i+1])
+		}
+		out.Error = text
+	}
+	switch c.Op {
+	case "catalog":
+		var in riirCatalogInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		var cfg Config
+		if err := json.Unmarshal(in.Config, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		base := t.TempDir()
+		dir := filepath.Join(base, "plugins")
+		riirWriteTree(t, dir, in.Tree)
+		cfg.PluginsDir = dir
+		var db store.RuleStore
+		if in.WithDB || len(in.Records) > 0 || len(in.States) > 0 {
+			sqlDB := openTestDB(t)
+			for _, state := range in.States {
+				if err := store.SetPluginEnabled(sqlDB, state.PluginID, state.Enabled); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, item := range in.Records {
+				record := store.PluginRecord{PluginID: item.PluginID, ResourceID: item.ResourceID, RecordKey: item.RecordKey, DataJSON: item.DataJSON, Enabled: item.Enabled}
+				if item.Repeat > 0 {
+					record.DataJSON = `"` + strings.Repeat("z", item.Repeat) + `"`
+				}
+				if _, err := store.AddPluginRecord(sqlDB, &record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db = sqlDB
+		}
+		catalog := loadPluginCatalogWithState(&cfg, db)
+		riirMaskCapabilities(&catalog.Runtime)
+		setResult(catalog, dir, "$DIR")
+	case "fingerprint":
+		var tree riirTree
+		if err := json.Unmarshal(c.Data, &tree); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(t.TempDir(), "plugins")
+		riirWriteTree(t, dir, tree)
+		fingerprint, err := buildPluginDirectoryFingerprint(dir)
+		setResult(fingerprint)
+		if err != nil {
+			setError(err, dir, "$DIR")
+		}
+		if cfgFingerprint, _ := buildPluginCatalogFingerprint(pluginsEnabledTestConfig(&Config{PluginsDir: dir})); cfgFingerprint != fingerprint {
+			t.Fatalf("%s: catalog fingerprint differs", c.Name)
+		}
+		// The cache gives the same text on a full and on a trusting scan.
+		cache := &pluginCatalogFingerprintCache{}
+		first, _ := cache.fingerprint(dir, riirUnixNano(1), pluginCatalogScanAuto)
+		second, _ := cache.fingerprint(dir, riirUnixNano(2), pluginCatalogScanTrustStat)
+		if first != fingerprint || second != fingerprint {
+			t.Fatalf("%s: cached fingerprint differs", c.Name)
+		}
+	case "updates", "merge":
+		var in riirUpdatesInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		base := t.TempDir()
+		appliedSrc := filepath.Join(base, "applied-src")
+		detectedSrc := filepath.Join(base, "detected-src")
+		riirWriteTree(t, appliedSrc, in.Applied)
+		riirWriteTree(t, detectedSrc, in.Detected)
+		if c.Op == "updates" {
+			updates := pluginCatalogUpdatesBetweenDirs(appliedSrc, detectedSrc)
+			setResult(riirUpdateRows(updates))
+			return out
+		}
+		enabled := true
+		applied, _, err := snapshotPluginCatalogDirectory(&Config{PluginsDir: appliedSrc, PluginsEnabledSetting: &enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer removePluginCatalogSnapshot(applied)
+		detected, _, err := snapshotPluginCatalogDirectory(&Config{PluginsDir: detectedSrc, PluginsEnabledSetting: &enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer removePluginCatalogSnapshot(detected)
+		updates := pluginCatalogUpdatesBetweenDirs(applied, detected)
+		selected := in.Selected
+		if len(selected) == 0 {
+			for _, update := range updates {
+				selected = append(selected, update.PluginID)
+			}
+		}
+		merged, fingerprint, err := mergeSelectedPluginCatalogUpdates(applied, detected, updates, selected)
+		if err != nil {
+			setError(err, applied, "$APPLIED", detected, "$DETECTED")
+			return out
+		}
+		defer removePluginCatalogSnapshot(merged)
+		if direct, _ := buildPluginDirectoryFingerprint(merged); direct != fingerprint {
+			t.Fatalf("%s: merged fingerprint differs", c.Name)
+		}
+		remaining := pluginCatalogUpdatesBetweenDirs(merged, detected)
+		setResult(map[string]any{"fingerprint": fingerprint, "remaining": riirUpdateRows(remaining)})
+	case "selection":
+		var in riirSelectionInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		selected, err := normalizePluginCatalogUpdateSelection(in.IDs, in.Updates)
+		if err != nil {
+			setError(err)
+		} else {
+			setResult(selected)
+		}
+	case "capabilities":
+		var in struct {
+			Config json.RawMessage `json:"config"`
+			Nil    bool            `json:"nil"`
+		}
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		var cfg *Config
+		if !in.Nil {
+			cfg = &Config{}
+			if err := json.Unmarshal(in.Config, cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		caps := pluginRuntimeCapabilities(cfg)
+		riirMaskCapabilities(&caps)
+		setResult(caps)
+	case "services":
+		var in riirServicesInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		plugin, err := riirDecodePlugin(in.Plugin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validatePluginServices(&plugin); err != nil {
+			setError(err)
+		}
+		signatures := make([]string, 0, len(plugin.Services))
+		for _, service := range plugin.Services {
+			signatures = append(signatures, pluginServiceContractSignature(plugin, service))
+		}
+		setResult(map[string]any{"services": plugin.Services, "signatures": signatures})
+	case "service_upgrade":
+		var in riirServicesInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		previous, err := riirDecodePlugin(in.Plugin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate, err := riirDecodePlugin(in.Candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validatePluginServiceContractUpgrade(previous, candidate); err != nil {
+			setError(err)
+		} else {
+			setResult("ok")
+		}
+	case "core_plans":
+		var in riirCorePlansInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		plugin, err := riirDecodePlugin(in.Plugin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg Config
+		_ = json.Unmarshal(in.Config, &cfg)
+		catalog := PluginCatalog{Plugins: []LoadedPlugin{plugin}}
+		setResult(map[string]any{
+			"mutation_status":     pluginResourceMutationStatus(in.Resource),
+			"resource_affects":    pluginResourceAffectsActiveCorePlans(plugin, in.Resource, &cfg),
+			"plugin_may_affect":   pluginMayAffectActiveCorePlans(plugin, &cfg),
+			"catalog_may_affect":  pluginCatalogMayAffectActiveCorePlans(catalog, &cfg),
+			"stability_allowed":   riirAllowed(pluginControlStabilityAllowed(plugin, &cfg)),
+			"registration_allowed": riirAllowed(pluginControlRegistrationAllowed(plugin)),
+		})
+	case "net_policy":
+		var in riirNetPolicyInput
+		if err := json.Unmarshal(c.Data, &in); err != nil {
+			t.Fatal(err)
+		}
+		var control *PluginControl
+		if err := json.Unmarshal(in.Control, &control); err != nil {
+			t.Fatal(err)
+		}
+		plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: "p", Control: control}}
+		var ip net.IP
+		if in.IP != "" {
+			ip = net.ParseIP(in.IP)
+		}
+		policy, err := pluginControlNetEndpointPolicyFor(plugin, in.Operation, in.Interface, in.Host, ip, in.Port)
+		if err != nil {
+			setError(err)
+		}
+		setResult(map[string]any{
+			"authorized":  policy.Authorized,
+			"any_ip":      policy.AnyIP,
+			"prefixes":    len(policy.Prefixes),
+			"has_access":  pluginControlHasNetAccess(plugin, in.Operation, in.Interface),
+			"has_any":     pluginControlHasAnyNetAccess(plugin, in.Operation),
+			"pattern_hit": pluginInterfacePatternMatches(in.Interface+"*", in.Interface+"x"),
+		})
+	default:
+		t.Fatalf("unknown op %q", c.Op)
+	}
+	return out
+}
+
+func riirAllowed(ok bool, reason string) map[string]any {
+	return map[string]any{"ok": ok, "reason": reason}
+}
+
+type riirUpdateRow struct {
+	PluginCatalogUpdate
+	AppliedSource  string `json:"applied_source"`
+	DetectedSource string `json:"detected_source"`
+}
+
+// riirUpdateRows: the updates with their private sources, in a total
+// order (Go sorts by plugin id only, over map iteration order).
+func riirUpdateRows(updates []PluginCatalogUpdate) []riirUpdateRow {
+	rows := make([]riirUpdateRow, 0, len(updates))
+	for _, update := range updates {
+		rows = append(rows, riirUpdateRow{PluginCatalogUpdate: update, AppliedSource: update.appliedSource, DetectedSource: update.detectedSource})
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, _ := json.Marshal(rows[i])
+		b, _ := json.Marshal(rows[j])
+		return string(a) < string(b)
+	})
+	return rows
+}
+
+func TestRIIRPluginCatalogFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PLUGIN_CATALOG_CASES")
+	resultsPath := os.Getenv("RIIR_PLUGIN_CATALOG_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_PLUGIN_CATALOG_CASES/RESULTS are not set")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirCatalogCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, c := range cases {
+		result := riirCatalogResultFor(t, c)
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, string(line))
+	}
+	if err := os.WriteFile(resultsPath, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

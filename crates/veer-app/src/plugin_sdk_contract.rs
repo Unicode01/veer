@@ -141,80 +141,9 @@ pub fn decode_plugin_sdk_api_contract(data: &[u8]) -> Result<PluginSDKAPIContrac
 
 /// Items of other groups the contract is built from (faithful copies).
 pub mod pending {
-    use crate::model::{
-        PluginNetfilterPipelineCapabilities, PluginPacketMetadataCapabilities, PluginTCPipelineCapabilities,
-        PluginXDPPipelineCapabilities,
+    pub use crate::plugin_runtime::{
+        plugin_netfilter_pipeline_capabilities, plugin_packet_metadata_capabilities, plugin_tc_pipeline_capabilities, plugin_xdp_pipeline_capabilities,
     };
-    use crate::plugin_manifest::pending::*;
-
-    use super::strings;
-
-    /// RIIR-NEEDS(3c-3): the `TCPipeline` part of plugin_runtime.go
-    /// `pluginRuntimeCapabilities` (faithful).
-    pub fn plugin_tc_pipeline_capabilities() -> PluginTCPipelineCapabilities {
-        PluginTCPipelineCapabilities {
-            program_array_entries: PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES,
-            stage_hook_limit: PLUGIN_TC_PIPELINE_STAGE_HOOK_LIMIT,
-            direction_hook_limit: PLUGIN_TC_PIPELINE_DIRECTION_HOOK_LIMIT,
-            stage_hook_capacity: PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY,
-            hook_limit_scope: PLUGIN_HOOK_LIMIT_SCOPE_INTERFACE.to_string(),
-            directions: strings(&[PLUGIN_PIPELINE_DIRECTION_FORWARD, PLUGIN_PIPELINE_DIRECTION_REPLY]),
-            phases: strings(&[PLUGIN_PIPELINE_PHASE_AROUND_CORE, PLUGIN_PIPELINE_PHASE_AFTER_APPLY]),
-            hook_stages: strings(&[
-                PLUGIN_PIPELINE_DIRECTION_FORWARD,
-                PLUGIN_PIPELINE_DIRECTION_REPLY,
-                PLUGIN_PIPELINE_STAGE_PRE_FORWARD,
-                PLUGIN_PIPELINE_STAGE_POST_LOOKUP,
-                PLUGIN_PIPELINE_STAGE_POST_APPLY,
-                PLUGIN_PIPELINE_STAGE_PRE_REPLY,
-                PLUGIN_PIPELINE_STAGE_POST_REPLY,
-                PLUGIN_PIPELINE_STAGE_REPLY_APPLY,
-            ]),
-            attaches: strings(&["ingress", "egress", "both"]),
-        }
-    }
-
-    /// RIIR-NEEDS(3c-3): the `PacketMetadata` part of
-    /// `pluginRuntimeCapabilities` (faithful).
-    pub fn plugin_packet_metadata_capabilities() -> PluginPacketMetadataCapabilities {
-        PluginPacketMetadataCapabilities {
-            abi: 1,
-            binding_limit: PLUGIN_PACKET_METADATA_BINDING_LIMIT,
-            namespace_limit: PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT,
-            payload_max_bytes: PLUGIN_PACKET_METADATA_PAYLOAD_MAX_BYTES,
-            supported_access: strings(&[PLUGIN_PACKET_METADATA_ACCESS_READ, PLUGIN_PACKET_METADATA_ACCESS_READ_WRITE]),
-            requires_tc: true,
-            generation_isolated: true,
-        }
-    }
-
-    /// RIIR-NEEDS(3c-3): the `XDPPipeline` part of
-    /// `pluginRuntimeCapabilities` (faithful).
-    pub fn plugin_xdp_pipeline_capabilities() -> PluginXDPPipelineCapabilities {
-        PluginXDPPipelineCapabilities {
-            program_array_entries: PLUGIN_XDP_PIPELINE_PROGRAM_ARRAY_ENTRIES,
-            hook_limit: PLUGIN_XDP_PIPELINE_HOOK_LIMIT,
-            hook_capacity: PLUGIN_XDP_PIPELINE_HOOK_CAPACITY,
-            hook_limit_scope: PLUGIN_HOOK_LIMIT_SCOPE_INTERFACE.to_string(),
-            hook_stages: strings(&[PLUGIN_PIPELINE_STAGE_PRE_FORWARD, PLUGIN_PIPELINE_DIRECTION_FORWARD]),
-            attaches: strings(&["ingress"]),
-            requires_interfaces: true,
-        }
-    }
-
-    /// RIIR-NEEDS(3c-3): the `NetfilterPipeline` part of
-    /// `pluginRuntimeCapabilities` (faithful).
-    pub fn plugin_netfilter_pipeline_capabilities() -> PluginNetfilterPipelineCapabilities {
-        PluginNetfilterPipelineCapabilities {
-            hook_limit: PLUGIN_NETFILTER_PIPELINE_HOOK_LIMIT,
-            group_limit: PLUGIN_NETFILTER_PIPELINE_GROUP_LIMIT,
-            families: strings(&["inet", "ipv4", "ipv6"]),
-            hooks: strings(&["prerouting", "input", "forward", "output", "postrouting"]),
-            phases: strings(&["early", "raw", "mangle", "dstnat", "filter", "security", "srcnat", "late"]),
-            namespace_scoped: true,
-            interface_match_scope: false,
-        }
-    }
 
     /// RIIR-NEEDS(3c-4): plugin_native_worker.go `pluginNativeWorkerMethods`
     /// (faithful).

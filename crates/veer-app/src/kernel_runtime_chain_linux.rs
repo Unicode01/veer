@@ -1104,27 +1104,7 @@ pub mod pending {
 
     // ======== 3c-3: plugin_runtime_update.go ========
 
-    /// RIIR-NEEDS(3c-3): plugin_runtime_update.go `errPluginRuntimeTargetNotLoaded` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct PluginRuntimeTargetNotLoaded;
-
-    impl std::fmt::Display for PluginRuntimeTargetNotLoaded {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("plugin runtime target is not loaded")
-        }
-    }
-
-    impl std::error::Error for PluginRuntimeTargetNotLoaded {}
-
-    /// RIIR-NEEDS(3c-3): `errPluginRuntimeTargetNotLoaded` as an error.
-    pub fn err_plugin_runtime_target_not_loaded() -> anyhow::Error {
-        anyhow::Error::new(PluginRuntimeTargetNotLoaded)
-    }
-
-    /// RIIR-NEEDS(3c-3): `errors.Is(err, errPluginRuntimeTargetNotLoaded)`.
-    pub fn is_plugin_runtime_target_not_loaded(err: &anyhow::Error) -> bool {
-        err.chain().any(|e| e.downcast_ref::<PluginRuntimeTargetNotLoaded>().is_some())
-    }
+    pub use crate::plugin_runtime_update::{err_plugin_runtime_target_not_loaded, is_plugin_runtime_target_not_loaded, PluginRuntimeTargetNotLoaded};
 }
 
 #[cfg(test)]

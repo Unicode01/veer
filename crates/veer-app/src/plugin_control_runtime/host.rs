@@ -622,9 +622,9 @@ impl PluginControlHost {
             let runtime = self.runtime();
             let catalog_cfg = pending::plugin_catalog_config_for_process(
                 super::plugin_control_process_manager(runtime.as_deref()).as_deref(),
-                self.cfg(),
+                self.cfg().as_deref(),
             );
-            let catalog = pending::load_plugin_catalog_with_control_registration_and_state(catalog_cfg.as_deref(), self.db().as_ref());
+            let catalog = pending::load_plugin_catalog_with_control_registration_and_state(catalog_cfg.as_ref(), self.db().as_ref());
             found = catalog.plugins.iter().find(|candidate| candidate.id() == plugin_id).cloned();
         }
         match found {

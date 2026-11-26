@@ -68,6 +68,8 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use host::{throwf, GO_NIL_DEREFERENCE};
+pub(crate) use timers::clear_plugin_timers_locked;
 pub use host::{
     decode_plugin_control_hex_bytes, delete_plugin_control_record, format_plugin_control_mac, parse_plugin_control_ether_type,
     parse_plugin_control_mac, parse_plugin_control_uint, upsert_plugin_control_record, valid_plugin_control_handler_name, HostResult,
@@ -377,6 +379,9 @@ pub struct PluginControlControllers {
     pub action_update_provider: Option<Arc<dyn PluginActionRuntimeUpdateProvider>>,
     /// Go `mapController.(*ProcessManager)`.
     pub process_manager: Option<Weak<crate::procmgr::ProcessManager>>,
+    /// Go `mapController.(pluginAttachmentStatusProvider)`
+    /// (plugin_control_attachments.go).
+    pub attachment_status: Option<Arc<dyn crate::plugin_control_attachments::PluginAttachmentStatusProvider>>,
 }
 
 // ---- the manager ----
@@ -771,7 +776,7 @@ impl PluginControlManager {
             let mut st = self.mu.lock();
             st.snapshot = PluginRuntimeSnapshot { plugins: Some(states), surfaces: Some(surfaces) };
         }
-        pending::reconcile_plugin_control_circuits(self, previous_plugins.as_ref(), &registered_by_id);
+        self.reconcile_plugin_control_circuits(previous_plugins.as_ref(), &registered_by_id);
         pending::reconcile_plugin_event_subscriptions(self, &registered_by_id);
         pending::stop_all_plugin_ring_subscriptions(self);
         pending::publish_plugin_lifecycle_changes(self, previous_plugins.as_ref(), &registered_by_id);
@@ -889,10 +894,10 @@ impl PluginControlManager {
             }
         }
         let catalog_cfg = match plugin_control_process_manager(Some(self)) {
-            Some(pm) => pending::applied_plugin_catalog_config(&pm, &cfg),
-            None => cfg.clone(),
+            Some(pm) => pm.applied_plugin_catalog_config(Some(&cfg)).0,
+            None => (*cfg).clone(),
         };
-        let catalog = pending::load_plugin_catalog_with_state(&catalog_cfg, self.db.as_ref());
+        let catalog = pending::load_plugin_catalog_with_state(Some(&catalog_cfg), self.db.as_ref().map(|db| db as &dyn veer_store::RuleStore));
         let mut registered_by_id: BTreeMap<String, LoadedPlugin> = BTreeMap::new();
         for plugin in catalog.plugins.iter() {
             if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE || plugin.control_main_path.is_empty() {

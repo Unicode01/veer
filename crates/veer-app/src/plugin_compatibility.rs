@@ -11,7 +11,7 @@ use veer_gocompat::json::GoSlice;
 
 use crate::config::go_trim_space;
 use crate::host_summary::{GOARCH, GOOS};
-use crate::model::{LoadedPlugin, PluginCatalog, PluginCompatibility, PluginConflict, PluginDependency, PluginRuntimeState};
+use crate::model::{LoadedPlugin, PluginCatalog, PluginCompatibility, PluginConflict, PluginDependency};
 use crate::plugin_manifest::pending::*;
 use crate::plugin_manifest::{normalize_plugin_tokens, trim_lower};
 
@@ -252,25 +252,7 @@ pub fn validate_plugin_relationship_overlap(dependencies: &[PluginDependency], c
     Ok(())
 }
 
-/// Go `externalPluginRuntimeState` (plugin_runtime.go).
-/// RIIR-NEEDS(3c-3): faithful copy.
-pub fn external_plugin_runtime_state() -> PluginRuntimeState {
-    PluginRuntimeState {
-        mode: PLUGIN_RUNTIME_MODE_REGISTERED.to_string(),
-        reason: "external dataplane loading is disabled or no supported tc pipeline hook was registered; the plugin is limited to discovery, plugin control, object validation, and static UI assets".to_string(),
-        ..Default::default()
-    }
-}
-
-/// Go `invalidPluginRuntimeState` (plugin_runtime.go).
-/// RIIR-NEEDS(3c-3): faithful copy.
-pub fn invalid_plugin_runtime_state() -> PluginRuntimeState {
-    PluginRuntimeState {
-        mode: PLUGIN_RUNTIME_MODE_INVALID.to_string(),
-        reason: "plugin manifest, object, hook, or UI asset validation failed".to_string(),
-        ..Default::default()
-    }
-}
+pub use crate::plugin_runtime::{external_plugin_runtime_state, invalid_plugin_runtime_state};
 
 /// Go `resolvePluginCatalogRelationships`: compatibility, conflicts,
 /// required dependencies and their cycles, applied to the catalog's

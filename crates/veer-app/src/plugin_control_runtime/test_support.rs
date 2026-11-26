@@ -2,16 +2,13 @@
 //! plugin_test_config_test.go): test plugins on disk, a loader for them,
 //! and runtime helpers. Later groups port their JS-driven Go tests on it.
 //!
-//! The catalog loader is 3c-3's; until it lands, [`test_catalog`] stands
-//! in for it in the crate's tests (`load_plugin_catalog_with_state` and
-//! the control-registration loader route here under `cfg(test)`): it reads
-//! each plugin directory's manifest with 3c-1's decoder, normalises it,
-//! and sets what Go's scan sets (root, control path, status, limits,
-//! enabled state from the database). It does not verify hashes, objects
-//! or UI assets.
+//! [`test_catalog`] is the real catalog loader (3c-3's
+//! `load_plugin_catalog_with_state`); the control-registration loader
+//! (3c-10's) routes to it under `cfg(test)` until 3c-10 lands, so its
+//! catalog has no registered surfaces.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,8 +17,8 @@ use veer_store::Db;
 
 use super::{new_plugin_control_manager, PluginControlControllers, PluginControlManager};
 use crate::model::{Config, LoadedPlugin, PluginCatalog};
-use crate::plugin_manifest::pending::{PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_DISABLED, PLUGIN_STATUS_ERROR};
-use crate::plugin_manifest::{normalize_plugin_manifest, unmarshal_plugin_manifest, PLUGIN_MANIFEST_RUNTIME_FIELDS};
+use crate::plugin_manifest::pending::{PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_ERROR};
+use crate::plugin_manifest::PLUGIN_MANIFEST_RUNTIME_FIELDS;
 
 pub use crate::db::test_support::{open_test_db, TempDir, TestDb};
 
@@ -148,60 +145,123 @@ pub fn write_plugin_control_script(plugins_dir: &Path, name: &str, source: &str)
     std::fs::write(dir.join("control.js"), source).expect("write control.js");
 }
 
-/// One test plugin directory as Go's catalog scan would load it.
-pub fn load_test_plugin_dir(dir: &Path, cfg: Option<&Config>) -> LoadedPlugin {
-    let data = std::fs::read(dir.join("plugin.json")).expect("read plugin.json");
-    let mut plugin = match unmarshal_plugin_manifest(&data).and_then(|mut manifest| normalize_plugin_manifest(&mut manifest).map(|_| manifest)) {
-        Ok(manifest) => LoadedPlugin::from_manifest(manifest),
-        Err(err) => LoadedPlugin { status: PLUGIN_STATUS_ERROR.to_string(), error: format!("{err:#}"), ..Default::default() },
-    };
-    plugin.root_dir = dir.to_string_lossy().into_owned();
-    plugin.source = "external".to_string();
-    plugin.resource_limits = crate::plugin_resource_limits::plugin_resource_limits_from_config(cfg);
-    if plugin.status.is_empty() {
-        plugin.status = PLUGIN_STATUS_ACTIVE.to_string();
-        plugin.enabled = true;
-    }
-    if let Some(main) = plugin.control().map(|control| control.main.clone()).filter(|main| !main.is_empty()) {
-        plugin.control_main_path = dir.join(main).to_string_lossy().into_owned();
-    }
-    plugin
+/// The catalog of `cfg.plugins_dir` with the database's enabled states
+/// (Go `loadPluginCatalogWithState`).
+pub fn test_catalog(cfg: &Config, db: Option<&Db>) -> PluginCatalog {
+    crate::plugin_runtime::load_plugin_catalog_with_state(Some(cfg), db.map(|db| db as &dyn veer_store::RuleStore))
 }
 
-/// The test stand-in for 3c-3's catalog loader over `cfg.plugins_dir`
-/// (plugins sorted by id; the database's disabled states applied).
-pub fn test_catalog(cfg: &Config, db: Option<&Db>) -> PluginCatalog {
-    let mut plugins: Vec<LoadedPlugin> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&cfg.plugins_dir) {
-        let mut dirs: Vec<PathBuf> = entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.join("plugin.json").is_file()).collect();
-        dirs.sort();
-        for dir in dirs {
-            plugins.push(load_test_plugin_dir(&dir, Some(cfg)));
-        }
+/// Go `setTestPluginControlSHA`: the control script's sha256 written into
+/// the manifest.
+pub fn set_test_plugin_control_sha(plugins_dir: &Path, name: &str) {
+    let manifest_path = plugins_dir.join(name).join("plugin.json");
+    let data = std::fs::read(&manifest_path).expect("read plugin.json");
+    let mut doc: BTreeMap<String, GoValue> = json::from_slice(&data).expect("decode plugin.json");
+    let mut control = match doc.remove("control") {
+        Some(GoValue::Object(control)) => control,
+        _ => BTreeMap::from([("main".to_string(), GoValue::String("control.js".to_string()))]),
+    };
+    if control.contains_key("library") {
+        doc.insert("control".to_string(), GoValue::Object(control));
+        return;
     }
-    if let Some(db) = db {
-        for plugin in plugins.iter_mut() {
-            if let Ok(Some(state)) = veer_store::plugin_state_or_nil(db, plugin.id()) {
-                if !state.enabled {
-                    plugin.enabled = false;
-                    plugin.status = PLUGIN_STATUS_DISABLED.to_string();
+    let mut main = control.get("main").map(|main| main.sprint().trim().to_string()).unwrap_or_default();
+    if main.is_empty() {
+        main = "control.js".to_string();
+        control.insert("main".to_string(), GoValue::String(main.clone()));
+    }
+    let sum = crate::plugin_object::sha256_file(&plugins_dir.join(name).join(&main).to_string_lossy()).expect("sha256 of control.main");
+    control.insert("sha256".to_string(), GoValue::String(sum));
+    doc.insert("control".to_string(), GoValue::Object(control));
+    std::fs::write(&manifest_path, json::marshal_indent(&GoValue::Object(doc), "", "  ").expect("encode plugin.json")).expect("write plugin.json");
+}
+
+/// The schema rows a completed first resource migration leaves for
+/// resources without a schema (version 1, no digest). The first migration
+/// itself is plugin_resource_migration.go's (3c-8, not ported yet), so
+/// tests whose plugins declare resources seed these rows first.
+pub fn seed_plugin_resource_schemas(db: &Db, resources: &[(&str, &str)]) {
+    for (plugin_id, resource_id) in resources {
+        veer_store::upsert_plugin_resource_schema_state(
+            db,
+            veer_store::PluginResourceSchemaState {
+                plugin_id: plugin_id.to_string(),
+                resource_id: resource_id.to_string(),
+                schema_version: 1,
+                status: "active".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("seed resource schema state");
+    }
+}
+
+/// Go `testSHA256Hex`.
+pub fn test_sha256_hex(value: &str) -> String {
+    crate::plugin_object::sha256_hex(value.as_bytes())
+}
+
+/// Go `loadPluginCatalogWithControlRegistration` (plugin_dataplane.go,
+/// 3c-10's) for the tests: the catalog with every executable plugin
+/// registered in a throwaway runtime and its surface applied. Go's global
+/// map budget (`enforcePluginCatalogGlobalResourceLimits`, 3c-8's) is left
+/// out; test plugins declare no objects.
+pub fn load_plugin_catalog_with_control_registration_for_test(cfg: &Arc<Config>) -> PluginCatalog {
+    let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(cfg));
+    apply_plugin_control_registration_surfaces_for_test(&mut catalog, cfg);
+    catalog
+}
+
+/// Go `applyPluginControlRegistrationSurfaces` (plugin_dataplane.go, 3c-10's)
+/// for the tests; see [`load_plugin_catalog_with_control_registration_for_test`].
+pub fn apply_plugin_control_registration_surfaces_for_test(catalog: &mut PluginCatalog, cfg: &Config) {
+    use crate::plugin_compatibility::{current_plugin_host_environment, plugin_catalog_execution_indexes, resolve_plugin_catalog_relationships};
+    let Some(rt) = new_plugin_control_manager(None, Some(Arc::new(cfg.clone())), PluginControlControllers::default()) else { return };
+    for index in plugin_catalog_execution_indexes(catalog) {
+        let plugin = catalog.plugins[index].clone();
+        if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE || plugin.control_main_path.is_empty() {
+            continue;
+        }
+        if !crate::plugin_control::plugin_control_registration_allowed(&plugin).0 {
+            continue;
+        }
+        match rt.run_plugin_control_with_surface(&plugin, super::PluginControlEvent::kind("register"), true) {
+            Err(err) => {
+                let entry = &mut catalog.plugins[index];
+                entry.status = PLUGIN_STATUS_ERROR.to_string();
+                entry.runtime = crate::plugin_runtime::invalid_plugin_runtime_state();
+                entry.error = format!("{err:#}");
+                entry.static_dir.clear();
+                entry.asset_base_path.clear();
+                *catalog = resolve_plugin_catalog_relationships(std::mem::take(catalog), &current_plugin_host_environment());
+            }
+            Ok(surface) => {
+                super::pending::apply_plugin_runtime_surface(&mut catalog.plugins[index], &surface);
+                if catalog.plugins[index].status != PLUGIN_STATUS_ACTIVE {
+                    *catalog = resolve_plugin_catalog_relationships(std::mem::take(catalog), &current_plugin_host_environment());
                 }
             }
         }
     }
-    PluginCatalog { external_plugins_enabled: cfg.plugins_enabled(), directory: cfg.plugins_dir.clone(), plugins: plugins.into(), ..Default::default() }
+    let _ = rt.close_runtime();
+    *catalog = resolve_plugin_catalog_relationships(std::mem::take(catalog), &current_plugin_host_environment());
 }
 
-/// The hook of the pending catalog loaders: the test catalog when the
-/// config names a directory.
+/// The hook of the pending control-registration loader (3c-10's
+/// `loadPluginCatalogWithControlRegistrationAndState`): the catalog with
+/// the stored states and the registration surfaces, then the relationships
+/// resolved again (Go `resolvePluginCatalogAfterRuntimeSurfaces`).
 pub fn test_catalog_override(cfg: &Config, db: Option<&Db>) -> Option<PluginCatalog> {
-    Some(test_catalog(cfg, db))
+    let mut catalog = test_catalog(cfg, db);
+    apply_plugin_control_registration_surfaces_for_test(&mut catalog, cfg);
+    crate::plugin_compatibility::clear_plugin_resolution_errors(&mut catalog);
+    Some(crate::plugin_compatibility::resolve_plugin_catalog_relationships(catalog, &crate::plugin_compatibility::current_plugin_host_environment()))
 }
 
 /// Go `loadTestPluginByID`: the catalog reconciled in a throwaway runtime,
 /// the registered surface applied, the plugin active.
 pub fn load_test_plugin_by_id(cfg: &Arc<Config>, id: &str) -> LoadedPlugin {
-    let mut catalog = test_catalog(cfg, None);
+    let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(cfg));
     let db = open_test_db();
     let rt = new_test_runtime(&db, cfg);
     let snapshot = rt.reconcile_catalog(&catalog);

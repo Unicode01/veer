@@ -433,7 +433,7 @@ impl ProcessManager {
         result.cooldown_summary = summarize_kernel_netlink_owner_retry_cooldown_source_counts(&cooldown.summary_counts);
         result.cooldown_scope = summarize_kernel_incremental_retry_owner_scope(&cooldown.owners);
         let cfg = self.cfg.clone();
-        let plugin_cfg = plugin_catalog_config_for_process(self, cfg.as_deref());
+        let plugin_cfg = plugin_catalog_config_for_process(Some(self), cfg.as_deref());
         let plugin_catalog = self.plugin_catalog_with_control_surface(cfg.as_deref());
 
         let fail = |mut result: KernelIncrementalRetryResult, detail: String| {
@@ -1722,10 +1722,7 @@ pub mod pending {
         rules.iter().map(|rule| rule.id).fold(0, i64::max)
     }
 
-    /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogConfigForProcess`.
-    pub fn plugin_catalog_config_for_process(pm: &ProcessManager, fallback: Option<&Config>) -> Option<Config> {
-        todo!("RIIR-NEEDS(3c-3): plugin_catalog_config_for_process")
-    }
+    pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
 
     impl ProcessManager {
         /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginCatalogWithControlSurface`.

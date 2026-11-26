@@ -173,79 +173,11 @@ pub fn clone_plugin_catalog(catalog: &PluginCatalog) -> PluginCatalog {
     catalog.clone()
 }
 
-/// Items of plugin_runtime.go and plugin_hot_reload.go (group 3c-3) the
-/// catalog modules use.
+/// Items of plugin_runtime.go and plugin_hot_reload.go (3c-3) the catalog
+/// modules use, under their old paths.
 pub mod pending {
-    use super::*;
-    use crate::plugin_manifest::pending::DEFAULT_PLUGINS_DIR;
-
-    /// Go `pluginCatalogHotReloadResultError`.
-    pub const PLUGIN_CATALOG_HOT_RELOAD_RESULT_ERROR: &str = "error";
-
-    /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogSource`
-    /// (faithful): where the running catalog is read from.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginCatalogSource {
-        /// The configuration with plugins_dir pointing at the applied
-        /// snapshot, when there is one.
-        pub cfg: Config,
-        /// The configured plugins directory the catalog reports.
-        pub source_dir: String,
-        /// Nothing changes cfg's plugin directory under the process: it is
-        /// the applied snapshot, or external plugins are off.
-        pub fixed: bool,
-    }
-
-    /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `appliedPluginCatalogSource`
-    /// (faithful; `pm` is Go's possibly nil receiver).
-    pub fn applied_plugin_catalog_source(pm: Option<&ProcessManager>, fallback: Option<&Config>) -> PluginCatalogSource {
-        let base = pm.and_then(|pm| pm.cfg.as_deref()).or(fallback);
-        let mut out = base.cloned().unwrap_or_default();
-        let mut source = PluginCatalogSource { source_dir: normalize_plugins_dir(&out.plugins_dir), ..Default::default() };
-        let mut disable_external_plugins = false;
-        if let Some(pm) = pm {
-            let guard = pm.state.lock();
-            let state = &guard.plugin_catalog;
-            if !state.plugin_catalog_source_dir.is_empty() {
-                source.source_dir = state.plugin_catalog_source_dir.clone();
-            }
-            if !state.plugin_catalog_applied_dir.is_empty() {
-                out.plugins_dir = state.plugin_catalog_applied_dir.clone();
-                source.fixed = true;
-            } else if out.plugins_enabled()
-                && state.plugin_catalog_last_check_result == PLUGIN_CATALOG_HOT_RELOAD_RESULT_ERROR
-                && !state.plugin_catalog_last_check_error.is_empty()
-            {
-                disable_external_plugins = true;
-            }
-        }
-        if disable_external_plugins {
-            out.plugins_enabled_setting = Some(Box::new(false));
-            out.plugins_dataplane_setting = Some(Box::new(false));
-        }
-        if !out.plugins_enabled() {
-            source.fixed = true;
-        }
-        source.cfg = out;
-        source
-    }
-
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `loadPluginCatalog`.
-    pub fn load_plugin_catalog(cfg: Option<&Config>) -> PluginCatalog {
-        let _ = DEFAULT_PLUGINS_DIR;
-        let _ = cfg;
-        todo!("RIIR-NEEDS(3c-3): load_plugin_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `applyPluginEnabledStatesFromDB`.
-    pub fn apply_plugin_enabled_states_from_db(_catalog: PluginCatalog, _db: Option<&dyn RuleStore>) -> PluginCatalog {
-        todo!("RIIR-NEEDS(3c-3): apply_plugin_enabled_states_from_db")
-    }
-
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `pluginRuntimeCapabilities`.
-    pub fn plugin_runtime_capabilities(_cfg: Option<&Config>) -> PluginRuntimeCapabilities {
-        todo!("RIIR-NEEDS(3c-3): plugin_runtime_capabilities")
-    }
+    pub use crate::plugin_hot_reload::{applied_plugin_catalog_source, PluginCatalogSource, PLUGIN_CATALOG_HOT_RELOAD_RESULT_ERROR};
+    pub use crate::plugin_runtime::{apply_plugin_enabled_states_from_db, load_plugin_catalog, plugin_runtime_capabilities};
 }
 
 #[cfg(test)]

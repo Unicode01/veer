@@ -23,24 +23,20 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::log;
-use veer_store::{Db, PluginRecord, RuleStore};
+use veer_store::{Db, PluginRecord};
 
 use super::host::{object_field, optional_string_object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
 use super::vm::{PluginControlRequest, PluginControlResult};
-use super::{
-    PluginControlControllers, PluginControlEvent, PluginControlManager, PluginControlUpgradeEvent, PluginControlVM, PluginControlWorkerKey,
-    PluginRuntimeDataApplier, PLUGIN_CONTROL_EXECUTION_LOCK_TIMEOUT, PLUGIN_CONTROL_MAX_LOG_MESSAGE_BYTES, PLUGIN_CONTROL_SECRET_RESOURCE_ID,
-};
+use super::{PluginControlControllers, PluginControlEvent, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 use crate::config::go_trim_space;
-use crate::gosync::{Condvar, Mutex};
+use crate::gosync::Mutex;
 use crate::model::{
-    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginControl, PluginHostFeatureStatus, PluginLogEntry, PluginResource,
-    PluginResourceRecord, PluginRuntimeState, PluginRuntimeSurface,
+    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginHostFeatureStatus, PluginLogEntry, PluginResource, PluginResourceRecord,
+    PluginRuntimeState, PluginRuntimeSurface,
 };
 use crate::plugin_manifest::pending::{
     plugin_control_has_permission, plugin_token_matches, PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS, PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES,
-    PLUGIN_RUNTIME_MODE_CONTROL, PLUGIN_RUNTIME_MODE_DISABLED, PLUGIN_RUNTIME_MODE_ERROR, PLUGIN_STABILITY_DEPRECATED, PLUGIN_STABILITY_LAB,
-    PLUGIN_STABILITY_PREVIEW, PLUGIN_STABILITY_STABLE, PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_ERROR, PLUGIN_TOKEN_PATTERN,
+    PLUGIN_RUNTIME_MODE_ERROR, PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_ERROR, PLUGIN_TOKEN_PATTERN,
 };
 
 // ======== 3c-10: plugin_dataplane.go (faithful) ========
@@ -87,10 +83,7 @@ pub fn plugin_runtime_error_state(message: &str) -> PluginRuntimeState {
     }
 }
 
-/// Go `disabledPluginRuntimeState` (plugin_runtime.go, RIIR-NEEDS(3c-3), faithful).
-pub fn disabled_plugin_runtime_state() -> PluginRuntimeState {
-    PluginRuntimeState { mode: PLUGIN_RUNTIME_MODE_DISABLED.to_string(), reason: "plugin disabled".to_string(), ..Default::default() }
-}
+pub use crate::plugin_runtime::disabled_plugin_runtime_state;
 
 /// Go `applyPluginRuntimeSurface` (RIIR-NEEDS(3c-10)): the surface copied
 /// in, then `finalizePluginRuntimeSurface`, faithful for the checks this
@@ -123,10 +116,10 @@ fn finalize_plugin_runtime_surface(plugin: &mut LoadedPlugin) {
     }
     let checks: [fn(&mut LoadedPlugin) -> Result<()>; 9] = [
         validate_plugin_surface_definition_limits,
-        |p| if p.services.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-3): validate_plugin_services") },
+        crate::plugin_services::validate_plugin_services,
         |p| if p.event_subscriptions.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-5): validate_plugin_event_subscriptions") },
         |p| if p.ring_subscriptions.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-5): validate_plugin_ring_subscriptions") },
-        |p| if p.ui.is_none() { Ok(()) } else { todo!("RIIR-NEEDS(3c-10): validate_plugin_ui_access") },
+        validate_plugin_ui_access,
         crate::plugin_object::resolve_plugin_objects,
         |p| if p.objects.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-10): validate_plugin_aggregate_object_limits") },
         |p| crate::plugin_object::validate_plugin_hook_program_refs(p),
@@ -142,6 +135,38 @@ fn finalize_plugin_runtime_surface(plugin: &mut LoadedPlugin) {
             return;
         }
     }
+}
+
+/// Go `validatePluginUIAccess` (plugin_dataplane.go, RIIR-NEEDS(3c-10), faithful).
+fn validate_plugin_ui_access(plugin: &mut LoadedPlugin) -> Result<()> {
+    let Some(ui) = plugin.ui.as_deref() else { return Ok(()) };
+    for access in ui.resources.iter() {
+        let Some(resource) = plugin.resources.iter().find(|resource| resource.id == access.resource) else {
+            return Err(anyhow!("ui.resources references undeclared resource {}", veer_gocompat::fmt::quote(&access.resource)));
+        };
+        for method in access.methods.iter() {
+            if !plugin_resource_allows(resource, method) {
+                return Err(anyhow!("ui.resources method {method} is not exposed by resource {}", veer_gocompat::fmt::quote(&access.resource)));
+            }
+        }
+    }
+    for action in ui.actions.iter() {
+        if !plugin.actions.iter().any(|declared| declared.id == *action) {
+            return Err(anyhow!("ui.actions references undeclared action {}", veer_gocompat::fmt::quote(action)));
+        }
+    }
+    for access in ui.resource_access.iter() {
+        for method in access.methods.iter() {
+            if !crate::plugin_control::plugin_control_has_resource_access(plugin, &access.plugin, &access.resource, method) {
+                return Err(anyhow!(
+                    "ui.resource_access {}/{} method {method} is not granted by control.resource_access",
+                    access.plugin,
+                    access.resource
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Go `validatePluginSurfaceDefinitionLimits` (plugin_resource_limits.go, faithful).
@@ -164,944 +189,44 @@ fn validate_plugin_surface_definition_limits(plugin: &mut LoadedPlugin) -> Resul
     Ok(())
 }
 
-/// Go `clonePluginRuntimeSurfaces` (plugin_control_lifecycle.go, faithful:
-/// nil for an empty map).
-pub fn clone_plugin_runtime_surfaces(values: Option<&BTreeMap<String, PluginRuntimeSurface>>) -> Option<BTreeMap<String, PluginRuntimeSurface>> {
-    match values {
-        Some(values) if !values.is_empty() => Some(values.clone()),
-        _ => None,
-    }
-}
-
-/// Go `preservePreviousPluginControlRuntime` (RIIR-NEEDS(3c-3), faithful).
-pub fn preserve_previous_plugin_control_runtime(
-    plugin_id: &str,
-    previous_plugins: Option<&BTreeMap<String, LoadedPlugin>>,
-    previous_surfaces: Option<&BTreeMap<String, PluginRuntimeSurface>>,
-    registered: &mut BTreeMap<String, LoadedPlugin>,
-    surfaces: &mut BTreeMap<String, PluginRuntimeSurface>,
-) -> bool {
-    let Some(previous) = previous_plugins.and_then(|plugins| plugins.get(plugin_id)) else { return false };
-    registered.insert(plugin_id.to_string(), previous.clone());
-    if let Some(surface) = previous_surfaces.and_then(|surfaces| surfaces.get(plugin_id)) {
-        surfaces.insert(plugin_id.to_string(), surface.clone());
-        return true;
-    }
-    surfaces.insert(
-        plugin_id.to_string(),
-        PluginRuntimeSurface {
-            capabilities: previous.capabilities.to_vec().into(),
-            virtual_interfaces: previous.virtual_interfaces.to_vec().into(),
-            objects: previous.objects.to_vec().into(),
-            hooks: previous.hooks.to_vec().into(),
-            resources: previous.resources.to_vec().into(),
-            actions: previous.actions.to_vec().into(),
-            services: previous.services.to_vec().into(),
-            event_subscriptions: previous.event_subscriptions.to_vec().into(),
-            ring_subscriptions: previous.ring_subscriptions.to_vec().into(),
-            ui: previous.ui.clone(),
-        },
-    );
-    true
-}
-
-/// Go `preservedPluginControlRuntimeState` (RIIR-NEEDS(3c-3), faithful).
-pub fn preserved_plugin_control_runtime_state(reason: &str, err: Option<&anyhow::Error>) -> PluginRuntimeState {
-    PluginRuntimeState {
-        mode: PLUGIN_RUNTIME_MODE_CONTROL.to_string(),
-        reason: reason.to_string(),
-        error: err.map(|err| format!("{err:#}")).unwrap_or_default(),
-        ..Default::default()
-    }
-}
+pub use crate::plugin_control_lifecycle::{clone_plugin_runtime_surfaces, preserve_previous_plugin_control_runtime, preserved_plugin_control_runtime_state};
 
 // ======== 3c-3: plugin_runtime_update.go ========
 
-/// Go `errPluginRuntimeTargetNotLoaded` (RIIR-NEEDS(3c-3)): the Linux
-/// kernel runtime's copy, so `errors.Is` matches across both.
-#[cfg(target_os = "linux")]
-pub use crate::kernel_runtime_chain_linux::pending::{err_plugin_runtime_target_not_loaded as linux_err_not_loaded, PluginRuntimeTargetNotLoaded};
+pub use crate::plugin_runtime_update::{
+    apply_plugin_action_with_appliers, apply_plugin_resource_data_with_appliers, err_plugin_runtime_target_not_loaded, is_plugin_runtime_target_not_loaded,
+    mark_plugin_resource_mutation, mark_plugin_runtime_applied_to_current_revision, mark_plugin_runtime_error, PluginRuntimeTargetNotLoaded,
+};
 
-/// Go `errPluginRuntimeTargetNotLoaded` (RIIR-NEEDS(3c-3), faithful).
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PluginRuntimeTargetNotLoaded;
-
-#[cfg(not(target_os = "linux"))]
-impl std::fmt::Display for PluginRuntimeTargetNotLoaded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("plugin runtime target is not loaded")
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-impl std::error::Error for PluginRuntimeTargetNotLoaded {}
-
-/// `errPluginRuntimeTargetNotLoaded` as an error.
-pub fn err_plugin_runtime_target_not_loaded() -> anyhow::Error {
-    anyhow::Error::new(PluginRuntimeTargetNotLoaded)
-}
-
-/// `errors.Is(err, errPluginRuntimeTargetNotLoaded)`.
-pub fn is_plugin_runtime_target_not_loaded(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| {
-        e.downcast_ref::<PluginRuntimeTargetNotLoaded>().is_some()
-            || e.downcast_ref::<super::GoWrapError>().is_some_and(|w| w.sentinel == super::GoSentinel::TargetNotLoaded)
-    })
-}
-
-/// Go `loadPluginResourceRecordsWithSecretStore` (RIIR-NEEDS(3c-3), faithful
-/// for resources without secret fields).
+/// Go `loadPluginResourceRecordsWithSecretStore(rt.db, rt.secrets, ...)`:
+/// the runtime's store.
 pub fn load_plugin_resource_records_with_secret_store(rt: &PluginControlManager, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<Vec<PluginResourceRecord>> {
     let db = rt.db.as_ref().ok_or_else(|| anyhow!("plugin resource store is unavailable"))?;
-    let records = veer_store::get_plugin_records(db, plugin.id(), &resource.id)?;
-    if !resource.secret_fields.is_empty() {
-        todo!("RIIR-NEEDS(3c-11): decrypt secret fields of runtime_apply records")
-    }
-    Ok(records
-        .into_iter()
-        .map(|record| PluginResourceRecord {
-            key: record.record_key,
-            data: json::RawJson::new(record.data_json.into_bytes()),
-            enabled: record.enabled,
-            revision: record.revision,
-            updated_at: record.updated_at,
-        })
-        .collect())
+    crate::plugin_runtime_update::load_plugin_resource_records_with_secret_store(db, plugin, resource)
 }
 
-/// Go `markPluginRuntimeError` (RIIR-NEEDS(3c-3), faithful).
-pub fn mark_plugin_runtime_error(db: &dyn RuleStore, plugin_id: &str, target_type: &str, target_id: &str, err: &anyhow::Error) -> Result<()> {
-    veer_store::mark_plugin_runtime_error(db, plugin_id, target_type, target_id, &format!("{err:#}"))
-}
+// ======== 3c-3: plugin_control.go ========
 
-/// Go `markPluginRuntimeAppliedToCurrentRevision` (RIIR-NEEDS(3c-3), faithful).
-pub fn mark_plugin_runtime_applied_to_current_revision(db: &dyn RuleStore, plugin_id: &str, target_type: &str, target_id: &str) -> Result<()> {
-    match veer_store::plugin_runtime_status_or_nil(db, plugin_id, target_type, target_id)? {
-        None => veer_store::upsert_plugin_runtime_status(
-            db,
-            veer_store::PluginRuntimeStatus {
-                plugin_id: plugin_id.to_string(),
-                target_type: target_type.to_string(),
-                target_id: target_id.to_string(),
-                status: "applied".to_string(),
-                applied_revision: 0,
-                ..Default::default()
-            },
-        ),
-        Some(status) => veer_store::mark_plugin_runtime_applied(db, plugin_id, target_type, target_id, status.revision),
-    }
-}
+pub use crate::plugin_control::{
+    plugin_control_digest, plugin_control_has_action_access, plugin_control_has_any_net_access, plugin_control_has_namespace_access,
+    plugin_control_has_net_access, plugin_control_has_resource_access, plugin_control_net_endpoint_authorized, plugin_control_registration_allowed,
+    plugin_control_stability_allowed, plugin_interface_pattern_matches,
+};
 
-/// Go `pluginResourceMutationStatus` (RIIR-NEEDS(3c-3), faithful).
-fn plugin_resource_mutation_status(resource: &PluginResource) -> &'static str {
-    match resource.runtime_update.as_str() {
-        "manual" | "plugin_reconcile" | "runtime_apply" => "pending",
-        _ => "stored",
-    }
-}
+// ======== 3c-3: plugin_control_lifecycle.go ========
 
-/// Go `markPluginResourceMutation` (RIIR-NEEDS(3c-3), faithful).
-pub fn mark_plugin_resource_mutation(db: &dyn RuleStore, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<()> {
-    veer_store::upsert_plugin_runtime_status(
-        db,
-        veer_store::PluginRuntimeStatus {
-            plugin_id: plugin.id().to_string(),
-            target_type: "resource".to_string(),
-            target_id: resource.id.clone(),
-            status: plugin_resource_mutation_status(resource).to_string(),
-            last_error: String::new(),
-            ..Default::default()
-        },
-    )
-}
-
-/// Go `applyPluginResourceDataWithAppliers` (RIIR-NEEDS(3c-3), faithful).
-pub fn apply_plugin_resource_data_with_appliers(
-    appliers: &[Arc<dyn PluginRuntimeDataApplier>],
-    plugin: &LoadedPlugin,
-    resource: &PluginResource,
-    records: &[PluginResourceRecord],
-) -> Result<()> {
-    let mut not_loaded: Option<anyhow::Error> = None;
-    for applier in appliers {
-        match applier.apply_plugin_resource_data(plugin, resource, records) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_plugin_runtime_target_not_loaded(&err) => not_loaded = Some(err),
-            Err(err) => return Err(err),
-        }
-    }
-    Err(not_loaded.unwrap_or_else(|| anyhow!("plugin runtime data applier is unavailable")))
-}
-
-/// Go `applyPluginActionWithAppliers` (RIIR-NEEDS(3c-3), faithful).
-pub fn apply_plugin_action_with_appliers(appliers: &[Arc<dyn PluginRuntimeDataApplier>], plugin: &LoadedPlugin, action: &PluginAction, payload: &[u8]) -> Result<()> {
-    let mut not_loaded: Option<anyhow::Error> = None;
-    for applier in appliers {
-        match applier.apply_plugin_action(plugin, action, payload) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_plugin_runtime_target_not_loaded(&err) => not_loaded = Some(err),
-            Err(err) => return Err(err),
-        }
-    }
-    Err(not_loaded.unwrap_or_else(|| anyhow!("plugin runtime data applier is unavailable")))
-}
-
-// ======== 3c-3: plugin_control.go (faithful) ========
-
-fn normalized_stability(plugin: &LoadedPlugin) -> String {
-    let stability = go_trim_space(&veer_gocompat::strings::to_lower(&plugin.plugin_manifest__stability)).to_string();
-    if stability.is_empty() {
-        PLUGIN_STABILITY_LAB.to_string()
-    } else {
-        stability
-    }
-}
-
-/// Go `pluginControlStabilityAllowed` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_stability_allowed(plugin: &LoadedPlugin, _cfg: Option<&Config>) -> (bool, String) {
-    match normalized_stability(plugin).as_str() {
-        PLUGIN_STABILITY_STABLE | PLUGIN_STABILITY_PREVIEW | PLUGIN_STABILITY_LAB => (true, String::new()),
-        PLUGIN_STABILITY_DEPRECATED => (false, "plugin stability is deprecated; control execution is disabled".to_string()),
-        _ => (false, "plugin stability is unknown; control execution is disabled".to_string()),
-    }
-}
-
-/// Go `pluginControlRegistrationAllowed` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_registration_allowed(plugin: &LoadedPlugin) -> (bool, String) {
-    match normalized_stability(plugin).as_str() {
-        PLUGIN_STABILITY_STABLE | PLUGIN_STABILITY_PREVIEW | PLUGIN_STABILITY_LAB => (true, String::new()),
-        PLUGIN_STABILITY_DEPRECATED => (false, "plugin stability is deprecated; control registration is disabled".to_string()),
-        _ => (false, "plugin stability is unknown; control registration is disabled".to_string()),
-    }
-}
-
-/// Go `pluginControlHasResourceAccess` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_has_resource_access(plugin: &LoadedPlugin, target_plugin_id: &str, resource_id: &str, method: &str) -> bool {
-    plugin.control().is_some_and(|control| {
-        control.resource_access.iter().any(|access| {
-            access.plugin == target_plugin_id && access.resource == resource_id && access.methods.iter().any(|value| value == method)
-        })
-    })
-}
-
-/// Go `pluginControlHasActionAccess` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_has_action_access(plugin: &LoadedPlugin, target_plugin_id: &str, action_id: &str) -> bool {
-    plugin.control().is_some_and(|control| {
-        control.action_access.iter().any(|access| access.plugin == target_plugin_id && access.actions.iter().any(|value| value == action_id))
-    })
-}
-
-/// Go `pluginInterfacePatternMatches` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_interface_pattern_matches(pattern: &str, interface_name: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if !pattern.contains('*') {
-        return pattern == interface_name;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let mut pos = 0usize;
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        let Some(idx) = interface_name[pos..].find(part) else { return false };
-        if i == 0 && idx != 0 {
-            return false;
-        }
-        pos += idx + part.len();
-    }
-    let last = parts[parts.len() - 1];
-    last.is_empty() || interface_name.ends_with(last)
-}
-
-fn net_access_has_operation(access: &crate::model::PluginNetAccess, operation: &str) -> bool {
-    access.operations.iter().any(|value| value == operation)
-}
-
-/// Go `pluginControlHasNetAccess` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_has_net_access(plugin: &LoadedPlugin, operation: &str, interface_name: &str) -> bool {
-    plugin.control().is_some_and(|control| {
-        control.net_access.iter().any(|access| {
-            net_access_has_operation(access, operation) && access.interfaces.iter().any(|pattern| plugin_interface_pattern_matches(pattern, interface_name))
-        })
-    })
-}
-
-/// Go `pluginControlHasAnyNetAccess` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_has_any_net_access(plugin: &LoadedPlugin, operation: &str) -> bool {
-    plugin.control().is_some_and(|control| control.net_access.iter().any(|access| net_access_has_operation(access, operation) && !access.interfaces.is_empty()))
-}
-
-/// Go `pluginControlHasNamespaceAccess` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_has_namespace_access(plugin: &LoadedPlugin, namespace: &str) -> bool {
-    let namespace = crate::plugin_manifest::pending::normalize_plugin_control_namespace(namespace);
-    plugin.control().is_some_and(|control| control.namespace_access.iter().any(|pattern| plugin_interface_pattern_matches(pattern, &namespace)))
-}
-
-/// Go `pluginControlDigest` (RIIR-NEEDS(3c-3), faithful): the sha256 of
-/// the control section's JSON.
-pub fn plugin_control_digest(control: &PluginControl) -> String {
-    match json::marshal(control) {
-        Ok(data) => crate::plugin_object::sha256_hex(&data),
-        Err(_) => String::new(),
-    }
-}
-
-/// Go `pluginControlNetEndpointPolicyFor` + `AllowsIP` (RIIR-NEEDS(3c-3),
-/// faithful).
-pub fn plugin_control_net_endpoint_authorized(plugin: &LoadedPlugin, operation: &str, interface_name: &str, host: &str, ip: Option<IpAddr>, port: i64) -> Result<()> {
-    let Some(control) = plugin.control() else {
-        return Err(anyhow!("network access {operation} on interface {interface_name} is not declared"));
-    };
-    let host = veer_gocompat::strings::to_lower(go_trim_space(host).trim_end_matches('.'));
-    let mut authorized = false;
-    let mut any_ip = false;
-    let mut prefixes: Vec<veer_sys::goip::IpNet> = Vec::new();
-    for access in control.net_access.iter() {
-        if !net_access_has_operation(access, operation) || !access.interfaces.iter().any(|pattern| plugin_interface_pattern_matches(pattern, interface_name)) {
-            continue;
-        }
-        let host_ok = access.remote_hosts.is_empty()
-            || (!host.is_empty()
-                && access.remote_hosts.iter().any(|pattern| {
-                    pattern == "*" || *pattern == host || (pattern.starts_with("*.") && host.len() > pattern.len() - 1 && host.ends_with(&pattern[1..]))
-                }));
-        let port_ok = access.remote_ports.is_empty() || access.remote_ports.iter().any(|allowed| *allowed == port);
-        if !host_ok || !port_ok {
-            continue;
-        }
-        authorized = true;
-        if access.remote_cidrs.is_empty() {
-            any_ip = true;
-            prefixes.clear();
-            break;
-        }
-        for cidr in access.remote_cidrs.iter() {
-            if let Ok((_, net)) = veer_sys::goip::parse_cidr(cidr) {
-                prefixes.push(net);
-            }
-        }
-    }
-    if !authorized {
-        let label = plugin_control_net_endpoint_label(&host, ip, port);
-        return Err(anyhow!("network endpoint access {operation} on interface {interface_name} for {label} is not declared"));
-    }
-    let Some(ip) = ip else {
-        return Ok(());
-    };
-    let unmapped = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        IpAddr::V4(_) => ip,
-    };
-    if any_ip || prefixes.iter().any(|net| net.contains(&unmapped)) {
-        return Ok(());
-    }
-    let label = plugin_control_net_endpoint_label(&host, Some(ip), port);
-    Err(anyhow!("network endpoint access {operation} on interface {interface_name} for {label} is outside remote_cidrs"))
-}
-
-fn plugin_control_net_endpoint_label(host: &str, ip: Option<IpAddr>, port: i64) -> String {
-    let mut value = host.to_string();
-    if let Some(ip) = ip {
-        value = veer_sys::goip::ip_string(&ip);
-    }
-    if value.is_empty() {
-        value = "<unspecified>".to_string();
-    }
-    if port > 0 {
-        if value.contains(':') {
-            return format!("[{value}]:{port}");
-        }
-        return format!("{value}:{port}");
-    }
-    value
-}
-
-// ======== 3c-3: plugin_control_lifecycle.go (faithful) ========
-
-#[derive(Default)]
-struct GateState {
-    active: i64,
-    upgrading: bool,
-}
-
-/// Go `pluginControlUpgradeGate` (RIIR-NEEDS(3c-3), faithful).
-#[derive(Default)]
-pub struct PluginControlUpgradeGate {
-    mu: Mutex<GateState>,
-    cond: Condvar,
-}
-
-/// Go `pluginControlUpgradeLease` (RIIR-NEEDS(3c-3), faithful).
-pub struct PluginControlUpgradeLease {
-    gate: Arc<PluginControlUpgradeGate>,
-    exclusive: bool,
-    once: std::sync::Once,
-}
-
-impl std::fmt::Debug for PluginControlUpgradeLease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PluginControlUpgradeLease").field("exclusive", &self.exclusive).finish()
-    }
-}
-
-impl PluginControlUpgradeGate {
-    fn wait_locked<'a>(&self, guard: crate::gosync::MutexGuard<'a, GateState>, deadline: Option<Instant>) -> (crate::gosync::MutexGuard<'a, GateState>, bool) {
-        match deadline {
-            None => (self.cond.wait(guard), true),
-            Some(deadline) => {
-                if Instant::now() >= deadline {
-                    return (guard, false);
-                }
-                let (guard, timed_out) = self.cond.wait_until(guard, deadline);
-                (guard, !timed_out)
-            }
-        }
-    }
-
-    /// Go `enter`.
-    pub fn enter(self: &Arc<Self>, inherited: bool, deadline: Option<Instant>) -> Result<Arc<PluginControlUpgradeLease>> {
-        let mut st = self.mu.lock();
-        if !inherited {
-            while st.upgrading {
-                let (next, ok) = self.wait_locked(st, deadline);
-                st = next;
-                if !ok && st.upgrading {
-                    return Err(anyhow!("plugin control upgrade gate timed out"));
-                }
-            }
-        }
-        st.active += 1;
-        Ok(Arc::new(PluginControlUpgradeLease { gate: self.clone(), exclusive: false, once: std::sync::Once::new() }))
-    }
-
-    /// Go `begin`.
-    pub fn begin(self: &Arc<Self>, deadline: Option<Instant>) -> Result<Arc<PluginControlUpgradeLease>> {
-        let mut st = self.mu.lock();
-        while st.upgrading {
-            let (next, ok) = self.wait_locked(st, deadline);
-            st = next;
-            if !ok && st.upgrading {
-                return Err(anyhow!("plugin control upgrade gate timed out"));
-            }
-        }
-        st.upgrading = true;
-        while st.active > 0 {
-            let (next, ok) = self.wait_locked(st, deadline);
-            st = next;
-            if ok || st.active == 0 {
-                continue;
-            }
-            st.upgrading = false;
-            self.cond.notify_all();
-            return Err(anyhow!("plugin control upgrade timed out while draining {} request(s)", st.active));
-        }
-        Ok(Arc::new(PluginControlUpgradeLease { gate: self.clone(), exclusive: true, once: std::sync::Once::new() }))
-    }
-}
-
-impl PluginControlUpgradeLease {
-    /// Go `release` (once).
-    pub fn release(&self) {
-        self.once.call_once(|| {
-            let mut st = self.gate.mu.lock();
-            if self.exclusive {
-                st.upgrading = false;
-            } else if st.active > 0 {
-                st.active -= 1;
-            }
-            self.gate.cond.notify_all();
-        });
-    }
-}
-
-/// Go `lease.release()` on a possibly nil lease.
-pub fn release_lease(lease: Option<Arc<PluginControlUpgradeLease>>) {
-    if let Some(lease) = lease {
-        lease.release();
-    }
-}
-
-/// Releases a lease when dropped (Go's `defer lease.release()`).
-pub struct LeaseGuard(pub Option<Arc<PluginControlUpgradeLease>>);
-
-impl Drop for LeaseGuard {
-    fn drop(&mut self) {
-        if let Some(lease) = self.0.take() {
-            lease.release();
-        }
-    }
-}
-
-/// Go `pluginControlEventKey` (RIIR-NEEDS(3c-3), faithful).
-pub fn plugin_control_event_key(event: &PluginControlEvent) -> String {
-    match event.kind.as_str() {
-        "resource_apply" | "resource_migrate" => {
-            if let Some(resource) = &event.resource {
-                return format!("{}:{}", event.kind, resource.id);
-            }
-        }
-        "ebpf_state_migrate" => {
-            if let Some(migration) = &event.ebpf_migration {
-                return format!(
-                    "{}:{}:{}:{}",
-                    event.kind, migration.migration.object_id, migration.migration.source_map, migration.migration.target_map
-                );
-            }
-        }
-        "action" => {
-            if let Some(action) = &event.action {
-                return format!("{}:{}", event.kind, action.id);
-            }
-        }
-        "timer" => {
-            if let Some(timer) = &event.timer {
-                return format!("{}:{}", event.kind, timer.name);
-            }
-        }
-        "worker" => {
-            if let Some(worker) = &event.worker {
-                return format!("{}:{}:{}", event.kind, worker.name, worker.handler);
-            }
-        }
-        _ => {}
-    }
-    if go_trim_space(&event.kind).is_empty() {
-        return "reconcile".to_string();
-    }
-    event.kind.clone()
-}
-
-struct WorkerUpgrade {
-    key: PluginControlWorkerKey,
-    old: Arc<PluginControlVM>,
-    // Read by the transactional hand-over (RIIR-NEEDS(3c-3)).
-    #[allow(dead_code)]
-    candidate: Option<Arc<PluginControlVM>>,
-}
-
-impl PluginControlManager {
-    /// Go `pluginControlUpgradeGate` (RIIR-NEEDS(3c-3), faithful).
-    pub fn plugin_control_upgrade_gate(&self, plugin_id: &str) -> Result<Arc<PluginControlUpgradeGate>> {
-        let plugin_id = go_trim_space(&veer_gocompat::strings::to_lower(plugin_id)).to_string();
-        if plugin_id.is_empty() {
-            return Err(anyhow!("plugin id is required"));
-        }
-        let mut st = self.mu.lock();
-        if st.closed {
-            return Err(err_plugin_runtime_target_not_loaded());
-        }
-        Ok(st.upgrade_gates.entry(plugin_id).or_default().clone())
-    }
-
-    /// Go `acquirePluginControlUpgradeLease` (RIIR-NEEDS(3c-3), faithful).
-    pub fn acquire_plugin_control_upgrade_lease(&self, plugin_id: &str, deadline: Option<Instant>, inherited: bool) -> Result<Option<Arc<PluginControlUpgradeLease>>> {
-        let gate = self.plugin_control_upgrade_gate(plugin_id)?;
-        gate.enter(inherited, deadline).map(Some)
-    }
-
-    /// Go `interruptPluginControlIfRunning` (RIIR-NEEDS(3c-3), faithful).
-    pub fn interrupt_plugin_control_if_running(&self, plugin_id: &str, reason: &str) {
-        let vm = self.mu.lock().control_vms.as_ref().and_then(|vms| vms.get(plugin_id)).cloned();
-        if let Some(vm) = vm {
-            vm.interrupt_if_running(reason);
-        }
-    }
-
-    /// Go `installPluginControlCandidate` (RIIR-NEEDS(3c-3), faithful).
-    pub fn install_plugin_control_candidate(&self, plugin: &LoadedPlugin, candidate: Arc<PluginControlVM>) -> Result<Arc<PluginControlVM>> {
-        let gate = match self.plugin_control_upgrade_gate(plugin.id()) {
-            Ok(gate) => gate,
-            Err(err) => {
-                candidate.stop_vm();
-                return Err(err);
-            }
-        };
-        let exclusive = match gate.begin(Some(Instant::now() + PLUGIN_CONTROL_EXECUTION_LOCK_TIMEOUT)) {
-            Ok(lease) => lease,
-            Err(err) => {
-                candidate.stop_vm();
-                return Err(err);
-            }
-        };
-        let _release = LeaseGuard(Some(exclusive));
-
-        let (old, old_workers) = {
-            let st = self.mu.lock();
-            if st.closed {
-                drop(st);
-                candidate.stop_vm();
-                return Err(err_plugin_runtime_target_not_loaded());
-            }
-            let old = st.control_vms.as_ref().and_then(|vms| vms.get(plugin.id())).cloned();
-            if let Some(old) = &old {
-                if old.key == candidate.key {
-                    drop(st);
-                    candidate.stop_vm();
-                    return Ok(old.clone());
-                }
-            }
-            let mut workers: Vec<WorkerUpgrade> = st
-                .plugin_workers
-                .as_ref()
-                .map(|workers| {
-                    workers
-                        .iter()
-                        .filter(|(key, _)| key.plugin_id == plugin.id())
-                        .map(|(key, vm)| WorkerUpgrade { key: key.clone(), old: vm.clone(), candidate: None })
-                        .collect()
-                })
-                .unwrap_or_default();
-            workers.sort_by(|a, b| a.key.name.cmp(&b.key.name));
-            (old, workers)
-        };
-
-        // A first start has nothing to hand over, so the candidate's restore
-        // hook does not run.
-        if old.is_none() && old_workers.is_empty() && self.plugin_control_upgrade_timer_metadata(plugin.id()).is_empty() {
-            return self.commit_cold_plugin_control_replacement(plugin, old, old_workers, candidate);
-        }
-
-        let mut old_has_snapshot = false;
-        if let Some(old) = &old {
-            match probe_plugin_control_upgrade_hook(old, &old.plugin(), "snapshot", "control", "") {
-                Ok(found) => old_has_snapshot = found,
-                Err(err) => {
-                    candidate.stop_vm();
-                    return Err(err);
-                }
-            }
-        }
-        let new_has_restore = match probe_plugin_control_upgrade_hook(&candidate, plugin, "restore", "control", "") {
-            Ok(found) => found,
-            Err(err) => {
-                candidate.stop_vm();
-                return Err(err);
-            }
-        };
-        if old_has_snapshot && !new_has_restore {
-            candidate.stop_vm();
-            return Err(anyhow!("plugin {} exports onUpgradeSnapshot but the candidate does not export onUpgradeRestore", plugin.id()));
-        }
-        if !old_has_snapshot && !new_has_restore {
-            return self.commit_cold_plugin_control_replacement(plugin, old, old_workers, candidate);
-        }
-        todo!("RIIR-NEEDS(3c-3): transactional upgrade (snapshot/restore hand-over of timers, sockets and workers)")
-    }
-
-    /// Go `commitColdPluginControlReplacement` (RIIR-NEEDS(3c-3), faithful;
-    /// the socket and blob generations are 3c-7's and 3c-5's).
-    fn commit_cold_plugin_control_replacement(
-        &self,
-        plugin: &LoadedPlugin,
-        old: Option<Arc<PluginControlVM>>,
-        old_workers: Vec<WorkerUpgrade>,
-        candidate: Arc<PluginControlVM>,
-    ) -> Result<Arc<PluginControlVM>> {
-        {
-            let mut st = self.mu.lock();
-            let current = st.control_vms.as_ref().and_then(|vms| vms.get(plugin.id())).cloned();
-            let same = match (&current, &old) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            };
-            if st.closed || !same {
-                drop(st);
-                candidate.stop_vm();
-                return Err(anyhow!("plugin {} control runtime changed during replacement", plugin.id()));
-            }
-            if old.is_some() {
-                super::timers::clear_plugin_timers_locked(&mut st, plugin.id());
-            }
-            if let Some(workers) = st.plugin_workers.as_mut() {
-                for worker in &old_workers {
-                    workers.remove(&worker.key);
-                }
-            }
-            st.control_vms.get_or_insert_with(HashMap::new).insert(plugin.id().to_string(), candidate.clone());
-            st.plugins.get_or_insert_with(BTreeMap::new).insert(plugin.id().to_string(), plugin.clone());
-        }
-        if let Some(old) = &old {
-            close_plugin_generation(self, plugin.id(), &old.key);
-            old.stop_vm();
-        }
-        for worker in old_workers {
-            worker.old.stop_vm();
-        }
-        Ok(candidate)
-    }
-}
-
-/// Go `probePluginControlUpgradeHook` (RIIR-NEEDS(3c-3), faithful).
-pub fn probe_plugin_control_upgrade_hook(vm: &PluginControlVM, plugin: &LoadedPlugin, phase: &str, scope: &str, worker_name: &str) -> Result<bool> {
-    let event = PluginControlEvent {
-        upgrade: Some(PluginControlUpgradeEvent { phase: phase.to_string(), scope: scope.to_string(), worker_name: worker_name.to_string(), ..Default::default() }),
-        bypass_upgrade_gate: true,
-        ..PluginControlEvent::kind("upgrade_probe")
-    };
-    match vm.run(plugin, event, true) {
-        Ok(result) => Ok(result.handled),
-        Err(err) => Err(anyhow!("plugin {} {} upgrade hook validation failed: {:#}", plugin.id(), scope, err)),
-    }
-}
-
-/// Go `beginSynchronousPluginCall` of the host (RIIR-NEEDS(3c-3),
-/// faithful): the guard ends the call.
-pub fn begin_synchronous_plugin_call(host: &PluginControlHost, target_plugin_id: &str, operation: &str) -> HostResult<SyncCallGuard> {
-    let source = host.plugin().id().to_string();
-    let Some(rt) = host.runtime() else { return Ok(SyncCallGuard(None)) };
-    if target_plugin_id == source {
-        return Ok(SyncCallGuard(None));
-    }
-    if let Err(err) = rt.begin_synchronous_plugin_call(&source, target_plugin_id) {
-        throwf!("plugins: {operation} {target_plugin_id}/{source}: {err:#}");
-    }
-    Ok(SyncCallGuard(Some((Arc::downgrade(&rt), source, target_plugin_id.to_string()))))
-}
-
-/// Ends a synchronous plugin call when dropped.
-pub struct SyncCallGuard(Option<(Weak<PluginControlManager>, String, String)>);
-
-impl Drop for SyncCallGuard {
-    fn drop(&mut self) {
-        if let Some((rt, source, target)) = self.0.take() {
-            if let Some(rt) = rt.upgrade() {
-                rt.end_synchronous_plugin_call(&source, &target);
-            }
-        }
-    }
-}
-
-impl PluginControlManager {
-    /// Go `beginSynchronousPluginCall` (RIIR-NEEDS(3c-3), faithful).
-    pub fn begin_synchronous_plugin_call(&self, source: &str, target: &str) -> Result<()> {
-        let source = go_trim_space(&veer_gocompat::strings::to_lower(source)).to_string();
-        let target = go_trim_space(&veer_gocompat::strings::to_lower(target)).to_string();
-        if source.is_empty() || target.is_empty() {
-            return Err(anyhow!("plugin call source and target are required"));
-        }
-        if source == target {
-            return Err(anyhow!("synchronous self-call is not supported"));
-        }
-        let mut st = self.mu.lock();
-        if st.closed {
-            return Err(err_plugin_runtime_target_not_loaded());
-        }
-        let graph = st.sync_calls.get_or_insert_with(HashMap::new);
-        if let Some(path) = plugin_sync_call_path(graph, &target, &source) {
-            let mut cycle = vec![source.clone()];
-            cycle.extend(path);
-            return Err(anyhow!("synchronous plugin call cycle rejected: {}", cycle.join(" -> ")));
-        }
-        *graph.entry(source).or_default().entry(target).or_default() += 1;
-        Ok(())
-    }
-
-    /// Go `endSynchronousPluginCall` (RIIR-NEEDS(3c-3), faithful).
-    pub fn end_synchronous_plugin_call(&self, source: &str, target: &str) {
-        let mut st = self.mu.lock();
-        let Some(graph) = st.sync_calls.as_mut() else { return };
-        let Some(targets) = graph.get_mut(source) else { return };
-        match targets.get_mut(target) {
-            Some(count) if *count > 1 => *count -= 1,
-            _ => {
-                targets.remove(target);
-            }
-        }
-        if targets.is_empty() {
-            graph.remove(source);
-        }
-    }
-}
-
-fn plugin_sync_call_path(graph: &HashMap<String, HashMap<String, i64>>, from: &str, target: &str) -> Option<Vec<String>> {
-    fn visit(graph: &HashMap<String, HashMap<String, i64>>, current: &str, target: &str, visited: &mut std::collections::HashSet<String>) -> Option<Vec<String>> {
-        if current == target {
-            return Some(vec![current.to_string()]);
-        }
-        if !visited.insert(current.to_string()) {
-            return None;
-        }
-        let mut next: Vec<&String> = graph.get(current).map(|targets| targets.iter().filter(|(_, count)| **count > 0).map(|(k, _)| k).collect()).unwrap_or_default();
-        next.sort();
-        for candidate in next {
-            if let Some(path) = visit(graph, candidate, target, visited) {
-                let mut out = vec![current.to_string()];
-                out.extend(path);
-                return Some(out);
-            }
-        }
-        None
-    }
-    visit(graph, from, target, &mut std::collections::HashSet::new())
-}
+pub use crate::plugin_control_lifecycle::{
+    begin_synchronous_plugin_call, plugin_control_event_key, probe_plugin_control_upgrade_hook, release_lease, LeaseGuard, PluginControlUpgradeGate,
+    PluginControlUpgradeLease, SyncCallGuard,
+};
 
 // ======== 3c-3: plugin_services.go ========
 
-/// Go `invokePluginAction` (RIIR-NEEDS(3c-3)).
-pub fn invoke_plugin_action(host: &PluginControlHost, plugin: &LoadedPlugin, action: &PluginAction, payload: &[u8], api: &str) -> HostResult<GoValue> {
-    todo!("RIIR-NEEDS(3c-3): invoke_plugin_action")
-}
+pub use crate::plugin_services::invoke_plugin_action;
 
-// ======== 3c-3: plugin_control_health.go (faithful) ========
+// ======== 3c-3: plugin_control_health.go ========
 
-const PLUGIN_CONTROL_CIRCUIT_FAILURE_THRESHOLD: i64 = 5;
-const PLUGIN_CONTROL_CIRCUIT_BASE_BACKOFF: Duration = Duration::from_secs(1);
-const PLUGIN_CONTROL_CIRCUIT_MAX_BACKOFF: Duration = Duration::from_secs(60);
-
-/// Go `pluginControlCircuitRuntime`.
-#[derive(Debug, Default, Clone)]
-pub struct PluginControlCircuitRuntime {
-    pub plugin_id: String,
-    pub key: String,
-    pub calls: u64,
-    pub successes: u64,
-    pub failures: u64,
-    pub rejected: u64,
-    pub consecutive_failures: i64,
-    pub open_count: i64,
-    pub half_open: bool,
-    pub open_until: Option<(Instant, veer_gocompat::time::GoTime)>,
-    pub total_duration: Duration,
-    pub max_duration: Duration,
-    pub last_error: String,
-}
-
-/// Go `pluginControlInvocation`.
-#[derive(Debug, Clone)]
-pub struct PluginControlInvocation {
-    plugin_id: String,
-    key: String,
-    started: Instant,
-    tracked: bool,
-    probe: bool,
-}
-
-fn plugin_control_circuit_tracks(event: &PluginControlEvent) -> bool {
-    !matches!(
-        event.kind.as_str(),
-        "" | "register" | "deactivate" | "resource_migrate" | "ebpf_state_migrate" | "upgrade_probe" | "upgrade_restore" | "upgrade_snapshot"
-    )
-}
-
-/// Go `pluginControlCircuitKey` (faithful).
-pub fn plugin_control_circuit_key(event: &PluginControlEvent) -> String {
-    match event.kind.as_str() {
-        "event" => {
-            if let Some(bus) = &event.bus_event {
-                let mut key = format!("event:{}", bus.topic);
-                if !bus.subscription_id.is_empty() {
-                    key.push(':');
-                    key.push_str(&bus.subscription_id);
-                }
-                return key;
-            }
-        }
-        "worker" => {
-            if let Some(worker) = &event.worker {
-                return format!("worker:{}:{}", worker.name, worker.handler);
-            }
-        }
-        _ => {}
-    }
-    plugin_control_event_key(event)
-}
-
-fn plugin_control_circuit_backoff(open_count: i64) -> Duration {
-    let open_count = open_count.max(1);
-    let mut delay = PLUGIN_CONTROL_CIRCUIT_BASE_BACKOFF;
-    let mut i = 1;
-    while i < open_count && delay < PLUGIN_CONTROL_CIRCUIT_MAX_BACKOFF {
-        if delay > PLUGIN_CONTROL_CIRCUIT_MAX_BACKOFF / 2 {
-            return PLUGIN_CONTROL_CIRCUIT_MAX_BACKOFF;
-        }
-        delay *= 2;
-        i += 1;
-    }
-    delay.min(PLUGIN_CONTROL_CIRCUIT_MAX_BACKOFF)
-}
-
-/// Go `boundedPluginControlHealthError` (faithful; a cut inside a UTF-8
-/// sequence is replaced as Go's JSON would show it).
-pub fn bounded_plugin_control_health_error(message: &str) -> String {
-    let message = go_trim_space(message);
-    if message.len() <= PLUGIN_CONTROL_MAX_LOG_MESSAGE_BYTES {
-        return message.to_string();
-    }
-    format!("{}...<truncated>", String::from_utf8_lossy(&message.as_bytes()[..PLUGIN_CONTROL_MAX_LOG_MESSAGE_BYTES]))
-}
-
-/// Go `beginPluginControlInvocation` (RIIR-NEEDS(3c-3), faithful).
-pub fn begin_plugin_control_invocation(rt: &PluginControlManager, plugin: &LoadedPlugin, event: &PluginControlEvent, now: Instant) -> Result<PluginControlInvocation> {
-    let mut invocation = PluginControlInvocation { plugin_id: plugin.id().to_string(), key: plugin_control_circuit_key(event), started: now, tracked: false, probe: false };
-    if !plugin_control_circuit_tracks(event) || plugin.id().is_empty() {
-        return Ok(invocation);
-    }
-    invocation.tracked = true;
-    let map_key = format!("{}\x00{}", invocation.plugin_id, invocation.key);
-    let mut circuits = rt.ext.circuits.lock();
-    let circuit = circuits
-        .entry(map_key)
-        .or_insert_with(|| PluginControlCircuitRuntime { plugin_id: plugin.id().to_string(), key: invocation.key.clone(), ..Default::default() });
-    if let Some((open_until, open_until_wall)) = &circuit.open_until {
-        if now < *open_until {
-            circuit.rejected += 1;
-            return Err(anyhow!("plugin control circuit {} is open until {}", invocation.key, open_until_wall.utc().format_rfc3339_nano()));
-        }
-        if circuit.half_open {
-            circuit.rejected += 1;
-            return Err(anyhow!("plugin control circuit {} is waiting for its recovery probe", invocation.key));
-        }
-        circuit.half_open = true;
-        invocation.probe = true;
-    }
-    circuit.calls += 1;
-    Ok(invocation)
-}
-
-/// Go `finishPluginControlInvocation` (RIIR-NEEDS(3c-3), faithful).
-pub fn finish_plugin_control_invocation(rt: &PluginControlManager, invocation: PluginControlInvocation, call_err: Option<&anyhow::Error>, now: Instant) {
-    if !invocation.tracked {
-        return;
-    }
-    let duration = now.saturating_duration_since(invocation.started);
-    let map_key = format!("{}\x00{}", invocation.plugin_id, invocation.key);
-    let mut circuits = rt.ext.circuits.lock();
-    let Some(circuit) = circuits.get_mut(&map_key) else { return };
-    circuit.total_duration += duration;
-    circuit.max_duration = circuit.max_duration.max(duration);
-    let Some(err) = call_err else {
-        circuit.successes += 1;
-        circuit.consecutive_failures = 0;
-        circuit.open_count = 0;
-        circuit.half_open = false;
-        circuit.open_until = None;
-        circuit.last_error.clear();
-        return;
-    };
-    circuit.failures += 1;
-    circuit.consecutive_failures += 1;
-    circuit.last_error = bounded_plugin_control_health_error(&format!("{err:#}"));
-    if !invocation.probe && circuit.consecutive_failures < PLUGIN_CONTROL_CIRCUIT_FAILURE_THRESHOLD {
-        return;
-    }
-    circuit.open_count += 1;
-    circuit.half_open = false;
-    let backoff = plugin_control_circuit_backoff(circuit.open_count);
-    circuit.open_until = Some((now + backoff, veer_gocompat::time::GoTime::now().add(veer_gocompat::time::GoDuration::from_std(backoff))));
-}
-
-/// Go `reconcilePluginControlCircuits` (RIIR-NEEDS(3c-3), faithful: drops
-/// the circuits of plugins no longer registered or whose version changed).
-pub fn reconcile_plugin_control_circuits(rt: &PluginControlManager, previous: Option<&BTreeMap<String, LoadedPlugin>>, active: &BTreeMap<String, LoadedPlugin>) {
-    rt.ext.circuits.lock().retain(|_, circuit| match active.get(&circuit.plugin_id) {
-        None => false,
-        Some(plugin) => previous.and_then(|previous| previous.get(&circuit.plugin_id)).is_none_or(|old| old.plugin_manifest__version == plugin.plugin_manifest__version),
-    });
-}
+pub use crate::plugin_control_health::{bounded_plugin_control_health_error, plugin_control_circuit_key, PluginControlCircuitRuntime};
 
 // ======== 3c-4: plugin_host_runtime.go, plugin_native_engine.go ========
 
@@ -1279,46 +404,13 @@ fn finalize_feature_availability(status: BTreeMap<String, PluginHostFeatureStatu
 
 // ======== 3c-3: plugin_control_attachments.go ========
 
-/// Go `kernelEngineOrder` of the host (RIIR-NEEDS(3c-3), faithful).
-pub fn host_kernel_engine_order(cfg: Option<&Config>) -> Vec<String> {
-    match cfg {
-        None => crate::kernel_runtime::default_kernel_engine_order().to_vec(),
-        Some(cfg) => crate::kernel_runtime::normalize_kernel_engine_order(&cfg.kernel_engine_order).to_vec(),
-    }
-}
-
-/// Go `coreEnginePinnedToTC` (RIIR-NEEDS(3c-3)): false without an
-/// attachment status provider (the process manager's, 3d-1).
-pub fn host_core_engine_pinned_to_tc(host: &PluginControlHost) -> bool {
-    false
-}
-
 pub use crate::kernel_runtime::KERNEL_ENGINE_TC;
+pub use crate::plugin_control_attachments::{host_core_engine_pinned_to_tc, host_kernel_engine_order};
 
-// ======== 3c-3: plugin_hot_reload.go, plugin_runtime.go, plugin_dataplane.go (catalog) ========
+// ======== 3c-3 and 3c-10: the catalog ========
 
-/// Go `pluginCatalogConfigForProcess` (RIIR-NEEDS(3c-3), faithful without
-/// a process manager).
-pub fn plugin_catalog_config_for_process(pm: Option<&crate::procmgr::ProcessManager>, fallback: Option<Arc<Config>>) -> Option<Arc<Config>> {
-    match pm {
-        None => fallback,
-        Some(pm) => fallback.map(|cfg| applied_plugin_catalog_config(pm, &cfg)),
-    }
-}
-
-/// Go `pm.appliedPluginCatalogConfig` (RIIR-NEEDS(3c-3)).
-pub fn applied_plugin_catalog_config(pm: &crate::procmgr::ProcessManager, cfg: &Arc<Config>) -> Arc<Config> {
-    todo!("RIIR-NEEDS(3c-3): applied_plugin_catalog_config")
-}
-
-/// Go `loadPluginCatalogWithState` (RIIR-NEEDS(3c-3)).
-pub fn load_plugin_catalog_with_state(cfg: &Config, db: Option<&Db>) -> PluginCatalog {
-    #[cfg(test)]
-    if let Some(catalog) = super::test_support::test_catalog_override(cfg, db) {
-        return catalog;
-    }
-    todo!("RIIR-NEEDS(3c-3): load_plugin_catalog_with_state")
-}
+pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
+pub use crate::plugin_runtime::load_plugin_catalog_with_state;
 
 /// Go `loadPluginCatalogWithControlRegistrationAndState` (RIIR-NEEDS(3c-10)):
 /// faithful without a config (Go's catalog then holds only the builtin
@@ -1335,11 +427,16 @@ pub fn load_plugin_catalog_with_control_registration_and_state(cfg: Option<&Conf
 }
 
 /// Go's controller assertions on the `*ProcessManager` passed to
-/// `newPluginControlRuntime` (RIIR-NEEDS(3c-10, 3c-3, 3d-1)): the process
+/// `newPluginControlRuntime` (RIIR-NEEDS(3c-10, 3d-1)): the process
 /// manager's map controller and appliers are other groups'; until they
-/// land it is recorded for the catalog lookups only.
+/// land it is recorded for the catalog lookups and as the attachment status
+/// provider (plugin_control_attachments.go).
 pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::ProcessManager>) -> PluginControlControllers {
-    PluginControlControllers { process_manager: Some(pm), ..Default::default() }
+    PluginControlControllers {
+        attachment_status: Some(Arc::new(crate::plugin_control_attachments::ProcessManagerAttachmentStatus(pm.clone()))),
+        process_manager: Some(pm),
+        ..Default::default()
+    }
 }
 
 /// Go `validatePluginActionRequest` (api_plugin_data.go, RIIR-NEEDS(3d-3)):
@@ -1809,8 +906,16 @@ pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
 /// Go's per-plugin additions to `Snapshot` (operations 3c-5, leases 3c-8,
 /// event bus 3c-5, rings 3c-5, health 3c-3, isolation 3c-4, metrics 3c-5).
 pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
-    // RIIR-NEEDS(3c-3, 3c-4, 3c-5, 3c-8): the health, isolation, event,
-    // ring, operation, lease and metric views of each plugin.
+    // RIIR-NEEDS(3c-4, 3c-5, 3c-8): the isolation, event, ring, operation,
+    // lease and metric views of each plugin.
+    for plugin_id in plugin_ids {
+        let Some(state) = states.get_mut(plugin_id) else { continue };
+        let health = rt.plugin_control_health_snapshot(plugin_id);
+        let has_control = plugins.get(plugin_id).is_some_and(|plugin| plugin.control().is_some());
+        if health.calls > 0 || health.rejected > 0 || has_control {
+            state.control_health = Some(Box::new(health));
+        }
+    }
 }
 
 
@@ -2409,45 +1514,6 @@ fn needs(group: &str, method: &str) -> ! {
     todo!("RIIR-NEEDS({group}): host method {method}")
 }
 
-/// Go `requireAnyPermission` (plugin_services.go, RIIR-NEEDS(3c-3), faithful).
-fn require_any_permission(host: &PluginControlHost, api: &str, permissions: &[&str]) -> HostResult<()> {
-    {
-        let st = host.state.lock();
-        if st.migration_phase {
-            throwf!("{api} is unavailable during plugin resource migration");
-        }
-        if st.upgrade_phase {
-            throwf!("{api} is unavailable during plugin upgrade snapshot/restore");
-        }
-        if st.registration_phase {
-            throwf!("{api} is unavailable during plugin registration");
-        }
-    }
-    let plugin = host.plugin();
-    if permissions.iter().any(|permission| plugin_control_has_permission(&plugin, permission)) {
-        return Ok(());
-    }
-    throwf!("{api} requires one of {}", permissions.join(", "));
-}
-
-/// Go `requireRuntimeHandlerPhase` (plugin_control_attachments.go, faithful).
-fn require_runtime_handler_phase(host: &PluginControlHost, api: &str) -> HostResult<()> {
-    let st = host.state.lock();
-    if st.registration_phase {
-        throwf!("{api} is unavailable during plugin registration");
-    }
-    if st.migration_phase {
-        throwf!("{api} is unavailable during plugin resource migration");
-    }
-    if st.upgrade_phase {
-        throwf!("{api} is unavailable during plugin upgrade snapshot/restore");
-    }
-    if st.ebpf_migration_phase {
-        throwf!("{api} is unavailable during eBPF state migration");
-    }
-    Ok(())
-}
-
 /// Go `managedProcessRegistry` (plugin_control_process.go, faithful gate).
 fn managed_process_registry(host: &PluginControlHost, api: &str) -> HostResult<()> {
     host.require_permission("exec")?;
@@ -2542,11 +1608,6 @@ stub_methods! {
     process_binary_status => |h, call| { managed_process_registry(h, "process.binaryStatus")?; needs("3c-11", "process.binaryStatus") };
     process_binary_select => |h, call| { managed_process_registry(h, "process.binarySelect")?; needs("3c-11", "process.binarySelect") };
     process_binary_remove => |h, call| { managed_process_registry(h, "process.binaryRemove")?; needs("3c-11", "process.binaryRemove") };
-    plugin_attachments => |h, call| { require_runtime_handler_phase(h, "plugin.attachments")?; needs("3c-3", "plugin.attachments") };
-    plugin_register_service => |h, call| { h.require_registration_permission("plugin.register", "plugin.service")?; needs("3c-3", "plugin.service") };
-    plugin_service_list => |h, call| { require_any_permission(h, "plugins.services.list", &["plugin.action", "plugin.resource"])?; needs("3c-3", "plugins.services.list") };
-    plugin_service_resolve => |h, call| { require_any_permission(h, "plugins.services.resolve", &["plugin.action", "plugin.resource"])?; needs("3c-3", "plugins.services.resolve") };
-    plugin_service_call => |h, call| { h.require_permission("plugin.action")?; needs("3c-3", "plugins.services.call") };
     resource_transaction => |h, call| { h.require_permission("resource")?; needs("3c-8", "resources.transaction") };
     plugin_resource_transaction => |h, call| { h.require_permission("plugin.resource")?; needs("3c-8", "plugins.resources.transaction") };
     ebpf_map_transaction => |h, call| {
@@ -2574,18 +1635,6 @@ stub_methods! {
             needs("3c-5", "ebpf.ringStats (PluginRingBusState of a runtime-less host)")
         }
         needs("3c-5", "ebpf.ringStats")
-    };
-    ebpf_monotonic_ms => |h, call| {
-        {
-            let st = h.state.lock();
-            if st.registration_phase {
-                throwf!("ebpf.monotonicMs is unavailable during plugin registration");
-            }
-            if st.migration_phase {
-                throwf!("ebpf.monotonicMs is unavailable during plugin resource migration");
-            }
-        }
-        needs("3c-3", "ebpf.monotonicMs")
     };
     socket_open => |h, call| { socket_registry_or_throw(h, "net.socket.open") };
     socket_listen => |h, call| { socket_registry_or_throw(h, "net.socket.listen") };

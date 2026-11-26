@@ -458,7 +458,7 @@ fn neighbor_rule(in_ip: &str, in_port: i64, out_ip: &str, out_port: i64) -> Rule
 
 // TestHandleKernelNetlinkRecoveryEventFallsBackToFullRedistribute.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3d-1): the incremental retry reaches the plugin catalog and planning stubs"]
+#[ignore = "RIIR-NEEDS(3c-10, 3d-1): the incremental retry reaches plugin_catalog_with_control_surface and the planning stubs"]
 fn handle_kernel_netlink_recovery_event_falls_back_to_full_redistribute() {
     let (db, ids) = db_fixture(&[neighbor_rule("192.0.2.30", 12001, "198.51.100.30", 22001), neighbor_rule("192.0.2.31", 12002, "198.51.100.31", 22002)]);
     let (id1, id2) = (ids[0], ids[1]);
@@ -489,7 +489,7 @@ fn handle_kernel_netlink_recovery_event_falls_back_to_full_redistribute() {
 
 // TestHandleKernelNetlinkRecoveryEventQueuesAsyncRetry.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3d-1): the incremental retry reaches the plugin catalog and planning stubs"]
+#[ignore = "RIIR-NEEDS(3c-10, 3d-1): the incremental retry reaches plugin_catalog_with_control_surface and the planning stubs"]
 fn handle_kernel_netlink_recovery_event_queues_async_retry() {
     let (db, ids) = db_fixture(&[neighbor_rule("192.0.2.40", 13001, "198.51.100.40", 23001), neighbor_rule("192.0.2.41", 13002, "198.51.100.41", 23002)]);
     let (id1, id2) = (ids[0], ids[1]);
@@ -558,7 +558,7 @@ fn active_link_rule_fixture() -> (ProcessManager, i64, crate::db::test_support::
 
 // TestHandleKernelNetlinkRecoveryTriggerLinkChangeWithActiveKernelOwnersQueuesFullRedistribute.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3d-1): the incremental retry reaches the plugin catalog and planning stubs"]
+#[ignore = "RIIR-NEEDS(3c-10, 3d-1): the incremental retry reaches plugin_catalog_with_control_surface and the planning stubs"]
 fn link_change_with_active_kernel_owners_queues_full_redistribute() {
     let (pm, _, _db) = active_link_rule_fixture();
     pm.handle_kernel_netlink_recovery_trigger(new_kernel_netlink_recovery_trigger("link"));
@@ -572,7 +572,7 @@ fn link_change_with_active_kernel_owners_queues_full_redistribute() {
 
 // TestHandleKernelNetlinkRecoveryTriggerLinkChangeWithUnrelatedActiveKernelOwnersSkipsFullRedistribute.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3, 3c-10, 3d-1): the incremental retry reaches the plugin catalog and planning stubs"]
+#[ignore = "RIIR-NEEDS(3c-10, 3d-1): the incremental retry reaches plugin_catalog_with_control_surface and the planning stubs"]
 fn link_change_with_unrelated_active_kernel_owners_skips_full_redistribute() {
     let (pm, _, _db) = active_link_rule_fixture();
     let mut trigger = new_kernel_netlink_recovery_trigger("link");

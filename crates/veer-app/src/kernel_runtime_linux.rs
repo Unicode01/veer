@@ -5525,12 +5525,12 @@ pub mod pending {
 
     // ======== 3c-3: plugin_runtime.go ========
 
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `pluginTCPipelineProgramArrayEntries`.
-    pub const PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES: u32 = 111;
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `pluginTCPipelineStageHookCapacity`.
-    pub const PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY: u32 = 32;
-    /// RIIR-NEEDS(3c-3): plugin_runtime.go `pluginPacketMetadataNamespaceLimit`.
-    pub const PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT: u32 = 32;
+    /// plugin_runtime.go `pluginTCPipelineProgramArrayEntries` as the map size.
+    pub const PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES: u32 = crate::plugin_runtime::PLUGIN_TC_PIPELINE_PROGRAM_ARRAY_ENTRIES as u32;
+    /// plugin_runtime.go `pluginTCPipelineStageHookCapacity`.
+    pub const PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY: u32 = crate::plugin_runtime::PLUGIN_TC_PIPELINE_STAGE_HOOK_CAPACITY as u32;
+    /// plugin_runtime.go `pluginPacketMetadataNamespaceLimit`.
+    pub const PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT: u32 = crate::plugin_runtime::PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT as u32;
 
     // ======== 3c-9: kernel_plugin_pipeline_linux.go ========
 

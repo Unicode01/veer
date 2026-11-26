@@ -524,7 +524,7 @@ impl PluginControlVM {
             self.reply(&req, PluginControlResult::with_err(err_plugin_runtime_target_not_loaded()));
             return true;
         };
-        let invocation = match pending::begin_plugin_control_invocation(&rt, &req.plugin, &req.event, Instant::now()) {
+        let invocation = match rt.begin_plugin_control_invocation(&req.plugin, &req.event, veer_gocompat::time::GoTime::now()) {
             Ok(invocation) => invocation,
             Err(err) => {
                 self.reply(&req, PluginControlResult::with_err(err));
@@ -537,7 +537,7 @@ impl PluginControlVM {
             match init {
                 Ok(created) => *host = Some(created),
                 Err(err) => {
-                    pending::finish_plugin_control_invocation(&rt, invocation, Some(&err), Instant::now());
+                    rt.finish_plugin_control_invocation(invocation, Some(&err), veer_gocompat::time::GoTime::now());
                     pending::append_plugin_log(&rt, pending::plugin_control_failure_log_entry(&req.plugin, &self.worker_name, &req.event, &err));
                     self.reply(&req, PluginControlResult::with_err(err));
                     return false;
@@ -559,7 +559,7 @@ impl PluginControlVM {
         } else {
             pending::note_plugin_host_success(self);
         }
-        pending::finish_plugin_control_invocation(&rt, invocation, result.err.as_ref(), Instant::now());
+        rt.finish_plugin_control_invocation(invocation, result.err.as_ref(), veer_gocompat::time::GoTime::now());
         if let Some(err) = &result.err {
             pending::append_plugin_log(&rt, pending::plugin_control_failure_log_entry(&req.plugin, &self.worker_name, &req.event, err));
         }

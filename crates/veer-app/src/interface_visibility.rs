@@ -153,14 +153,7 @@ pub mod pending {
         pub tx_dropped: u64,
     }
 
-    /// RIIR-NEEDS(3c-3): plugin_control.go `normalizePluginControlNamespace`.
-    pub fn normalize_plugin_control_namespace(namespace: &str) -> String {
-        let namespace = go_trim_space(&veer_gocompat::strings::to_lower(namespace)).to_string();
-        if namespace.is_empty() {
-            return "host".to_string();
-        }
-        namespace
-    }
+    pub use crate::plugin_control::normalize_plugin_control_namespace;
 
     /// RIIR-NEEDS(3c-8): plugin_resource_ownership.go
     /// `pluginOwnedLinkIdentityMatches`.

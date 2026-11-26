@@ -34,7 +34,9 @@ impl fmt::Display for ErrPluginPathEscapesRoot {
 impl std::error::Error for ErrPluginPathEscapesRoot {}
 
 /// Go's `*os.PathError` from an `os.Root` call: `"<op> <path>: <err>"`.
-/// The `io::Error` stays the source, so [`error_is_not_exist`] sees it.
+/// The text already carries the `io::Error`, so it is not exposed as the
+/// source (`{:#}` would print it twice); [`error_is_not_exist`] looks
+/// inside instead.
 #[derive(Debug)]
 pub struct RootPathError {
     pub op: &'static str,
@@ -58,11 +60,7 @@ impl fmt::Display for RootPathError {
     }
 }
 
-impl std::error::Error for RootPathError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.err)
-    }
-}
+impl std::error::Error for RootPathError {}
 
 /// cap-std's error for a path that leads outside the directory it was
 /// resolved in (cap-primitives `errors::escape_attempt`, also what it maps
@@ -188,7 +186,10 @@ pub fn plugin_path_escapes_root(err: &anyhow::Error) -> bool {
 /// Go `errors.Is(err, os.ErrNotExist)` for the errors of this module (and
 /// any chain carrying an `io::Error`).
 pub fn error_is_not_exist(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| cause.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound))
+    err.chain().any(|cause| {
+        let io_err = cause.downcast_ref::<io::Error>().or_else(|| cause.downcast_ref::<RootPathError>().map(|e| &e.err));
+        io_err.is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// Go `*os.Root`: a directory that paths are resolved beneath.

@@ -848,33 +848,13 @@ pub mod pending {
 
     pub use crate::userspace_hotrestart::UserspaceWorkerHandoffKey;
 
-    /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogFingerprintCache`
-    /// (files map, fullScanAt).
-    #[derive(Debug, Default)]
-    pub struct PluginCatalogFingerprintCache {}
-
-    /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `pluginCatalogScanMode`
-    /// (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub enum PluginCatalogScanMode {
-        /// Trusts unchanged size and mtime, hashing everything every
-        /// pluginCatalogFullScanEvery; used while the tree is not watched.
-        #[default]
-        Auto,
-        /// Hashes everything: a watched change may keep size and mtime.
-        Full,
-        /// Trusts size and mtime: the safety scan of a watched tree.
-        TrustStat,
-    }
+    pub use crate::plugin_hot_reload::{PluginCatalogFingerprintCache, PluginCatalogScanMode};
 
     pub use crate::plugin_catalog_watch::PluginCatalogWatcher;
 
     pub use crate::plugin_catalog_cache::PluginCatalogCache;
 
-    /// RIIR-NEEDS(3c-3): plugin_mutation_gate.go `pluginMutationGate`
-    /// (mutex + condition variable inside).
-    #[derive(Debug, Default)]
-    pub struct PluginMutationGate {}
+    pub use crate::plugin_mutation_gate::PluginMutationGate;
 
     pub use crate::kernel_runtime::{
         empty_kernel_rule_stats_snapshot, new_kernel_rule_runtime, KernelRuleRuntime, KernelRuleStatsSnapshot,
@@ -987,11 +967,6 @@ pub mod pending {
     // ---- stub methods ----
 
     impl ProcessManager {
-        /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `initializePluginCatalogSnapshot`.
-        pub fn initialize_plugin_catalog_snapshot(&self) {
-            todo!("RIIR-NEEDS(3c-3): initialize_plugin_catalog_snapshot")
-        }
-
         /// RIIR-NEEDS(3d-1): procmgr.go `monitorLoop` (a tokio task).
         pub async fn monitor_loop(self: Arc<Self>) {
             todo!("RIIR-NEEDS(3d-1): monitor_loop")

@@ -31,6 +31,8 @@ fn write_install(config: &str, plugins: &[(&str, &str)]) -> TempDir {
     dir
 }
 
+/// Unix only: its callers are.
+#[cfg(unix)]
 fn run(dir: &TempDir, json: bool) -> String {
     let mut args = vec!["--install-dir".to_string(), dir.0.to_string_lossy().into_owned()];
     if json {
@@ -41,8 +43,10 @@ fn run(dir: &TempDir, json: bool) -> String {
     String::from_utf8(stdout).unwrap()
 }
 
+/// Unix only: `--install-dir` is made absolute with Unix rules.
+#[cfg(unix)]
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): scans the plugins directory with loadPluginCatalog"]
+#[ignore = "RIIR-NEEDS(3c-4): plugin_native_embedded_worker_exists (the blocked verdict checks for a shipped worker)"]
 fn plugin_preflight_blocks_control_scripts() {
     let unloadable = SCRIPT_MANIFEST.replacen("\"v1\"", "\"v0\"", 1).replacen("old_js", "older_js", 1);
     let dir = write_install(r#"{"plugins_enabled": true}"#, &[("old_js", SCRIPT_MANIFEST), ("older_js", &unloadable)]);
@@ -86,8 +90,10 @@ fn plugin_preflight_cli_output() {
     assert!(json_text.ends_with("  \"worker\": false,\n  \"notes\": [\n    \"plugins_enabled is off; installed plugins do not run\"\n  ],\n  \"plugins\": []\n}\n"), "{json_text}");
 }
 
+/// Unix only: `--install-dir` is made absolute with Unix rules.
+#[cfg(unix)]
 #[test]
-#[ignore = "RIIR-NEEDS(3c-3): scans the plugins directory with loadPluginCatalog"]
+#[ignore = "RIIR-NEEDS(3c-4): plugin_native_embedded_worker_exists (the blocked verdict checks for a shipped worker)"]
 fn plugin_preflight_absolute_plugins_dir() {
     let plugins = write_install("", &[("old_js", SCRIPT_MANIFEST)]);
     let plugins_dir = join_native(&plugins.0.to_string_lossy(), "plugins");
