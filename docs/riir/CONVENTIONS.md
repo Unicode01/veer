@@ -179,6 +179,16 @@ creates namespaces, runs a daemon or builds big things; kill your own
 processes by PID; never touch /root/chainlocker-tests. Never touch the
 production PVE host (<pve-host>).
 
+Root tests run only inside the wrapper
+`flock /root/.veer-fw.lock unshare --net --mount sh -c "mount --make-rprivate /; mkdir -p /run/netns; mount -t tmpfs tmpfs /run/netns; mkdir -p /dev/shm/bpffs-X; mount -t bpf bpf /dev/shm/bpffs-X; ip link set lo up; export VEER_TEST_BPFFS=/dev/shm/bpffs-X; ..."`
+(private network namespace, private /run/netns for named namespaces,
+private bpffs). Put it in a script file, scp it and run it with `sh`;
+never inline it in an `ssh '...'` command: a quote inside once ended the
+ssh argument early and the root suite ran in the host namespace, leaving
+test links and default routes there. Check `ip -br link` (lo and ens18
+only), `ip route show default` and `ip netns list` on the host before
+and after a run.
+
 ## 7. Git
 
 Do not commit, push, switch branches, or create worktrees. The coordinator
