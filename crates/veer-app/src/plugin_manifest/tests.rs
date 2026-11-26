@@ -1,0 +1,249 @@
+//! Ports of the manifest normalization tests of plugin_runtime_test.go
+//! (TestNormalizePluginManifest*, TestNormalizePluginResource*,
+//! TestNormalizePluginRuntimeResourceAndAction, TestNormalizePluginHook*),
+//! plugin_developer_cli_test.go (TestPluginObjectStateMapContracts,
+//! TestPluginObjectVariantsNormalizeAndSelect),
+//! plugin_hook_tc_fallback_test.go (TestNormalizePluginObjectAllowsXDPWithTCFallback)
+//! and the decoding rules of `PluginManifest.UnmarshalJSON`. The full
+//! space of documents and error texts is compared with Go in
+//! tests/plugin_manifest_fixtures.rs.
+
+use super::*;
+use crate::model::{PluginObjectVariant, PluginResource};
+
+const BASE: &str = r#""api_version":"v1","id":"control_plugin","name":"Control Plugin","version":"0.1.0","kind":"control""#;
+
+fn manifest_with(extra: &str) -> Result<PluginManifest> {
+    let mut manifest = unmarshal_plugin_manifest(format!("{{{BASE},{extra}}}").as_bytes())?;
+    normalize_plugin_manifest(&mut manifest)?;
+    Ok(manifest)
+}
+
+fn err_text(result: Result<impl std::fmt::Debug>) -> String {
+    format!("{:#}", result.expect_err("an error"))
+}
+
+#[test]
+fn decoding_rejects_duplicates_runtime_owned_and_unknown_fields() {
+    let decode = |text: &str| unmarshal_plugin_manifest(text.as_bytes()).map(|_| ());
+    assert_eq!(err_text(decode(r#"{"id":"a","id":"b"}"#)), "JSON object contains duplicate key \"id\"");
+    assert_eq!(err_text(decode(r#"{"id":"a","hooks":[]}"#)), "manifest field \"hooks\" is runtime-owned; declare it under control.register instead");
+    assert_eq!(err_text(decode(r#"{"id":"a","typo":true}"#)), "unknown manifest field \"typo\"");
+    assert_eq!(err_text(decode(r#"{"ID":"a"}"#)), "unknown manifest field \"ID\"");
+    assert_eq!(err_text(decode(r#"{"compatibility":{"runtime_api":"1"}}"#)), "json: unknown field \"runtime_api\"");
+    assert_eq!(err_text(decode(r#"{"control":{"main":"x","register":{"actions":[{}],"bogus":[]}}}"#)), "json: unknown field \"bogus\"");
+    assert_eq!(err_text(decode("[]")), "json: cannot unmarshal array into Go value of type map[string]json.RawMessage");
+    assert_eq!(err_text(decode(r#"{"name":5}"#)), "json: cannot unmarshal number into Go struct field rawPluginManifest.name of type string");
+    assert_eq!(err_text(decode("{} {}")), "invalid character '{' after top-level value");
+    let manifest = unmarshal_plugin_manifest(br#"{"id":"x","dependencies":[{"id":"y"}],"control":{"register":{"ui":{"entry":"a"}}}}"#).unwrap();
+    assert_eq!(manifest.id, "x");
+    assert_eq!(manifest.dependencies.len(), 1);
+    assert_eq!(manifest.control.unwrap().register.unwrap().ui.as_bytes(), br#"{"entry":"a"}"#);
+}
+
+#[test]
+fn manifest_json_encodes_like_go() {
+    let manifest = manifest_with(r#""description":" d ","control":{"library":{"X86_64-linux-gnu":{"path":"./lib/a.so"}},"register":{"capabilities":["wan"]}}"#).unwrap();
+    assert_eq!(
+        json::marshal_string(&manifest).unwrap(),
+        r#"{"api_version":"v1","id":"control_plugin","name":"Control Plugin","version":"0.1.0","description":"d","kind":"control","stability":"lab","control":{"library":{"x86_64-linux-gnu":{"path":"lib/a.so"}},"worker":"shared","register":{"capabilities":["wan"]}}}"#
+    );
+}
+
+#[test]
+fn normalize_plugin_manifest_action_access() {
+    let manifest = manifest_with(
+        r#""control":{"main":"control.js","permissions":["plugin.action"],"action_access":[{"plugin":"Target_Plugin","actions":["Apply","teardown","apply"]}]}"#,
+    )
+    .unwrap();
+    let control = manifest.control.unwrap();
+    assert_eq!(control.permissions.join(","), "plugin.action");
+    assert_eq!(control.action_access.len(), 1);
+    assert_eq!(control.action_access[0].plugin, "target_plugin");
+    assert_eq!(control.action_access[0].actions.join(","), "apply,teardown");
+}
+
+#[test]
+fn normalize_plugin_manifest_control_main_and_permissions() {
+    let manifest = manifest_with(
+        r#""control":{"main":"scripts/../control.js","permissions":["KV","ebpf.map_write","secret","crypto","Net.Admin","plugin.resource"],
+        "resource_access":[{"plugin":"Target_Plugin","resource":"Settings","methods":["GET","list","get"]}],
+        "net_access":[{"interfaces":["Veer*"],"operations":["Link.Create","addr.write","link.create"]}]}"#,
+    )
+    .unwrap();
+    let control = manifest.control.unwrap();
+    assert_eq!(control.main, "control.js");
+    assert_eq!(control.permissions.join(","), "crypto,ebpf.map_write,kv,net.admin,plugin.resource,secret");
+    let access = &control.resource_access[0];
+    assert_eq!((access.plugin.as_str(), access.resource.as_str(), access.methods.join(",")), ("target_plugin", "settings", "get,list".to_string()));
+    assert_eq!(control.net_access[0].interfaces.join(","), "Veer*");
+    assert_eq!(control.net_access[0].operations.join(","), "addr.write,link.create");
+}
+
+#[test]
+fn normalize_plugin_manifest_keeps_slim_manifest_only() {
+    let manifest = manifest_with(r#""control":{"main":"control.js"}"#).unwrap();
+    assert_eq!(manifest.stability, PLUGIN_STABILITY_LAB);
+    assert_eq!(manifest.control.unwrap().main, "control.js");
+}
+
+#[test]
+fn normalize_plugin_manifest_rejections() {
+    let cases = [
+        (r#""control":{"main":"control.js","action_access":[{"plugin":"target_plugin","actions":["apply"]}]}"#, "requires plugin.action permission"),
+        (r#""control":{"main":"../control.js"}"#, "control"),
+        (
+            r#""control":{"main":"control.js","permissions":["plugin.action"],"action_access":[{"plugin":"target_plugin","actions":["apply"]},{"plugin":"target_plugin","actions":["apply"]}]}"#,
+            "duplicate action access",
+        ),
+        (
+            r#""control":{"main":"control.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"target_plugin","resource":"settings","methods":["get"]},{"plugin":"target_plugin","resource":"settings","methods":["list"]}]}"#,
+            "duplicate resource access",
+        ),
+        (r#""control":{"main":"control.js","permissions":["net.admin"],"net_access":[{"interfaces":["eth*"],"operations":["root"]}]}"#, "net_access"),
+        (r#""control":{"main":"control.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"target_plugin","resource":"settings","methods":["execute"]}]}"#, "resource_access"),
+        (r#""stability":"production""#, "stability"),
+        (r#""control":{"main":"control.js","net_access":[{"interfaces":["eth*"],"operations":["l2"]}]}"#, "requires net.l2 permission"),
+        (r#""control":{"main":"control.js","permissions":["net.admin"]}"#, "net_access is required"),
+        (r#""control":{"main":"control.js","permissions":["plugin.action"],"action_access":[{"plugin":"veer_core","actions":["apply"]}]}"#, "reserved for the built-in Veer pipeline"),
+        (r#""control":{"main":"control.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"target_plugin","resource":"__kv","methods":["get"]}]}"#, "reserved for plugin control internals"),
+        (r#""control":{"main":"control.js","resource_access":[{"plugin":"target_plugin","resource":"settings","methods":["get"]}]}"#, "requires plugin.resource permission"),
+    ];
+    for (extra, want) in cases {
+        let err = err_text(manifest_with(extra));
+        assert!(err.contains(want), "{extra}: error {err:?}, want {want:?}");
+    }
+    for id in [BUILTIN_PLUGIN_ID, BUILTIN_PLUGIN_PIPELINE_ID] {
+        let mut manifest = PluginManifest { api_version: "v1".into(), id: id.into(), name: "Reserved".into(), version: "0.1.0".into(), kind: "control".into(), ..Default::default() };
+        let err = err_text(normalize_plugin_manifest(&mut manifest));
+        assert!(err.contains("reserved for the built-in Veer pipeline"), "{id}: {err}");
+    }
+}
+
+#[test]
+fn normalize_plugin_resource_rules() {
+    let mut resource = PluginResource { id: "status".into(), methods: vec!["list".into(), "get".into()].into(), control_methods: vec!["create".into(), "root".into()].into(), ..Default::default() };
+    assert!(err_text(normalize_plugin_resource(&mut resource)).contains("method"));
+    let mut resource = PluginResource { id: "bindings".into(), methods: vec!["root".into()].into(), ..Default::default() };
+    assert!(err_text(normalize_plugin_resource(&mut resource)).contains("method"));
+    let mut resource = PluginResource { id: PLUGIN_CONTROL_SECRET_RESOURCE_ID.into(), methods: vec!["list".into()].into(), ..Default::default() };
+    assert!(err_text(normalize_plugin_resource(&mut resource)).contains("reserved for plugin control internals"));
+
+    let mut resource = PluginResource {
+        id: "Bindings".into(),
+        methods: vec!["update".into(), "list".into(), "update".into()].into(),
+        control_methods: vec!["delete".into(), "create".into(), "delete".into()].into(),
+        max_records: 2,
+        max_record_bytes: 128,
+        secret_fields: vec!["Password".into()].into(),
+        ..Default::default()
+    };
+    normalize_plugin_resource(&mut resource).unwrap();
+    assert_eq!(resource.id, "bindings");
+    assert_eq!(resource.methods.join(","), "list,update");
+    assert_eq!(resource.control_methods.join(","), "create,delete");
+    assert_eq!(resource.secret_fields.join(","), "password");
+    assert_eq!(resource.runtime_update, "none");
+    let mut action = PluginAction { id: "Apply".into(), runtime_update: "plugin_reconcile".into(), ..Default::default() };
+    normalize_plugin_action(&mut action).unwrap();
+    assert_eq!(action.id, "apply");
+    assert_eq!(action.max_payload_bytes, PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES);
+}
+
+#[test]
+fn normalize_plugin_hook_control_defaults_and_context() {
+    let mut hook = PluginHook { id: "configure".into(), engine: "control".into(), stage: "configure".into(), ..Default::default() };
+    normalize_plugin_hook(&mut hook).unwrap();
+    assert_eq!((hook.attach.as_str(), hook.mode.as_str()), ("none", "control"));
+    let mut hook =
+        PluginHook { id: "inspect".into(), engine: "control".into(), stage: "configure".into(), context: vec!["host_memory".into()].into(), ..Default::default() };
+    assert!(err_text(normalize_plugin_hook(&mut hook)).contains("context"));
+    let mut hook = PluginHook {
+        id: "nf".into(),
+        engine: "netfilter".into(),
+        netfilter_hook: "Local-In".into(),
+        program: "o:p".into(),
+        ..Default::default()
+    };
+    normalize_plugin_hook(&mut hook).unwrap();
+    assert_eq!((hook.family.as_str(), hook.netfilter_hook.as_str(), hook.phase.as_str(), hook.namespace.as_str()), ("inet", "input", "filter", "host"));
+}
+
+#[test]
+fn plugin_object_state_map_contracts() {
+    let map = |name: &str, policy: &str, version: i64, from: &str| PluginObjectStateMap { name: name.into(), policy: policy.into(), schema_version: version, migrate_from: from.into() };
+    let mut object = PluginObject {
+        id: "stateful".into(),
+        path: "stateful.o".into(),
+        state_maps: vec![map("z_sessions", " PRESERVE ", 3, ""), map("z_sessions_v4", "MIGRATE", 4, "z_sessions"), map("old_state", "RESET", 0, "")].into(),
+        ..Default::default()
+    };
+    normalize_plugin_object(&mut object).unwrap();
+    assert_eq!(object.state_maps[0].name, "old_state");
+    assert_eq!((object.state_maps[1].name.as_str(), object.state_maps[1].policy.as_str()), ("z_sessions", PLUGIN_OBJECT_MAP_PRESERVE));
+    assert_eq!(object.state_maps[2].policy, PLUGIN_OBJECT_MAP_MIGRATE);
+
+    let cases = [
+        (vec![map("sessions", "preserve", 1, ""), map("sessions", "reset", 0, "")], "duplicate map"),
+        (vec![map("tc_plugin_ctx_v4", "preserve", 1, "")], "reserved by Veer"),
+        (vec![map("sessions", "preserve", 0, "")], "schema_version"),
+        (vec![map("sessions", "reset", 1, "")], "must be omitted"),
+        (vec![map("sessions", "copy", 1, "")], "preserve, migrate, or reset"),
+        (vec![map("sessions_v2", "migrate", 2, "sessions")], "must be declared"),
+        (vec![map("sessions", "preserve", 2, ""), map("sessions_v2", "migrate", 2, "sessions")], "must be greater"),
+    ];
+    for (maps, want) in cases {
+        let mut candidate = PluginObject { id: "stateful".into(), path: "stateful.o".into(), state_maps: maps.into(), ..Default::default() };
+        let err = err_text(normalize_plugin_object(&mut candidate));
+        assert!(err.contains(want), "{err:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn plugin_object_variants_normalize_and_select() {
+    let variant = |arch: &str, path: &str, sha: &str| PluginObjectVariant { architecture: arch.into(), path: path.into(), sha256: sha.into() };
+    let mut object = PluginObject {
+        id: "forward".into(),
+        variants: vec![
+            variant("x86_64", "build/amd64/main.o", &"a".repeat(64)),
+            variant("aarch64", "build/arm64/main.o", &"b".repeat(64)),
+            variant("armv7", "build/arm/main.o", &"c".repeat(64)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    normalize_plugin_object(&mut object).unwrap();
+    let arches: Vec<&str> = object.variants.iter().map(|v| v.architecture.as_str()).collect();
+    assert_eq!(arches, ["amd64", "arm64", "arm"]);
+    crate::plugin_object::select_plugin_object_variant(&mut object, "arm64").unwrap();
+    assert_eq!((object.path.as_str(), object.sha256.clone(), object.selected_arch.as_str()), ("build/arm64/main.o", "b".repeat(64), "arm64"));
+
+    let mut missing = PluginObject { id: "missing".into(), variants: vec![variant("arm64", "arm64.o", "")].into(), ..Default::default() };
+    normalize_plugin_object(&mut missing).unwrap();
+    assert!(err_text(crate::plugin_object::select_plugin_object_variant(&mut missing, "amd64")).contains("no eBPF object variant"));
+    let mut duplicate = PluginObject { id: "duplicate".into(), variants: vec![variant("x86_64", "one.o", ""), variant("amd64", "two.o", "")].into(), ..Default::default() };
+    assert!(err_text(normalize_plugin_object(&mut duplicate)).contains("duplicate architecture"));
+}
+
+#[test]
+fn normalize_plugin_object_allows_xdp_with_tc_fallback() {
+    let program = |id: &str, section: &str, kind: &str| PluginObjectProgram { id: id.into(), section: section.into(), r#type: kind.into(), ..Default::default() };
+    let mut object = PluginObject {
+        id: "fw".into(),
+        path: "fw.o".into(),
+        programs: vec![program("filter", "xdp/fw", "xdp"), program("filter_tc", "tc/fw", "tc")].into(),
+        ..Default::default()
+    };
+    normalize_plugin_object(&mut object).unwrap();
+    object.programs.push(program("nf", "netfilter/fw", "netfilter"));
+    assert!(err_text(normalize_plugin_object(&mut object)).contains("cannot mix"));
+}
+
+#[test]
+fn remote_cidrs_follow_netip() {
+    let normalize = |values: &[&str]| normalize_plugin_remote_cidrs(&values.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|v| v.to_vec());
+    assert_eq!(normalize(&["10.1.2.3/8", "10.0.0.0/8", " 2001:DB8::1/32 ", "fe80::1%eth0", "1.2.3.4"]).unwrap(), ["1.2.3.4/32", "10.0.0.0/8", "2001:db8::/32", "fe80::1/128"]);
+    for bad in ["::ffff:1.2.3.4", "10.0.0.0/08", "10.0.0.0/33", "fe80::1%eth0/64", "1.2.3", "10.0.0.0/+8"] {
+        assert_eq!(err_text(normalize(&[bad])), format!("CIDR {} is invalid or non-canonical", quote(bad)), "{bad}");
+    }
+}

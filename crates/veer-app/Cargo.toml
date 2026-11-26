@@ -63,6 +63,20 @@ hmac = "0.12"
 # of ICU4X (much smaller; the result is then limited to LDH labels anyway).
 idna = "1"
 idna_adapter = "~1.1"
+# plugin_compatibility/semver.rs: Masterminds/semver v3 parses constraints
+# with its regular expressions; RE2 and the regex crate share the
+# leftmost-first semantics it relies on.
+regex = "1"
+# plugin_schema.rs: JSON Schema draft 2020-12 for plugin resource, action
+# and event schemas. boon is the Rust implementation by the author of the Go
+# library the daemon used (santhosh-tekuri/jsonschema/v6), with the same
+# validation model and error tree; serde_json is its value type.
+boon = "0.6"
+serde_json = { workspace = true }
+# The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
+# embedded objects, attach and manage their maps with it. Its object parser
+# (CollectionSpec) builds on every host, which plugin_object.rs uses there.
+veer-ebpf = { path = "../veer-ebpf" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
@@ -70,11 +84,9 @@ idna_adapter = "~1.1"
 # TC runtime (kernelRelease, kernelMemlockStatus, kernelMonotonicNowNS).
 # "pipe" and "process" for the user-space workers: splice(2) TCP relays
 # (Go's TCPConn.ReadFrom), setrlimit(RLIMIT_NOFILE) at worker start (the Go
-# runtime raises it) and kill(2) for preserved worker processes.
-rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe"] }
-# The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
-# embedded objects, attach and manage their maps with it.
-veer-ebpf = { path = "../veer-ebpf" }
+# runtime raises it) and kill(2) for preserved worker processes. "event":
+# poll(2) for the plugin catalog's inotify watch (plugin_catalog_watch.rs).
+rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe", "event"] }
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

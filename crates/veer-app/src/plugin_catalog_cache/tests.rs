@@ -1,0 +1,145 @@
+//! The invalidation rules of plugin_catalog_cache_test.go, through a
+//! counting loader (the Go tests read real plugin directories through
+//! loadPluginCatalog and the applied snapshot, which are 3c-3's; those
+//! cases wait for it). TestClonePluginCatalogSharesNothing and
+//! TestPluginCatalogTypesCloneDeeply hold by construction: `Clone` of the
+//! generated types copies everything.
+
+use std::cell::Cell;
+
+use super::*;
+use crate::model::{LoadedPlugin, PluginManifest};
+
+struct CountingLoader {
+    loads: Cell<usize>,
+    applies: Cell<usize>,
+    generation: Cell<u64>,
+    version: std::cell::RefCell<String>,
+    enabled: Cell<bool>,
+}
+
+impl CountingLoader {
+    fn new() -> CountingLoader {
+        CountingLoader { loads: Cell::new(0), applies: Cell::new(0), generation: Cell::new(1), version: "1.0.0".to_string().into(), enabled: Cell::new(true) }
+    }
+}
+
+impl PluginCatalogLoader for CountingLoader {
+    fn load(&self, cfg: &Config) -> PluginCatalog {
+        self.loads.set(self.loads.get() + 1);
+        let plugin = LoadedPlugin::from_manifest(PluginManifest {
+            id: "cached_plugin".into(),
+            name: "Cached Plugin".into(),
+            version: self.version.borrow().clone(),
+            ..Default::default()
+        });
+        PluginCatalog { directory: cfg.plugins_dir.clone(), plugins: vec![plugin].into(), ..Default::default() }
+    }
+
+    fn apply_enabled_states(&self, mut catalog: PluginCatalog, _db: Option<&dyn RuleStore>) -> PluginCatalog {
+        self.applies.set(self.applies.get() + 1);
+        for plugin in catalog.plugins.iter_mut() {
+            plugin.enabled = self.enabled.get();
+        }
+        catalog
+    }
+
+    fn runtime_capabilities(&self, _cfg: &Config) -> PluginRuntimeCapabilities {
+        PluginRuntimeCapabilities { runtime_version: "live".into(), ..Default::default() }
+    }
+
+    fn state_generation(&self) -> u64 {
+        self.generation.get()
+    }
+}
+
+fn fixed_source(dir: &str) -> PluginCatalogSource {
+    let cfg = Config { plugins_dir: dir.into(), plugins_enabled_setting: Some(Box::new(true)), ..Default::default() };
+    PluginCatalogSource { cfg, source_dir: dir.into(), fixed: true }
+}
+
+#[test]
+fn cache_reads_a_fixed_source_once_until_invalidated() {
+    let cache = PluginCatalogCache::default();
+    let loader = CountingLoader::new();
+    let now = Instant::now();
+    let source = fixed_source("/applied/a");
+    let first = cache.catalog_with(&source, None, &loader, now);
+    assert_eq!(first.plugins[0].plugin_manifest__version, "1.0.0");
+    assert_eq!(first.runtime.runtime_version, "live");
+    *loader.version.borrow_mut() = "9.9.9".into();
+    let second = cache.catalog_with(&source, None, &loader, now + Duration::from_secs(1));
+    assert_eq!(second.plugins[0].plugin_manifest__version, "1.0.0", "a cached read went back to disk");
+    assert_eq!((loader.loads.get(), loader.applies.get()), (1, 1));
+    cache.invalidate();
+    assert_eq!(cache.catalog_with(&source, None, &loader, now).plugins[0].plugin_manifest__version, "9.9.9");
+    assert_eq!(loader.loads.get(), 2);
+    // A new snapshot directory (or settings) is a new key.
+    cache.catalog_with(&fixed_source("/applied/b"), None, &loader, now);
+    assert_eq!(loader.loads.get(), 3);
+}
+
+#[test]
+fn cache_follows_enabled_state_generation_and_ttl() {
+    let cache = PluginCatalogCache::default();
+    let loader = CountingLoader::new();
+    let now = Instant::now();
+    let source = fixed_source("/applied");
+    assert!(cache.catalog_with(&source, None, &loader, now).plugins[0].enabled);
+    loader.enabled.set(false);
+    assert!(cache.catalog_with(&source, None, &loader, now).plugins[0].enabled, "states read again without a write");
+    loader.generation.set(2);
+    assert!(!cache.catalog_with(&source, None, &loader, now).plugins[0].enabled, "a state write was not seen");
+    loader.enabled.set(true);
+    assert!(!cache.catalog_with(&source, None, &loader, now + PLUGIN_CATALOG_STATE_TTL - Duration::from_millis(1)).plugins[0].enabled);
+    assert!(cache.catalog_with(&source, None, &loader, now + PLUGIN_CATALOG_STATE_TTL).plugins[0].enabled, "states outlived the TTL");
+    assert_eq!(loader.loads.get(), 1, "only the states were read again");
+}
+
+#[test]
+fn cache_copies_are_independent_and_unfixed_sources_are_read_each_time() {
+    let cache = PluginCatalogCache::default();
+    let loader = CountingLoader::new();
+    let now = Instant::now();
+    let source = fixed_source("/applied");
+    let mut catalog = cache.catalog_with(&source, None, &loader, now);
+    catalog.plugins[0].plugin_manifest__name = "changed".into();
+    catalog.plugins.truncate(0);
+    assert_eq!(cache.catalog_with(&source, None, &loader, now).plugins[0].plugin_manifest__name, "Cached Plugin");
+
+    let mut live = fixed_source("/configured");
+    live.fixed = false;
+    cache.catalog_with(&live, None, &loader, now);
+    cache.catalog_with(&live, None, &loader, now);
+    assert_eq!(loader.loads.get(), 3);
+}
+
+#[test]
+fn applied_source_points_at_the_snapshot() {
+    let cfg = Config { plugins_dir: "/etc/veer/plugins".into(), plugins_enabled_setting: Some(Box::new(true)), ..Default::default() };
+    let pm = ProcessManager { cfg: Some(std::sync::Arc::new(cfg.clone())), ..ProcessManager::bare() };
+    let source = applied_plugin_catalog_source(Some(&pm), None);
+    assert!(!source.fixed && source.cfg.plugins_dir == "/etc/veer/plugins");
+    pm.state.lock().plugin_catalog.plugin_catalog_applied_dir = "/tmp/veer-plugin-catalog-1".into();
+    pm.state.lock().plugin_catalog.plugin_catalog_source_dir = "/etc/veer/plugins".into();
+    let source = applied_plugin_catalog_source(Some(&pm), None);
+    assert!(source.fixed && source.cfg.plugins_dir == "/tmp/veer-plugin-catalog-1" && source.source_dir == "/etc/veer/plugins");
+
+    let failed = ProcessManager { cfg: Some(std::sync::Arc::new(cfg)), ..ProcessManager::bare() };
+    {
+        let mut state = failed.state.lock();
+        state.plugin_catalog.plugin_catalog_last_check_result = "error".into();
+        state.plugin_catalog.plugin_catalog_last_check_error = "snapshot failed".into();
+    }
+    let source = applied_plugin_catalog_source(Some(&failed), None);
+    assert!(source.fixed && !source.cfg.plugins_enabled() && !source.cfg.plugins_dataplane_enabled());
+    let fallback = applied_plugin_catalog_source(None, None);
+    assert!(fallback.fixed && fallback.source_dir == "plugins");
+}
+
+#[test]
+#[ignore = "RIIR-NEEDS(3c-3): Go TestPluginCatalogCache* read real plugin directories through loadPluginCatalog and the applied snapshot"]
+fn plugin_catalog_cache_reads_applied_snapshot_once() {
+    let pm = ProcessManager::bare();
+    let _ = pm.plugin_catalog_with_state(None);
+}

@@ -23,9 +23,14 @@ members = [
     "plugins/vpn_core",
     "plugins/wan_core",
 ]
-# Vendored with small patches (third_party/aya-obj/RIIR-PATCHES.md); a path
-# dependency of crates/veer-ebpf, not a workspace member.
-exclude = ["third_party/aya-obj"]
+# Vendored with small patches (third_party/*/RIIR-PATCHES.md), not workspace
+# members: aya-obj is a path dependency of crates/veer-ebpf, boon replaces
+# the crates.io release through [patch.crates-io] below.
+exclude = ["third_party/aya-obj", "third_party/boon"]
+
+# boon 0.6.1 with an exact JSON Schema multipleOf (third_party/boon/RIIR-PATCHES.md).
+[patch.crates-io]
+boon = { path = "third_party/boon" }
 
 [workspace.package]
 edition = "2021"

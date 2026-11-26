@@ -867,15 +867,9 @@ pub mod pending {
         TrustStat,
     }
 
-    /// RIIR-NEEDS(3c-1): plugin_catalog_watch_{linux,other}.go
-    /// `pluginCatalogWatcher` (inotify watch with its own lock).
-    #[derive(Debug, Default)]
-    pub struct PluginCatalogWatcher {}
+    pub use crate::plugin_catalog_watch::PluginCatalogWatcher;
 
-    /// RIIR-NEEDS(3c-1): plugin_catalog_cache.go `pluginCatalogCache`
-    /// (locks itself).
-    #[derive(Debug, Default)]
-    pub struct PluginCatalogCache {}
+    pub use crate::plugin_catalog_cache::PluginCatalogCache;
 
     /// RIIR-NEEDS(3c-3): plugin_mutation_gate.go `pluginMutationGate`
     /// (mutex + condition variable inside).
@@ -1011,12 +1005,6 @@ pub mod pending {
         /// RIIR-NEEDS(3c-3): plugin_hot_reload.go `initializePluginCatalogSnapshot`.
         pub fn initialize_plugin_catalog_snapshot(&self) {
             todo!("RIIR-NEEDS(3c-3): initialize_plugin_catalog_snapshot")
-        }
-
-        /// RIIR-NEEDS(3c-1): plugin_catalog_cache.go `pluginCatalogWithState`
-        /// (catalog, the config it was read with, its fingerprint).
-        pub fn plugin_catalog_with_state(&self, _fallback: Option<&Config>) -> (PluginCatalog, Config, String) {
-            todo!("RIIR-NEEDS(3c-1): plugin_catalog_with_state")
         }
 
         /// RIIR-NEEDS(3d-1): procmgr.go `monitorLoop` (a tokio task).
