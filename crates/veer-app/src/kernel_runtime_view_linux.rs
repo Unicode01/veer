@@ -1641,14 +1641,6 @@ pub fn apply_kernel_runtime_map_breakdown(
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use veer_ebpf::Map;
-
-    use super::{KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs};
-    use crate::kernel_capacity::KernelMapCapacities;
-    use crate::kernel_runtime_linux::{KernelRuntimePressureState, TcRuntimeState};
-    use crate::model::KernelEngineRuntimeView;
-    use veer_gocompat::time::GoTime;
-
     // ---- 3b-4: kernel_runtime_xdp_linux.go (ported; re-exported here) ----
 
     pub use crate::kernel_runtime_xdp_linux::{
@@ -1657,92 +1649,14 @@ pub mod pending {
         XDP_FLOW_MIGRATION_FLAG_V6_OLD,
     };
 
-    // ---- 3b-5: pressure, degraded state, diagnostics ----
+    // ---- 3b-5: pressure, degraded state, diagnostics (ported; re-exported here) ----
 
-    /// RIIR-NEEDS(3b-5): kernel_runtime_pressure.go `kernelRuntimePressureLevel`
-    /// (a string; "" is none).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelRuntimePressureLevel(pub String);
-
-    impl KernelRuntimePressureLevel {
-        /// RIIR-NEEDS(3b-5): `active`.
-        pub fn active(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-5): KernelRuntimePressureLevel::active")
-        }
-        /// RIIR-NEEDS(3b-5): `blocksKernelAvailability`.
-        pub fn blocks_kernel_availability(&self) -> bool {
-            todo!("RIIR-NEEDS(3b-5): KernelRuntimePressureLevel::blocks_kernel_availability")
-        }
-        /// The level's string.
-        pub fn as_str(&self) -> &str {
-            &self.0
-        }
-    }
-
-    /// RIIR-NEEDS(3b-5): the `level` of a `kernelRuntimePressureState` (the
-    /// placeholder state has no level yet).
-    pub fn kernel_runtime_pressure_level(pressure: &KernelRuntimePressureState) -> KernelRuntimePressureLevel {
-        todo!("RIIR-NEEDS(3b-5): kernel_runtime_pressure_level")
-    }
-
-    /// RIIR-NEEDS(3b-5): the `reason` of a `kernelRuntimePressureState`.
-    pub fn kernel_runtime_pressure_reason(pressure: &KernelRuntimePressureState) -> String {
-        todo!("RIIR-NEEDS(3b-5): kernel_runtime_pressure_reason")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go
-    /// `buildKernelRuntimePressureStateFromDetailedCounts`.
-    pub fn build_kernel_runtime_pressure_state_from_detailed_counts(
-        previous_level: &KernelRuntimePressureLevel,
-        refs: &KernelRuntimeMapRefs<'_>,
-        counts: &KernelRuntimeMapCountSnapshot,
-        include_nat: bool,
-    ) -> KernelRuntimePressureState {
-        todo!("RIIR-NEEDS(3b-5): build_kernel_runtime_pressure_state_from_detailed_counts")
-    }
-
-    impl TcRuntimeState {
-        /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go `currentAvailabilityLockedWithForce`.
-        pub fn current_availability_locked_with_force(&mut self, now: &GoTime, force: bool) -> (bool, String) {
-            todo!("RIIR-NEEDS(3b-5): current_availability_locked_with_force")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `kernelRuntimeDegradedState` (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelRuntimeDegradedState {
-        pub active: bool,
-        pub reason: String,
-    }
-
-    /// RIIR-NEEDS(3b-5): `tcKernelRuntimeDegradedState`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tc_kernel_runtime_degraded_state(
-        prepared_entries: i64,
-        actual: &KernelMapCapacities,
-        counts: &KernelRuntimeMapCountSnapshot,
-        rules_configured_limit: i64,
-        flows_configured_limit: i64,
-        nat_configured_limit: i64,
-        use_egress_nat_auto_floors: bool,
-        source: &str,
-    ) -> KernelRuntimeDegradedState {
-        todo!("RIIR-NEEDS(3b-5): tc_kernel_runtime_degraded_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_diag_linux.go `kernelRuntimeDiagSnapshot`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuntimeDiagSnapshot {}
-
-    /// RIIR-NEEDS(3b-5): `snapshotKernelRuntimeDiagFromMap`.
-    pub fn snapshot_kernel_runtime_diag_from_map(diag_map: Option<&Map>) -> KernelRuntimeDiagSnapshot {
-        todo!("RIIR-NEEDS(3b-5): snapshot_kernel_runtime_diag_from_map")
-    }
-
-    /// RIIR-NEEDS(3b-5): `applyKernelRuntimeDiagView`.
-    pub fn apply_kernel_runtime_diag_view(view: &mut KernelEngineRuntimeView, snapshot: &KernelRuntimeDiagSnapshot) {
-        todo!("RIIR-NEEDS(3b-5): apply_kernel_runtime_diag_view")
-    }
+    pub use crate::kernel_runtime_degraded_linux::{tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState};
+    pub use crate::kernel_runtime_diag_linux::{apply_kernel_runtime_diag_view, snapshot_kernel_runtime_diag_from_map, KernelRuntimeDiagSnapshot};
+    pub use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;
+    pub use crate::kernel_runtime_pressure_linux::{
+        build_kernel_runtime_pressure_state_from_detailed_counts, kernel_runtime_pressure_level, kernel_runtime_pressure_reason,
+    };
 
     // ---- 3c-9: kernel_plugin_pipeline_linux.go ----
 

@@ -13,6 +13,11 @@ on `spawn_blocking` (or a thread that owns the work) from async code.
 - `time`: `GoTime`, `GoDuration` (RFC3339/RFC3339Nano, Go's ParseError text,
   local zone via TZif).
 - `log`: `printf!`, `print!`, `println!`, `fatal*`, `set_output` (tests).
+- `flag`: Go's `flag.FlagSet` with ContinueOnError (`FlagSet::new`, `bool`/
+  `string` with defaults, `var` with a custom `Value`, `parse(args, output)`
+  → `ParseError::{Help, Invalid}`, `get_bool`/`get_string`/`value::<T>`,
+  `visit`, `args`/`arg`/`narg`, `print_defaults`, `set_usage`). Every CLI
+  uses it; do not write another flag parser.
 - `fmt::quote`/`quote_rune` (`%q`), `strconv` (parse/format with `NumError`),
   `strings::{to_lower, equal_fold}`, `hash` (FNV-1a 32/64, fmix64),
   `hostvalue`.

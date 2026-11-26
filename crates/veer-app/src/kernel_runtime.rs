@@ -188,6 +188,28 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn as_ordered_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelOrderedRuntimeViewer> {
         None
     }
+    /// `rt.(kernelPressureAwareRuntime)`.
+    fn as_pressure_aware(&self) -> Option<&dyn crate::kernel_runtime_pressure::KernelPressureAwareRuntime> {
+        None
+    }
+    /// `rt.(kernelAttachmentHealthRuntime)`.
+    fn as_attachment_health(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealthRuntime> {
+        None
+    }
+    /// `rt.(kernelAttachmentHealRuntime)`.
+    fn as_attachment_heal(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealRuntime> {
+        None
+    }
+    /// `rt.(kernelXDPPluginYielder)` (kernel_runtime_chain_linux.go).
+    fn as_xdp_plugin_yielder(&self) -> Option<&dyn KernelXDPPluginYielder> {
+        None
+    }
+}
+
+/// Go `kernelXDPPluginYielder` (kernel_runtime_chain_linux.go): an engine
+/// that can let go of its interfaces for XDP plugin hooks.
+pub trait KernelXDPPluginYielder {
+    fn yield_to_xdp_plugin_hooks(&self);
 }
 
 /// Go `kernelPathHoldReleaser`: reports that a rule kept on an out path by

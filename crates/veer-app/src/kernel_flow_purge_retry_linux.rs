@@ -462,7 +462,6 @@ mod tests {
 
     // TestEgressNATGuardDefersFlowPurgeUntilTheExitReturnsOrTheGraceEnds.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5): kernel_rule_match_key_for is a stub"]
     fn egress_nat_guard_defers_flow_purge_until_the_exit_returns_or_the_grace_ends() {
         let (working, guard) = working_and_guard();
         let working_target = target(81, prepared_kernel_rule_flow_revision(&working).unwrap(), 0);
@@ -497,7 +496,6 @@ mod tests {
 
     // TestKernelHandoffPurgesDeferredRules.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5): collect_prepared_kernel_rule_flow_purge_targets reaches the kernel_rule_match_key_for stub"]
     fn kernel_handoff_purges_deferred_rules() {
         let deferred = PreparedKernelRule {
             rule: Rule { id: 95, protocol: "tcp".into(), ..Default::default() },

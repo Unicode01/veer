@@ -139,24 +139,9 @@ pub fn log_kernel_tcp_idle_timeout_transition(engine: &str, previous: &KernelTCP
 }
 
 /// Items of other groups' files this module uses (3b-5: the pressure
-/// arithmetic). Both are faithful copies so this module's tests run; 3b-5
-/// replaces them with its own.
+/// arithmetic, ported; re-exported here).
 pub mod pending {
-    /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go `kernelRuntimePressureThreshold`.
-    pub fn kernel_runtime_pressure_threshold(capacity: i64, watermark: i64) -> i64 {
-        if capacity <= 0 {
-            return 0;
-        }
-        ((capacity * watermark + 99) / 100).max(1)
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelRuntimePressureUsage` (Go `%.1f%%`).
-    pub fn kernel_runtime_pressure_usage(entries: i64, capacity: i64) -> String {
-        if capacity <= 0 {
-            return format!("{entries}/0");
-        }
-        format!("{entries}/{capacity} ({:.1}%)", (entries as f64 * 100.0) / capacity as f64)
-    }
+    pub use crate::kernel_runtime_pressure_linux::{kernel_runtime_pressure_threshold, kernel_runtime_pressure_usage};
 }
 
 #[cfg(test)]

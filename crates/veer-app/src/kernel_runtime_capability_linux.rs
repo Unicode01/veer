@@ -84,7 +84,6 @@ mod tests {
 
     // TestTCKernelRuntimeUnavailableWhenCapabilitiesMissing.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5): Available reaches the current_availability_locked stub"]
     fn tc_kernel_runtime_unavailable_when_capabilities_missing() {
         let caps = KernelCapabilities {
             tc: check(false, "TC dataplane unavailable: missing sched_cls"),

@@ -845,6 +845,42 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         Some(self)
     }
+
+    /// The impl is in kernel_runtime_handoff_linux.rs.
+    fn as_handoff_retention(&self) -> Option<&dyn crate::kernel_runtime::KernelHandoffRetentionRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_handoff_linux.rs.
+    fn as_rule_id_snapshot(&self) -> Option<&dyn crate::kernel_runtime::KernelRuleIdSnapshotRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_pressure_linux.rs.
+    fn as_pressure_aware(&self) -> Option<&dyn crate::kernel_runtime_pressure::KernelPressureAwareRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_recovery_linux.rs.
+    fn as_attachment_health(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealthRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_recovery_linux.rs.
+    fn as_attachment_heal(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealRuntime> {
+        Some(self)
+    }
+
+    fn as_xdp_plugin_yielder(&self) -> Option<&dyn crate::kernel_runtime::KernelXDPPluginYielder> {
+        Some(self)
+    }
+}
+
+impl crate::kernel_runtime::KernelXDPPluginYielder for XdpKernelRuleRuntime {
+    /// Go `yieldToXDPPluginHooks`.
+    fn yield_to_xdp_plugin_hooks(&self) {
+        XdpKernelRuleRuntime::yield_to_xdp_plugin_hooks(self);
+    }
 }
 
 impl KernelReconcileProgressRuntime for XdpKernelRuleRuntime {
@@ -3444,178 +3480,26 @@ pub fn format_xdp_mac(mac: &[u8; 6]) -> String {
     goip::hardware_addr_string(mac)
 }
 
-/// Go `validateKernelHotRestartMapReplacements` (kernel_runtime_hotrestart_linux.go)
-/// over veer-ebpf's comparison: every preserved map must fit the spec,
-/// smaller capacities allowed for the flexible ones.
-pub fn validate_kernel_hot_restart_map_replacements(spec: &CollectionSpec, replacements: &BTreeMap<String, Map>, flexible: &[&str]) -> Result<()> {
-    let preserved: BTreeMap<String, MapDescriptor> = replacements.iter().map(|(name, m)| (name.clone(), m.descriptor())).collect();
-    for comparison in hotrestart::compare_replacements(spec, &preserved, flexible, |_| None) {
-        if let Some(err) = comparison.error {
-            return Err(err.into());
-        }
-    }
-    Ok(())
-}
-
 /// Items of other groups' files this module uses. Each names the group that
 /// owns it (`RIIR-NEEDS`); small ones are faithful copies so the code here
 /// can be tested, the others `todo!()` stubs.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use anyhow::Result;
-    use veer_gocompat::time::GoTime;
-
-    use super::{PreparedXDPKernelRule, XdpAttachment, XdpRuntimeState};
-    use crate::kernel_capacity::KernelMapCapacities;
-    use crate::kernel_dualstack_maps_linux::{KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V6};
-    use crate::kernel_runtime_linux::{
-        KernelHotRestartMapState, KernelHotRestartMetadata, KernelHotRestartValidationOptions, KernelRuntimePressureState,
-        KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4,
-        KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6,
-    };
-    use crate::kernel_runtime_view_linux::{KernelRuntimeDegradedState, KernelRuntimeMapCountSnapshot};
-
     // ======== 3b-7: egress_nat.go ========
 
     /// RIIR-NEEDS(3b-7): egress_nat.go `egressNATTypeSymmetric` (faithful).
     pub const EGRESS_NAT_TYPE_SYMMETRIC: &str = "symmetric";
 
-    // ======== 3b-5: hot restart, retry, degraded, pressure, recovery ========
+    // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 
-    /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `kernelXDPObjectName` (faithful).
-    pub const KERNEL_XDP_OBJECT_NAME: &str = "internal/app/ebpf/forward-xdp-bpf.o";
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `kernelNATMapNames` (faithful).
-    pub const KERNEL_NAT_MAP_NAMES: &[&str] = &[
-        KERNEL_NAT_PORTS_MAP_NAME_V4,
-        KERNEL_NAT_PORTS_MAP_NAME_V6,
-        KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4,
-        KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6,
-        KERNEL_NAT_PEERS_MAP_NAME_V4,
-        KERNEL_NAT_PEERS_MAP_NAME_V6,
-        KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4,
-        KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6,
-    ];
-
-    /// RIIR-NEEDS(3b-5): `kernelXDPHotRestartObjectHash`.
-    pub fn kernel_xdp_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-        todo!("RIIR-NEEDS(3b-5): kernel_xdp_hot_restart_object_hash")
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelXDPHotRestartValidationOptions`.
-    pub fn kernel_xdp_hot_restart_validation_options(object_hash: &str, enable_traffic_stats: bool) -> KernelHotRestartValidationOptions {
-        todo!("RIIR-NEEDS(3b-5): kernel_xdp_hot_restart_validation_options")
-    }
-
-    /// RIIR-NEEDS(3b-5): `loadXDPKernelHotRestartState`.
-    pub fn load_xdp_kernel_hot_restart_state(
-        desired: &KernelMapCapacities,
-        opts: &KernelHotRestartValidationOptions,
-    ) -> Result<Option<KernelHotRestartMapState>> {
-        todo!("RIIR-NEEDS(3b-5): load_xdp_kernel_hot_restart_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `cleanupOrphanXDPKernelRuntimeState`.
-    pub fn cleanup_orphan_xdp_kernel_runtime_state() -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): cleanup_orphan_xdp_kernel_runtime_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `cleanupStaleXDPKernelHotRestartState`.
-    pub fn cleanup_stale_xdp_kernel_hot_restart_state() -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): cleanup_stale_xdp_kernel_hot_restart_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelHotRestartXDPMetadataForHotRestart`.
-    pub fn kernel_hot_restart_xdp_metadata_for_hot_restart(
-        attachments: &[XdpAttachment],
-        object_hash: &str,
-        enable_traffic_stats: bool,
-    ) -> KernelHotRestartMetadata {
-        todo!("RIIR-NEEDS(3b-5): kernel_hot_restart_xdp_metadata_for_hot_restart")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_recovery_linux.go `xdpAttachmentDeleteCount`
-    /// (faithful): the old attachments on interfaces the new set does not
-    /// use.
-    pub fn xdp_attachment_delete_count(old_attachments: &[XdpAttachment], new_attachments: &[XdpAttachment]) -> i64 {
-        if old_attachments.is_empty() {
-            return 0;
-        }
-        old_attachments.iter().filter(|old| !new_attachments.iter().any(|new| new.ifindex == old.ifindex)).count() as i64
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `xdpKernelRuntimeDegradedState`.
-    pub fn xdp_kernel_runtime_degraded_state(
-        prepared_entries: i64,
-        actual: &KernelMapCapacities,
-        counts: &KernelRuntimeMapCountSnapshot,
-        rules_configured_limit: i64,
-        flows_configured_limit: i64,
-        nat_configured_limit: i64,
-        include_nat: bool,
-        source: &str,
-    ) -> KernelRuntimeDegradedState {
-        todo!("RIIR-NEEDS(3b-5): xdp_kernel_runtime_degraded_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_retry.go `samePreparedXDPKernelRuleDataplane`.
-    pub fn same_prepared_xdp_kernel_rule_dataplane(a: &PreparedXDPKernelRule, b: &PreparedXDPKernelRule) -> bool {
-        todo!("RIIR-NEEDS(3b-5): same_prepared_xdp_kernel_rule_dataplane")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_retry.go `samePreparedXDPKernelRuleFlowContinuity`.
-    pub fn same_prepared_xdp_kernel_rule_flow_continuity(a: &PreparedXDPKernelRule, b: &PreparedXDPKernelRule) -> bool {
-        todo!("RIIR-NEEDS(3b-5): same_prepared_xdp_kernel_rule_flow_continuity")
-    }
-
-    impl XdpRuntimeState {
-        /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go `currentAvailabilityLocked`.
-        pub fn current_availability_locked(&mut self, now: &GoTime) -> (bool, String) {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::current_availability_locked")
-        }
-        /// RIIR-NEEDS(3b-5): `currentAvailabilityLockedWithForce`.
-        pub fn current_availability_locked_with_force(&mut self, now: &GoTime, force: bool) -> (bool, String) {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::current_availability_locked_with_force")
-        }
-        /// RIIR-NEEDS(3b-5): `refreshPressureLocked`.
-        pub fn refresh_pressure_locked(&mut self, now: &GoTime) -> KernelRuntimePressureState {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::refresh_pressure_locked")
-        }
-        /// RIIR-NEEDS(3b-5): `invalidatePressureStateLocked`.
-        pub fn invalidate_pressure_state_locked(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::invalidate_pressure_state_locked")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `currentMapCapacitiesLocked`
-        /// (faithful): the capacities of the loaded maps, else the
-        /// recorded ones.
-        pub fn current_map_capacities_locked(&self) -> KernelMapCapacities {
-            let mut capacities =
-                KernelMapCapacities { rules: self.rules_map_capacity, flows: self.flows_map_capacity, nat_ports: self.nat_map_capacity };
-            let Some(coll) = self.coll.as_deref() else { return capacities };
-            if let Some(m) = coll.maps.get(crate::kernel_runtime_linux::KERNEL_RULES_MAP_NAME) {
-                capacities.rules = m.max_entries() as i64;
-            }
-            if let Some(m) = coll.maps.get(crate::kernel_runtime_linux::KERNEL_FLOWS_MAP_NAME) {
-                capacities.flows = m.max_entries() as i64;
-            }
-            if let Some(m) = coll.maps.get(crate::kernel_runtime_linux::KERNEL_NAT_PORTS_MAP_NAME) {
-                capacities.nat_ports = m.max_entries() as i64;
-            }
-            capacities
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `shouldPreferFreshMapGrowthLocked`.
-        pub fn should_prefer_fresh_map_growth_locked(&mut self, desired: &KernelMapCapacities) -> bool {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::should_prefer_fresh_map_growth_locked")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `runtimeMetadata`.
-        pub fn runtime_metadata(&self) -> KernelHotRestartMetadata {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::runtime_metadata")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_handoff_linux.go `hotRestartMetadataWithRuleState`.
-        pub fn hot_restart_metadata_with_rule_state(&self, meta: KernelHotRestartMetadata) -> KernelHotRestartMetadata {
-            todo!("RIIR-NEEDS(3b-5): XdpRuntimeState::hot_restart_metadata_with_rule_state")
-        }
-    }
+    pub use crate::kernel_runtime_degraded_linux::xdp_kernel_runtime_degraded_state;
+    pub use crate::kernel_runtime_hotrestart_linux::{
+        cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,
+        kernel_xdp_hot_restart_object_hash, kernel_xdp_hot_restart_validation_options, load_xdp_kernel_hot_restart_state,
+        validate_kernel_hot_restart_map_replacements, KERNEL_NAT_MAP_NAMES, KERNEL_XDP_OBJECT_NAME,
+    };
+    pub use crate::kernel_runtime_recovery_linux::xdp_attachment_delete_count;
+    pub use crate::kernel_runtime_retry::{same_prepared_xdp_kernel_rule_dataplane, same_prepared_xdp_kernel_rule_flow_continuity};
 }
 
 #[cfg(test)]

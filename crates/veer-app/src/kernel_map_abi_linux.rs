@@ -210,8 +210,8 @@ pub fn set_present_kernel_map_abi_sizes_for_test(spec: &mut CollectionSpec, cont
 pub mod pending {
     /// kernel_runtime_stats_linux.go `kernelStatsValueV4` size (group 3b-3).
     pub const KERNEL_STATS_VALUE_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_runtime_stats_linux::KernelStatsValueV4>() as u32;
-    /// RIIR-NEEDS(3b-5): kernel_runtime_diag_linux.go `kernelDiagValueV4` size.
-    pub const KERNEL_DIAG_VALUE_V4_SIZE: u32 = 192;
+    /// kernel_runtime_diag_linux.go `kernelDiagValueV4` size (group 3b-5).
+    pub const KERNEL_DIAG_VALUE_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_runtime_diag_linux::KernelDiagValueV4>() as u32;
     /// RIIR-NEEDS(3c-9): kernel_plugin_pipeline_linux.go `kernelTCPluginConfigV4` size.
     pub const KERNEL_TC_PLUGIN_CONFIG_V4_SIZE: u32 = 108;
     /// RIIR-NEEDS(3c-9): `kernelTCPluginInterfaceKeyV4` size.

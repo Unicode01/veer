@@ -938,11 +938,7 @@ pub mod pending {
         pub source: String,
     }
 
-    /// RIIR-NEEDS(3b-5): kernel_runtime_pressure.go
-    /// `kernelRuntimePressureSnapshot` (Engine, Level, Active, Reason,
-    /// AssignedEntries, SampledAt, Flows/NAT entries and capacities).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuntimePressureSnapshot {}
+    pub use crate::kernel_runtime_pressure::KernelRuntimePressureSnapshot;
 
     /// RIIR-NEEDS(3b-7): procmgr_managed_network_reload.go
     /// `managedRuntimeLinkInstance` (faithful).

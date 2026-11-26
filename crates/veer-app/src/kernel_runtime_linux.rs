@@ -1326,6 +1326,31 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         Some(self)
     }
+
+    /// The impl is in kernel_runtime_handoff_linux.rs.
+    fn as_handoff_retention(&self) -> Option<&dyn crate::kernel_runtime::KernelHandoffRetentionRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_handoff_linux.rs.
+    fn as_rule_id_snapshot(&self) -> Option<&dyn crate::kernel_runtime::KernelRuleIdSnapshotRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_pressure_linux.rs.
+    fn as_pressure_aware(&self) -> Option<&dyn crate::kernel_runtime_pressure::KernelPressureAwareRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_recovery_linux.rs.
+    fn as_attachment_health(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealthRuntime> {
+        Some(self)
+    }
+
+    /// The impl is in kernel_runtime_recovery_linux.rs.
+    fn as_attachment_heal(&self) -> Option<&dyn crate::kernel_runtime_recovery::KernelAttachmentHealRuntime> {
+        Some(self)
+    }
 }
 
 impl KernelReconcileProgressRuntime for LinuxKernelRuleRuntime {
@@ -5490,18 +5515,12 @@ fn kernel_nat_map_capacity_mode(limit: i64) -> &'static str {
 /// callers here when the real item needs something else.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use std::sync::Arc;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use anyhow::Result;
-    use veer_ebpf::hotrestart::LayoutRule;
-    use veer_ebpf::layout_copy::LayoutCopy;
     use veer_ebpf::netlink::BpfFilter;
-    use veer_ebpf::{CollectionSpec, Map, MapDescriptor};
-    use veer_gocompat::time::GoTime;
 
-    use super::{KernelAttachment, KernelCollectionPieces, KernelFlowPurgeTarget, PreparedKernelRule, TcRuntimeState};
-    use crate::kernel_runtime::KernelRuleRuntime;
+    use super::{KernelCollectionPieces, TcRuntimeState};
     use crate::model::{Config, PluginCatalog, PluginRuntimeState, Rule};
 
     // ======== 3c-3: plugin_runtime.go ========
@@ -5766,256 +5785,28 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-6): normalize_kernel_transient_fallback_backend_mac")
     }
 
-    // ======== 3b-5: hot restart, retry, degraded, pressure, recovery, chain ========
+    // ======== 3b-5: hot restart, retry, degraded, pressure, recovery, chain (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `kernelTCObjectName`.
-    pub const KERNEL_TC_OBJECT_NAME: &str = "internal/app/ebpf/forward-tc-bpf.o";
-    /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `kernelRuntimeDegradedSourceNone`.
-    pub const KERNEL_RUNTIME_DEGRADED_SOURCE_NONE: &str = "";
-    /// RIIR-NEEDS(3b-5): `kernelRuntimeDegradedSourceHotRestart`.
-    pub const KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART: &str = "hot_restart";
-    /// RIIR-NEEDS(3b-5): `kernelRuntimeDegradedSourceLivePreserve`.
-    pub const KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE: &str = "live_preserve";
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_chain_linux.go `newOrderedKernelRuleRuntime`.
-    pub fn new_ordered_kernel_rule_runtime(order: &[String], cfg: Option<&Config>) -> Arc<dyn KernelRuleRuntime> {
-        todo!("RIIR-NEEDS(3b-5): new_ordered_kernel_rule_runtime")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go `kernelRuntimePressureState`
-    /// (the fields the TC runtime reads; Go also has sampledAt, level,
-    /// reason, NAT counts and sampleEvery).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelRuntimePressureState {
-        pub active: bool,
-        pub flows_entries: i64,
-        pub flows_capacity: i64,
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_recovery.go `kernelAdaptiveMaintenanceState`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelAdaptiveMaintenanceState {}
-
-    impl KernelAdaptiveMaintenanceState {
-        /// RIIR-NEEDS(3b-5): `shouldRunFull`.
-        pub fn should_run_full(&mut self, pressure_active: bool) -> bool {
-            todo!("RIIR-NEEDS(3b-5): KernelAdaptiveMaintenanceState::should_run_full")
-        }
-        /// RIIR-NEEDS(3b-5): `observeFull`.
-        pub fn observe_full(&mut self, pressure_active: bool, success: bool, drift_detected: bool) {
-            todo!("RIIR-NEEDS(3b-5): KernelAdaptiveMaintenanceState::observe_full")
-        }
-        /// RIIR-NEEDS(3b-5): `requestFull`.
-        pub fn request_full(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): KernelAdaptiveMaintenanceState::request_full")
-        }
-        /// RIIR-NEEDS(3b-5): `reset`.
-        pub fn reset(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): KernelAdaptiveMaintenanceState::reset")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `kernelHotRestartMetadata`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelHotRestartMetadata {}
-
-    /// RIIR-NEEDS(3b-5): `kernelHotRestartValidationOptions`.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelHotRestartValidationOptions {}
-
-    /// RIIR-NEEDS(3b-5): `kernelHotRestartMapState` (faithful fields; the
-    /// layout copies are veer-ebpf's).
-    #[derive(Debug, Default)]
-    pub struct KernelHotRestartMapState {
-        /// MapReplacements, by the successor's map name.
-        pub replacements: BTreeMap<String, Map>,
-        pub layout_copies: Vec<LayoutCopy>,
-        pub actual_capacities: KernelMapCapacities,
-        pub old_stats_map: Option<Map>,
-        pub predecessor_attachments: Vec<KernelAttachment>,
-        pub tc_flow_migration_flags: u32,
-        pub xdp_flow_migration_flags: u32,
-    }
-
-    impl KernelHotRestartMapState {
-        /// RIIR-NEEDS(3b-5): `planLayoutCopies`.
-        pub fn plan_layout_copies(&mut self, spec: &CollectionSpec, flexible: &[&str], rules: &dyn Fn(&str) -> Option<LayoutRule>) -> Result<()> {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::plan_layout_copies")
-        }
-        /// RIIR-NEEDS(3b-5): `capacitySources` (the maps whose capacity the
-        /// successor's maps take, as descriptors).
-        pub fn capacity_sources(&self, replacements: &HashMap<String, &Map>) -> BTreeMap<String, MapDescriptor> {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::capacity_sources")
-        }
-        /// RIIR-NEEDS(3b-5): `copyLayouts`.
-        pub fn copy_layouts(&mut self, maps: &BTreeMap<String, Map>) -> Result<Vec<String>> {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::copy_layouts")
-        }
-        /// RIIR-NEEDS(3b-5): `catchUpLayouts` (Go returns both).
-        pub fn catch_up_layouts(&mut self, maps: &BTreeMap<String, Map>) -> (Vec<String>, Option<anyhow::Error>) {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::catch_up_layouts")
-        }
-        /// RIIR-NEEDS(3b-5): `closeLayoutCopies`.
-        pub fn close_layout_copies(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::close_layout_copies")
-        }
-        /// RIIR-NEEDS(3b-5): `replacementMapNames`.
-        pub fn replacement_map_names(&self) -> Vec<String> {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::replacement_map_names")
-        }
-        /// RIIR-NEEDS(3b-5): `close`.
-        pub fn close(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): KernelHotRestartMapState::close")
-        }
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelHotRestartTCMetadataForHotRestart`.
-    pub fn kernel_hot_restart_tc_metadata_for_hot_restart(
-        attachments: &[KernelAttachment],
-        object_hash: &str,
-        enable_traffic_stats: bool,
-    ) -> KernelHotRestartMetadata {
-        todo!("RIIR-NEEDS(3b-5): kernel_hot_restart_tc_metadata_for_hot_restart")
-    }
-
-    /// RIIR-NEEDS(3b-5): `writeKernelRuntimeMetadata`.
-    pub fn write_kernel_runtime_metadata(engine: &str, meta: &KernelHotRestartMetadata) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): write_kernel_runtime_metadata")
-    }
-
-    /// RIIR-NEEDS(3b-5): `writeKernelHotRestartMetadata`.
-    pub fn write_kernel_hot_restart_metadata(engine: &str, meta: &KernelHotRestartMetadata) -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): write_kernel_hot_restart_metadata")
-    }
-
-    /// RIIR-NEEDS(3b-5): `clearKernelRuntimeMetadata`.
-    pub fn clear_kernel_runtime_metadata(engine: &str) {
-        todo!("RIIR-NEEDS(3b-5): clear_kernel_runtime_metadata")
-    }
-
-    /// RIIR-NEEDS(3b-5): `readKernelHotRestartFlowPurgeTargets`.
-    pub fn read_kernel_hot_restart_flow_purge_targets(engine: &str) -> BTreeSet<KernelFlowPurgeTarget> {
-        todo!("RIIR-NEEDS(3b-5): read_kernel_hot_restart_flow_purge_targets")
-    }
-
-    /// RIIR-NEEDS(3b-5): `cleanupOrphanTCKernelRuntimeState`.
-    pub fn cleanup_orphan_tc_kernel_runtime_state() -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): cleanup_orphan_tc_kernel_runtime_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `cleanupStaleTCKernelHotRestartState`.
-    pub fn cleanup_stale_tc_kernel_hot_restart_state() -> Result<()> {
-        todo!("RIIR-NEEDS(3b-5): cleanup_stale_tc_kernel_hot_restart_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelTCHotRestartObjectHash`.
-    pub fn kernel_tc_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-        todo!("RIIR-NEEDS(3b-5): kernel_tc_hot_restart_object_hash")
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelTCHotRestartValidationOptions`.
-    pub fn kernel_tc_hot_restart_validation_options(object_hash: &str, enable_traffic_stats: bool) -> KernelHotRestartValidationOptions {
-        todo!("RIIR-NEEDS(3b-5): kernel_tc_hot_restart_validation_options")
-    }
-
-    /// RIIR-NEEDS(3b-5): `loadTCKernelHotRestartState`.
-    pub fn load_tc_kernel_hot_restart_state(
-        desired: &KernelMapCapacities,
-        opts: &KernelHotRestartValidationOptions,
-    ) -> Result<Option<KernelHotRestartMapState>> {
-        todo!("RIIR-NEEDS(3b-5): load_tc_kernel_hot_restart_state")
-    }
-
-    /// RIIR-NEEDS(3b-5): `isKernelHotRestartIncompatible`.
-    pub fn is_kernel_hot_restart_incompatible(err: &anyhow::Error) -> bool {
-        todo!("RIIR-NEEDS(3b-5): is_kernel_hot_restart_incompatible")
-    }
-
-    /// RIIR-NEEDS(3b-5): `kernelHotRestartIncompatibilityReason`.
-    pub fn kernel_hot_restart_incompatibility_reason(err: &anyhow::Error) -> String {
-        todo!("RIIR-NEEDS(3b-5): kernel_hot_restart_incompatibility_reason")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `kernelRuntimeNeedsMapGrowth`.
-    pub fn kernel_runtime_needs_map_growth(actual: &KernelMapCapacities, desired: &KernelMapCapacities, include_nat: bool) -> bool {
-        todo!("RIIR-NEEDS(3b-5): kernel_runtime_needs_map_growth")
-    }
-
-    /// RIIR-NEEDS(3b-5): `preparedKernelRulesNeedEgressNATAutoMapFloors`.
-    pub fn prepared_kernel_rules_need_egress_nat_auto_map_floors(prepared: &[PreparedKernelRule]) -> bool {
-        todo!("RIIR-NEEDS(3b-5): prepared_kernel_rules_need_egress_nat_auto_map_floors")
-    }
-
-    /// RIIR-NEEDS(3b-5): `tcKernelRuntimeConfiguredMapLimits`.
-    pub fn tc_kernel_runtime_configured_map_limits(rules: i64, flows: i64, nat: i64, use_egress_nat_auto_floors: bool) -> (i64, i64, i64) {
-        todo!("RIIR-NEEDS(3b-5): tc_kernel_runtime_configured_map_limits")
-    }
-
-    /// RIIR-NEEDS(3b-5): kernel_runtime_retry.go `kernelRuleMatchKey`.
-    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct KernelRuleMatchKey {}
-
-    /// RIIR-NEEDS(3b-5): `kernelRuleMatchKeyFor`.
-    pub fn kernel_rule_match_key_for(rule: &Rule) -> KernelRuleMatchKey {
-        todo!("RIIR-NEEDS(3b-5): kernel_rule_match_key_for")
-    }
-
-    /// RIIR-NEEDS(3b-5): `indexKernelRulesByMatchKey`.
-    pub fn index_kernel_rules_by_match_key(rules: &[Rule]) -> BTreeMap<KernelRuleMatchKey, Rule> {
-        todo!("RIIR-NEEDS(3b-5): index_kernel_rules_by_match_key")
-    }
-
-    /// RIIR-NEEDS(3b-5): `matchDesiredKernelRule`.
-    pub fn match_desired_kernel_rule(desired_by_key: &BTreeMap<KernelRuleMatchKey, Rule>, current: &Rule) -> Option<Rule> {
-        todo!("RIIR-NEEDS(3b-5): match_desired_kernel_rule")
-    }
-
-    /// RIIR-NEEDS(3b-5): `samePreparedKernelRuleDataplane`.
-    pub fn same_prepared_kernel_rule_dataplane(a: &PreparedKernelRule, b: &PreparedKernelRule) -> bool {
-        todo!("RIIR-NEEDS(3b-5): same_prepared_kernel_rule_dataplane")
-    }
-
-    /// RIIR-NEEDS(3b-5): `samePreparedKernelRuleDataplaneIgnoringRuleID`.
-    pub fn same_prepared_kernel_rule_dataplane_ignoring_rule_id(a: &PreparedKernelRule, b: &PreparedKernelRule) -> bool {
-        todo!("RIIR-NEEDS(3b-5): same_prepared_kernel_rule_dataplane_ignoring_rule_id")
-    }
-
-    /// RIIR-NEEDS(3b-5): `samePreparedKernelRuleFlowContinuity`.
-    pub fn same_prepared_kernel_rule_flow_continuity(a: &PreparedKernelRule, b: &PreparedKernelRule) -> bool {
-        todo!("RIIR-NEEDS(3b-5): same_prepared_kernel_rule_flow_continuity")
-    }
-
-    /// RIIR-NEEDS(3b-5): `shouldReuseKernelRuleAfterPrepareFailure`.
-    pub fn should_reuse_kernel_rule_after_prepare_failure(rule: &Rule, previous_rule: &Rule, reason: &str, allow_transient_reuse: bool) -> bool {
-        todo!("RIIR-NEEDS(3b-5): should_reuse_kernel_rule_after_prepare_failure")
-    }
-
-    impl TcRuntimeState {
-        /// RIIR-NEEDS(3b-5): kernel_runtime_pressure_linux.go `currentAvailabilityLocked`.
-        pub fn current_availability_locked(&mut self, now: &GoTime) -> (bool, String) {
-            todo!("RIIR-NEEDS(3b-5): current_availability_locked")
-        }
-        /// RIIR-NEEDS(3b-5): `refreshPressureLocked`.
-        pub fn refresh_pressure_locked(&mut self, now: &GoTime) -> KernelRuntimePressureState {
-            todo!("RIIR-NEEDS(3b-5): refresh_pressure_locked")
-        }
-        /// RIIR-NEEDS(3b-5): `invalidatePressureStateLocked`.
-        pub fn invalidate_pressure_state_locked(&mut self) {
-            todo!("RIIR-NEEDS(3b-5): invalidate_pressure_state_locked")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_degraded_linux.go `shouldPreferFreshMapGrowthLocked`.
-        pub fn should_prefer_fresh_map_growth_locked(&self, desired: &KernelMapCapacities) -> bool {
-            todo!("RIIR-NEEDS(3b-5): should_prefer_fresh_map_growth_locked")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_hotrestart_linux.go `runtimeMetadata`.
-        pub fn runtime_metadata(&self) -> KernelHotRestartMetadata {
-            todo!("RIIR-NEEDS(3b-5): runtime_metadata")
-        }
-        /// RIIR-NEEDS(3b-5): kernel_runtime_handoff_linux.go `hotRestartMetadataWithRuleState`.
-        pub fn hot_restart_metadata_with_rule_state(&self, meta: KernelHotRestartMetadata) -> KernelHotRestartMetadata {
-            todo!("RIIR-NEEDS(3b-5): hot_restart_metadata_with_rule_state")
-        }
-    }
+    pub use crate::kernel_runtime_chain_linux::new_ordered_kernel_rule_runtime;
+    pub use crate::kernel_runtime_degraded_linux::{
+        kernel_runtime_needs_map_growth, prepared_kernel_rules_need_egress_nat_auto_map_floors, tc_kernel_runtime_configured_map_limits,
+        KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE, KERNEL_RUNTIME_DEGRADED_SOURCE_NONE,
+    };
+    pub use crate::kernel_runtime_hotrestart_linux::{
+        cleanup_orphan_tc_kernel_runtime_state, cleanup_stale_tc_kernel_hot_restart_state, clear_kernel_runtime_metadata,
+        is_kernel_hot_restart_incompatible, kernel_hot_restart_incompatibility_reason, kernel_hot_restart_tc_metadata_for_hot_restart,
+        kernel_tc_hot_restart_object_hash, kernel_tc_hot_restart_validation_options, load_tc_kernel_hot_restart_state,
+        read_kernel_hot_restart_flow_purge_targets, write_kernel_hot_restart_metadata, write_kernel_runtime_metadata, KernelHotRestartMapState,
+        KernelHotRestartValidationOptions, KERNEL_TC_OBJECT_NAME,
+    };
+    pub use crate::kernel_runtime_pressure_linux::KernelRuntimePressureState;
+    pub use crate::kernel_runtime_recovery::KernelAdaptiveMaintenanceState;
+    pub use crate::kernel_runtime_retry::{
+        index_kernel_rules_by_match_key, kernel_rule_match_key_for, match_desired_kernel_rule, same_prepared_kernel_rule_dataplane,
+        same_prepared_kernel_rule_dataplane_ignoring_rule_id, same_prepared_kernel_rule_flow_continuity, should_reuse_kernel_rule_after_prepare_failure,
+        KernelRuleMatchKey,
+    };
+    pub use crate::model::KernelHotRestartMetadata;
 
     // ======== 3b-4: XDP files (ported; re-exported for the code above) ========
 
@@ -6672,7 +6463,7 @@ mod tests {
 
     // kernel_egress_drop_linux_test.go TestEgressNATPreparationGuardsExitLostAfterPreflight.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5, 3b-7): prepare_kernel_rules reaches their stubs (and Go's buildEgressNATSyntheticRule)"]
+    #[ignore = "RIIR-NEEDS(3b-7): prepare_kernel_rules reaches its egress NAT stubs (and Go's buildEgressNATSyntheticRule)"]
     fn egress_nat_preparation_guards_exit_lost_after_preflight() {
         let rule = Rule {
             id: 7,
@@ -6755,7 +6546,7 @@ mod tests {
 
     // TestPreparedKernelRulesNeedAttachmentResetWhenDispatchRequirementChanges.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5, 3b-7): the match keys and the egress NAT checks are stubs"]
+    #[ignore = "RIIR-NEEDS(3b-7): the egress NAT checks are stubs"]
     fn prepared_kernel_rules_need_attachment_reset_when_dispatch_requirement_changes() {
         let mut transparent = v4_rule(
             81,

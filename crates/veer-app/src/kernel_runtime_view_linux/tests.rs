@@ -263,7 +263,7 @@ fn prune_kernel_runtime_interface_label_cache_removes_expired_entries() {
 // TestSnapshotRuntimeViewInitializesEngineAvailabilityReason (the TC half;
 // the XDP half is in kernel_runtime_xdp_linux's tests).
 #[test]
-#[ignore = "RIIR-NEEDS(3b-5): the view reaches current_availability_locked_with_force and the degraded state"]
+#[ignore = "RIIR-NEEDS(3c-9): the view reaches KernelAttachmentRuleSets::has_targets"]
 fn snapshot_runtime_view_initializes_engine_availability_reason() {
     let runtime = new_tc_kernel_rule_runtime(Some(&Config::default()));
     let view = runtime.snapshot_runtime_view_with_force(false);

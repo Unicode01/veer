@@ -582,7 +582,6 @@ mod tests {
 
     // TestSamePreparedKernelRuleDataplaneDetectsSpecDifference.
     #[test]
-    #[ignore = "RIIR-NEEDS(3b-5): same_prepared_kernel_rule_dataplane is a stub"]
     fn same_prepared_kernel_rule_dataplane_detects_spec_difference() {
         let base = PreparedKernelRule {
             rule: Rule { id: 9, protocol: "tcp".into(), ..Default::default() },

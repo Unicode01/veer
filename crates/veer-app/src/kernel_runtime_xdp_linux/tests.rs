@@ -692,7 +692,6 @@ fn prepared_xdp_kernel_rule_groups_pair_up_one_to_one() {
 
 // kernel_flow_purge_retry_linux_test.go TestStableKernelCandidateIDsAvoidTCAndXDPPurgeForUnchangedRule (the XDP half).
 #[test]
-#[ignore = "RIIR-NEEDS(3b-5): kernel_rule_match_key_for and same_prepared_xdp_kernel_rule_flow_continuity are stubs"]
 fn stable_xdp_rule_avoids_a_purge() {
     let rule = Rule { id: 62, in_interface: "tap100i0".into(), protocol: "tcp".into(), kernel_mode: "egress_nat".into(), ..Default::default() };
     let old = PreparedXDPKernelRule {
@@ -717,7 +716,6 @@ fn xdp_preparer_rejects_port_truncation() {
 
 // kernel_runtime_capability_linux_test.go TestXDPKernelRuntimeUnavailableWhenCapabilitiesMissing.
 #[test]
-#[ignore = "RIIR-NEEDS(3b-5): Available reaches current_availability_locked"]
 fn xdp_kernel_runtime_unavailable_when_capabilities_missing() {
     use veer_sys::kernelcap::{CapabilityCheck, KernelCapabilities};
     let caps = KernelCapabilities {
@@ -735,7 +733,6 @@ fn xdp_kernel_runtime_unavailable_when_capabilities_missing() {
 
 // kernel_runtime_view_linux_test.go TestSnapshotRuntimeViewInitializesEngineAvailabilityReason (the XDP half).
 #[test]
-#[ignore = "RIIR-NEEDS(3b-5): the view reaches current_availability_locked_with_force and the degraded state"]
 fn snapshot_runtime_view_initializes_engine_availability_reason() {
     let rt = new_xdp_kernel_rule_runtime(Some(&Config::default()));
     let view = rt.snapshot_runtime_view_with_force(false);
