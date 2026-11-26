@@ -155,3 +155,24 @@ pub fn ethtool_value(fd: std::os::fd::BorrowedFd<'_>, name: &str, cmd: u32, data
     }
     Ok(value.data)
 }
+
+/// TUNSETIFF on an open /dev/net/tun descriptor for `name` with `flags`
+/// (IFF_TUN or IFF_TAP, IFF_NO_PI, IFF_TUN_EXCL, ...): Go's
+/// `unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr)` after `unix.NewIfreq(name)`
+/// and `ifr.SetUint16(flags)`. The device lives as long as the descriptor
+/// (no TUNSETPERSIST). A name NewIfreq rejects (IFNAMSIZ bytes or more) is
+/// EINVAL, as in Go.
+pub fn tun_set_iff_fd(fd: std::os::fd::BorrowedFd<'_>, name: &str, flags: u16) -> std::result::Result<(), Errno> {
+    if name.len() >= IFNAMSIZ {
+        return Err(Errno(libc::EINVAL));
+    }
+    let mut req = IfReqFlags { name: [0; IFNAMSIZ], flags, _pad: [0; 22] };
+    req.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: TUNSETIFF reads the interface name and flags from an ifreq
+    // (IfReqFlags is its layout, 40 bytes) and writes the name the kernel
+    // chose back into it; the ifreq lives on this stack frame for the call.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut req as *mut IfReqFlags) } < 0 {
+        return Err(Errno(last_errno()));
+    }
+    Ok(())
+}

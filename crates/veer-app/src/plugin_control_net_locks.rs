@@ -122,7 +122,7 @@ impl PluginControlHost {
         // several slots. A failed unrelated slot never prevents this
         // mutation.
         let admin = self.net_admin();
-        let _ = recover_plugin_net_transactions_for_resources(db.as_ref(), admin.as_deref(), refs, "");
+        let _ = recover_plugin_net_transactions_for_resources(db.as_ref(), admin.as_ref(), refs, "");
         let mut lock_refs: Vec<PluginOwnedResourceRef> = refs.to_vec();
         lock_refs.extend_from_slice(related);
         let unlock = lock_plugin_net_resources(db.as_ref(), &lock_refs);

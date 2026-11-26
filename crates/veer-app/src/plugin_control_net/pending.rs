@@ -10,11 +10,11 @@
 //!   panic as Go's recover and the plugin gets an error.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
 
 use anyhow::{anyhow, Result};
 use veer_gocompat::json::{self, GoMap, GoSlice, GoValue, Unmarshal};
-use veer_store::{Db, PluginNetTransaction, PluginOwnedResource, RuleStore};
+use veer_store::{Db, PluginOwnedResource, RuleStore};
 
 use super::{
     normalize_plugin_control_unicast_mac, validate_plugin_control_interface_name, PluginControlNetAdmin, PluginControlNetLinkInfo,
@@ -22,9 +22,9 @@ use super::{
 };
 use crate::config::go_trim_space;
 use crate::model::{
-    PluginControlNetAddrRequest, PluginControlNetNamespaceIdentity, PluginControlNetNamespaceInfo, PluginControlNetNeighRequest,
+    PluginControlNetAddrRequest, PluginControlNetNamespaceIdentity, PluginControlNetNeighRequest,
     PluginControlNetNeighState, PluginControlNetRouteNexthop, PluginControlNetRouteRequest, PluginControlNetRouteState, PluginControlNetRuleRequest,
-    PluginControlNetRuleState, PluginNetLeaseSnapshot, PluginNetTransactionEntry, PluginNetTransactionLinkIdentity, PluginOwnedAddressMutation,
+    PluginControlNetRuleState, PluginNetTransactionLinkIdentity, PluginOwnedAddressMutation,
     PluginOwnedLinkClaim, PluginOwnedLinkMutation, PluginOwnedNeighMutation, PluginOwnedRouteLinkIdentity, PluginOwnedRouteMutation,
     PluginOwnedRuleMutation,
 };
@@ -33,32 +33,11 @@ use crate::plugin_control_net_scope::normalize_plugin_control_request_namespace;
 use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
 
 pub use crate::interface_visibility::pending::{plugin_owned_link_identity_matches, plugin_ownership_boot_id};
-pub use crate::plugin_control_runtime::pending::require_namespace_access;
+pub use crate::plugin_control_netns::require_namespace_access;
 
 // ======== plugin_control_netns.go (3c-7) ========
 
-/// Go `pluginControlNetworkProvider` (RIIR-NEEDS(3c-7)): the part of the
-/// interface the net host methods call.
-pub trait PluginControlNetworkProvider: Send + Sync {
-    /// Go `NamespaceLookup`.
-    fn namespace_lookup(&self, name: &str) -> Result<(PluginControlNetNamespaceInfo, bool)>;
-}
-
-/// Go `networkProviderOrThrow` (RIIR-NEEDS(3c-7), faithful): the admin,
-/// which serves the provider through
-/// [`PluginControlNetAdmin::network_provider`].
-pub fn network_provider_or_throw(host: &PluginControlHost, permission: &str, operation: &str) -> HostResult<Arc<dyn PluginControlNetAdmin>> {
-    host.require_permission(permission)?;
-    match host.net_admin().filter(|admin| admin.network_provider().is_some()) {
-        Some(admin) => Ok(admin),
-        None => throwf!("{operation}: network provider is unavailable on this platform"),
-    }
-}
-
-/// Go `pluginControlNamespaceIdentityEqual` (RIIR-NEEDS(3c-7), faithful).
-pub fn plugin_control_namespace_identity_equal(left: &PluginControlNetNamespaceIdentity, right: &PluginControlNetNamespaceIdentity) -> bool {
-    left.device == right.device && left.inode == right.inode
-}
+pub use crate::plugin_control_netns::{network_provider_or_throw, plugin_control_namespace_identity_equal, PluginControlNetworkProvider};
 
 // ======== plugin_ipv6_assignment_plan.go (3c-10) ========
 
@@ -1006,14 +985,6 @@ impl PluginControlHost {
         let _ = (current_present, original, dev_if_index, links);
         todo!("RIIR-NEEDS(3c-8): plugin_neigh_claim_writes_nothing of {}", plugin_control_net_neigh_lease_key(req))
     }
-
-    // ---- plugin_control_net_journal.go (3c-7) ----
-
-    /// Go `validatePluginNetTransactionLinks` (RIIR-NEEDS(3c-7), stub).
-    pub fn validate_plugin_net_transaction_links(&self, namespace_id: &PluginControlNetNamespaceIdentity, namespace: &str, links: &[PluginNetTransactionLinkIdentity]) -> Result<()> {
-        let _ = (namespace_id, links);
-        todo!("RIIR-NEEDS(3c-7): validate_plugin_net_transaction_links in {namespace}")
-    }
 }
 
 /// Go `bytes.TrimSpace`.
@@ -1026,160 +997,9 @@ fn go_trim_bytes(data: &[u8]) -> &[u8] {
 
 // ======== plugin_control_net_journal.go (3c-7) ========
 
-/// Go `pluginNetTransactionEntryNamespace` (RIIR-NEEDS(3c-7), faithful).
-pub fn plugin_net_transaction_entry_namespace(entry: &PluginNetTransactionEntry) -> String {
-    if let Some(req) = &entry.route_request {
-        return req.namespace.clone();
-    }
-    if let Some(req) = &entry.rule_request {
-        return req.namespace.clone();
-    }
-    if let Some(req) = &entry.neigh_request {
-        return req.namespace.clone();
-    }
-    "host".to_string()
-}
-
-/// Go `pluginNetTransactionInterfaceNames` (RIIR-NEEDS(3c-7), faithful).
-pub fn plugin_net_transaction_interface_names(entry: &PluginNetTransactionEntry) -> Vec<String> {
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut add = |name: &str| {
-        if !name.is_empty() {
-            names.insert(name.to_string());
-        }
-    };
-    if let Some(req) = &entry.route_request {
-        for name in plugin_control_net_route_interfaces(req) {
-            add(&name);
-        }
-    }
-    if let Some(req) = &entry.rule_request {
-        add(&req.iif);
-        add(&req.oif);
-    }
-    if let Some(req) = &entry.neigh_request {
-        add(&req.interface);
-    }
-    names.into_iter().collect()
-}
-
-/// Go `pluginNetTransactionLinkRefs` (RIIR-NEEDS(3c-7), faithful).
-pub fn plugin_net_transaction_link_refs(entry: &PluginNetTransactionEntry) -> Vec<PluginOwnedResourceRef> {
-    let namespace = plugin_net_transaction_entry_namespace(entry);
-    let mut refs = Vec::new();
-    if namespace != "host" {
-        refs.push(PluginOwnedResourceRef::new(PLUGIN_OWNED_RESOURCE_TYPE_NAMESPACE, &namespace));
-    }
-    for name in plugin_net_transaction_interface_names(entry) {
-        refs.push(PluginOwnedResourceRef::new(PLUGIN_OWNED_RESOURCE_TYPE_LINK, &plugin_control_net_scoped_resource_key(&namespace, &name)));
-    }
-    refs
-}
-
-/// Go `capturePluginNetTransactionLinks` (RIIR-NEEDS(3c-7), faithful).
-pub fn capture_plugin_net_transaction_links(admin: &dyn PluginControlNetAdmin, entry: &PluginNetTransactionEntry) -> Result<Vec<PluginNetTransactionLinkIdentity>> {
-    let ordered = plugin_net_transaction_interface_names(entry);
-    let mut links = Vec::with_capacity(ordered.len());
-    for name in ordered {
-        let link = admin.link_get(&name).map_err(|err| anyhow!("inspect transaction interface {name}: {err:#}"))?;
-        links.push(PluginNetTransactionLinkIdentity { name, if_index: link.if_index, kind: link.kind, mac: link.mac });
-    }
-    Ok(links)
-}
-
-/// Go `pluginNetTransactionLinkIndices` (RIIR-NEEDS(3c-7), faithful).
-pub fn plugin_net_transaction_link_indices(links: &[PluginNetTransactionLinkIdentity]) -> GoMap<String, i64> {
-    let mut indices = GoMap::new();
-    for link in links {
-        indices.insert(link.name.clone(), link.if_index);
-    }
-    indices
-}
-
-/// Go `capturePluginNetLeaseSnapshot` (RIIR-NEEDS(3c-7), faithful): the
-/// lease row before a transaction, its metadata decoded into `metadata`.
-pub fn capture_plugin_net_lease_snapshot<T: Unmarshal>(
-    db: Option<&Db>,
-    plugin_id: &str,
-    resource_type: &str,
-    resource_key: &str,
-    metadata: &mut T,
-) -> Result<PluginNetLeaseSnapshot> {
-    let Some(db) = db else { return Err(anyhow!("plugin ownership store is unavailable")) };
-    let Some(owned) = veer_store::plugin_owned_resource_or_nil(db, resource_type, resource_key)? else {
-        return Ok(PluginNetLeaseSnapshot::default());
-    };
-    if owned.plugin_id != plugin_id {
-        return Err(anyhow!("{resource_type} slot {resource_key} is owned by plugin {}", owned.plugin_id));
-    }
-    if let Err(err) = json::unmarshal(owned.metadata_json.as_bytes(), metadata) {
-        return Err(anyhow!("decode {resource_type} ownership metadata: {err}"));
-    }
-    Ok(PluginNetLeaseSnapshot { exists: true, plugin_id: owned.plugin_id, metadata_json: owned.metadata_json })
-}
-
-/// Go `recoverPluginNetTransactionsForResources` (RIIR-NEEDS(3c-7),
-/// faithful when the journal is empty).
-pub fn recover_plugin_net_transactions_for_resources(
-    db: Option<&Db>,
-    admin: Option<&dyn PluginControlNetAdmin>,
-    refs: &[PluginOwnedResourceRef],
-    plugin_id: &str,
-) -> Result<()> {
-    let Some(db) = db else { return Ok(()) };
-    let _recovery = crate::plugin_control_net_locks::lock_plugin_net_resources(Some(db), &[PluginOwnedResourceRef::new("net-recovery", "journals")]);
-    let records = veer_store::get_plugin_net_transactions(db)?;
-    if records.is_empty() {
-        return Ok(());
-    }
-    let _ = (admin, refs, plugin_id);
-    todo!("RIIR-NEEDS(3c-7): recover_plugin_net_transactions_for_resources ({} journals)", records.len())
-}
-
-/// Go `checkPendingPluginNetResources` (RIIR-NEEDS(3c-7), faithful when no
-/// journal has started).
-pub fn check_pending_plugin_net_resources(db: Option<&Db>, plugin_id: &str, refs: &[PluginOwnedResourceRef]) -> Result<()> {
-    let Some(db) = db else { return Err(anyhow!("plugin ownership store is unavailable")) };
-    let records = veer_store::get_plugin_net_transactions(db)?;
-    if records.iter().all(|record| record.started_count == 0) {
-        return Ok(());
-    }
-    let _ = (plugin_id, refs);
-    todo!("RIIR-NEEDS(3c-7): check_pending_plugin_net_resources ({} journals)", records.len())
-}
-
-/// Go `beginPluginRouteNetTransaction` (RIIR-NEEDS(3c-7), stub).
-pub fn begin_plugin_route_net_transaction(db: Option<&Db>, plugin_id: &str, items: &[crate::plugin_control_net_batch::PluginControlNetRouteBatchItem]) -> Result<PluginNetTransaction> {
-    let _ = db;
-    todo!("RIIR-NEEDS(3c-7): begin_plugin_route_net_transaction for {plugin_id} ({} items)", items.len())
-}
-
-/// Go `beginPluginRuleNetTransaction` (RIIR-NEEDS(3c-7), stub).
-pub fn begin_plugin_rule_net_transaction(db: Option<&Db>, plugin_id: &str, items: &[crate::plugin_control_net_batch::PluginControlNetRuleBatchItem]) -> Result<PluginNetTransaction> {
-    let _ = db;
-    todo!("RIIR-NEEDS(3c-7): begin_plugin_rule_net_transaction for {plugin_id} ({} items)", items.len())
-}
-
-/// Go `beginPluginNeighNetTransaction` (RIIR-NEEDS(3c-7), stub).
-pub fn begin_plugin_neigh_net_transaction(db: Option<&Db>, plugin_id: &str, items: &[crate::plugin_control_net_batch::PluginControlNetNeighBatchItem]) -> Result<PluginNetTransaction> {
-    let _ = db;
-    todo!("RIIR-NEEDS(3c-7): begin_plugin_neigh_net_transaction for {plugin_id} ({} items)", items.len())
-}
-
-/// Go `markPluginNetTransactionStarted` (RIIR-NEEDS(3c-7), stub).
-pub fn mark_plugin_net_transaction_started(db: Option<&Db>, record: &mut PluginNetTransaction, count: i64) -> Result<()> {
-    let _ = db;
-    todo!("RIIR-NEEDS(3c-7): mark_plugin_net_transaction_started {} at {count}", record.transaction_id)
-}
-
-/// Go `completePluginNetTransaction` (RIIR-NEEDS(3c-7), stub).
-pub fn complete_plugin_net_transaction(db: Option<&Db>, record: &PluginNetTransaction) -> Result<()> {
-    let _ = db;
-    todo!("RIIR-NEEDS(3c-7): complete_plugin_net_transaction {}", record.transaction_id)
-}
-
-/// Go `rollbackPendingPluginNetTransactionLocked` (RIIR-NEEDS(3c-7), stub).
-pub fn rollback_pending_plugin_net_transaction_locked(db: Option<&Db>, admin: Option<&dyn PluginControlNetAdmin>, record: &PluginNetTransaction) -> Result<()> {
-    let _ = (db, admin);
-    todo!("RIIR-NEEDS(3c-7): rollback_pending_plugin_net_transaction_locked {}", record.transaction_id)
-}
+pub use crate::plugin_control_net_journal::{
+    begin_plugin_neigh_net_transaction, begin_plugin_route_net_transaction, begin_plugin_rule_net_transaction, capture_plugin_net_lease_snapshot,
+    capture_plugin_net_transaction_links, check_pending_plugin_net_resources, complete_plugin_net_transaction, mark_plugin_net_transaction_started,
+    plugin_net_transaction_entry_namespace, plugin_net_transaction_interface_names, plugin_net_transaction_link_indices, plugin_net_transaction_link_refs,
+    recover_plugin_net_transactions_for_resources, rollback_pending_plugin_net_transaction_locked,
+};

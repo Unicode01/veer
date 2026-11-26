@@ -1,0 +1,323 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_plugin_control_net_journal_interop_test.go in
+// a scratch checkout of riir-go-baseline (git archive riir-go-baseline, plus
+// the built eBPF objects: cp internal/app/ebpf/*.o from the main checkout),
+// cross-build from internal/app with the go.mod toolchain:
+//
+//	GOTOOLCHAIN=go1.26.11 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test .
+//
+// and run as root on the test box inside a network namespace of its own
+// with a private /run/netns (the scenarios create links, routes, rules,
+// neighbours and the named namespace rjns):
+//
+//	RIIR_JOURNAL_INTEROP=write RIIR_JOURNAL_INTEROP_DB=x.db RIIR_JOURNAL_INTEROP_OUT=w.jsonl ./app.test -test.run '^TestRIIRNetJournalInterop$'
+//	RIIR_JOURNAL_INTEROP=recover RIIR_JOURNAL_INTEROP_DB=x.db RIIR_JOURNAL_INTEROP_OUT=r.jsonl ./app.test -test.run '^TestRIIRNetJournalInterop$'
+//
+// "write" runs twelve route, rule and neighbour transactions the way the
+// batch host methods do (lease snapshot, kernel snapshot, interface
+// identities, journal, started, kernel change, lease update) and stops
+// there as a crashed daemon would; some scenarios then recreate the
+// interface. "recover" runs the startup recovery over that database and
+// kernel state. Both write JSON lines: the kernel slots, the journal rows
+// and the leases. The Rust side
+// (plugin_control_net_journal::linux_tests::root_journal_interop) does
+// the same in either role, so Go and Rust write and recover each other's
+// journals; it compares the files (RIIR_JOURNAL_INTEROP=compare).
+
+package app
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+const riirInteropPlugin = "interop_plugin"
+
+type riirInteropScenario struct {
+	Name    string
+	Kind    string
+	Variant string
+	Link    string
+	NS      string
+	Index   int
+}
+
+func riirInteropScenarios() []riirInteropScenario {
+	var out []riirInteropScenario
+	index := 0
+	for _, kind := range []string{"route", "rule", "neighbor"} {
+		for _, variant := range []string{"new", "replace", "recreated", "namespace"} {
+			s := riirInteropScenario{Name: kind + "/" + variant, Kind: kind, Variant: variant, Link: fmt.Sprintf("rj%d", index), Index: index}
+			if variant == "namespace" {
+				s.NS = "rjns"
+			}
+			out = append(out, s)
+			index++
+		}
+	}
+	return out
+}
+
+func (s riirInteropScenario) route() pluginControlNetRouteRequest {
+	return pluginControlNetRouteRequest{Namespace: s.NS, Dst: "198.51.100.0/24", Gateway: "192.0.2.2", Dev: s.Link, Table: 100 + s.Index}
+}
+
+func (s riirInteropScenario) rule() pluginControlNetRuleRequest {
+	return pluginControlNetRuleRequest{Namespace: s.NS, Family: "ipv4", Priority: 1000 + s.Index, Table: 100 + s.Index, Src: "192.0.2.0/24", IIF: s.Link}
+}
+
+func (s riirInteropScenario) neigh() pluginControlNetNeighRequest {
+	return pluginControlNetNeighRequest{Namespace: s.NS, Interface: s.Link, IP: "192.0.2.9", MAC: "02:00:00:00:00:09", State: "permanent"}
+}
+
+func (s riirInteropScenario) leaseRef() (string, string) {
+	switch s.Kind {
+	case "route":
+		return pluginOwnedResourceTypeRoute, pluginControlNetRouteLeaseKey(s.route())
+	case "rule":
+		return pluginOwnedResourceTypeRule, pluginControlNetRuleLeaseKey(s.rule())
+	default:
+		return pluginOwnedResourceTypeNeighbor, pluginControlNetNeighLeaseKey(s.neigh())
+	}
+}
+
+func riirInteropLine(out *strings.Builder, value map[string]any) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	out.Write(raw)
+	out.WriteByte('\n')
+}
+
+func riirInteropAdmin(base pluginControlNetAdmin, s riirInteropScenario) (pluginControlNetAdmin, error) {
+	if s.NS == "" {
+		return base, nil
+	}
+	return pluginControlNetAdminInNamespace(base, s.NS)
+}
+
+func riirInteropSnapshot(base pluginControlNetAdmin, s riirInteropScenario) map[string]any {
+	line := map[string]any{"step": "kernel", "scenario": s.Name}
+	admin, err := riirInteropAdmin(base, s)
+	if err != nil {
+		line["error"] = err.Error()
+		return line
+	}
+	var value any
+	switch s.Kind {
+	case "route":
+		value, err = admin.RouteSnapshot(s.route())
+	case "rule":
+		value, err = admin.RuleSnapshot(s.rule())
+	default:
+		value, err = admin.NeighSnapshot(s.neigh())
+	}
+	if err != nil {
+		line["error"] = err.Error()
+	} else {
+		line["result"] = value
+	}
+	return line
+}
+
+func riirInteropWriteOne(db *sql.DB, base pluginControlNetAdmin, s riirInteropScenario) error {
+	var namespaceID pluginControlNetNamespaceIdentity
+	if s.NS != "" {
+		provider := base.(pluginControlNetworkProvider)
+		ns, err := provider.NamespaceEnsure(pluginControlNetNamespaceRequest{Name: s.NS, LoopbackUp: true})
+		if err != nil {
+			return fmt.Errorf("ensure namespace: %w", err)
+		}
+		namespaceID = ns.Info.Identity
+	}
+	admin, err := riirInteropAdmin(base, s)
+	if err != nil {
+		return err
+	}
+	created, err := admin.LinkEnsureDummy(pluginControlNetDummyRequest{Name: s.Link, MTU: 1500, Up: true})
+	if err != nil {
+		return fmt.Errorf("create link: %w", err)
+	}
+	if err := admin.AddrReplace(pluginControlNetAddrRequest{Interface: s.Link, CIDR: "192.0.2.1/24"}); err != nil {
+		return fmt.Errorf("add address: %w", err)
+	}
+	resourceType, resourceKey := s.leaseRef()
+	if s.Variant == "replace" {
+		switch s.Kind {
+		case "route":
+			original := s.route()
+			original.Gateway = "192.0.2.3"
+			err = admin.RouteReplace(original)
+		case "rule":
+			err = admin.RuleReplace(s.rule())
+		default:
+			original := s.neigh()
+			original.MAC = "02:00:00:00:00:08"
+			err = admin.NeighReplace(original)
+		}
+		if err != nil {
+			return fmt.Errorf("apply original: %w", err)
+		}
+		if err := store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: riirInteropPlugin, ResourceType: resourceType, ResourceKey: resourceKey, MetadataJSON: `{"version":1,"state":"before"}`}); err != nil {
+			return err
+		}
+	}
+	var record *store.PluginNetTransaction
+	var current any
+	switch s.Kind {
+	case "route":
+		item := pluginControlNetRouteBatchItem{request: s.route(), namespaceID: namespaceID, present: true}
+		var metadata pluginOwnedRouteMutation
+		if item.leaseBefore, err = capturePluginNetLeaseSnapshot(db, riirInteropPlugin, resourceType, resourceKey, &metadata); err != nil {
+			return err
+		}
+		if item.original, err = admin.RouteSnapshot(item.request); err != nil {
+			return err
+		}
+		if item.links, err = capturePluginNetTransactionLinks(admin, pluginNetTransactionEntry{RouteRequest: &item.request, RouteOriginal: item.original}); err != nil {
+			return err
+		}
+		if record, err = beginPluginRouteNetTransaction(db, riirInteropPlugin, []pluginControlNetRouteBatchItem{item}); err != nil {
+			return err
+		}
+		if err := markPluginNetTransactionStarted(db, record, 1); err != nil {
+			return err
+		}
+		err, current = admin.RouteReplace(item.request), item.request
+	case "rule":
+		item := pluginControlNetRuleBatchItem{request: s.rule(), namespaceID: namespaceID, present: true}
+		var metadata pluginOwnedRuleMutation
+		if item.leaseBefore, err = capturePluginNetLeaseSnapshot(db, riirInteropPlugin, resourceType, resourceKey, &metadata); err != nil {
+			return err
+		}
+		if item.original, err = admin.RuleSnapshot(item.request); err != nil {
+			return err
+		}
+		if item.links, err = capturePluginNetTransactionLinks(admin, pluginNetTransactionEntry{RuleRequest: &item.request, RuleOriginal: item.original}); err != nil {
+			return err
+		}
+		if record, err = beginPluginRuleNetTransaction(db, riirInteropPlugin, []pluginControlNetRuleBatchItem{item}); err != nil {
+			return err
+		}
+		if err := markPluginNetTransactionStarted(db, record, 1); err != nil {
+			return err
+		}
+		err, current = admin.RuleReplace(item.request), item.request
+	default:
+		item := pluginControlNetNeighBatchItem{request: s.neigh(), namespaceID: namespaceID, present: true, ifIndex: created.Link.IfIndex}
+		var metadata pluginOwnedNeighMutation
+		if item.leaseBefore, err = capturePluginNetLeaseSnapshot(db, riirInteropPlugin, resourceType, resourceKey, &metadata); err != nil {
+			return err
+		}
+		if item.original, err = admin.NeighSnapshot(item.request); err != nil {
+			return err
+		}
+		if item.links, err = capturePluginNetTransactionLinks(admin, pluginNetTransactionEntry{NeighRequest: &item.request, NeighOriginal: item.original}); err != nil {
+			return err
+		}
+		if record, err = beginPluginNeighNetTransaction(db, riirInteropPlugin, []pluginControlNetNeighBatchItem{item}); err != nil {
+			return err
+		}
+		if err := markPluginNetTransactionStarted(db, record, 1); err != nil {
+			return err
+		}
+		err, current = admin.NeighReplace(item.request), item.request
+	}
+	if err != nil {
+		return fmt.Errorf("apply: %w", err)
+	}
+	raw, _ := json.Marshal(map[string]any{"version": 1, "boot_id": pluginOwnershipBootID, "current": current, "current_present": true, "dev_ifindex": created.Link.IfIndex})
+	if s.Variant == "replace" {
+		err = store.UpdatePluginOwnedResource(db, riirInteropPlugin, resourceType, resourceKey, string(raw))
+	} else {
+		err = store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: riirInteropPlugin, ResourceType: resourceType, ResourceKey: resourceKey, MetadataJSON: string(raw)})
+	}
+	if err != nil {
+		return err
+	}
+	if s.Variant == "recreated" {
+		if err := admin.LinkDelete(s.Link); err != nil {
+			return err
+		}
+		if _, err := admin.LinkEnsureDummy(pluginControlNetDummyRequest{Name: s.Link, MTU: 1500, Up: true}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func riirInteropTables(t *testing.T, db *sql.DB, out *strings.Builder) {
+	records, err := store.GetPluginNetTransactions(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []map[string]any{}
+	for _, record := range records {
+		rows = append(rows, map[string]any{"transaction_id": record.TransactionID, "plugin_id": record.PluginID, "kind": record.Kind, "state_json": record.StateJSON, "started_count": record.StartedCount})
+	}
+	riirInteropLine(out, map[string]any{"step": "rows", "result": rows})
+	owned, err := store.GetPluginOwnedResources(db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(owned, func(i, j int) bool {
+		if owned[i].ResourceType != owned[j].ResourceType {
+			return owned[i].ResourceType < owned[j].ResourceType
+		}
+		return owned[i].ResourceKey < owned[j].ResourceKey
+	})
+	leases := []map[string]any{}
+	for _, item := range owned {
+		leases = append(leases, map[string]any{"plugin_id": item.PluginID, "resource_type": item.ResourceType, "resource_key": item.ResourceKey, "metadata_json": item.MetadataJSON})
+	}
+	riirInteropLine(out, map[string]any{"step": "leases", "result": leases})
+}
+
+func TestRIIRNetJournalInterop(t *testing.T) {
+	mode := os.Getenv("RIIR_JOURNAL_INTEROP")
+	dbPath, outPath := os.Getenv("RIIR_JOURNAL_INTEROP_DB"), os.Getenv("RIIR_JOURNAL_INTEROP_OUT")
+	if mode == "" || dbPath == "" || outPath == "" {
+		t.Skip("RIIR_JOURNAL_INTEROP, RIIR_JOURNAL_INTEROP_DB and RIIR_JOURNAL_INTEROP_OUT are not set")
+	}
+	db, err := initDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := newPluginControlNetAdmin()
+	var out strings.Builder
+	switch mode {
+	case "write":
+		for _, s := range riirInteropScenarios() {
+			line := map[string]any{"step": "write", "scenario": s.Name}
+			if err := riirInteropWriteOne(db, base, s); err != nil {
+				line["error"] = err.Error()
+			}
+			riirInteropLine(&out, line)
+		}
+	case "recover":
+		line := map[string]any{"step": "recover"}
+		if err := recoverPendingPluginNetTransactions(db, base); err != nil {
+			line["error"] = err.Error()
+		}
+		riirInteropLine(&out, line)
+	default:
+		t.Fatalf("unknown mode %q", mode)
+	}
+	for _, s := range riirInteropScenarios() {
+		riirInteropLine(&out, riirInteropSnapshot(base, s))
+	}
+	riirInteropTables(t, db, &out)
+	if err := os.WriteFile(outPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -758,6 +758,11 @@ fn kernel_program_errors_name_the_engine_and_the_hints() {
 
 /// Runs a command of the test topology; panics with its output on failure.
 fn run(args: &[&str]) {
+    // A link left by an earlier run in this namespace (the topology uses
+    // fixed names) would make `ip link add` fail with "File exists".
+    if let ["ip", "link", "add", name, ..] = args {
+        let _ = Command::new("ip").args(["link", "del", name]).output();
+    }
     let out = Command::new(args[0]).args(&args[1..]).output().unwrap_or_else(|err| panic!("{args:?}: {err}"));
     assert!(out.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

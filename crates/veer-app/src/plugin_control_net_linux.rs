@@ -18,10 +18,11 @@ use veer_sys::nlretry;
 
 use crate::config::go_trim_space;
 use crate::model::{
-    PluginControlNetAddrRequest, PluginControlNetNamespaceInfo, PluginControlNetNeighRequest, PluginControlNetNeighState, PluginControlNetRouteNexthopState,
+    PluginControlNetAddrRequest, PluginControlNetNeighRequest, PluginControlNetNeighState, PluginControlNetRouteNexthopState,
     PluginControlNetRouteRequest, PluginControlNetRouteState, PluginControlNetRuleRequest, PluginControlNetRuleState,
 };
-use crate::plugin_control_net::pending::{plugin_control_net_route_request_for_state, validate_plugin_control_route_request, PluginControlNetworkProvider};
+use crate::plugin_control_net::pending::{plugin_control_net_route_request_for_state, validate_plugin_control_route_request};
+use crate::plugin_control_netns::PluginControlNetworkProvider;
 use crate::plugin_control_net::{
     is_allowed_plugin_control_offload_feature, normalize_plugin_control_unicast_mac, PluginControlNetAdmin, PluginControlNetBridgeRequest,
     PluginControlNetDummyRequest, PluginControlNetDummyResult, PluginControlNetFDBInfo, PluginControlNetGSORequest, PluginControlNetLinkInfo,
@@ -57,45 +58,33 @@ pub fn plugin_control_net_ethernet_attrs(name: &str) -> Result<LinkAttrs> {
     Ok(attrs)
 }
 
-/// Go `newPluginControlNetAdmin`.
+/// Go `newPluginControlNetAdmin`: the admin with its namespace and TUN/TAP
+/// provider.
 pub fn new_plugin_control_net_admin() -> Arc<dyn PluginControlNetAdmin> {
-    Arc::new(LinuxPluginControlNetAdmin::default())
+    Arc::new(LinuxPluginControlNetAdmin::new())
 }
 
-/// Go `linuxPluginControlNetAdmin`. Go's struct also holds the namespace
-/// and tuntap provider (`linuxPluginNetworkProvider`, 3c-7).
+/// Go `linuxPluginControlNetAdmin`: the net operations, and the namespace
+/// and TUN/TAP provider (`linuxPluginNetworkProvider`,
+/// plugin_control_netns_linux.rs) when it has one (a zero admin, as Go's
+/// zero struct, has none).
 #[derive(Debug, Default)]
-pub struct LinuxPluginControlNetAdmin {}
+pub struct LinuxPluginControlNetAdmin {
+    pub provider: Option<Arc<crate::plugin_control_netns_linux::LinuxPluginNetworkProvider>>,
+}
+
+impl LinuxPluginControlNetAdmin {
+    /// Go `&linuxPluginControlNetAdmin{provider: newLinuxPluginNetworkProvider()}`.
+    pub fn new() -> LinuxPluginControlNetAdmin {
+        LinuxPluginControlNetAdmin { provider: Some(Arc::new(crate::plugin_control_netns_linux::LinuxPluginNetworkProvider::new())) }
+    }
+}
 
 impl PluginControlNetNamespaceRunner for LinuxPluginControlNetAdmin {
     /// Go `RunInNamespace`.
     fn run_in_namespace(&self, name: &str, f: &mut (dyn FnMut() -> Result<()> + Send)) -> Result<()> {
-        let name = crate::plugin_manifest::pending::validate_plugin_control_namespace_name(name, false)?;
-        pending::linux_plugin_run_in_namespace(&name, f)
-    }
-}
-
-impl PluginControlNetworkProvider for LinuxPluginControlNetAdmin {
-    fn namespace_lookup(&self, name: &str) -> Result<(PluginControlNetNamespaceInfo, bool)> {
-        pending::linux_plugin_namespace_lookup(name)
-    }
-}
-
-/// Items of plugin_control_netns_linux.go (3c-7) the admin calls.
-pub mod pending {
-    use anyhow::Result;
-
-    use crate::model::PluginControlNetNamespaceInfo;
-
-    /// Go `linuxPluginRunInNamespace` (RIIR-NEEDS(3c-7), stub).
-    pub fn linux_plugin_run_in_namespace(name: &str, f: &mut (dyn FnMut() -> Result<()> + Send)) -> Result<()> {
-        let _ = f;
-        todo!("RIIR-NEEDS(3c-7): linux_plugin_run_in_namespace {name}")
-    }
-
-    /// Go `(*linuxPluginControlNetAdmin).NamespaceLookup` (RIIR-NEEDS(3c-7), stub).
-    pub fn linux_plugin_namespace_lookup(name: &str) -> Result<(PluginControlNetNamespaceInfo, bool)> {
-        todo!("RIIR-NEEDS(3c-7): linux_plugin_namespace_lookup {name}")
+        let name = crate::plugin_control_netns::validate_plugin_control_namespace_name(name, false)?;
+        crate::plugin_control_netns_linux::linux_plugin_run_in_namespace(&name, f)
     }
 }
 

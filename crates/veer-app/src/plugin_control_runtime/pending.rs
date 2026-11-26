@@ -15,9 +15,9 @@
 #![allow(unused_variables)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
@@ -536,18 +536,6 @@ pub fn cleanup_inactive_plugin_owned_resources(rt: &PluginControlManager, active
     todo!("RIIR-NEEDS(3c-8): cleanup_plugin_owned_resources of {}", owners.into_iter().collect::<Vec<_>>().join(","))
 }
 
-// ======== 3c-7: plugin_control_net_journal.go ========
-
-/// Go `recoverPendingPluginNetTransactions` (RIIR-NEEDS(3c-7)): faithful
-/// when the journal is empty.
-pub fn recover_pending_plugin_net_transactions(db: Option<&Db>, ext: &PluginControlManagerExt) -> Result<()> {
-    let Some(db) = db else { return Ok(()) };
-    if veer_store::get_plugin_net_transactions(db)?.is_empty() {
-        return Ok(());
-    }
-    todo!("RIIR-NEEDS(3c-7): recover_pending_plugin_net_transactions")
-}
-
 // ======== 3c-5: plugin_control_events.go, plugin_control_ring.go, plugin_control_metrics.go ========
 
 pub use crate::plugin_control_events::{publish_plugin_lifecycle_changes, publish_plugin_resource_changed, reconcile_plugin_event_subscriptions, PluginControlBusEvent};
@@ -637,17 +625,7 @@ pub trait PluginEBPFMapTransactionController: Send + Sync {
     fn transaction_plugin_maps(&self, plugin_id: &str, request: &crate::plugin_control_ebpf_transaction::PluginEBPFMapTransactionRequest) -> Result<()>;
 }
 
-/// Go `pluginControlSocketEvent` (RIIR-NEEDS(3c-7)): the payload the worker
-/// queue budgets count; the rest is 3c-7's.
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlSocketEvent {
-    pub payload: Vec<u8>,
-}
-
-/// Go `pluginControlSocketEventObject` (RIIR-NEEDS(3c-7)).
-pub fn plugin_control_socket_event_object(event: &PluginControlSocketEvent) -> GoValue {
-    todo!("RIIR-NEEDS(3c-7): plugin_control_socket_event_object")
-}
+pub use crate::plugin_control_socket_events::{plugin_control_socket_event_object, PluginControlSocketEvent};
 
 // ======== the parts of the manager other groups own ========
 
@@ -681,6 +659,8 @@ pub struct PluginControlManagerExt {
     pub network_broker: Mutex<Option<Arc<dyn crate::plugin_control_client::PluginControlNetworkBroker>>>,
     /// Go `netAdmin` (3c-6; tests replace it).
     pub net_admin: Mutex<Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>>,
+    /// Go `socketRegistry` (3c-7; tests replace it).
+    pub socket_registry: Mutex<Option<Arc<crate::plugin_control_socket::PluginControlSocketRegistry>>>,
 }
 
 impl Default for PluginControlManagerExt {
@@ -700,24 +680,25 @@ impl Default for PluginControlManagerExt {
             native: Default::default(),
             network_broker: Mutex::new(None),
             net_admin: Mutex::new(None),
+            socket_registry: Mutex::new(None),
         }
     }
 }
 
 impl PluginControlManagerExt {
-    /// Go's construction of these fields in `newPluginControlRuntime`.
+    /// Go's construction of these fields in `newPluginControlRuntime`: the
+    /// L2 and UDP transports, the socket transport the socket registry and
+    /// the network broker share, the net admin.
     pub fn new(db: Option<&Db>, cfg: Option<&Config>) -> PluginControlManagerExt {
-        // RIIR-NEEDS(3c-7): newPluginControlL2Transport/newPluginControlUDPTransport;
         // RIIR-NEEDS(3c-11): process registry (the secret store is
-        // plugin_control_operations' part of it);
-        // RIIR-NEEDS(3c-7): socket registry.
+        // plugin_control_operations' part of it).
+        let socket_transport = crate::plugin_control_socket::new_plugin_control_socket_transport();
         PluginControlManagerExt {
             native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
-            // RIIR-NEEDS(3c-7): newPluginControlSocketTransport (the host
-            // namespace transport here dials like Go's Linux one).
-            network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(Arc::new(
-                crate::plugin_control_client::pending::HostPluginControlSocketTransport,
-            ))))),
+            l2_transport: Mutex::new(Some(crate::plugin_control_l2::new_plugin_control_l2_transport())),
+            udp_transport: Mutex::new(Some(crate::plugin_control_udp::new_plugin_control_udp_transport())),
+            socket_registry: Mutex::new(Some(crate::plugin_control_socket::PluginControlSocketRegistry::new(Some(socket_transport.clone())))),
+            network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(socket_transport)))),
             secret_store: crate::plugin_control_operations::pending::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
             log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
             net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
@@ -726,21 +707,30 @@ impl PluginControlManagerExt {
     }
 }
 
+/// The runtime's socket registry (Go `rt.socketRegistry`, possibly nil).
+fn socket_registry(rt: &PluginControlManager) -> Option<Arc<crate::plugin_control_socket::PluginControlSocketRegistry>> {
+    rt.ext.socket_registry.lock().clone()
+}
+
 /// Go's `processRegistry.setStateNotifier` wiring (RIIR-NEEDS(3c-11)).
 pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {}
 
 /// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
-/// its blob uploads (the process and socket registries are
-/// RIIR-NEEDS(3c-11, 3c-7)).
+/// its sockets and blob uploads (the process registry is
+/// RIIR-NEEDS(3c-11)).
 pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin(plugin_id);
+    }
     if let Some(store) = rt.current_plugin_blob_store() {
         store.abort_plugin(plugin_id);
     }
 }
 
-/// Go's `socketRegistry.CloseInactive` (RIIR-NEEDS(3c-7)) and the blob
-/// `AbortPlugin` of `Reconcile` for plugins no longer active.
+/// Go's `socketRegistry.CloseInactive` and the blob `AbortPlugin` of
+/// `Reconcile` for plugins no longer active.
 pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>, previous: Option<&BTreeMap<String, LoadedPlugin>>) {
+    close_inactive_plugin_sockets(rt, active);
     if let (Some(store), Some(previous)) = (rt.current_plugin_blob_store(), previous) {
         for plugin_id in previous.keys() {
             if !active.contains_key(plugin_id) {
@@ -750,32 +740,42 @@ pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &
     }
 }
 
-/// Go's `socketRegistry.CloseInactive` (RIIR-NEEDS(3c-7)).
-pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {}
+/// Go's `socketRegistry.CloseInactive`.
+pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_inactive(active);
+    }
+}
 
 /// Go's per-plugin cleanup of `deactivatePluginControl` (event and ring
-/// subscriptions, circuits, blob uploads; processes and sockets are
-/// RIIR-NEEDS(3c-11, 3c-7)).
+/// subscriptions, circuits, sockets, blob uploads; processes are
+/// RIIR-NEEDS(3c-11)).
 pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
     rt.stop_plugin_event_subscriptions(plugin_id);
     rt.stop_plugin_ring_subscriptions(plugin_id);
     rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin(plugin_id);
+    }
     if let Some(store) = rt.current_plugin_blob_store() {
         store.abort_plugin(plugin_id);
     }
 }
 
-/// Go's blob generation cleanup of a replaced VM (the sockets are
-/// RIIR-NEEDS(3c-7)).
+/// Go's socket and blob generation cleanup of a replaced VM.
 pub fn close_plugin_generation(rt: &PluginControlManager, plugin_id: &str, key: &str) {
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin_generation(plugin_id, key);
+    }
     if let Some(store) = rt.current_plugin_blob_store() {
         store.abort_generation(plugin_id, key);
     }
 }
 
 /// Go's cleanup of `Close` for the parts other groups own: subscriptions,
-/// circuits, the log writer (flushed), logs, metrics and the blob store
-/// (process and socket registries: RIIR-NEEDS(3c-11, 3c-7)).
+/// circuits, the log writer (flushed), logs, metrics, the blob store,
+/// the socket registry and the managed TUN/TAP devices (the process
+/// registry: RIIR-NEEDS(3c-11)).
 pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
     rt.stop_all_plugin_event_subscriptions();
     crate::plugin_control_ring::stop_all_plugin_ring_subscriptions(rt);
@@ -787,8 +787,15 @@ pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
     }
     crate::plugin_control_logs::clear_all_plugin_logs(rt);
     rt.clear_all_plugin_metrics();
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_all();
+    }
     if let Some(store) = rt.current_plugin_blob_store() {
         let _ = store.close();
+    }
+    let admin = rt.ext.net_admin.lock().clone();
+    if let Some(provider) = admin.as_deref().and_then(|admin| admin.network_provider()) {
+        provider.tuntap_close_all("");
     }
 }
 
@@ -953,254 +960,24 @@ pub fn filepath_from_slash(path: &str) -> String {
     }
 }
 
-// ======== 3c-6/3c-7: plugin_control_net.go, plugin_control_l2.go, plugin_control_udp.go ========
+// ======== 3c-6/3c-7: plugin_control_net.go, plugin_control_l2.go, plugin_control_udp.go, plugin_control_netns.go ========
 
-pub const PLUGIN_CONTROL_L2_MAX_PAYLOAD_BYTES: usize = 64 << 10;
-pub const PLUGIN_CONTROL_L2_DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
-pub const PLUGIN_CONTROL_L2_MAX_TIMEOUT: Duration = Duration::from_secs(5);
-pub const PLUGIN_CONTROL_L2_MAX_RECV_FRAMES: i64 = 64;
-pub const PLUGIN_CONTROL_UDP_MAX_PAYLOAD_BYTES: usize = 64 << 10;
-pub const PLUGIN_CONTROL_UDP_DEFAULT_TIMEOUT: Duration = Duration::from_millis(1000);
-pub const PLUGIN_CONTROL_UDP_MAX_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Go `pluginControlL2SendRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2SendRequest {
-    pub namespace: String,
-    pub interface: String,
-    pub ether_type: u16,
-    pub dst_mac: [u8; 6],
-    pub src_mac: [u8; 6],
-    pub has_src_mac: bool,
-    pub payload: Vec<u8>,
-}
-
-/// Go `pluginControlL2RecvRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2RecvRequest {
-    pub namespace: String,
-    pub interface: String,
-    pub ether_type: u16,
-    pub timeout: Duration,
-    pub max_bytes: i64,
-    pub src_mac: [u8; 6],
-    pub has_src_mac: bool,
-    pub dst_mac: [u8; 6],
-    pub has_dst_mac: bool,
-    pub pppoe_code: u8,
-    pub has_pppoe_code: bool,
-    pub pppoe_session_id: u16,
-    pub has_pppoe_session_id: bool,
-}
-
-/// Go `pluginControlL2RecvManyRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2RecvManyRequest {
-    pub recv: PluginControlL2RecvRequest,
-    pub max_frames: i64,
-    pub idle_timeout: Duration,
-}
-
-/// Go `pluginControlL2ExchangeRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2ExchangeRequest {
-    pub send: PluginControlL2SendRequest,
-    pub recv: PluginControlL2RecvRequest,
-}
-
-/// Go `pluginControlL2ExchangeManyRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2ExchangeManyRequest {
-    pub send: PluginControlL2SendRequest,
-    pub recv: PluginControlL2RecvManyRequest,
-}
-
-/// Go `pluginControlL2Frame` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlL2Frame {
-    pub namespace: String,
-    pub interface: String,
-    pub if_index: i64,
-    pub ether_type: u16,
-    pub dst_mac: [u8; 6],
-    pub src_mac: [u8; 6],
-    pub payload: Vec<u8>,
-    pub frame: Vec<u8>,
-}
-
-/// Go `pluginControlL2Transport` (RIIR-NEEDS(3c-7)).
-pub trait PluginControlL2Transport: Send + Sync {
-    /// Go's `pluginWorkerReplaceable` assertion (3c-4,
-    /// plugin_native_worker.go): true only for the plain system transport,
-    /// whose methods the plugin worker may then serve itself.
-    fn worker_can_replace(&self) -> bool {
-        false
-    }
-    fn send(&self, req: &PluginControlL2SendRequest) -> Result<()>;
-    fn recv(&self, req: &PluginControlL2RecvRequest) -> Result<PluginControlL2Frame>;
-    fn recv_many(&self, req: &PluginControlL2RecvManyRequest) -> Result<Vec<PluginControlL2Frame>>;
-    fn exchange(&self, req: &PluginControlL2ExchangeRequest) -> Result<PluginControlL2Frame>;
-    fn exchange_many(&self, req: &PluginControlL2ExchangeManyRequest) -> Result<Vec<PluginControlL2Frame>>;
-}
-
-/// Go `errPluginControlL2Timeout` (RIIR-NEEDS(3c-7)).
-#[derive(Debug, Clone, Copy)]
-pub struct PluginControlL2Timeout;
-
-impl std::fmt::Display for PluginControlL2Timeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("raw l2 receive timed out")
-    }
-}
-
-impl std::error::Error for PluginControlL2Timeout {}
-
-pub fn is_plugin_control_l2_timeout(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.downcast_ref::<PluginControlL2Timeout>().is_some())
-}
-
-/// Go `pluginControlUDPSendRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlUDPSendRequest {
-    pub namespace: String,
-    pub interface: String,
-    pub local_ip: Option<IpAddr>,
-    pub local_port: i64,
-    pub remote_ip: Option<IpAddr>,
-    pub remote_port: i64,
-    pub payload: Vec<u8>,
-    pub timeout: Duration,
-}
-
-/// Go `pluginControlUDPRecvRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlUDPRecvRequest {
-    pub namespace: String,
-    pub interface: String,
-    pub local_ip: Option<IpAddr>,
-    pub local_port: i64,
-    pub remote_ip: Option<IpAddr>,
-    pub remote_port: i64,
-    pub has_remote_filter: bool,
-    pub timeout: Duration,
-    pub max_bytes: i64,
-}
-
-/// Go `pluginControlUDPExchangeRequest` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlUDPExchangeRequest {
-    pub send: PluginControlUDPSendRequest,
-    pub recv: PluginControlUDPRecvRequest,
-}
-
-/// Go `pluginControlUDPResult` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlUDPResult {
-    pub namespace: String,
-    pub interface: String,
-    pub local_addr: Option<PluginControlUDPAddr>,
-    pub remote_addr: Option<PluginControlUDPAddr>,
-    pub bytes: i64,
-}
-
-/// Go `pluginControlUDPDatagram` (RIIR-NEEDS(3c-7), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginControlUDPDatagram {
-    pub namespace: String,
-    pub interface: String,
-    pub local_addr: Option<PluginControlUDPAddr>,
-    pub remote_addr: Option<PluginControlUDPAddr>,
-    pub payload: Vec<u8>,
-}
-
-/// Go `pluginControlUDPTransport` (RIIR-NEEDS(3c-7)).
-pub trait PluginControlUDPTransport: Send + Sync {
-    /// Go's `pluginWorkerReplaceable` assertion (3c-4,
-    /// plugin_native_worker.go): true only for the plain system transport,
-    /// whose methods the plugin worker may then serve itself.
-    fn worker_can_replace(&self) -> bool {
-        false
-    }
-    fn send(&self, req: &PluginControlUDPSendRequest) -> Result<PluginControlUDPResult>;
-    fn recv(&self, req: &PluginControlUDPRecvRequest) -> Result<PluginControlUDPDatagram>;
-    fn exchange(&self, req: &PluginControlUDPExchangeRequest) -> Result<PluginControlUDPDatagram>;
-}
-
-/// Go `errPluginControlUDPTimeout` (RIIR-NEEDS(3c-7)).
-#[derive(Debug, Clone, Copy)]
-pub struct PluginControlUDPTimeout;
-
-impl std::fmt::Display for PluginControlUDPTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("udp receive timed out")
-    }
-}
-
-impl std::error::Error for PluginControlUDPTimeout {}
-
-pub fn is_plugin_control_udp_timeout(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.downcast_ref::<PluginControlUDPTimeout>().is_some())
-}
-
-/// Go `net.UDPAddr` as the UDP transport reports it (RIIR-NEEDS(3c-7)):
-/// the IP may be nil, which Go prints as `<nil>` and `:port`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PluginControlUDPAddr {
-    pub ip: Option<IpAddr>,
-    pub port: i64,
-    pub zone: String,
-}
-
-impl PluginControlUDPAddr {
-    pub fn new(ip: Option<IpAddr>, port: i64) -> Self {
-        Self { ip, port, zone: String::new() }
-    }
-
-    /// Go `net.IP.String()` of the address's IP.
-    pub fn ip_string(&self) -> String {
-        match &self.ip {
-            Some(ip) => veer_sys::goip::ip_string(ip),
-            None => "<nil>".to_string(),
-        }
-    }
-}
-
-impl From<SocketAddr> for PluginControlUDPAddr {
-    fn from(addr: SocketAddr) -> Self {
-        Self::new(Some(addr.ip()), addr.port() as i64)
-    }
-}
-
-/// Go `(*net.UDPAddr).String()`.
-pub fn go_udp_addr_string(addr: &PluginControlUDPAddr) -> String {
-    let mut ip = match &addr.ip {
-        Some(ip) => veer_sys::goip::ip_string(ip),
-        None => String::new(),
-    };
-    if !addr.zone.is_empty() {
-        ip = format!("{ip}%{}", addr.zone);
-    }
-    if ip.contains(':') {
-        format!("[{ip}]:{}", addr.port)
-    } else {
-        format!("{ip}:{}", addr.port)
-    }
-}
-
+pub use crate::plugin_control_l2::{
+    is_plugin_control_l2_timeout, PluginControlL2ExchangeManyRequest, PluginControlL2ExchangeRequest, PluginControlL2Frame,
+    PluginControlL2RecvManyRequest, PluginControlL2RecvRequest, PluginControlL2SendRequest, PluginControlL2Timeout, PluginControlL2Transport,
+    PLUGIN_CONTROL_L2_DEFAULT_TIMEOUT, PLUGIN_CONTROL_L2_MAX_PAYLOAD_BYTES, PLUGIN_CONTROL_L2_MAX_RECV_FRAMES, PLUGIN_CONTROL_L2_MAX_TIMEOUT,
+};
 pub use crate::plugin_control_net::{
     net_namespace_object_field, require_net_access, require_net_endpoint_access, require_plugin_network_namespace,
     validate_plugin_control_interface_name,
 };
 pub use crate::plugin_control_net_scope::normalize_plugin_control_request_namespace;
-
-/// Go `requireNamespaceAccess` (RIIR-NEEDS(3c-7), faithful).
-pub fn require_namespace_access(host: &PluginControlHost, namespace: &str, api: &str) -> HostResult<String> {
-    let namespace = crate::plugin_manifest::pending::normalize_plugin_control_namespace(namespace);
-    if !plugin_control_has_namespace_access(&host.plugin(), &namespace) {
-        throwf!("{api}: namespace_access for {namespace} is not declared");
-    }
-    Ok(namespace)
-}
+pub use crate::plugin_control_netns::require_namespace_access;
+pub use crate::plugin_control_udp::{
+    go_udp_addr_string, is_plugin_control_udp_timeout, PluginControlUDPAddr, PluginControlUDPDatagram, PluginControlUDPExchangeRequest,
+    PluginControlUDPRecvRequest, PluginControlUDPResult, PluginControlUDPSendRequest, PluginControlUDPTimeout, PluginControlUDPTransport,
+    PLUGIN_CONTROL_UDP_DEFAULT_TIMEOUT, PLUGIN_CONTROL_UDP_MAX_PAYLOAD_BYTES, PLUGIN_CONTROL_UDP_MAX_TIMEOUT,
+};
 
 // ======== host methods of other groups: their gates, then RIIR-NEEDS ========
 
@@ -1227,17 +1004,6 @@ fn managed_process_registry(host: &PluginControlHost, api: &str) -> HostResult<(
     Ok(())
 }
 
-/// Go `socketRegistryOrThrow` (plugin_control_socket_api.go): no socket
-/// registry until 3c-7.
-fn socket_registry_or_throw(host: &PluginControlHost, api: &str) -> HostResult<Value> {
-    throwf!("{api}: persistent socket registry is unavailable");
-}
-
-/// Go `networkProviderOrThrow` (plugin_control_netns.go, 3c-7's), on the
-/// net admin's provider (plugin_control_net.rs).
-fn network_provider_or_throw(host: &PluginControlHost, permission: &str, operation: &str) -> HostResult<()> {
-    crate::plugin_control_net::pending::network_provider_or_throw(host, permission, operation).map(|_| ())
-}
 
 macro_rules! stub_methods {
     ($($name:ident => |$host:ident, $call:ident| $body:expr;)*) => {
@@ -1269,29 +1035,6 @@ stub_methods! {
     process_binary_remove => |h, call| { managed_process_registry(h, "process.binaryRemove")?; needs("3c-11", "process.binaryRemove") };
     resource_transaction => |h, call| { h.require_permission("resource")?; needs("3c-8", "resources.transaction") };
     plugin_resource_transaction => |h, call| { h.require_permission("plugin.resource")?; needs("3c-8", "plugins.resources.transaction") };
-    socket_open => |h, call| { socket_registry_or_throw(h, "net.socket.open") };
-    socket_listen => |h, call| { socket_registry_or_throw(h, "net.socket.listen") };
-    socket_accept => |h, call| { socket_registry_or_throw(h, "net.socket.accept") };
-    socket_read => |h, call| { socket_registry_or_throw(h, "net.socket.read") };
-    socket_write => |h, call| { socket_registry_or_throw(h, "net.socket.write") };
-    socket_close => |h, call| { socket_registry_or_throw(h, "net.socket.close") };
-    socket_status => |h, call| { socket_registry_or_throw(h, "net.socket.status") };
-    socket_list => |h, call| { socket_registry_or_throw(h, "net.socket.list") };
-    socket_watch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watch") };
-    socket_unwatch => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.unwatch") };
-    socket_watch_list => |h, call| { h.require_permission("worker")?; socket_registry_or_throw(h, "net.socket.watchList") };
-    net_namespace_get => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.get")?; needs("3c-7", "net.namespace.get") };
-    net_namespace_list => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.list")?; needs("3c-7", "net.namespace.list") };
-    net_namespace_ensure => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.ensure")?; needs("3c-7", "net.namespace.ensure") };
-    net_namespace_delete => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.delete")?; needs("3c-7", "net.namespace.delete") };
-    net_namespace_release => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.release")?; needs("3c-7", "net.namespace.release") };
-    net_namespace_owned => |h, call| { network_provider_or_throw(h, "net.namespace", "net.namespace.owned")?; needs("3c-7", "net.namespace.owned") };
-    net_tuntap_ensure => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.ensure")?; needs("3c-7", "net.tuntap.ensure") };
-    net_tuntap_close => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.close")?; needs("3c-7", "net.tuntap.close") };
-    net_tuntap_read => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.read")?; needs("3c-7", "net.tuntap.read") };
-    net_tuntap_write => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.write")?; needs("3c-7", "net.tuntap.write") };
-    net_tuntap_list => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.list")?; needs("3c-7", "net.tuntap.list") };
-    net_tuntap_owned => |h, call| { network_provider_or_throw(h, "net.tuntap", "net.tuntap.owned")?; needs("3c-7", "net.tuntap.owned") };
 }
 
 #[allow(dead_code)]

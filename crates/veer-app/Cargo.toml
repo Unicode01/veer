@@ -106,6 +106,12 @@ rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe",
 # its control socket becomes the child's fd 3. The crate's pre_exec dup2 is
 # the only way without unsafe code in veer-app.
 command-fds = "0.3"
+# plugin_control_l2_linux.rs (3c-7): the link-layer address (sockaddr_ll)
+# of AF_PACKET sockets, which rustix has no type for: getifaddrs gives the
+# interface's address to bind to, recvfrom reports the ifindex and packet
+# type of a received frame. Safe wrappers only; already in the lock file
+# through command-fds ("net" adds memoffset).
+nix = { version = "0.31", default-features = false, features = ["net"] }
 
 [dev-dependencies]
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the

@@ -579,7 +579,7 @@ impl PluginControlVM {
         let Some(rt) = self.manager() else { return Err(err_plugin_runtime_target_not_loaded()) };
         let mut payload_bytes = event.payload.len();
         if let Some(socket) = &event.socket_event {
-            payload_bytes += socket.payload.len();
+            payload_bytes += socket.payload_len();
         }
         let reservation = rt.reserve_plugin_control_worker_queue(&self.plugin_id, payload_bytes as i64)?;
         let mut pending = self.pending.lock();

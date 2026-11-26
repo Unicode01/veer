@@ -68,26 +68,9 @@ pub use crate::plugin_control_client::normalize_plugin_control_dns_name;
 pub use crate::plugin_control::{normalize_plugin_control_namespace, plugin_control_has_permission, plugin_control_reserved_resource_id};
 pub use crate::plugin_control_runtime::{PLUGIN_CONTROL_KV_RESOURCE_ID, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
 
-// ---- plugin_control_netns.go (RIIR-NEEDS(3c-7), faithful) ----
+// ---- plugin_control_netns.go (3c-7) ----
 
-/// Go `validatePluginControlNamespaceName`.
-pub fn validate_plugin_control_namespace_name(value: &str, allow_host: bool) -> anyhow::Result<String> {
-    let value = normalize_plugin_control_namespace(value);
-    if value == "host" {
-        if allow_host {
-            return Ok(value);
-        }
-        return Err(anyhow::anyhow!("host is reserved for the initial network namespace"));
-    }
-    const INVALID: &str = "namespace must be 1 to 63 lowercase letters, digits, dots, underscores or hyphens";
-    if value.is_empty() || value.len() > 63 || value == "." || value == ".." || value.contains(['/', '\\', ' ', '\t', '\r', '\n', '*']) {
-        return Err(anyhow::anyhow!(INVALID));
-    }
-    if !value.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' || c == '-') {
-        return Err(anyhow::anyhow!(INVALID));
-    }
-    Ok(value)
-}
+pub use crate::plugin_control_netns::validate_plugin_control_namespace_name;
 
 // ---- plugin_control_runtime.go (3c-2) ----
 

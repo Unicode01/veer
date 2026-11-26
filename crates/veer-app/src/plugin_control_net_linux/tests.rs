@@ -500,7 +500,29 @@ fn mask_live(value: &mut serde_json::Value, keep_macs: &[String]) {
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| mask_live(item, keep_macs)),
+        serde_json::Value::Array(items) => {
+            // Multicast neighbours (ff02::16 once MLD reports go out,
+            // 224.0.0.22 for IGMPv3, in the admin's lists and in `ip neigh`)
+            // are the kernel's own, appearing when its timers fire: no step
+            // makes them.
+            fn multicast(text: &str) -> bool {
+                let text = text.split('/').next().unwrap_or_default();
+                if text.contains(':') {
+                    return text.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("ff"));
+                }
+                text.contains('.') && text.split('.').next().and_then(|octet| octet.parse::<u8>().ok()).is_some_and(|octet| (224..=239).contains(&octet))
+            }
+            items.retain(|item| {
+                let is_neighbour = item.get("lladdr").is_some() || item.get("mac").is_some();
+                let address = item.get("ip").or_else(|| item.get("dst")).and_then(|value| value.as_str());
+                !(is_neighbour && address.is_some_and(multicast))
+            });
+            // Carrier, like the operational state, follows asynchronously
+            // (a bridge loses it some time after its last port leaves): the
+            // link flag and the route flag it sets are not compared.
+            items.retain(|item| !matches!(item.as_str(), Some("NO-CARRIER" | "linkdown")));
+            items.iter_mut().for_each(|item| mask_live(item, keep_macs))
+        }
         serde_json::Value::String(text) => {
             let is_mac = text.len() == 17 && text.split(':').count() == 6 && text.split(':').all(|part| part.len() == 2 && u8::from_str_radix(part, 16).is_ok());
             if is_mac && !keep_macs.iter().any(|keep| keep.eq_ignore_ascii_case(text)) && text != "ff:ff:ff:ff:ff:ff" && text != "00:00:00:00:00:00" {
@@ -546,7 +568,10 @@ fn root_live_admin_sequence_matches_go() {
         let mut got: serde_json::Value = serde_json::from_str(got).unwrap();
         mask_live(&mut want, &keep_macs);
         mask_live(&mut got, &keep_macs);
-        if steps[index].get("unordered").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Kernel dumps compare as sets too: the kernel lists equal routes
+        // (the per-device ff00::/8 ones) in the order IPv6 came up on each
+        // device, which runs asynchronously.
+        if steps[index].get("unordered").and_then(|v| v.as_bool()).unwrap_or(false) || steps[index].get("op").and_then(|v| v.as_str()) == Some("dump") {
             // Entries sorted by a masked (random) address: compare as sets.
             for value in [&mut want, &mut got] {
                 if let Some(serde_json::Value::Array(items)) = value.get_mut("result") {

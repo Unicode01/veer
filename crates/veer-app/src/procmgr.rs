@@ -748,7 +748,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         abandon(ln);
         return Err(err.context("recover plugin resource migrations"));
     }
-    if let Err(err) = recover_pending_plugin_net_transactions(&db, new_plugin_control_net_admin()) {
+    if let Err(err) = crate::plugin_control_net_journal::recover_pending_plugin_net_transactions(Some(&db), Some(&new_plugin_control_net_admin())) {
         // Retain failed journals and fence only their slots. A broken plugin
         // or disappearing interface must not stop unrelated forwarding at
         // startup.
@@ -903,11 +903,6 @@ pub mod pending {
     /// RIIR-NEEDS(3c-8): plugin_resource_migration.go `recoverPendingPluginResourceMigrations`.
     pub fn recover_pending_plugin_resource_migrations(_db: &Db) -> Result<()> {
         todo!("RIIR-NEEDS(3c-8): recover_pending_plugin_resource_migrations")
-    }
-
-    /// RIIR-NEEDS(3c-7): plugin_control_net_journal.go `recoverPendingPluginNetTransactions`.
-    pub fn recover_pending_plugin_net_transactions(_db: &Db, _admin: std::sync::Arc<dyn PluginControlNetAdmin>) -> Result<()> {
-        todo!("RIIR-NEEDS(3c-7): recover_pending_plugin_net_transactions")
     }
 
     pub use crate::plugin_control_net::new_plugin_control_net_admin;

@@ -42,9 +42,8 @@ pub fn plugin_net_offload_feature_status() -> PluginHostFeatureStatus {
     }
 }
 
-/// Go `pluginControlNamedNetNSDir` (plugin_control_netns_linux.go,
-/// RIIR-NEEDS(3c-7), faithful).
-pub const PLUGIN_CONTROL_NAMED_NETNS_DIR: &str = "/run/netns";
+/// Go `pluginControlNamedNetNSDir` (plugin_control_netns_linux.go).
+pub use crate::plugin_control_netns_linux::PLUGIN_CONTROL_NAMED_NETNS_DIR;
 
 /// Go `pluginNetworkNamespaceFeatureStatus`.
 pub fn plugin_network_namespace_feature_status() -> PluginHostFeatureStatus {

@@ -528,14 +528,26 @@ fn root_budgeted_prune_walks_the_map_across_passes() {
     // scan fewer than the budget when keys collide.
     let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
     result.unwrap();
-    assert!((1..=4).contains(&metrics.scanned) && metrics.deleted == metrics.scanned, "{metrics:?}");
-    assert!(state.batch_supported && state.batch_cursor_open);
-    let mut left = 10 - metrics.deleted;
-    let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
-    result.unwrap();
-    assert!(state.batch_support_known && !state.batch_supported, "the reused cursor switched the bank to the walk");
-    assert_eq!(metrics.deleted, 4);
-    left -= 4;
+    let mut left;
+    if state.batch_supported {
+        assert!((1..=4).contains(&metrics.scanned) && metrics.deleted == metrics.scanned, "{metrics:?}");
+        assert!(state.batch_cursor_open);
+        left = 10 - metrics.deleted;
+        let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);
+        result.unwrap();
+        assert!(state.batch_support_known && !state.batch_supported, "the reused cursor switched the bank to the walk");
+        assert_eq!(metrics.deleted, 4);
+        left -= 4;
+    } else {
+        // A bucket bigger than what was left of the budget (keys that share
+        // one under the map's random hash seed) made the kernel answer
+        // ENOSPC within the first pass, which fell back to the walk there,
+        // as Go's does. What the batch deleted before that is not in the
+        // walk's metrics (nor in Go's), so count what is left.
+        assert!(state.batch_support_known && !state.batch_cursor_open);
+        assert_eq!(metrics.deleted, 4, "{metrics:?}");
+        left = count_kernel_flow_map_entries(&flows).unwrap();
+    }
     // The walk takes exactly the budget.
     while left > 0 {
         let (_, metrics, result) = prune_stale_kernel_flows_map(None, &flows, KernelNATBankMaps::default(), &mut state, 4, 0);

@@ -5,13 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+
 
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{GoMap, GoValue};
 
 use crate::config::go_trim_space;
-use crate::plugin_control_client::pending::{PLUGIN_CONTROL_SOCKET_DEFAULT_TIMEOUT, PLUGIN_CONTROL_SOCKET_MAX_TIMEOUT};
 use crate::plugin_control_client::{
     plugin_control_http_remote_port, plugin_control_http_response_object, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
     validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES,
@@ -34,22 +33,6 @@ fn field(obj: &hv::Object, name: &str) -> Value {
 }
 
 impl PluginControlHost {
-    /// Go `socketTimeoutObjectField` (plugin_control_socket_api.go,
-    /// RIIR-NEEDS(3c-7), faithful).
-    pub fn socket_timeout_object_field(&self, obj: &hv::Object, api: &str) -> HostResult<Duration> {
-        let mut timeout = PLUGIN_CONTROL_SOCKET_DEFAULT_TIMEOUT;
-        let raw = field(obj, "timeout_ms");
-        if !raw.is_undefined() && !raw.is_null() {
-            let milliseconds = raw.to_integer();
-            let max = PLUGIN_CONTROL_SOCKET_MAX_TIMEOUT.as_millis() as i64;
-            if milliseconds <= 0 || milliseconds > max {
-                throwf!("{api}: timeout_ms must be between 1 and {max}");
-            }
-            timeout = Duration::from_millis(milliseconds as u64);
-        }
-        self.bounded_transport_timeout(timeout, api)
-    }
-
     /// Go `networkBrokerOrThrow`.
     fn network_broker_or_throw(&self, api: &str) -> HostResult<Arc<dyn PluginControlNetworkBroker>> {
         let broker = self.runtime().and_then(|rt| rt.ext.network_broker.lock().clone());

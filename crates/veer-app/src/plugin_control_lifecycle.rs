@@ -748,22 +748,24 @@ pub fn preserved_plugin_control_runtime_state(reason: &str, err: Option<&anyhow:
     }
 }
 
+/// Go `pluginControlUpgradeSocketMetadata(rt.socketRegistry.List(plugin,
+/// key))`: the sockets of the old generation as the candidate's
+/// `onUpgradeRestore` sees them (none without a registry).
+pub fn plugin_control_upgrade_socket_metadata(rt: &PluginControlManager, plugin_id: &str, key: &str) -> Vec<GoValue> {
+    let Some(registry) = rt.ext.socket_registry.lock().clone() else { return Vec::new() };
+    registry.list(plugin_id, key).iter().map(crate::plugin_control_socket_api::plugin_control_socket_info_object).collect()
+}
+
+/// Go `rt.socketRegistry.TransferPluginGeneration(plugin, from, to)`.
+pub fn transfer_plugin_socket_generation(rt: &PluginControlManager, plugin: &LoadedPlugin, from: &str, to: &str) -> Result<()> {
+    let Some(registry) = rt.ext.socket_registry.lock().clone() else { return Ok(()) };
+    registry.transfer_plugin_generation(plugin, from, to).map(|_| ())
+}
+
 /// Items of other groups' Go files the upgrade hand-over calls.
 pub mod pending {
+    pub use super::{plugin_control_upgrade_socket_metadata, transfer_plugin_socket_generation};
     use super::*;
-
-    /// Go `pluginControlUpgradeSocketMetadata(rt.socketRegistry.List(plugin,
-    /// key))` (plugin_control_socket.go, RIIR-NEEDS(3c-7)): no socket
-    /// registry yet, so no sockets to hand over.
-    pub fn plugin_control_upgrade_socket_metadata(_rt: &PluginControlManager, _plugin_id: &str, _key: &str) -> Vec<GoValue> {
-        Vec::new()
-    }
-
-    /// Go `rt.socketRegistry.TransferPluginGeneration` (RIIR-NEEDS(3c-7)):
-    /// nothing to transfer without a registry.
-    pub fn transfer_plugin_socket_generation(_rt: &PluginControlManager, _plugin: &LoadedPlugin, _from: &str, _to: &str) -> Result<()> {
-        Ok(())
-    }
 
     /// Go `rt.currentPluginBlobStore().AbortGeneration` (plugin_blob_store.go,
     /// RIIR-NEEDS(3c-11)): no blob uploads without a store.

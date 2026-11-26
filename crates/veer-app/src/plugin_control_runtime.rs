@@ -548,7 +548,8 @@ impl PluginControlManager {
     /// Go `Reconcile`.
     pub fn reconcile_catalog(&self, catalog: &PluginCatalog) -> PluginRuntimeSnapshot {
         let _reconcile = self.reconcile_mu.lock();
-        if let Err(err) = pending::recover_pending_plugin_net_transactions(self.db.as_ref(), &self.ext) {
+        let net_admin = self.ext.net_admin.lock().clone();
+        if let Err(err) = crate::plugin_control_net_journal::recover_pending_plugin_net_transactions(self.db.as_ref(), net_admin.as_ref()) {
             log::printf!("plugin network recovery remains pending: {err:#}");
         }
 

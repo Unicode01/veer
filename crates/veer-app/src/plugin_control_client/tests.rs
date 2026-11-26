@@ -253,7 +253,7 @@ fn http_rejects_permission_scope_and_extra_arguments() {
 /// Go TestDefaultPluginControlNetworkBrokerRequiresEndpointPolicy.
 #[test]
 fn default_broker_requires_endpoint_policy() {
-    let broker = new_plugin_control_network_broker(Some(Arc::new(super::pending::HostPluginControlSocketTransport)));
+    let broker = new_plugin_control_network_broker(Some(super::pending::new_plugin_control_socket_transport()));
     let err = broker.http_request(PluginControlHTTPRequest { url: "https://example.test".into(), timeout: Duration::from_secs(1), ..Default::default() }).unwrap_err();
     assert!(format!("{err:#}").contains("endpoint policy is required"), "{err:#}");
     let err = broker

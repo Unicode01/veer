@@ -89,23 +89,28 @@ fn worker_local_methods_follow_the_host_implementations() {
     let db = crate::plugin_control_runtime::test_support::open_test_db();
     let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config::default()));
     let rt = crate::plugin_control_runtime::test_support::new_test_runtime(&db, &cfg);
-    // The host's own net admin lets the worker serve the link reads (on
-    // Linux; elsewhere the admin refuses everything and they stay here).
-    let mut link_reads = vec!["crypto.md5".to_string(), "crypto.randomBytes".to_string()];
-    if cfg!(target_os = "linux") {
-        link_reads.extend(["net.link.get".to_string(), "net.link.getOffloads".to_string(), "net.link.list".to_string()]);
-    }
-    assert_eq!(rt.native_worker_local_methods(), link_reads);
+    let names = |items: &[&str]| -> Vec<String> {
+        let mut out: Vec<String> = items.iter().map(|item| item.to_string()).collect();
+        out.sort();
+        out
+    };
+    let crypto = ["crypto.md5", "crypto.randomBytes"];
+    // The host's own net admin and its L2 and UDP transports let the worker
+    // serve the link reads, L2 and UDP (on Linux; elsewhere they refuse
+    // everything and the methods stay here).
+    let linux = cfg!(target_os = "linux");
+    let link_reads: &[&str] = if linux { &["net.link.get", "net.link.getOffloads", "net.link.list"] } else { &[] };
+    let l2: &[&str] = if linux { &["net.l2.exchange", "net.l2.exchangeMany", "net.l2.recv", "net.l2.recvMany", "net.l2.send"] } else { &[] };
+    let udp = ["net.udp.exchange", "net.udp.recv", "net.udp.send"];
+    let system_udp: &[&str] = if linux { &udp } else { &[] };
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], link_reads, l2, system_udp].concat()));
     // A recording admin (a test double) keeps them on the host.
     *rt.ext.net_admin.lock() = Some(Arc::new(crate::plugin_control_net::test_support::PluginControlNetAdminTest::default()));
-    assert_eq!(rt.native_worker_local_methods(), vec!["crypto.md5".to_string(), "crypto.randomBytes".to_string()]);
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, system_udp].concat()));
     *rt.ext.udp_transport.lock() = Some(Arc::new(Udp(false)));
-    assert_eq!(rt.native_worker_local_methods().len(), 2);
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2].concat()));
     *rt.ext.udp_transport.lock() = Some(Arc::new(Udp(true)));
-    assert_eq!(
-        rt.native_worker_local_methods(),
-        vec!["crypto.md5".to_string(), "crypto.randomBytes".to_string(), "net.udp.exchange".to_string(), "net.udp.recv".to_string(), "net.udp.send".to_string()]
-    );
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, &udp].concat()));
     rt.close_runtime().unwrap();
 }
 

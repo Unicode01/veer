@@ -11,9 +11,9 @@
 //! must match byte for byte. A "pure" case runs one request normalizer,
 //! lease key or name check.
 //!
-//! Cases whose Go path takes or restores a lease, or writes the
-//! transaction journal, reach this group's RIIR-NEEDS(3c-7)/(3c-8) stubs:
-//! they are counted and skipped until those groups land, and then compare
+//! Cases whose Go path takes or restores a lease reach the ownership
+//! layer's RIIR-NEEDS(3c-8) stubs (the transaction journal, 3c-7, is
+//! real): they are counted and skipped until 3c-8 lands, and then compare
 //! like the others.
 
 use std::collections::BTreeMap;
@@ -153,13 +153,19 @@ fn fixture_host(case: &Case) -> (Arc<crate::plugin_control_runtime::PluginContro
     (host, admin)
 }
 
-fn run_host(case: &Case, shared: &crate::plugin_control_runtime::test_support::TestDb) -> CaseResult {
+fn run_host(case: &Case, shared: &mut crate::plugin_control_runtime::test_support::TestDb) -> CaseResult {
     let (host, admin) = fixture_host(case);
-    // Go opens a database per case. No case here writes a row (the paths
-    // that would are the owners' stubs), so the cases without seed rows
-    // share one; a seeded case gets its own.
+    // Go opens a database per case. The cases without seed rows share one
+    // while it stays empty (a case stopped at an ownership stub can leave a
+    // journal behind: the next case gets a fresh one); a seeded case gets
+    // its own.
+    let dirty = veer_store::get_plugin_net_transactions(&shared.db).map(|rows| !rows.is_empty()).unwrap_or(true)
+        || veer_store::get_plugin_owned_resources(&shared.db, "").map(|rows| !rows.is_empty()).unwrap_or(true);
+    if dirty {
+        *shared = open_test_db();
+    }
     let own = (!case.seed.is_empty()).then(open_test_db);
-    let db = own.as_ref().unwrap_or(shared);
+    let db = own.as_ref().unwrap_or(&*shared);
     for seed in case.seed.iter() {
         veer_store::add_plugin_owned_resource(
             &db.db,
@@ -356,9 +362,9 @@ fn plugin_control_net_matches_go() {
     assert_eq!(cases.len(), expected.len(), "cases and results differ in length");
     let mut mismatches = Vec::new();
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();
-    let shared = open_test_db();
+    let mut shared = open_test_db();
     for (case, want) in cases.iter().zip(expected.iter()) {
-        let result = if case.kind == "pure" { run_pure(case) } else { run_host(case, &shared) };
+        let result = if case.kind == "pure" { run_pure(case) } else { run_host(case, &mut shared) };
         if let Some(at) = result.error.find("RIIR-NEEDS(") {
             let owner = result.error[at..].split(')').next().unwrap_or_default().to_string() + ")";
             *pending.entry(owner).or_default() += 1;

@@ -1,6 +1,7 @@
 //! Ports of plugin_control_mountns_linux_test.go. The service lifecycle
 //! case (TestPluginHostMountNamespaceServiceLifecycle) drives 3c-7's
-//! namespace provider inside a deployment unit and stays with 3c-7.
+//! namespace provider inside a deployment unit; it is in
+//! plugin_control_netns_linux/tests.rs.
 
 use super::*;
 

@@ -3,12 +3,11 @@
 //!
 //! The Linux tests run the real worker and the echo example plugin; like
 //! Go's they skip unless VEER_PLUGIN_WORKER and VEER_TEST_NATIVE_ECHO name
-//! them (scripts/build-native-plugins.sh builds both). Left for other
-//! groups: the L2 and UDP part of TestNativePluginLocalCallsMatchHost (the
-//! worker serves them only while the host has the real transports, 3c-7;
-//! the crypto and link parts run here),
-//! TestNativePluginLocalL2FramesMatchHost and
-//! TestNativePluginLocalUDPMatchesHost (3c-7).
+//! them (scripts/build-native-plugins.sh builds both). The worker serves
+//! the L2 and UDP calls while the host has its real transports (3c-7's):
+//! their parts of TestNativePluginLocalCallsMatchHost compare the worker's
+//! answers with the host's; TestNativePluginLocalL2FramesMatchHost needs
+//! root (the test box's namespace wrapper).
 
 use std::sync::Arc;
 
@@ -405,6 +404,155 @@ mod linux {
         for method in ["net.link.get", "net.link.list", "net.link.getOffloads"] {
             assert_eq!(h.rt.native_host_call_count("native_echo", method), 0, "{method} reached the host; the worker should serve it");
         }
+    }
+
+    /// The L2 and UDP part of Go TestNativePluginLocalCallsMatchHost: with
+    /// the host's own transports the worker serves net.l2.* and net.udp.*
+    /// itself, with the host's argument checks, error texts and results.
+    #[test]
+    fn native_plugin_local_l2_udp_calls_match_host() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let host = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        for (method, args) in [
+            ("net.l2.send", r#"[{}]"#),
+            ("net.l2.send", r#"["text"]"#),
+            ("net.l2.send", r#"[{"interface": "veer-nosuch0", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff"}]"#),
+            ("net.l2.send", r#"[{"interface": "lo", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff"}]"#),
+            ("net.l2.send", r#"[{"interface": "lo", "ethertype": 0, "dst_mac": "ff:ff:ff:ff:ff:ff"}]"#),
+            ("net.l2.send", r#"[{"interface": "lo", "ethertype": "0x88b5", "dst_mac": "zz"}]"#),
+            ("net.l2.send", r#"[{"interface": "lo", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff", "payload": "abc"}]"#),
+            ("net.l2.recv", r#"[{"interface": "lo", "ethertype": "0x88b5", "timeout_ms": 20}]"#),
+            ("net.l2.recv", r#"[{"interface": "lo", "ethertype": "0x88b5", "timeout_ms": 0}]"#),
+            ("net.l2.recv", r#"[{"interface": "lo", "ethertype": "0x8863", "pppoe_code": 300}]"#),
+            ("net.l2.recvMany", r#"[{"interface": "lo", "ethertype": "0x88b5", "timeout_ms": 20}]"#),
+            ("net.l2.recvMany", r#"[{"interface": "lo", "ethertype": "0x88b5", "max_frames": 65}]"#),
+            ("net.l2.exchange", r#"[{"interface": "lo", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff", "src_mac": "02:00:00:00:00:01", "recv_ethertype": "x"}]"#),
+            ("net.l2.exchangeMany", r#"[{"interface": "veer-nosuch0", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff"}]"#),
+            ("net.udp.send", r#"[{"interface": "lo", "remote_port": 9}]"#),
+            ("net.udp.send", r#"[{"interface": "lo", "remote_ip": "10.0.0.1", "remote_port": 9}]"#),
+            ("net.udp.send", r#"[{"interface": "eth9", "remote_ip": "127.0.0.1", "remote_port": 9}]"#),
+            ("net.udp.send", r#"[{"interface": "lo", "remote_ip": "127.0.0.1", "remote_port": 70000}]"#),
+            ("net.udp.send", r#"[{"interface": "lo", "remote_ip": "127.0.0.1", "remote_port": 9, "timeout_ms": 0}]"#),
+            ("net.udp.recv", r#"[{"interface": "lo"}]"#),
+            ("net.udp.recv", r#"[{"interface": "lo", "local_port": 40391, "timeout_ms": 20}]"#),
+            ("net.udp.recv", r#"[{"interface": "lo", "local_port": 40391, "max_bytes": 0}]"#),
+            ("net.udp.exchange", r#"[{"interface": "lo", "remote_ip": "127.0.0.1", "remote_port": 9, "timeout_ms": 20}]"#),
+        ] {
+            let payload = format!(r#"{{"method": "{method}", "args": {args}}}"#);
+            let worker = h.query("host_call", &payload).unwrap_or_else(|err| panic!("{method}{args} through the worker: {err:#}"));
+            let arguments: Vec<GoValue> = json::from_slice(args.as_bytes()).unwrap();
+            let want = match host.call_plugin_host_method(method, arguments) {
+                Ok((value, _)) => json::marshal(&GoValue::Object([("value".to_string(), value)].into_iter().collect())).unwrap(),
+                Err(err) => json::marshal(&GoValue::Object(
+                    [("error".to_string(), GoValue::String(crate::plugin_host_runtime::bounded_plugin_host_error(&format!("{err:#}"))))].into_iter().collect(),
+                ))
+                .unwrap(),
+            };
+            let got: serde_json::Value = serde_json::from_str(&worker).unwrap();
+            let expected: serde_json::Value = serde_json::from_slice(&want).unwrap();
+            assert_eq!(got, expected, "{method}{args}:\n worker {worker}\n host   {}", String::from_utf8_lossy(&want));
+        }
+        for method in ["net.l2.send", "net.l2.recv", "net.l2.recvMany", "net.l2.exchange", "net.l2.exchangeMany", "net.udp.send", "net.udp.recv", "net.udp.exchange"] {
+            assert_eq!(h.rt.native_host_call_count("native_echo", method), 0, "{method} reached the host; the worker should serve it");
+        }
+    }
+
+    /// Go TestNativePluginLocalL2FramesMatchHost: frames over a veth pair;
+    /// the worker's net.l2.recv reports a frame exactly as the host's does,
+    /// and the host receives what the worker's net.l2.send puts on the
+    /// wire.
+    #[test]
+    #[ignore = "root: a veth pair and raw frames (run in the test box's namespace wrapper)"]
+    fn root_native_plugin_local_l2_frames_match_host() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let host = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        let (a, b) = (format!("veerl2a{}", std::process::id() % 1000), format!("veerl2b{}", std::process::id() % 1000));
+        let ip = |args: &[&str]| {
+            let out = std::process::Command::new("ip").args(args).output().unwrap();
+            assert!(out.status.success(), "ip {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let _ = std::process::Command::new("ip").args(["link", "del", &a]).output();
+        ip(&["link", "add", &a, "type", "veth", "peer", "name", &b]);
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("ip").args(["link", "del", &self.0]).output();
+            }
+        }
+        let _cleanup = Cleanup(a.clone());
+        for name in [&a, &b] {
+            ip(&["link", "set", name, "up"]);
+        }
+        let transport = crate::plugin_control_l2::new_plugin_control_l2_transport();
+        let send_later = |payload: u8| {
+            let transport = transport.clone();
+            let a = a.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = transport.send(&crate::plugin_control_l2::PluginControlL2SendRequest {
+                    interface: a,
+                    ether_type: 0x88b5,
+                    dst_mac: [0xff; 6],
+                    payload: vec![payload, 2, 3],
+                    ..Default::default()
+                });
+            })
+        };
+        let recv_request = format!(r#"{{"interface": "{b}", "ethertype": "0x88b5", "timeout_ms": 2000}}"#);
+        let sender = send_later(1);
+        let worker = h.query("host_call", &format!(r#"{{"method": "net.l2.recv", "args": [{recv_request}]}}"#)).unwrap();
+        sender.join().unwrap();
+        let sender = send_later(1);
+        let arguments: Vec<GoValue> = json::from_slice(format!("[{recv_request}]").as_bytes()).unwrap();
+        let (value, _) = host.call_plugin_host_method("net.l2.recv", arguments).unwrap();
+        sender.join().unwrap();
+        let host_json = String::from_utf8(json::marshal(&GoValue::Object([("value".to_string(), value)].into_iter().collect())).unwrap()).unwrap();
+        assert!(worker == host_json && worker.contains(r#""payload_hex":"010203""#), "net.l2.recv:\n worker {worker}\n host   {host_json}");
+
+        let receiver = {
+            let transport = transport.clone();
+            let a = a.clone();
+            std::thread::spawn(move || {
+                transport.recv(&crate::plugin_control_l2::PluginControlL2RecvRequest { interface: a, ether_type: 0x88b5, timeout: Duration::from_secs(2), max_bytes: 2048, ..Default::default() })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        h.query("host_call", &format!(r#"{{"method": "net.l2.send", "args": [{{"interface": "{b}", "ethertype": "0x88b5", "dst_mac": "ff:ff:ff:ff:ff:ff", "payload": "0a0b"}}]}}"#)).unwrap();
+        let frame = receiver.join().unwrap().expect("the host did not receive the worker's frame");
+        assert_eq!(frame.payload, [0x0a, 0x0b]);
+    }
+
+    /// Go TestNativePluginLocalUDPMatchesHost: one datagram on the loopback
+    /// through the worker and one through the host read the same.
+    #[test]
+    fn native_plugin_local_udp_matches_host() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let host = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        let sender = std::net::UdpSocket::bind("127.0.0.1:40392").unwrap();
+        let send_later = || {
+            let sender = sender.try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = sender.send_to(&[1, 2, 3], "127.0.0.1:40393");
+            })
+        };
+        let request = r#"{"interface": "lo", "local_ip": "127.0.0.1", "local_port": 40393, "timeout_ms": 2000}"#;
+        let later = send_later();
+        let worker = h.query("host_call", &format!(r#"{{"method": "net.udp.recv", "args": [{request}]}}"#)).unwrap();
+        later.join().unwrap();
+        let later = send_later();
+        let arguments: Vec<GoValue> = json::from_slice(format!("[{request}]").as_bytes()).unwrap();
+        let (value, _) = host.call_plugin_host_method("net.udp.recv", arguments).unwrap();
+        later.join().unwrap();
+        let host_json = String::from_utf8(json::marshal(&GoValue::Object([("value".to_string(), value)].into_iter().collect())).unwrap()).unwrap();
+        assert!(worker == host_json && worker.contains(r#""remote_addr":"127.0.0.1:40392""#), "net.udp.recv:\n worker {worker}\n host   {host_json}");
+        // A send reports the same shape, apart from the kernel's source port.
+        let worker = h.query("host_call", r#"{"method": "net.udp.send", "args": [{"interface": "lo", "remote_ip": "127.0.0.1", "remote_port": 40392, "payload": "0a"}]}"#).unwrap();
+        assert!(worker.contains(r#""bytes":1"#) && worker.contains(r#""remote_addr":"127.0.0.1:40392""#) && worker.contains(r#""local_ip":"0.0.0.0""#), "net.udp.send through the worker = {worker}");
+        sender.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = sender.recv_from(&mut buf).expect("the worker's datagram did not arrive");
+        assert!(n == 1 && buf[0] == 0x0a);
     }
 
     /// Go TestNativePluginQueryAndHostCalls.

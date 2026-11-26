@@ -114,7 +114,7 @@ impl NetTransactionRun<'_> {
     fn fail(&self, err: anyhow::Error) -> hv::Exception {
         let db = self.host.db();
         let admin = self.host.net_admin();
-        let rollback = rollback_pending_plugin_net_transaction_locked(db.as_ref(), admin.as_deref(), &self.record).err();
+        let rollback = rollback_pending_plugin_net_transaction_locked(db.as_ref(), admin.as_ref(), &self.record).err();
         plugin_net_mutation_error(self.api, &err, rollback.as_ref())
     }
 

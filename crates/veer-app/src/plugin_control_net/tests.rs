@@ -3,10 +3,10 @@
 //! plugin_runtime_test.go (JS test plugins through the test engine, the
 //! recording admin of test_support).
 //!
-//! The cases that create links, take leases or write the transaction
-//! journal are ported whole and ignored until the ownership layer (3c-8,
-//! plugin_resource_ownership.go) and the journal (3c-7,
-//! plugin_control_net_journal.go) land: their claims are stubs here.
+//! The cases that create links or take leases are ported whole and
+//! ignored until the ownership layer (3c-8, plugin_resource_ownership.go)
+//! lands: its claims are stubs here (the transaction journal,
+//! plugin_control_net_journal.go, is real).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -217,7 +217,7 @@ fn veer_link_create() -> String {
 
 /// Go TestPluginGojaControlNetAdminAPIUsesHostController.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8, 3c-7): link ownership claims (plugin_resource_ownership.go) and the route/rule/neighbour journal (plugin_control_net_journal.go)"]
+#[ignore = "RIIR-NEEDS(3c-8): link ownership claims and the route/rule/neighbour leases (plugin_resource_ownership.go)"]
 fn net_admin_api_uses_host_controller() {
     let net_access = r#", "net_access": [{
       "interfaces": ["br*"],
@@ -688,7 +688,7 @@ fn assert_no_plugin_net_transactions(db: &veer_store::Db) {
 
 /// Go TestPluginControlNetTransactionsApplyAllGroups.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-7, 3c-8): the transaction journal and the route/rule/neighbour leases"]
+#[ignore = "RIIR-NEEDS(3c-8): the route/rule/neighbour leases the transactions claim"]
 fn transactions_apply_all_groups() {
     let run = lease_plugin(
         "net_batch",
@@ -720,7 +720,7 @@ exports.onAction = function () {
 
 /// Go TestPluginControlNetTransactionReleasesRestoredAbsentLease.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-7, 3c-8): the transaction journal and the route leases"]
+#[ignore = "RIIR-NEEDS(3c-8): the route leases the transaction claims"]
 fn transaction_releases_restored_absent_lease() {
     let run = lease_plugin(
         "net_batch_release",
@@ -738,7 +738,7 @@ exports.onAction = function () {
 
 /// Go TestPluginControlNetTransactionsRollbackOnMutationFailure.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-7, 3c-8): the transaction journal rollback and the leases"]
+#[ignore = "RIIR-NEEDS(3c-8): the leases a rolled-back transaction claimed"]
 fn transactions_rollback_on_mutation_failure() {
     let route = |dst: &str| PluginControlNetRouteRequest { dst: dst.into(), dev: "host0".into(), table: 100, ..Default::default() };
     let rule = |priority: i64| PluginControlNetRuleRequest { family: "ipv4".into(), priority, table: 100, iif: "host0".into(), ..Default::default() };
@@ -911,7 +911,7 @@ fn multipath_route_checks_every_interface_permission() {
 
 /// Go TestPluginControlMultipathRouteIsLeasedAndRestored.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-7, 3c-8): the route lease and its restore on deactivation"]
+#[ignore = "RIIR-NEEDS(3c-8): the route lease and its restore on deactivation"]
 fn multipath_route_is_leased_and_restored() {
     let request = PluginControlNetRouteRequest {
         dst: "198.51.100.0/24".into(),
