@@ -308,6 +308,9 @@ fn map_section(kind: EbpfSectionKind) -> MapSection {
 impl CollectionSpec {
     /// ebpf.LoadCollectionSpecFromReader.
     pub fn from_bytes(data: &[u8]) -> Result<CollectionSpec> {
+        if !elf::is_aligned(data) {
+            return CollectionSpec::from_bytes(elf::AlignedCopy::new(data).as_slice());
+        }
         let info: ElfInfo = elf::read(data)?;
         let mut obj = Object::parse(data).map_err(|e| err!("parse eBPF object: {e}"))?;
         let raw_btf = btf_section(data)?;
@@ -656,6 +659,22 @@ mod tests {
 
     fn counts(spec: &CollectionSpec) -> (usize, usize) {
         (spec.programs.len(), spec.maps.len())
+    }
+
+    // Objects at any address parse (include_bytes! data has no alignment);
+    // the ELF parsers themselves need 8-byte aligned headers.
+    #[test]
+    fn unaligned_objects_parse() {
+        let copy = elf::AlignedCopy::new(b"abc");
+        assert!(elf::is_aligned(copy.as_slice()) && copy.as_slice() == b"abc");
+        let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
+        let mut buf = vec![0u8; data.len() + 8];
+        let off = (0..8).find(|o| (buf.as_ptr() as usize + o) % 8 == 3).unwrap();
+        buf[off..off + data.len()].copy_from_slice(&data);
+        let unaligned = &buf[off..off + data.len()];
+        assert!(!elf::is_aligned(unaligned));
+        assert!(elf::read(unaligned).is_err(), "the parser accepts unaligned headers now; AlignedCopy may be unnecessary");
+        assert_eq!(counts(&CollectionSpec::from_bytes(unaligned).unwrap()), counts(&CollectionSpec::from_bytes(&data).unwrap()));
     }
 
     #[test]

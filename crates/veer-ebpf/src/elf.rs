@@ -212,6 +212,35 @@ fn read_u32(data: &[u8], at: usize) -> Result<u32> {
 }
 
 /// Reads sections and symbols.
+/// A copy of an object that starts on an 8-byte boundary. The ELF parsers
+/// (object, and aya-obj through it) cast the 64-bit headers in place and
+/// refuse data that is not 8-byte aligned ("Invalid ELF header size or
+/// alignment"); `include_bytes!` data and byte vectors do not promise that.
+pub(crate) struct AlignedCopy {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl AlignedCopy {
+    pub(crate) fn new(data: &[u8]) -> AlignedCopy {
+        // The capacity covers the padding, so the buffer never moves.
+        let mut buf = Vec::with_capacity(data.len() + 7);
+        let start = (8 - buf.as_ptr() as usize % 8) % 8;
+        buf.resize(start, 0);
+        buf.extend_from_slice(data);
+        AlignedCopy { buf, start }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+
+/// Whether `data` can go to the ELF parsers as it is.
+pub(crate) fn is_aligned(data: &[u8]) -> bool {
+    data.as_ptr() as usize % 8 == 0
+}
+
 pub fn read(data: &[u8]) -> Result<ElfInfo> {
     let file = ElfFile64::<Endianness>::parse(data).map_err(|e| err!("parse ELF: {e}"))?;
     if file.endian() != Endianness::Little {

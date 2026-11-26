@@ -200,6 +200,55 @@ fn kfuncs_optional_kernel_module_actual_api() {
     assert!(optional_kernel_module_wan_feature_status().available);
 }
 
+// End to end on a host with the running kernel's headers (not in Go, whose
+// build tests use fakes): `veer kfuncs build` compiles the embedded source
+// into <dir(exe)>/kernel/<release>/, the daemon's start path loads that
+// file, the module API answers, `kfuncs status` sees the installed file
+// loaded, and releasing the last lease unloads it.
+#[test]
+#[ignore = "needs root"]
+fn root_kfuncs_build_load_and_probe() {
+    if std::env::var("VEER_RUN_KFUNCS_TESTS").as_deref() != Ok("1") {
+        eprintln!("set VEER_RUN_KFUNCS_TESTS=1 on a host with the running kernel's headers");
+        return;
+    }
+    assert!(std::fs::metadata("/sys/module/veer_kfuncs").is_err(), "a veer_kfuncs module is already loaded");
+    let cli = |items: &[&str]| -> String {
+        let args: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (handled, result) = crate::kernel_module_cli::run_kernel_helper_cli(&args, &mut out, &mut err);
+        assert!(handled);
+        let (out, err) = (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned());
+        result.unwrap_or_else(|e| panic!("{items:?}: {e:#}\nstdout:\n{out}\nstderr:\n{err}"));
+        out
+    };
+    cli(&["kfuncs", "build", "--force"]);
+    let (_, install) = crate::kernel_module_install::current_kernel_helper_install().unwrap();
+    assert!(install.module_installed, "{install:?}");
+
+    // Releases the lease on a failed assertion too, so the module does not
+    // stay loaded.
+    struct Lease(KernelModuleRelease);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let (release, result) = start_optional_kernel_module();
+    let lease = Lease(release);
+    result.unwrap();
+    let identity = real_kernel_module_identity().unwrap();
+    assert!(identity.instance != 0 && identity.boot.ends_with('\n'), "{identity:?}");
+    for status in [optional_kernel_module_feature_status(), optional_kernel_module_ingress_feature_status(), optional_kernel_module_wan_feature_status()] {
+        assert!(status.available, "{status:?}");
+    }
+    let status: String = cli(&["kfuncs", "status", "--json"]).chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(status.contains(r#""loaded":true"#) && status.contains(r#""loaded_matches_installed":true"#), "{status}");
+
+    drop(lease);
+    assert!(std::fs::metadata("/sys/module/veer_kfuncs").is_err(), "the last lease did not unload the module");
+}
+
 // TestOptionalKernelModuleEmbeddedSourceExtracts.
 #[test]
 fn optional_kernel_module_embedded_source_extracts() {
