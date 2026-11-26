@@ -60,14 +60,8 @@ pub fn combined_output(name: &str, args: &[String]) -> CommandResult {
     }
 }
 
-/// The text Go prints for an OS error: Go's errno table on Unix.
-pub fn io_text(err: &std::io::Error) -> String {
-    #[cfg(unix)]
-    if let Some(code) = err.raw_os_error() {
-        return crate::errno::errno_text(code);
-    }
-    err.to_string()
-}
+/// The text Go prints for an OS error (Go's errno table on Linux).
+pub use veer_gocompat::os::io_text;
 
 /// Go `(*os.ProcessState).String()` of a failed command, the text of its
 /// `*exec.ExitError`: "exit status N", or "signal: NAME" with

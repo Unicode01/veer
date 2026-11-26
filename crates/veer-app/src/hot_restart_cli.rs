@@ -215,8 +215,6 @@ pub mod pending {
     use anyhow::Result;
     use veer_gocompat::flag::ParseError;
 
-    use crate::plugin_paths::path_clean;
-
     /// RIIR-NEEDS(coordinator): cli_main.go `cliFlagError` (faithful): -h
     /// and --help are success, the FlagSet already printed the usage.
     pub fn cli_flag_error(err: anyhow::Error) -> Result<()> {
@@ -226,24 +224,7 @@ pub mod pending {
         Err(err)
     }
 
-    /// RIIR-NEEDS(3b-6): kernel_module_cli.go `kernelHelperCLIInstallDir`
-    /// (faithful, Unix paths): the executable and the install directory,
-    /// the executable's directory unless given (made absolute).
-    pub fn kernel_helper_cli_install_dir(value: &str) -> Result<(String, String)> {
-        let executable = std::env::current_exe()?.to_string_lossy().into_owned();
-        if value.is_empty() {
-            let dir = match executable.rfind('/') {
-                Some(i) => path_clean(&executable[..i + 1]),
-                None => ".".to_string(),
-            };
-            return Ok((executable, dir));
-        }
-        if value.starts_with('/') {
-            return Ok((executable, path_clean(value)));
-        }
-        let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-        Ok((executable, path_clean(&format!("{cwd}/{value}"))))
-    }
+    pub use crate::kernel_module_cli::kernel_helper_cli_install_dir;
 }
 
 #[cfg(test)]

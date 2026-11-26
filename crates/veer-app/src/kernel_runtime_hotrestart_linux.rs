@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::os::fd::RawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
@@ -32,9 +32,9 @@ use veer_ebpf::netlink as tcnl;
 use veer_ebpf::{CollectionSpec, Map, MapDescriptor, MapSpec};
 use veer_gocompat::json::{self, GoSlice};
 use veer_gocompat::log;
+use veer_gocompat::os::PathError;
 
 use crate::config::go_trim_space;
-use crate::goerr::path_error;
 use crate::kernel_capacity::KernelMapCapacities;
 use crate::kernel_dualstack_maps_linux::{KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V6};
 use crate::kernel_load_settings_linux::kernel_load_settings_tag;
@@ -625,38 +625,20 @@ pub fn clear_kernel_runtime_metadata(engine: &str) {
 
 // ---- metadata files ----
 
-/// Go's `*os.PathError` of a metadata file operation, kept typed so
-/// callers can test `os.IsNotExist`.
-// RIIR-NEEDS: Go os.PathError belongs in veer-gocompat (see goerr.rs).
-#[derive(Debug)]
-pub struct KernelMetadataFileError {
-    pub op: &'static str,
-    pub path: String,
-    pub err: std::io::Error,
-}
-
-impl std::fmt::Display for KernelMetadataFileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&path_error(self.op, &self.path, &self.err))
-    }
-}
-
-impl std::error::Error for KernelMetadataFileError {}
-
 /// Go `os.IsNotExist(err)` of a metadata read.
 pub fn kernel_metadata_not_exist(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|e| e.downcast_ref::<KernelMetadataFileError>())
-        .any(|e| e.err.kind() == std::io::ErrorKind::NotFound)
+    err.chain().filter_map(|e| e.downcast_ref::<PathError>()).any(PathError::is_not_exist)
 }
 
-fn file_error(op: &'static str, path: &Path, err: std::io::Error) -> anyhow::Error {
-    anyhow::Error::new(KernelMetadataFileError { op, path: path.to_string_lossy().into_owned(), err })
+/// Go's `*os.PathError` of a metadata file operation, kept typed so
+/// callers can test `os.IsNotExist`.
+fn file_error(op: &str, path: &Path, err: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(PathError::new(op, &path.to_string_lossy(), err))
 }
 
 /// Go `os.MkdirAll(dir, 0o755)`.
 fn mkdir_all(dir: &Path) -> Result<()> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir).map_err(|err| file_error("mkdir", dir, err))
+    veer_gocompat::os::mkdir_all(&dir.to_string_lossy(), 0o755).map_err(anyhow::Error::new)
 }
 
 /// Go `os.WriteFile(path, data, 0o644)`.

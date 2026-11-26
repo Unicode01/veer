@@ -19,10 +19,7 @@ pub type IpcListener = std::os::unix::net::UnixListener;
 #[cfg(not(unix))]
 pub enum IpcListener {}
 
-/// Go `PathError` text: "<op> <path>: <errno text>".
-fn path_error(op: &str, path: &str, err: &std::io::Error) -> String {
-    format!("{op} {path}: {}", crate::cmdexec::io_text(err))
-}
+use veer_gocompat::os::path_error;
 
 fn quote(s: &str) -> String {
     veer_gocompat::fmt::quote(s)

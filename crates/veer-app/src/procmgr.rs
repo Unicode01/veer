@@ -834,11 +834,10 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 /// `todo!()` stubs. Each names the group that owns it (`RIIR-NEEDS`); the
 /// coordinator moves the real ones in at merge and deletes these.
 pub mod pending {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
 
     use anyhow::Result;
-    use veer_gocompat::time::GoTime;
     use veer_store::Db;
 
     use super::ProcessManager;
@@ -846,14 +845,7 @@ pub mod pending {
 
     // ---- placeholder types ----
 
-    /// RIIR-NEEDS(3b-6): dataplane.go `ruleDataplanePlan` (PreferredEngine,
-    /// EffectiveEngine, KernelEligible, KernelReason, FallbackReason,
-    /// TransientFallback, AddrRefresh).
-    #[derive(Debug, Clone, Default)]
-    pub struct RuleDataplanePlan {}
-
-    /// Go `rangeDataplanePlan = ruleDataplanePlan`.
-    pub type RangeDataplanePlan = RuleDataplanePlan;
+    pub use crate::dataplane::{RangeDataplanePlan, RuleDataplanePlan};
 
     /// RIIR-NEEDS(3b-8): userspace_hotrestart.go `userspaceWorkerHandoffKey`
     /// (faithful). The generated `UserspaceWorkerHandoffRecord` lacks Go's
@@ -902,41 +894,8 @@ pub mod pending {
         empty_kernel_rule_stats_snapshot, new_kernel_rule_runtime, KernelRuleRuntime, KernelRuleStatsSnapshot,
     };
 
-    /// RIIR-NEEDS(3b-6): procmgr_kernel_netlink.go
-    /// `kernelNetlinkRecoveryTrigger` (faithful fields; its methods are 3b-6's).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelNetlinkRecoveryTrigger {
-        pub interface_names: BTreeSet<String>,
-        pub link_indexes: BTreeSet<i64>,
-        pub link_neighbor_interfaces: BTreeSet<String>,
-        pub link_neighbor_indexes: BTreeSet<i64>,
-        pub link_fdb_interfaces: BTreeSet<String>,
-        pub link_fdb_indexes: BTreeSet<i64>,
-        pub addr_families: BTreeSet<String>,
-        pub backend_ips: BTreeSet<String>,
-        pub backend_macs: BTreeSet<String>,
-        pub sources: BTreeSet<String>,
-    }
-
-    /// RIIR-NEEDS(3b-6): procmgr_kernel_netlink.go `kernelNetlinkLinkSnapshot`
-    /// (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelNetlinkLinkSnapshot {
-        pub name: String,
-        pub link_type: String,
-        pub master_index: i64,
-        pub admin_up: bool,
-        pub lower_up: bool,
-        pub oper_state: String,
-    }
-
-    /// RIIR-NEEDS(3b-6): procmgr_kernel_retry_partial.go
-    /// `kernelNetlinkOwnerRetryCooldownState` (faithful).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelNetlinkOwnerRetryCooldownState {
-        pub until: GoTime,
-        pub source: String,
-    }
+    pub use crate::procmgr_kernel_netlink::{KernelNetlinkLinkSnapshot, KernelNetlinkRecoveryTrigger};
+    pub use crate::procmgr_kernel_retry_partial::KernelNetlinkOwnerRetryCooldownState;
 
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureSnapshot;
 
@@ -1114,10 +1073,6 @@ pub mod pending {
             todo!("RIIR-NEEDS(3c-13): plugin_repository_refresh_loop")
         }
 
-        /// RIIR-NEEDS(3b-6): procmgr_kernel_netlink_linux.go `startKernelNetlinkMonitor`.
-        pub fn start_kernel_netlink_monitor(self: &Arc<Self>) {
-            todo!("RIIR-NEEDS(3b-6): start_kernel_netlink_monitor")
-        }
     }
 }
 

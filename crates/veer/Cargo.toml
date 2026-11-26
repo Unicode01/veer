@@ -12,3 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 veer-app = { path = "../veer-app" }
+
+[features]
+veer_kfuncs = ["veer-app/veer_kfuncs"]

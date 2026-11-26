@@ -5,8 +5,6 @@
 //! - `log.SetOutput`: `set_log_output` redirects this crate's log lines
 //!   (tests capture the migration log with it);
 //! - `strconv.ParseInt/ParseUint` error kinds (`parse_int`, `parse_uint`);
-//! - `syscall.Errno.Error()` / `*fs.PathError` text (`errno_text`,
-//!   `path_error`);
 //! - `strings.ToLower` (`to_lower`).
 
 use std::io::Write;
@@ -109,64 +107,8 @@ pub(crate) fn to_lower(s: &str) -> String {
         .collect()
 }
 
-/// Go `syscall.Errno.Error()` text for the errno of `err` (Linux table);
-/// other platforms fall back to the OS text.
-pub(crate) fn errno_text(err: &std::io::Error) -> String {
-    #[cfg(target_os = "linux")]
-    if let Some(code) = err.raw_os_error() {
-        let text = match code {
-            1 => "operation not permitted",
-            2 => "no such file or directory",
-            4 => "interrupted system call",
-            5 => "input/output error",
-            6 => "no such device or address",
-            9 => "bad file descriptor",
-            11 => "resource temporarily unavailable",
-            12 => "cannot allocate memory",
-            13 => "permission denied",
-            14 => "bad address",
-            16 => "device or resource busy",
-            17 => "file exists",
-            18 => "invalid cross-device link",
-            19 => "no such device",
-            20 => "not a directory",
-            21 => "is a directory",
-            22 => "invalid argument",
-            23 => "too many open files in system",
-            24 => "too many open files",
-            26 => "text file busy",
-            27 => "file too large",
-            28 => "no space left on device",
-            30 => "read-only file system",
-            31 => "too many links",
-            36 => "file name too long",
-            40 => "too many levels of symbolic links",
-            75 => "value too large for defined data type",
-            95 => "operation not supported",
-            116 => "stale NFS file handle",
-            122 => "disk quota exceeded",
-            _ => return format!("errno {code}"),
-        };
-        return text.to_string();
-    }
-    let text = err.to_string();
-    match text.find(" (os error") {
-        Some(at) => {
-            let mut s = text[..at].to_string();
-            if let Some(first) = s.get(..1) {
-                let lower = first.to_lowercase();
-                s.replace_range(..1, &lower);
-            }
-            s
-        }
-        None => text,
-    }
-}
-
-/// Go `*fs.PathError` text: `op path: errno`.
-pub(crate) fn path_error(op: &str, path: &str, err: &std::io::Error) -> String {
-    format!("{op} {path}: {}", errno_text(err))
-}
+/// Go `*fs.PathError` text: `op path: errno` (Go's errno table on Linux).
+pub(crate) use veer_gocompat::os::path_error;
 
 #[cfg(test)]
 mod tests {

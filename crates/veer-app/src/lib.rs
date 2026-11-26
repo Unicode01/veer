@@ -6,6 +6,7 @@ pub mod model;
 pub mod api;
 pub mod config;
 pub mod config_web_auth;
+pub mod controlplane_reconcile;
 pub mod dataplane;
 pub mod db;
 pub mod goerr;
@@ -21,6 +22,13 @@ pub mod kernel_bridge_neighbor_keepalive_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_bridge_path_hold_linux;
 pub mod kernel_capacity;
+pub mod kernel_module_cli;
+#[cfg(not(all(target_os = "linux", feature = "veer_kfuncs")))]
+pub mod kernel_module_disabled;
+pub mod kernel_module_install;
+#[cfg(all(target_os = "linux", feature = "veer_kfuncs"))]
+pub mod kernel_module_linux;
+pub mod kernel_module_status;
 #[cfg(target_os = "linux")]
 pub mod kernel_dualstack_maps_linux;
 #[cfg(target_os = "linux")]
@@ -103,6 +111,7 @@ pub mod kernel_tc_tcx_linux;
 pub mod kernel_tcp_idle_timeout_linux;
 pub mod listener_set;
 pub mod network_inventory_stability;
+pub mod panel_relay;
 pub mod plugin_json;
 pub mod plugin_paths;
 pub mod plugin_resource_limits;
@@ -111,6 +120,10 @@ pub mod plugin_storage_limits;
 pub mod port_validation;
 pub mod process_security;
 pub mod procmgr;
+pub mod procmgr_kernel_netlink;
+#[cfg(target_os = "linux")]
+pub mod procmgr_kernel_netlink_linux;
+pub mod procmgr_kernel_retry_partial;
 pub mod runtime_env;
 pub mod runtime_support;
 pub mod system_accounts;

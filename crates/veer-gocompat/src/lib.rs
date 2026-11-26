@@ -11,20 +11,28 @@
 //! - [`log`]: the standard logger's line format (`log::printf!`).
 //! - [`fmt`]: strconv/fmt number and string formatting (`%v`, `%g`, `%q`).
 //! - [`flag`]: the flag package's FlagSet (ContinueOnError) the CLIs use.
+//! - [`os`]: `*os.PathError`/`LinkError`/`SyscallError` texts (Go's errno
+//!   table) and `CreateTemp`/`MkdirTemp`/`MkdirAll`.
+//! - [`filepath`]: path/filepath with Unix rules (Clean, Join, Dir, Base,
+//!   Ext, Abs, Match, Glob); `path.Clean` is `filepath::clean`.
+//! - [`syscall`]: `syscall.Errno.Error()` texts.
 //! - [`strconv`]: ParseInt/ParseUint/ParseFloat/Atoi with Go's NumError texts.
 //! - [`strings`]: Go's rune-wise `ToLower` and `EqualFold`.
 //! - [`hash`]: FNV-1a and fmix64.
 //! - [`hostvalue`]: port of internal/hostvalue.
 
 pub mod base64;
+pub mod filepath;
 pub mod flag;
 pub mod fmt;
 pub mod hash;
 pub mod hostvalue;
 pub mod json;
 pub mod log;
+pub mod os;
 pub mod strconv;
 pub mod strings;
+pub mod syscall;
 mod tables;
 pub mod time;
 pub mod unicode;

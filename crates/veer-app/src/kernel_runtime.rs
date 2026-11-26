@@ -281,11 +281,11 @@ pub use crate::kernel_runtime_linux::resolve_kernel_transient_fallback_backend_m
 pub use other::*;
 
 /// The rest of kernel_runtime_other.go. Its `newManagedNetworkRuntime`,
-/// `newIPv6AssignmentRuntime`, `userspaceWorkerPreserveOnClose` and the
+/// `newIPv6AssignmentRuntime` and `userspaceWorkerPreserveOnClose` are
+/// stubs in procmgr.rs's `pending` for both platforms (group 3b-7); the
+/// free functions below are the non-Linux behaviour they route to. The
 /// ProcessManager's `startKernelNetlinkMonitor`/`stopKernelNetlinkMonitor`
-/// are stubs in procmgr.rs's `pending` for both platforms (groups 3b-6 and
-/// 3b-7); the free functions below are the non-Linux behaviour they route
-/// to.
+/// are the no-ops below (Linux: procmgr_kernel_netlink_linux.rs).
 #[cfg(not(target_os = "linux"))]
 mod other {
     use std::collections::BTreeMap;
@@ -366,6 +366,15 @@ mod other {
     /// Go `normalizeKernelNetlinkRecoveryTrigger`: unchanged.
     pub fn normalize_kernel_netlink_recovery_trigger(trigger: KernelNetlinkRecoveryTrigger) -> KernelNetlinkRecoveryTrigger {
         trigger
+    }
+
+    impl crate::procmgr::ProcessManager {
+        /// Go `startKernelNetlinkMonitor` (kernel_runtime_other.go): no
+        /// netlink off Linux.
+        pub fn start_kernel_netlink_monitor(self: &Arc<Self>) {}
+
+        /// Go `stopKernelNetlinkMonitor` (kernel_runtime_other.go).
+        pub fn stop_kernel_netlink_monitor(&self) {}
     }
 }
 

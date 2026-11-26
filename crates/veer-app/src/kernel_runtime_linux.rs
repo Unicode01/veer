@@ -5778,12 +5778,9 @@ pub mod pending {
         todo!("RIIR-NEEDS(3b-7): normalize_egress_nat_redirect_mode")
     }
 
-    // ======== 3b-6: dataplane.go ========
+    // ======== 3b-6: dataplane.go (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3b-6): `normalizeKernelTransientFallbackBackendMAC`.
-    pub fn normalize_kernel_transient_fallback_backend_mac(value: &str) -> String {
-        todo!("RIIR-NEEDS(3b-6): normalize_kernel_transient_fallback_backend_mac")
-    }
+    pub use crate::dataplane::normalize_kernel_transient_fallback_backend_mac;
 
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery, chain (ported; re-exported for the code above) ========
 

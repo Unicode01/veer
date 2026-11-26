@@ -601,9 +601,62 @@ pub fn hardware_addr_string(addr: &[u8]) -> String {
     addr.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
+/// Go `net.ParseMAC`: colon or dash pairs, or dotted quads; 6, 8 or 20
+/// bytes. `None` is Go's error.
+pub fn parse_mac(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if s.len() < 14 {
+        return None;
+    }
+    let xtoi2 = |s: &[u8], e: u8| -> Option<u8> {
+        if s.len() > 2 && s[2] != e {
+            return None;
+        }
+        let hex = |c: u8| (c as char).to_digit(16);
+        Some((hex(*s.first()?)? * 16 + hex(*s.get(1)?)?) as u8)
+    };
+    if s[2] == b':' || s[2] == b'-' {
+        if (s.len() + 1) % 3 != 0 {
+            return None;
+        }
+        let n = (s.len() + 1) / 3;
+        if n != 6 && n != 8 && n != 20 {
+            return None;
+        }
+        return (0..n).map(|i| xtoi2(&s[3 * i..], s[2])).collect();
+    }
+    if s[4] == b'.' {
+        if (s.len() + 1) % 5 != 0 {
+            return None;
+        }
+        let n = 2 * (s.len() + 1) / 5;
+        if n != 6 && n != 8 && n != 20 {
+            return None;
+        }
+        let mut hw = Vec::with_capacity(n);
+        for x in (0..n / 2).map(|i| 5 * i) {
+            hw.push(xtoi2(&s[x..x + 2], 0)?);
+            hw.push(xtoi2(&s[x + 2..], s[4])?);
+        }
+        return Some(hw);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_mac_follows_go() {
+        assert_eq!(parse_mac("BC:24:11:31:53:DB"), Some(vec![0xbc, 0x24, 0x11, 0x31, 0x53, 0xdb]));
+        assert_eq!(parse_mac("bc-24-11-31-53-db"), Some(vec![0xbc, 0x24, 0x11, 0x31, 0x53, 0xdb]));
+        assert_eq!(parse_mac("bc24.1131.53db"), Some(vec![0xbc, 0x24, 0x11, 0x31, 0x53, 0xdb]));
+        assert_eq!(parse_mac("02:00:00:00:00:00:00:01").map(|m| m.len()), Some(8));
+        for bad in ["vmbr1", "bc:24:11:31:53-db", "bc:24:11:31:53:d", "zz:24:11:31:53:db", "bc:24:11:31:53:db:", "02:00:5e:10:00"] {
+            assert_eq!(parse_mac(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn ip_strings_follow_go() {

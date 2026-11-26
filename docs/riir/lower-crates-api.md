@@ -18,6 +18,15 @@ on `spawn_blocking` (or a thread that owns the work) from async code.
   → `ParseError::{Help, Invalid}`, `get_bool`/`get_string`/`value::<T>`,
   `visit`, `args`/`arg`/`narg`, `print_defaults`, `set_usage`). Every CLI
   uses it; do not write another flag parser.
+- `os`: `PathError`/`LinkError`/`SyscallError` (Go's texts; `PathError::
+  is_not_exist`), `path_error(op, path, &io::Error)`, `io_text` (the text
+  Go prints for an OS error: Go's errno table on Linux), `create_temp`/
+  `mkdir_temp` (Go patterns with `*`), `mkdir_all`. `syscall::errno_text`
+  is Go's errno table. Use these for every `os` error text; do not copy
+  them.
+- `filepath`: path/filepath with Unix rules (`clean` = `path.Clean`,
+  `join`, `split`, `dir`, `base`, `ext`, `is_abs`, `abs`, `match_pattern`,
+  `glob`).
 - `fmt::quote`/`quote_rune` (`%q`), `strconv` (parse/format with `NumError`),
   `strings::{to_lower, equal_fold}`, `hash` (FNV-1a 32/64, fmix64),
   `hostvalue`.
@@ -64,7 +73,8 @@ timeout.
 - `ipcsec` (control socket + SO_PEERCRED check), `procrun`
   (`set_sys_proc_attr`), `hotrestart::should_preserve_on_close`, `ipcmd`
   (**blocking**), `tproxysetup` (**blocking**), `netutil`, `goip` (Go net.IP
-  semantics on `IpAddr`, `IpNet`), `netinfo`, `kernelcap` (capacity
+  semantics on `IpAddr`, `IpNet`; `parse_mac` is `net.ParseMAC`,
+  `hardware_addr_string` is `HardwareAddr.String()`), `netinfo`, `kernelcap` (capacity
   arithmetic, detection, xdp_native).
 - `cmdexec` (**blocking**): Go `exec.Command(..).CombinedOutput()` as
   `combined_output(name, args) -> CommandResult { output, error }` (Go's

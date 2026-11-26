@@ -187,12 +187,11 @@ pub fn count_rule_plan_fallbacks(plans: &BTreeMap<i64, RuleDataplanePlan>) -> (i
     let mut total = 0;
     let mut transient = 0;
     for plan in plans.values() {
-        let (effective_engine, kernel_eligible, fallback_reason) = rule_dataplane_plan_fallback(plan);
-        if effective_engine == RULE_ENGINE_KERNEL || !kernel_eligible {
+        if plan.effective_engine == RULE_ENGINE_KERNEL || !plan.kernel_eligible {
             continue;
         }
         total += 1;
-        if is_transient_kernel_fallback_reason(&fallback_reason) {
+        if is_transient_kernel_fallback_reason(&plan.fallback_reason) {
             transient += 1;
         }
     }
@@ -316,25 +315,9 @@ pub fn kernel_runtime_availability_from_views(order: &[String], views: &[KernelE
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use std::collections::BTreeMap;
+    use crate::procmgr::PmState;
 
-    use veer_gocompat::time::GoTime;
-
-    use crate::model::KernelHelperModuleStatus;
-    use crate::procmgr::pending::{KernelNetlinkOwnerRetryCooldownState, KernelNetlinkRecoveryTrigger, RuleDataplanePlan};
-    use crate::procmgr::{KernelCandidateOwner, PmState};
-
-    /// RIIR-NEEDS(3b-6): kernel_module_status.go `optionalKernelModuleRuntimeStatus`.
-    pub fn optional_kernel_module_runtime_status() -> KernelHelperModuleStatus {
-        todo!("RIIR-NEEDS(3b-6): optional_kernel_module_runtime_status")
-    }
-
-    /// RIIR-NEEDS(3b-6): dataplane.go `ruleDataplanePlan`'s EffectiveEngine,
-    /// KernelEligible and FallbackReason (the placeholder in procmgr.rs has
-    /// no fields yet; 3b-6 reads the fields here instead).
-    pub fn rule_dataplane_plan_fallback(plan: &RuleDataplanePlan) -> (String, bool, String) {
-        todo!("RIIR-NEEDS(3b-6): rule_dataplane_plan_fallback")
-    }
+    pub use crate::kernel_module_status::optional_kernel_module_runtime_status;
 
     /// RIIR-NEEDS(3d-1): procmgr.go `isTransientKernelFallbackReason`.
     pub fn is_transient_kernel_fallback_reason(reason: &str) -> bool {
@@ -348,34 +331,11 @@ pub mod pending {
         }
     }
 
-    /// RIIR-NEEDS(3b-6): procmgr_kernel_retry_partial.go `countActiveKernelNetlinkOwnerRetryCooldowns`.
-    pub fn count_active_kernel_netlink_owner_retry_cooldowns(
-        cooldowns: &BTreeMap<KernelCandidateOwner, KernelNetlinkOwnerRetryCooldownState>,
-        now: &GoTime,
-    ) -> (i64, i64) {
-        todo!("RIIR-NEEDS(3b-6): count_active_kernel_netlink_owner_retry_cooldowns")
-    }
-
-    /// RIIR-NEEDS(3b-6): `summarizeActiveKernelNetlinkOwnerRetryCooldowns`.
-    pub fn summarize_active_kernel_netlink_owner_retry_cooldowns(
-        cooldowns: &BTreeMap<KernelCandidateOwner, KernelNetlinkOwnerRetryCooldownState>,
-        now: &GoTime,
-    ) -> String {
-        todo!("RIIR-NEEDS(3b-6): summarize_active_kernel_netlink_owner_retry_cooldowns")
-    }
-
-    /// RIIR-NEEDS(3b-6): `activeKernelNetlinkOwnerRetryCooldownWindow`.
-    pub fn active_kernel_netlink_owner_retry_cooldown_window(
-        cooldowns: &BTreeMap<KernelCandidateOwner, KernelNetlinkOwnerRetryCooldownState>,
-        now: &GoTime,
-    ) -> (GoTime, GoTime) {
-        todo!("RIIR-NEEDS(3b-6): active_kernel_netlink_owner_retry_cooldown_window")
-    }
-
-    /// RIIR-NEEDS(3b-6): procmgr_kernel_netlink.go `summarizeKernelNetlinkRecoveryTrigger`.
-    pub fn summarize_kernel_netlink_recovery_trigger(trigger: &KernelNetlinkRecoveryTrigger) -> String {
-        todo!("RIIR-NEEDS(3b-6): summarize_kernel_netlink_recovery_trigger")
-    }
+    pub use crate::procmgr_kernel_netlink::summarize_kernel_netlink_recovery_trigger;
+    pub use crate::procmgr_kernel_retry_partial::{
+        active_kernel_netlink_owner_retry_cooldown_window, count_active_kernel_netlink_owner_retry_cooldowns,
+        summarize_active_kernel_netlink_owner_retry_cooldowns,
+    };
 }
 
 #[cfg(test)]

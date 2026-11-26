@@ -718,6 +718,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "cap-std",
+ "object",
  "rusqlite",
  "rustix",
  "sha2",
@@ -726,6 +727,7 @@ dependencies = [
  "veer-gocompat",
  "veer-managednet",
  "veer-model",
+ "veer-netservice",
  "veer-store",
  "veer-sys",
 ]

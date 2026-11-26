@@ -23,8 +23,9 @@ aya-obj = { path = "../../third_party/aya-obj", default-features = false }
 hashbrown = "0.15"
 object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
 serde_json = { workspace = true }
+# Go errno texts (syscall) and the FNV-64a of the hot-restart layout copy
+# (hash/fnv).
+veer-gocompat = { path = "../veer-gocompat" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-# FNV-64a of the hot-restart layout copy (Go hash/fnv).
-veer-gocompat = { path = "../veer-gocompat" }

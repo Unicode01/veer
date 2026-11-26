@@ -164,33 +164,11 @@ fn go_read_file(path: &str) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-/// Go `os.CreateTemp(dir, pattern)` for a pattern ending in `*`.
-fn create_temp(dir: &str, prefix: &str) -> Result<(std::fs::File, String)> {
-    let joined_prefix = if dir.ends_with('/') { format!("{dir}{prefix}") } else { format!("{dir}/{prefix}") };
-    let mut tries = 0;
-    loop {
-        let mut raw = [0u8; 4];
-        random_bytes(&mut raw)?;
-        let name = format!("{joined_prefix}{}", u32::from_ne_bytes(raw));
-        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name) {
-            Ok(file) => return Ok((file, name)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                tries += 1;
-                if tries < 10000 {
-                    continue;
-                }
-                return Err(anyhow!("createtemp {joined_prefix}*: file already exists"));
-            }
-            Err(err) => return Err(anyhow!("{}", path_error("open", &name, &err))),
-        }
-    }
-}
-
 /// Go `writeInterfacesFileAtomic`: temp file `<base>.forward-*` in the same
 /// directory, chmod to `mode`, write, fsync, rename over `path`.
 fn write_interfaces_file_atomic(path: &str, content: &[u8], mode: u32) -> Result<()> {
     let dir = filepath::dir(path);
-    let (mut tmp, tmp_path) = create_temp(&dir, &format!("{}.forward-", filepath::base(path)))
+    let (mut tmp, tmp_path) = veer_gocompat::os::create_temp(&dir, &format!("{}.forward-*", filepath::base(path)))
         .map_err(|err| anyhow!("create temp host network config in {}: {err:#}", quote(&dir)))?;
     let result = (|| -> Result<()> {
         tmp.set_permissions(std::fs::Permissions::from_mode(mode))

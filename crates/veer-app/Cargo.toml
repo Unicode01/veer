@@ -22,6 +22,10 @@ tokio = { workspace = true }
 # path component, `..` and symlink resolved inside it, race-free (openat2
 # RESOLVE_BENEATH, or a per-component openat walk on older kernels).
 cap-std = "4"
+# Go debug/elf (kernel_module_install.rs): the .modinfo and .BTF sections of
+# the veer_kfuncs module `veer kfuncs build/status` checks. Already in the
+# lock file through aya-obj.
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it
@@ -31,6 +35,9 @@ rustix = { version = "1", features = ["fs", "process", "system", "time"] }
 # The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
 # embedded objects, attach and manage their maps with it.
 veer-ebpf = { path = "../veer-ebpf" }
+# internal/netservice: the netlink monitor (procmgr_kernel_netlink_linux.rs)
+# tells the DHCP and RA servers when interface events are followed.
+veer-netservice = { path = "../veer-netservice" }
 # SHA-256 of the kernel rule flow contract (kernel_dualstack_maps_linux.rs,
 # Go hashKernelRuleFlowContract): the rule revision stored in every flow
 # entry and compared across hot restarts. Already in the lock file through
@@ -41,3 +48,9 @@ sha2 = "0.10"
 # Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
 # same crate and features veer-store builds, so nothing extra compiles).
 rusqlite = { workspace = true }
+
+[features]
+# Go build tag `veer_kfuncs`: embed the optional veer_kfuncs kernel module's
+# ABI probes and source (kernel_module_linux.rs instead of
+# kernel_module_disabled.rs on Linux).
+veer_kfuncs = []
