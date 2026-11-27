@@ -1,0 +1,5390 @@
+[
+ {
+  "name": "generation_changed/0",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": ""
+  }
+ },
+ {
+  "name": "generation_changed/1",
+  "op": "generation_changed",
+  "input": {
+   "next": "x",
+   "previous": "{}"
+  }
+ },
+ {
+  "name": "generation_changed/2",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"boot_id\":\"b\"}",
+   "previous": "{\"boot_id\":\"a\"}"
+  }
+ },
+ {
+  "name": "generation_changed/3",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"boot_id\":\"a\"}"
+  }
+ },
+ {
+  "name": "generation_changed/4",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"namespace\":\"host\"}",
+   "previous": "{\"namespace\":\"ns1\"}"
+  }
+ },
+ {
+  "name": "generation_changed/5",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"namespace\":\"host\"}",
+   "previous": "{\"namespace\":\"\"}"
+  }
+ },
+ {
+  "name": "generation_changed/6",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"namespace\":\" Host \"}"
+  }
+ },
+ {
+  "name": "generation_changed/7",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"namespace_identity\":{\"device\":1,\"inode\":3}}",
+   "previous": "{\"namespace_identity\":{\"device\":1,\"inode\":2}}"
+  }
+ },
+ {
+  "name": "generation_changed/8",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"namespace_identity\":{\"device\":1,\"inode\":2}}"
+  }
+ },
+ {
+  "name": "generation_changed/9",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"dev_ifindex\":6}",
+   "previous": "{\"original_ifindex\":5}"
+  }
+ },
+ {
+  "name": "generation_changed/10",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"original_ifindex\":5}",
+   "previous": "{\"ifindex\":5,\"original_ifindex\":6}"
+  }
+ },
+ {
+  "name": "generation_changed/11",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"ifindex\":7}",
+   "previous": "{\"ifindex\":0}"
+  }
+ },
+ {
+  "name": "generation_changed/12",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"original_kind\":\"dummy\"}",
+   "previous": "{\"kind\":\"veth\"}"
+  }
+ },
+ {
+  "name": "generation_changed/13",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"kind\":\"veth\"}"
+  }
+ },
+ {
+  "name": "generation_changed/14",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"original_mac\":\"aa:bb:cc:dd:ee:ff\"}",
+   "previous": "{\"mac\":\"AA:BB:CC:DD:EE:FF\"}"
+  }
+ },
+ {
+  "name": "generation_changed/15",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"mac\":\"aa:bb:cc:dd:ee:02\"}",
+   "previous": "{\"mac\":\"aa:bb:cc:dd:ee:01\"}"
+  }
+ },
+ {
+  "name": "generation_changed/16",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1}]}"
+  }
+ },
+ {
+  "name": "generation_changed/17",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1}]}",
+   "previous": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1,\"kind\":\"veth\"}]}"
+  }
+ },
+ {
+  "name": "generation_changed/18",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1,\"mac\":\"aa:00:00:00:00:01\"}]}",
+   "previous": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1,\"mac\":\"AA:00:00:00:00:01\"}]}"
+  }
+ },
+ {
+  "name": "generation_changed/19",
+  "op": "generation_changed",
+  "input": {
+   "next": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":2}]}",
+   "previous": "{\"link_identities\":[{\"dev\":\"a\",\"ifindex\":1}]}"
+  }
+ },
+ {
+  "name": "generation_changed/20",
+  "op": "generation_changed",
+  "input": {
+   "next": "{}",
+   "previous": "{\"ifindex\":\"x\"}"
+  }
+ },
+ {
+  "name": "dependencies/0",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link",
+   "resource_key": "ns1/vp0",
+   "metadata_json": "{\"name\":\"vp0\",\"peer\":\"vp0p\",\"parent\":\"eth0\",\"namespace\":\"ns1\",\"kind\":\"veth\"}"
+  }
+ },
+ {
+  "name": "dependencies/1",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link",
+   "resource_key": "br0",
+   "metadata_json": "{\"name\":\"br0\",\"kind\":\"bridge\"}"
+  }
+ },
+ {
+  "name": "dependencies/2",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link",
+   "resource_key": "d0",
+   "metadata_json": "{\"name\":\"d0\",\"kind\":\"dummy\"}"
+  }
+ },
+ {
+  "name": "dependencies/3",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link",
+   "resource_key": "x0",
+   "metadata_json": "{\"name\":\"x0\",\"kind\":\"wireguard\"}"
+  }
+ },
+ {
+  "name": "dependencies/4",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.route",
+   "resource_key": "r",
+   "metadata_json": "{\"current\":{\"dst\":\"10.0.0.0/8\",\"dev\":\"eth1\",\"nexthops\":[{\"dev\":\"eth2\"},{\"dev\":\"\"}]}}"
+  }
+ },
+ {
+  "name": "dependencies/5",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.rule",
+   "resource_key": "r",
+   "metadata_json": "{\"current\":{\"namespace\":\"blue\",\"iif\":\"lan0\",\"oif\":\"wan0\"}}"
+  }
+ },
+ {
+  "name": "dependencies/6",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.neigh",
+   "resource_key": "n",
+   "metadata_json": "{\"current\":{\"interface\":\"eth3\"}}"
+  }
+ },
+ {
+  "name": "dependencies/7",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link.state",
+   "resource_key": "s",
+   "metadata_json": "{\"interface\":\"vp0\",\"property\":\"master\",\"original\":\"br0\"}"
+  }
+ },
+ {
+  "name": "dependencies/8",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link.state",
+   "resource_key": "s",
+   "metadata_json": "{\"interface\":\"vp0\",\"property\":\"master\",\"original\":7}"
+  }
+ },
+ {
+  "name": "dependencies/9",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link.state",
+   "resource_key": "s",
+   "metadata_json": "{\"interface\":\"vp0\",\"property\":\"mtu\",\"original\":1500}"
+  }
+ },
+ {
+  "name": "dependencies/10",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link.offload",
+   "resource_key": "o",
+   "metadata_json": "{\"interface\":\"vp0\",\"property\":\"offload.tso\",\"original\":true}"
+  }
+ },
+ {
+  "name": "dependencies/11",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.addr",
+   "resource_key": "a",
+   "metadata_json": "{\"request\":{\"namespace\":\"blue\",\"interface\":\"veth1\",\"cidr\":\"10.1.0.1/24\"}}"
+  }
+ },
+ {
+  "name": "dependencies/12",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.tuntap",
+   "resource_key": "tun0",
+   "metadata_json": "{\"name\":\"tun0\",\"namespace\":\"\",\"mode\":\"tun\"}"
+  }
+ },
+ {
+  "name": "dependencies/13",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.namespace",
+   "resource_key": "blue",
+   "metadata_json": "{\"name\":\"blue\"}"
+  }
+ },
+ {
+  "name": "dependencies/14",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "other",
+   "resource_key": "k",
+   "metadata_json": "{}"
+  }
+ },
+ {
+  "name": "dependencies/15",
+  "op": "dependencies",
+  "input": {
+   "plugin_id": "",
+   "resource_type": "net.link",
+   "resource_key": "bad",
+   "metadata_json": "not json"
+  }
+ },
+ {
+  "name": "limit_config/0",
+  "op": "limit_config",
+  "input": {}
+ },
+ {
+  "name": "limit_config/1",
+  "op": "limit_config",
+  "input": {
+   "objects_per_plugin": 3,
+   "plugin_map_memory_mb": 2,
+   "map_memory_mb": 1,
+   "global_map_memory_mb": 3
+  }
+ },
+ {
+  "name": "limit_config/2",
+  "op": "limit_config",
+  "input": {
+   "objects_per_plugin": -5,
+   "capabilities_per_plugin": 100000,
+   "instructions_per_program": 10
+  }
+ },
+ {
+  "name": "limit_config/3",
+  "op": "limit_config",
+  "input": {
+   "instructions_per_program": 500000,
+   "instructions_per_plugin": 400000
+  }
+ },
+ {
+  "name": "limit_config/4",
+  "op": "limit_config",
+  "input": {
+   "map_memory_mb": 300
+  }
+ },
+ {
+  "name": "limit_config/5",
+  "op": "limit_config",
+  "input": {
+   "plugin_map_memory_mb": 2048
+  }
+ },
+ {
+  "name": "limit_config/6",
+  "op": "limit_config",
+  "input": {
+   "plugin_database_mb": 4096
+  }
+ },
+ {
+  "name": "limit_config/7",
+  "op": "limit_config",
+  "input": {
+   "blob_object_mb": 300
+  }
+ },
+ {
+  "name": "limit_config/8",
+  "op": "limit_config",
+  "input": {
+   "plugin_blob_mb": 4096
+  }
+ },
+ {
+  "name": "limit_config/9",
+  "op": "limit_config",
+  "input": {
+   "control_memory_mb": 4096
+  }
+ },
+ {
+  "name": "limit_config/10",
+  "op": "limit_config",
+  "input": {
+   "control_process_memory_mb": 600
+  }
+ },
+ {
+  "name": "limit_config/11",
+  "op": "limit_config",
+  "input": {
+   "control_pids": 1000
+  }
+ },
+ {
+  "name": "limit_config/12",
+  "op": "limit_config",
+  "input": {
+   "control_cpu_percent": 5,
+   "control_pids": 4096,
+   "global_control_pids": 70000
+  }
+ },
+ {
+  "name": "map_memory/0",
+  "op": "map_memory",
+  "input": {
+   "type": 1,
+   "key_size": 4,
+   "value_size": 8,
+   "max_entries": 1024,
+   "cpus": 4
+  }
+ },
+ {
+  "name": "map_memory/1",
+  "op": "map_memory",
+  "input": {
+   "type": 2,
+   "key_size": 4,
+   "value_size": 3,
+   "max_entries": 10,
+   "cpus": 4
+  }
+ },
+ {
+  "name": "map_memory/2",
+  "op": "map_memory",
+  "input": {
+   "type": 2,
+   "key_size": 4,
+   "value_size": 0,
+   "max_entries": 10,
+   "cpus": 4
+  }
+ },
+ {
+  "name": "map_memory/3",
+  "op": "map_memory",
+  "input": {
+   "type": 5,
+   "key_size": 6,
+   "value_size": 12,
+   "max_entries": 100,
+   "cpus": 8
+  }
+ },
+ {
+  "name": "map_memory/4",
+  "op": "map_memory",
+  "input": {
+   "type": 6,
+   "key_size": 4,
+   "value_size": 16,
+   "max_entries": 100,
+   "cpus": 8
+  }
+ },
+ {
+  "name": "map_memory/5",
+  "op": "map_memory",
+  "input": {
+   "type": 9,
+   "key_size": 16,
+   "value_size": 64,
+   "max_entries": 65536,
+   "cpus": 2
+  }
+ },
+ {
+  "name": "map_memory/6",
+  "op": "map_memory",
+  "input": {
+   "type": 11,
+   "key_size": 8,
+   "value_size": 4,
+   "max_entries": 256,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/7",
+  "op": "map_memory",
+  "input": {
+   "type": 12,
+   "key_size": 4,
+   "value_size": 4,
+   "max_entries": 4,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/8",
+  "op": "map_memory",
+  "input": {
+   "type": 22,
+   "key_size": 0,
+   "value_size": 8,
+   "max_entries": 32,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/9",
+  "op": "map_memory",
+  "input": {
+   "type": 27,
+   "max_entries": 4096,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/10",
+  "op": "map_memory",
+  "input": {
+   "type": 31,
+   "max_entries": 8192,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/11",
+  "op": "map_memory",
+  "input": {
+   "type": 26,
+   "max_entries": 1,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/12",
+  "op": "map_memory",
+  "input": {
+   "type": 33,
+   "max_entries": 1,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/13",
+  "op": "map_memory",
+  "input": {
+   "type": 0,
+   "max_entries": 1,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/14",
+  "op": "map_memory",
+  "input": {
+   "type": 99,
+   "max_entries": 1,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/15",
+  "op": "map_memory",
+  "input": {
+   "type": 1,
+   "key_size": 4,
+   "value_size": 4,
+   "max_entries": 0,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/16",
+  "op": "map_memory",
+  "input": {
+   "type": 1,
+   "key_size": 4,
+   "value_size": 4,
+   "max_entries": 1,
+   "pinned": true,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "map_memory/17",
+  "op": "map_memory",
+  "input": {
+   "type": 1,
+   "key_size": 4,
+   "value_size": 4,
+   "max_entries": 1,
+   "cpus": 1,
+   "depth": 2
+  }
+ },
+ {
+  "name": "map_memory/18",
+  "op": "map_memory",
+  "input": {
+   "type": 5,
+   "key_size": 4294967295,
+   "value_size": 4294967295,
+   "max_entries": 4294967295,
+   "cpus": 4096
+  }
+ },
+ {
+  "name": "map_memory/19",
+  "op": "map_memory",
+  "input": {
+   "type": 2,
+   "key_size": 4,
+   "value_size": 4294967288,
+   "max_entries": 4294967295,
+   "cpus": 1
+  }
+ },
+ {
+  "name": "aggregate_limits/0",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "programs": 2,
+     "maps": 3,
+     "instructions": 100,
+     "estimated_map_memory_bytes": 4096
+    },
+    {
+     "programs": 1,
+     "maps": 1,
+     "instructions": 50,
+     "estimated_map_memory_bytes": 8192
+    }
+   ],
+   "counts": [
+    2,
+    3,
+    1
+   ],
+   "usage": {
+    "database_records": 4,
+    "database_bytes": 99,
+    "limit_warnings": [
+     "w"
+    ]
+   }
+  }
+ },
+ {
+  "name": "aggregate_limits/1",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "programs": 129
+    }
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/2",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "maps": 100
+    },
+    {
+     "maps": 29
+    }
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/3",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "instructions": 1048577
+    }
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/4",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "estimated_map_memory_bytes": 268435457
+    }
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/5",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "instructions": 18446744073709551615
+    },
+    {
+     "instructions": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/6",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "programs": 1
+    }
+   ],
+   "limits": {
+    "objects_per_plugin": 1
+   },
+   "counts": [
+    0,
+    0,
+    0
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/7",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {},
+    {}
+   ],
+   "limits": {
+    "objects_per_plugin": 1
+   }
+  }
+ },
+ {
+  "name": "aggregate_limits/8",
+  "op": "aggregate_limits",
+  "input": {
+   "counts": [
+    65,
+    0,
+    0
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/9",
+  "op": "aggregate_limits",
+  "input": {
+   "counts": [
+    0,
+    129,
+    0
+   ]
+  }
+ },
+ {
+  "name": "aggregate_limits/10",
+  "op": "aggregate_limits",
+  "input": {
+   "counts": [
+    0,
+    0,
+    3
+   ],
+   "limits": {
+    "actions_per_plugin": 2
+   }
+  }
+ },
+ {
+  "name": "aggregate_limits/11",
+  "op": "aggregate_limits",
+  "input": {
+   "objects": [
+    {
+     "programs": 3
+    }
+   ],
+   "limits": {
+    "programs_per_plugin": 2
+   }
+  }
+ },
+ {
+  "name": "aggregate_limits/12",
+  "op": "aggregate_limits",
+  "input": {}
+ },
+ {
+  "name": "global_limits/0",
+  "op": "global_limits",
+  "input": {
+   "limit_mb": 1,
+   "plugins": [
+    {
+     "id": "a",
+     "status": "active",
+     "bytes": 600000
+    },
+    {
+     "id": "b",
+     "status": "active",
+     "bytes": 600000
+    },
+    {
+     "id": "c",
+     "status": "active",
+     "bytes": 400000
+    },
+    {
+     "id": "d",
+     "status": "disabled",
+     "bytes": 9999999
+    },
+    {
+     "id": "e",
+     "builtin": true,
+     "status": "active",
+     "bytes": 9999999
+    },
+    {
+     "id": "f",
+     "status": "active"
+    }
+   ]
+  }
+ },
+ {
+  "name": "global_limits/1",
+  "op": "global_limits",
+  "input": {
+   "limit_mb": 2,
+   "plugins": [
+    {
+     "id": "a",
+     "status": "active",
+     "bytes": 2097152
+    },
+    {
+     "id": "b",
+     "status": "active",
+     "bytes": 0
+    },
+    {
+     "id": "c",
+     "status": "active",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "global_limits/2",
+  "op": "global_limits",
+  "input": {
+   "limit_mb": 1,
+   "plugins": []
+  }
+ },
+ {
+  "name": "migration_result/0",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "n": 1
+      }
+     },
+     {
+      "key": "b",
+      "data": {
+       "n": 2
+      },
+      "enabled": false
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/1",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": []
+   }
+  }
+ },
+ {
+  "name": "migration_result/2",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   }
+  }
+ },
+ {
+  "name": "migration_result/3",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": null
+  }
+ },
+ {
+  "name": "migration_result/4",
+  "op": "migration_result",
+  "input": {
+   "value": {
+    "records": []
+   }
+  }
+ },
+ {
+  "name": "migration_result/5",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {}
+  }
+ },
+ {
+  "name": "migration_result/6",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": null
+   }
+  }
+ },
+ {
+  "name": "migration_result/7",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [],
+    "extra": 1
+   }
+  }
+ },
+ {
+  "name": "migration_result/8",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "n": 1
+      },
+      "bogus": true
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/9",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "n": 1
+      }
+     },
+     {
+      "key": "b",
+      "data": {
+       "n": 1
+      }
+     },
+     {
+      "key": "c",
+      "data": {
+       "n": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/10",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "../x",
+      "data": {
+       "n": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/11",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "",
+      "data": {
+       "n": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/12",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "n": 1
+      }
+     },
+     {
+      "key": "a",
+      "data": {
+       "n": 2
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/13",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "n": "x"
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/14",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a",
+      "data": {
+       "m": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/15",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": "a"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/16",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": "x"
+   }
+  }
+ },
+ {
+  "name": "migration_result/17",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": [
+    1,
+    2
+   ]
+  }
+ },
+ {
+  "name": "migration_result/18",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "items",
+    "schema_version": 2,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "n": {
+       "type": "integer"
+      }
+     },
+     "additionalProperties": false
+    },
+    "max_records": 2
+   },
+   "value": {
+    "records": [
+     {
+      "key": 7,
+      "data": {
+       "n": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "migration_result/19",
+  "op": "migration_result",
+  "input": {
+   "resource": {
+    "id": "free"
+   },
+   "value": {
+    "records": [
+     {
+      "key": "k1",
+      "data": {
+       "z": [
+        1,
+        2.5,
+        "\u003c\u0026\u003e"
+       ],
+       "a": null
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "ebpf_progress/0",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"processed\":3}"
+ },
+ {
+  "name": "ebpf_progress/1",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"cursor\":\"0A0b\",\"processed\":1}"
+ },
+ {
+  "name": "ebpf_progress/2",
+  "op": "ebpf_progress",
+  "input": "{\"processed\":1}"
+ },
+ {
+  "name": "ebpf_progress/3",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"cursor\":\"00\"}"
+ },
+ {
+  "name": "ebpf_progress/4",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"processed\":2}"
+ },
+ {
+  "name": "ebpf_progress/5",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"cursor\":\"zz\",\"processed\":1}"
+ },
+ {
+  "name": "ebpf_progress/6",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"cursor\":\"abc\",\"processed\":1}"
+ },
+ {
+  "name": "ebpf_progress/7",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"processed\":-1}"
+ },
+ {
+  "name": "ebpf_progress/8",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"processed\":65537}"
+ },
+ {
+  "name": "ebpf_progress/9",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"processed\":65536}"
+ },
+ {
+  "name": "ebpf_progress/10",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"cursor\":\" AB \",\"processed\":0}"
+ },
+ {
+  "name": "ebpf_progress/11",
+  "op": "ebpf_progress",
+  "input": "{\"done\":\"yes\"}"
+ },
+ {
+  "name": "ebpf_progress/12",
+  "op": "ebpf_progress",
+  "input": "[]"
+ },
+ {
+  "name": "ebpf_progress/13",
+  "op": "ebpf_progress",
+  "input": "x"
+ },
+ {
+  "name": "ebpf_progress/14",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"cursor\":\"\"}"
+ },
+ {
+  "name": "ebpf_progress/15",
+  "op": "ebpf_progress",
+  "input": "{\"done\":false,\"cursor\":\"ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"processed\":1}"
+ },
+ {
+  "name": "ebpf_progress/16",
+  "op": "ebpf_progress",
+  "input": "{\"done\":true,\"processed\":1.5}"
+ },
+ {
+  "name": "rollback_allowed/0",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 2,
+    "migrate_from": "old"
+   },
+   "previous": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   },
+   "next": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   }
+  }
+ },
+ {
+  "name": "rollback_allowed/1",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 2,
+    "migrate_from": "old"
+   },
+   "previous": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   },
+   "next": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 2
+    }
+   }
+  }
+ },
+ {
+  "name": "rollback_allowed/2",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 1,
+    "migrate_from": "old"
+   },
+   "previous": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   },
+   "next": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   }
+  }
+ },
+ {
+  "name": "rollback_allowed/3",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 2,
+    "migrate_from": "old"
+   },
+   "previous": {
+    "old": {
+     "name": "old",
+     "policy": "reset",
+     "schema_version": 1
+    }
+   },
+   "next": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   }
+  }
+ },
+ {
+  "name": "rollback_allowed/4",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "preserve",
+    "schema_version": 2,
+    "migrate_from": "old"
+   },
+   "previous": {},
+   "next": {}
+  }
+ },
+ {
+  "name": "rollback_allowed/5",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 2
+   },
+   "previous": {},
+   "next": {}
+  }
+ },
+ {
+  "name": "rollback_allowed/6",
+  "op": "rollback_allowed",
+  "input": {
+   "migrated": {
+    "name": "m",
+    "policy": "migrate",
+    "schema_version": 2,
+    "migrate_from": "old"
+   },
+   "previous": {
+    "old": {
+     "name": "old",
+     "policy": "preserve",
+     "schema_version": 1
+    }
+   },
+   "next": {}
+  }
+ },
+ {
+  "name": "entry_name/0",
+  "op": "entry_name",
+  "input": "plugins/a/manifest.json"
+ },
+ {
+  "name": "entry_name/1",
+  "op": "entry_name",
+  "input": "./plugins/a"
+ },
+ {
+  "name": "entry_name/2",
+  "op": "entry_name",
+  "input": "plugins//a/"
+ },
+ {
+  "name": "entry_name/3",
+  "op": "entry_name",
+  "input": "/abs"
+ },
+ {
+  "name": "entry_name/4",
+  "op": "entry_name",
+  "input": "../x"
+ },
+ {
+  "name": "entry_name/5",
+  "op": "entry_name",
+  "input": "plugins/../x"
+ },
+ {
+  "name": "entry_name/6",
+  "op": "entry_name",
+  "input": "plugins/a\\b"
+ },
+ {
+  "name": "entry_name/7",
+  "op": "entry_name",
+  "input": "C:/x"
+ },
+ {
+  "name": "entry_name/8",
+  "op": "entry_name",
+  "input": "plugins/CON"
+ },
+ {
+  "name": "entry_name/9",
+  "op": "entry_name",
+  "input": "plugins/con.txt"
+ },
+ {
+  "name": "entry_name/10",
+  "op": "entry_name",
+  "input": "plugins/COM1"
+ },
+ {
+  "name": "entry_name/11",
+  "op": "entry_name",
+  "input": "plugins/com0"
+ },
+ {
+  "name": "entry_name/12",
+  "op": "entry_name",
+  "input": "plugins/LPT9.log"
+ },
+ {
+  "name": "entry_name/13",
+  "op": "entry_name",
+  "input": "plugins/CLOCK$"
+ },
+ {
+  "name": "entry_name/14",
+  "op": "entry_name",
+  "input": "plugins/a "
+ },
+ {
+  "name": "entry_name/15",
+  "op": "entry_name",
+  "input": "plugins/a."
+ },
+ {
+  "name": "entry_name/16",
+  "op": "entry_name",
+  "input": "plugins/a:b"
+ },
+ {
+  "name": "entry_name/17",
+  "op": "entry_name",
+  "input": "plugins/a\u0000b"
+ },
+ {
+  "name": "entry_name/18",
+  "op": "entry_name",
+  "input": ""
+ },
+ {
+  "name": "entry_name/19",
+  "op": "entry_name",
+  "input": "."
+ },
+ {
+  "name": "entry_name/20",
+  "op": "entry_name",
+  "input": "plugins/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ {
+  "name": "entry_name/21",
+  "op": "entry_name",
+  "input": "plugins/aux"
+ },
+ {
+  "name": "entry_name/22",
+  "op": "entry_name",
+  "input": "plugins/nul.tar.gz"
+ },
+ {
+  "name": "entry_name/23",
+  "op": "entry_name",
+  "input": "plugins/a\u003cb"
+ },
+ {
+  "name": "entry_name/24",
+  "op": "entry_name",
+  "input": "plugins/é"
+ },
+ {
+  "name": "entry_name/25",
+  "op": "entry_name",
+  "input": "plugins/a\tb"
+ },
+ {
+  "name": "entry_name/26",
+  "op": "entry_name",
+  "input": "plugins/a*b"
+ },
+ {
+  "name": "entry_name/27",
+  "op": "entry_name",
+  "input": "state/x/y"
+ },
+ {
+  "name": "entry_name/28",
+  "op": "entry_name",
+  "input": "plugins/a/"
+ },
+ {
+  "name": "backup_manifest/0",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 10
+    },
+    {
+     "path": "database/forward.db.secret.key",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 3
+    },
+    {
+     "path": "plugins/a/manifest.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 5
+    },
+    {
+     "path": "state/a/state.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/1",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "plugins/a/manifest.json",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 5
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/2",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 10
+    },
+    {
+     "path": "other/x",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/3",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 10
+    },
+    {
+     "path": "plugins/../x",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/4",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 10
+    },
+    {
+     "path": "./plugins/x",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/5",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 10
+    },
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/6",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": -1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/7",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1099511627776
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/8",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "xyz",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/9",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": []
+  }
+ },
+ {
+  "name": "backup_manifest/10",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 2,
+   "created_at": "2026-01-02T03:04:05Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/11",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05Z",
+   "runtime_version": "  ",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/12",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "yesterday",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/13",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    },
+    {
+     "path": "plugins/CON",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "backup_manifest/14",
+  "op": "backup_manifest",
+  "input": {
+   "format_version": 1,
+   "created_at": "2026-01-02T03:04:05.123Z",
+   "runtime_version": "v1",
+   "files": [
+    {
+     "path": "database/forward.db",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    },
+    {
+     "path": "database/forward.db-wal",
+     "sha256": "abababababababababababababababababababababababababababababababab",
+     "bytes": 1
+    }
+   ]
+  }
+ },
+ {
+  "name": "restore_journal/fresh",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "digest": "abababababababababababababababababababababababababababababababab",
+   "id": "0123456789abcdef0123456789abcdef",
+   "plugins_root": "/var/lib/veer/plugins",
+   "stage": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/0",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/1",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 9,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/2",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "xyz",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/3",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "never",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/4",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "00",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/5",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/other/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/6",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/./forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/7",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins/",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/8",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/tmp/stage",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/9",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/10",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/elsewhere",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/11",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate/",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/12",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": false,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/13",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": true,
+      "phase": "installed"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/14",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "weird"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/15",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "applied",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/16",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "unknown",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "state",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "restore_journal/17",
+  "op": "restore_journal",
+  "input": {
+   "database": "/var/lib/veer/forward.db",
+   "journal": {
+    "format_version": 1,
+    "id": "0123456789abcdef0123456789abcdef",
+    "created_at": "2026-01-01T00:00:00Z",
+    "archive_sha256": "abababababababababababababababababababababababababababababababab",
+    "database_path": "/var/lib/veer/forward.db",
+    "plugins_root": "/var/lib/veer/plugins",
+    "stage_root": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef",
+    "phase": "staged",
+    "items": [
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/plugins",
+      "target": "/var/lib/veer/plugins",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-plugins-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "plugins",
+      "kind": "directory",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/state",
+      "target": "/var/lib/veer/plugins.veer-state",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-state-backup",
+      "desired": true,
+      "phase": "pending"
+     },
+     {
+      "name": "secret_key",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db.veer-secrets.key",
+      "target": "/var/lib/veer/forward.db.veer-secrets.key",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-secret_key-backup",
+      "desired": false,
+      "phase": "pending"
+     },
+     {
+      "name": "database",
+      "kind": "file",
+      "source": "/var/lib/veer/.veer-plugin-state-restore-0123456789abcdef0123456789abcdef/payload/database/forward.db",
+      "target": "/var/lib/veer/forward.db",
+      "candidate": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-candidate",
+      "backup": "/var/lib/veer/.veer-restore-0123456789abcdef0123456789abcdef-database-backup",
+      "desired": true,
+      "phase": "pending"
+     }
+    ]
+   },
+   "plugins_root": "/var/lib/veer/plugins"
+  },
+  "linux_only": true
+ },
+ {
+  "name": "route/claim_twice",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "views",
+    "input": null
+   }
+  ]
+ },
+ {
+  "name": "route/claim_then_change",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": true,
+     "original": [
+      {
+       "dst": "10.9.0.0/24",
+       "dev": "eth2",
+       "table": 100,
+       "protocol": 4
+      }
+     ],
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "gateway": "192.0.2.1",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": true,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/other_plugin",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "other",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/new_link_generation",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": true,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 9
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/invalid",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "bogus"
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.0.0.0/8",
+      "gateway": "2001:db8::1"
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.0.0.0/8",
+      "dev": "eth1"
+     },
+     "identities": [
+      {
+       "dev": "eth9",
+       "ifindex": 1
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/namespace_without_provider",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "namespace": "blue",
+      "dst": "10.9.0.0/24",
+      "dev": "eth1"
+     },
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/owned_links_untracked",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "vp0",
+      "kind": "veth",
+      "ifindex": 7
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "vp0"
+     },
+     "identities": [
+      {
+       "dev": "vp0",
+       "ifindex": 7
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/release",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": true,
+     "original": [
+      {
+       "dst": "10.9.0.0/24",
+       "dev": "eth2",
+       "table": 100,
+       "protocol": 4
+      }
+     ],
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "route",
+     "route": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "route",
+     "route": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth2",
+      "table": 100
+     },
+     "present": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "route",
+     "route": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth2",
+      "table": 100
+     },
+     "present": false
+    }
+   }
+  ]
+ },
+ {
+  "name": "route/release_restored_slot",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_route",
+    "input": {
+     "request": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false,
+     "identities": [
+      {
+       "dev": "eth1",
+       "ifindex": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "route",
+     "route": {
+      "dst": "10.9.0.0/24",
+      "dev": "eth1",
+      "table": 100
+     },
+     "present": false
+    }
+   }
+  ]
+ },
+ {
+  "name": "rule/claim_twice",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet",
+      "priority": 100,
+      "table": 200,
+      "src": "10.0.0.0/8",
+      "iif": "lan0"
+     },
+     "present": false,
+     "links": [
+      {
+       "name": "lan0",
+       "ifindex": 4
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet",
+      "priority": 100,
+      "table": 200,
+      "src": "10.0.0.0/8",
+      "iif": "lan0"
+     },
+     "present": false,
+     "links": [
+      {
+       "name": "lan0",
+       "ifindex": 4
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "rule/other_plugin",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "other",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet",
+      "priority": 100,
+      "table": 200,
+      "src": "10.0.0.0/8",
+      "iif": "lan0"
+     },
+     "present": false,
+     "links": [
+      {
+       "name": "lan0",
+       "ifindex": 4
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet",
+      "priority": 100,
+      "table": 200,
+      "src": "10.0.0.0/8",
+      "iif": "lan0"
+     },
+     "present": false,
+     "links": [
+      {
+       "name": "lan0",
+       "ifindex": 4
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "rule/original_and_release",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet6",
+      "priority": 10,
+      "table": 5,
+      "dst": "2001:db8::/32",
+      "mark": 1,
+      "mask": 255,
+      "has_mask": true
+     },
+     "present": true,
+     "original": [
+      {
+       "request": {
+        "family": "inet6",
+        "priority": 10,
+        "table": 5,
+        "dst": "2001:db8::/32",
+        "mark": 1,
+        "mask": 255,
+        "has_mask": true
+       },
+       "protocol": 3
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "rule",
+     "rule": {
+      "family": "inet6",
+      "priority": 10,
+      "table": 5,
+      "dst": "2001:db8::/32",
+      "mark": 1,
+      "mask": 255,
+      "has_mask": true
+     },
+     "present": true
+    }
+   }
+  ]
+ },
+ {
+  "name": "rule/invalid",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "ipx",
+      "priority": 1,
+      "table": 1
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_rule",
+    "input": {
+     "request": {
+      "family": "inet",
+      "priority": 1,
+      "table": 1,
+      "src": "2001:db8::/32"
+     }
+    }
+   }
+  ]
+ },
+ {
+  "name": "neigh/claim_twice",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "192.0.2.7",
+      "mac": "02:00:00:00:00:07",
+      "state": "permanent"
+     },
+     "present": false,
+     "dev_ifindex": 3
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "192.0.2.7",
+      "mac": "02:00:00:00:00:07",
+      "state": "permanent"
+     },
+     "present": false,
+     "dev_ifindex": 3
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "neigh",
+     "neigh": {
+      "interface": "eth1",
+      "ip": "192.0.2.7"
+     },
+     "present": false
+    }
+   }
+  ]
+ },
+ {
+  "name": "neigh/other_and_generation",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "other",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "192.0.2.7",
+      "mac": "02:00:00:00:00:07",
+      "state": "permanent"
+     },
+     "present": false,
+     "dev_ifindex": 3
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "192.0.2.7",
+      "mac": "02:00:00:00:00:07",
+      "state": "permanent"
+     },
+     "present": false,
+     "dev_ifindex": 3
+    }
+   },
+   {
+    "plugin": "other",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "192.0.2.7",
+      "mac": "02:00:00:00:00:08"
+     },
+     "present": true,
+     "dev_ifindex": 5,
+     "original": [
+      {
+       "request": {
+        "interface": "eth1",
+        "ip": "192.0.2.7",
+        "mac": "02:00:00:00:00:01"
+       },
+       "family": 2,
+       "link_ifindex": 3
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "neigh/invalid",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "",
+      "ip": "192.0.2.7"
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_neigh",
+    "input": {
+     "request": {
+      "interface": "eth1",
+      "ip": "nope"
+     }
+    }
+   }
+  ]
+ },
+ {
+  "name": "link/mutations",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_link_mutations",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device",
+      "mac": "02:00:00:00:00:03",
+      "mtu": 1500
+     },
+     "originals": {
+      "mtu": 1500,
+      "up": true,
+      "master": "",
+      "offload.tso": true
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_link_mutations",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device",
+      "mac": "02:00:00:00:00:03",
+      "mtu": 9000
+     },
+     "originals": {
+      "mtu": 9000
+     }
+    }
+   },
+   {
+    "plugin": "other",
+    "op": "claim_link_mutations",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device"
+     },
+     "originals": {
+      "mtu": 1400
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "link",
+     "interface": "eth1",
+     "property": "mtu",
+     "desired": 1500
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "link",
+     "interface": "eth1",
+     "property": "up",
+     "desired": false
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "link",
+     "interface": "eth1",
+     "property": "up",
+     "desired": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "views",
+    "input": null
+   }
+  ]
+ },
+ {
+  "name": "link/address",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_address",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device"
+     },
+     "request": {
+      "interface": "eth1",
+      "cidr": "10.1.0.1/24"
+     },
+     "original_present": false
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_address",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device"
+     },
+     "request": {
+      "interface": "eth1",
+      "cidr": "10.1.0.1/24"
+     },
+     "original_present": true
+    }
+   },
+   {
+    "plugin": "other",
+    "op": "claim_address",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3,
+      "kind": "device"
+     },
+     "request": {
+      "interface": "eth1",
+      "cidr": "10.1.0.1/24"
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_address",
+    "input": {
+     "link": {
+      "name": "eth1",
+      "ifindex": 3
+     },
+     "request": {
+      "interface": "eth1",
+      "cidr": "bogus"
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "address",
+     "address": {
+      "interface": "eth1",
+      "cidr": "10.1.0.1/24"
+     },
+     "present": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "address",
+     "address": {
+      "interface": "eth1",
+      "cidr": "10.1.0.1/24"
+     },
+     "present": false
+    }
+   }
+  ]
+ },
+ {
+  "name": "link/owned_links",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "vp0",
+      "kind": "veth",
+      "peer": "vp0p",
+      "ifindex": 7,
+      "mac": "02:00:00:00:00:07"
+     },
+     {
+      "name": "vp0p",
+      "kind": "veth",
+      "peer": "vp0",
+      "ifindex": 8
+     }
+    ]
+   },
+   {
+    "plugin": "other",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "vp0",
+      "kind": "veth",
+      "ifindex": 7
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "vp0",
+      "kind": "veth",
+      "peer": "vp0p",
+      "ifindex": 7,
+      "mac": "02:00:00:00:00:07"
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "vp0",
+      "kind": "veth",
+      "peer": "vp0p",
+      "ifindex": 17
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "internal",
+     "interface": "vp0",
+     "present": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "internal",
+     "interface": "missing",
+     "present": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "views",
+    "input": null
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "owned_link",
+     "interface": "vp0p"
+    }
+   },
+   {
+    "plugin": "other",
+    "op": "release",
+    "input": {
+     "kind": "owned_link",
+     "interface": "vp0"
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "release",
+    "input": {
+     "kind": "refs",
+     "property": "net.link",
+     "interface": "vp0"
+    }
+   }
+  ]
+ },
+ {
+  "name": "link/claim_invalid",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "",
+      "kind": "veth"
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": [
+     {
+      "name": "blue0",
+      "namespace": "blue",
+      "kind": "veth"
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_links",
+    "input": []
+   }
+  ]
+ },
+ {
+  "name": "resources/generic",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "claim_resources",
+    "input": [
+     {
+      "type": "net.tuntap",
+      "key": "tun0",
+      "metadata": {
+       "name": "tun0",
+       "mode": "tun",
+       "boot_id": "a"
+      }
+     },
+     {
+      "type": "net.tuntap",
+      "key": "tun0",
+      "metadata": {}
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_resources",
+    "input": [
+     {
+      "type": "net.tuntap",
+      "key": "tun0",
+      "metadata": {
+       "name": "tun0",
+       "mode": "tun",
+       "boot_id": "a"
+      }
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_resources",
+    "input": [
+     {
+      "type": "net.tuntap",
+      "key": "tun0",
+      "metadata": {
+       "name": "tun0",
+       "mode": "tun",
+       "boot_id": "b"
+      }
+     }
+    ]
+   },
+   {
+    "plugin": "other",
+    "op": "claim_resources",
+    "input": [
+     {
+      "type": "net.tuntap",
+      "key": "tun0",
+      "metadata": {}
+     }
+    ]
+   },
+   {
+    "plugin": "probe",
+    "op": "claim_resources",
+    "input": []
+   }
+  ]
+ },
+ {
+  "name": "cleanup/mixed",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "cleanup",
+    "input": null
+   },
+   {
+    "plugin": "probe",
+    "op": "views",
+    "input": null
+   }
+  ],
+  "owned": [
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link",
+    "resource_key": "br9",
+    "metadata_json": "{\"boot_id\":\"riir-boot\",\"name\":\"br9\",\"kind\":\"bridge\",\"ifindex\":20}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link",
+    "resource_key": "vp0",
+    "metadata_json": "{\"boot_id\":\"riir-boot\",\"name\":\"vp0\",\"kind\":\"veth\",\"peer\":\"vp0p\",\"ifindex\":7}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link",
+    "resource_key": "gone",
+    "metadata_json": "{\"boot_id\":\"old-boot\",\"name\":\"gone\",\"kind\":\"veth\",\"ifindex\":30}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link",
+    "resource_key": "moved",
+    "metadata_json": "{\"boot_id\":\"riir-boot\",\"name\":\"moved\",\"kind\":\"dummy\",\"ifindex\":40}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link.state",
+    "resource_key": "eth1/mtu",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"interface\":\"eth1\",\"property\":\"mtu\",\"original\":1500,\"original_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link.state",
+    "resource_key": "vp0/master",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"interface\":\"vp0\",\"property\":\"master\",\"original\":\"br9\",\"original_ifindex\":7}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link.offload",
+    "resource_key": "eth1/offload.tso",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"interface\":\"eth1\",\"property\":\"offload.tso\",\"original\":false,\"original_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.addr",
+    "resource_key": "eth1|10.1.0.1/24",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"request\":{\"interface\":\"eth1\",\"cidr\":\"10.1.0.1/24\"},\"original_present\":false,\"original_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.route",
+    "resource_key": "10.9.0.0/24|100|0",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"current\":{\"dst\":\"10.9.0.0/24\",\"dev\":\"eth1\",\"table\":100},\"current_present\":true,\"original\":[{\"dst\":\"10.9.0.0/24\",\"dev\":\"eth1\",\"table\":100,\"protocol\":4}],\"link_identities\":[{\"dev\":\"eth1\",\"ifindex\":3}]}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.rule",
+    "resource_key": "rule",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"current\":{\"family\":\"inet\",\"priority\":100,\"table\":200,\"iif\":\"eth1\"},\"current_present\":true}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.neigh",
+    "resource_key": "eth1|192.0.2.7|0",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"current\":{\"interface\":\"eth1\",\"ip\":\"192.0.2.7\",\"mac\":\"02:00:00:00:00:07\"},\"current_present\":true,\"dev_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.tuntap",
+    "resource_key": "tun0",
+    "metadata_json": "{\"name\":\"tun0\",\"namespace\":\"host\",\"mode\":\"tun\"}"
+   },
+   {
+    "plugin_id": "other",
+    "resource_type": "net.link",
+    "resource_key": "keep0",
+    "metadata_json": "{\"boot_id\":\"riir-boot\",\"name\":\"keep0\",\"kind\":\"veth\",\"ifindex\":50}"
+   }
+  ],
+  "links": [
+   {
+    "name": "eth1",
+    "ifindex": 3,
+    "kind": "device",
+    "mac": "",
+    "mtu": 9000,
+    "up": true,
+    "master": ""
+   },
+   {
+    "name": "vp0",
+    "ifindex": 7,
+    "kind": "veth",
+    "mac": "",
+    "mtu": 1500,
+    "up": false,
+    "master": "br9"
+   },
+   {
+    "name": "br9",
+    "ifindex": 20,
+    "kind": "bridge",
+    "mac": "",
+    "mtu": 1500,
+    "up": false,
+    "master": ""
+   },
+   {
+    "name": "moved",
+    "ifindex": 41,
+    "kind": "dummy",
+    "mac": "",
+    "mtu": 1500,
+    "up": false,
+    "master": ""
+   }
+  ]
+ },
+ {
+  "name": "cleanup/failures",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "cleanup",
+    "input": null
+   },
+   {
+    "plugin": "probe",
+    "op": "cleanup",
+    "input": null
+   }
+  ],
+  "owned": [
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link.state",
+    "resource_key": "eth1/weird",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"interface\":\"eth1\",\"property\":\"weird\",\"original\":1,\"original_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link.state",
+    "resource_key": "eth1/mtu",
+    "metadata_json": "{\"version\":1,\"boot_id\":\"riir-boot\",\"interface\":\"eth1\",\"property\":\"mtu\",\"original\":\"x\",\"original_ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.link",
+    "resource_key": "eth1",
+    "metadata_json": "{\"boot_id\":\"riir-boot\",\"name\":\"eth1\",\"kind\":\"device\",\"ifindex\":3}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.addr",
+    "resource_key": "bad",
+    "metadata_json": "{\"request\":"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.mystery",
+    "resource_key": "m",
+    "metadata_json": "{}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.namespace",
+    "resource_key": "blue",
+    "metadata_json": "{\"name\":\"blue\"}"
+   },
+   {
+    "plugin_id": "probe",
+    "resource_type": "net.route",
+    "resource_key": "blue/10.0.0.0/8|254|0",
+    "metadata_json": "{\"version\":1,\"current\":{\"namespace\":\"blue\",\"dst\":\"10.0.0.0/8\"},\"current_present\":true}"
+   }
+  ],
+  "links": [
+   {
+    "name": "eth1",
+    "ifindex": 3,
+    "kind": "device",
+    "mac": "",
+    "mtu": 1500,
+    "up": false,
+    "master": ""
+   }
+  ]
+ },
+ {
+  "name": "cleanup/empty",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "cleanup",
+    "input": null
+   },
+   {
+    "plugin": "",
+    "op": "cleanup",
+    "input": null
+   }
+  ]
+ },
+ {
+  "name": "migration/stage_commit",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "items",
+      "schema_version": 2,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "output": [
+      {
+       "Key": "a",
+       "DataJSON": "{\"n\":10}",
+       "Enabled": true
+      },
+      {
+       "Key": "c",
+       "DataJSON": "{\"n\":3}",
+       "Enabled": false
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "views",
+    "input": null
+   },
+   {
+    "plugin": "probe",
+    "op": "commit_migration",
+    "input": "11111111111111111111111111111111"
+   }
+  ],
+  "records": [
+   {
+    "id": 11,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"n\":1}",
+    "enabled": true,
+    "revision": 3
+   },
+   {
+    "id": 12,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "b",
+    "data_json": "{\"n\":2}",
+    "enabled": false,
+    "revision": 1
+   },
+   {
+    "id": 13,
+    "plugin_id": "other",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"o\":1}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 1,
+    "schema_digest": "d1",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "statuses": [
+   {
+    "plugin_id": "probe",
+    "target_type": "resource",
+    "target_id": "items",
+    "status": "applied",
+    "revision": 4,
+    "applied_revision": 4,
+    "last_error": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/stage_rollback",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "items",
+      "schema_version": 2,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "output": [
+      {
+       "Key": "a",
+       "DataJSON": "{\"n\":10}",
+       "Enabled": true
+      },
+      {
+       "Key": "c",
+       "DataJSON": "{\"n\":3}",
+       "Enabled": false
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "rollback_migration",
+    "input": "11111111111111111111111111111111"
+   }
+  ],
+  "records": [
+   {
+    "id": 11,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"n\":1}",
+    "enabled": true,
+    "revision": 3
+   },
+   {
+    "id": 12,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "b",
+    "data_json": "{\"n\":2}",
+    "enabled": false,
+    "revision": 1
+   },
+   {
+    "id": 13,
+    "plugin_id": "other",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"o\":1}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 1,
+    "schema_digest": "d1",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "statuses": [
+   {
+    "plugin_id": "probe",
+    "target_type": "resource",
+    "target_id": "items",
+    "status": "applied",
+    "revision": 4,
+    "applied_revision": 4,
+    "last_error": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/stage_recover",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "22222222222222222222222222222222",
+     "resource": {
+      "id": "items",
+      "schema_version": 2,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "output": []
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "other_items",
+      "schema_version": 1
+     }
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 11,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"n\":1}",
+    "enabled": true,
+    "revision": 3
+   },
+   {
+    "id": 12,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "b",
+    "data_json": "{\"n\":2}",
+    "enabled": false,
+    "revision": 1
+   },
+   {
+    "id": 13,
+    "plugin_id": "other",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"o\":1}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 1,
+    "schema_digest": "d1",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "statuses": [
+   {
+    "plugin_id": "probe",
+    "target_type": "resource",
+    "target_id": "items",
+    "status": "applied",
+    "revision": 4,
+    "applied_revision": 4,
+    "last_error": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/keep_records",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "items",
+      "schema_version": 2,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "keep": true
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "commit_migration",
+    "input": "11111111111111111111111111111111"
+   },
+   {
+    "plugin": "probe",
+    "op": "commit_migration",
+    "input": "11111111111111111111111111111111"
+   },
+   {
+    "plugin": "probe",
+    "op": "commit_migration",
+    "input": ""
+   }
+  ],
+  "records": [
+   {
+    "id": 11,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"n\":1}",
+    "enabled": true,
+    "revision": 3
+   },
+   {
+    "id": 12,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "b",
+    "data_json": "{\"n\":2}",
+    "enabled": false,
+    "revision": 1
+   },
+   {
+    "id": 13,
+    "plugin_id": "other",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"o\":1}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 1,
+    "schema_digest": "d1",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "statuses": [
+   {
+    "plugin_id": "probe",
+    "target_type": "resource",
+    "target_id": "items",
+    "status": "applied",
+    "revision": 4,
+    "applied_revision": 4,
+    "last_error": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/stale_state",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "items",
+      "schema_version": 2,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "stale_state": true
+    }
+   }
+  ],
+  "records": [
+   {
+    "id": 11,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"n\":1}",
+    "enabled": true,
+    "revision": 3
+   },
+   {
+    "id": 12,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "b",
+    "data_json": "{\"n\":2}",
+    "enabled": false,
+    "revision": 1
+   },
+   {
+    "id": 13,
+    "plugin_id": "other",
+    "resource_id": "items",
+    "record_key": "a",
+    "data_json": "{\"o\":1}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 1,
+    "schema_digest": "d1",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "statuses": [
+   {
+    "plugin_id": "probe",
+    "target_type": "resource",
+    "target_id": "items",
+    "status": "applied",
+    "revision": 4,
+    "applied_revision": 4,
+    "last_error": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/first_schema",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "stage_migration",
+    "input": {
+     "transaction": "11111111111111111111111111111111",
+     "resource": {
+      "id": "fresh",
+      "schema_version": 1,
+      "schema": {
+       "type": "object"
+      }
+     },
+     "output": [
+      {
+       "Key": "x",
+       "DataJSON": "{}",
+       "Enabled": true
+      }
+     ]
+    }
+   },
+   {
+    "plugin": "probe",
+    "op": "rollback_migration",
+    "input": "11111111111111111111111111111111"
+   }
+  ]
+ },
+ {
+  "name": "migration/rollback_unknown",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "rollback_migration",
+    "input": "11111111111111111111111111111111"
+   },
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_restore",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": true,
+    "previous_schema_version": 1,
+    "previous_schema_digest": "d1",
+    "records_json": "[{\"ID\":3,\"PluginID\":\"probe\",\"ResourceID\":\"items\",\"RecordKey\":\"old\",\"DataJSON\":\"{\\\"v\\\":1}\",\"Enabled\":true,\"Revision\":2,\"CreatedAt\":\"2025-01-01T00:00:00Z\",\"UpdatedAt\":\"2025-01-02T00:00:00Z\"}]",
+    "runtime_status_json": "{\"ID\":9,\"PluginID\":\"probe\",\"TargetType\":\"resource\",\"TargetID\":\"items\",\"Status\":\"error\",\"Revision\":3,\"AppliedRevision\":2,\"LastError\":\"boom\",\"UpdatedAt\":\"2025-03-03T00:00:00Z\"}"
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_null_status",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "null",
+    "runtime_status_json": "null"
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_empty_status",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_bad_records",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "{",
+    "runtime_status_json": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_foreign_record",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[{\"PluginID\":\"other\",\"ResourceID\":\"items\",\"RecordKey\":\"x\"}]",
+    "runtime_status_json": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_bad_status",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": "[1]"
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_foreign_status",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": "{\"PluginID\":\"probe\",\"TargetType\":\"hook\",\"TargetID\":\"items\"}"
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_missing_state",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_active_state",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "",
+    "status": "active",
+    "transaction_id": ""
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "11111111111111111111111111111111",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": ""
+   }
+  ]
+ },
+ {
+  "name": "migration/journal_blank_transaction",
+  "op": "steps",
+  "steps": [
+   {
+    "plugin": "probe",
+    "op": "recover_migrations",
+    "input": null
+   }
+  ],
+  "records": [
+   {
+    "id": 5,
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "record_key": "new",
+    "data_json": "{}",
+    "enabled": true,
+    "revision": 1
+   }
+  ],
+  "schemas": [
+   {
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "schema_version": 2,
+    "schema_digest": "d2",
+    "status": "pending",
+    "transaction_id": "11111111111111111111111111111111"
+   }
+  ],
+  "migrations": [
+   {
+    "transaction_id": "  ",
+    "plugin_id": "probe",
+    "resource_id": "items",
+    "previous_schema_exists": false,
+    "previous_schema_version": 0,
+    "previous_schema_digest": "",
+    "records_json": "[]",
+    "runtime_status_json": ""
+   }
+  ]
+ }
+]

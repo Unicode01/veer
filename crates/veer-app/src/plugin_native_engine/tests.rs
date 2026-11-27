@@ -37,13 +37,11 @@ fn write_native_manifest_only_plugin(plugins_dir: &std::path::Path, id: &str, co
     std::fs::write(plugin_dir.join(PLUGIN_MANIFEST_FILE), manifest).unwrap();
 }
 
-/// Go `loadTestPluginByID` with the resource schema rows of a completed
-/// first migration seeded (the first migration is 3c-8's).
-fn load_seeded_plugin(cfg: &Arc<Config>, id: &str, resources: &[&str]) -> LoadedPlugin {
+/// Go `loadTestPluginByID` (its reconcile runs the first resource schema
+/// migration in the throwaway database).
+fn load_seeded_plugin(cfg: &Arc<Config>, id: &str, _resources: &[&str]) -> LoadedPlugin {
     let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(cfg));
     let db = open_test_db();
-    let seeds: Vec<(&str, &str)> = resources.iter().map(|resource| (id, *resource)).collect();
-    crate::plugin_control_runtime::test_support::seed_plugin_resource_schemas(&db, &seeds);
     let rt = crate::plugin_control_runtime::test_support::new_test_runtime(&db, cfg);
     let snapshot = rt.reconcile_catalog(&catalog);
     let _ = rt.close_runtime();
@@ -186,7 +184,7 @@ fn declarative_only_plugins_have_no_handlers() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::plugin_control_runtime::test_support::{kv_data, seed_plugin_resource_schemas, TestDb};
+    use crate::plugin_control_runtime::test_support::{kv_data, TestDb};
     use crate::model::PluginAction;
     use crate::plugin_control_runtime::PluginControlManager;
     use std::time::Duration;
@@ -297,7 +295,6 @@ mod linux {
         let cfg = cfg_for(&dir);
         let plugin = load_seeded_plugin(&cfg, "native_echo", &["items"]);
         let db = open_test_db();
-        seed_plugin_resource_schemas(&db, &[("native_echo", "items")]);
         let rt = crate::plugin_control_runtime::test_support::new_test_runtime(&db, &cfg);
         let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(&cfg));
         let snapshot = rt.reconcile_catalog(&catalog);
@@ -568,7 +565,6 @@ mod linux {
 
     /// Go TestNativePluginReconcileReachesInstance.
     #[test]
-    #[ignore = "RIIR-NEEDS(3c-8): the plugin's kv.set inside onReconcile stages the reconcile's resource migration journal"]
     fn native_plugin_reconcile_reaches_instance() {
         let Some(h) = new_native_echo_harness("shared") else { return };
         wait_for("reconcile", || !h.kv("reconciles").is_empty());

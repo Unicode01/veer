@@ -99,12 +99,8 @@ impl PluginMutationGate {
     }
 }
 
-/// Go `pluginResourceMigrationTransactionRuntime`'s method the gate needs
-/// (plugin_resource_migration.go, 3c-8).
-pub trait PluginResourceMigrationTransactionBegin {
-    /// Go `BeginPluginResourceMigrationTransactionWithID`.
-    fn begin_plugin_resource_migration_transaction_with_id(&self, id: &str) -> Result<()>;
-}
+/// Go `pluginResourceMigrationTransactionRuntime` (plugin_resource_migration.go).
+pub use crate::plugin_resource_migration::PluginResourceMigrationTransactionRuntime;
 
 impl ProcessManager {
     /// Go `reconcilePluginsInBackground`: a reconcile pass the daemon
@@ -132,7 +128,7 @@ impl ProcessManager {
     /// rollback) once no reconcile pass runs. A pass owns a transaction of
     /// its own until it ends; passes that start later run inside the
     /// package's transaction, as part of the change it applies.
-    pub fn begin_plugin_resource_migration_after_pass(&self, runtime: &dyn PluginResourceMigrationTransactionBegin, id: &str) -> Result<()> {
+    pub fn begin_plugin_resource_migration_after_pass(&self, runtime: &dyn PluginResourceMigrationTransactionRuntime, id: &str) -> Result<()> {
         let _reconcile = self.plugin_reconcile_mu.lock();
         runtime.begin_plugin_resource_migration_transaction_with_id(id)
     }

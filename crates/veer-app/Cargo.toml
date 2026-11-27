@@ -88,6 +88,12 @@ getrandom = "0.4"
 # and a C toolchain cargo-zigbuild does not give it); PEM parsing comes
 # with rustls' pki-types. tokio-rustls drives it under hyper's client.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# plugin_state_backup.rs / plugin_state_restore.rs (3c-8): Go's archive/tar
+# and compress/gzip for `veer plugin backup` and `restore` archives (USTAR
+# entries; the reader also takes the PAX and GNU long names Go may write).
+# Pure Rust (miniz_oxide); no xattr support needed.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -9,7 +9,6 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, Value};
 use veer_gocompat::json::{self, GoValue};
 
-use crate::model::PluginResource;
 use crate::plugin_control_runtime::pending::{self, plugin_control_event_key};
 use crate::plugin_control_runtime::{
     plugin_control_decode_json, plugin_control_decode_upgrade_state, plugin_control_handler_name, plugin_control_raw_context, PluginControlEvent,
@@ -203,7 +202,8 @@ impl PluginControlHost {
         }
         let exported = match event.kind.as_str() {
             "upgrade_snapshot" => self.export_upgrade_state(&value),
-            "resource_migrate" => pending_export_resource_migration_result(&value, event.resource.as_ref()),
+            "resource_migrate" => crate::plugin_resource_migration::export_resource_migration_result(&value, event.resource.as_ref())
+                .map(|result| crate::plugin_resource_migration::plugin_resource_migration_result_value(&result)),
             "ebpf_state_migrate" => self.export_ebpf_state_migration_result(&value),
             "worker" => self.export_worker_result(&value),
             "action" if event.action.as_ref().is_some_and(|action| action.runtime_update == "runtime_query") => self.export_query_result(&value),
@@ -233,8 +233,8 @@ impl PluginControlHost {
             return Err(anyhow!("eBPF state migration handler must return progress"));
         }
         let data = json::marshal(&value.export()).map_err(|err| anyhow!("eBPF state migration result is not JSON serializable: {err}"))?;
-        let _ = data;
-        todo!("RIIR-NEEDS(3c-8): decode_plugin_ebpf_state_migration_result")
+        let result = crate::plugin_state_map_migration::decode_plugin_ebpf_state_migration_result(&data)?;
+        Ok(GoValue::dynamic(result))
     }
 
     /// Go `exportWorkerResult`.
@@ -246,13 +246,6 @@ impl PluginControlHost {
     pub fn export_query_result(&self, value: &Value) -> Result<GoValue> {
         export_plugin_handler_result(value, "runtime query result", PLUGIN_CONTROL_QUERY_MAX_RESULT_BYTES)
     }
-}
-
-/// Go `exportResourceMigrationResult` (plugin_resource_migration.go,
-/// RIIR-NEEDS(3c-8)).
-fn pending_export_resource_migration_result(value: &Value, resource: Option<&PluginResource>) -> Result<GoValue> {
-    let _ = (value, resource);
-    todo!("RIIR-NEEDS(3c-8): export_resource_migration_result")
 }
 
 /// Go `pluginHostEventNeedsResult`.

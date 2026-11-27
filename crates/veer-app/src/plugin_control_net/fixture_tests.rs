@@ -11,10 +11,8 @@
 //! must match byte for byte. A "pure" case runs one request normalizer,
 //! lease key or name check.
 //!
-//! Cases whose Go path takes or restores a lease reach the ownership
-//! layer's RIIR-NEEDS(3c-8) stubs (the transaction journal, 3c-7, is
-//! real): they are counted and skipped until 3c-8 lands, and then compare
-//! like the others.
+//! A case that reaches another group's `RIIR-NEEDS` stub is counted and
+//! skipped (none does since the ownership layer, 3c-8, landed).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

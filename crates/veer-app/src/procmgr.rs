@@ -900,10 +900,7 @@ pub mod pending {
         todo!("RIIR-NEEDS(3c-13): recover_plugin_package_state_if_present")
     }
 
-    /// RIIR-NEEDS(3c-8): plugin_resource_migration.go `recoverPendingPluginResourceMigrations`.
-    pub fn recover_pending_plugin_resource_migrations(_db: &Db) -> Result<()> {
-        todo!("RIIR-NEEDS(3c-8): recover_pending_plugin_resource_migrations")
-    }
+    pub use crate::plugin_resource_migration::recover_pending_plugin_resource_migrations;
 
     pub use crate::plugin_control_net::new_plugin_control_net_admin;
 

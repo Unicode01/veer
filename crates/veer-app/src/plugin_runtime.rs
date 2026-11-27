@@ -657,37 +657,5 @@ pub fn plugin_load_error(id: &str, source: &str, message: &str) -> LoadedPlugin 
 
 /// Items of other groups' Go files the catalog loader calls.
 pub mod pending {
-    use super::*;
-
-    /// Go `applyPluginDatabaseResourceUsage` (plugin_resource_limits.go,
-    /// RIIR-NEEDS(3c-8), faithful): the stored record counts and bytes per
-    /// plugin and in total, with the limit warnings.
-    pub fn apply_plugin_database_resource_usage(catalog: &mut PluginCatalog, db: &dyn RuleStore) {
-        let limits = catalog.runtime.resource_limits.clone();
-        let Ok((usage_by_plugin, global)) = veer_store::get_plugin_record_storage_usages(db) else { return };
-        catalog.runtime.resource_usage.database_records = global.records;
-        catalog.runtime.resource_usage.database_bytes = global.bytes;
-        for plugin in catalog.plugins.iter_mut() {
-            if plugin.builtin || plugin.id().is_empty() {
-                continue;
-            }
-            let (records, bytes) = usage_by_plugin.get(plugin.id()).map(|usage| (usage.records, usage.bytes)).unwrap_or((0, 0));
-            let resource_usage = plugin.resource_usage.get_or_insert_with(Default::default);
-            resource_usage.database_records = records;
-            resource_usage.database_bytes = bytes;
-            resource_usage.limit_warnings = GoSlice::default();
-            if bytes > limits.plugin_database_bytes {
-                resource_usage.limit_warnings.push(format!("plugin database usage {bytes} exceeds limit {} bytes", limits.plugin_database_bytes));
-            }
-        }
-        if catalog.runtime.resource_usage.database_bytes > limits.global_database_bytes {
-            catalog.runtime.resource_usage.limit_warnings = vec![format!(
-                "global plugin database usage {} exceeds limit {} bytes",
-                catalog.runtime.resource_usage.database_bytes, limits.global_database_bytes
-            )]
-            .into();
-        } else {
-            catalog.runtime.resource_usage.limit_warnings = GoSlice::default();
-        }
-    }
+    pub use crate::plugin_resource_limits::apply_plugin_database_resource_usage;
 }

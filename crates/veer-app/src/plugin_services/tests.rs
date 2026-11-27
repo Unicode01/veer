@@ -8,7 +8,7 @@ use super::*;
 use crate::model::{Config, PluginCatalog};
 use crate::plugin_control_runtime::pending::apply_plugin_runtime_snapshot;
 use crate::plugin_control_runtime::test_support::{
-    new_test_runtime, open_test_db, plugins_enabled_test_config, seed_plugin_resource_schemas, write_plugin_control_script, write_test_plugin, TempDir,
+    new_test_runtime, open_test_db, plugins_enabled_test_config, write_plugin_control_script, write_test_plugin, TempDir,
 };
 use crate::plugin_runtime::{load_plugin_catalog_with_state, PLUGIN_STATUS_ERROR};
 
@@ -126,7 +126,6 @@ fn service_discovery_filters_authorized_endpoints_and_calls_provider() {
     write_consumer(&dir.0, "wan_provider", true);
     let cfg = test_cfg(&dir.0);
     let db = open_test_db();
-    seed_plugin_resource_schemas(&db, &[("wan_provider", "status"), ("wan_provider", "internal")]);
     let runtime = new_test_runtime(&db, &cfg);
     let mut catalog = load_plugin_catalog_with_state(Some(&cfg), Some(&db.db as &dyn veer_store::RuleStore));
     let snapshot = runtime.reconcile_catalog(&catalog);
@@ -150,7 +149,6 @@ fn service_resolution_rejects_ambiguous_and_disabled_providers() {
     write_consumer(&dir.0, "", false);
     let cfg = test_cfg(&dir.0);
     let db = open_test_db();
-    seed_plugin_resource_schemas(&db, &[("wan_provider", "status"), ("wan_provider", "internal"), ("wan_provider_two", "status"), ("wan_provider_two", "internal")]);
     let runtime = new_test_runtime(&db, &cfg);
     let mut catalog = load_plugin_catalog_with_state(Some(&cfg), Some(&db.db as &dyn veer_store::RuleStore));
     let snapshot = runtime.reconcile_catalog(&catalog);

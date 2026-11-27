@@ -1,0 +1,1190 @@
+// Copy to internal/app/zz_riir_plugin_resources_fixture_test.go in a
+// scratch checkout of riir-go-baseline and run from internal/app with the
+// go.mod toolchain (GOTOOLCHAIN=go1.26.11). No root; the results are made
+// on Linux (the restore-journal cases hold Unix paths: Rust compares the
+// cases marked linux_only only there), e.g. a test binary cross-compiled
+// with GOOS=linux CGO_ENABLED=0 go test -c and run on any Linux host:
+//
+//	RIIR_RES_CASES=cases.json go test -run '^TestRIIRPluginResourcesGenerateCases$' .
+//	RIIR_RES_CASES=cases.json RIIR_RES_RESULTS=results.jsonl go test -run '^TestRIIRPluginResourcesFixtures$' .
+//
+// The first writes crates/veer-app/tests/fixtures/plugin_resources/cases.json,
+// the second results.jsonl. A "pure" case runs one function of
+// plugin_resource_{ownership,limits,migration}.go,
+// plugin_state_map_migration.go or plugin_state_{backup,restore}.go on its
+// input. A "steps" case runs store functions one after another on a fresh
+// test database seeded with the case's owned-resource, record,
+// schema-state, runtime-status and migration rows, each step as plugin
+// step.plugin (claims, releases, views, the owned-resource cleanup with
+// Go's recording pluginControlNetAdminTest, migration staging, commit,
+// rollback and recovery); the result is every step's value, error and
+// admin calls, and the tables at the end (times written by SQL now masked
+// as "*").
+
+package app
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/cilium/ebpf"
+
+	hv "github.com/Unicode01/veer/internal/hostvalue"
+	"github.com/Unicode01/veer/internal/store"
+)
+
+type riirResOwned struct {
+	PluginID     string `json:"plugin_id"`
+	ResourceType string `json:"resource_type"`
+	ResourceKey  string `json:"resource_key"`
+	MetadataJSON string `json:"metadata_json"`
+}
+
+type riirResRecord struct {
+	ID         int64  `json:"id"`
+	PluginID   string `json:"plugin_id"`
+	ResourceID string `json:"resource_id"`
+	RecordKey  string `json:"record_key"`
+	DataJSON   string `json:"data_json"`
+	Enabled    bool   `json:"enabled"`
+	Revision   int64  `json:"revision"`
+}
+
+type riirResSchema struct {
+	PluginID      string `json:"plugin_id"`
+	ResourceID    string `json:"resource_id"`
+	SchemaVersion int    `json:"schema_version"`
+	SchemaDigest  string `json:"schema_digest"`
+	Status        string `json:"status"`
+	TransactionID string `json:"transaction_id"`
+}
+
+type riirResStatus struct {
+	PluginID        string `json:"plugin_id"`
+	TargetType      string `json:"target_type"`
+	TargetID        string `json:"target_id"`
+	Status          string `json:"status"`
+	Revision        int64  `json:"revision"`
+	AppliedRevision int64  `json:"applied_revision"`
+	LastError       string `json:"last_error"`
+}
+
+type riirResMigration struct {
+	TransactionID         string `json:"transaction_id"`
+	PluginID              string `json:"plugin_id"`
+	ResourceID            string `json:"resource_id"`
+	PreviousSchemaExists  bool   `json:"previous_schema_exists"`
+	PreviousSchemaVersion int    `json:"previous_schema_version"`
+	PreviousSchemaDigest  string `json:"previous_schema_digest"`
+	RecordsJSON           string `json:"records_json"`
+	RuntimeStatusJSON     string `json:"runtime_status_json"`
+}
+
+type riirResLink struct {
+	Name       string `json:"name"`
+	IfIndex    int    `json:"ifindex"`
+	Kind       string `json:"kind"`
+	MAC        string `json:"mac"`
+	MTU        int    `json:"mtu"`
+	Up         bool   `json:"up"`
+	MasterName string `json:"master"`
+}
+
+type riirResStep struct {
+	Plugin string          `json:"plugin"`
+	Op     string          `json:"op"`
+	Input  json.RawMessage `json:"input"`
+}
+
+type riirResCase struct {
+	Name       string             `json:"name"`
+	Op         string             `json:"op"`
+	Input      json.RawMessage    `json:"input,omitempty"`
+	Steps      []riirResStep      `json:"steps,omitempty"`
+	Owned      []riirResOwned     `json:"owned,omitempty"`
+	Records    []riirResRecord    `json:"records,omitempty"`
+	Schemas    []riirResSchema    `json:"schemas,omitempty"`
+	Statuses   []riirResStatus    `json:"statuses,omitempty"`
+	Migrations []riirResMigration `json:"migrations,omitempty"`
+	Links      []riirResLink      `json:"links,omitempty"`
+	LinuxOnly  bool               `json:"linux_only,omitempty"`
+}
+
+type riirResStepResult struct {
+	Value json.RawMessage `json:"value,omitempty"`
+	Error string          `json:"error,omitempty"`
+	Calls []string        `json:"calls,omitempty"`
+}
+
+type riirResResult struct {
+	Name  string              `json:"name"`
+	Value json.RawMessage     `json:"value,omitempty"`
+	Error string              `json:"error,omitempty"`
+	Steps []riirResStepResult `json:"steps,omitempty"`
+	State json.RawMessage     `json:"state,omitempty"`
+}
+
+const riirResSeedTime = "2026-01-01T00:00:00Z"
+
+// riirResMask hides the times SQL now wrote; seeded and restored (2025)
+// times stay.
+func riirResMask(value string) string {
+	if value == "" || value == riirResSeedTime || strings.HasPrefix(value, "2025-") {
+		return value
+	}
+	return "*"
+}
+
+func riirResErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// riirResRefs lists refs as type=key, nil and empty alike.
+func riirResRefs(refs []pluginOwnedResourceRef) []string {
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, ref.ResourceType+"="+ref.ResourceKey)
+	}
+	return out
+}
+
+func riirResSeed(t *testing.T, db *sql.DB, c riirResCase) {
+	for _, item := range c.Owned {
+		if err := store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: item.PluginID, ResourceType: item.ResourceType, ResourceKey: item.ResourceKey, MetadataJSON: item.MetadataJSON}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range c.Records {
+		if err := store.AddPluginRecordExact(db, store.PluginRecord{
+			ID: item.ID, PluginID: item.PluginID, ResourceID: item.ResourceID, RecordKey: item.RecordKey, DataJSON: item.DataJSON,
+			Enabled: item.Enabled, Revision: item.Revision, CreatedAt: riirResSeedTime, UpdatedAt: riirResSeedTime,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range c.Schemas {
+		if err := store.UpsertPluginResourceSchemaState(db, store.PluginResourceSchemaState{
+			PluginID: item.PluginID, ResourceID: item.ResourceID, SchemaVersion: item.SchemaVersion, SchemaDigest: item.SchemaDigest, Status: item.Status, TransactionID: item.TransactionID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range c.Statuses {
+		if _, err := db.Exec(`INSERT INTO plugin_runtime_status (plugin_id, target_type, target_id, status, revision, applied_revision, last_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			item.PluginID, item.TargetType, item.TargetID, item.Status, item.Revision, item.AppliedRevision, item.LastError, riirResSeedTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range c.Migrations {
+		if err := store.AddPluginResourceMigration(db, store.PluginResourceMigration{
+			TransactionID: item.TransactionID, PluginID: item.PluginID, ResourceID: item.ResourceID, PreviousSchemaExists: item.PreviousSchemaExists,
+			PreviousSchemaVersion: item.PreviousSchemaVersion, PreviousSchemaDigest: item.PreviousSchemaDigest, RecordsJSON: item.RecordsJSON, RuntimeStatusJSON: item.RuntimeStatusJSON,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// riirResDump is the tables a case can change, in id order.
+func riirResDump(t *testing.T, db *sql.DB) json.RawMessage {
+	owned, err := store.GetPluginOwnedResources(db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedOut := make([]riirResOwned, 0, len(owned))
+	for _, item := range owned {
+		ownedOut = append(ownedOut, riirResOwned{PluginID: item.PluginID, ResourceType: item.ResourceType, ResourceKey: item.ResourceKey, MetadataJSON: item.MetadataJSON})
+	}
+	records, err := store.GetAllPluginRecords(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordsOut := make([]map[string]any, 0, len(records))
+	for _, item := range records {
+		recordsOut = append(recordsOut, map[string]any{
+			"id": item.ID, "plugin_id": item.PluginID, "resource_id": item.ResourceID, "record_key": item.RecordKey, "data_json": item.DataJSON,
+			"enabled": item.Enabled, "revision": item.Revision, "created_at": riirResMask(item.CreatedAt), "updated_at": riirResMask(item.UpdatedAt),
+		})
+	}
+	schemasOut := make([]map[string]any, 0)
+	rows, err := db.Query(`SELECT plugin_id, resource_id, schema_version, schema_digest, status, transaction_id FROM plugin_resource_schemas ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var pluginID, resourceID, digest, status, transaction string
+		var version int
+		if err := rows.Scan(&pluginID, &resourceID, &version, &digest, &status, &transaction); err != nil {
+			t.Fatal(err)
+		}
+		schemasOut = append(schemasOut, map[string]any{"plugin_id": pluginID, "resource_id": resourceID, "schema_version": version, "schema_digest": digest, "status": status, "transaction_id": transaction})
+	}
+	_ = rows.Close()
+	migrations, err := store.GetPluginResourceMigrations(db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationsOut := make([]map[string]any, 0, len(migrations))
+	for _, item := range migrations {
+		migrationsOut = append(migrationsOut, map[string]any{
+			"transaction_id": item.TransactionID, "plugin_id": item.PluginID, "resource_id": item.ResourceID, "previous_schema_exists": item.PreviousSchemaExists,
+			"previous_schema_version": item.PreviousSchemaVersion, "previous_schema_digest": item.PreviousSchemaDigest,
+			"records_json": item.RecordsJSON, "runtime_status_json": item.RuntimeStatusJSON,
+		})
+	}
+	statusesOut := make([]map[string]any, 0)
+	statusRows, err := db.Query(`SELECT plugin_id, target_type, target_id, status, revision, applied_revision, last_error, updated_at FROM plugin_runtime_status ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for statusRows.Next() {
+		var pluginID, targetType, targetID, status, lastError, updatedAt string
+		var revision, applied int64
+		if err := statusRows.Scan(&pluginID, &targetType, &targetID, &status, &revision, &applied, &lastError, &updatedAt); err != nil {
+			t.Fatal(err)
+		}
+		statusesOut = append(statusesOut, map[string]any{"plugin_id": pluginID, "target_type": targetType, "target_id": targetID, "status": status, "revision": revision, "applied_revision": applied, "last_error": lastError, "updated_at": riirResMask(updatedAt)})
+	}
+	_ = statusRows.Close()
+	data, err := json.Marshal(map[string]any{"owned": ownedOut, "records": recordsOut, "schemas": schemasOut, "migrations": migrationsOut, "statuses": statusesOut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func riirResRun(t *testing.T, c riirResCase) riirResResult {
+	result := riirResResult{Name: c.Name}
+	if c.Op != "steps" {
+		value, err := riirResPure(c.Op, []byte(c.Input))
+		result.Value, result.Error = riirResEncode(value, err)
+		return result
+	}
+	db := openTestDB(t)
+	riirResSeed(t, db, c)
+	for _, step := range c.Steps {
+		value, calls, err := riirResStoreStep(db, c, step)
+		var out riirResStepResult
+		out.Value, out.Error = riirResEncode(value, err)
+		out.Calls = calls
+		result.Steps = append(result.Steps, out)
+	}
+	result.State = riirResDump(t, db)
+	return result
+}
+
+func riirResEncode(value any, err error) (json.RawMessage, string) {
+	if err != nil {
+		return nil, err.Error()
+	}
+	if value == nil {
+		return nil, ""
+	}
+	data, marshalErr := json.Marshal(value)
+	if marshalErr != nil {
+		return nil, "marshal result: " + marshalErr.Error()
+	}
+	return data, ""
+}
+
+func riirResPure(op string, raw []byte) (any, error) {
+	switch op {
+	case "generation_changed":
+		var spec struct {
+			Previous string `json:"previous"`
+			Next     string `json:"next"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return pluginOwnedResourceGenerationChanged(spec.Previous, []byte(spec.Next)), nil
+	case "dependencies":
+		var spec riirResOwned
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		item := store.PluginOwnedResource{PluginID: spec.PluginID, ResourceType: spec.ResourceType, ResourceKey: spec.ResourceKey, MetadataJSON: spec.MetadataJSON}
+		refs, namespace := pluginOwnedResourceDependencies(item)
+		return map[string]any{"refs": riirResRefs(refs), "namespace": namespace, "priority": pluginOwnedResourceCleanupPriority(item)}, nil
+	case "limit_config":
+		var cfg PluginResourceLimitConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, err
+		}
+		normalized, err := normalizePluginResourceLimitConfig(cfg)
+		if err != nil {
+			return nil, err
+		}
+		host := pluginHostResourceLimitsFromConfig(&Config{PluginsResourceLimits: cfg})
+		return map[string]any{
+			"config": normalized, "limits": pluginResourceLimitsFromConfig(&Config{PluginsResourceLimits: cfg}),
+			"host": map[string]any{"memory": host.MemoryBytes, "global_memory": host.GlobalMemoryBytes, "process_rss": host.ProcessRSSBytes, "pids": host.PIDs, "global_pids": host.GlobalPIDs, "cpu": host.CPUPercent},
+		}, nil
+	case "map_memory":
+		var spec struct {
+			Type       uint32 `json:"type"`
+			KeySize    uint32 `json:"key_size"`
+			ValueSize  uint32 `json:"value_size"`
+			MaxEntries uint32 `json:"max_entries"`
+			Pinned     bool   `json:"pinned"`
+			CPUs       int    `json:"cpus"`
+			Depth      int    `json:"depth"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		mapSpec := &ebpf.MapSpec{Type: ebpf.MapType(spec.Type), KeySize: spec.KeySize, ValueSize: spec.ValueSize, MaxEntries: spec.MaxEntries}
+		if spec.Pinned {
+			mapSpec.Pinning = ebpf.PinByName
+		}
+		return estimatePluginMapMemory(mapSpec, spec.CPUs, spec.Depth)
+	case "aggregate_limits":
+		var spec struct {
+			Objects []PluginObjectResourceUsage `json:"objects"`
+			Limits  PluginResourceLimitConfig   `json:"limits"`
+			Counts  []int                       `json:"counts"`
+			Usage   *PluginResourceUsage        `json:"usage"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		plugin := LoadedPlugin{resourceLimits: pluginResourceLimitsFromConfig(&Config{PluginsResourceLimits: spec.Limits}), ResourceUsage: spec.Usage}
+		for i := range spec.Objects {
+			usage := spec.Objects[i]
+			plugin.Objects = append(plugin.Objects, PluginObject{ID: fmt.Sprintf("o%d", i), ResourceUsage: &usage})
+		}
+		for len(spec.Counts) < 3 {
+			spec.Counts = append(spec.Counts, 0)
+		}
+		for i := 0; i < spec.Counts[0]; i++ {
+			plugin.Resources = append(plugin.Resources, PluginResource{ID: fmt.Sprintf("r%d", i)})
+		}
+		for i := 0; i < spec.Counts[1]; i++ {
+			plugin.Hooks = append(plugin.Hooks, PluginHook{ID: fmt.Sprintf("h%d", i)})
+		}
+		for i := 0; i < spec.Counts[2]; i++ {
+			plugin.Actions = append(plugin.Actions, PluginAction{ID: fmt.Sprintf("a%d", i)})
+		}
+		if err := validatePluginSurfaceDefinitionLimits(&plugin); err != nil {
+			return nil, err
+		}
+		if err := validatePluginAggregateObjectLimits(&plugin); err != nil {
+			return nil, err
+		}
+		return plugin.ResourceUsage, nil
+	case "global_limits":
+		var spec struct {
+			LimitMB int `json:"limit_mb"`
+			Plugins []struct {
+				ID      string `json:"id"`
+				Builtin bool   `json:"builtin"`
+				Status  string `json:"status"`
+				Bytes   *int64 `json:"bytes"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		catalog := PluginCatalog{}
+		catalog.Runtime.ResourceLimits = pluginResourceLimitsFromConfig(&Config{PluginsResourceLimits: PluginResourceLimitConfig{GlobalMapMemoryMB: spec.LimitMB, PluginMapMemoryMB: 1, MapMemoryMB: 1}})
+		for _, item := range spec.Plugins {
+			plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: item.ID}, Builtin: item.Builtin, Status: item.Status, AssetBasePath: "/plugins/" + item.ID}
+			if item.Bytes != nil {
+				plugin.ResourceUsage = &PluginResourceUsage{EstimatedMapMemoryBytes: uint64(*item.Bytes)}
+			}
+			catalog.Plugins = append(catalog.Plugins, plugin)
+		}
+		enforcePluginCatalogGlobalResourceLimits(&catalog)
+		out := make([]map[string]any, 0, len(catalog.Plugins))
+		for _, plugin := range catalog.Plugins {
+			out = append(out, map[string]any{"id": plugin.ID, "status": plugin.Status, "error": plugin.Error, "asset_base_path": plugin.AssetBasePath, "runtime": plugin.Runtime})
+		}
+		return map[string]any{"plugins": out, "used": catalog.Runtime.ResourceUsage.EstimatedMapMemoryBytes}, nil
+	case "migration_result":
+		var spec struct {
+			Value    json.RawMessage `json:"value"`
+			Resource *PluginResource `json:"resource"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		if spec.Resource != nil {
+			if err := normalizePluginResourceSchema(spec.Resource); err != nil {
+				return nil, err
+			}
+		}
+		var value hv.Value = hv.Undefined()
+		if len(spec.Value) > 0 {
+			var decoded any
+			if err := json.Unmarshal(spec.Value, &decoded); err != nil {
+				return nil, err
+			}
+			value = hv.ToValue(decoded)
+		}
+		result, err := (&pluginControlHost{}).exportResourceMigrationResult(value, spec.Resource)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(result.Records))
+		for _, record := range result.Records {
+			out = append(out, map[string]any{"key": record.Key, "data_json": record.DataJSON, "enabled": record.Enabled})
+		}
+		return out, nil
+	case "ebpf_progress":
+		var data string
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return nil, err
+		}
+		return decodePluginEBPFStateMigrationResult([]byte(data))
+	case "rollback_allowed":
+		var spec struct {
+			Migrated PluginObjectStateMap            `json:"migrated"`
+			Previous map[string]PluginObjectStateMap `json:"previous"`
+			Next     map[string]PluginObjectStateMap `json:"next"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		return pluginStateMapMigrationRollbackAllowed(spec.Migrated, spec.Previous, spec.Next), nil
+	case "entry_name":
+		var name string
+		if err := json.Unmarshal(raw, &name); err != nil {
+			return nil, err
+		}
+		return normalizePluginPackageEntryName(name)
+	case "backup_manifest":
+		var manifest pluginStateBackupManifest
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return nil, err
+		}
+		files, err := validatePluginStateBackupManifest(manifest)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(files))
+		for name := range files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return names, nil
+	case "restore_journal":
+		var spec struct {
+			Journal     *pluginStateRestoreJournal `json:"journal"`
+			Database    string                     `json:"database"`
+			PluginsRoot string                     `json:"plugins_root"`
+			ID          string                     `json:"id"`
+			Digest      string                     `json:"digest"`
+			Stage       string                     `json:"stage"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		if spec.Journal == nil {
+			fresh := newPluginStateRestoreJournal(spec.ID, spec.Digest, spec.Database, spec.PluginsRoot, spec.Stage, spec.Stage+"/payload")
+			fresh.CreatedAt = riirResSeedTime
+			return fresh, nil
+		}
+		return "ok", validatePluginStateRestoreJournal(*spec.Journal, spec.Database, spec.PluginsRoot)
+	}
+	return nil, fmt.Errorf("unknown op %s", op)
+}
+
+func riirResStoreStep(db *sql.DB, c riirResCase, step riirResStep) (any, []string, error) {
+	h := &pluginControlHost{db: db, plugin: LoadedPlugin{PluginManifest: PluginManifest{ID: step.Plugin}}}
+	raw := []byte(step.Input)
+	switch step.Op {
+	case "claim_route":
+		var spec struct {
+			Request    pluginControlNetRouteRequest   `json:"request"`
+			Present    bool                           `json:"present"`
+			Original   []pluginControlNetRouteState   `json:"original"`
+			Identities []pluginOwnedRouteLinkIdentity `json:"identities"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		nothing, nothingErr := h.pluginRouteClaimWritesNothing(spec.Request, spec.Present, spec.Original, spec.Identities)
+		previous, fresh, tracked, err := h.claimPluginRouteMutation(spec.Request, spec.Present, spec.Original, spec.Identities)
+		if err != nil {
+			return nil, nil, err
+		}
+		return map[string]any{"writes_nothing": nothing, "writes_nothing_error": riirResErrText(nothingErr), "previous": previous, "fresh": fresh, "tracked": tracked}, nil, nil
+	case "claim_rule":
+		var spec struct {
+			Request  pluginControlNetRuleRequest        `json:"request"`
+			Present  bool                               `json:"present"`
+			Original []pluginControlNetRuleState        `json:"original"`
+			Links    []pluginNetTransactionLinkIdentity `json:"links"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		nothing, nothingErr := h.pluginRuleClaimWritesNothing(spec.Request, spec.Present, spec.Original, spec.Links)
+		previous, fresh, err := h.claimPluginRuleMutation(spec.Request, spec.Present, spec.Original, spec.Links)
+		if err != nil {
+			return nil, nil, err
+		}
+		return map[string]any{"writes_nothing": nothing, "writes_nothing_error": riirResErrText(nothingErr), "previous": previous, "fresh": fresh}, nil, nil
+	case "claim_neigh":
+		var spec struct {
+			Request    pluginControlNetNeighRequest       `json:"request"`
+			Present    bool                               `json:"present"`
+			Original   []pluginControlNetNeighState       `json:"original"`
+			DevIfIndex int                                `json:"dev_ifindex"`
+			Links      []pluginNetTransactionLinkIdentity `json:"links"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		nothing, nothingErr := h.pluginNeighClaimWritesNothing(spec.Request, spec.Present, spec.Original, spec.DevIfIndex, spec.Links)
+		previous, fresh, tracked, err := h.claimPluginNeighMutation(spec.Request, spec.Present, spec.Original, spec.DevIfIndex, spec.Links)
+		if err != nil {
+			return nil, nil, err
+		}
+		return map[string]any{"writes_nothing": nothing, "writes_nothing_error": riirResErrText(nothingErr), "previous": previous, "fresh": fresh, "tracked": tracked}, nil, nil
+	case "claim_link_mutations":
+		var spec struct {
+			Link      riirResLink    `json:"link"`
+			Originals map[string]any `json:"originals"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		info := pluginControlNetLinkInfo{Name: spec.Link.Name, IfIndex: spec.Link.IfIndex, Kind: spec.Link.Kind, MAC: spec.Link.MAC, MTU: spec.Link.MTU, Up: spec.Link.Up, MasterName: spec.Link.MasterName}
+		refs, err := h.claimPluginLinkMutations(info, spec.Originals, "net.link.set")
+		if err != nil {
+			return nil, nil, err
+		}
+		return riirResRefs(refs), nil, nil
+	case "claim_address":
+		var spec struct {
+			Link            riirResLink                 `json:"link"`
+			Request         pluginControlNetAddrRequest `json:"request"`
+			OriginalPresent bool                        `json:"original_present"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		info := pluginControlNetLinkInfo{Name: spec.Link.Name, IfIndex: spec.Link.IfIndex, Kind: spec.Link.Kind, MAC: spec.Link.MAC, MTU: spec.Link.MTU, Up: spec.Link.Up}
+		refs, normalized, err := h.claimPluginAddressMutation(info, spec.Request, spec.OriginalPresent, "net.addr.replace")
+		if err != nil {
+			return nil, nil, err
+		}
+		return map[string]any{"refs": riirResRefs(refs), "request": normalized}, nil, nil
+	case "claim_links":
+		var claims []pluginOwnedLinkClaim
+		if err := json.Unmarshal(raw, &claims); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, h.claimPluginOwnedLinks(claims)
+	case "claim_resources":
+		var spec []struct {
+			Type     string          `json:"type"`
+			Key      string          `json:"key"`
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		claims := make([]pluginOwnedResourceClaim, 0, len(spec))
+		for _, item := range spec {
+			var metadata any
+			if err := json.Unmarshal(item.Metadata, &metadata); err != nil {
+				return nil, nil, err
+			}
+			claims = append(claims, pluginOwnedResourceClaim{ResourceType: item.Type, ResourceKey: item.Key, Metadata: metadata})
+		}
+		refs, err := h.claimPluginOwnedResources(claims)
+		if err != nil {
+			return nil, nil, err
+		}
+		return riirResRefs(refs), nil, nil
+	case "release":
+		var spec struct {
+			Kind      string                       `json:"kind"`
+			Namespace string                       `json:"namespace"`
+			Interface string                       `json:"interface"`
+			Property  string                       `json:"property"`
+			Desired   any                          `json:"desired"`
+			Address   pluginControlNetAddrRequest  `json:"address"`
+			Route     pluginControlNetRouteRequest `json:"route"`
+			Rule      pluginControlNetRuleRequest  `json:"rule"`
+			Neigh     pluginControlNetNeighRequest `json:"neigh"`
+			Present   bool                         `json:"present"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		switch spec.Kind {
+		case "link":
+			return nil, nil, h.releaseRestoredPluginLinkLease(spec.Namespace, spec.Interface, spec.Property, spec.Desired)
+		case "address":
+			return nil, nil, h.releaseRestoredPluginAddressLease(spec.Address, spec.Present)
+		case "route":
+			return nil, nil, h.releaseRestoredPluginRouteLease(spec.Route, spec.Present)
+		case "rule":
+			return nil, nil, h.releaseRestoredPluginRuleLease(spec.Rule, spec.Present)
+		case "neigh":
+			return nil, nil, h.releaseRestoredPluginNeighLease(spec.Neigh, spec.Present)
+		case "owned_link":
+			return nil, nil, h.releasePluginOwnedLink(spec.Namespace, spec.Interface)
+		case "internal":
+			return nil, nil, h.setPluginOwnedLinkInternal(spec.Namespace, spec.Interface, spec.Present)
+		case "refs":
+			return nil, nil, releasePluginOwnedResourceRefs(db, step.Plugin, []pluginOwnedResourceRef{{spec.Property, spec.Interface}})
+		}
+		return nil, nil, fmt.Errorf("unknown release kind %s", spec.Kind)
+	case "views":
+		links, err := pluginOwnedLinks(db, step.Plugin)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, item := range links {
+			item["created_at"], item["updated_at"] = riirResMask(item["created_at"].(string)), riirResMask(item["updated_at"].(string))
+		}
+		leases, err := pluginOwnedResourceLeaseStatesByPlugin(db, []string{step.Plugin, "other"})
+		if err != nil {
+			return nil, nil, err
+		}
+		masked := map[string][]map[string]string{}
+		for id, items := range leases {
+			masked[id] = []map[string]string{}
+			for _, lease := range items {
+				masked[id] = append(masked[id], map[string]string{"type": lease.Type, "key": lease.Key})
+			}
+		}
+		views, viewsErr := pluginOwnedResourceViews(db, step.Plugin)
+		for _, item := range views {
+			item["created_at"], item["updated_at"] = riirResMask(item["created_at"].(string)), riirResMask(item["updated_at"].(string))
+		}
+		return map[string]any{"links": links, "views": views, "views_error": riirResErrText(viewsErr), "leases": masked}, nil, nil
+	case "cleanup":
+		admin := &pluginControlNetAdminTest{links: map[string]pluginControlNetLinkInfo{}}
+		for _, link := range c.Links {
+			admin.links[link.Name] = pluginControlNetLinkInfo{Name: link.Name, IfIndex: link.IfIndex, Kind: link.Kind, MAC: link.MAC, MTU: link.MTU, Up: link.Up, MasterName: link.MasterName}
+		}
+		err := cleanupPluginOwnedResources(db, admin, step.Plugin)
+		return nil, append([]string{}, admin.calls...), err
+	case "stage_migration":
+		var spec struct {
+			Transaction string                                `json:"transaction"`
+			Resource    PluginResource                        `json:"resource"`
+			Output      []pluginResourceMigrationOutputRecord `json:"output"`
+			Keep        bool                                  `json:"keep"`
+			StaleState  bool                                  `json:"stale_state"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, nil, err
+		}
+		if err := normalizePluginResourceSchema(&spec.Resource); err != nil {
+			return nil, nil, err
+		}
+		plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: step.Plugin}}
+		previousState, err := store.PluginResourceSchemaStateOrNil(db, step.Plugin, spec.Resource.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if spec.StaleState {
+			previousState = &store.PluginResourceSchemaState{PluginID: step.Plugin, ResourceID: spec.Resource.ID, SchemaVersion: 99}
+		}
+		previousRecords, err := store.GetPluginRecords(db, step.Plugin, spec.Resource.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		output := spec.Output
+		if spec.Keep {
+			output = pluginResourceMigrationOutputFromStored(previousRecords)
+		}
+		return nil, nil, stagePluginResourceMigration(db, spec.Transaction, plugin, spec.Resource, previousState, previousRecords, pluginResourceMigrationResult{Records: output})
+	case "commit_migration", "rollback_migration":
+		var transaction string
+		if err := json.Unmarshal(raw, &transaction); err != nil {
+			return nil, nil, err
+		}
+		if step.Op == "commit_migration" {
+			return nil, nil, commitPluginResourceMigrationTransaction(db, transaction)
+		}
+		return nil, nil, rollbackPluginResourceMigrationTransaction(db, transaction)
+	case "recover_migrations":
+		return nil, nil, recoverPendingPluginResourceMigrations(db)
+	}
+	return nil, nil, fmt.Errorf("unknown op %s", step.Op)
+}
+
+func TestRIIRPluginResourcesFixtures(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_RES_CASES"), os.Getenv("RIIR_RES_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_RES_CASES and RIIR_RES_RESULTS not set")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirResCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	// Claims stamp the boot id; a fixed one keeps the rows the same on
+	// every host (the Rust side sets the same one).
+	saved := pluginOwnershipBootID
+	pluginOwnershipBootID = "riir-boot"
+	defer func() { pluginOwnershipBootID = saved }()
+	var out strings.Builder
+	for _, c := range cases {
+		line, err := json.Marshal(riirResRun(t, c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- the generated cases ----
+
+func riirResPureCase(name, op, input string) riirResCase {
+	return riirResCase{Name: name, Op: op, Input: json.RawMessage(input)}
+}
+
+func riirResStepsCase(name string, steps ...riirResStep) riirResCase {
+	return riirResCase{Name: name, Op: "steps", Steps: steps}
+}
+
+func riirResS(plugin, op, input string) riirResStep {
+	return riirResStep{Plugin: plugin, Op: op, Input: json.RawMessage(input)}
+}
+
+func riirResJSON(t *testing.T, value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func riirResCases(t *testing.T) []riirResCase {
+	var cases []riirResCase
+	add := func(c riirResCase) { cases = append(cases, c) }
+
+	// pluginOwnedResourceGenerationChanged
+	for i, pair := range [][2]string{
+		{``, `{}`}, {`{}`, `x`}, {`{"boot_id":"a"}`, `{"boot_id":"b"}`}, {`{"boot_id":"a"}`, `{}`},
+		{`{"namespace":"ns1"}`, `{"namespace":"host"}`}, {`{"namespace":""}`, `{"namespace":"host"}`}, {`{"namespace":" Host "}`, `{}`},
+		{`{"namespace_identity":{"device":1,"inode":2}}`, `{"namespace_identity":{"device":1,"inode":3}}`},
+		{`{"namespace_identity":{"device":1,"inode":2}}`, `{}`},
+		{`{"original_ifindex":5}`, `{"dev_ifindex":6}`}, {`{"ifindex":5,"original_ifindex":6}`, `{"original_ifindex":5}`}, {`{"ifindex":0}`, `{"ifindex":7}`},
+		{`{"kind":"veth"}`, `{"original_kind":"dummy"}`}, {`{"kind":"veth"}`, `{}`},
+		{`{"mac":"AA:BB:CC:DD:EE:FF"}`, `{"original_mac":"aa:bb:cc:dd:ee:ff"}`}, {`{"mac":"aa:bb:cc:dd:ee:01"}`, `{"mac":"aa:bb:cc:dd:ee:02"}`},
+		{`{"link_identities":[{"dev":"a","ifindex":1}]}`, `{}`},
+		{`{"link_identities":[{"dev":"a","ifindex":1,"kind":"veth"}]}`, `{"link_identities":[{"dev":"a","ifindex":1}]}`},
+		{`{"link_identities":[{"dev":"a","ifindex":1,"mac":"AA:00:00:00:00:01"}]}`, `{"link_identities":[{"dev":"a","ifindex":1,"mac":"aa:00:00:00:00:01"}]}`},
+		{`{"link_identities":[{"dev":"a","ifindex":1}]}`, `{"link_identities":[{"dev":"a","ifindex":2}]}`},
+		{`{"ifindex":"x"}`, `{}`},
+	} {
+		add(riirResPureCase(fmt.Sprintf("generation_changed/%d", i), "generation_changed", riirResJSON(t, map[string]string{"previous": pair[0], "next": pair[1]})))
+	}
+
+	// pluginOwnedResourceDependencies and cleanup priorities
+	for i, item := range []riirResOwned{
+		{ResourceType: "net.link", ResourceKey: "ns1/vp0", MetadataJSON: `{"name":"vp0","peer":"vp0p","parent":"eth0","namespace":"ns1","kind":"veth"}`},
+		{ResourceType: "net.link", ResourceKey: "br0", MetadataJSON: `{"name":"br0","kind":"bridge"}`},
+		{ResourceType: "net.link", ResourceKey: "d0", MetadataJSON: `{"name":"d0","kind":"dummy"}`},
+		{ResourceType: "net.link", ResourceKey: "x0", MetadataJSON: `{"name":"x0","kind":"wireguard"}`},
+		{ResourceType: "net.route", ResourceKey: "r", MetadataJSON: `{"current":{"dst":"10.0.0.0/8","dev":"eth1","nexthops":[{"dev":"eth2"},{"dev":""}]}}`},
+		{ResourceType: "net.rule", ResourceKey: "r", MetadataJSON: `{"current":{"namespace":"blue","iif":"lan0","oif":"wan0"}}`},
+		{ResourceType: "net.neigh", ResourceKey: "n", MetadataJSON: `{"current":{"interface":"eth3"}}`},
+		{ResourceType: "net.link.state", ResourceKey: "s", MetadataJSON: `{"interface":"vp0","property":"master","original":"br0"}`},
+		{ResourceType: "net.link.state", ResourceKey: "s", MetadataJSON: `{"interface":"vp0","property":"master","original":7}`},
+		{ResourceType: "net.link.state", ResourceKey: "s", MetadataJSON: `{"interface":"vp0","property":"mtu","original":1500}`},
+		{ResourceType: "net.link.offload", ResourceKey: "o", MetadataJSON: `{"interface":"vp0","property":"offload.tso","original":true}`},
+		{ResourceType: "net.addr", ResourceKey: "a", MetadataJSON: `{"request":{"namespace":"blue","interface":"veth1","cidr":"10.1.0.1/24"}}`},
+		{ResourceType: "net.tuntap", ResourceKey: "tun0", MetadataJSON: `{"name":"tun0","namespace":"","mode":"tun"}`},
+		{ResourceType: "net.namespace", ResourceKey: "blue", MetadataJSON: `{"name":"blue"}`},
+		{ResourceType: "other", ResourceKey: "k", MetadataJSON: `{}`},
+		{ResourceType: "net.link", ResourceKey: "bad", MetadataJSON: `not json`},
+	} {
+		add(riirResPureCase(fmt.Sprintf("dependencies/%d", i), "dependencies", riirResJSON(t, item)))
+	}
+
+	// Limits
+	for i, cfg := range []string{
+		`{}`,
+		`{"objects_per_plugin":3,"plugin_map_memory_mb":2,"map_memory_mb":1,"global_map_memory_mb":3}`,
+		`{"objects_per_plugin":-5,"capabilities_per_plugin":100000,"instructions_per_program":10}`,
+		`{"instructions_per_program":500000,"instructions_per_plugin":400000}`,
+		`{"map_memory_mb":300}`,
+		`{"plugin_map_memory_mb":2048}`,
+		`{"plugin_database_mb":4096}`,
+		`{"blob_object_mb":300}`,
+		`{"plugin_blob_mb":4096}`,
+		`{"control_memory_mb":4096}`,
+		`{"control_process_memory_mb":600}`,
+		`{"control_pids":1000}`,
+		`{"control_cpu_percent":5,"control_pids":4096,"global_control_pids":70000}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("limit_config/%d", i), "limit_config", cfg))
+	}
+	for i, spec := range []string{
+		`{"type":1,"key_size":4,"value_size":8,"max_entries":1024,"cpus":4}`,
+		`{"type":2,"key_size":4,"value_size":3,"max_entries":10,"cpus":4}`,
+		`{"type":2,"key_size":4,"value_size":0,"max_entries":10,"cpus":4}`,
+		`{"type":5,"key_size":6,"value_size":12,"max_entries":100,"cpus":8}`,
+		`{"type":6,"key_size":4,"value_size":16,"max_entries":100,"cpus":8}`,
+		`{"type":9,"key_size":16,"value_size":64,"max_entries":65536,"cpus":2}`,
+		`{"type":11,"key_size":8,"value_size":4,"max_entries":256,"cpus":1}`,
+		`{"type":12,"key_size":4,"value_size":4,"max_entries":4,"cpus":1}`,
+		`{"type":22,"key_size":0,"value_size":8,"max_entries":32,"cpus":1}`,
+		`{"type":27,"max_entries":4096,"cpus":1}`,
+		`{"type":31,"max_entries":8192,"cpus":1}`,
+		`{"type":26,"max_entries":1,"cpus":1}`,
+		`{"type":33,"max_entries":1,"cpus":1}`,
+		`{"type":0,"max_entries":1,"cpus":1}`,
+		`{"type":99,"max_entries":1,"cpus":1}`,
+		`{"type":1,"key_size":4,"value_size":4,"max_entries":0,"cpus":1}`,
+		`{"type":1,"key_size":4,"value_size":4,"max_entries":1,"pinned":true,"cpus":1}`,
+		`{"type":1,"key_size":4,"value_size":4,"max_entries":1,"cpus":1,"depth":2}`,
+		`{"type":5,"key_size":4294967295,"value_size":4294967295,"max_entries":4294967295,"cpus":4096}`,
+		`{"type":2,"key_size":4,"value_size":4294967288,"max_entries":4294967295,"cpus":1}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("map_memory/%d", i), "map_memory", spec))
+	}
+	for i, spec := range []string{
+		`{"objects":[{"programs":2,"maps":3,"instructions":100,"estimated_map_memory_bytes":4096},{"programs":1,"maps":1,"instructions":50,"estimated_map_memory_bytes":8192}],"counts":[2,3,1],"usage":{"database_records":4,"database_bytes":99,"limit_warnings":["w"]}}`,
+		`{"objects":[{"programs":129}]}`,
+		`{"objects":[{"maps":100},{"maps":29}]}`,
+		`{"objects":[{"instructions":1048577}]}`,
+		`{"objects":[{"estimated_map_memory_bytes":268435457}]}`,
+		`{"objects":[{"instructions":18446744073709551615},{"instructions":1}]}`,
+		`{"objects":[{"programs":1}],"limits":{"objects_per_plugin":1},"counts":[0,0,0]}`,
+		`{"objects":[{},{}],"limits":{"objects_per_plugin":1}}`,
+		`{"counts":[65,0,0]}`,
+		`{"counts":[0,129,0]}`,
+		`{"counts":[0,0,3],"limits":{"actions_per_plugin":2}}`,
+		`{"objects":[{"programs":3}],"limits":{"programs_per_plugin":2}}`,
+		`{}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("aggregate_limits/%d", i), "aggregate_limits", spec))
+	}
+	for i, spec := range []string{
+		`{"limit_mb":1,"plugins":[{"id":"a","status":"active","bytes":600000},{"id":"b","status":"active","bytes":600000},{"id":"c","status":"active","bytes":400000},{"id":"d","status":"disabled","bytes":9999999},{"id":"e","builtin":true,"status":"active","bytes":9999999},{"id":"f","status":"active"}]}`,
+		`{"limit_mb":2,"plugins":[{"id":"a","status":"active","bytes":2097152},{"id":"b","status":"active","bytes":0},{"id":"c","status":"active","bytes":1}]}`,
+		`{"limit_mb":1,"plugins":[]}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("global_limits/%d", i), "global_limits", spec))
+	}
+
+	// Resource migration results
+	items := `{"id":"items","schema_version":2,"schema":{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false},"max_records":2}`
+	for i, spec := range []string{
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"n":1}},{"key":"b","data":{"n":2},"enabled":false}]}}`,
+		`{"resource":` + items + `,"value":{"records":[]}}`,
+		`{"resource":` + items + `}`,
+		`{"resource":` + items + `,"value":null}`,
+		`{"value":{"records":[]}}`,
+		`{"resource":` + items + `,"value":{}}`,
+		`{"resource":` + items + `,"value":{"records":null}}`,
+		`{"resource":` + items + `,"value":{"records":[],"extra":1}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"n":1},"bogus":true}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"n":1}},{"key":"b","data":{"n":1}},{"key":"c","data":{"n":1}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"../x","data":{"n":1}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"","data":{"n":1}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"n":1}},{"key":"a","data":{"n":2}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"n":"x"}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a","data":{"m":1}}]}}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":"a"}]}}`,
+		`{"resource":` + items + `,"value":{"records":"x"}}`,
+		`{"resource":` + items + `,"value":[1,2]}`,
+		`{"resource":` + items + `,"value":{"records":[{"key":7,"data":{"n":1}}]}}`,
+		`{"resource":{"id":"free"},"value":{"records":[{"key":"k1","data":{"z":[1,2.5,"<&>"],"a":null}}]}}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("migration_result/%d", i), "migration_result", spec))
+	}
+
+	// eBPF state migration progress
+	for i, spec := range []string{
+		`{"done":true,"processed":3}`, `{"done":false,"cursor":"0A0b","processed":1}`, `{"processed":1}`, `{"done":true,"cursor":"00"}`,
+		`{"done":false,"processed":2}`, `{"done":false,"cursor":"zz","processed":1}`, `{"done":false,"cursor":"abc","processed":1}`,
+		`{"done":true,"processed":-1}`, `{"done":true,"processed":65537}`, `{"done":true,"processed":65536}`,
+		`{"done":false,"cursor":" AB ","processed":0}`, `{"done":"yes"}`, `[]`, `x`, `{"done":true,"cursor":""}`,
+		`{"done":false,"cursor":"` + strings.Repeat("ab", 65) + `","processed":1}`, `{"done":true,"processed":1.5}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("ebpf_progress/%d", i), "ebpf_progress", riirResJSON(t, spec)))
+	}
+	for i, spec := range []string{
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":2,"migrate_from":"old"},"previous":{"old":{"name":"old","policy":"preserve","schema_version":1}},"next":{"old":{"name":"old","policy":"preserve","schema_version":1}}}`,
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":2,"migrate_from":"old"},"previous":{"old":{"name":"old","policy":"preserve","schema_version":1}},"next":{"old":{"name":"old","policy":"preserve","schema_version":2}}}`,
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":1,"migrate_from":"old"},"previous":{"old":{"name":"old","policy":"preserve","schema_version":1}},"next":{"old":{"name":"old","policy":"preserve","schema_version":1}}}`,
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":2,"migrate_from":"old"},"previous":{"old":{"name":"old","policy":"reset","schema_version":1}},"next":{"old":{"name":"old","policy":"preserve","schema_version":1}}}`,
+		`{"migrated":{"name":"m","policy":"preserve","schema_version":2,"migrate_from":"old"},"previous":{},"next":{}}`,
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":2},"previous":{},"next":{}}`,
+		`{"migrated":{"name":"m","policy":"migrate","schema_version":2,"migrate_from":"old"},"previous":{"old":{"name":"old","policy":"preserve","schema_version":1}},"next":{}}`,
+	} {
+		add(riirResPureCase(fmt.Sprintf("rollback_allowed/%d", i), "rollback_allowed", spec))
+	}
+
+	// Package entry names and backup manifests
+	for i, name := range []string{
+		"plugins/a/manifest.json", "./plugins/a", "plugins//a/", "/abs", "../x", "plugins/../x", "plugins/a\\b", "C:/x", "plugins/CON",
+		"plugins/con.txt", "plugins/COM1", "plugins/com0", "plugins/LPT9.log", "plugins/CLOCK$", "plugins/a ", "plugins/a.", "plugins/a:b",
+		"plugins/a\x00b", "", ".", "plugins/" + strings.Repeat("a", 300), "plugins/aux", "plugins/nul.tar.gz", "plugins/a<b", "plugins/\u00e9",
+		"plugins/a\tb", "plugins/a*b", "state/x/y", "plugins/a/",
+	} {
+		add(riirResPureCase(fmt.Sprintf("entry_name/%d", i), "entry_name", riirResJSON(t, name)))
+	}
+	sha := strings.Repeat("ab", 32)
+	file := func(path string, size int64) string {
+		return fmt.Sprintf(`{"path":%q,"sha256":%q,"bytes":%d}`, path, sha, size)
+	}
+	manifest := func(files ...string) string {
+		return `{"format_version":1,"created_at":"2026-01-02T03:04:05.123Z","runtime_version":"v1","files":[` + strings.Join(files, ",") + `]}`
+	}
+	for i, spec := range []string{
+		manifest(file("database/forward.db", 10), file("database/forward.db.secret.key", 3), file("plugins/a/manifest.json", 5), file("state/a/state.json", 1)),
+		manifest(file("plugins/a/manifest.json", 5)),
+		manifest(file("database/forward.db", 10), file("other/x", 1)),
+		manifest(file("database/forward.db", 10), file("plugins/../x", 1)),
+		manifest(file("database/forward.db", 10), file("./plugins/x", 1)),
+		manifest(file("database/forward.db", 10), file("database/forward.db", 1)),
+		manifest(file("database/forward.db", -1)),
+		manifest(file("database/forward.db", 1<<40)),
+		manifest(`{"path":"database/forward.db","sha256":"xyz","bytes":1}`),
+		manifest(),
+		`{"format_version":2,"created_at":"2026-01-02T03:04:05Z","runtime_version":"v1","files":[` + file("database/forward.db", 1) + `]}`,
+		`{"format_version":1,"created_at":"2026-01-02T03:04:05Z","runtime_version":"  ","files":[` + file("database/forward.db", 1) + `]}`,
+		`{"format_version":1,"created_at":"yesterday","runtime_version":"v1","files":[` + file("database/forward.db", 1) + `]}`,
+		manifest(file("database/forward.db", 1), file("plugins/CON", 1)),
+		manifest(file("database/forward.db", 1), file("database/forward.db-wal", 1)),
+	} {
+		add(riirResPureCase(fmt.Sprintf("backup_manifest/%d", i), "backup_manifest", spec))
+	}
+
+	// Restore journals (Unix paths)
+	const journalID = "0123456789abcdef0123456789abcdef"
+	database, pluginsRoot := "/var/lib/veer/forward.db", "/var/lib/veer/plugins"
+	stage := "/var/lib/veer/.veer-plugin-state-restore-" + journalID
+	add(riirResCase{Name: "restore_journal/fresh", Op: "restore_journal", LinuxOnly: true,
+		Input: json.RawMessage(riirResJSON(t, map[string]any{"id": journalID, "digest": sha, "database": database, "plugins_root": pluginsRoot, "stage": stage}))})
+	fresh := newPluginStateRestoreJournal(journalID, sha, database, pluginsRoot, stage, stage+"/payload")
+	fresh.CreatedAt = riirResSeedTime
+	mutations := []func(j *pluginStateRestoreJournal){
+		func(j *pluginStateRestoreJournal) {},
+		func(j *pluginStateRestoreJournal) { j.FormatVersion = 9 },
+		func(j *pluginStateRestoreJournal) { j.ID = "xyz" },
+		func(j *pluginStateRestoreJournal) { j.CreatedAt = "never" },
+		func(j *pluginStateRestoreJournal) { j.ArchiveSHA256 = "00" },
+		func(j *pluginStateRestoreJournal) { j.DatabasePath = "/other/forward.db" },
+		func(j *pluginStateRestoreJournal) { j.DatabasePath = "/var/lib/veer/./forward.db" },
+		func(j *pluginStateRestoreJournal) { j.PluginsRoot = "/var/lib/veer/plugins/" },
+		func(j *pluginStateRestoreJournal) { j.StageRoot = "/tmp/stage" },
+		func(j *pluginStateRestoreJournal) { j.Items = j.Items[:3] },
+		func(j *pluginStateRestoreJournal) { j.Items[1].Target = "/elsewhere" },
+		func(j *pluginStateRestoreJournal) { j.Items[0].Candidate = j.Items[0].Candidate + "/" },
+		func(j *pluginStateRestoreJournal) { j.Items[3].Desired = false },
+		func(j *pluginStateRestoreJournal) { j.Items[2].Desired = true; j.Items[2].Phase = "installed" },
+		func(j *pluginStateRestoreJournal) { j.Items[0].Phase = "weird" },
+		func(j *pluginStateRestoreJournal) { j.Phase = "applied" },
+		func(j *pluginStateRestoreJournal) { j.Phase = "unknown" },
+		func(j *pluginStateRestoreJournal) { j.Items[1].Name = "plugins" },
+	}
+	for i, mutate := range mutations {
+		journal := fresh
+		journal.Items = append([]pluginStateRestoreItem(nil), fresh.Items...)
+		mutate(&journal)
+		add(riirResCase{Name: fmt.Sprintf("restore_journal/%d", i), Op: "restore_journal", LinuxOnly: true,
+			Input: json.RawMessage(riirResJSON(t, map[string]any{"journal": journal, "database": database, "plugins_root": pluginsRoot}))})
+	}
+
+	// Store cases: leases
+	route := `{"request":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"present":false,"identities":[{"dev":"eth1","ifindex":3}]}`
+	routeOriginal := `{"request":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"present":true,"original":[{"dst":"10.9.0.0/24","dev":"eth2","table":100,"protocol":4}],"identities":[{"dev":"eth1","ifindex":3}]}`
+	add(riirResStepsCase("route/claim_twice", riirResS("probe", "claim_route", route), riirResS("probe", "claim_route", route), riirResS("probe", "views", `null`)))
+	add(riirResStepsCase("route/claim_then_change", riirResS("probe", "claim_route", routeOriginal), riirResS("probe", "claim_route", `{"request":{"dst":"10.9.0.0/24","gateway":"192.0.2.1","dev":"eth1","table":100},"present":true,"identities":[{"dev":"eth1","ifindex":3}]}`)))
+	add(riirResStepsCase("route/other_plugin", riirResS("other", "claim_route", route), riirResS("probe", "claim_route", route)))
+	add(riirResStepsCase("route/new_link_generation", riirResS("probe", "claim_route", route), riirResS("probe", "claim_route", `{"request":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"present":true,"identities":[{"dev":"eth1","ifindex":9}]}`)))
+	add(riirResStepsCase("route/invalid", riirResS("probe", "claim_route", `{"request":{"dst":"bogus"}}`), riirResS("probe", "claim_route", `{"request":{"dst":"10.0.0.0/8","gateway":"2001:db8::1"}}`), riirResS("probe", "claim_route", `{"request":{"dst":"10.0.0.0/8","dev":"eth1"},"identities":[{"dev":"eth9","ifindex":1}]}`)))
+	add(riirResStepsCase("route/namespace_without_provider", riirResS("probe", "claim_route", `{"request":{"namespace":"blue","dst":"10.9.0.0/24","dev":"eth1"},"identities":[{"dev":"eth1","ifindex":3}]}`)))
+	add(riirResStepsCase("route/owned_links_untracked",
+		riirResS("probe", "claim_links", `[{"name":"vp0","kind":"veth","ifindex":7}]`),
+		riirResS("probe", "claim_route", `{"request":{"dst":"10.9.0.0/24","dev":"vp0"},"identities":[{"dev":"vp0","ifindex":7}]}`)))
+	add(riirResStepsCase("route/release",
+		riirResS("probe", "claim_route", routeOriginal),
+		riirResS("probe", "release", `{"kind":"route","route":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"present":true}`),
+		riirResS("probe", "release", `{"kind":"route","route":{"dst":"10.9.0.0/24","dev":"eth2","table":100},"present":true}`),
+		riirResS("probe", "release", `{"kind":"route","route":{"dst":"10.9.0.0/24","dev":"eth2","table":100},"present":false}`)))
+	add(riirResStepsCase("route/release_restored_slot",
+		riirResS("probe", "claim_route", route),
+		riirResS("probe", "release", `{"kind":"route","route":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"present":false}`)))
+	rule := `{"request":{"family":"inet","priority":100,"table":200,"src":"10.0.0.0/8","iif":"lan0"},"present":false,"links":[{"name":"lan0","ifindex":4}]}`
+	add(riirResStepsCase("rule/claim_twice", riirResS("probe", "claim_rule", rule), riirResS("probe", "claim_rule", rule)))
+	add(riirResStepsCase("rule/other_plugin", riirResS("other", "claim_rule", rule), riirResS("probe", "claim_rule", rule)))
+	add(riirResStepsCase("rule/original_and_release",
+		riirResS("probe", "claim_rule", `{"request":{"family":"inet6","priority":10,"table":5,"dst":"2001:db8::/32","mark":1,"mask":255,"has_mask":true},"present":true,"original":[{"request":{"family":"inet6","priority":10,"table":5,"dst":"2001:db8::/32","mark":1,"mask":255,"has_mask":true},"protocol":3}]}`),
+		riirResS("probe", "release", `{"kind":"rule","rule":{"family":"inet6","priority":10,"table":5,"dst":"2001:db8::/32","mark":1,"mask":255,"has_mask":true},"present":true}`)))
+	add(riirResStepsCase("rule/invalid", riirResS("probe", "claim_rule", `{"request":{"family":"ipx","priority":1,"table":1}}`), riirResS("probe", "claim_rule", `{"request":{"family":"inet","priority":1,"table":1,"src":"2001:db8::/32"}}`)))
+	neigh := `{"request":{"interface":"eth1","ip":"192.0.2.7","mac":"02:00:00:00:00:07","state":"permanent"},"present":false,"dev_ifindex":3}`
+	add(riirResStepsCase("neigh/claim_twice", riirResS("probe", "claim_neigh", neigh), riirResS("probe", "claim_neigh", neigh), riirResS("probe", "release", `{"kind":"neigh","neigh":{"interface":"eth1","ip":"192.0.2.7"},"present":false}`)))
+	add(riirResStepsCase("neigh/other_and_generation",
+		riirResS("other", "claim_neigh", neigh), riirResS("probe", "claim_neigh", neigh),
+		riirResS("other", "claim_neigh", `{"request":{"interface":"eth1","ip":"192.0.2.7","mac":"02:00:00:00:00:08"},"present":true,"dev_ifindex":5,"original":[{"request":{"interface":"eth1","ip":"192.0.2.7","mac":"02:00:00:00:00:01"},"family":2,"link_ifindex":3}]}`)))
+	add(riirResStepsCase("neigh/invalid", riirResS("probe", "claim_neigh", `{"request":{"interface":"","ip":"192.0.2.7"}}`), riirResS("probe", "claim_neigh", `{"request":{"interface":"eth1","ip":"nope"}}`)))
+	add(riirResStepsCase("link/mutations",
+		riirResS("probe", "claim_link_mutations", `{"link":{"name":"eth1","ifindex":3,"kind":"device","mac":"02:00:00:00:00:03","mtu":1500},"originals":{"mtu":1500,"up":true,"master":"","offload.tso":true}}`),
+		riirResS("probe", "claim_link_mutations", `{"link":{"name":"eth1","ifindex":3,"kind":"device","mac":"02:00:00:00:00:03","mtu":9000},"originals":{"mtu":9000}}`),
+		riirResS("other", "claim_link_mutations", `{"link":{"name":"eth1","ifindex":3,"kind":"device"},"originals":{"mtu":1400}}`),
+		riirResS("probe", "release", `{"kind":"link","interface":"eth1","property":"mtu","desired":1500}`),
+		riirResS("probe", "release", `{"kind":"link","interface":"eth1","property":"up","desired":false}`),
+		riirResS("probe", "release", `{"kind":"link","interface":"eth1","property":"up","desired":true}`),
+		riirResS("probe", "views", `null`)))
+	add(riirResStepsCase("link/address",
+		riirResS("probe", "claim_address", `{"link":{"name":"eth1","ifindex":3,"kind":"device"},"request":{"interface":"eth1","cidr":"10.1.0.1/24"},"original_present":false}`),
+		riirResS("probe", "claim_address", `{"link":{"name":"eth1","ifindex":3,"kind":"device"},"request":{"interface":"eth1","cidr":"10.1.0.1/24"},"original_present":true}`),
+		riirResS("other", "claim_address", `{"link":{"name":"eth1","ifindex":3,"kind":"device"},"request":{"interface":"eth1","cidr":"10.1.0.1/24"}}`),
+		riirResS("probe", "claim_address", `{"link":{"name":"eth1","ifindex":3},"request":{"interface":"eth1","cidr":"bogus"}}`),
+		riirResS("probe", "release", `{"kind":"address","address":{"interface":"eth1","cidr":"10.1.0.1/24"},"present":true}`),
+		riirResS("probe", "release", `{"kind":"address","address":{"interface":"eth1","cidr":"10.1.0.1/24"},"present":false}`)))
+	add(riirResStepsCase("link/owned_links",
+		riirResS("probe", "claim_links", `[{"name":"vp0","kind":"veth","peer":"vp0p","ifindex":7,"mac":"02:00:00:00:00:07"},{"name":"vp0p","kind":"veth","peer":"vp0","ifindex":8}]`),
+		riirResS("other", "claim_links", `[{"name":"vp0","kind":"veth","ifindex":7}]`),
+		riirResS("probe", "claim_links", `[{"name":"vp0","kind":"veth","peer":"vp0p","ifindex":7,"mac":"02:00:00:00:00:07"}]`),
+		riirResS("probe", "claim_links", `[{"name":"vp0","kind":"veth","peer":"vp0p","ifindex":17}]`),
+		riirResS("probe", "release", `{"kind":"internal","interface":"vp0","present":true}`),
+		riirResS("probe", "release", `{"kind":"internal","interface":"missing","present":true}`),
+		riirResS("probe", "views", `null`),
+		riirResS("probe", "release", `{"kind":"owned_link","interface":"vp0p"}`),
+		riirResS("other", "release", `{"kind":"owned_link","interface":"vp0"}`),
+		riirResS("probe", "release", `{"kind":"refs","property":"net.link","interface":"vp0"}`)))
+	add(riirResStepsCase("link/claim_invalid",
+		riirResS("probe", "claim_links", `[{"name":"","kind":"veth"}]`),
+		riirResS("probe", "claim_links", `[{"name":"blue0","namespace":"blue","kind":"veth"}]`),
+		riirResS("probe", "claim_links", `[]`)))
+	add(riirResStepsCase("resources/generic",
+		riirResS("probe", "claim_resources", `[{"type":"net.tuntap","key":"tun0","metadata":{"name":"tun0","mode":"tun","boot_id":"a"}},{"type":"net.tuntap","key":"tun0","metadata":{}}]`),
+		riirResS("probe", "claim_resources", `[{"type":"net.tuntap","key":"tun0","metadata":{"name":"tun0","mode":"tun","boot_id":"a"}}]`),
+		riirResS("probe", "claim_resources", `[{"type":"net.tuntap","key":"tun0","metadata":{"name":"tun0","mode":"tun","boot_id":"b"}}]`),
+		riirResS("other", "claim_resources", `[{"type":"net.tuntap","key":"tun0","metadata":{}}]`),
+		riirResS("probe", "claim_resources", `[]`)))
+
+	// Store cases: cleanup
+	boot := "riir-boot"
+	cleanup := riirResStepsCase("cleanup/mixed", riirResS("probe", "cleanup", `null`), riirResS("probe", "views", `null`))
+	cleanup.Owned = []riirResOwned{
+		{PluginID: "probe", ResourceType: "net.link", ResourceKey: "br9", MetadataJSON: fmt.Sprintf(`{"boot_id":%q,"name":"br9","kind":"bridge","ifindex":20}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link", ResourceKey: "vp0", MetadataJSON: fmt.Sprintf(`{"boot_id":%q,"name":"vp0","kind":"veth","peer":"vp0p","ifindex":7}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link", ResourceKey: "gone", MetadataJSON: `{"boot_id":"old-boot","name":"gone","kind":"veth","ifindex":30}`},
+		{PluginID: "probe", ResourceType: "net.link", ResourceKey: "moved", MetadataJSON: fmt.Sprintf(`{"boot_id":%q,"name":"moved","kind":"dummy","ifindex":40}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link.state", ResourceKey: "eth1/mtu", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"interface":"eth1","property":"mtu","original":1500,"original_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link.state", ResourceKey: "vp0/master", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"interface":"vp0","property":"master","original":"br9","original_ifindex":7}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link.offload", ResourceKey: "eth1/offload.tso", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"interface":"eth1","property":"offload.tso","original":false,"original_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.addr", ResourceKey: "eth1|10.1.0.1/24", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"request":{"interface":"eth1","cidr":"10.1.0.1/24"},"original_present":false,"original_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.route", ResourceKey: "10.9.0.0/24|100|0", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"current":{"dst":"10.9.0.0/24","dev":"eth1","table":100},"current_present":true,"original":[{"dst":"10.9.0.0/24","dev":"eth1","table":100,"protocol":4}],"link_identities":[{"dev":"eth1","ifindex":3}]}`, boot)},
+		{PluginID: "probe", ResourceType: "net.rule", ResourceKey: "rule", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"current":{"family":"inet","priority":100,"table":200,"iif":"eth1"},"current_present":true}`, boot)},
+		{PluginID: "probe", ResourceType: "net.neigh", ResourceKey: "eth1|192.0.2.7|0", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"current":{"interface":"eth1","ip":"192.0.2.7","mac":"02:00:00:00:00:07"},"current_present":true,"dev_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.tuntap", ResourceKey: "tun0", MetadataJSON: `{"name":"tun0","namespace":"host","mode":"tun"}`},
+		{PluginID: "other", ResourceType: "net.link", ResourceKey: "keep0", MetadataJSON: fmt.Sprintf(`{"boot_id":%q,"name":"keep0","kind":"veth","ifindex":50}`, boot)},
+	}
+	cleanup.Links = []riirResLink{
+		{Name: "eth1", IfIndex: 3, Kind: "device", MTU: 9000, Up: true},
+		{Name: "vp0", IfIndex: 7, Kind: "veth", MTU: 1500, MasterName: "br9"},
+		{Name: "br9", IfIndex: 20, Kind: "bridge", MTU: 1500},
+		{Name: "moved", IfIndex: 41, Kind: "dummy", MTU: 1500},
+	}
+	add(cleanup)
+	broken := riirResStepsCase("cleanup/failures", riirResS("probe", "cleanup", `null`), riirResS("probe", "cleanup", `null`))
+	broken.Owned = []riirResOwned{
+		{PluginID: "probe", ResourceType: "net.link.state", ResourceKey: "eth1/weird", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"interface":"eth1","property":"weird","original":1,"original_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link.state", ResourceKey: "eth1/mtu", MetadataJSON: fmt.Sprintf(`{"version":1,"boot_id":%q,"interface":"eth1","property":"mtu","original":"x","original_ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.link", ResourceKey: "eth1", MetadataJSON: fmt.Sprintf(`{"boot_id":%q,"name":"eth1","kind":"device","ifindex":3}`, boot)},
+		{PluginID: "probe", ResourceType: "net.addr", ResourceKey: "bad", MetadataJSON: `{"request":`},
+		{PluginID: "probe", ResourceType: "net.mystery", ResourceKey: "m", MetadataJSON: `{}`},
+		{PluginID: "probe", ResourceType: "net.namespace", ResourceKey: "blue", MetadataJSON: `{"name":"blue"}`},
+		{PluginID: "probe", ResourceType: "net.route", ResourceKey: "blue/10.0.0.0/8|254|0", MetadataJSON: `{"version":1,"current":{"namespace":"blue","dst":"10.0.0.0/8"},"current_present":true}`},
+	}
+	broken.Links = []riirResLink{{Name: "eth1", IfIndex: 3, Kind: "device", MTU: 1500}}
+	add(broken)
+	add(riirResStepsCase("cleanup/empty", riirResS("probe", "cleanup", `null`), riirResS("", "cleanup", `null`)))
+
+	// Store cases: resource migrations
+	const tx1, tx2 = "11111111111111111111111111111111", "22222222222222222222222222222222"
+	itemsV2 := `{"id":"items","schema_version":2,"schema":{"type":"object"}}`
+	seeded := func(c riirResCase) riirResCase {
+		c.Records = []riirResRecord{
+			{ID: 11, PluginID: "probe", ResourceID: "items", RecordKey: "a", DataJSON: `{"n":1}`, Enabled: true, Revision: 3},
+			{ID: 12, PluginID: "probe", ResourceID: "items", RecordKey: "b", DataJSON: `{"n":2}`, Enabled: false, Revision: 1},
+			{ID: 13, PluginID: "other", ResourceID: "items", RecordKey: "a", DataJSON: `{"o":1}`, Enabled: true, Revision: 1},
+		}
+		c.Schemas = []riirResSchema{{PluginID: "probe", ResourceID: "items", SchemaVersion: 1, SchemaDigest: "d1", Status: "active"}}
+		c.Statuses = []riirResStatus{{PluginID: "probe", TargetType: "resource", TargetID: "items", Status: "applied", Revision: 4, AppliedRevision: 4}}
+		return c
+	}
+	output := `[{"Key":"a","DataJSON":"{\"n\":10}","Enabled":true},{"Key":"c","DataJSON":"{\"n\":3}","Enabled":false}]`
+	add(seeded(riirResStepsCase("migration/stage_commit",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":`+itemsV2+`,"output":`+output+`}`),
+		riirResS("probe", "views", `null`),
+		riirResS("probe", "commit_migration", `"`+tx1+`"`))))
+	add(seeded(riirResStepsCase("migration/stage_rollback",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":`+itemsV2+`,"output":`+output+`}`),
+		riirResS("probe", "rollback_migration", `"`+tx1+`"`))))
+	add(seeded(riirResStepsCase("migration/stage_recover",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx2+`","resource":`+itemsV2+`,"output":[]}`),
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":{"id":"other_items","schema_version":1}}`),
+		riirResS("probe", "recover_migrations", `null`))))
+	add(seeded(riirResStepsCase("migration/keep_records",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":`+itemsV2+`,"keep":true}`),
+		riirResS("probe", "commit_migration", `"`+tx1+`"`),
+		riirResS("probe", "commit_migration", `"`+tx1+`"`),
+		riirResS("probe", "commit_migration", `""`))))
+	add(seeded(riirResStepsCase("migration/stale_state",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":`+itemsV2+`,"stale_state":true}`))))
+	add(riirResStepsCase("migration/first_schema",
+		riirResS("probe", "stage_migration", `{"transaction":"`+tx1+`","resource":{"id":"fresh","schema_version":1,"schema":{"type":"object"}},"output":[{"Key":"x","DataJSON":"{}","Enabled":true}]}`),
+		riirResS("probe", "rollback_migration", `"`+tx1+`"`)))
+	add(riirResStepsCase("migration/rollback_unknown", riirResS("probe", "rollback_migration", `"`+tx1+`"`), riirResS("probe", "recover_migrations", `null`)))
+	journalCase := func(name string, migration riirResMigration, schema *riirResSchema) {
+		c := riirResStepsCase(name, riirResS("probe", "recover_migrations", `null`))
+		c.Migrations = []riirResMigration{migration}
+		if schema != nil {
+			c.Schemas = []riirResSchema{*schema}
+		}
+		c.Records = []riirResRecord{{ID: 5, PluginID: "probe", ResourceID: "items", RecordKey: "new", DataJSON: `{}`, Enabled: true, Revision: 1}}
+		add(c)
+	}
+	pending := &riirResSchema{PluginID: "probe", ResourceID: "items", SchemaVersion: 2, SchemaDigest: "d2", Status: "pending", TransactionID: tx1}
+	backup := `[{"ID":3,"PluginID":"probe","ResourceID":"items","RecordKey":"old","DataJSON":"{\"v\":1}","Enabled":true,"Revision":2,"CreatedAt":"2025-01-01T00:00:00Z","UpdatedAt":"2025-01-02T00:00:00Z"}]`
+	status := `{"ID":9,"PluginID":"probe","TargetType":"resource","TargetID":"items","Status":"error","Revision":3,"AppliedRevision":2,"LastError":"boom","UpdatedAt":"2025-03-03T00:00:00Z"}`
+	journalCase("migration/journal_restore", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", PreviousSchemaExists: true, PreviousSchemaVersion: 1, PreviousSchemaDigest: "d1", RecordsJSON: backup, RuntimeStatusJSON: status}, pending)
+	journalCase("migration/journal_null_status", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `null`, RuntimeStatusJSON: `null`}, pending)
+	journalCase("migration/journal_empty_status", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`}, pending)
+	journalCase("migration/journal_bad_records", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `{`}, pending)
+	journalCase("migration/journal_foreign_record", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[{"PluginID":"other","ResourceID":"items","RecordKey":"x"}]`}, pending)
+	journalCase("migration/journal_bad_status", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`, RuntimeStatusJSON: `[1]`}, pending)
+	journalCase("migration/journal_foreign_status", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`, RuntimeStatusJSON: `{"PluginID":"probe","TargetType":"hook","TargetID":"items"}`}, pending)
+	journalCase("migration/journal_missing_state", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`}, nil)
+	journalCase("migration/journal_active_state", riirResMigration{TransactionID: tx1, PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`}, &riirResSchema{PluginID: "probe", ResourceID: "items", SchemaVersion: 2, Status: "active"})
+	journalCase("migration/journal_blank_transaction", riirResMigration{TransactionID: "  ", PluginID: "probe", ResourceID: "items", RecordsJSON: `[]`}, pending)
+	return cases
+}
+
+func TestRIIRPluginResourcesGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_RES_CASES")
+	if path == "" {
+		t.Skip("RIIR_RES_CASES is not set")
+	}
+	data, err := json.MarshalIndent(riirResCases(t), "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

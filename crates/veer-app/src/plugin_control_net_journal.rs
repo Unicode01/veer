@@ -1036,40 +1036,7 @@ pub fn plugin_net_transaction_lease_superseded(entry: &PluginNetTransactionEntry
 
 /// Items of plugin_resource_ownership.go (3c-8) the journal needs.
 pub mod pending {
-    use std::sync::Arc;
-
-    use anyhow::{anyhow, Result};
-
-    use crate::model::PluginControlNetNamespaceIdentity;
-    use crate::plugin_control::normalize_plugin_control_namespace;
-    use crate::plugin_control_net::PluginControlNetAdmin;
-    use crate::plugin_control_net_scope::plugin_control_net_admin_in_namespace;
-    use crate::plugin_control_netns::plugin_control_namespace_identity_equal;
-
-    /// Go `pluginControlNetAdminForOwnedNamespace` (RIIR-NEEDS(3c-8),
-    /// faithful): the admin of `namespace` while it is the one with the
-    /// `expected` identity (any, when the identity is unset); `(None,
-    /// false)` when it is gone or replaced.
-    pub fn plugin_control_net_admin_for_owned_namespace(
-        admin: &Arc<dyn PluginControlNetAdmin>,
-        namespace: &str,
-        expected: &PluginControlNetNamespaceIdentity,
-    ) -> Result<(Option<Arc<dyn PluginControlNetAdmin>>, bool)> {
-        let namespace = normalize_plugin_control_namespace(namespace);
-        if namespace == "host" {
-            return Ok((Some(admin.clone()), true));
-        }
-        let Some(provider) = admin.network_provider() else { return Err(anyhow!("network namespace provider is unavailable")) };
-        let (info, present) = provider.namespace_lookup(&namespace)?;
-        if !present {
-            return Ok((None, false));
-        }
-        if (expected.device != 0 || expected.inode != 0) && !plugin_control_namespace_identity_equal(&info.identity, expected) {
-            return Ok((None, false));
-        }
-        let scoped = plugin_control_net_admin_in_namespace(admin.clone(), &namespace)?;
-        Ok((Some(scoped), true))
-    }
+    pub use crate::plugin_resource_ownership::plugin_control_net_admin_for_owned_namespace;
 }
 
 #[cfg(test)]

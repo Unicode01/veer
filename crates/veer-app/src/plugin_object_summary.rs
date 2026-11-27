@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::{anyhow, Result};
-use veer_ebpf::{CollectionSpec, MapSpec, MapType, PinType};
+use veer_ebpf::{CollectionSpec, MapType};
 
 use crate::model::{PluginObjectProgram, PluginObjectResourceUsage, PluginObjectStateMap, PluginResourceLimits};
 use crate::plugin_manifest::pending::{PLUGIN_OBJECT_MAP_MIGRATE, PLUGIN_OBJECT_MAP_PRESERVE, PLUGIN_OBJECT_MAX_SIZE};
@@ -155,113 +155,7 @@ pub fn load_verified_plugin_object_spec_summary(object_path: &str, expected_sha2
     Ok(summary)
 }
 
-/// Items of plugin_resource_limits.go (group 3c-8) the summary needs.
+/// Items of plugin_resource_limits.go (3c-8) the summary needs.
 pub mod pending {
-    use super::*;
-
-    /// RIIR-NEEDS(3c-8): plugin_resource_limits.go `pluginObjectCPUs`
-    /// (faithful; Go's runtime.NumCPU is the process's CPU affinity count,
-    /// here std's available parallelism).
-    pub fn plugin_object_cpus() -> i64 {
-        #[allow(unused_mut)]
-        let mut cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64;
-        #[cfg(target_os = "linux")]
-        if let Ok(possible) = veer_ebpf::features::possible_cpu() {
-            cpus = cpus.max(possible as i64);
-        }
-        cpus.max(1)
-    }
-
-    /// RIIR-NEEDS(3c-8): plugin_resource_limits.go `estimatePluginMapMemory`
-    /// (faithful, except that veer-ebpf's MapSpec has no InnerMap: the
-    /// inner map of a map-of-maps is not added, RIIR-NEEDS(veer-ebpf)).
-    pub fn estimate_plugin_map_memory(spec: Option<&MapSpec>, cpus: i64, depth: i64) -> Result<u64> {
-        let Some(spec) = spec else {
-            return Err(anyhow!("map spec is nil"));
-        };
-        if depth > 1 {
-            return Err(anyhow!("nested map depth exceeds one"));
-        }
-        if spec.max_entries == 0 {
-            return Err(anyhow!("max_entries must be positive"));
-        }
-        if spec.pinning != PinType::NONE {
-            return Err(anyhow!("map pinning is not managed by the plugin runtime"));
-        }
-        let entries = spec.max_entries as u64;
-        let key = align_plugin_map_bytes(spec.key_size as u64);
-        let value = align_plugin_map_bytes(spec.value_size as u64);
-        let cpus = cpus as u64;
-        let mut entry_bytes = match spec.map_type {
-            MapType::RING_BUF | MapType::USER_RINGBUF => return Ok(entries),
-            MapType::ARENA | MapType::STRUCT_OPS_MAP => {
-                return Err(anyhow!("map type {} is not supported for external plugins", spec.map_type));
-            }
-            MapType::ARRAY
-            | MapType::PROGRAM_ARRAY
-            | MapType::PERF_EVENT_ARRAY
-            | MapType::CGROUP_ARRAY
-            | MapType::ARRAY_OF_MAPS
-            | MapType::DEV_MAP
-            | MapType::CPU_MAP
-            | MapType::XSK_MAP
-            | MapType::REUSEPORT_SOCK_ARRAY => value,
-            MapType::HASH | MapType::LRU_HASH | MapType::LRU_CPU_HASH | MapType::LPM_TRIE | MapType::HASH_OF_MAPS | MapType::DEV_MAP_HASH | MapType::SOCK_HASH => {
-                key.wrapping_add(value).wrapping_add(32)
-            }
-            MapType::PER_CPU_HASH => key.wrapping_add(value.wrapping_mul(cpus)).wrapping_add(32),
-            MapType::PER_CPU_ARRAY => value.wrapping_mul(cpus),
-            MapType::QUEUE
-            | MapType::STACK
-            | MapType::BLOOM_FILTER
-            | MapType::STACK_TRACE
-            | MapType::SOCK_MAP
-            | MapType::CGROUP_STORAGE
-            | MapType::PER_CPU_CGROUP_STORAGE
-            | MapType::SK_STORAGE
-            | MapType::INODE_STORAGE
-            | MapType::TASK_STORAGE
-            | MapType::CGRP_STORAGE => key.wrapping_add(value).wrapping_add(32),
-            other => return Err(anyhow!("map type {other} is not supported for external plugins")),
-        };
-        if entry_bytes == 0 {
-            entry_bytes = 8;
-        }
-        let Some(bytes) = safe_mul_uint64(entries, entry_bytes) else {
-            return Err(anyhow!("memory estimate overflow"));
-        };
-        // Include map metadata and allocator slack.
-        let overhead = 4096u64;
-        if bytes > u64::MAX - overhead {
-            return Err(anyhow!("memory estimate overflow"));
-        }
-        Ok(bytes + overhead)
-    }
-
-    /// RIIR-NEEDS(3c-8): `alignPluginMapBytes` (faithful).
-    pub fn align_plugin_map_bytes(value: u64) -> u64 {
-        if value == 0 {
-            return 0;
-        }
-        (value + 7) & !7
-    }
-
-    /// RIIR-NEEDS(3c-8): `safeMulUint64` (faithful).
-    pub fn safe_mul_uint64(a: u64, b: u64) -> Option<u64> {
-        if a == 0 || b == 0 {
-            return Some(0);
-        }
-        a.checked_mul(b)
-    }
-
-    /// RIIR-NEEDS(3c-8): `safeAddUint64` (faithful).
-    pub fn safe_add_uint64(target: &mut u64, value: u64) -> bool {
-        match target.checked_add(value) {
-            Some(sum) => {
-                *target = sum;
-                true
-            }
-            None => false,
-        }
-    }
+    pub use crate::plugin_resource_limits::{align_plugin_map_bytes, estimate_plugin_map_memory, plugin_object_cpus, safe_add_uint64, safe_mul_uint64};
 }

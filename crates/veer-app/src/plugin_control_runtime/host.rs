@@ -1127,21 +1127,6 @@ impl PluginControlHost {
         Ok(())
     }
 
-    /// Go `preparePluginResourceMutation` (plugin_resource_migration.go).
-    pub fn prepare_plugin_resource_mutation(&self, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<()> {
-        let Some(db) = self.db() else { return Err(anyhow!("plugin resource store is unavailable")) };
-        let transaction = self.resource_mutation_transaction();
-        if transaction.is_empty() {
-            return veer_store::ensure_plugin_resource_mutation_allowed(&db, plugin.id(), &resource.id);
-        }
-        let Some(rt) = self.runtime() else { return Err(anyhow!("plugin control runtime is unavailable")) };
-        pending::prepare_plugin_resource_mutation(&rt, &transaction, plugin, resource)
-    }
-
-    /// Go `ensurePluginResourceMutationAllowed`.
-    pub fn ensure_plugin_resource_mutation_allowed(&self, db: &dyn RuleStore, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<()> {
-        veer_store::ensure_plugin_resource_mutation_allowed_for_transaction(db, plugin.id(), &resource.id, &self.resource_mutation_transaction())
-    }
 }
 
 /// Go `pluginControlRegistrationPermissionAllowed`.

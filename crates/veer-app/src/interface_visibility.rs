@@ -97,55 +97,14 @@ pub fn user_host_network_interfaces(
     infos.iter().filter(|info| !hidden.contains(&info.name)).cloned().collect()
 }
 
-/// Types and functions of later groups this module uses. They are small
-/// and pure, so they are faithful copies (the tests need them); the
-/// coordinator replaces them with the owners' ports at merge.
+/// Types and functions of later groups this module uses, re-exported from
+/// their owners' modules.
 pub mod pending {
-    use std::sync::OnceLock;
-
-    use crate::config::go_trim_space;
-
-    /// RIIR-NEEDS(3c-8): plugin_resource_ownership.go `pluginOwnedResourceTypeLink`.
-    pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK: &str = "net.link";
-
     pub use crate::plugin_control_net::{PluginControlNetLinkInfo, PluginControlNetLinkStatistics};
 
     pub use crate::plugin_control::normalize_plugin_control_namespace;
 
-    /// RIIR-NEEDS(3c-8): plugin_resource_ownership.go
-    /// `pluginOwnedLinkIdentityMatches`.
-    pub fn plugin_owned_link_identity_matches(info: &PluginControlNetLinkInfo, if_index: i64, kind: &str, mac: &str) -> bool {
-        if if_index > 0 && info.if_index != if_index {
-            return false;
-        }
-        if !kind.is_empty() && !info.kind.is_empty() && info.kind != kind {
-            return false;
-        }
-        if !mac.is_empty() && !info.mac.is_empty() && !veer_gocompat::strings::equal_fold(&info.mac, mac) {
-            return false;
-        }
-        true
-    }
-
-    /// RIIR-NEEDS(3c-8): plugin_resource_ownership.go `pluginOwnershipBootID`
-    /// (read once from /proc/sys/kernel/random/boot_id; Go tests replace the
-    /// variable).
-    pub fn plugin_ownership_boot_id() -> String {
-        static BOOT_ID: OnceLock<String> = OnceLock::new();
-        BOOT_ID
-            .get_or_init(|| {
-                let Ok(raw) = std::fs::read("/proc/sys/kernel/random/boot_id") else {
-                    return String::new();
-                };
-                let raw = String::from_utf8_lossy(&raw);
-                let value = go_trim_space(&raw);
-                if value.len() > 128 || value.contains(['\0', '\r', '\n']) {
-                    return String::new();
-                }
-                value.to_string()
-            })
-            .clone()
-    }
+    pub use crate::plugin_resource_ownership::{plugin_owned_link_identity_matches, plugin_ownership_boot_id, PLUGIN_OWNED_RESOURCE_TYPE_LINK};
 }
 
 #[cfg(test)]

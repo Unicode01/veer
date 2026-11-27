@@ -2,11 +2,6 @@
 //! plugin_control_net_multipath_test.go and the net admin cases of
 //! plugin_runtime_test.go (JS test plugins through the test engine, the
 //! recording admin of test_support).
-//!
-//! The cases that create links or take leases are ported whole and
-//! ignored until the ownership layer (3c-8, plugin_resource_ownership.go)
-//! lands: its claims are stubs here (the transaction journal,
-//! plugin_control_net_journal.go, is real).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -145,10 +140,8 @@ impl NetPlugin {
         write_test_plugin(&dir.0, "control_plugin", manifest);
         write_plugin_control_script(&dir.0, "control_plugin", source);
         let cfg = test_config(&dir.0);
-        let plugin = load_seeded_test_plugin(&cfg);
+        let plugin = load_test_plugin_by_id(&cfg, "control_plugin");
         let db = open_test_db();
-        // The events resource's schema state (its migration is 3c-8's).
-        seed_plugin_resource_schemas(&db, &[("control_plugin", "events")]);
         let rt = new_test_runtime(&db, &cfg);
         let admin = Arc::new(admin);
         *rt.ext.net_admin.lock() = Some(admin.clone());
@@ -162,22 +155,6 @@ impl NetPlugin {
     fn record(&self, key: &str) -> String {
         veer_store::get_plugin_record(&self.db.db, "control_plugin", "events", key).unwrap_or_else(|err| panic!("GetPluginRecord(events/{key}) error = {err:#}")).data_json
     }
-}
-
-/// Go `loadTestPluginByID` for a plugin that may declare the `events`
-/// resource: the throwaway database has its schema state (the first
-/// resource migration is 3c-8's).
-fn load_seeded_test_plugin(cfg: &Arc<crate::model::Config>) -> LoadedPlugin {
-    let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(cfg));
-    let db = open_test_db();
-    seed_plugin_resource_schemas(&db, &[("control_plugin", "events")]);
-    let rt = new_test_runtime(&db, cfg);
-    let snapshot = rt.reconcile_catalog(&catalog);
-    let _ = rt.close_runtime();
-    apply_plugin_runtime_snapshot(&mut catalog, &snapshot);
-    let plugin = catalog.plugins.iter().find(|plugin| plugin.id() == "control_plugin").cloned().expect("control_plugin in the catalog");
-    assert_eq!(plugin.status, "active", "control_plugin status = {} error={}", plugin.status, plugin.error);
-    plugin
 }
 
 impl Drop for NetPlugin {
@@ -217,7 +194,6 @@ fn veer_link_create() -> String {
 
 /// Go TestPluginGojaControlNetAdminAPIUsesHostController.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): link ownership claims and the route/rule/neighbour leases (plugin_resource_ownership.go)"]
 fn net_admin_api_uses_host_controller() {
     let net_access = r#", "net_access": [{
       "interfaces": ["br*"],
@@ -688,7 +664,6 @@ fn assert_no_plugin_net_transactions(db: &veer_store::Db) {
 
 /// Go TestPluginControlNetTransactionsApplyAllGroups.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the route/rule/neighbour leases the transactions claim"]
 fn transactions_apply_all_groups() {
     let run = lease_plugin(
         "net_batch",
@@ -720,7 +695,6 @@ exports.onAction = function () {
 
 /// Go TestPluginControlNetTransactionReleasesRestoredAbsentLease.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the route leases the transaction claims"]
 fn transaction_releases_restored_absent_lease() {
     let run = lease_plugin(
         "net_batch_release",
@@ -738,7 +712,6 @@ exports.onAction = function () {
 
 /// Go TestPluginControlNetTransactionsRollbackOnMutationFailure.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the leases a rolled-back transaction claimed"]
 fn transactions_rollback_on_mutation_failure() {
     let route = |dst: &str| PluginControlNetRouteRequest { dst: dst.into(), dev: "host0".into(), table: 100, ..Default::default() };
     let rule = |priority: i64| PluginControlNetRuleRequest { family: "ipv4".into(), priority, table: 100, iif: "host0".into(), ..Default::default() };
@@ -911,7 +884,6 @@ fn multipath_route_checks_every_interface_permission() {
 
 /// Go TestPluginControlMultipathRouteIsLeasedAndRestored.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the route lease and its restore on deactivation"]
 fn multipath_route_is_leased_and_restored() {
     let request = PluginControlNetRouteRequest {
         dst: "198.51.100.0/24".into(),

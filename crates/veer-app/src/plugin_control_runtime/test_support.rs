@@ -176,26 +176,6 @@ pub fn set_test_plugin_control_sha(plugins_dir: &Path, name: &str) {
     std::fs::write(&manifest_path, json::marshal_indent(&GoValue::Object(doc), "", "  ").expect("encode plugin.json")).expect("write plugin.json");
 }
 
-/// The schema rows a completed first resource migration leaves for
-/// resources without a schema (version 1, no digest). The first migration
-/// itself is plugin_resource_migration.go's (3c-8, not ported yet), so
-/// tests whose plugins declare resources seed these rows first.
-pub fn seed_plugin_resource_schemas(db: &Db, resources: &[(&str, &str)]) {
-    for (plugin_id, resource_id) in resources {
-        veer_store::upsert_plugin_resource_schema_state(
-            db,
-            veer_store::PluginResourceSchemaState {
-                plugin_id: plugin_id.to_string(),
-                resource_id: resource_id.to_string(),
-                schema_version: 1,
-                status: "active".to_string(),
-                ..Default::default()
-            },
-        )
-        .expect("seed resource schema state");
-    }
-}
-
 /// Go `testSHA256Hex`.
 pub fn test_sha256_hex(value: &str) -> String {
     crate::plugin_object::sha256_hex(value.as_bytes())
@@ -203,9 +183,8 @@ pub fn test_sha256_hex(value: &str) -> String {
 
 /// Go `loadPluginCatalogWithControlRegistration` (plugin_dataplane.go,
 /// 3c-10's) for the tests: the catalog with every executable plugin
-/// registered in a throwaway runtime and its surface applied. Go's global
-/// map budget (`enforcePluginCatalogGlobalResourceLimits`, 3c-8's) is left
-/// out; test plugins declare no objects.
+/// registered in a throwaway runtime and its surface applied, then Go's
+/// global map budget.
 pub fn load_plugin_catalog_with_control_registration_for_test(cfg: &Arc<Config>) -> PluginCatalog {
     let mut catalog = crate::plugin_runtime::load_plugin_catalog(Some(cfg));
     apply_plugin_control_registration_surfaces_for_test(&mut catalog, cfg);
@@ -244,6 +223,7 @@ pub fn apply_plugin_control_registration_surfaces_for_test(catalog: &mut PluginC
         }
     }
     let _ = rt.close_runtime();
+    crate::plugin_resource_limits::enforce_plugin_catalog_global_resource_limits(catalog);
     *catalog = resolve_plugin_catalog_relationships(std::mem::take(catalog), &current_plugin_host_environment());
 }
 

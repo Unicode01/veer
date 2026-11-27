@@ -741,7 +741,7 @@ impl PluginControlHost {
         if item.plugin_id != plugin_id {
             throwf!("net.lease.restore: resource is owned by plugin {}", item.plugin_id);
         }
-        if let Err(err) = restore_plugin_owned_resource(admin.as_ref(), &item) {
+        if let Err(err) = restore_plugin_owned_resource(&admin, &item) {
             return Err(api_error("net.lease.restore", &err));
         }
         if let Err(err) = veer_store::delete_plugin_owned_resource(&db, &plugin_id, &resource_type, &resource_key) {
@@ -1213,7 +1213,7 @@ impl PluginControlHost {
         // Go restores with h.netAdmin, the unscoped admin: the lease records
         // its namespace.
         let base = self.net_admin();
-        if let Err(err) = restore_plugin_owned_resource(base.as_deref().unwrap_or(admin.as_ref()), &recorded) {
+        if let Err(err) = restore_plugin_owned_resource(base.as_ref().unwrap_or(&admin), &recorded) {
             return Err(api_error(API, &err));
         }
         let mut refs = vec![PluginOwnedResourceRef::new(PLUGIN_OWNED_RESOURCE_TYPE_LINK, &key)];

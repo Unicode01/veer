@@ -2,8 +2,8 @@
 //! and the pure case of plugin_control_net_noop_test.go: journals written
 //! the way a transaction writes them, then recovered with the recording
 //! admin (plugin_control_netns/test_support.rs carries Go's failing
-//! admins). The cases that go through a transaction's claims or the lease
-//! cleanup are 3c-8's (plugin_resource_ownership.go) and ignored here.
+//! admins; the lease tests' runtime and admins are
+//! plugin_resource_ownership/test_support.rs).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -335,9 +335,29 @@ fn recover_deletes_unstarted_journal_without_admin() {
 
 /// Go TestPluginNetFailedRollbackPreservesRecoveryState.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the transaction claims its route, rule and neighbour leases (plugin_resource_ownership.go) before it applies them"]
 fn failed_rollback_preserves_recovery_state() {
-    unimplemented!("ported with 3c-8's claims");
+    use crate::plugin_control_runtime::test_support::TempDir;
+    use crate::plugin_resource_ownership::test_support::{write_network_lease_plugin, LeaseTestRuntime};
+    for (kind, body) in [
+        ("route", r#"net.route.transaction([{op:"replace",request:{dst:"198.51.100.0/24",dev:"host0",table:100}}])"#),
+        ("rule", r#"net.rule.transaction([{op:"replace",request:{family:"ipv4",priority:1000,table:100,iif:"host0"}}])"#),
+        ("neighbor", r#"net.neigh.transaction([{op:"replace",request:{interface:"host0",ip:"192.0.2.1",mac:"02:00:00:00:00:02"}}])"#),
+    ] {
+        let dir = TempDir::new();
+        let id = format!("audit_{kind}");
+        write_network_lease_plugin(&dir.0, &id, &format!("exports.onAction=function(){{return {body};}};"));
+        let host0 = PluginControlNetLinkInfo { name: "host0".into(), if_index: 50, kind: "device".into(), mtu: 1500, up: true, arp: true, ..Default::default() };
+        let mut fake = PluginControlNetworkProviderTest::with_admin(PluginControlNetAdminTest::with_links(&[host0]), false);
+        fake.fail_mutations = true;
+        let (_, admin) = admin_of(fake);
+        let run = LeaseTestRuntime::new(dir, admin, &id);
+        let err = run.query(&id, "{}").unwrap_err();
+        assert!(format!("{err:#}").contains("injected rollback failure"), "{kind}: wrong injection result: {err:#}");
+        let journals = veer_store::get_plugin_net_transactions(&run.db.db).unwrap();
+        let owned = run.owned(&id);
+        assert!(!journals.is_empty(), "{kind}: recovery journal was deleted despite failed rollback");
+        assert!(!owned.is_empty(), "{kind}: ownership was released despite failed kernel cleanup");
+    }
 }
 
 /// Go TestPluginNetRecoveryPersistsIndependentProgress.
@@ -580,9 +600,25 @@ fn failed_newer_recovery_fences_older_snapshot() {
 
 /// Go TestPluginNetCleanupFailureRetainsDependentInterface.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): cleanupPluginOwnedResources (plugin_resource_ownership.go)"]
 fn cleanup_failure_retains_dependent_interface() {
-    unimplemented!("ported with 3c-8's lease cleanup");
+    let db = open_test_db();
+    let host0 = PluginControlNetLinkInfo { name: "host0".into(), if_index: 50, kind: "dummy".into(), ..Default::default() };
+    let fake = PluginControlNetworkProviderTest::with_admin(PluginControlNetAdminTest::with_links(&[host0]), false);
+    *fake.failed_route_dst.lock().unwrap() = "198.51.100.0/24".into();
+    let (fake, admin) = admin_of(fake);
+    let mut req = audit_journal_entry("route").route_request.as_deref().unwrap().clone();
+    req.dev = "host0".into();
+    let route_json = marshal_text(&PluginOwnedRouteMutation { version: 1, current: req.clone(), current_present: true, dev_if_index: 50, ..Default::default() }).unwrap();
+    lease(&db.db, "cleanup", PLUGIN_OWNED_RESOURCE_TYPE_ROUTE, &plugin_control_net_route_lease_key(&req), &route_json);
+    lease(&db.db, "cleanup", PLUGIN_OWNED_RESOURCE_TYPE_LINK, "host0", r#"{"name":"host0","ifindex":50,"kind":"dummy"}"#);
+    lease(&db.db, "cleanup", PLUGIN_OWNED_RESOURCE_TYPE_LINK, "already_missing", r#"{"name":"already_missing","ifindex":51,"kind":"dummy"}"#);
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&admin), "cleanup").expect_err("injected error hidden");
+    assert!(fake.inner.links.lock().unwrap().contains_key("host0"), "failed route's interface was removed");
+    assert!(lease_row(&db.db, PLUGIN_OWNED_RESOURCE_TYPE_LINK, "already_missing").is_none(), "unrelated cleanup blocked");
+    fake.failed_route_dst.lock().unwrap().clear();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&admin), "cleanup").unwrap();
+    let items = veer_store::get_plugin_owned_resources(&db.db, "cleanup").unwrap();
+    assert!(items.is_empty(), "leaked ownership: {items:?}");
 }
 
 /// Go TestPluginNetLegacyRecoveryRequiresRecordedInterfaceIdentity.
@@ -634,11 +670,75 @@ fn recovery_preserves_same_plugin_newer_lease() {
 
 // ---- plugin_control_net_noop_test.go ----
 
-/// Go TestPluginNetReplaceThatChangesNothingWritesNothing.
+/// Go TestPluginNetReplaceThatChangesNothingWritesNothing: a repair pass
+/// re-asserts routes, rules and neighbours every tick. Once they hold, the
+/// pass must not touch the kernel or the store: no journal row, no lease
+/// write. A slot that drifted still goes through the journal.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the route/rule/neighbour claims and their no-op checks (plugin_resource_ownership.go)"]
 fn replace_that_changes_nothing_writes_nothing() {
-    unimplemented!("ported with 3c-8's claims");
+    use crate::plugin_control_runtime::test_support::TempDir;
+    use crate::plugin_resource_ownership::test_support::{count_plugin_net_store_writes, plugin_net_mutation_calls, write_network_lease_plugin, LeaseTestRuntime, WrappedNetAdmin};
+    let dir = TempDir::new();
+    write_network_lease_plugin(
+        &dir.0,
+        "net_noop",
+        r#"
+exports.onAction = function () {
+  net.route.replace({dst:"0.0.0.0/0", gateway:"192.0.2.1", dev:"host0", table:100});
+  net.rule.replace({family:"ipv4", priority:1000, table:100, src:"192.0.2.0/24", iif:"host0"});
+  net.neigh.replace({interface:"host0", ip:"192.0.2.1", mac:"02:00:00:00:00:02", state:"permanent"});
+  net.route.transaction([
+    {op:"replace", request:{dst:"198.51.100.0/24", gateway:"192.0.2.1", dev:"host0", table:100}},
+    {op:"replace", request:{dst:"203.0.113.0/24", gateway:"192.0.2.1", dev:"host0", table:100}}
+  ]);
+  return {};
+};"#,
+    );
+    let host0 = PluginControlNetLinkInfo { name: "host0".into(), if_index: 50, kind: "device".into(), mtu: 1500, up: true, arp: true, ..Default::default() };
+    let controller = Arc::new(WrappedNetAdmin::bundled_repair(PluginControlNetAdminTest::with_links(&[host0])));
+    let run = LeaseTestRuntime::new(dir, controller.clone(), "net_noop");
+    let writes = count_plugin_net_store_writes(&run.db.db);
+    let pass = || -> Vec<String> {
+        let before = controller.calls().len();
+        run.query("net_noop", "{}").unwrap();
+        plugin_net_mutation_calls(&controller.calls()[before..])
+    };
+    let mutations = pass();
+    assert_eq!(mutations.len(), 5, "first pass mutations = {mutations:?}, want the 5 entries created");
+    let (journal, leases) = writes();
+    assert!(journal != 0 && leases != 0, "first pass wrote journal={journal} leases={leases}; want both");
+    let leases = run.owned("net_noop");
+    assert_eq!(leases.len(), 5, "leases = {leases:?}");
+    for round in 0..2 {
+        let mutations = pass();
+        assert!(mutations.is_empty(), "pass {round} mutated the kernel: {mutations:?}");
+        let (journal, lease_writes) = writes();
+        assert!(journal == 0 && lease_writes == 0, "pass {round} wrote journal={journal} leases={lease_writes}; want nothing");
+    }
+    assert_eq!(run.owned("net_noop"), leases, "leases changed on a pass that changed nothing");
+
+    // The default route drifted: that slot goes through the journal again.
+    let key = plugin_control_net_route_lease_key(&PluginControlNetRouteRequest {
+        dst: "0.0.0.0/0".into(),
+        gateway: "192.0.2.1".into(),
+        dev: "host0".into(),
+        table: 100,
+        ..Default::default()
+    });
+    {
+        let mut snapshots = controller.route_snapshots.lock().unwrap();
+        let states = snapshots.get_mut(&key).unwrap_or_else(|| panic!("route snapshot for {key} missing"));
+        assert_eq!(states.len(), 1);
+        states[0].gateway = "192.0.2.9".into();
+    }
+    let mutations = pass();
+    assert!(
+        mutations.len() == 1 && mutations[0].starts_with("routeReplace:0.0.0.0/0:host0:192.0.2.1"),
+        "drifted pass mutations = {mutations:?}, want the default route replaced"
+    );
+    let (journal, _) = writes();
+    assert!(journal != 0, "a drifted route was replaced without a recovery journal");
+    assert_no_plugin_net_transactions(&run.db.db);
 }
 
 /// Go TestPluginNeighMatchIgnoresTheTransactionGuard.
@@ -655,11 +755,44 @@ fn neigh_match_ignores_the_transaction_guard() {
     assert!(!plugin_control_neigh_request_matches_state(&req, &state), "a neighbour with another MAC matched");
 }
 
-/// Go TestPluginNetReplaceOfAnEntryThatAlreadyExistedWritesNothing.
+/// Go TestPluginNetReplaceOfAnEntryThatAlreadyExistedWritesNothing: a slot
+/// that already held what the plugin asks before the plugin ever claimed it
+/// gets a lease that the release drops at once; re-asserting it writes
+/// nothing either.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the route claim and its no-op check (plugin_resource_ownership.go)"]
 fn replace_of_an_entry_that_already_existed_writes_nothing() {
-    unimplemented!("ported with 3c-8's claims");
+    use crate::plugin_control_runtime::test_support::TempDir;
+    use crate::plugin_resource_ownership::test_support::{count_plugin_net_store_writes, plugin_net_mutation_calls, write_network_lease_plugin, LeaseTestRuntime, WrappedNetAdmin};
+    let dir = TempDir::new();
+    write_network_lease_plugin(
+        &dir.0,
+        "net_noop_existing",
+        r#"
+exports.onAction = function () {
+  net.route.replace({dst:"0.0.0.0/0", gateway:"192.0.2.1", dev:"host0", table:100});
+  return {};
+};"#,
+    );
+    let request = PluginControlNetRouteRequest { dst: "0.0.0.0/0".into(), gateway: "192.0.2.1".into(), dev: "host0".into(), table: 100, ..Default::default() };
+    let host0 = PluginControlNetLinkInfo { name: "host0".into(), if_index: 50, kind: "device".into(), mtu: 1500, up: true, arp: true, ..Default::default() };
+    let mut inner = PluginControlNetAdminTest::with_links(&[host0]);
+    inner.route_snapshots.insert(
+        plugin_control_net_route_lease_key(&request),
+        vec![PluginControlNetRouteState { dst: "0.0.0.0/0".into(), gateway: "192.0.2.1".into(), dev: "host0".into(), dev_if_index: 50, table: 100, ..Default::default() }],
+    );
+    let controller = Arc::new(WrappedNetAdmin::bundled_repair(inner));
+    let run = LeaseTestRuntime::new(dir, controller.clone(), "net_noop_existing");
+    let writes = count_plugin_net_store_writes(&run.db.db);
+    for round in 0..2 {
+        let before = controller.calls().len();
+        run.query("net_noop_existing", "{}").unwrap();
+        let mutations = plugin_net_mutation_calls(&controller.calls()[before..]);
+        assert!(mutations.is_empty(), "pass {round} mutated the kernel: {mutations:?}");
+        let (journal, leases) = writes();
+        assert!(journal == 0 && leases == 0, "pass {round} wrote journal={journal} leases={leases}; want nothing");
+    }
+    let leases = run.owned("net_noop_existing");
+    assert!(leases.is_empty(), "leases = {leases:?}; want none for a route the plugin did not change");
 }
 
 // ---- encoding ----

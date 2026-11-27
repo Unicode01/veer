@@ -64,6 +64,7 @@ pub fn apply_plugin_runtime_snapshot(catalog: &mut PluginCatalog, snapshot: &Plu
                 apply_plugin_runtime_surface(plugin, surface);
             }
         }
+        crate::plugin_resource_limits::enforce_plugin_catalog_global_resource_limits(catalog);
     }
     for plugin in catalog.plugins.iter_mut() {
         if let Some(state) = snapshot.state_for(plugin.id()) {
@@ -112,13 +113,13 @@ fn finalize_plugin_runtime_surface(plugin: &mut LoadedPlugin) {
         plugin.resource_limits = crate::plugin_resource_limits::plugin_resource_limits_from_config(None);
     }
     let checks: [fn(&mut LoadedPlugin) -> Result<()>; 9] = [
-        validate_plugin_surface_definition_limits,
+        crate::plugin_resource_limits::validate_plugin_surface_definition_limits,
         crate::plugin_services::validate_plugin_services,
         crate::plugin_control_events::validate_plugin_event_subscriptions,
         crate::plugin_control_ring::validate_plugin_ring_subscriptions,
         validate_plugin_ui_access,
         crate::plugin_object::resolve_plugin_objects,
-        |p| if p.objects.is_empty() { Ok(()) } else { todo!("RIIR-NEEDS(3c-10): validate_plugin_aggregate_object_limits") },
+        crate::plugin_resource_limits::validate_plugin_aggregate_object_limits,
         |p| crate::plugin_object::validate_plugin_hook_program_refs(p),
         crate::plugin_assets::resolve_plugin_assets,
     ];
@@ -161,26 +162,6 @@ fn validate_plugin_ui_access(plugin: &mut LoadedPlugin) -> Result<()> {
                     access.resource
                 ));
             }
-        }
-    }
-    Ok(())
-}
-
-/// Go `validatePluginSurfaceDefinitionLimits` (plugin_resource_limits.go, faithful).
-fn validate_plugin_surface_definition_limits(plugin: &mut LoadedPlugin) -> Result<()> {
-    let limits = &plugin.resource_limits;
-    let checks = [
-        ("objects", plugin.objects.len() as i64, limits.objects_per_plugin),
-        ("capabilities", plugin.capabilities.len() as i64, limits.capabilities_per_plugin),
-        ("hooks", plugin.hooks.len() as i64, limits.hooks_per_plugin),
-        ("resources", plugin.resources.len() as i64, limits.resources_per_plugin),
-        ("actions", plugin.actions.len() as i64, limits.actions_per_plugin),
-        ("services", plugin.services.len() as i64, limits.services_per_plugin),
-        ("virtual interfaces", plugin.virtual_interfaces.len() as i64, limits.virtual_ifaces_per_plugin),
-    ];
-    for (name, value, limit) in checks {
-        if value > limit {
-            return Err(anyhow!("plugin resource budget: {name} = {value} exceeds limit {limit}"));
         }
     }
     Ok(())
@@ -441,7 +422,7 @@ pub fn plugin_resource_control_allows(resource: &PluginResource, method: &str) -
     resource.control_methods.iter().any(|value| *value == method)
 }
 
-// ======== 3c-8: plugin_resource_migration.go ========
+// ======== 3c-8: plugin_resource_migration.go (and 3c-13) ========
 
 /// Go `newPluginPackageID` (plugin_package_trust.go, RIIR-NEEDS(3c-13), faithful).
 pub fn new_plugin_package_id() -> Result<String> {
@@ -450,90 +431,13 @@ pub fn new_plugin_package_id() -> Result<String> {
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Go `commitPluginResourceMigrationTransaction` (RIIR-NEEDS(3c-8),
-/// faithful when the transaction staged nothing).
-pub fn commit_plugin_resource_migration_transaction(db: &Db, transaction_id: &str) -> Result<()> {
-    if transaction_id.is_empty() {
-        return Ok(());
-    }
-    let migrations = veer_store::get_plugin_resource_migrations(db, transaction_id)?;
-    if migrations.is_empty() {
-        return Ok(());
-    }
-    todo!("RIIR-NEEDS(3c-8): commit_plugin_resource_migration_transaction")
-}
-
-/// Go `rollbackPluginResourceMigrationTransaction` (RIIR-NEEDS(3c-8),
-/// faithful when the transaction staged nothing).
-pub fn rollback_plugin_resource_migration_transaction(db: &Db, transaction_id: &str) -> Result<()> {
-    if transaction_id.is_empty() {
-        return Ok(());
-    }
-    let migrations = veer_store::get_plugin_resource_migrations(db, transaction_id)?;
-    if migrations.is_empty() {
-        return Ok(());
-    }
-    todo!("RIIR-NEEDS(3c-8): rollback_plugin_resource_migration_transaction")
-}
-
-/// Go `ensurePluginResourceSchema` (RIIR-NEEDS(3c-8)): faithful when the
-/// stored schema state already matches the resource.
-pub fn ensure_plugin_resource_schema(rt: &PluginControlManager, plugin: &LoadedPlugin, resource: &PluginResource, transaction_id: &str) -> Result<()> {
-    let db = rt.db.as_ref().expect("checked by the caller");
-    let state = veer_store::plugin_resource_schema_state_or_nil(db, plugin.id(), &resource.id)?;
-    if let Some(state) = &state {
-        if state.status != "active" || !state.transaction_id.is_empty() {
-            if state.status == "pending" && state.transaction_id == transaction_id && state.schema_version == resource.schema_version && state.schema_digest == resource.schema_digest {
-                return Ok(());
-            }
-            return Err(anyhow!("another migration {} is pending", state.transaction_id));
-        }
-        if state.schema_version == resource.schema_version {
-            if state.schema_digest != resource.schema_digest {
-                return Err(anyhow!("schema changed without increasing schema_version {}", resource.schema_version));
-            }
-            return Ok(());
-        }
-    }
-    todo!("RIIR-NEEDS(3c-8): ensure_plugin_resource_schema staging for {}/{}", plugin.id(), resource.id)
-}
-
-/// Go `pluginControlManager.preparePluginResourceMutation` (RIIR-NEEDS(3c-8)).
-pub fn prepare_plugin_resource_mutation(rt: &PluginControlManager, transaction_id: &str, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<()> {
-    let Some(db) = rt.db.as_ref() else { return Err(anyhow!("plugin resource store is unavailable")) };
-    if transaction_id.is_empty() {
-        return veer_store::ensure_plugin_resource_mutation_allowed(db, plugin.id(), &resource.id);
-    }
-    if rt.current_plugin_resource_migration_transaction() != transaction_id {
-        return Err(anyhow!("plugin resource migration transaction is no longer active"));
-    }
-    let state = veer_store::plugin_resource_schema_state_or_nil(db, plugin.id(), &resource.id)?;
-    if let Some(state) = &state {
-        if state.status != "active" || !state.transaction_id.is_empty() {
-            return veer_store::ensure_plugin_resource_mutation_allowed_for_transaction(db, plugin.id(), &resource.id, transaction_id);
-        }
-    }
-    todo!("RIIR-NEEDS(3c-8): stage_plugin_resource_migration journal for {}/{}", plugin.id(), resource.id)
-}
+pub use crate::plugin_resource_migration::{commit_plugin_resource_migration_transaction, rollback_plugin_resource_migration_transaction};
 
 // ======== 3c-8: plugin_resource_ownership.go ========
 
-/// Go `cleanupInactivePluginOwnedResources` (RIIR-NEEDS(3c-8)): faithful
-/// when no inactive plugin owns a network resource.
+/// Go `cleanupInactivePluginOwnedResources`.
 pub fn cleanup_inactive_plugin_owned_resources(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) -> Vec<(String, anyhow::Error)> {
-    let Some(db) = rt.db.as_ref() else { return Vec::new() };
-    if rt.ext.net_admin.lock().is_none() {
-        return Vec::new();
-    }
-    let items = match veer_store::get_plugin_owned_resources(db, "") {
-        Ok(items) => items,
-        Err(err) => return vec![("ownership".to_string(), err)],
-    };
-    let owners: std::collections::BTreeSet<&str> = items.iter().map(|item| item.plugin_id.as_str()).filter(|id| !active.contains_key(*id)).collect();
-    if owners.is_empty() {
-        return Vec::new();
-    }
-    todo!("RIIR-NEEDS(3c-8): cleanup_plugin_owned_resources of {}", owners.into_iter().collect::<Vec<_>>().join(","))
+    rt.cleanup_inactive_plugin_owned_resources(active)
 }
 
 // ======== 3c-5: plugin_control_events.go, plugin_control_ring.go, plugin_control_metrics.go ========
@@ -800,9 +704,10 @@ pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
 }
 
 /// Go's per-plugin additions to `Snapshot`: operations, event bus, rings,
-/// health (3c-3), isolation (3c-4), metrics (leases: RIIR-NEEDS(3c-8)).
+/// health (3c-3), isolation (3c-4), metrics, leases (3c-8).
 pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
     let mut operation_states = BTreeMap::new();
+    let mut lease_states: BTreeMap<String, Vec<crate::model::PluginResourceLeaseState>> = BTreeMap::new();
     if let Some(db) = rt.db.as_ref() {
         let operation_plugin_ids: Vec<String> = plugin_ids
             .iter()
@@ -813,7 +718,10 @@ pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTr
             Ok(summaries) => operation_states = summaries,
             Err(err) => log::printf!("plugin operation snapshot failed: {:#}", err),
         }
-        // RIIR-NEEDS(3c-8): pluginOwnedResourceLeaseStatesByPlugin.
+        match crate::plugin_resource_ownership::plugin_owned_resource_lease_states_by_plugin(db, plugin_ids) {
+            Ok(leases) => lease_states = leases,
+            Err(err) => log::printf!("plugin resource lease snapshot failed: {:#}", err),
+        }
     }
     let empty = LoadedPlugin::default();
     for plugin_id in plugin_ids {
@@ -836,6 +744,9 @@ pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTr
         if rt.db.is_some() {
             if let Some(operations) = operation_states.get(plugin_id) {
                 state.operations = Some(Box::new(operations.clone()));
+            }
+            if let Some(leases) = lease_states.get(plugin_id) {
+                state.leases = leases.clone().into();
             }
         }
     }
@@ -1033,8 +944,6 @@ stub_methods! {
     process_binary_status => |h, call| { managed_process_registry(h, "process.binaryStatus")?; needs("3c-11", "process.binaryStatus") };
     process_binary_select => |h, call| { managed_process_registry(h, "process.binarySelect")?; needs("3c-11", "process.binarySelect") };
     process_binary_remove => |h, call| { managed_process_registry(h, "process.binaryRemove")?; needs("3c-11", "process.binaryRemove") };
-    resource_transaction => |h, call| { h.require_permission("resource")?; needs("3c-8", "resources.transaction") };
-    plugin_resource_transaction => |h, call| { h.require_permission("plugin.resource")?; needs("3c-8", "plugins.resources.transaction") };
 }
 
 #[allow(dead_code)]

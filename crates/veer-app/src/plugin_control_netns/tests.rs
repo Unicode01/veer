@@ -1,8 +1,6 @@
 //! Port of plugin_control_netns_test.go (JS test plugins through the test
 //! engine, with the fake provider of test_support.rs), and the manifest
-//! case of plugin_control_socket_test.go. The cases whose lease cleanup or
-//! link claims are plugin_resource_ownership.go's run up to that point or
-//! are ignored until 3c-8.
+//! case of plugin_control_socket_test.go.
 
 use std::sync::Arc;
 
@@ -15,6 +13,9 @@ use crate::plugin_control_runtime::pending::apply_plugin_runtime_snapshot;
 use crate::plugin_control_runtime::test_support::*;
 use crate::plugin_control_runtime::PluginControlManager;
 use crate::plugin_manifest::normalize_plugin_manifest;
+use crate::plugin_resource_ownership::{
+    PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS, PLUGIN_OWNED_RESOURCE_TYPE_LINK, PLUGIN_OWNED_RESOURCE_TYPE_NEIGHBOR, PLUGIN_OWNED_RESOURCE_TYPE_ROUTE, PLUGIN_OWNED_RESOURCE_TYPE_RULE,
+};
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -106,9 +107,7 @@ impl Drop for ProviderRuntime {
     }
 }
 
-/// Go TestPluginControlNamespaceAndTunTapLifecycle, up to the cleanup of
-/// the leases (`runtime.Reconcile(PluginCatalog{})` restores them through
-/// plugin_resource_ownership.go, 3c-8's).
+/// Go TestPluginControlNamespaceAndTunTapLifecycle.
 #[test]
 fn namespace_and_tuntap_lifecycle() {
     let run = ProviderRuntime::new(
@@ -149,6 +148,12 @@ exports.onAction = function () {
         format!(r#"{{"name":"tun0","namespace":"veer-test","mode":"tun","ifindex":55,"namespace_identity":{{"device":7,"inode":100}}{boot_field}}}"#)
     );
     assert_eq!(run.provider.calls(), ["namespace.ensure:veer-test", "tuntap.ensure:veer-test/tun0", "tuntap.write:veer-test/tun0", "tuntap.read:veer-test/tun0"]);
+
+    run.rt.reconcile_catalog(&PluginCatalog::default());
+    let calls = run.provider.calls();
+    assert!(calls.len() >= 2 && calls[calls.len() - 2..] == ["tuntap.close:veer-test/tun0", "namespace.delete:veer-test"], "cleanup calls = {calls:?}");
+    let remaining = veer_store::get_plugin_owned_resources(&run.db.db, run.plugin.id()).unwrap();
+    assert!(remaining.is_empty(), "remaining provider ownership = {remaining:?}");
 }
 
 /// Go TestPluginControlTunTapRejectsUndeclaredNamespaceBeforeProvider.
@@ -175,16 +180,86 @@ exports.onAction = function () { return net.tuntap.ensure({name:"tun0", namespac
 
 /// Go TestPluginControlScopedNamespaceNetAdminLifecycle.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): the scoped link, address, route, rule and neighbour claims and their cleanup (plugin_resource_ownership.go)"]
 fn scoped_namespace_net_admin_lifecycle() {
-    unimplemented!("ported with 3c-8's claims");
+    let provider = PluginControlNetworkProviderTest::new();
+    provider.add_namespace("veer-test", 7, 101);
+    let run = ProviderRuntime::new(
+        "netns_admin",
+        r#"{
+  "api_version":"v1","id":"netns_admin","name":"Netns Admin","version":"1.0.0","kind":"control",
+  "control":{"main":"control.js","permissions":["plugin.register","net.admin","net.namespace"],
+    "namespace_access":["veer-test"],
+    "net_access":[{"interfaces":["nsdummy0","eth0"],"operations":["link.create","link.read","addr.write","route.write","rule.write","neigh.write"]}]}
+}"#,
+        r#"
+plugin.action({id:"apply", runtime_update:"runtime_apply"});
+exports.onReconcile = function () {};
+exports.onAction = function () {
+  net.link.ensureDummy({namespace:"veer-test", name:"nsdummy0", mtu:1400, up:true});
+  net.addr.replace({namespace:"veer-test", interface:"eth0", cidr:"192.0.2.1/24"});
+  net.route.replace({namespace:"veer-test", dst:"198.51.100.0/24", dev:"eth0", table:100});
+  net.rule.replace({namespace:"veer-test", family:"ipv4", priority:1000, table:100, iif:"eth0"});
+  net.neigh.replace({namespace:"veer-test", interface:"eth0", ip:"192.0.2.2", mac:"02:00:00:00:00:02"});
+};"#,
+        provider,
+    );
+    run.rt.apply_action(&run.plugin, &run.plugin.actions[0], b"{}").unwrap();
+    assert!(run.provider.active_ns.lock().unwrap().is_empty(), "provider namespace leaked after action: {:?}", run.provider.active_ns.lock().unwrap());
+    let entered = run.provider.calls().iter().filter(|call| *call == "namespace.enter:veer-test").count();
+    assert!(entered >= 10, "scoped operations did not consistently enter namespace: calls={:?}", run.provider.calls());
+    let owned = veer_store::get_plugin_owned_resources(&run.db.db, run.plugin.id()).unwrap();
+    assert!(owned.len() >= 5, "scoped owned resources = {owned:?}");
+    for item in &owned {
+        if [PLUGIN_OWNED_RESOURCE_TYPE_LINK, PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS, PLUGIN_OWNED_RESOURCE_TYPE_ROUTE, PLUGIN_OWNED_RESOURCE_TYPE_RULE, PLUGIN_OWNED_RESOURCE_TYPE_NEIGHBOR]
+            .contains(&item.resource_type.as_str())
+        {
+            assert!(item.resource_key.starts_with("veer-test/"), "scoped resource key {:?} does not include namespace", item.resource_key);
+        }
+    }
+    run.rt.reconcile_catalog(&PluginCatalog::default());
+    let remaining = veer_store::get_plugin_owned_resources(&run.db.db, run.plugin.id()).unwrap();
+    assert!(remaining.is_empty(), "remaining scoped ownership = {remaining:?}");
 }
 
 /// Go TestCleanupScopedNetworkLeaseSkipsReplacedNamespace.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-8): cleanupPluginOwnedResources (plugin_resource_ownership.go)"]
 fn cleanup_scoped_network_lease_skips_replaced_namespace() {
-    unimplemented!("ported with 3c-8's lease cleanup");
+    let db = open_test_db();
+    let provider = PluginControlNetworkProviderTest::new();
+    provider.add_namespace("veer-test", 7, 202);
+    provider.inner.links.lock().unwrap().insert(
+        "nsdummy0".into(),
+        crate::plugin_control_net::PluginControlNetLinkInfo { name: "nsdummy0".into(), if_index: 44, kind: "dummy".into(), mac: "02:00:00:00:00:44".into(), ..Default::default() },
+    );
+    let metadata = crate::model::PluginOwnedLinkClaim {
+        boot_id: plugin_ownership_boot_id(),
+        namespace: "veer-test".into(),
+        namespace_identity: crate::model::PluginControlNetNamespaceIdentity { device: 7, inode: 101 },
+        name: "nsdummy0".into(),
+        kind: "dummy".into(),
+        if_index: 44,
+        mac: "02:00:00:00:00:44".into(),
+        ..Default::default()
+    };
+    veer_store::add_plugin_owned_resource(
+        &db.db,
+        &veer_store::PluginOwnedResource {
+            plugin_id: "netns_owner".into(),
+            resource_type: PLUGIN_OWNED_RESOURCE_TYPE_LINK.into(),
+            resource_key: crate::plugin_resource_ownership::plugin_control_net_scoped_resource_key("veer-test", "nsdummy0"),
+            metadata_json: String::from_utf8(json::marshal(&metadata).unwrap()).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let provider = Arc::new(provider);
+    let admin: Arc<dyn crate::plugin_control_net::PluginControlNetAdmin> = provider.clone();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&admin), "netns_owner").unwrap();
+    for call in provider.calls().iter().chain(provider.admin_calls().iter()) {
+        assert!(call != "delete:nsdummy0" && call != "namespace.enter:veer-test", "cleanup touched replacement namespace: {:?} {:?}", provider.calls(), provider.admin_calls());
+    }
+    let remaining = veer_store::get_plugin_owned_resources(&db.db, "netns_owner").unwrap();
+    assert!(remaining.is_empty(), "replacement namespace lease was not retired: {remaining:?}");
 }
 
 /// Go TestPluginControlNetTransactionRejectsMixedNamespaces.

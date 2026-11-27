@@ -80,12 +80,9 @@ pub use crate::plugin_control_runtime::{plugin_control_reserved_map_name, PLUGIN
 
 pub use crate::plugin_control_net::LINUX_INTERFACE_NAME_MAX_BYTES;
 
-// ---- plugin_resource_schema.go (RIIR-NEEDS(3c-8), faithful) ----
+// ---- plugin_resource_schema.go (3c-8) ----
 
-/// Go `normalizePluginResourceSchema`.
-pub fn normalize_plugin_resource_schema(resource: &mut crate::model::PluginResource) -> anyhow::Result<()> {
-    crate::plugin_schema::normalize_plugin_schema(&mut resource.schema_version, &mut resource.schema, &mut resource.schema_digest)
-}
+pub use crate::plugin_resource_schema::normalize_plugin_resource_schema;
 
 // ---- api_plugin_data.go (RIIR-NEEDS(3d-3), faithful) ----
 

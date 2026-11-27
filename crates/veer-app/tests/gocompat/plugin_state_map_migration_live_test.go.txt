@@ -1,0 +1,265 @@
+// Copy to internal/app/zz_riir_plugin_state_map_migration_live_test.go in a
+// scratch checkout of riir-go-baseline and build the test binary on any
+// host (GOTOOLCHAIN=go1.26.11 GOOS=linux CGO_ENABLED=0 go test -c). Run it
+// as root inside the test-box wrapper with a private bpffs, once with each
+// side:
+//
+//	VEER_TEST_BPFFS=<bpffs> RIIR_MAP_OUT=go-map.json ./app.test -test.run '^TestRIIRPluginStateMapMigrationLive$'
+//	VEER_TEST_BPFFS=<bpffs> RIIR_MAP_OUT=rust-map.json ./veer_app-<hash> --ignored --exact plugin_state_map_migration::tests::live::root_ebpf_state_migration_with_real_maps
+//
+// The bounded-batch migration of TestPluginGojaEBPFStateMigrationCopiesInBoundedBatches
+// (64 entries a batch) copies 300 entries of a kernel hash map (pinned in
+// the bpffs) into a second one through a scan/transaction controller over
+// the real maps; the two JSON results (migrations completed, failures,
+// controller calls, the target map's contents) must be equal.
+
+package app
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
+
+type riirLiveMaps struct {
+	maps             map[string]*ebpf.Map
+	scanCalls        int
+	transactionCalls int
+}
+
+func (c *riirLiveMaps) mapFor(name string) (*ebpf.Map, error) {
+	m := c.maps[name]
+	if m == nil {
+		return nil, errPluginRuntimeTargetNotLoaded
+	}
+	return m, nil
+}
+
+func (c *riirLiveMaps) lookup(m *ebpf.Map, key []byte) ([]byte, error) {
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(key, value); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+func (c *riirLiveMaps) GetPluginMapValue(_, _, mapName string, key []byte) ([]byte, error) {
+	m, err := c.mapFor(mapName)
+	if err != nil {
+		return nil, err
+	}
+	value, err := c.lookup(m, key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil, errPluginRuntimeTargetNotLoaded
+	}
+	return value, err
+}
+
+func (c *riirLiveMaps) PutPluginMapValue(_, _, mapName string, key, value []byte) error {
+	m, err := c.mapFor(mapName)
+	if err != nil {
+		return err
+	}
+	return m.Put(key, value)
+}
+
+func (c *riirLiveMaps) DeletePluginMapValue(_, _, mapName string, key []byte) error {
+	m, err := c.mapFor(mapName)
+	if err != nil {
+		return err
+	}
+	return m.Delete(key)
+}
+
+func (c *riirLiveMaps) ClearPluginMap(_, _, mapName string) error {
+	m, err := c.mapFor(mapName)
+	if err != nil {
+		return err
+	}
+	for {
+		key := make([]byte, m.KeySize())
+		if err := m.NextKey(nil, key); errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := m.Delete(key); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *riirLiveMaps) ScanPluginMap(_, _, mapName string, request pluginEBPFMapScanRequest) (pluginEBPFMapScanResult, error) {
+	c.scanCalls++
+	m, err := c.mapFor(mapName)
+	if err != nil {
+		return pluginEBPFMapScanResult{}, err
+	}
+	result := pluginEBPFMapScanResult{}
+	var cursor []byte
+	if len(request.Cursor) > 0 {
+		cursor = append([]byte(nil), request.Cursor...)
+	}
+	bytesUsed := 0
+	for len(result.Entries) < request.Limit {
+		key := make([]byte, m.KeySize())
+		var err error
+		if cursor == nil {
+			err = m.NextKey(nil, key)
+		} else {
+			err = m.NextKey(cursor, key)
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			result.Done = true
+			break
+		}
+		if err != nil {
+			return pluginEBPFMapScanResult{}, err
+		}
+		value, err := c.lookup(m, key)
+		if err != nil {
+			return pluginEBPFMapScanResult{}, fmt.Errorf("key vanished during the scan")
+		}
+		if bytesUsed+len(key)+len(value) > request.MaxBytes {
+			break
+		}
+		bytesUsed += len(key) + len(value)
+		result.Entries = append(result.Entries, pluginEBPFMapScanEntry{Key: key, Value: value})
+		cursor = key
+	}
+	if !result.Done && len(result.Entries) > 0 {
+		result.Cursor = append([]byte(nil), result.Entries[len(result.Entries)-1].Key...)
+	}
+	return result, nil
+}
+
+func (c *riirLiveMaps) TransactionPluginMaps(_ string, request pluginEBPFMapTransactionRequest) error {
+	c.transactionCalls++
+	for _, mutation := range request.Operations {
+		m, err := c.mapFor(mutation.MapName)
+		if err != nil {
+			return err
+		}
+		switch mutation.Operation {
+		case pluginEBPFMapMutationPut:
+			err = m.Put(mutation.Key, mutation.Value)
+		case pluginEBPFMapMutationDelete:
+			err = m.Delete(mutation.Key)
+		default:
+			err = fmt.Errorf("unexpected mutation %q", mutation.Operation)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func riirLiveHashMap(t *testing.T, name string, valueSize uint32, bpffs string) *ebpf.Map {
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Name: name, Type: ebpf.Hash, KeySize: 4, ValueSize: valueSize, MaxEntries: 512})
+	if err != nil {
+		t.Fatalf("create %s: %v", name, err)
+	}
+	path := bpffs + "/" + name
+	_ = os.Remove(path)
+	if err := m.Pin(path); err != nil {
+		t.Fatalf("pin %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = m.Unpin(); _ = m.Close() })
+	return m
+}
+
+func TestRIIRPluginStateMapMigrationLive(t *testing.T) {
+	bpffs := os.Getenv("VEER_TEST_BPFFS")
+	if bpffs == "" || os.Geteuid() != 0 {
+		t.Skip("needs root and VEER_TEST_BPFFS")
+	}
+	const entries = 300
+	source := riirLiveHashMap(t, "riir_go_src", 4, bpffs)
+	for i := uint32(0); i < entries; i++ {
+		key, value := make([]byte, 4), make([]byte, 4)
+		binary.LittleEndian.PutUint32(key, i)
+		binary.LittleEndian.PutUint32(value, i*7)
+		if err := source.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := riirLiveHashMap(t, "riir_go_dst", 5, bpffs)
+	controller := &riirLiveMaps{maps: map[string]*ebpf.Map{"sessions_v1": source, "sessions_v2": target}}
+	dir := t.TempDir()
+	writePluginStateMigrationTestPlugin(t, dir, "state_migrate", `
+exports.onEBPFStateMigrate = function (ctx) {
+  var migration = ctx.ebpf_migration;
+  var page = ebpf.mapScan(migration.source_map, {cursor:migration.cursor, limit:64, max_bytes:migration.max_bytes});
+  if (page.entries.length) {
+    ebpf.mapTransaction({operations:page.entries.map(function (entry) {
+      return {op:"put", map:migration.target_map, key:entry.key, value:entry.value + "00"};
+    })});
+  }
+  return {done:page.done, cursor:page.cursor, processed:page.entries.length};
+};`)
+	cfg := pluginsEnabledTestConfig(&Config{PluginsDir: dir})
+	db := openTestDB(t)
+	runtime := newPluginControlRuntime(db, cfg, controller).(*pluginControlManager)
+	catalog := loadPluginCatalogWithState(cfg, db)
+	assertPluginReconcileSuccess(t, runtime, catalog, "state_migrate")
+	applyPluginRuntimeSnapshot(&catalog, runtime.Snapshot())
+	completed, failures := runtime.ApplyPluginEBPFStateMigrations(catalog, pluginRuntimeSnapshot{Plugins: map[string]PluginRuntimeState{
+		"state_migrate": {Mode: pluginRuntimeModeDataplane, Attached: true},
+	}}, []PluginEBPFStateMigration{testPluginEBPFStateMigration("state_migrate")})
+	_ = runtime.Close()
+	contents := map[string]string{}
+	var cursor []byte
+	for {
+		key := make([]byte, 4)
+		var err error
+		if cursor == nil {
+			err = target.NextKey(nil, key)
+		} else {
+			err = target.NextKey(cursor, key)
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := make([]byte, 5)
+		if err := target.Lookup(key, value); err != nil {
+			t.Fatal(err)
+		}
+		contents[hex.EncodeToString(key)] = hex.EncodeToString(value)
+		cursor = key
+	}
+	completedKeys := make([]string, 0, len(completed))
+	for _, migration := range completed {
+		completedKeys = append(completedKeys, migration.key())
+	}
+	failureTexts := make([]string, 0, len(failures))
+	for key, err := range failures {
+		failureTexts = append(failureTexts, key+": "+err.Error())
+	}
+	sort.Strings(failureTexts)
+	out, err := json.MarshalIndent(map[string]any{
+		"completed": completedKeys, "failures": failureTexts, "scan_calls": controller.scanCalls,
+		"transaction_calls": controller.transactionCalls, "target": contents,
+	}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path := os.Getenv("RIIR_MAP_OUT"); path != "" {
+		if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(completed) != 1 || len(contents) != entries {
+		t.Fatalf("completed=%v failures=%v target entries=%d", completedKeys, failureTexts, len(contents))
+	}
+}
