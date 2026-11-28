@@ -110,7 +110,11 @@ pub fn apply_plugin_resource_runtime_update(db: &dyn RuleStore, pm: Option<&Proc
             if appliers.is_empty() {
                 return fail(anyhow!("plugin runtime data applier is unavailable"));
             }
-            let records = match load_plugin_resource_records_with_secret_store(db, plugin, resource) {
+            let secrets = match crate::plugin_secrets::plugin_secret_store_for_request(db, pm) {
+                Ok(secrets) => secrets,
+                Err(err) => return fail(err),
+            };
+            let records = match load_plugin_resource_records_with_secret_store(db, Some(&secrets), plugin, resource) {
                 Ok(records) => records,
                 Err(err) => return fail(err),
             };
@@ -294,11 +298,18 @@ impl ProcessManager {
 }
 
 /// Go `loadPluginResourceRecordsWithSecretStore`: the stored records of a
-/// resource as handlers receive them. Resources with secret fields are
-/// decrypted through the secret store (RIIR-NEEDS(3c-11)).
-pub fn load_plugin_resource_records_with_secret_store(db: &dyn RuleStore, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<Vec<PluginResourceRecord>> {
-    let items = veer_store::get_plugin_records(db, plugin.id(), &resource.id)?;
-    let items = if resource.secret_fields.is_empty() { items } else { pending::decrypt_plugin_records(db, items, resource)? };
+/// resource as handlers receive them, secret fields decrypted.
+pub fn load_plugin_resource_records_with_secret_store(
+    db: &dyn RuleStore,
+    secrets: Option<&crate::plugin_secrets::PluginSecretStore>,
+    plugin: &LoadedPlugin,
+    resource: &PluginResource,
+) -> Result<Vec<PluginResourceRecord>> {
+    let mut items = veer_store::get_plugin_records(db, plugin.id(), &resource.id)?;
+    if !resource.secret_fields.is_empty() {
+        let Some(secrets) = secrets else { return Err(anyhow!("plugin secret store is unavailable")) };
+        items = secrets.decrypt_records(items, resource)?;
+    }
     Ok(items
         .into_iter()
         .map(|item| PluginResourceRecord {
@@ -391,11 +402,6 @@ pub mod pending {
     /// interface in Go either).
     pub fn kernel_and_dataplane_appliers(_pm: &ProcessManager) -> Vec<Arc<dyn PluginRuntimeDataApplier>> {
         Vec::new()
-    }
-
-    /// Go `secrets.decryptRecords` (plugin_secrets.go, RIIR-NEEDS(3c-11)).
-    pub fn decrypt_plugin_records(_db: &dyn RuleStore, _records: Vec<veer_store::PluginRecord>, resource: &PluginResource) -> Result<Vec<veer_store::PluginRecord>> {
-        todo!("RIIR-NEEDS(3c-11): decrypt the secret fields of resource {}", resource.id)
     }
 
     impl ProcessManager {

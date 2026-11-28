@@ -29,7 +29,7 @@ use veer_app::plugin_control_events::{
 };
 use veer_app::plugin_control_log_persistence::plugin_log_row;
 use veer_app::plugin_control_logs::{append_plugin_log, handle_plugin_logs_api, plugin_log_entries, structured_plugin_log_message};
-use veer_app::plugin_control_operations::pending::PluginSecretStore;
+use veer_app::plugin_secrets::PluginSecretStore;
 use veer_app::plugin_control_operations::{normalize_plugin_operation_json, plugin_operation_for_script};
 use veer_app::plugin_control_ring::{plugin_ring_batch_payload_at, validate_plugin_ring_subscriptions};
 use veer_app::plugin_control_runtime::pending::{PluginEBPFMapTransactionController, PluginEBPFRingReadResult, PluginEBPFRingRecord};

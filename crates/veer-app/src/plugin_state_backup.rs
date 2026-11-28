@@ -22,7 +22,7 @@ use veer_store::Db;
 
 use crate::config::{go_trim_space, normalize_plugins_dir};
 use crate::model::{PluginStateBackupFile, PluginStateBackupManifest, PluginStateBackupResult};
-use crate::plugin_control_operations::pending::{PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
+use crate::plugin_secrets::{PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
 use crate::plugin_paths::path_within_root;
 use crate::plugin_runtime::{DEFAULT_PLUGINS_DIR, PLUGIN_RUNTIME_VERSION};
 
@@ -715,9 +715,8 @@ pub mod pending {
     /// RIIR-NEEDS(3c-12), faithful).
     pub const PLUGIN_PACKAGE_STATE_SUFFIX: &str = ".veer-state";
 
-    /// Go `pluginBlobUploadDirectoryName` (plugin_blob_store.go,
-    /// RIIR-NEEDS(3c-11), faithful).
-    pub const PLUGIN_BLOB_UPLOAD_DIRECTORY_NAME: &str = "blob-uploads";
+    /// Go `pluginBlobUploadDirectoryName` (plugin_blob_store.go).
+    pub use crate::plugin_blob_store::PLUGIN_BLOB_UPLOAD_DIRECTORY_NAME;
 
     /// Go `veerCLIDatabaseFile` (cli_main.go, RIIR-NEEDS(coordinator),
     /// faithful).

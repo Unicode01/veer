@@ -270,11 +270,116 @@ exports.onAction = function () {
     }
 }
 
-/// Go TestPluginGojaControlStateMachinePrimitives.
+/// Go `pluginControlMapControllerTest` (the put calls only).
+#[derive(Default)]
+struct MapPutRecorder {
+    calls: Mutex<Vec<String>>,
+}
+
+impl crate::plugin_ebpf_maps::PluginEBPFMapController for MapPutRecorder {
+    fn get_plugin_map_value(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+        Ok(vec![0; 8])
+    }
+    fn put_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8], value: &[u8]) -> Result<()> {
+        let hex = |data: &[u8]| data.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        self.calls.lock().unwrap().push(format!("put:{plugin_id}:{object_id}:{map_name}:{}:{}", hex(key), hex(value)));
+        Ok(())
+    }
+    fn delete_plugin_map_value(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn clear_plugin_map(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Go TestPluginGojaControlStateMachinePrimitives: secret, L2, crypto,
+/// map and timer primitives of one PPPoE-like dial step.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-11): secret.set/secret.get (plugin_secrets.go)"]
 fn goja_control_state_machine_primitives() {
-    unimplemented!("ported with 3c-11's secret store");
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "stateful_l2_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "stateful_l2_plugin",
+  "name": "Stateful L2 Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "actions": [{
+    "id": "dial",
+    "runtime_update": "runtime_apply"
+  }],
+  "control": {
+    "main": "control.js",
+    "permissions": ["crypto", "ebpf.map_write", "kv", "net.l2", "secret", "timer"],
+    "net_access": [{
+      "interfaces": ["eth*"],
+      "operations": ["l2"]
+    }]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "stateful_l2_plugin",
+        r#"
+exports.onAction = function (ctx) {
+  secret.set('password', ctx.payload.password);
+  var reply = net.l2.exchange({
+    interface: ctx.payload.interface,
+    ethertype: '0x88b5',
+    dst_mac: 'ff:ff:ff:ff:ff:ff',
+    payload: '01020304',
+    timeout_ms: 50,
+    max_bytes: 512
+  });
+  if (reply === null) {
+    kv.set('control_state', {phase: 'retry'});
+    timer.setTimeout('retry', 100, {attempt: 2});
+    return;
+  }
+  var password = secret.get('password');
+  var chap = crypto.md5([1], password, {hex: '01020304'});
+  ebpf.mapPut('sessions', '00000010', '00000020');
+  timer.setInterval('keepalive', 1000, {session: 16});
+  kv.set('control_state', {
+    phase: 'ready',
+    peer: reply.src_mac,
+    chap_len: chap.length
+  });
+};
+"#,
+    );
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let plugin = load_test_plugin_by_id(&cfg, "stateful_l2_plugin");
+    let db = open_test_db();
+    let controller = Arc::new(MapPutRecorder::default());
+    let rt = crate::plugin_control_runtime::new_plugin_control_manager(
+        Some(db.db.clone()),
+        Some(cfg.clone()),
+        crate::plugin_control_runtime::PluginControlControllers { map: Some(controller.clone()), ..Default::default() },
+    )
+    .unwrap();
+    let transport = Arc::new(L2TestTransport { recv_frame: frame(0x88b5, &[0x05, 0x06, 0x07, 0x08]), ..Default::default() });
+    *rt.ext.l2_transport.lock() = Some(transport);
+    rt.apply_action(&plugin, &plugin.actions[0], br#"{"interface":"eth0","password":"secret"}"#).unwrap();
+    let record = kv_data(&db, "stateful_l2_plugin", "control_state").expect("control_state");
+    for want in [r#""phase":"ready""#, r#""peer":"02:00:00:00:00:02""#, r#""chap_len":32"#] {
+        assert!(record.contains(want), "control_state data = {record}, want {want}");
+    }
+    assert_eq!(*controller.calls.lock().unwrap(), vec!["put:stateful_l2_plugin::sessions:00000010:00000020".to_string()]);
+    let timers = rt.plugin_timer_list("stateful_l2_plugin");
+    let veer_gocompat::json::GoValue::Array(timers) = timers else { panic!("timers = {timers:?}") };
+    assert_eq!(timers.len(), 1, "timers = {timers:?}");
+    let veer_gocompat::json::GoValue::Object(timer) = &timers[0] else { panic!("timer = {:?}", timers[0]) };
+    assert_eq!(timer.get("name"), Some(&veer_gocompat::json::GoValue::String("keepalive".into())));
+    assert_eq!(timer.get("kind"), Some(&veer_gocompat::json::GoValue::String(crate::plugin_control_runtime::PLUGIN_CONTROL_TIMER_KIND_INTERVAL.into())));
+    // The password is stored as one envelope, never in the clear.
+    let stored = veer_store::get_plugin_record(&db.db, "stateful_l2_plugin", crate::plugin_control_runtime::PLUGIN_CONTROL_SECRET_RESOURCE_ID, "password").expect("secret record");
+    assert!(stored.data_json.contains("$veer_secret") && !stored.data_json.contains("\"secret\""), "stored secret = {}", stored.data_json);
+    rt.close_runtime().unwrap();
 }
 
 /// Go TestPluginGojaControlL2RecvTimeoutReturnsNull.

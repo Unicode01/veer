@@ -78,7 +78,7 @@ pub use host::{
 pub use pending::{err_plugin_runtime_target_not_loaded, is_plugin_runtime_target_not_loaded, PluginRuntimeSnapshot, PluginRuntimeTargetNotLoaded};
 pub use timers::{PluginControlTimerKey, PluginControlTimerOperation, PluginControlTimerSpec};
 pub use vm::{
-    new_plugin_control_request_state, plugin_control_vm_key, PluginControlRequest, PluginControlRequestState, PluginControlResult,
+    new_plugin_control_request_state, plugin_control_vm_key, quote_to_ascii, Latch, PluginControlRequest, PluginControlRequestState, PluginControlResult,
     PluginControlVM, PluginControlWorkerKey,
 };
 

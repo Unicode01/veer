@@ -25,7 +25,7 @@ use crate::model::{
     PluginStateBackupFile, PluginStateBackupManifest, PluginStateRestoreCommandResult, PluginStateRestoreItem, PluginStateRestoreJournal,
     PluginStateRestoreStageResult,
 };
-use crate::plugin_control_operations::pending::{PLUGIN_SECRET_ENVELOPE_FIELD, PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
+use crate::plugin_secrets::{PLUGIN_SECRET_ENVELOPE_FIELD, PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
 use crate::plugin_paths::path_within_root;
 use crate::plugin_runtime::DEFAULT_PLUGINS_DIR;
 use crate::plugin_state_backup::pending::{normalize_plugin_package_entry_name, write_plugin_package_cli_json, PLUGIN_PACKAGE_STATE_SUFFIX};
@@ -805,7 +805,7 @@ pub fn validate_plugin_state_restore_payload(payload_root: &str) -> Result<()> {
     let key_path = format!("{database_path}{PLUGIN_SECRET_KEY_FILE_SUFFIX}");
     let key_exists = bounded_regular_file_exists(&key_path, PLUGIN_SECRET_KEYRING_MAX_BYTES as i64)?;
     if key_exists {
-        pending::load_plugin_secret_keyring_of_database(&database_path)?;
+        crate::plugin_secrets::load_or_create_plugin_secret_keyring(&key_path)?;
     }
     validate_plugin_state_secret_envelopes(&database_path, key_exists)
 }
@@ -862,7 +862,7 @@ pub fn validate_plugin_state_secret_envelopes(database_path: &str, key_exists: b
     if !key_exists {
         return Ok(());
     }
-    let Some(secret_store) = crate::plugin_control_operations::pending::new_plugin_secret_store(Some(&db.0))? else {
+    let Some(secret_store) = crate::plugin_secrets::new_plugin_secret_store(Some(&db.0))? else {
         return Err(anyhow!("plugin secret store is unavailable"));
     };
     let records = veer_store::get_all_plugin_records(&db.0)?;
@@ -870,7 +870,8 @@ pub fn validate_plugin_state_secret_envelopes(database_path: &str, key_exists: b
         if !record.data_json.contains(PLUGIN_SECRET_ENVELOPE_FIELD) {
             continue;
         }
-        pending::validate_discovered_plugin_secret_envelopes(&secret_store, record)
+        secret_store
+            .reencrypt_discovered_envelopes(record)
             .map_err(|err| anyhow!("validate encrypted plugin record {}/{}/{}: {err:#}", record.plugin_id, record.resource_id, record.record_key))?;
     }
     for operation in &operations {
@@ -908,7 +909,7 @@ pub fn validate_plugin_state_restore_targets_installed(journal: &PluginStateRest
     let key_path = format!("{}{PLUGIN_SECRET_KEY_FILE_SUFFIX}", journal.database_path);
     let key_exists = bounded_regular_file_exists(&key_path, PLUGIN_SECRET_KEYRING_MAX_BYTES as i64)?;
     if key_exists {
-        pending::load_plugin_secret_keyring_of_database(&journal.database_path)?;
+        crate::plugin_secrets::load_or_create_plugin_secret_keyring(&key_path)?;
     }
     validate_plugin_state_secret_envelopes(&journal.database_path, key_exists)
 }
@@ -1099,10 +1100,8 @@ pub fn remove_plugin_state_restore_typed_path(path: &str, kind: &str) -> Result<
 /// Items of other groups' Go files the restore needs.
 pub mod pending {
     use anyhow::{anyhow, Result};
-    use veer_gocompat::json::{self, GoMap, GoSlice, GoValue, RawJson, Unmarshal};
-    use veer_store::PluginRecord;
+    use veer_gocompat::json::{self, GoValue, Unmarshal};
 
-    use crate::plugin_control_operations::pending::{decode_plugin_secret_envelope, PluginSecretStore};
     use crate::plugin_state_backup::paths;
 
     /// Go `readPluginPackageJSON` (plugin_package_trust.go,
@@ -1172,68 +1171,6 @@ pub mod pending {
             return Err(err);
         }
         fsx::chmod(path, 0o600)
-    }
-
-    /// Go `loadOrCreatePluginSecretKeyring` of an existing keyring
-    /// (plugin_secrets.go, RIIR-NEEDS(3c-11)): the keyring beside
-    /// `database_path` loaded and checked, through the secret store's
-    /// loader (3c-5's copy keeps the loader private).
-    pub fn load_plugin_secret_keyring_of_database(database_path: &str) -> Result<()> {
-        let db = veer_store::Db::open(database_path);
-        let result = crate::plugin_control_operations::pending::new_plugin_secret_store(Some(&db)).map(|_| ());
-        let _ = db.close();
-        result
-    }
-
-    /// What Go's `reencryptDiscoveredEnvelopes` (plugin_secrets.go,
-    /// RIIR-NEEDS(3c-11)) can fail on, the only part a restore uses: an
-    /// object or array of the record's data that does not decode while the
-    /// envelopes are looked for, or the re-encryption of an envelope of an
-    /// older key. Envelopes that do not decrypt are left alone, as in Go.
-    pub fn validate_discovered_plugin_secret_envelopes(secrets: &PluginSecretStore, record: &PluginRecord) -> Result<()> {
-        let active = secrets.active_key_id();
-        let reencrypt = |raw: &[u8]| -> Result<()> {
-            if let Ok((plaintext, _)) = secrets.decrypt_json(&record.plugin_id, &record.resource_id, &record.record_key, "$", raw) {
-                secrets.encrypt_json(&record.plugin_id, &record.resource_id, &record.record_key, "$", &plaintext)?;
-            }
-            Ok(())
-        };
-        let raw = record.data_json.as_bytes();
-        if let Some(Ok(envelope)) = decode_plugin_secret_envelope(raw) {
-            if envelope.key_id == active {
-                return Ok(());
-            }
-            return reencrypt(raw);
-        }
-        fn walk(raw: &[u8], active: &str, reencrypt: &dyn Fn(&[u8]) -> Result<()>) -> Result<()> {
-            if let Some(Ok(envelope)) = decode_plugin_secret_envelope(raw) {
-                if envelope.key_id == active {
-                    return Ok(());
-                }
-                return reencrypt(raw);
-            }
-            let trimmed = raw.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)).map(|i| raw[i]);
-            match trimmed {
-                Some(b'{') => {
-                    let mut object: GoMap<String, RawJson> = GoMap::nil();
-                    json::unmarshal(raw, &mut object).map_err(|err| anyhow!("{err}"))?;
-                    for value in object.values() {
-                        walk(value.as_bytes(), active, reencrypt)?;
-                    }
-                    Ok(())
-                }
-                Some(b'[') => {
-                    let mut items: GoSlice<RawJson> = GoSlice::nil();
-                    json::unmarshal(raw, &mut items).map_err(|err| anyhow!("{err}"))?;
-                    for value in items.iter() {
-                        walk(value.as_bytes(), active, reencrypt)?;
-                    }
-                    Ok(())
-                }
-                _ => Ok(()),
-            }
-        }
-        walk(raw, &active, &reencrypt)
     }
 }
 

@@ -373,20 +373,8 @@ pub fn geteuid() -> i64 {
     }
 }
 
-/// Go `syncPluginBlobDirectory`: fsync of a directory (nothing off Unix).
-// RIIR-NEEDS(3c-11): plugin_blob_replace_{other,windows}.go owns it; a
-// private copy until it is ported.
-fn sync_directory(path: &str) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
+/// Go `syncPluginBlobDirectory` (plugin_blob_replace_{other,windows}.go).
+use crate::plugin_blob_store::sync_plugin_blob_directory as sync_directory;
 
 /// Go `installKernelHelperModule`: atomically places a root-owned 0644
 /// module where loadOptionalKernelModule expects it.

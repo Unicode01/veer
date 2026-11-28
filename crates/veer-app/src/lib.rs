@@ -136,12 +136,14 @@ pub mod network_inventory_stability;
 pub mod panel_relay;
 pub mod plugin_action_schema;
 pub mod plugin_assets;
+pub mod plugin_blob_store;
 pub mod plugin_catalog_cache;
 pub mod plugin_catalog_watch;
 pub mod plugin_compatibility;
 pub mod plugin_control;
 pub mod plugin_control_attachments;
 pub mod plugin_control_blob_api;
+pub mod plugin_control_exec;
 pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
@@ -172,6 +174,11 @@ pub mod plugin_control_netns;
 #[cfg(target_os = "linux")]
 pub mod plugin_control_netns_linux;
 pub mod plugin_control_operations;
+pub mod plugin_control_process;
+#[cfg(target_os = "linux")]
+pub mod plugin_control_process_linux;
+#[cfg(not(target_os = "linux"))]
+pub mod plugin_control_process_other;
 pub mod plugin_control_ring;
 pub mod plugin_control_runtime;
 pub mod plugin_control_script;
@@ -239,6 +246,10 @@ pub mod plugin_object;
 pub mod plugin_object_summary;
 pub mod plugin_paths;
 pub mod plugin_preflight;
+pub mod plugin_process_binaries;
+#[cfg(target_os = "linux")]
+pub mod plugin_process_handoff_linux;
+pub mod plugin_process_keeper;
 pub mod plugin_resource_limits;
 pub mod plugin_resource_migration;
 pub mod plugin_resource_ownership;
@@ -248,6 +259,8 @@ pub mod plugin_runtime;
 pub mod plugin_runtime_update;
 pub mod plugin_schema;
 pub mod plugin_sdk_contract;
+pub mod plugin_secret_fields;
+pub mod plugin_secrets;
 pub mod plugin_services;
 pub mod plugin_state_backup;
 pub mod plugin_state_map_migration;

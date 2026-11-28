@@ -1,0 +1,492 @@
+//! Ports of plugin_control_process_linux_test.go. Go re-ran its test
+//! binary as the managed executable; libtest prints its own header on
+//! stdout, so the helpers here are `/bin/sh` scripts. The keeper is the
+//! plugin worker (`VEER_PLUGIN_WORKER`): tests that start processes skip
+//! without it unless `VEER_REQUIRE_NATIVE_PLUGINS=1`. They run one at a
+//! time (the stable run and the claim deadline are process-wide).
+
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+use crate::db::test_support::TempDir;
+
+/// Serializes the managed process tests (Go's package-level variables
+/// they shorten).
+pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn process_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Go `requirePluginProcessKeeper`: false skips the test.
+pub(crate) fn require_keeper() -> bool {
+    match crate::plugin_process_keeper::plugin_process_keeper_executable() {
+        Ok(path) if std::fs::metadata(&path).is_ok() => true,
+        result => {
+            if std::env::var("VEER_REQUIRE_NATIVE_PLUGINS").as_deref() == Ok("1") {
+                panic!("process keeper unavailable: {result:?}");
+            }
+            eprintln!("skip: VEER_PLUGIN_WORKER (process keeper unavailable)");
+            false
+        }
+    }
+}
+
+/// The Go helper's modes as shell scripts.
+pub(crate) fn helper_script(mode: &str) -> &'static str {
+    match mode {
+        "config" => r#"printf '%s|%s|%s|%s' "$(cat "$1")" "$1" "$(stat -c %a "$1")" "${VEER_PROCESS_SECRET-unset}""#,
+        "output" => "yes x | head -c 200000",
+        "fail" => "exit 9",
+        "fail-later" => "sleep 0.6; exit 9",
+        "tree" => "sleep 60 & echo $!; sleep 60",
+        "graceful" => "trap 'echo terminated; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+        "ignore" => "trap '' TERM; echo ready; sleep 60",
+        _ => "sleep 60",
+    }
+}
+
+/// Go `managedTestRequest`.
+pub(crate) fn managed_test_request(mode: &str) -> PluginProcessRequest {
+    PluginProcessRequest {
+        id: "core".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".to_string(), helper_script(mode).to_string(), "veer-process-test".to_string()].into(),
+        stop_timeout_ms: 100,
+        ..Default::default()
+    }
+}
+
+/// Go `waitManaged`.
+pub(crate) fn wait_managed(process: &PluginManagedProcess, predicate: impl Fn(&PluginProcessStatus) -> bool) -> PluginProcessStatus {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let status = process.snapshot();
+        if predicate(&status) {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("process status: {:?}", process.snapshot());
+}
+
+/// Go `<-p.done` (bounded).
+pub(crate) fn wait_done(process: &PluginManagedProcess) {
+    assert!(process.done.wait_timeout(Duration::from_secs(15)), "process did not finish: {:?}", process.snapshot());
+}
+
+/// Go `managedProcessAlive`: exists and is not a zombie.
+pub(crate) fn managed_process_alive(pid: i64) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    match stat.rfind(") ") {
+        Some(i) if i + 3 <= stat.len() => !matches!(&stat[i + 2..i + 3], "Z" | "X"),
+        _ => true,
+    }
+}
+
+/// Go `waitManagedProcessGone`.
+pub(crate) fn wait_managed_process_gone(pid: i64) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while managed_process_alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} is still alive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Go `waitManagedOutput`.
+pub(crate) fn wait_managed_output(process: &PluginManagedProcess, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let (out, _) = process.stdout.snapshot();
+        if out.contains(text) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "output {out:?} never contained {text:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_0(pid: i64) -> bool {
+    rustix::process::Pid::from_raw(pid as i32).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+}
+
+/// Go TestPluginManagedProcessConfigOwnershipAndCleanup.
+#[test]
+fn config_ownership_and_cleanup() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    std::env::set_var("VEER_PROCESS_SECRET", "not-inherited");
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("config");
+    req.args.as_vec_mut().push("{config}".into());
+    req.config = "private\nconfig".into();
+    registry.start("one", "generation", req.clone(), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let (output, _) = process.stdout.snapshot();
+    let parts: Vec<&str> = output.split('|').collect();
+    assert_eq!(parts.len(), 4, "config transport output {output:?}");
+    assert_eq!((parts[0], parts[2], parts[3]), (req.config.as_str(), "600", "unset"), "config transport: {output:?}");
+    let dir = Path::new(parts[1]).parent().unwrap().to_path_buf();
+    assert!(std::fs::metadata(&dir).is_err(), "private directory remains: {}", dir.display());
+    assert!(registry.get("two", "core").is_none(), "cross-plugin ownership leak");
+    assert!(registry.start("one", "different", req, None).is_err(), "generation collision accepted");
+    registry.close_all();
+}
+
+use std::path::Path;
+
+/// Go TestPluginManagedProcessOrphanDirectoryCleanup.
+#[test]
+fn orphan_directory_cleanup() {
+    use std::os::unix::fs::DirBuilderExt;
+    let temp = TempDir::new();
+    let root = temp.join("processes");
+    std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let mut dead = std::process::Command::new("/bin/true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    let orphan = format!("{root}/{dead_pid}-old");
+    let live = format!("{root}/{}-live", std::process::id());
+    for dir in [&orphan, &live] {
+        std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    std::fs::write(format!("{orphan}/config"), b"secret").unwrap();
+    let outside = TempDir::new();
+    let link = format!("{root}/{dead_pid}-link");
+    std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+    platform::cleanup_plugin_managed_process_directories(&root).unwrap();
+    assert!(std::fs::symlink_metadata(&orphan).is_err(), "orphan remains");
+    for dir in [live.clone(), outside.0.to_string_lossy().into_owned(), link.clone()] {
+        assert!(std::fs::symlink_metadata(&dir).is_ok(), "live or unrelated path removed: {dir}");
+    }
+    let alias_dir = TempDir::new();
+    let alias = alias_dir.join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    assert!(platform::cleanup_plugin_managed_process_directories(&alias).is_err(), "symlink root accepted");
+}
+
+/// Go TestPluginManagedProcessIdempotenceStopAndOwnerShutdown.
+#[test]
+fn idempotence_stop_and_owner_shutdown() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let owner_stop: OwnerStop = {
+        let stop = stop.clone();
+        Some(Arc::new(move || stop.load(Ordering::SeqCst)))
+    };
+    let req = managed_test_request("sleep");
+    let a = registry.start("one", "v1", req.clone(), owner_stop.clone()).unwrap();
+    let b = registry.start("one", "v1", req.clone(), owner_stop.clone()).unwrap();
+    assert_eq!(a.pid, b.pid, "duplicate process");
+    let mut changed = req.clone();
+    changed.stdin = "changed".into();
+    assert!(registry.start("one", "v1", changed, owner_stop.clone()).is_err(), "changed process replaced silently");
+    stop.store(true, Ordering::SeqCst);
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    assert_eq!(process.snapshot().state, "stopped");
+    registry.stop("one", "core");
+    assert!(!kill_0(a.pid), "leader remains alive");
+    registry.close_all();
+}
+
+/// Go TestPluginManagedProcessRestartBudgetAndBoundedLogs.
+#[test]
+fn restart_budget_and_bounded_logs() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("fail");
+    req.restart = "on-failure".into();
+    req.max_restarts = 1;
+    registry.start("one", "v1", req.clone(), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let status = process.snapshot();
+    assert!(status.starts == 2 && status.exit_code == 9 && status.state == "exited", "{status:?}");
+    // Reconciling an identical specification cannot bypass its budget.
+    let status = registry.start("one", "v1", req, None).unwrap();
+    assert_eq!(status.starts, 2, "{status:?}");
+    registry.stop("one", "core");
+    registry.start("one", "v1", managed_test_request("output"), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let (output, truncated) = process.stdout.snapshot();
+    assert!(truncated && output.len() == PLUGIN_EXEC_MAX_OUTPUT_BYTES, "unbounded logs: {} {truncated}", output.len());
+    registry.close_all();
+}
+
+/// Go TestPluginManagedProcessStableRunRefillsRestartBudget.
+#[test]
+fn stable_run_refills_restart_budget() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLUGIN_PROCESS_STABLE_RUN_MS.store(self.0, Ordering::SeqCst);
+        }
+    }
+    let _restore = Restore(PLUGIN_PROCESS_STABLE_RUN_MS.swap(300, Ordering::SeqCst));
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("fail-later");
+    req.restart = "on-failure".into();
+    req.max_restarts = 1;
+    registry.start("one", "v1", req, None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    // Every run outlasts the stable run, so every failure starts a new
+    // streak and is restarted after the first backoff step.
+    wait_managed(&process, |status| status.starts >= 3);
+    assert_eq!(registry.stop("one", "core").state, "stopped");
+
+    let mut req = managed_test_request("sleep");
+    req.max_restarts = 1;
+    registry.start("one", "v1", req, None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    process.request_restart().unwrap();
+    wait_managed(&process, |status| status.state == "running" && status.starts == 2);
+    assert!(process.request_restart().is_err(), "a short run refilled the restart budget");
+    std::thread::sleep(Duration::from_millis(400));
+    process.request_restart().unwrap_or_else(|err| panic!("a stable run did not refill the restart budget: {err:#}"));
+    wait_managed(&process, |status| status.state == "running" && status.starts == 3);
+    registry.close_all();
+}
+
+/// Go TestPluginManagedProcessStopKillsDescendants.
+#[test]
+fn stop_kills_descendants() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    registry.start("one", "v1", managed_test_request("tree"), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut child = 0i64;
+    while child == 0 && Instant::now() < deadline {
+        child = process.stdout.snapshot().0.split_whitespace().next().and_then(|pid| pid.parse().ok()).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child > 0, "child did not start");
+    registry.stop("one", "core");
+    // Stop returns once the descendant has exited (a zombie until PID 1
+    // reaps it counts as gone).
+    assert!(!managed_process_alive(child), "descendant still alive: {:?}", std::fs::read_to_string(format!("/proc/{child}/stat")));
+    registry.close_all();
+}
+
+/// Go TestPluginManagedProcessGroupRunningIgnoresZombies.
+#[test]
+fn group_running_ignores_zombies() {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("/bin/sleep").arg("60").process_group(0).spawn().unwrap();
+    let pgid = i64::from(cmd.id());
+    assert!(crate::plugin_process_keeper::plugin_process_group_running(pgid), "running group reported as gone");
+    cmd.kill().unwrap();
+    // Not reaped yet: the member stays a zombie of this test.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while crate::plugin_process_keeper::plugin_process_group_running(pgid) {
+        assert!(Instant::now() < deadline, "killed group still reported as running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let group = rustix::process::Pid::from_raw(pgid as i32).unwrap();
+    assert!(rustix::process::test_kill_process_group(group).is_ok(), "expected the zombie to keep the group");
+    cmd.wait().unwrap();
+    assert!(!crate::plugin_process_keeper::plugin_process_group_running(pgid), "reaped group reported as running");
+}
+
+/// Go TestPluginManagedProcessBrokerPolicy.
+#[test]
+fn broker_policy() {
+    use crate::plugin_control_runtime::test_support::*;
+    for mode in ["remote", "permission", "registration", "worker", "upgrade"] {
+        let db = open_test_db();
+        let dir = TempDir::new();
+        let cfg = test_config(&dir.0);
+        let rt = new_test_runtime(&db, &cfg);
+        let mut plugin = crate::model::LoadedPlugin::default();
+        plugin.plugin_manifest_id = "one".into();
+        let permissions = if mode == "permission" { vec![] } else { vec!["exec".to_string()] };
+        plugin.plugin_manifest__control = Some(Box::new(crate::model::PluginControl { permissions: permissions.into(), ..Default::default() }));
+        let host = runtime_test_host(&rt, &plugin, mode == "worker");
+        match mode {
+            "remote" => host.set_cfg(Some(Arc::new(Config { plugins_remote_install_enabled: true, ..(*cfg).clone() }))),
+            "registration" => host.state.lock().registration_phase = true,
+            "upgrade" => host.state.lock().upgrade_phase = true,
+            _ => {}
+        }
+        let argument = GoValue::Object([("id".to_string(), GoValue::String("core".into())), ("command".to_string(), GoValue::String("/bin/sleep".into()))].into_iter().collect());
+        for method in [
+            "process.start",
+            "process.status",
+            "process.stop",
+            "process.restart",
+            "process.list",
+            "process.logs",
+            "process.binaryInstall",
+            "process.binaryStatus",
+            "process.binarySelect",
+            "process.binaryRemove",
+        ] {
+            assert!(host.call_plugin_host_method(method, vec![argument.clone()]).is_err(), "{method} accepted in mode {mode}");
+        }
+        rt.close_runtime().unwrap();
+    }
+}
+
+/// Go TestPluginManagedProcessGracefulAndForcedStop.
+#[test]
+fn graceful_and_forced_stop() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    for mode in ["graceful", "ignore"] {
+        let registry = PluginProcessRegistry::empty(None);
+        let mut req = managed_test_request(mode);
+        let mut stop_bound = Duration::from_secs(2);
+        if mode == "graceful" {
+            req.stop_timeout_ms = 2500;
+            stop_bound = Duration::from_secs(4);
+        }
+        registry.start("one", "v1", req, None).unwrap();
+        let process = registry.get("one", "core").unwrap();
+        wait_managed_output(&process, "ready");
+        let start = Instant::now();
+        let status = registry.stop("one", "core");
+        assert!(status.state == "stopped" && start.elapsed() <= stop_bound, "{mode}: {status:?} after {:?}", start.elapsed());
+        let (out, _) = process.stdout.snapshot();
+        if mode == "graceful" {
+            assert!(out.contains("terminated") && status.exit_code == 0, "{mode}: {status:?} {out:?}");
+        } else {
+            assert_eq!(status.exit_code, -1, "TERM-resistant process not killed: {status:?}");
+        }
+        registry.close_all();
+    }
+}
+
+/// Go TestPluginManagedProcessHealthRestartSharesBudget.
+#[test]
+fn health_restart_shares_budget() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("sleep");
+    req.max_restarts = 1;
+    let first = registry.start("one", "v1", req, None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    process.request_restart().unwrap();
+    let next = wait_managed(&process, |status| status.state == "running" && status.starts == 2);
+    assert_ne!(first.pid, next.pid, "leader not replaced");
+    assert!(process.request_restart().is_err(), "health recovery bypassed budget");
+    registry.stop("one", "core");
+    // Cancellation during backoff must not launch a new run.
+    let mut req = managed_test_request("fail");
+    req.restart = "on-failure".into();
+    req.max_restarts = 10;
+    registry.start("one", "v1", req, None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_managed(&process, |status| status.state == "backoff");
+    let status = registry.stop("one", "core");
+    assert!(status.starts == 1 && status.state == "stopped", "{status:?}");
+    registry.close_all();
+}
+
+/// Go TestPluginManagedProcessRegistryLimitsAndShutdown.
+#[test]
+fn registry_limits_and_shutdown() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    for i in 0..8 {
+        let mut req = managed_test_request("sleep");
+        req.id = format!("core{i}");
+        registry.start("one", "v1", req, None).unwrap();
+    }
+    let mut req = managed_test_request("sleep");
+    req.id = "ninth".into();
+    assert!(registry.start("one", "v1", req.clone(), None).is_err(), "per-plugin limit bypassed");
+    registry.close_plugin("one");
+    assert_eq!(registry.entry_count(), 0, "owner entries remain");
+    registry.close_all();
+    assert!(registry.start("two", "v1", req, None).is_err(), "closed registry restarted");
+}
+
+/// Go TestPluginManagedProcessThroughIsolatedAndInProcessRuntime (the
+/// in-process runtime).
+#[test]
+fn through_runtime() {
+    use crate::plugin_control_runtime::test_support::*;
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "process_runtime",
+        r#"{"api_version":"v1","id":"process_runtime","name":"Process Runtime","version":"1.0.0","kind":"control","stability":"lab","actions":[{"id":"run","runtime_update":"runtime_apply"}],"control":{"main":"control.js","permissions":["exec","kv"]}}"#,
+    );
+    let data = String::from_utf8(json::marshal(&managed_test_request("sleep")).unwrap()).unwrap();
+    write_plugin_control_script(
+        &dir.0,
+        "process_runtime",
+        &format!(r#"exports.onAction=function(){{ var first=process.start({data}); var again=process.start({data}); if(first.pid!==again.pid) throw new Error('duplicate'); kv.set('result',process.status('core')); }};"#),
+    );
+    let cfg = test_config(&dir.0);
+    let plugin = load_test_plugin_by_id(&cfg, "process_runtime");
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
+    let record = kv_data(&db, "process_runtime", "result").expect("result");
+    let mut status = PluginProcessStatus::default();
+    json::unmarshal(record.as_bytes(), &mut status).unwrap();
+    assert!(status.state == "running" && status.pid != 0, "{record}");
+    rt.close_runtime().unwrap();
+    assert!(!kill_0(status.pid), "core survived runtime close: {status:?}");
+}
+
+/// Go TestPluginManagedProcessFullResourceLimits (a delegated cgroup that
+/// holds only the test process).
+#[test]
+fn full_resource_limits() {
+    if std::env::var("VEER_RUN_VPN_PROCESS_LIMITS_TEST").as_deref() != Ok("1") {
+        eprintln!("skip: VEER_RUN_VPN_PROCESS_LIMITS_TEST (requires a delegated cgroup containing only this test process)");
+        return;
+    }
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let cfg = Config { plugins_min_sandbox_level: crate::plugin_runtime::PLUGIN_SANDBOX_LEVEL_FULL.into(), ..Default::default() };
+    let registry = PluginProcessRegistry::empty(Some(Arc::new(cfg)));
+    let status = registry.start("one", "v1", managed_test_request("sleep"), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    let root = crate::plugin_host_sandbox_linux::plugin_host_cgroup_root_path().unwrap();
+    let group = format!("{root}/veer-plugins-{}/{}", std::process::id(), process.limit_owner);
+    for name in ["memory.max", "pids.max", "cpu.max"] {
+        let value = std::fs::read_to_string(format!("{group}/{name}")).unwrap();
+        assert_ne!(value.trim(), "max", "{name}");
+    }
+    let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", status.pid)).unwrap();
+    assert!(cgroup.contains(&process.limit_owner), "core is not in its cgroup: {cgroup}");
+    registry.stop("one", "core");
+    assert!(std::fs::metadata(&group).is_err(), "managed cgroup remains");
+    registry.close_all();
+}

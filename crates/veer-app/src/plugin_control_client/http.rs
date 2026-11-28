@@ -46,7 +46,7 @@ fn pem_certificates(data: &[u8]) -> Vec<rustls::pki_types::CertificateDer<'stati
 /// Go `x509.SystemCertPool()` on Linux: `SSL_CERT_FILE` or the first bundle
 /// that reads, then every file of `SSL_CERT_DIR` or the directories; loaded
 /// once. Empty off Linux.
-fn go_system_roots() -> &'static Vec<rustls::pki_types::CertificateDer<'static>> {
+pub(crate) fn go_system_roots() -> &'static Vec<rustls::pki_types::CertificateDer<'static>> {
     static ROOTS: OnceLock<Vec<rustls::pki_types::CertificateDer<'static>>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let mut roots = Vec::new();

@@ -1,8 +1,7 @@
 //! Port of internal/app/plugin_control_blob_api.go: the `blob.*` host
 //! methods (begin/write/commit/abort uploads, put, read, stat, list,
-//! delete, verify). The store itself (plugin_blob_store.go) is 3c-11's;
-//! this module calls it through [`pending::PluginBlobStore`] and keeps
-//! Go's argument handling, error texts and result shapes.
+//! delete, verify) over plugin_blob_store, with Go's argument handling,
+//! error texts and result shapes.
 
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use veer_gocompat::json::GoValue;
 use crate::config::go_trim_space;
 use crate::plugin_control_runtime::{decode_plugin_control_hex_bytes, throwf, HostResult, PluginControlHost, PluginControlManager};
 
-pub use pending::{
+pub use crate::plugin_blob_store::{
     plugin_blob_error_is_not_exist, PluginBlobInfo, PluginBlobReadResult, PluginBlobStore, PluginBlobUploadInfo, PLUGIN_BLOB_MAX_CHUNK_BYTES,
 };
 
@@ -181,7 +180,7 @@ impl PluginControlHost {
     }
 
     /// Go `pluginBlobStoreOrThrow`.
-    fn plugin_blob_store_or_throw(&self, api: &str) -> HostResult<Arc<dyn PluginBlobStore>> {
+    fn plugin_blob_store_or_throw(&self, api: &str) -> HostResult<Arc<PluginBlobStore>> {
         self.require_permission("blob")?;
         let Some(rt) = self.runtime() else { throwf!("{api}: plugin blob runtime is unavailable") };
         match rt.plugin_blob_store_or_create() {
@@ -269,7 +268,7 @@ pub fn plugin_blob_upload_info_object(info: &PluginBlobUploadInfo) -> GoValue {
 impl PluginControlManager {
     /// Go `pluginBlobStoreOrCreate` (plugin_control_runtime.go): the
     /// runtime's blob store, opened on first use.
-    pub fn plugin_blob_store_or_create(&self) -> anyhow::Result<Arc<dyn PluginBlobStore>> {
+    pub fn plugin_blob_store_or_create(&self) -> anyhow::Result<Arc<PluginBlobStore>> {
         let mut store = self.ext.blob_store.lock();
         if let Some(store) = store.as_ref() {
             return Ok(store.clone());
@@ -277,88 +276,13 @@ impl PluginControlManager {
         if self.is_closed() {
             return Err(crate::plugin_control_runtime::err_plugin_runtime_target_not_loaded());
         }
-        let created = pending::new_plugin_blob_store(self.cfg.as_deref())?;
+        let created = crate::plugin_blob_store::new_plugin_blob_store(self.cfg.as_deref())?;
         *store = Some(created.clone());
         Ok(created)
     }
 
     /// Go `currentPluginBlobStore`.
-    pub fn current_plugin_blob_store(&self) -> Option<Arc<dyn PluginBlobStore>> {
+    pub fn current_plugin_blob_store(&self) -> Option<Arc<PluginBlobStore>> {
         self.ext.blob_store.lock().clone()
-    }
-}
-
-/// Items of plugin_blob_store.go (3c-11) the host methods call.
-pub mod pending {
-    use std::sync::Arc;
-
-    use anyhow::Result;
-
-    use crate::model::Config;
-
-    /// Go `pluginBlobMaxChunkBytes` (RIIR-NEEDS(3c-11), faithful).
-    pub const PLUGIN_BLOB_MAX_CHUNK_BYTES: usize = 1 << 20;
-
-    /// Go `pluginBlobInfo` (RIIR-NEEDS(3c-11), faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct PluginBlobInfo {
-        pub key: String,
-        pub bytes: i64,
-        pub sha256: String,
-        pub created_at: String,
-        pub updated_at: String,
-    }
-
-    /// Go `pluginBlobReadResult` (RIIR-NEEDS(3c-11), faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct PluginBlobReadResult {
-        pub info: PluginBlobInfo,
-        pub offset: i64,
-        pub data: Vec<u8>,
-        pub eof: bool,
-    }
-
-    /// Go `pluginBlobUploadInfo` (RIIR-NEEDS(3c-11), faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct PluginBlobUploadInfo {
-        pub upload_id: String,
-        pub key: String,
-        pub bytes: i64,
-        pub expected_bytes: i64,
-        pub expected_sha256: String,
-        pub created_at: String,
-    }
-
-    /// Go `*pluginBlobStore`'s methods (RIIR-NEEDS(3c-11)): 3c-11's store
-    /// implements this trait.
-    pub trait PluginBlobStore: Send + Sync {
-        fn begin(&self, plugin_id: &str, generation: &str, key: &str, expected_bytes: i64, expected_sha256: &str) -> Result<PluginBlobUploadInfo>;
-        fn write(&self, plugin_id: &str, generation: &str, upload_id: &str, offset: i64, data: &[u8]) -> Result<PluginBlobUploadInfo>;
-        fn commit(&self, plugin_id: &str, generation: &str, upload_id: &str) -> Result<PluginBlobInfo>;
-        fn put(&self, plugin_id: &str, generation: &str, key: &str, data: &[u8], expected_sha256: &str) -> Result<PluginBlobInfo>;
-        fn abort(&self, plugin_id: &str, generation: &str, upload_id: &str) -> Result<bool>;
-        fn read(&self, plugin_id: &str, key: &str, offset: i64, max_bytes: usize) -> Result<PluginBlobReadResult>;
-        fn stat(&self, plugin_id: &str, key: &str) -> Result<PluginBlobInfo>;
-        fn list(&self, plugin_id: &str, after: &str, limit: i64) -> Result<Vec<PluginBlobInfo>>;
-        fn delete(&self, plugin_id: &str, key: &str) -> Result<bool>;
-        fn verify(&self, plugin_id: &str, key: &str) -> Result<PluginBlobInfo>;
-        fn abort_generation(&self, plugin_id: &str, generation: &str) -> usize;
-        fn abort_plugin(&self, plugin_id: &str) -> usize;
-        fn close(&self) -> Result<()>;
-    }
-
-    /// Go `newPluginBlobStore` (RIIR-NEEDS(3c-11)).
-    pub fn new_plugin_blob_store(cfg: Option<&Config>) -> Result<Arc<dyn PluginBlobStore>> {
-        let _ = cfg;
-        todo!("RIIR-NEEDS(3c-11): new_plugin_blob_store")
-    }
-
-    /// Go `errors.Is(err, os.ErrNotExist)` of a blob store error
-    /// (RIIR-NEEDS(3c-11), faithful for io and Go path errors).
-    pub fn plugin_blob_error_is_not_exist(err: &anyhow::Error) -> bool {
-        err.chain().any(|cause| {
-            cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                || cause.downcast_ref::<veer_gocompat::os::PathError>().is_some_and(|path| path.is_not_exist())
-        })
     }
 }

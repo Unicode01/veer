@@ -8,6 +8,7 @@ use std::sync::Arc;
 use veer_gocompat::json::{self, GoValue};
 
 use super::*;
+use crate::plugin_control_runtime::PluginControlManager;
 use crate::model::{Config, LoadedPlugin, PluginControl, PluginResourceLimitConfig};
 use crate::plugin_control_runtime::test_support::{
     new_test_runtime, open_test_db, plugins_enabled_test_config, runtime_test_host, test_catalog, test_config, write_plugin_control_script,
@@ -76,7 +77,7 @@ op;
 
     let raw = veer_store::plugin_operation_by_key(&*db, plugin.id(), "router_default").unwrap().expect("stored operation");
     for (label, value) in [("input", &raw.input_json), ("state", &raw.state_json), ("result", &raw.result_json), ("error", &raw.error_json)] {
-        assert!(!value.contains("secret-value") && value.contains(pending::PLUGIN_SECRET_ENVELOPE_FIELD), "stored {label} is not an encrypted envelope: {value}");
+        assert!(!value.contains("secret-value") && value.contains(crate::plugin_secrets::PLUGIN_SECRET_ENVELOPE_FIELD), "stored {label} is not an encrypted envelope: {value}");
     }
 
     let reloaded = runtime_test_host(&rt, &plugin, false);
@@ -224,7 +225,7 @@ exports.onReconcile = function () {
 
 /// Go `corruptPluginOperationCiphertextForTest`.
 fn corrupt_plugin_operation_ciphertext_for_test(value: &str) -> String {
-    let mut envelope: pending::PluginSecretEnvelopeObject = json::from_slice(value.as_bytes()).expect("decode operation envelope");
+    let mut envelope: crate::plugin_secrets::PluginSecretEnvelopeObject = json::from_slice(value.as_bytes()).expect("decode operation envelope");
     let secret = envelope.secret.as_mut().expect("operation envelope");
     let mut ciphertext = veer_gocompat::base64::decode_string(&secret.ciphertext).unwrap();
     assert!(!ciphertext.is_empty());
@@ -255,12 +256,12 @@ fn operations_reject_corrupt_ciphertext() {
 #[test]
 fn keyring_persists_next_to_the_database() {
     let db = open_test_db();
-    let first = pending::new_plugin_secret_store(Some(&db)).unwrap().expect("a store with a database");
+    let first = crate::plugin_secrets::new_plugin_secret_store(Some(&db)).unwrap().expect("a store with a database");
     let keyring = std::fs::read_to_string(&first.key_path).expect("keyring file");
     assert!(first.key_path.ends_with(".veer-secrets.key"), "key path = {}", first.key_path);
     assert!(keyring.starts_with("{\n  \"version\": 1,\n  \"active_key\": \""), "keyring = {keyring}");
     let envelope = first.encrypt_json("p", PLUGIN_OPERATION_SECRET_RESOURCE_ID, "id", "input", br#"{"a":1}"#).unwrap();
-    let second = pending::new_plugin_secret_store(Some(&db)).unwrap().unwrap();
+    let second = crate::plugin_secrets::new_plugin_secret_store(Some(&db)).unwrap().unwrap();
     assert_eq!(second.active_key_id(), first.active_key_id());
     let (plain, encrypted) = second.decrypt_json("p", PLUGIN_OPERATION_SECRET_RESOURCE_ID, "id", "input", &envelope).unwrap();
     assert!(encrypted && plain == br#"{"a":1}"#);
@@ -268,7 +269,7 @@ fn keyring_persists_next_to_the_database() {
     assert_eq!(format!("{err:#}"), "authenticate plugin secret p/$operations/other: cipher: message authentication failed");
     let (plain, encrypted) = second.decrypt_json("p", "r", "k", "f", br#"{"plain":true}"#).unwrap();
     assert!(!encrypted && plain == br#"{"plain":true}"#);
-    assert!(pending::new_plugin_secret_store(None).unwrap().is_none());
+    assert!(crate::plugin_secrets::new_plugin_secret_store(None).unwrap().is_none());
 }
 
 /// Go `normalizePluginOperationJSON`'s texts.

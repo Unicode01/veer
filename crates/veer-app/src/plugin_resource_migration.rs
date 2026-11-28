@@ -429,7 +429,7 @@ impl PluginControlManager {
             stored_records.clone()
         } else {
             let secrets = self.require_plugin_secret_store()?;
-            pending::decrypt_records(&secrets, &stored_records, resource)?
+            secrets.decrypt_records(stored_records.clone(), resource)?
         };
         let max_records = plugin_resource_max_records(resource);
         if records.len() as i64 > max_records {
@@ -509,7 +509,7 @@ impl PluginControlManager {
         for mut item in result.records {
             if let (Some(stored), Some(plaintext)) = (stored_by_key.get(item.key.as_str()), plaintext_by_key.get(item.key.as_str())) {
                 if plaintext.data_json == item.data_json && plaintext.enabled == item.enabled {
-                    let (_, encrypted) = pending::decrypt_record_data(&secrets, plugin.id(), resource, &item.key, &stored.data_json)?;
+                    let (_, encrypted) = secrets.decrypt_record_data(plugin.id(), resource, &item.key, &stored.data_json)?;
                     if encrypted {
                         item.data_json = stored.data_json.clone();
                         out.records.push(item);
@@ -517,7 +517,7 @@ impl PluginControlManager {
                     }
                 }
             }
-            item.data_json = pending::encrypt_record_data(&secrets, plugin.id(), resource, &item.key, &item.data_json)?;
+            item.data_json = secrets.encrypt_record_data(plugin.id(), resource, &item.key, &item.data_json)?;
             out.records.push(item);
         }
         Ok(out)
@@ -800,34 +800,6 @@ pub fn plugin_resource_migration_matches_stored(output: &[PluginResourceMigratio
 /// Go `pluginResourceMigrationErrorIsPending`.
 pub fn plugin_resource_migration_error_is_pending(err: &anyhow::Error) -> bool {
     veer_store::is_plugin_resource_migration_pending(err)
-}
-
-/// Items of plugin_secrets.go (3c-11) a migration of a resource with secret
-/// fields needs.
-pub mod pending {
-    use anyhow::Result;
-    use veer_store::PluginRecord;
-
-    use crate::model::PluginResource;
-    use crate::plugin_control_operations::pending::PluginSecretStore;
-
-    /// Go `pluginSecretStore.decryptRecords` (RIIR-NEEDS(3c-11)).
-    pub fn decrypt_records(secrets: &PluginSecretStore, records: &[PluginRecord], resource: &PluginResource) -> Result<Vec<PluginRecord>> {
-        let _ = (secrets, records);
-        todo!("RIIR-NEEDS(3c-11): decrypt_records of resource {}", resource.id)
-    }
-
-    /// Go `pluginSecretStore.decryptRecordData` (RIIR-NEEDS(3c-11)).
-    pub fn decrypt_record_data(secrets: &PluginSecretStore, plugin_id: &str, resource: &PluginResource, key: &str, data_json: &str) -> Result<(String, bool)> {
-        let _ = (secrets, data_json);
-        todo!("RIIR-NEEDS(3c-11): decrypt_record_data of {plugin_id}/{}/{key}", resource.id)
-    }
-
-    /// Go `pluginSecretStore.encryptRecordData` (RIIR-NEEDS(3c-11)).
-    pub fn encrypt_record_data(secrets: &PluginSecretStore, plugin_id: &str, resource: &PluginResource, key: &str, data_json: &str) -> Result<String> {
-        let _ = (secrets, data_json);
-        todo!("RIIR-NEEDS(3c-11): encrypt_record_data of {plugin_id}/{}/{key}", resource.id)
-    }
 }
 
 #[cfg(test)]

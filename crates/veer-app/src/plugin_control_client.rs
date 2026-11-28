@@ -629,7 +629,7 @@ pub fn sorted_plugin_control_dns_records(mut response: PluginControlDNSResponse)
     response
 }
 
-mod http;
+pub(crate) mod http;
 
 /// Items of plugin_control_socket.go (3c-7) the broker uses.
 pub mod pending {

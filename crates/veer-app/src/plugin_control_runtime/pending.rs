@@ -17,16 +17,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
+use veer_gocompat::hostvalue::{self as hv, Value};
 use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::log;
 use veer_store::{Db, PluginRecord};
 
-use super::host::{object_field, throwf, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
-use super::{PluginControlControllers, PluginControlManager, PluginControlVM, PLUGIN_CONTROL_SECRET_RESOURCE_ID};
+use super::host::{object_field, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
+use super::{PluginControlControllers, PluginControlManager, PluginControlVM};
 use crate::config::go_trim_space;
 use crate::gosync::Mutex;
 use crate::model::{
@@ -57,7 +56,8 @@ pub use crate::plugin_runtime_update::{
 /// the runtime's store.
 pub fn load_plugin_resource_records_with_secret_store(rt: &PluginControlManager, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<Vec<PluginResourceRecord>> {
     let db = rt.db.as_ref().ok_or_else(|| anyhow!("plugin resource store is unavailable"))?;
-    crate::plugin_runtime_update::load_plugin_resource_records_with_secret_store(db, plugin, resource)
+    let secrets = rt.ext.secret_store.as_ref().ok().and_then(|store| store.as_deref());
+    crate::plugin_runtime_update::load_plugin_resource_records_with_secret_store(db, secrets, plugin, resource)
 }
 
 // ======== 3c-3: plugin_control.go ========
@@ -267,27 +267,22 @@ pub fn plugin_record_data_json(raw: &[u8], resource: &PluginResource) -> Result<
     Ok(out)
 }
 
-/// Go `pluginRecordDataJSONForUpdate` (RIIR-NEEDS(3d-3), faithful without
-/// secret fields).
+/// Go `pluginRecordDataJSONForUpdate` (RIIR-NEEDS(3d-3), faithful): the
+/// update with the stored secrets it omits or redacts kept.
 pub fn plugin_record_data_json_for_update(raw: &[u8], resource: &PluginResource, existing_data_json: &str) -> Result<String> {
     let data_json = plugin_record_data_json(raw, resource)?;
     if resource.secret_fields.is_empty() {
         return Ok(data_json);
     }
-    todo!("RIIR-NEEDS(3c-11): merge_plugin_secret_fields_for_update")
+    let (merged, changed) = crate::plugin_secret_fields::merge_plugin_secret_fields_for_update(data_json.as_bytes(), existing_data_json.as_bytes(), resource)?;
+    if !changed {
+        return Ok(data_json);
+    }
+    plugin_record_data_json(&merged, resource)
 }
 
-/// Go `redactPluginResourceData` (RIIR-NEEDS(3d-3), faithful without
-/// secret fields).
-pub fn redact_plugin_resource_data(data_json: &str, resource: &PluginResource) -> Vec<u8> {
-    if go_trim_space(data_json).is_empty() {
-        return b"null".to_vec();
-    }
-    if resource.secret_fields.is_empty() {
-        return data_json.as_bytes().to_vec();
-    }
-    todo!("RIIR-NEEDS(3c-11): transform_plugin_secret_fields")
-}
+/// Go `redactPluginResourceData` (api_plugin_data.go, RIIR-NEEDS(3d-3)).
+pub use crate::plugin_secret_fields::redact_plugin_resource_data;
 
 /// Go `pluginResourceAllows` (RIIR-NEEDS(3d-3), faithful).
 pub fn plugin_resource_allows(resource: &PluginResource, method: &str) -> bool {
@@ -372,9 +367,9 @@ pub struct PluginControlManagerExt {
     /// Go `metricMu`, `pluginMetrics`.
     pub metrics: crate::plugin_control_metrics::PluginMetrics,
     /// Go `secretStore` and `secretStoreErr` (the error as its text).
-    pub secret_store: std::result::Result<Option<Arc<crate::plugin_control_operations::PluginSecretStore>>, String>,
+    pub secret_store: std::result::Result<Option<Arc<crate::plugin_secrets::PluginSecretStore>>, String>,
     /// Go `blobMu` and `blobStore` (opened on first use).
-    pub blob_store: Mutex<Option<Arc<dyn crate::plugin_control_blob_api::PluginBlobStore>>>,
+    pub blob_store: Mutex<Option<Arc<crate::plugin_blob_store::PluginBlobStore>>>,
     pub l2_transport: Mutex<Option<Arc<dyn PluginControlL2Transport>>>,
     pub udp_transport: Mutex<Option<Arc<dyn PluginControlUDPTransport>>>,
     /// Go `nativePool` (3c-4).
@@ -387,6 +382,8 @@ pub struct PluginControlManagerExt {
     pub net_admin: Mutex<Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>>,
     /// Go `socketRegistry` (3c-7; tests replace it).
     pub socket_registry: Mutex<Option<Arc<crate::plugin_control_socket::PluginControlSocketRegistry>>>,
+    /// Go `processRegistry` (3c-11; None only for test managers).
+    pub process_registry: Option<Arc<crate::plugin_control_process::PluginProcessRegistry>>,
 }
 
 impl Default for PluginControlManagerExt {
@@ -407,6 +404,7 @@ impl Default for PluginControlManagerExt {
             network_broker: Mutex::new(None),
             net_admin: Mutex::new(None),
             socket_registry: Mutex::new(None),
+            process_registry: None,
         }
     }
 }
@@ -416,8 +414,6 @@ impl PluginControlManagerExt {
     /// L2 and UDP transports, the socket transport the socket registry and
     /// the network broker share, the net admin.
     pub fn new(db: Option<&Db>, cfg: Option<&Config>) -> PluginControlManagerExt {
-        // RIIR-NEEDS(3c-11): process registry (the secret store is
-        // plugin_control_operations' part of it).
         let socket_transport = crate::plugin_control_socket::new_plugin_control_socket_transport();
         PluginControlManagerExt {
             native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
@@ -425,12 +421,24 @@ impl PluginControlManagerExt {
             udp_transport: Mutex::new(Some(crate::plugin_control_udp::new_plugin_control_udp_transport())),
             socket_registry: Mutex::new(Some(crate::plugin_control_socket::PluginControlSocketRegistry::new(Some(socket_transport.clone())))),
             network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(socket_transport)))),
-            secret_store: crate::plugin_control_operations::pending::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
+            secret_store: crate::plugin_secrets::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
             log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
             net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
+            process_registry: Some(new_process_registry(cfg)),
             ..Default::default()
         }
     }
+}
+
+/// Go `newPluginProcessRegistry(cfg)`. Test runtimes do not adopt: unit
+/// tests run in parallel, and one runtime must not take the handoff file
+/// a hand-over test wrote (those tests adopt explicitly, as Go's do).
+fn new_process_registry(cfg: Option<&Config>) -> Arc<crate::plugin_control_process::PluginProcessRegistry> {
+    let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
+    if cfg!(test) {
+        return crate::plugin_control_process::PluginProcessRegistry::empty(cfg);
+    }
+    crate::plugin_control_process::new_plugin_process_registry(cfg)
 }
 
 /// The runtime's socket registry (Go `rt.socketRegistry`, possibly nil).
@@ -438,13 +446,34 @@ fn socket_registry(rt: &PluginControlManager) -> Option<Arc<crate::plugin_contro
     rt.ext.socket_registry.lock().clone()
 }
 
-/// Go's `processRegistry.setStateNotifier` wiring (RIIR-NEEDS(3c-11)).
-pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {}
+/// Go's `processRegistry.setStateNotifier` wiring: every state a managed
+/// process enters becomes a `process.state` event for its plugin.
+pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {
+    let Some(registry) = &manager.ext.process_registry else { return };
+    let weak = Arc::downgrade(manager);
+    registry.set_state_notifier(Arc::new(move |owner: &str, status: &crate::plugin_control_process::PluginProcessStatus| {
+        if let Some(manager) = weak.upgrade() {
+            manager.publish_plugin_system_event(
+                crate::plugin_control_events::PLUGIN_EVENT_TOPIC_PROCESS_STATE,
+                owner,
+                &status.id,
+                &crate::plugin_control_process::plugin_process_status_value(status),
+            );
+        }
+    }));
+}
+
+/// Go `rt.processRegistry.ClosePlugin`.
+fn close_plugin_processes(rt: &PluginControlManager, plugin_id: &str) {
+    if let Some(registry) = &rt.ext.process_registry {
+        registry.close_plugin(plugin_id);
+    }
+}
 
 /// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
-/// its sockets and blob uploads (the process registry is
-/// RIIR-NEEDS(3c-11)).
+/// its processes, sockets and blob uploads.
 pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    close_plugin_processes(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }
@@ -474,12 +503,12 @@ pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMa
 }
 
 /// Go's per-plugin cleanup of `deactivatePluginControl` (event and ring
-/// subscriptions, circuits, sockets, blob uploads; processes are
-/// RIIR-NEEDS(3c-11)).
+/// subscriptions, circuits, processes, sockets, blob uploads).
 pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
     rt.stop_plugin_event_subscriptions(plugin_id);
     rt.stop_plugin_ring_subscriptions(plugin_id);
     rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
+    close_plugin_processes(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }
@@ -499,9 +528,9 @@ pub fn close_plugin_generation(rt: &PluginControlManager, plugin_id: &str, key: 
 }
 
 /// Go's cleanup of `Close` for the parts other groups own: subscriptions,
-/// circuits, the log writer (flushed), logs, metrics, the blob store,
-/// the socket registry and the managed TUN/TAP devices (the process
-/// registry: RIIR-NEEDS(3c-11)).
+/// circuits, the log writer (flushed), logs, metrics, the process
+/// registry, the socket registry, the blob store and the managed TUN/TAP
+/// devices.
 pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
     rt.stop_all_plugin_event_subscriptions();
     crate::plugin_control_ring::stop_all_plugin_ring_subscriptions(rt);
@@ -513,6 +542,9 @@ pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
     }
     crate::plugin_control_logs::clear_all_plugin_logs(rt);
     rt.clear_all_plugin_metrics();
+    if let Some(registry) = &rt.ext.process_registry {
+        registry.close_all();
+    }
     if let Some(registry) = socket_registry(rt) {
         registry.close_all();
     }
@@ -576,51 +608,30 @@ pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTr
 
 // ======== 3c-11: plugin_secrets.go ========
 
-/// Go `migratePluginSecretsForPlugin` step of `Reconcile` (RIIR-NEEDS(3c-11)):
-/// re-encrypts what a rotated key or new secret fields left behind; with
-/// the one-key store operations use (plugin_control_operations) there is
-/// nothing to migrate until 3c-11's rotation lands.
+/// The secret steps of `Reconcile` for a registered plugin: Go's
+/// `secretStoreErr` check and `migratePluginSecretsForPlugin` (the reason
+/// and error of a failure).
 pub fn migrate_plugin_secrets_for_plugin(rt: &PluginControlManager, plugin: &LoadedPlugin) -> std::result::Result<(), (&'static str, String)> {
-    Ok(())
-}
-
-fn uses_secret_store(resource: &PluginResource) -> bool {
-    resource.id == PLUGIN_CONTROL_SECRET_RESOURCE_ID || !resource.secret_fields.is_empty()
-}
-
-fn plugin_secret_store_or_throw(host: &PluginControlHost, api: &str) -> HostResult<()> {
-    if host.runtime().is_none() {
-        throwf!("{api}: plugin secret store is unavailable");
+    match &rt.ext.secret_store {
+        Err(err) => Err(("plugin secret store initialization failed", err.clone())),
+        Ok(None) => Ok(()),
+        Ok(Some(store)) => store.migrate_plugin_secrets_for_plugin(plugin).map_err(|err| ("plugin secret migration failed", format!("{err:#}"))),
     }
-    todo!("RIIR-NEEDS(3c-11): plugin secret store for {api}")
 }
 
-/// Go `decryptPluginRecord` (RIIR-NEEDS(3c-11)): faithful for resources
-/// without secrets and for a host without a runtime.
+/// Go `decryptPluginRecord`.
 pub fn decrypt_plugin_record(host: &PluginControlHost, record: PluginRecord, resource: &PluginResource, api: &str) -> HostResult<PluginRecord> {
-    if !uses_secret_store(resource) {
-        return Ok(record);
-    }
-    plugin_secret_store_or_throw(host, api)?;
-    unreachable!()
+    host.decrypt_plugin_record(record, resource, api)
 }
 
-/// Go `decryptPluginRecords` (RIIR-NEEDS(3c-11)).
+/// Go `decryptPluginRecords`.
 pub fn decrypt_plugin_records(host: &PluginControlHost, records: Vec<PluginRecord>, resource: &PluginResource, api: &str) -> HostResult<Vec<PluginRecord>> {
-    if !uses_secret_store(resource) {
-        return Ok(records);
-    }
-    plugin_secret_store_or_throw(host, api)?;
-    unreachable!()
+    host.decrypt_plugin_records(records, resource, api)
 }
 
-/// Go `encryptPluginRecordData` (RIIR-NEEDS(3c-11)).
+/// Go `encryptPluginRecordData`.
 pub fn encrypt_plugin_record_data(host: &PluginControlHost, plugin_id: &str, resource: &PluginResource, key: &str, data_json: &str, api: &str) -> HostResult<String> {
-    if !uses_secret_store(resource) {
-        return Ok(data_json.to_string());
-    }
-    plugin_secret_store_or_throw(host, api)?;
-    unreachable!()
+    host.encrypt_plugin_record_data(plugin_id, resource, key, data_json, api)
 }
 
 // ======== 3c-5: plugin_control_logs.go ========
@@ -711,62 +722,6 @@ pub use crate::plugin_control_udp::{
     PluginControlUDPRecvRequest, PluginControlUDPResult, PluginControlUDPSendRequest, PluginControlUDPTimeout, PluginControlUDPTransport,
     PLUGIN_CONTROL_UDP_DEFAULT_TIMEOUT, PLUGIN_CONTROL_UDP_MAX_PAYLOAD_BYTES, PLUGIN_CONTROL_UDP_MAX_TIMEOUT,
 };
-
-// ======== host methods of other groups: their gates, then RIIR-NEEDS ========
-
-fn needs(group: &str, method: &str) -> ! {
-    todo!("RIIR-NEEDS({group}): host method {method}")
-}
-
-/// Go `managedProcessRegistry` (plugin_control_process.go, faithful gate).
-fn managed_process_registry(host: &PluginControlHost, api: &str) -> HostResult<()> {
-    host.require_permission("exec")?;
-    let cfg = host.cfg();
-    if !cfg.as_deref().map(|cfg| cfg.plugin_exec_enabled()).unwrap_or_else(|| Config::default().plugin_exec_enabled()) {
-        throwf!("{api} is disabled while remote plugin installation is enabled");
-    }
-    if !cfg!(target_os = "linux") {
-        throwf!("{api} requires Linux");
-    }
-    if host.worker_vm || host.runtime().is_none() {
-        throwf!("{api} requires a main plugin runtime");
-    }
-    if host.execution_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-        throwf!("{api}: plugin execution deadline exceeded");
-    }
-    Ok(())
-}
-
-
-macro_rules! stub_methods {
-    ($($name:ident => |$host:ident, $call:ident| $body:expr;)*) => {
-        impl PluginControlHost {
-            $(
-                #[doc = concat!("A host method of another group's Go file (gate first; see the module docs): `", stringify!($name), "`.")]
-                #[allow(unused_braces)]
-                pub fn $name(&self, $call: &FunctionCall) -> HostResult<Value> {
-                    let $host = self;
-                    let _ = &$call;
-                    $body
-                }
-            )*
-        }
-    };
-}
-
-stub_methods! {
-    process_exec => |h, call| { h.require_permission("exec")?; needs("3c-11", "process.exec") };
-    process_start => |h, call| { managed_process_registry(h, "process.start")?; needs("3c-11", "process.start") };
-    process_status => |h, call| { managed_process_registry(h, "process.status")?; needs("3c-11", "process.status") };
-    process_list => |h, call| { managed_process_registry(h, "process.list")?; needs("3c-11", "process.list") };
-    process_stop => |h, call| { managed_process_registry(h, "process.stop")?; needs("3c-11", "process.stop") };
-    process_restart => |h, call| { managed_process_registry(h, "process.restart")?; needs("3c-11", "process.restart") };
-    process_logs => |h, call| { managed_process_registry(h, "process.logs")?; needs("3c-11", "process.logs") };
-    process_binary_install => |h, call| { managed_process_registry(h, "process.binaryInstall")?; needs("3c-11", "process.binaryInstall") };
-    process_binary_status => |h, call| { managed_process_registry(h, "process.binaryStatus")?; needs("3c-11", "process.binaryStatus") };
-    process_binary_select => |h, call| { managed_process_registry(h, "process.binarySelect")?; needs("3c-11", "process.binarySelect") };
-    process_binary_remove => |h, call| { managed_process_registry(h, "process.binaryRemove")?; needs("3c-11", "process.binaryRemove") };
-}
 
 #[allow(dead_code)]
 fn unused(_: &PluginControlVM, _: GoValue, _: &str) -> &'static str {

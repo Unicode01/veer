@@ -10,7 +10,7 @@ use veer_gocompat::json::{self, GoValue};
 
 use super::*;
 use crate::model::{PluginStateBackupResult, PluginStateRestoreJournal, PluginStateRestoreStageResult};
-use crate::plugin_control_operations::pending::{new_plugin_secret_store, PluginSecretEnvelopeObject};
+use crate::plugin_secrets::{new_plugin_secret_store, PluginSecretEnvelopeObject};
 use crate::plugin_control_operations::{decrypt_plugin_operation_payload, PLUGIN_OPERATION_SECRET_RESOURCE_ID};
 use crate::plugin_control_runtime::test_support::{write_test_plugin, TempDir};
 use crate::plugin_state_restore::{
@@ -423,7 +423,7 @@ fn state_backup_interop_with_go() {
             let plaintext = String::from_utf8(decrypt_plugin_operation_payload(&secrets, &operation, "input", &operation.input_json).unwrap()).unwrap();
             assert!(plaintext.contains(INTEROP_PASSWORD), "operation input = {plaintext}");
             db.close().unwrap();
-            let key = std::fs::read(format!("{database}{}", crate::plugin_control_operations::pending::PLUGIN_SECRET_KEY_FILE_SUFFIX)).unwrap();
+            let key = std::fs::read(format!("{database}{}", crate::plugin_secrets::PLUGIN_SECRET_KEY_FILE_SUFFIX)).unwrap();
             let mut names: Vec<GoValue> = std::fs::read_dir(&target).unwrap().map(|entry| GoValue::String(entry.unwrap().file_name().to_string_lossy().into_owned())).collect();
             names.sort_by_key(|name| match name {
                 GoValue::String(name) => name.clone(),

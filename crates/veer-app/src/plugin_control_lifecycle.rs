@@ -767,7 +767,10 @@ pub mod pending {
     pub use super::{plugin_control_upgrade_socket_metadata, transfer_plugin_socket_generation};
     use super::*;
 
-    /// Go `rt.currentPluginBlobStore().AbortGeneration` (plugin_blob_store.go,
-    /// RIIR-NEEDS(3c-11)): no blob uploads without a store.
-    pub fn abort_plugin_blob_generation(_rt: &PluginControlManager, _plugin_id: &str, _key: &str) {}
+    /// Go `rt.currentPluginBlobStore().AbortGeneration` (plugin_blob_store.go).
+    pub fn abort_plugin_blob_generation(rt: &PluginControlManager, plugin_id: &str, key: &str) {
+        if let Some(store) = rt.current_plugin_blob_store() {
+            store.abort_generation(plugin_id, key);
+        }
+    }
 }

@@ -838,7 +838,7 @@ pub mod pending {
     use veer_store::Db;
 
     use super::ProcessManager;
-    use crate::model::{Config, PluginCatalog};
+    use crate::model::Config;
 
     // ---- placeholder types ----
 
@@ -873,9 +873,8 @@ pub mod pending {
 
     pub use crate::plugin_control_runtime::PluginControlManager;
 
-    /// plugin_secrets.go's secret store (3c-5 holds the part operations
-    /// need; the rest is RIIR-NEEDS(3c-11)).
-    pub use crate::plugin_control_operations::PluginSecretStore;
+    /// plugin_secrets.go's secret store.
+    pub use crate::plugin_secrets::PluginSecretStore;
 
     pub use crate::kernel_capacity::KernelAdaptiveMapProfile;
 
@@ -915,13 +914,6 @@ pub mod pending {
     pub use crate::plugin_control_runtime::new_plugin_control_runtime;
 
     pub use crate::plugin_control_runtime::plugin_control_manager;
-
-    impl PluginSecretStore {
-        /// RIIR-NEEDS(3c-11): `migratePluginSecrets`.
-        pub fn migrate_plugin_secrets(&self, _catalog: &PluginCatalog) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-11): migrate_plugin_secrets")
-        }
-    }
 
     pub use crate::plugin_dataplane::{apply_plugin_control_registration_surfaces, new_plugin_dataplane_runtime, resolve_plugin_catalog_after_runtime_surfaces};
 

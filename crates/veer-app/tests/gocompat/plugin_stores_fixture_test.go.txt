@@ -1,0 +1,277 @@
+// Group 3c-11 against the Go code. Copy to
+// internal/app/zz_riir_plugin_stores_fixture_test.go in a scratch checkout
+// of riir-go-baseline and run from internal/app with GOTOOLCHAIN=go1.26.11.
+//
+// Secret fields (portable): the redaction, the walk of secret values (paths
+// and a deterministic transform), the merge of an update with the stored
+// secrets and pluginRecordDataJSONForUpdate, plus each case's data
+// encrypted under a fixed key (the Rust side decrypts it):
+//
+//	RIIR_SECRET_CASES=cases.json RIIR_SECRET_OUT=results.jsonl go test -run '^TestRIIRPluginSecretFieldsFixture$' .
+//
+// commit as tests/fixtures/plugin_secrets/results.jsonl; the Rust side is
+// plugin_secrets::fixture_tests.
+//
+// Stores (portable): RIIR_STORES_MODE=write fills $RIIR_STORES_DIR (a
+// database with secret records under a rotated keyring, blobs, two binary
+// versions); RIIR_STORES_MODE=read RIIR_STORES_OUT=<file> opens what the
+// other implementation wrote, reports it as JSON, rotates the keyring, and
+// reports the records again. Every read of one directory must give the same
+// JSON. The Rust side is plugin_secrets::interop_tests (ignored; same
+// variables).
+//
+// The managed process hand-over is plugin_process_handoff_interop_test.go.txt.
+
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	storepkg "github.com/Unicode01/veer/internal/store"
+)
+
+type riirSecretCase struct {
+	Name         string   `json:"name"`
+	SecretFields []string `json:"secret_fields"`
+	Data         string   `json:"data"`
+	Existing     string   `json:"existing,omitempty"`
+	Next         string   `json:"next,omitempty"`
+}
+
+func riirStoreErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func riirFixedSecretStore() *pluginSecretStore {
+	key := bytes.Repeat([]byte{0x11}, pluginSecretMasterKeyBytes)
+	id := pluginSecretKeyID(key)
+	return &pluginSecretStore{activeID: id, keys: map[string][]byte{id: key}}
+}
+
+func TestRIIRPluginSecretFieldsFixture(t *testing.T) {
+	casesPath, outPath := os.Getenv("RIIR_SECRET_CASES"), os.Getenv("RIIR_SECRET_OUT")
+	if casesPath == "" || outPath == "" {
+		t.Skip("RIIR_SECRET_CASES and RIIR_SECRET_OUT")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirSecretCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	secrets := riirFixedSecretStore()
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	for _, c := range cases {
+		resource := PluginResource{ID: "settings", SecretFields: c.SecretFields}
+		result := map[string]any{"name": c.Name, "redact": string(redactPluginResourceData(c.Data, resource))}
+		paths := []string{}
+		transformed, err := transformPluginSecretFields(json.RawMessage(c.Data), resource, func(path string, value json.RawMessage) (json.RawMessage, error) {
+			paths = append(paths, path)
+			return json.Marshal("<" + path + "|" + string(value) + ">")
+		})
+		sort.Strings(paths)
+		result["paths"] = paths
+		result["transformed"] = string(transformed)
+		result["transform_error"] = riirStoreErr(err)
+		if c.Next != "" {
+			merged, changed, err := mergePluginSecretFieldsForUpdate([]byte(c.Next), []byte(c.Existing), resource)
+			result["merged"] = string(merged)
+			result["changed"] = changed
+			result["merge_error"] = riirStoreErr(err)
+			forUpdate, err := pluginRecordDataJSONForUpdate(json.RawMessage(c.Next), resource, c.Existing)
+			result["for_update"] = forUpdate
+			result["for_update_error"] = riirStoreErr(err)
+		}
+		encrypted, err := secrets.encryptRecordData("riir_plugin", resource, "default", c.Data)
+		result["encrypt_error"] = riirStoreErr(err)
+		if err == nil {
+			result["encrypted"] = encrypted
+		}
+		if err := enc.Encode(result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(outPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- stores ----
+
+const riirStoresPlugin = "riir_plugin"
+
+var riirStoresSettings = PluginResource{ID: "settings", SecretFields: []string{"password"}}
+
+func riirStoresConfig(dir string) *Config {
+	return pluginsEnabledTestConfig(&Config{PluginsDir: filepath.Join(dir, "plugins")})
+}
+
+func TestRIIRPluginStoresInterop(t *testing.T) {
+	dir, mode := os.Getenv("RIIR_STORES_DIR"), os.Getenv("RIIR_STORES_MODE")
+	if dir == "" || mode == "" {
+		t.Skip("RIIR_STORES_DIR and RIIR_STORES_MODE")
+	}
+	db, err := initDB(filepath.Join(dir, "forward.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := riirStoresConfig(dir)
+	catalog := PluginCatalog{Plugins: []LoadedPlugin{{PluginManifest: PluginManifest{ID: riirStoresPlugin}, Resources: []PluginResource{riirStoresSettings}}}}
+	switch mode {
+	case "write":
+		secrets, err := newPluginSecretStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := secrets.encryptRecordData(riirStoresPlugin, PluginResource{ID: pluginControlSecretResourceID}, "token", `"<plain-token>"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings, err := secrets.encryptRecordData(riirStoresPlugin, riirStoresSettings, "default", `{"username":"alice","password":"top","wan":{"password":"nested"},"list":[{"Password":"array"}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, record := range []storepkg.PluginRecord{
+			{PluginID: riirStoresPlugin, ResourceID: pluginControlSecretResourceID, RecordKey: "token", DataJSON: token, Enabled: true},
+			{PluginID: riirStoresPlugin, ResourceID: riirStoresSettings.ID, RecordKey: "default", DataJSON: settings, Enabled: true},
+			{PluginID: riirStoresPlugin, ResourceID: riirStoresSettings.ID, RecordKey: "plain", DataJSON: `{"password":"was-plain","n":1}`, Enabled: true},
+		} {
+			current := record
+			if _, err := storepkg.AddPluginRecord(db, &current); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := secrets.rotate(catalog); err != nil {
+			t.Fatal(err)
+		}
+		blobs, err := newPluginBlobStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := blobs.Put(riirStoresPlugin, "generation", "state", []byte("hello <blob>"), ""); err != nil {
+			t.Fatal(err)
+		}
+		upload, err := blobs.Begin(riirStoresPlugin, "generation", "chunked", 6, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, chunk := range [][]byte{[]byte("ab"), []byte("cd"), []byte("ef")} {
+			if _, err := blobs.Write(riirStoresPlugin, "generation", upload.UploadID, int64(2*i), chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := blobs.Commit(riirStoresPlugin, "generation", upload.UploadID); err != nil {
+			t.Fatal(err)
+		}
+		_ = blobs.Close()
+		elf := pluginBinaryTestELF()
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(elf) }))
+		defer server.Close()
+		binaries, err := newPluginBinaryStore(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binaries.client = server.Client()
+		for _, version := range []string{"v1.0.0", "v2.0.0"} {
+			req := pluginBinaryTestRequest(server.URL, elf)
+			req.Version = version
+			if _, err := binaries.Install(riirStoresPlugin, req); err != nil {
+				t.Fatal(err)
+			}
+			binaries.mu.Lock()
+			done := binaries.jobs[riirStoresPlugin+"/"+req.ID].done
+			binaries.mu.Unlock()
+			<-done
+		}
+		binaries.cancelOwner("", true)
+	case "read":
+		out := map[string]any{}
+		secrets, err := newPluginSecretStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := secrets.status()
+		out["secret_status"] = map[string]any{"available": status["available"], "persistent": status["persistent"], "key_count": status["key_count"]}
+		riirStoresRecords := func() []string {
+			records, err := storepkg.GetAllPluginRecords(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []string
+			for _, record := range records {
+				resource := riirStoresSettings
+				if record.ResourceID == pluginControlSecretResourceID {
+					resource = PluginResource{ID: pluginControlSecretResourceID}
+				}
+				plain, encrypted, err := secrets.decryptRecordData(record.PluginID, resource, record.RecordKey, record.DataJSON)
+				rows = append(rows, record.ResourceID+"/"+record.RecordKey+" encrypted="+map[bool]string{true: "yes", false: "no"}[encrypted]+" "+plain+" "+riirStoreErr(err))
+			}
+			sort.Strings(rows)
+			return rows
+		}
+		out["records"] = riirStoresRecords()
+		if _, err := secrets.rotate(catalog); err != nil {
+			t.Fatal(err)
+		}
+		out["records_after_rotation"] = riirStoresRecords()
+		reloaded, err := newPluginSecretStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadedStatus := reloaded.status()
+		out["secret_status_after_rotation"] = map[string]any{"key_count": reloadedStatus["key_count"], "same_active": reloadedStatus["active_key"] == secrets.status()["active_key"]}
+		blobs, err := newPluginBlobStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed, err := blobs.List(riirStoresPlugin, "", 0)
+		out["blob_list"], out["blob_list_error"] = listed, riirStoreErr(err)
+		read, err := blobs.Read(riirStoresPlugin, "chunked", 1, 3)
+		out["blob_read"] = map[string]any{"data": string(read.Data), "eof": read.EOF, "offset": read.Offset, "info": read.Info, "error": riirStoreErr(err)}
+		verified, err := blobs.Verify(riirStoresPlugin, "state")
+		out["blob_verify"], out["blob_verify_error"] = verified, riirStoreErr(err)
+		_ = blobs.Close()
+		binaries, err := newPluginBinaryStore(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binaryStatus, err := binaries.Status(riirStoresPlugin, "mihomo")
+		binaryStatus.Directory = strings.TrimPrefix(binaryStatus.Directory, dir)
+		binaryStatus.Path = strings.TrimPrefix(binaryStatus.Path, dir)
+		for i := range binaryStatus.Versions {
+			binaryStatus.Versions[i].Path = strings.TrimPrefix(binaryStatus.Versions[i].Path, dir)
+		}
+		out["binary_status"], out["binary_status_error"] = binaryStatus, riirStoreErr(err)
+		selected, err := binaries.Select(riirStoresPlugin, "mihomo", binaryStatus.Previous)
+		out["binary_rollback"] = map[string]any{"version": selected.Version, "previous": selected.Previous, "error": riirStoreErr(err)}
+		// Put the selection back so every reader sees the writer's.
+		if _, err := binaries.Select(riirStoresPlugin, "mihomo", binaryStatus.Version); err != nil {
+			t.Fatal(err)
+		}
+		binaries.cancelOwner("", true)
+		data, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("RIIR_STORES_OUT"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown RIIR_STORES_MODE %q", mode)
+	}
+}

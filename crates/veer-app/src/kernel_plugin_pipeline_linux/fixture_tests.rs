@@ -537,8 +537,18 @@ fn run_keys(case: &Case) -> GoValue {
 }
 
 /// The case's plugin root (Go: the same fixed path).
+/// Where the cases run: /tmp, as when Go generated the results (object
+/// paths reach the plan fingerprints, so another TMPDIR changes them).
+fn fixture_base() -> PathBuf {
+    if cfg!(unix) {
+        PathBuf::from("/tmp/riir-kp-fixture")
+    } else {
+        std::env::temp_dir().join("riir-kp-fixture")
+    }
+}
+
 fn case_root(name: &str) -> PathBuf {
-    std::env::temp_dir().join("riir-kp-fixture").join(name)
+    fixture_base().join(name)
 }
 
 fn run_case(case: &Case) -> String {
@@ -577,6 +587,6 @@ fn kernel_plugin_plans_match_go() {
             failures.push(format!("{}:\n  go:   {want}\n  rust: {got}", case.name));
         }
     }
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("riir-kp-fixture"));
+    let _ = std::fs::remove_dir_all(fixture_base());
     assert!(failures.is_empty(), "{} of {} cases differ from Go:\n{}", failures.len(), cases.len(), failures.join("\n"));
 }
