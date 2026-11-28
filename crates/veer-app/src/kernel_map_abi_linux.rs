@@ -212,14 +212,14 @@ pub mod pending {
     pub const KERNEL_STATS_VALUE_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_runtime_stats_linux::KernelStatsValueV4>() as u32;
     /// kernel_runtime_diag_linux.go `kernelDiagValueV4` size (group 3b-5).
     pub const KERNEL_DIAG_VALUE_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_runtime_diag_linux::KernelDiagValueV4>() as u32;
-    /// RIIR-NEEDS(3c-9): kernel_plugin_pipeline_linux.go `kernelTCPluginConfigV4` size.
-    pub const KERNEL_TC_PLUGIN_CONFIG_V4_SIZE: u32 = 108;
-    /// RIIR-NEEDS(3c-9): `kernelTCPluginInterfaceKeyV4` size.
-    pub const KERNEL_TC_PLUGIN_INTERFACE_KEY_V4_SIZE: u32 = 12;
-    /// RIIR-NEEDS(3c-9): `kernelTCPluginInterfaceValueV4` size.
-    pub const KERNEL_TC_PLUGIN_INTERFACE_VALUE_V4_SIZE: u32 = 24;
-    /// RIIR-NEEDS(3c-9): `kernelTCPluginMetricValue` size.
-    pub const KERNEL_TC_PLUGIN_METRIC_VALUE_SIZE: u32 = 64;
+    /// kernel_plugin_pipeline_linux.go `kernelTCPluginConfigV4` size (group 3c-9).
+    pub const KERNEL_TC_PLUGIN_CONFIG_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_plugin_pipeline_linux::KernelTCPluginConfigV4>() as u32;
+    /// `kernelTCPluginInterfaceKeyV4` size (group 3c-9).
+    pub const KERNEL_TC_PLUGIN_INTERFACE_KEY_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_plugin_pipeline_linux::KernelTCPluginInterfaceKeyV4>() as u32;
+    /// `kernelTCPluginInterfaceValueV4` size (group 3c-9).
+    pub const KERNEL_TC_PLUGIN_INTERFACE_VALUE_V4_SIZE: u32 = std::mem::size_of::<crate::kernel_plugin_pipeline_linux::KernelTCPluginInterfaceValueV4>() as u32;
+    /// `kernelTCPluginMetricValue` size (group 3c-9).
+    pub const KERNEL_TC_PLUGIN_METRIC_VALUE_SIZE: u32 = std::mem::size_of::<crate::kernel_plugin_pipeline_linux::KernelTCPluginMetricValue>() as u32;
 
     pub use crate::kernel_runtime_xdp_linux::{
         KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6, KERNEL_XDP_FLOW_AUX_SCRATCH_V4_MAP_NAME,

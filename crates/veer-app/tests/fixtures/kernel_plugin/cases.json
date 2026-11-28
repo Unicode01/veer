@@ -1,0 +1,6164 @@
+[
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_single",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h1",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_all_stages",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "pf",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "pl",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "pa",
+      "priority": 5,
+      "program": "main:obs",
+      "stage": "post_apply"
+     },
+     {
+      "engine": "tc",
+      "id": "pr",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "pre_reply"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "po",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "post_reply"
+     },
+     {
+      "engine": "tc",
+      "id": "ra",
+      "priority": 5,
+      "program": "main:obs",
+      "stage": "post_reply_apply"
+     },
+     {
+      "engine": "tc",
+      "id": "f2",
+      "priority": 2000,
+      "program": "main:fw",
+      "stage": "forward"
+     },
+     {
+      "engine": "tc",
+      "id": "r1",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "reply"
+     },
+     {
+      "engine": "tc",
+      "id": "r2",
+      "mode": "observe",
+      "priority": 2000,
+      "program": "main:fw",
+      "stage": "reply"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_interfaces",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "lo",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     },
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "both",
+      "interfaces": [
+       "lo",
+       "riirmissing0"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "gone",
+      "interfaces": [
+       "riirmissing1"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_reply"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "only_gone",
+      "interfaces": [
+       "riirmissing2"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "eg",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 20,
+      "program": "main:obs",
+      "stage": "pre_reply"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_order",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "before": [
+       "gamma/c"
+      ],
+      "engine": "tc",
+      "id": "a",
+      "priority": 50,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "after": [
+       "alpha/a"
+      ],
+      "engine": "tc",
+      "id": "b",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "c",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "before": [
+       "nobody/x"
+      ],
+      "engine": "tc",
+      "id": "d",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "pre_reply"
+     }
+    ],
+    "id": "delta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_cycle",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "before": [
+       "beta/b"
+      ],
+      "engine": "tc",
+      "id": "a",
+      "priority": 50,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "before": [
+       "alpha/a"
+      ],
+      "engine": "tc",
+      "id": "b",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "c",
+      "priority": 5,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_errors",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "noref",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_ref",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "other:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_obj",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:nope",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_prog",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:x",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_type",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_unverified",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "rejected"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 1000,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_collide",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 1000,
+      "program": "main:fw",
+      "stage": "reply"
+     }
+    ],
+    "id": "e_reply_collide",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "sideways"
+     }
+    ],
+    "id": "e_stage",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "context": [
+       "bogus"
+      ],
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_context",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "attach": "none",
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     },
+     {
+      "engine": "tc",
+      "id": "k",
+      "priority": 20,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "w_none",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "mode": "control",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "w_control",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "control",
+      "id": "c",
+      "program": "main:fw"
+     },
+     {
+      "attach": "none",
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "w_only_control",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "s_disabled",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "status": "disabled"
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "s_deprecated",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "stability": "deprecated"
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "s_weird",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "stability": "weird"
+   },
+   {
+    "hooks": [
+     {
+      "context": [
+       "TC_PLUGIN_CTX_V6 ",
+       "tc_plugin_ctx_v4"
+      ],
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "s_stable",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "stability": " Stable "
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "xdp_only",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "sub.o"
+  ],
+  "kind": "tc",
+  "name": "tc_by_path",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "sub.o:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "sub.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_metadata",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "w",
+      "packet_metadata": [
+       {
+        "access": "read_write",
+        "max_bytes": 16,
+        "namespace": "alpha/tag",
+        "schema_version": 1,
+        "slot": 0
+       }
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     },
+     {
+      "engine": "tc",
+      "id": "r",
+      "packet_metadata": [
+       {
+        "access": "read",
+        "max_bytes": 16,
+        "namespace": "alpha/tag",
+        "schema_version": 1,
+        "slot": 1
+       }
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "r",
+      "packet_metadata": [
+       {
+        "access": "read",
+        "max_bytes": 16,
+        "namespace": "alpha/tag",
+        "schema_version": 1,
+        "slot": 0
+       }
+      ],
+      "priority": 20,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "bad",
+      "packet_metadata": [
+       {
+        "access": "read",
+        "max_bytes": 16,
+        "namespace": "alpha/tag",
+        "schema_version": 2,
+        "slot": 0
+       }
+      ],
+      "priority": 30,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_capacity_stage",
+  "plugins": [
+   {
+    "attached": false,
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "cap0",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "attached": false,
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "cap1",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "attached": false,
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "cap2",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "attached": true,
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "cap3",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_capacity_interface",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "post_apply"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:fw",
+      "stage": "post_apply"
+     }
+    ],
+    "id": "lo0",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "post_apply"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:fw",
+      "stage": "post_apply"
+     }
+    ],
+    "id": "lo1",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "post_apply"
+     },
+     {
+      "engine": "tc",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:fw",
+      "stage": "post_lookup"
+     },
+     {
+      "engine": "tc",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:fw",
+      "stage": "post_apply"
+     }
+    ],
+    "id": "lo2",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "tc",
+  "name": "tc_masks_global_and_lo",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "g0",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "g1",
+      "priority": 11,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "g2",
+      "priority": 12,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "tc",
+      "id": "g3",
+      "priority": 13,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "l0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 30,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "l1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 31,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "l2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 32,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     },
+     {
+      "attach": "both",
+      "engine": "tc",
+      "id": "l3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 33,
+      "program": "main:fw",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "r0",
+      "priority": 30,
+      "program": "main:fw",
+      "stage": "pre_reply"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "r1",
+      "priority": 31,
+      "program": "main:fw",
+      "stage": "post_reply"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "r2",
+      "priority": 32,
+      "program": "main:fw",
+      "stage": "post_reply_apply"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "r3",
+      "priority": 33,
+      "program": "main:fw",
+      "stage": "pre_reply"
+     },
+     {
+      "attach": "egress",
+      "engine": "tc",
+      "id": "r4",
+      "priority": 34,
+      "program": "main:fw",
+      "stage": "post_reply"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [],
+  "kind": "tc",
+  "name": "tc_empty",
+  "plugins": []
+ },
+ {
+  "attachments": [
+   {
+    "flags": 2,
+    "ifindex": 1
+   }
+  ],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_basic",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_egress": "main:eg",
+      "tc_fallback": "main:fb"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": [
+   {
+    "hook": "h",
+    "ifindex": 1,
+    "plugin": "alpha",
+    "position": 0
+   },
+   {
+    "egress": true,
+    "hook": "h",
+    "ifindex": 1,
+    "plugin": "alpha",
+    "position": 0
+   }
+  ]
+ },
+ {
+  "attachments": [
+   {
+    "flags": 4,
+    "ifindex": 1
+   }
+  ],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_tc_positions",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "a",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:x",
+      "stage": "forward",
+      "tc_fallback": "main:fb"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "b",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 20,
+      "program": "main:y",
+      "stage": "pre_forward",
+      "tc_egress": "main:eg",
+      "tc_fallback": "main:fb"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "c",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 30,
+      "program": "main:y",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "d",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 40,
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_fallback": "main:fb"
+     }
+    ],
+    "id": "delta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": [
+   {
+    "hook": "a",
+    "ifindex": 1,
+    "plugin": "alpha",
+    "position": 0,
+    "tcx": true
+   },
+   {
+    "hook": "b",
+    "ifindex": 1,
+    "plugin": "beta",
+    "position": 1,
+    "tcx": true
+   },
+   {
+    "egress": true,
+    "hook": "b",
+    "ifindex": 1,
+    "plugin": "beta",
+    "position": 0,
+    "tcx": true
+   }
+  ]
+ },
+ {
+  "attachments": [
+   {
+    "flags": 2,
+    "ifindex": 1
+   }
+  ],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_generic_no_positions",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "a",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "b",
+      "interfaces": [
+       "lo",
+       "riirmissing0"
+      ],
+      "priority": 5,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": []
+ },
+ {
+  "attachments": [],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_errors",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "attach": "egress",
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_attach",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "context": [
+       "tc_plugin_ctx_v4"
+      ],
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_context",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_noif",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "other:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_obj",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_ref",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:zz",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_prog",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:t",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_type",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 2000,
+      "program": "main:x",
+      "stage": "forward"
+     }
+    ],
+    "id": "e_late",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "post_lookup"
+     }
+    ],
+    "id": "e_stage",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_fallback": "main:nope"
+     }
+    ],
+    "id": "e_fallback",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_fallback": "fb"
+     }
+    ],
+    "id": "e_fallback_ref",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_fallback": "main:y"
+     }
+    ],
+    "id": "e_fallback_type",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_egress": "main:nope"
+     }
+    ],
+    "id": "e_egress",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward",
+      "tc_egress": "eg"
+     }
+    ],
+    "id": "e_egress_ref",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "riirmissing0"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "k",
+      "interfaces": [
+       "riirmissing1"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "e_gone",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:t",
+      "stage": "forward"
+     }
+    ],
+    "id": "w_tc_only",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "s_deprecated",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ],
+    "stability": "deprecated"
+   },
+   {
+    "hooks": [
+     {
+      "attach": " Ingress ",
+      "engine": "xdp",
+      "id": "h",
+      "interfaces": [
+       "lo",
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": " PRE_FORWARD "
+     }
+    ],
+    "id": "ok",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": []
+ },
+ {
+  "attachments": [
+   {
+    "flags": 2,
+    "ifindex": 1
+   }
+  ],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_order",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "before": [
+       "gamma/c"
+      ],
+      "engine": "xdp",
+      "id": "a",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 50,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "after": [
+       "alpha/a"
+      ],
+      "engine": "xdp",
+      "id": "b",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "c",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 5,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "before": [
+       "delta/d2"
+      ],
+      "engine": "xdp",
+      "id": "d1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 7,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "before": [
+       "delta/d1"
+      ],
+      "engine": "xdp",
+      "id": "d2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 1,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "delta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": []
+ },
+ {
+  "attachments": [
+   {
+    "flags": 4,
+    "ifindex": 1
+   }
+  ],
+  "files": [
+   "main.o"
+  ],
+  "kind": "xdp",
+  "name": "xdp_capacity",
+  "plugins": [
+   {
+    "attached": false,
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "x0",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "attached": false,
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "x1",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "attached": true,
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "h0",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 10,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h1",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 11,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h2",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 12,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h3",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 13,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h4",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 14,
+      "program": "main:x",
+      "stage": "pre_forward"
+     },
+     {
+      "engine": "xdp",
+      "id": "h5",
+      "interfaces": [
+       "lo"
+      ],
+      "priority": 15,
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "x2",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "positions": []
+ },
+ {
+  "attachments": [],
+  "files": [],
+  "kind": "xdp",
+  "name": "xdp_empty",
+  "plugins": [],
+  "positions": []
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "netfilter",
+  "name": "nf_basic",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "inet",
+      "hook": "prerouting",
+      "id": "h",
+      "phase": "filter",
+      "priority": 5,
+      "program": "main:nf"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "netfilter",
+  "name": "nf_groups",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "in4",
+      "phase": "filter",
+      "priority": 20,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "inet",
+      "hook": "prerouting",
+      "id": "pre",
+      "mode": "observe",
+      "phase": "raw",
+      "priority": 5,
+      "program": "main:nf2"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv6",
+      "hook": "forward",
+      "id": "ns",
+      "namespace": "riirns",
+      "phase": "mangle",
+      "priority": 1,
+      "program": "main:nf"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "after": [
+       "alpha/in4"
+      ],
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "in4",
+      "phase": "filter",
+      "priority": 10,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "postrouting",
+      "id": "post",
+      "phase": "srcnat",
+      "priority": 3,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "inet",
+      "hook": "output",
+      "id": "out",
+      "phase": "late",
+      "priority": 3,
+      "program": "main:nf"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "before": [
+       "alpha/pre"
+      ],
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "prerouting",
+      "id": "pre",
+      "phase": "raw",
+      "priority": 1,
+      "program": "main:nf"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "prerouting",
+      "id": "dst",
+      "phase": "dstnat",
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv6",
+      "hook": "input",
+      "id": "sec",
+      "phase": "security",
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "early",
+      "phase": "early",
+      "program": "main:nf"
+     }
+    ],
+    "id": "delta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "netfilter",
+  "name": "nf_hook_limit",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h0",
+      "phase": "filter",
+      "priority": 0,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h1",
+      "phase": "filter",
+      "priority": 1,
+      "program": "main:nf"
+     }
+    ],
+    "id": "l0",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h0",
+      "phase": "filter",
+      "priority": 10,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h1",
+      "phase": "filter",
+      "priority": 11,
+      "program": "main:nf"
+     }
+    ],
+    "id": "l1",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h0",
+      "phase": "filter",
+      "priority": 20,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h1",
+      "phase": "filter",
+      "priority": 21,
+      "program": "main:nf"
+     }
+    ],
+    "id": "l2",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h0",
+      "phase": "filter",
+      "priority": 30,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h1",
+      "phase": "filter",
+      "priority": 31,
+      "program": "main:nf"
+     }
+    ],
+    "id": "l3",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h0",
+      "phase": "filter",
+      "priority": 40,
+      "program": "main:nf"
+     },
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h1",
+      "phase": "filter",
+      "priority": 41,
+      "program": "main:nf"
+     }
+    ],
+    "id": "l4",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv6",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "other",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "netfilter",
+  "name": "nf_errors",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "nf"
+     }
+    ],
+    "id": "e_ref",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "x:nf"
+     }
+    ],
+    "id": "e_obj",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:zz"
+     }
+    ],
+    "id": "e_prog",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:t"
+     }
+    ],
+    "id": "e_type",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "s_weird",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "stability": "weird"
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "s_inactive",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "status": "error"
+   },
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:t",
+      "stage": "forward"
+     }
+    ],
+    "id": "tc_only",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "h",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "ok",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "netfilter",
+  "name": "nf_cycle",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "before": [
+       "beta/b"
+      ],
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "a",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "before": [
+       "alpha/a"
+      ],
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "b",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "c",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "files": [],
+  "kind": "netfilter",
+  "name": "nf_empty",
+  "plugins": []
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "snapshot",
+  "metrics": [
+   {
+    "BytesV4": 1000,
+    "BytesV6": 400,
+    "ContinuedV4": 7,
+    "ContinuedV6": 4,
+    "PacketsV4": 10,
+    "PacketsV6": 4,
+    "TailCallMissesV4": 1,
+    "TailCallMissesV6": 0
+   },
+   {
+    "BytesV4": 0,
+    "BytesV6": 90,
+    "ContinuedV4": 0,
+    "ContinuedV6": 5,
+    "PacketsV4": 0,
+    "PacketsV6": 3,
+    "TailCallMissesV4": 0,
+    "TailCallMissesV6": 2
+   }
+  ],
+  "name": "snapshot_states",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "x",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "netfilter",
+      "family": "ipv4",
+      "hook": "input",
+      "id": "n",
+      "phase": "filter",
+      "program": "main:nf"
+     }
+    ],
+    "id": "gamma",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       },
+       {
+        "id": "nf2",
+        "section": "netfilter/nf2",
+        "type": "netfilter"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "conns",
+        "policy": "reset"
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "control",
+      "id": "c",
+      "program": ""
+     }
+    ],
+    "id": "delta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ],
+    "status": "disabled"
+   },
+   {
+    "hooks": [],
+    "id": "eps",
+    "objects": []
+   }
+  ],
+  "reason": "tc unavailable: no clsact",
+  "states": {
+   "alpha": {
+    "attachable": true,
+    "attached": true,
+    "attachment_count": 2,
+    "attachments": [
+     {
+      "attach": "ingress",
+      "chain_slot": 3,
+      "engine": "tc",
+      "hook_id": "h",
+      "interface": "*",
+      "mode": "",
+      "order": 1,
+      "program": "main:fw",
+      "stage": "pre_forward",
+      "status": "attached"
+     },
+     {
+      "attach": "egress",
+      "chain_slot": 200,
+      "engine": "tc",
+      "hook_id": "g",
+      "interface": "lo",
+      "mode": "drop",
+      "program": "main:fw",
+      "stage": "post_reply_apply",
+      "status": "attached"
+     }
+    ],
+    "mode": "kernel"
+   },
+   "beta": {
+    "attachable": true,
+    "attached": false,
+    "attachments": [
+     {
+      "attach": "ingress",
+      "chain_slot": 33,
+      "engine": "xdp",
+      "hook_id": "x",
+      "interface": "lo",
+      "mode": "",
+      "program": "main:x",
+      "stage": "pre_forward",
+      "status": "attached",
+      "xdp_mode": "generic"
+     },
+     {
+      "attach": "ingress",
+      "chain_slot": 2,
+      "engine": "xdp",
+      "hook_id": "a",
+      "interface": "lo",
+      "mode": "",
+      "program": "main:x",
+      "stage": "pre_forward",
+      "status": "attached",
+      "xdp_mode": "tc"
+     }
+    ],
+    "mode": "kernel",
+    "reason": "waiting"
+   },
+   "ghost": {
+    "error": "gone",
+    "mode": "external"
+   }
+  }
+ },
+ {
+  "files": [
+   "main.o"
+  ],
+  "kind": "snapshot",
+  "metrics": [],
+  "name": "snapshot_empty_states",
+  "plugins": [
+   {
+    "hooks": [
+     {
+      "engine": "tc",
+      "id": "h",
+      "priority": 10,
+      "program": "main:fw",
+      "stage": "forward"
+     }
+    ],
+    "id": "alpha",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "fw",
+        "section": "tc/fw",
+        "type": "tc"
+       },
+       {
+        "id": "obs",
+        "section": "tc/obs",
+        "type": "tc"
+       },
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "nf",
+        "section": "netfilter/nf",
+        "type": "netfilter"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "state_maps": [
+       {
+        "name": "flows",
+        "policy": "preserve",
+        "schema_version": 2
+       }
+      ],
+      "status": "verified"
+     }
+    ]
+   },
+   {
+    "hooks": [
+     {
+      "engine": "xdp",
+      "id": "x",
+      "interfaces": [
+       "lo"
+      ],
+      "program": "main:x",
+      "stage": "pre_forward"
+     }
+    ],
+    "id": "beta",
+    "objects": [
+     {
+      "id": "main",
+      "path": "main.o",
+      "programs": [
+       {
+        "id": "x",
+        "section": "xdp/x",
+        "type": "xdp"
+       },
+       {
+        "id": "y",
+        "section": "xdp/y",
+        "type": "xdp"
+       },
+       {
+        "id": "fb",
+        "section": "tc/fb",
+        "type": "tc"
+       },
+       {
+        "id": "eg",
+        "section": "tc/eg",
+        "type": "tc"
+       },
+       {
+        "id": "t",
+        "section": "tc/t",
+        "type": "tc"
+       }
+      ],
+      "resolved_sha256": "sha-main",
+      "status": "verified"
+     }
+    ]
+   }
+  ],
+  "reason": "",
+  "states": {}
+ },
+ {
+  "files": [],
+  "kind": "keys",
+  "name": "keys",
+  "plugins": [],
+  "releases": [
+   "5.6.19",
+   "5.7.0",
+   "5.10.0-28-amd64",
+   "6.12.1",
+   "4.19.0",
+   "garbage",
+   "",
+   "5",
+   "5.7"
+  ]
+ }
+]

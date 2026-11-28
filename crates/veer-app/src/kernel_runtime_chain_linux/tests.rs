@@ -259,3 +259,72 @@ fn plugin_map_methods_without_controllers_are_not_loaded() {
     assert_eq!(format!("{err:#}"), "plugin runtime target is not loaded");
     assert!(is_plugin_runtime_target_not_loaded(&rt.clear_plugin_map("p", "o", "m").unwrap_err()));
 }
+
+// ---- the TC plugin hooks pin the core engine to TC (kernel_runtime_plugin_pipeline_linux_test.go) ----
+
+/// Go `assertKernelRuntimeOnlyCleanupCalls`.
+fn assert_kernel_runtime_only_cleanup_calls(got: &[Vec<Rule>]) {
+    assert!(!got.is_empty(), "reconcile calls = none, want at least one cleanup call");
+    for (i, call) in got.iter().enumerate() {
+        assert!(call.is_empty(), "reconcile calls[{i}] = {call:?}, want cleanup-only empty calls");
+    }
+}
+
+fn ordered_with_tc_plugin_hooks(xdp: &Arc<MockKernelRuntime>, tc: &Arc<MockKernelRuntime>) -> (OrderedKernelRuleRuntime, PluginCatalog) {
+    let mut rt = ordered(xdp, tc);
+    rt.cfg = Some(Arc::new(crate::kernel_plugin_pipeline_linux::tests::enabled_config()));
+    let catalog = crate::kernel_plugin_pipeline_linux::tests::catalog(vec![crate::kernel_plugin_pipeline_linux::tests::stable_tc_hook_plugin_for_order_test()]);
+    (rt, catalog)
+}
+
+// TestOrderedKernelRuntimeDoesNotFallbackToXDPWhenRuntimeTCPluginHooksActive.
+#[test]
+fn ordered_kernel_runtime_does_not_fallback_to_xdp_when_runtime_tc_plugin_hooks_active() {
+    let xdp = Arc::new(MockKernelRuntime {
+        available: true,
+        reconcile_result: [(1, KernelRuleApplyResult::running(KERNEL_ENGINE_XDP))].into(),
+        ..Default::default()
+    });
+    let tc = Arc::new(MockKernelRuntime {
+        available: true,
+        reconcile_result: [(1, KernelRuleApplyResult::error("tc attach failed"))].into(),
+        ..Default::default()
+    });
+    let (rt, catalog) = ordered_with_tc_plugin_hooks(&xdp, &tc);
+    let results = rt.reconcile_with_plugin_catalog(&[Rule { id: 1, enabled: true, ..Default::default() }], &catalog).unwrap();
+    let result = &results[&1];
+    assert!(
+        !result.running && result.engine != KERNEL_ENGINE_XDP && result.error.contains("tc attach failed"),
+        "rule result = {result:?}, want tc failure without xdp bypass"
+    );
+    assert_kernel_runtime_only_cleanup_calls(&xdp.reconcile_calls.lock());
+    assert_reconcile_call_prefix(&tc.reconcile_calls.lock(), &[&[1]]);
+}
+
+// TestOrderedKernelRuntimeMigratesRetainedXDPAssignmentsWhenRuntimeTCPluginHooksActive.
+#[test]
+fn ordered_kernel_runtime_migrates_retained_xdp_assignments_when_runtime_tc_plugin_hooks_active() {
+    let xdp = Arc::new(MockKernelRuntime {
+        available: true,
+        reconcile_result: [(1, KernelRuleApplyResult::running(KERNEL_ENGINE_XDP))].into(),
+        assignments: [(1, KERNEL_ENGINE_XDP.to_string())].into(),
+        ..Default::default()
+    });
+    let tc = Arc::new(MockKernelRuntime {
+        available: true,
+        reconcile_result: [(1, KernelRuleApplyResult::running(KERNEL_ENGINE_TC)), (2, KernelRuleApplyResult::running(KERNEL_ENGINE_TC))].into(),
+        assignments: [(1, KERNEL_ENGINE_TC.to_string()), (2, KERNEL_ENGINE_TC.to_string())].into(),
+        ..Default::default()
+    });
+    let (rt, catalog) = ordered_with_tc_plugin_hooks(&xdp, &tc);
+    let retained: BTreeMap<String, Vec<Rule>> = [(KERNEL_ENGINE_XDP.to_string(), vec![Rule { id: 1, enabled: true, ..Default::default() }])].into();
+    let results = rt
+        .reconcile_retaining_assignments_with_plugin_catalog(&retained, &[Rule { id: 2, enabled: true, ..Default::default() }], &catalog)
+        .unwrap();
+    for id in [1, 2] {
+        let result = &results[&id];
+        assert!(result.running && result.engine == KERNEL_ENGINE_TC, "rule {id} result = {result:?}, want migrated/running tc");
+    }
+    assert_kernel_runtime_only_cleanup_calls(&xdp.reconcile_calls.lock());
+    assert_reconcile_call_prefix(&tc.reconcile_calls.lock(), &[&[1, 2]]);
+}

@@ -48,6 +48,14 @@ pub mod kernel_flow_purge_retry_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_hairpin_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_plugin_netfilter_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_plugin_pipeline_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_plugin_xdp_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_plugin_xdp_tc_fallback_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_load_settings_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_local_nets_linux;

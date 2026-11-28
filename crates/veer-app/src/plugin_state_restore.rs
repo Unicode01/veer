@@ -153,7 +153,7 @@ pub fn manage_plugin_state_restore(database_path: &str, plugins_dir: &str, statu
             return Err(anyhow!("only a failed restore request can be retried"));
         }
         refresh_plugin_state_restore_payload(&journal).map_err(|err| anyhow!("verify retry payload: {err:#}"))?;
-        for item in journal.items.as_vec_mut().iter_mut() {
+        for item in journal.items.iter_mut() {
             remove_plugin_state_restore_typed_path(&item.candidate, &item.kind)?;
             item.phase = PLUGIN_STATE_RESTORE_ITEM_PENDING.to_string();
             item.original_known = false;

@@ -28,9 +28,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs);
+/// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs,
+/// the XDP plugin dispatcher of kernel_plugin_xdp_linux.rs);
 /// later groups add theirs.
-const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o"];
+const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o"];
 
 /// The probes of the optional kernel module (kernel_module_linux.rs), with
 /// the `veer_kfuncs` feature.

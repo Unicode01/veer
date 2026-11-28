@@ -1,0 +1,96 @@
+The C sources of the test objects of the live plugin dataplane test
+(run.sh splits this file at the "== name" lines and compiles each part with
+clang -O2 -g -target bpf). They are the sources of Go's
+compileKernelTCPluginTestObject, compileKernelXDPPluginTCFallbackTestObject
+and compileKernelNetfilterPluginTestObject (kernel_plugin_*_linux_test.go);
+tc_chain_v2 is tc_chain counting by two, the upgrade of the TC step.
+
+== tc_chain.bpf.c
+#define SEC(name) __attribute__((section(name), used))
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+struct __sk_buff;
+struct bpf_map_def { __u32 type, key_size, value_size, max_entries, map_flags; };
+struct bpf_map_def SEC("maps") tc_prog_chain_v4 = {3, sizeof(__u32), sizeof(__u32), 111, 0};
+struct bpf_map_def SEC("maps") tc_counters = {2, sizeof(__u32), sizeof(__u64), 1, 0};
+static void *(*bpf_map_lookup_elem)(void *, const void *) = (void *)1;
+static void (*bpf_tail_call)(void *, void *, __u32) = (void *)12;
+SEC("tc/first") int tc_first(struct __sk_buff *skb) {
+  __u32 key = 0;
+  __u64 *value = bpf_map_lookup_elem(&tc_counters, &key);
+  if (value) __sync_fetch_and_add(value, 1);
+  bpf_tail_call(skb, &tc_prog_chain_v4, 8);
+  return 2;
+}
+char __license[] SEC("license") = "GPL";
+== tc_chain_v2.bpf.c
+#define SEC(name) __attribute__((section(name), used))
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+struct __sk_buff;
+struct bpf_map_def { __u32 type, key_size, value_size, max_entries, map_flags; };
+struct bpf_map_def SEC("maps") tc_prog_chain_v4 = {3, sizeof(__u32), sizeof(__u32), 111, 0};
+struct bpf_map_def SEC("maps") tc_counters = {2, sizeof(__u32), sizeof(__u64), 1, 0};
+static void *(*bpf_map_lookup_elem)(void *, const void *) = (void *)1;
+static void (*bpf_tail_call)(void *, void *, __u32) = (void *)12;
+SEC("tc/first") int tc_first(struct __sk_buff *skb) {
+  __u32 key = 0;
+  __u64 *value = bpf_map_lookup_elem(&tc_counters, &key);
+  if (value) __sync_fetch_and_add(value, 2);
+  bpf_tail_call(skb, &tc_prog_chain_v4, 8);
+  return 2;
+}
+char __license[] SEC("license") = "GPL";
+== xdp_fallback.bpf.c
+#define SEC(name) __attribute__((section(name), used))
+typedef unsigned char __u8;
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+struct xdp_md;
+struct __sk_buff;
+struct bpf_map_def { __u32 type, key_size, value_size, max_entries, map_flags; };
+struct bpf_map_def SEC("maps") xdp_prog_chain = {3, sizeof(__u32), sizeof(__u32), 24, 0};
+struct bpf_map_def SEC("maps") counters = {2, sizeof(__u32), sizeof(__u64), 3, 0};
+static void *(*bpf_map_lookup_elem)(void *, const void *) = (void *)1;
+static void (*bpf_tail_call)(void *, void *, __u32) = (void *)12;
+static long (*bpf_skb_load_bytes)(const void *, __u32, void *, __u32) = (void *)26;
+static __inline void count(__u32 key) {
+  __u64 *value = bpf_map_lookup_elem(&counters, &key);
+  if (value) __sync_fetch_and_add(value, 1);
+}
+SEC("xdp/fw") int xdp_fw(struct xdp_md *ctx) { count(0); bpf_tail_call(ctx, &xdp_prog_chain, 7); return 2; }
+SEC("xdp/plain") int xdp_plain(struct xdp_md *ctx) { count(2); bpf_tail_call(ctx, &xdp_prog_chain, 7); return 2; }
+SEC("tc/fw") int tc_fw(struct __sk_buff *skb) {
+  __u8 marker = 0;
+  count(1);
+  if (bpf_skb_load_bytes(skb, 14, &marker, 1) == 0 && marker == 0xdd) return 2;
+  return -1;
+}
+char __license[] SEC("license") = "GPL";
+== netfilter_chain.bpf.c
+#define SEC(name) __attribute__((section(name), used))
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+struct net_device {
+  int ifindex;
+} __attribute__((preserve_access_index));
+struct nf_hook_state {
+  const struct net_device *in;
+  const struct net_device *out;
+} __attribute__((preserve_access_index));
+struct bpf_nf_ctx {
+  const struct nf_hook_state *state;
+  void *skb;
+};
+struct bpf_map_def { __u32 type, key_size, value_size, max_entries, map_flags; };
+struct bpf_map_def SEC("maps") visit_count = {2, sizeof(__u32), sizeof(__u64), 1, 0};
+static void *(*bpf_map_lookup_elem)(void *, const void *) = (void *)1;
+SEC("netfilter/observe") int nf_observe(struct bpf_nf_ctx *ctx) { return 1; }
+SEC("netfilter/count") int nf_count(struct bpf_nf_ctx *ctx) {
+  __u32 key = 0;
+  __u64 *count = bpf_map_lookup_elem(&visit_count, &key);
+  if (count)
+    __sync_fetch_and_add(count, 1);
+  return 1;
+}
+char __license[] SEC("license") = "GPL";

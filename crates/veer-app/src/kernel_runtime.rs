@@ -204,6 +204,24 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn as_xdp_plugin_yielder(&self) -> Option<&dyn KernelXDPPluginYielder> {
         None
     }
+    /// `rt.(pluginPipelineRuntime)` (plugin_dataplane.go): the TC engine
+    /// (kernel_plugin_pipeline_linux.go) and the ordered runtime.
+    #[cfg(target_os = "linux")]
+    fn as_plugin_pipeline(&self) -> Option<&dyn crate::kernel_runtime_chain_linux::PluginPipelineRuntime> {
+        None
+    }
+    /// `rt.(kernelCoreEnginePinReporter)` (plugin_control_attachments.go):
+    /// the ordered runtime.
+    fn as_core_engine_pin_reporter(&self) -> Option<&dyn KernelCoreEnginePinReporter> {
+        None
+    }
+}
+
+/// Go `kernelCoreEnginePinReporter` (plugin_control_attachments.go): the
+/// ordered kernel runtime reports whether active plugin hooks restricted
+/// the core forwarding rules to the TC engine.
+pub trait KernelCoreEnginePinReporter {
+    fn core_engine_pinned_to_tc(&self) -> bool;
 }
 
 /// Go `kernelXDPPluginYielder` (kernel_runtime_chain_linux.go): an engine

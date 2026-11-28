@@ -869,7 +869,10 @@ pub struct TcRuntimeState {
     pub plugin_pipeline_loaded: Vec<LoadedPluginObjectRef>,
     pub plugin_pipeline_desired: Vec<KernelPluginPipelineDesiredPlugin>,
     pub plugin_pipeline_fingerprint: String,
-    pub plugin_pipeline_prog_chain: Option<Map>,
+    /// Go `pluginPipelineProgChain`: the kernel ID of the chain map the
+    /// plugin pipeline was built on (Go compared the map pointers); 0 for
+    /// none.
+    pub plugin_pipeline_prog_chain: u32,
     pub plugin_pipeline_bank_switched_at: GoTime,
     pub plugin_runtime_snapshot: PluginRuntimeSnapshot,
 }
@@ -1310,6 +1313,11 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    /// The impl is in kernel_plugin_pipeline_linux.rs.
+    fn as_plugin_pipeline(&self) -> Option<&dyn crate::kernel_runtime_chain_linux::PluginPipelineRuntime> {
+        Some(self)
+    }
+
     /// The impl is in kernel_bridge_path_hold_linux.rs.
     fn as_path_hold_releaser(&self) -> Option<&dyn crate::kernel_runtime::KernelPathHoldReleaser> {
         Some(self)
@@ -1554,6 +1562,7 @@ impl TcRuntimeState {
                     Ok(pieces) => {
                         self.reconcile_plugin_pipeline_locked(
                             &plugin_catalog,
+                            &coll,
                             &pieces,
                             &[],
                             &plugin_states,
@@ -1604,7 +1613,7 @@ impl TcRuntimeState {
                 }
                 match lookup_kernel_collection_pieces(Some(&coll)) {
                     Ok(pieces) => {
-                        self.reconcile_plugin_pipeline_locked(&plugin_catalog, &pieces, &plugin_desired, &plugin_states, core);
+                        self.reconcile_plugin_pipeline_locked(&plugin_catalog, &coll, &pieces, &plugin_desired, &plugin_states, core);
                     }
                     Err(err) => {
                         if self.plugin_pipeline_active {
@@ -2065,7 +2074,7 @@ impl TcRuntimeState {
         let rules = plan.rules;
         let prepared = plan.prepared;
         let core = KernelPluginPipelineCoreConfig { forward: !prepared.is_empty(), reply: !prepared.is_empty() };
-        self.reconcile_plugin_pipeline_locked(plan.plugin_catalog, pieces, plan.plugin_desired, plan.plugin_states, core);
+        self.reconcile_plugin_pipeline_locked(plan.plugin_catalog, coll, pieces, plan.plugin_desired, plan.plugin_states, core);
         if plan.plugin_only_pipeline && !self.plugin_pipeline_active {
             self.state_log.log(
                 "kernel dataplane reconcile: explicit plugin pipeline attachment skipped because no plugin programs are active".into(),
@@ -2448,7 +2457,7 @@ impl TcRuntimeState {
         let flow_cache_state = pieces.flow_cache_state;
         let _settle = Defer(move || settle_kernel_tc_flow_cache(flow_cache_state));
         let core = KernelPluginPipelineCoreConfig { forward: !prepared.is_empty(), reply: !prepared.is_empty() };
-        self.reconcile_plugin_pipeline_locked(plugin_catalog, &pieces, plugin_desired, plugin_states, core);
+        self.reconcile_plugin_pipeline_locked(plugin_catalog, &coll, &pieces, plugin_desired, plugin_states, core);
         if plugin_only_pipeline && !self.plugin_pipeline_active {
             return Err(anyhow!("explicit plugin pipeline attachment skipped because no plugin programs are active"));
         }
@@ -5515,13 +5524,12 @@ fn kernel_nat_map_capacity_mode(limit: i64) -> &'static str {
 /// callers here when the real item needs something else.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use anyhow::Result;
     use veer_ebpf::netlink::BpfFilter;
 
-    use super::{KernelCollectionPieces, TcRuntimeState};
-    use crate::model::{Config, PluginCatalog, PluginRuntimeState};
+    use crate::model::{Config, PluginCatalog};
 
     // ======== 3c-3: plugin_runtime.go ========
 
@@ -5532,167 +5540,25 @@ pub mod pending {
     /// plugin_runtime.go `pluginPacketMetadataNamespaceLimit`.
     pub const PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT: u32 = crate::plugin_runtime::PLUGIN_PACKET_METADATA_NAMESPACE_LIMIT as u32;
 
-    // ======== 3c-9: kernel_plugin_pipeline_linux.go ========
+    // ======== 3c-9: kernel_plugin_pipeline_linux.go (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineAttachIngress`.
-    pub const KERNEL_PLUGIN_PIPELINE_ATTACH_INGRESS: u32 = 0;
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineAttachEgress`.
-    pub const KERNEL_PLUGIN_PIPELINE_ATTACH_EGRESS: u32 = 1;
-    /// RIIR-NEEDS(3c-9): `kernelTCPluginConfigEntries` (header plus two banks).
-    pub const KERNEL_TC_PLUGIN_CONFIG_ENTRIES: u32 = 3;
-
-    /// RIIR-NEEDS(3c-9): `kernelAttachmentRuleSets` (faithful fields).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct KernelAttachmentRuleSets {
-        pub forward_ingress: BTreeMap<i64, Vec<i64>>,
-        pub reply_ingress: BTreeMap<i64, Vec<i64>>,
-        pub forward_egress: BTreeMap<i64, Vec<i64>>,
-        pub reply_egress: BTreeMap<i64, Vec<i64>>,
-        /// The interfaces where a plugin hook runs on ingress.
-        pub plugin_ingress_hooked: BTreeSet<i64>,
-        /// A plugin hook runs on every interface.
-        pub plugin_ingress_hooked_all: bool,
-        /// The interfaces taken out of the sets because they no longer exist.
-        pub vanished: BTreeSet<i64>,
-    }
-
-    impl KernelAttachmentRuleSets {
-        /// RIIR-NEEDS(3c-9): `withoutGoneLinks`.
-        pub fn without_gone_links(&self, gone: &dyn Fn(i64) -> bool) -> KernelAttachmentRuleSets {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::without_gone_links")
-        }
-        /// RIIR-NEEDS(3c-9): `withoutLinks`.
-        pub fn without_links(&self, links: &BTreeSet<i64>) -> KernelAttachmentRuleSets {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::without_links")
-        }
-        /// RIIR-NEEDS(3c-9): `vanishedSummary`.
-        pub fn vanished_summary(&self) -> String {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::vanished_summary")
-        }
-        /// RIIR-NEEDS(3c-9): `hasTargets`.
-        pub fn has_targets(&self) -> bool {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::has_targets")
-        }
-        /// RIIR-NEEDS(3c-9): `markVanishedReady` (it fills the ready maps).
-        pub fn mark_vanished_ready(&self, forward_ready: &mut BTreeMap<i64, bool>, reply_ready: &mut BTreeMap<i64, bool>) {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::mark_vanished_ready")
-        }
-        /// RIIR-NEEDS(3c-9): `sameTargets`.
-        pub fn same_targets(&self, other: &KernelAttachmentRuleSets) -> bool {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::same_targets")
-        }
-        /// RIIR-NEEDS(3c-9): `rules(reply, attach)`.
-        pub fn rules(&self, reply: bool, attach: u32) -> &BTreeMap<i64, Vec<i64>> {
-            todo!("RIIR-NEEDS(3c-9): KernelAttachmentRuleSets::rules")
-        }
-    }
-
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineDesiredPlugin` (plugin, hooks,
-    /// warnings).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelPluginPipelineDesiredPlugin {}
-
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineCoreConfig` (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct KernelPluginPipelineCoreConfig {
-        pub forward: bool,
-        pub reply: bool,
-    }
-
-    /// RIIR-NEEDS(3c-9): what `preservePluginPipelineForRebuildLocked`
-    /// keeps (Go returns a `func(committed bool)` closing over the runtime).
-    #[derive(Debug, Default)]
-    pub struct KernelPluginPipelineRebuildRestore {}
-
-    impl KernelPluginPipelineRebuildRestore {
-        /// RIIR-NEEDS(3c-9): the returned func: `committed` is whether the
-        /// rebuild installed its collection.
-        pub fn finish(self, state: &mut TcRuntimeState, committed: bool) {
-            todo!("RIIR-NEEDS(3c-9): KernelPluginPipelineRebuildRestore::finish")
-        }
-    }
-
-    /// RIIR-NEEDS(3c-9): `kernelAttachmentRuleSetsForPrepared`.
-    pub fn kernel_attachment_rule_sets_for_prepared(forward: &BTreeMap<i64, Vec<i64>>, reply: &BTreeMap<i64, Vec<i64>>) -> KernelAttachmentRuleSets {
-        todo!("RIIR-NEEDS(3c-9): kernel_attachment_rule_sets_for_prepared")
-    }
-
-    /// RIIR-NEEDS(3c-9): `buildKernelPluginPipelineDesiredForRuntime`.
-    pub fn build_kernel_plugin_pipeline_desired_for_runtime(
-        catalog: &PluginCatalog,
-        cfg: Option<&Config>,
-    ) -> (Vec<KernelPluginPipelineDesiredPlugin>, BTreeMap<String, PluginRuntimeState>) {
-        todo!("RIIR-NEEDS(3c-9): build_kernel_plugin_pipeline_desired_for_runtime")
-    }
-
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineFilterNoRulePlugins`.
-    pub fn kernel_plugin_pipeline_filter_no_rule_plugins(desired: Vec<KernelPluginPipelineDesiredPlugin>) -> Vec<KernelPluginPipelineDesiredPlugin> {
-        todo!("RIIR-NEEDS(3c-9): kernel_plugin_pipeline_filter_no_rule_plugins")
-    }
-
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineResolveExplicitAttachTargets`.
-    pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets(
-        desired: Vec<KernelPluginPipelineDesiredPlugin>,
-        states: BTreeMap<String, PluginRuntimeState>,
-    ) -> (Vec<KernelPluginPipelineDesiredPlugin>, BTreeMap<String, PluginRuntimeState>, KernelAttachmentRuleSets) {
-        todo!("RIIR-NEEDS(3c-9): kernel_plugin_pipeline_resolve_explicit_attach_targets")
-    }
-
-    /// RIIR-NEEDS(3c-9): `kernelPluginPipelineDesiredHasHooks`.
-    pub fn kernel_plugin_pipeline_desired_has_hooks(desired: &[KernelPluginPipelineDesiredPlugin]) -> bool {
-        todo!("RIIR-NEEDS(3c-9): kernel_plugin_pipeline_desired_has_hooks")
-    }
-
-    /// RIIR-NEEDS(3c-9): `mergeKernelPluginPipelineAttachmentRuleSets`.
-    pub fn merge_kernel_plugin_pipeline_attachment_rule_sets(dst: &mut KernelAttachmentRuleSets, src: &KernelAttachmentRuleSets) {
-        todo!("RIIR-NEEDS(3c-9): merge_kernel_plugin_pipeline_attachment_rule_sets")
-    }
-
-    impl TcRuntimeState {
-        /// RIIR-NEEDS(3c-9): `cleanupIdlePluginPipelineRuntimeLocked`.
-        pub fn cleanup_idle_plugin_pipeline_runtime_locked(&mut self, reason: &str) -> bool {
-            todo!("RIIR-NEEDS(3c-9): cleanup_idle_plugin_pipeline_runtime_locked")
-        }
-        /// RIIR-NEEDS(3c-9): `cleanupPluginPipelineLocked`.
-        pub fn cleanup_plugin_pipeline_locked(&mut self) {
-            todo!("RIIR-NEEDS(3c-9): cleanup_plugin_pipeline_locked")
-        }
-        /// RIIR-NEEDS(3c-9): `pluginPipelineDesiredForCatalogFailure` (Go's
-        /// third result is the `Some`).
-        pub fn plugin_pipeline_desired_for_catalog_failure(
-            &self,
-            catalog: &PluginCatalog,
-            current: &[KernelPluginPipelineDesiredPlugin],
-            states: &BTreeMap<String, PluginRuntimeState>,
-        ) -> Option<(Vec<KernelPluginPipelineDesiredPlugin>, BTreeMap<String, PluginRuntimeState>)> {
-            todo!("RIIR-NEEDS(3c-9): plugin_pipeline_desired_for_catalog_failure")
-        }
-        /// RIIR-NEEDS(3c-9): `reconcilePluginPipelineLocked`.
-        pub fn reconcile_plugin_pipeline_locked(
-            &mut self,
-            catalog: &PluginCatalog,
-            pieces: &KernelCollectionPieces<'_>,
-            desired: &[KernelPluginPipelineDesiredPlugin],
-            states: &BTreeMap<String, PluginRuntimeState>,
-            core: KernelPluginPipelineCoreConfig,
-        ) -> PluginRuntimeSnapshot {
-            todo!("RIIR-NEEDS(3c-9): reconcile_plugin_pipeline_locked")
-        }
-        /// RIIR-NEEDS(3c-9): `preservePluginPipelineForRebuildLocked`.
-        pub fn preserve_plugin_pipeline_for_rebuild_locked(&mut self) -> Result<KernelPluginPipelineRebuildRestore> {
-            todo!("RIIR-NEEDS(3c-9): preserve_plugin_pipeline_for_rebuild_locked")
-        }
-    }
+    pub use crate::kernel_plugin_pipeline_linux::{
+        build_kernel_plugin_pipeline_desired_for_runtime, kernel_attachment_rule_sets_for_prepared, kernel_plugin_pipeline_desired_has_hooks,
+        kernel_plugin_pipeline_filter_no_rule_plugins, kernel_plugin_pipeline_resolve_explicit_attach_targets,
+        merge_kernel_plugin_pipeline_attachment_rule_sets, KernelAttachmentRuleSets, KernelPluginPipelineCoreConfig,
+        KernelPluginPipelineDesiredPlugin, KernelPluginPipelineRebuildRestore, KERNEL_PLUGIN_PIPELINE_ATTACH_EGRESS,
+        KERNEL_PLUGIN_PIPELINE_ATTACH_INGRESS, KERNEL_TC_PLUGIN_CONFIG_ENTRIES,
+    };
 
     // ======== 3c-10: plugin_dataplane*.go ========
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginRuntimeSnapshot`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginRuntimeSnapshot {}
+    /// Go `pluginRuntimeSnapshot` (RIIR-NEEDS(3c-10): the faithful copy in
+    /// plugin_control_runtime's pending).
+    pub use crate::plugin_control_runtime::PluginRuntimeSnapshot;
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane_linux.go `loadedPluginObjectRef`.
-    #[derive(Debug, Default)]
-    pub struct LoadedPluginObjectRef {}
+    /// Go `loadedPluginObjectRef` (RIIR-NEEDS(3c-10): the faithful copy in
+    /// kernel_plugin_pipeline_linux's pending).
+    pub use crate::kernel_plugin_pipeline_linux::LoadedPluginObjectRef;
 
     /// RIIR-NEEDS(3c-10): plugin_dataplane_reconcile_linux.go `pluginTCSlot`
     /// (faithful).
@@ -5725,8 +5591,28 @@ pub mod pending {
         todo!("RIIR-NEEDS(3c-10): plugin_tc_filter_slot")
     }
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `ensurePluginCatalogControlRegistration`.
+    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `ensurePluginCatalogControlRegistration`,
+    /// faithful when no plugin needs it (`pluginCatalogNeedsControlRegistration`:
+    /// an active plugin with a legacy control script and no registered
+    /// surface); the registration itself is 3c-10's.
     pub fn ensure_plugin_catalog_control_registration(catalog: &mut PluginCatalog, cfg: Option<&Config>) {
+        let needs = catalog.plugins.iter().any(|plugin| {
+            !plugin.builtin
+                && plugin.status == crate::plugin_runtime::PLUGIN_STATUS_ACTIVE
+                && !plugin.control_main_path.is_empty()
+                && plugin.capabilities.is_empty()
+                && plugin.virtual_interfaces.is_empty()
+                && plugin.objects.is_empty()
+                && plugin.hooks.is_empty()
+                && plugin.resources.is_empty()
+                && plugin.actions.is_empty()
+                && plugin.services.is_empty()
+                && plugin.event_subscriptions.is_empty()
+                && plugin.ui.is_none()
+        });
+        if !needs {
+            return;
+        }
         todo!("RIIR-NEEDS(3c-10): ensure_plugin_catalog_control_registration")
     }
 
@@ -6787,5 +6673,61 @@ mod tests {
         let plans = desired_kernel_attachment_plans_for_rule_sets(&sets, &legacy);
         let got: Vec<(&str, u16, u32)> = plans.iter().map(|p| (p.prog.unwrap().name(), p.priority, p.key.handle)).collect();
         assert_eq!(got, vec![(KERNEL_FORWARD_PROGRAM_NAME, 20, 10), (KERNEL_FORWARD_PROGRAM_NAME_V6, 21, 11)]);
+    }
+
+    fn same_program(got: Option<&Program>, want: Option<&Program>) -> bool {
+        matches!((got, want), (Some(got), Some(want)) if std::ptr::eq(got, want))
+    }
+
+    // TestKernelAttachmentProgramsUsesPipelineProgramWhenPluginPipelineEnabled
+    // and TestKernelPluginPipelinePlansDualStackIngressAndEgress (Go builds
+    // placeholder programs; here they come from the real object).
+    #[test]
+    #[ignore = "needs root"]
+    fn root_kernel_attachment_programs_use_pipeline_programs_and_plan_dual_stack() {
+        let Some(coll) = load_embedded_smoke_collection() else { return };
+        let pieces = lookup_kernel_collection_pieces(Some(&coll)).unwrap();
+        let programs = kernel_attachment_programs_from_pieces(&pieces, false, KernelTCAttachmentProgramMode::PipelineV4);
+        assert_eq!(programs.mode, KernelTCAttachmentProgramMode::PipelineV4);
+        assert!(same_program(programs.forward_prog, pieces.forward_pipeline_prog), "forward program did not select the plugin pipeline wrapper");
+        assert!(same_program(programs.reply_prog, pieces.reply_pipeline_prog), "reply program did not select the plugin pipeline wrapper");
+        assert!(
+            same_program(programs.forward_egress_prog, pieces.forward_egress_pipeline_prog)
+                && same_program(programs.reply_egress_prog, pieces.reply_egress_pipeline_prog),
+            "egress programs did not select the plugin pipeline wrappers"
+        );
+        assert!(
+            same_program(programs.forward_prog_v6, pieces.forward_pipeline_prog_v6) && same_program(programs.reply_prog_v6, pieces.reply_pipeline_prog_v6),
+            "IPv6 ingress programs did not select the plugin pipeline wrappers"
+        );
+        assert!(
+            same_program(programs.forward_egress_prog_v6, pieces.forward_egress_pipeline_prog_v6)
+                && same_program(programs.reply_egress_prog_v6, pieces.reply_egress_pipeline_prog_v6),
+            "IPv6 egress programs did not select the plugin pipeline wrappers"
+        );
+
+        let dual = KernelAttachmentPrograms {
+            forward_prog: pieces.forward_prog,
+            forward_prog_v6: pieces.forward_prog_v6,
+            forward_egress_prog: pieces.forward_egress_pipeline_prog,
+            forward_egress_prog_v6: pieces.forward_egress_pipeline_prog_v6,
+            ..Default::default()
+        };
+        let sets = KernelAttachmentRuleSets {
+            forward_ingress: BTreeMap::from([(10, vec![])]),
+            forward_egress: BTreeMap::from([(20, vec![])]),
+            ..Default::default()
+        };
+        let plans = desired_kernel_attachment_plans_for_rule_sets(&sets, &dual);
+        let mut names: Vec<&str> = plans.iter().map(|plan| plan.name).collect();
+        names.sort_unstable();
+        let mut want = vec![
+            KERNEL_FORWARD_PROGRAM_NAME,
+            KERNEL_FORWARD_PROGRAM_NAME_V6,
+            KERNEL_FORWARD_EGRESS_PIPELINE_PROGRAM_NAME,
+            KERNEL_FORWARD_EGRESS_PIPELINE_PROGRAM_NAME_V6,
+        ];
+        want.sort_unstable();
+        assert_eq!(names, want, "plans = {plans:?}, want IPv4/IPv6 ingress and egress attachments");
     }
 }

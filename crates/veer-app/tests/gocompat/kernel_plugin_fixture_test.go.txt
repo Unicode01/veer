@@ -1,0 +1,473 @@
+//go:build linux
+
+// The pure parts of the plugin dataplane in the kernel against the Go
+// code: the TC pipeline, XDP and netfilter plans (admission, order,
+// capacity, interface resolution against lo and missing names), their
+// fingerprints, interface masks and depth checks, XDP TC fallback
+// candidates and positions, the attachment states and snapshots the API
+// shows, and the keys, pin paths and priorities.
+//
+// Copy to internal/app/zz_riir_kernel_plugin_fixture_test.go in a scratch
+// checkout of riir-go-baseline (with internal/app/ebpf/*.o copied in),
+// cross-build with
+//   GOTOOLCHAIN=go1.26.11 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux (no root needed; lo must exist):
+//   RIIR_KP_CASES=cases.json RIIR_KP_OUT=results.jsonl ./app.test -test.run '^TestRIIRKernelPluginFixture$'
+// with tests/fixtures/kernel_plugin/cases.json; commit the output as
+// tests/fixtures/kernel_plugin/results.jsonl. The Rust side is
+// kernel_plugin_pipeline_linux::fixture_tests.
+
+package app
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
+
+type riirKPPlugin struct {
+	ID        string         `json:"id"`
+	Stability string         `json:"stability"`
+	Status    string         `json:"status"`
+	Attached  bool           `json:"attached"`
+	Objects   []PluginObject `json:"objects"`
+	Hooks     []PluginHook   `json:"hooks"`
+}
+
+type riirKPPosition struct {
+	IfIndex  int    `json:"ifindex"`
+	Position int    `json:"position"`
+	Egress   bool   `json:"egress"`
+	TCX      bool   `json:"tcx"`
+	PluginID string `json:"plugin"`
+	HookID   string `json:"hook"`
+}
+
+type riirKPCase struct {
+	Name        string                        `json:"name"`
+	Kind        string                        `json:"kind"`
+	Files       []string                      `json:"files"`
+	Plugins     []riirKPPlugin                `json:"plugins"`
+	Attachments []xdpAttachmentCase           `json:"attachments"`
+	Positions   []riirKPPosition              `json:"positions"`
+	States      map[string]PluginRuntimeState `json:"states"`
+	Reason      string                        `json:"reason"`
+	Metrics     []kernelTCPluginMetricValue   `json:"metrics"`
+	Releases    []string                      `json:"releases"`
+}
+
+type xdpAttachmentCase struct {
+	IfIndex int `json:"ifindex"`
+	Flags   int `json:"flags"`
+}
+
+func riirKPCatalog(t *testing.T, root string, c riirKPCase) PluginCatalog {
+	catalog := PluginCatalog{Plugins: []LoadedPlugin{builtinVeerPlugin()}}
+	for _, p := range c.Plugins {
+		plugin := LoadedPlugin{
+			PluginManifest: PluginManifest{ID: p.ID, Name: p.ID, Version: "1.0.0", Kind: "pipeline", Stability: p.Stability},
+			Objects:        p.Objects,
+			Hooks:          p.Hooks,
+			Status:         p.Status,
+			rootDir:        root,
+		}
+		if plugin.Status == "" {
+			plugin.Status = pluginStatusActive
+		}
+		plugin.Runtime.Attached = p.Attached
+		catalog.Plugins = append(catalog.Plugins, plugin)
+	}
+	return catalog
+}
+
+func riirKPRelative(root string) func(string) string {
+	real, _ := filepath.EvalSymlinks(root)
+	return func(path string) string {
+		return strings.TrimPrefix(path, real+"/")
+	}
+}
+
+func riirKPStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+func riirKPTCPlan(rel func(string) string, hook kernelPluginPipelineHookPlan) map[string]any {
+	metadata := []map[string]any{}
+	for _, binding := range hook.PacketMetadata {
+		metadata = append(metadata, map[string]any{"slot": binding.Slot, "namespace": binding.Namespace, "schema_version": binding.SchemaVersion, "max_bytes": binding.MaxBytes, "access": binding.Access, "namespace_slot": binding.NamespaceSlot})
+	}
+	indexes := []uint32{}
+	indexes = append(indexes, hook.InterfaceIndexes...)
+	return map[string]any{
+		"plugin_id": hook.PluginID, "hook_id": hook.HookID, "object_id": hook.ObjectID, "object_path": rel(hook.ObjectPath),
+		"object_sha256": hook.ObjectSHA256, "state_maps": len(hook.ObjectStateMaps), "program_ref": hook.ProgramRef,
+		"program_section": hook.ProgramSection, "stage": hook.Stage, "attach": hook.Attach, "mode": hook.Mode,
+		"context": riirKPStrings(hook.Context), "interfaces": riirKPStrings(hook.Interfaces), "interface_indexes": indexes,
+		"priority": hook.Priority, "before": riirKPStrings(hook.Before), "after": riirKPStrings(hook.After), "order": hook.Order,
+		"packet_metadata": metadata,
+	}
+}
+
+func riirKPSorted(set map[int][]int64) []int {
+	out := []int{}
+	for ifindex := range set {
+		out = append(out, ifindex)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func riirKPMasks(masks kernelPluginPipelineInterfaceMasks) []string {
+	out := []string{}
+	value := func(v kernelTCPluginInterfaceValueV4) string {
+		data, _ := json.Marshal([]uint32{v.PreForwardMask, v.PostLookupMask, v.PostApplyMask, v.PreReplyMask, v.PostReplyMask, v.ReplyApplyMask})
+		return string(data)
+	}
+	for attach, v := range masks.globalByAttach {
+		out = append(out, "global/"+string(rune('0'+attach))+"="+value(v))
+	}
+	for scope, v := range masks.byInterface {
+		data, _ := json.Marshal([]uint32{scope.IfIndex, scope.Attach})
+		out = append(out, "scope"+string(data)+"="+value(v))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func riirKPError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func riirKPTC(t *testing.T, root string, c riirKPCase) map[string]any {
+	rel := riirKPRelative(root)
+	enabled := true
+	cfg := &Config{PluginsEnabledSetting: &enabled, PluginsDataplaneSetting: &enabled}
+	catalog := riirKPCatalog(t, root, c)
+	desired, states := buildKernelPluginPipelineDesiredForRuntime(catalog, cfg)
+	noRule := [][]string{}
+	for _, item := range kernelPluginPipelineFilterNoRulePlugins(cloneKernelPluginPipelineDesired(desired)) {
+		for _, hook := range item.hooks {
+			noRule = append(noRule, []string{hook.PluginID, hook.HookID})
+		}
+	}
+	desired, states, targets := kernelPluginPipelineResolveExplicitAttachTargets(desired, states)
+	out := map[string]any{}
+	items := []map[string]any{}
+	programs := []loadedKernelPluginPipelineProgram{}
+	for _, item := range desired {
+		hooks := []map[string]any{}
+		for _, hook := range item.hooks {
+			hooks = append(hooks, riirKPTCPlan(rel, hook))
+			programs = append(programs, loadedKernelPluginPipelineProgram{plan: hook})
+		}
+		items = append(items, map[string]any{"plugin": item.plugin.ID, "hooks": hooks, "warnings": riirKPStrings(item.warnings)})
+	}
+	sort.SliceStable(programs, func(i, j int) bool { return kernelPluginPipelineLess(programs[i].plan, programs[j].plan) })
+	out["desired"] = items
+	out["states"] = states
+	hooked := []int{}
+	for ifindex := range targets.PluginIngressHooked {
+		hooked = append(hooked, ifindex)
+	}
+	sort.Ints(hooked)
+	out["targets"] = map[string]any{
+		"forward_ingress": riirKPSorted(targets.ForwardIngress), "reply_ingress": riirKPSorted(targets.ReplyIngress),
+		"forward_egress": riirKPSorted(targets.ForwardEgress), "reply_egress": riirKPSorted(targets.ReplyEgress),
+		"plugin_ingress_hooked": hooked, "plugin_ingress_hooked_all": targets.PluginIngressHookedAll,
+	}
+	out["no_rule"] = noRule
+	out["fingerprint"] = kernelPluginPipelineFingerprint(desired, states, kernelPluginPipelineCoreConfig{Forward: true, Reply: true})
+	out["fingerprint_nocore"] = kernelPluginPipelineFingerprint(desired, states, kernelPluginPipelineCoreConfig{})
+	out["runtime_hooks"] = kernelPluginPipelineCatalogHasRuntimeHooks(catalog, cfg)
+	masks, err := buildKernelPluginPipelineInterfaceMasks(programs)
+	out["masks_error"] = riirKPError(err)
+	if err == nil {
+		out["masks"] = riirKPMasks(masks)
+		out["depth_error"] = riirKPError(validateKernelPluginPipelineInterfaceDepth(masks))
+	}
+	return out
+}
+
+func riirKPXDP(t *testing.T, root string, c riirKPCase) map[string]any {
+	enabled := true
+	cfg := &Config{PluginsEnabledSetting: &enabled, PluginsDataplaneSetting: &enabled}
+	catalog := riirKPCatalog(t, root, c)
+	desired, states := buildKernelXDPPluginDesired(catalog, cfg)
+	rel := riirKPRelative(root)
+	items := []map[string]any{}
+	programs := []loadedKernelXDPPluginProgram{}
+	placeholder := &ebpf.Program{}
+	for _, item := range desired {
+		hooks := []kernelXDPPluginHookPlan{}
+		for _, hook := range item.hooks {
+			hook.ObjectPath = rel(hook.ObjectPath)
+			hooks = append(hooks, hook)
+			program := loadedKernelXDPPluginProgram{plan: hook, prog: placeholder}
+			if hook.TCFallbackRef != "" {
+				program.tcProg = placeholder
+			}
+			if hook.TCEgressRef != "" {
+				program.egressProg = placeholder
+			}
+			programs = append(programs, program)
+		}
+		items = append(items, map[string]any{"plugin": item.plugin.ID, "hooks": hooks, "warnings": riirKPStrings(item.warnings)})
+	}
+	sort.Slice(programs, func(i, j int) bool { return kernelXDPPluginHookLess(programs[i].plan, programs[j].plan) })
+	out := map[string]any{"desired": items, "states": states}
+	out["fingerprint"] = kernelXDPPluginFingerprint(desired, states)
+	out["runtime_hooks"] = kernelXDPPluginCatalogHasRuntimeHooks(catalog, cfg)
+	out["egress_expected"] = kernelXDPPluginTCEgressExpected(desired)
+	candidates := map[string]any{}
+	for ifindex, split := range kernelXDPPluginTCFallbackCandidates(programs) {
+		hooks := []string{}
+		for _, item := range split.tc {
+			hooks = append(hooks, item.plan.PluginID+"/"+item.plan.HookID)
+		}
+		data, _ := json.Marshal(ifindex)
+		candidates[string(data)] = map[string]any{"in_xdp": split.inXDP, "tc": hooks}
+	}
+	out["candidates"] = candidates
+	egress := []map[string]any{}
+	for _, plan := range kernelXDPPluginTCEgressPlans(programs) {
+		hooks := []string{}
+		for _, item := range plan.programs {
+			hooks = append(hooks, item.plan.PluginID+"/"+item.plan.HookID)
+		}
+		egress = append(egress, map[string]any{"ifindex": plan.ifindex, "egress": plan.egress, "hooks": hooks})
+	}
+	out["egress_plans"] = egress
+	attachments := []xdpAttachment{}
+	for _, att := range c.Attachments {
+		attachments = append(attachments, xdpAttachment{ifindex: att.IfIndex, flags: att.Flags})
+	}
+	positions := []kernelXDPPluginTCFallback{}
+	for _, p := range c.Positions {
+		positions = append(positions, kernelXDPPluginTCFallback{key: kernelXDPPluginTCPositionKey(p.IfIndex, p.Position, p.TCX, p.Egress), pluginID: p.PluginID, hookID: p.HookID})
+	}
+	states2 := map[string][]PluginAttachmentState{}
+	for id, list := range kernelXDPPluginAttachmentStates(programs, 1, attachments, positions) {
+		states2[id] = sortedPluginAttachmentStates(list)
+	}
+	out["attachment_states"] = states2
+	exclusions := map[string][]string{}
+	for ifindex, hooks := range kernelXDPPluginTCFallbackExclusions(attachments, positions) {
+		list := []string{}
+		for hook := range hooks {
+			list = append(list, hook)
+		}
+		sort.Strings(list)
+		data, _ := json.Marshal(ifindex)
+		exclusions[string(data)] = list
+	}
+	out["exclusions"] = exclusions
+	out["metadata"] = kernelXDPPluginTCFallbackMetadata(positions)
+	return out
+}
+
+func riirKPNetfilter(t *testing.T, root string, c riirKPCase) map[string]any {
+	catalog := riirKPCatalog(t, root, c)
+	desired, groups, states := buildKernelNetfilterPluginDesired(catalog, nil)
+	rel := riirKPRelative(root)
+	items := []map[string]any{}
+	attachments := []*loadedKernelNetfilterPluginAttachment{}
+	index := 0
+	for _, item := range desired {
+		hooks := []kernelNetfilterPluginHookPlan{}
+		for _, hook := range item.hooks {
+			hook.ObjectPath = rel(hook.ObjectPath)
+			hooks = append(hooks, hook)
+			staging := index%2 == 1
+			offset := 0
+			if staging {
+				offset = pluginNetfilterPipelineHookLimit
+			}
+			attachments = append(attachments, &loadedKernelNetfilterPluginAttachment{plan: hook, kernelPriority: kernelNetfilterPluginPriority(hook.Group.Phase, hook.Order, offset), staging: staging})
+			index++
+		}
+		items = append(items, map[string]any{"plugin": item.plugin.ID, "hooks": hooks})
+	}
+	for i := range groups {
+		for j := range groups[i].Hooks {
+			groups[i].Hooks[j].ObjectPath = rel(groups[i].Hooks[j].ObjectPath)
+		}
+	}
+	out := map[string]any{"desired": items, "groups": groups, "states": states}
+	out["fingerprint"] = kernelNetfilterPluginFingerprint(desired, groups, states)
+	states2 := map[string][]PluginAttachmentState{}
+	for id, list := range kernelNetfilterPluginAttachmentStates(attachments) {
+		states2[id] = sortedPluginAttachmentStates(list)
+	}
+	out["attachment_states"] = states2
+	return out
+}
+
+func riirKPSnapshot(t *testing.T, root string, c riirKPCase) map[string]any {
+	catalog := riirKPCatalog(t, root, c)
+	out := map[string]any{}
+	out["inactive"] = kernelPluginPipelineInactiveSnapshot(catalog, c.States).Plugins
+	out["unavailable"] = kernelPluginPipelineUnavailableSnapshot(catalog, c.Reason).Plugins
+	out["manifest_only"] = kernelPluginPipelineManifestOnlySnapshot(catalog).Plugins
+	out["complete"] = completeKernelPluginSnapshot(catalog, c.States).Plugins
+	out["cloned"] = clonePluginRuntimeSnapshot(pluginRuntimeSnapshot{Plugins: c.States}).Plugins
+	states := map[string]PluginRuntimeState{}
+	for id, state := range c.States {
+		states[id] = state
+	}
+	out["error_all"] = kernelPluginPipelineErrorAll(catalog, c.Reason, states)
+	metrics := []any{}
+	for _, value := range c.Metrics {
+		metrics = append(metrics, pluginAttachmentMetricsFromKernel(value, "drop"), pluginAttachmentMetricsFromKernel(value, " Observe "))
+	}
+	out["metrics"] = metrics
+	keys := []any{}
+	for _, state := range c.States {
+		for _, attachment := range state.Attachments {
+			key, ok := kernelPluginMetricKey(attachment)
+			xdpIndex, xdpOK := kernelXDPPluginMetricIndex(attachment.ChainSlot)
+			keys = append(keys, []any{attachment.HookID, key, ok, xdpIndex, xdpOK})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].([]any)[0].(string) < keys[j].([]any)[0].(string) })
+	out["metric_keys"] = keys
+	out["join"] = []string{joinPluginRuntimeText(" a ", "b", "a", "", "c; d"), joinPluginRuntimeText()}
+	return out
+}
+
+func riirKPKeys(t *testing.T, c riirKPCase) map[string]any {
+	out := map[string]any{}
+	keys := []any{}
+	for _, tcx := range []bool{false, true} {
+		for _, egress := range []bool{false, true} {
+			for position := 0; position < kernelXDPPluginTCFallbackMaxPerInterface+1; position++ {
+				key := kernelXDPPluginTCPositionKey(7, position, tcx, egress)
+				meta := kernelXDPPluginTCFallbackMetadata([]kernelXDPPluginTCFallback{{key: key}})[0]
+				back, ok := kernelXDPPluginTCFallbackKeyFromMetadata(meta)
+				keys = append(keys, []any{key.parent, key.priority, key.handle, ok && back == key, filepath.Base(kernelXDPPluginTCFallbackPinPath(key))})
+			}
+		}
+	}
+	out["tc_positions"] = keys
+	foreign := []bool{}
+	for _, item := range []kernelHotRestartTCAttachment{
+		{LinkIndex: 9, Parent: 0xfffffff2, Priority: kernelReplyFilterPrio, Handle: 1},
+		{LinkIndex: 0, Parent: 0xfffffff2, Priority: 1, Handle: 0xfa00},
+		{LinkIndex: 9, Parent: 0xfffffff1, Priority: 1, Handle: 0xfa00},
+		{LinkIndex: 9, Parent: 0xfffffff3, Priority: 2, Handle: 0xfa00},
+		{LinkIndex: 9, Parent: 0xfffffff3, Priority: 2, Handle: 0xfa01, TCX: true},
+	} {
+		_, ok := kernelXDPPluginTCFallbackKeyFromMetadata(item)
+		foreign = append(foreign, ok)
+	}
+	out["from_metadata"] = foreign
+	plan := kernelXDPPluginHookPlan{PluginID: "fw", HookID: "wan"}
+	out["names"] = []string{kernelXDPPluginTCFallbackName(plan, false), kernelXDPPluginTCFallbackName(plan, true), kernelXDPPluginTCFallbackHookKey("p", "h"), kernelXDPPluginTCFallbackPositionKey("p", "h", 3)}
+	replace := []bool{}
+	for _, release := range c.Releases {
+		replace = append(replace, kernelSupportsXDPPluginReplace(release))
+	}
+	out["replace"] = replace
+	priorities := []int32{}
+	for _, phase := range []string{"early", "raw", "mangle", "dstnat", "filter", "security", "srcnat", "late", "other"} {
+		priorities = append(priorities, kernelNetfilterPluginPriority(phase, 2, 0), kernelNetfilterPluginPriority(phase, 2, pluginNetfilterPipelineHookLimit))
+	}
+	out["netfilter_priorities"] = priorities
+	stages := []any{}
+	for _, stage := range []string{"pre_forward", "post_lookup", "post_apply", "pre_reply", "post_reply", "post_reply_apply", "forward", "reply", "other"} {
+		for _, priority := range []int{10, pluginPipelineCorePriority, 2000} {
+			normalized, supported, err := kernelPluginPipelineNormalizeStage(stage, priority)
+			xdp, xdpErr := normalizeKernelXDPPluginStage(stage, priority)
+			base0, baseErr := kernelPluginPipelineBankStageBase(0, normalized)
+			base1, _ := kernelPluginPipelineBankStageBase(1, normalized)
+			stages = append(stages, []any{stage, priority, normalized, supported, riirKPError(err), xdp, riirKPError(xdpErr), base0, base1, riirKPError(baseErr), kernelPluginPipelineStageRank(stage)})
+		}
+	}
+	out["stages"] = stages
+	contexts := []any{}
+	for _, values := range [][]string{nil, {"TC_PLUGIN_CTX_V6 ", "tc_plugin_ctx_v4"}, {"bogus"}, {"tc_plugin_ctx_v6"}} {
+		for _, stage := range []string{"pre_forward", "post_lookup", "post_reply_apply"} {
+			got, err := effectiveKernelPluginPipelineHookContext(values, stage)
+			contexts = append(contexts, []any{values, stage, riirKPStrings(got), riirKPError(err)})
+		}
+	}
+	out["contexts"] = contexts
+	out["cache_keys"] = []string{
+		kernelPluginPipelineObjectCacheKey("/p/o.o", false), kernelPluginPipelineObjectCacheKey("/p/o.o", true),
+		kernelPluginPipelineObjectCacheKeyWithMetadata("p", "o", "/p/o.o", true, []kernelPluginPacketMetadataBinding{{PluginPacketMetadataBinding: PluginPacketMetadataBinding{Slot: 1, Namespace: "p/x", SchemaVersion: 1, MaxBytes: 8, Access: "read"}, NamespaceSlot: 3}}),
+	}
+	return out
+}
+
+func TestRIIRKernelPluginFixture(t *testing.T) {
+	casesPath := os.Getenv("RIIR_KP_CASES")
+	if casesPath == "" {
+		t.Skip("RIIR_KP_CASES is not set")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirKPCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.Create(os.Getenv("RIIR_KP_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	writer := bufio.NewWriter(out)
+	defer writer.Flush()
+	for _, c := range cases {
+		// A fixed root: the fingerprints hash the object paths.
+		root := filepath.Join(os.TempDir(), "riir-kp-fixture", c.Name)
+		os.RemoveAll(root)
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(filepath.Dir(root)) })
+		for _, name := range c.Files {
+			if err := os.WriteFile(filepath.Join(root, name), []byte("fake "+name), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var result map[string]any
+		switch c.Kind {
+		case "tc":
+			result = riirKPTC(t, root, c)
+		case "xdp":
+			result = riirKPXDP(t, root, c)
+		case "netfilter":
+			result = riirKPNetfilter(t, root, c)
+		case "snapshot":
+			result = riirKPSnapshot(t, root, c)
+		case "keys":
+			result = riirKPKeys(t, c)
+		default:
+			t.Fatalf("case %s: unknown kind %q", c.Name, c.Kind)
+		}
+		line, err := json.Marshal(map[string]any{"name": c.Name, "result": result})
+		if err != nil {
+			t.Fatalf("case %s: %v", c.Name, err)
+		}
+		// Error texts may carry the case's temporary plugin root.
+		text := string(line)
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			text = strings.ReplaceAll(text, real, "ROOT")
+		}
+		text = strings.ReplaceAll(text, root, "ROOT")
+		writer.WriteString(text + "\n")
+	}
+}

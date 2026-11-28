@@ -162,8 +162,8 @@ pub fn settle_kernel_tc_flow_cache(m: Option<&Map>) {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    /// RIIR-NEEDS(3c-9): kernel_plugin_pipeline_linux.go `kernelPluginPipelineUpdateGrace`.
-    pub const KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
+    /// kernel_plugin_pipeline_linux.go `kernelPluginPipelineUpdateGrace` (group 3c-9).
+    pub use crate::kernel_plugin_pipeline_linux::KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE;
 }
 
 /// The program-test helpers of kernel_tc_flow_cache_prog_linux_test.go,

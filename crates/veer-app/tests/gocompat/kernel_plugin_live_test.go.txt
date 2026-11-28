@@ -1,0 +1,743 @@
+//go:build linux
+
+// The plugin dataplane in the kernel, Go and Rust side by side: the XDP
+// plugin dispatcher (the bundled firewall object in driver mode and on its
+// TC fallback and TC egress positions, a test object whose TC fallback
+// drops marked frames), the TC plugin pipeline bootstrapped on an explicit
+// interface without rules, and netfilter links in the host and in a named
+// namespace; then the hot-restart handoff of the XDP dispatcher and its TC
+// positions between the two daemons.
+//
+// Copy to internal/app/zz_riir_kernel_plugin_live_test.go in a scratch
+// checkout of riir-go-baseline (with internal/app/ebpf/*.o copied in),
+// cross-build with
+//   GOTOOLCHAIN=go1.26.11 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run both binaries with tests/fixtures/kernel_plugin_live/run.sh,
+// which makes the topology, compiles the test objects, runs the phases
+// inside the test-box wrapper and compares the outputs. The Rust half is
+// kernel_plugin_xdp_linux::live_tests::root_kernel_plugin_live.
+//
+// Phases (RIIR_LIVE_PHASE): "state" attaches everything, pauses for the
+// script's bpftool dumps (RIIR_LIVE_PAUSE), sends traffic, takes the TC
+// pipeline through a scoped hot update, a failed update, an object upgrade
+// and the plugin's removal, updates the XDP catalog and closes; "pin"
+// attaches the XDP plugins and closes with the hot-restart marker set,
+// leaving the dispatcher and the TC positions to a successor; "adopt"
+// takes them over and closes; "crash" attaches the XDP plugins and waits
+// for the script's SIGKILL; "recover" replaces the orphaned dispatcher.
+// Each phase writes one JSON report (RIIR_LIVE_OUT) whose fields both
+// sides fill alike.
+
+package app
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+type riirLiveReport struct {
+	Phase    string                     `json:"phase"`
+	Steps    []riirLiveStep             `json:"steps"`
+	Traffic  map[string]any             `json:"traffic,omitempty"`
+	Handoff  map[string]any             `json:"handoff,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+type riirLiveStep struct {
+	Name      string            `json:"name"`
+	Snapshots map[string]any    `json:"snapshots"`
+	Maps      map[string]any    `json:"maps"`
+	Attach    map[string]any    `json:"attach"`
+	Pins      []string          `json:"pins"`
+	Extra     map[string]string `json:"extra,omitempty"`
+}
+
+func riirLiveEnv(t *testing.T, name string) string {
+	value := os.Getenv(name)
+	if value == "" {
+		t.Fatalf("%s is not set", name)
+	}
+	return value
+}
+
+func riirLiveConfig() *Config {
+	enabled := true
+	return &Config{PluginsEnabledSetting: &enabled, PluginsDataplaneSetting: &enabled}
+}
+
+func riirLiveObject(t *testing.T, root, source, name string) (string, string) {
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return name, hex.EncodeToString(sum[:])
+}
+
+// riirLiveXDPPlugins: the firewall on rva (native XDP) and rvb (MTU 9000:
+// its tc_fallback, plus tc_egress on both), and the fallback test object on
+// rvd, whose tc program drops frames marked 0xdd.
+func riirLiveXDPPlugins(t *testing.T, root string, firewallInterfaces []string) []LoadedPlugin {
+	fwDir := filepath.Join(root, "firewall")
+	fbDir := filepath.Join(root, "fallback")
+	for _, dir := range []string{fwDir, fbDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fwPath, fwSum := riirLiveObject(t, fwDir, riirLiveEnv(t, "RIIR_LIVE_FIREWALL"), "firewall.o")
+	fbPath, fbSum := riirLiveObject(t, fbDir, riirLiveEnv(t, "RIIR_LIVE_FB_OBJECT"), "xdp_fallback.o")
+	firewall := LoadedPlugin{
+		PluginManifest: PluginManifest{ID: "firewall", Name: "Firewall", Version: "1.0.0", Kind: "pipeline", Stability: pluginStabilityStable},
+		Objects: []PluginObject{{
+			ID: "firewall", Path: fwPath, ResolvedSHA256: fwSum, Status: pluginObjectStatusVerified,
+			Programs: []PluginObjectProgram{
+				{ID: "filter", Section: "xdp/veer/firewall", Type: kernelEngineXDP},
+				{ID: "filter_tc", Section: "tc/veer/firewall", Type: kernelEngineTC},
+				{ID: "track", Section: "tc/veer/firewall_egress", Type: kernelEngineTC},
+			},
+			StateMaps: []PluginObjectStateMap{{Name: "fw_stats", Policy: pluginObjectMapPreserve, SchemaVersion: 1}},
+		}},
+		Hooks: []PluginHook{{
+			ID: "wan-filter", Engine: kernelEngineXDP, Attach: "ingress", Stage: "pre_forward", Priority: 10,
+			Program: "firewall:filter", TCFallback: "firewall:filter_tc", TCEgress: "firewall:track", Mode: "drop",
+			Interfaces: firewallInterfaces,
+		}},
+		Status:  pluginStatusActive,
+		rootDir: fwDir,
+	}
+	fallback := LoadedPlugin{
+		PluginManifest: PluginManifest{ID: "xdp_fb", Name: "XDP Fallback", Version: "1.0.0", Kind: "pipeline", Stability: pluginStabilityLab},
+		Objects: []PluginObject{{
+			ID: "fb", Path: fbPath, ResolvedSHA256: fbSum, Status: pluginObjectStatusVerified,
+			Programs: []PluginObjectProgram{
+				{ID: "xdp_fw", Section: "xdp/fw", Type: kernelEngineXDP},
+				{ID: "xdp_plain", Section: "xdp/plain", Type: kernelEngineXDP},
+				{ID: "tc_fw", Section: "tc/fw", Type: kernelEngineTC},
+			},
+			StateMaps: []PluginObjectStateMap{{Name: "counters", Policy: pluginObjectMapPreserve, SchemaVersion: 1}},
+		}},
+		Hooks: []PluginHook{{
+			ID: "fw", Engine: kernelEngineXDP, Attach: "ingress", Stage: "pre_forward", Priority: 10,
+			Program: "fb:xdp_fw", TCFallback: "fb:tc_fw", Mode: "drop", Interfaces: []string{"rvd"},
+		}},
+		Status:  pluginStatusActive,
+		rootDir: fbDir,
+	}
+	return []LoadedPlugin{firewall, fallback}
+}
+
+func riirLiveTCPlugin(t *testing.T, root string) LoadedPlugin {
+	dir := filepath.Join(root, "tcchain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path, sum := riirLiveObject(t, dir, riirLiveEnv(t, "RIIR_LIVE_TC_OBJECT"), "tc_chain.o")
+	return LoadedPlugin{
+		PluginManifest: PluginManifest{ID: "tc_chain", Name: "TC Chain", Version: "1.0.0", Kind: "pipeline", Stability: pluginStabilityLab},
+		Objects: []PluginObject{{
+			ID: "chain", Path: path, ResolvedSHA256: sum, Status: pluginObjectStatusVerified,
+			Programs:  []PluginObjectProgram{{ID: "tc_first", Section: "tc/first", Type: kernelEngineTC}},
+			StateMaps: []PluginObjectStateMap{{Name: "tc_counters", Policy: pluginObjectMapPreserve, SchemaVersion: 1}},
+		}},
+		Hooks: []PluginHook{{
+			ID: "first", Engine: kernelEngineTC, Attach: "ingress", Stage: "pre_forward", Priority: 20,
+			Program: "chain:tc_first", Mode: "observe", Interfaces: []string{"rvc"},
+		}},
+		Status:  pluginStatusActive,
+		rootDir: dir,
+	}
+}
+
+// riirLiveTCPluginV2: the upgrade of the TC chain (it counts by two) that
+// keeps the preserved counter map.
+func riirLiveTCPluginV2(t *testing.T, root string) LoadedPlugin {
+	plugin := riirLiveTCPlugin(t, root)
+	path, sum := riirLiveObject(t, plugin.rootDir, riirLiveEnv(t, "RIIR_LIVE_TC_OBJECT_V2"), "tc_chain_v2.o")
+	plugin.Version = "1.1.0"
+	plugin.Objects[0].Path = path
+	plugin.Objects[0].ResolvedSHA256 = sum
+	return plugin
+}
+
+// riirLiveTCFrames: the chain's counter, one frame through rvc, the counter.
+func riirLiveTCFrames(t *testing.T, tc *linuxKernelRuleRuntime) []any {
+	counter := func() uint64 {
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		if m := riirLiveRefMap(tc.pluginPipelineLoaded, "tc_chain", "tc_counters"); m != nil {
+			return riirLiveCounter(m, 0)
+		}
+		return 0
+	}
+	before := counter()
+	passed := riirLiveFrame(t, "rvcp", "rvc", 1)
+	time.Sleep(50 * time.Millisecond)
+	return []any{before, passed, counter()}
+}
+
+func riirLiveNetfilterPlugin(t *testing.T, root string) LoadedPlugin {
+	dir := filepath.Join(root, "nfchain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path, sum := riirLiveObject(t, dir, riirLiveEnv(t, "RIIR_LIVE_NF_OBJECT"), "netfilter_chain.o")
+	return LoadedPlugin{
+		PluginManifest: PluginManifest{ID: "nf_chain", Name: "Netfilter Chain", Version: "1.0.0", Kind: "pipeline", Stability: pluginStabilityLab},
+		Objects: []PluginObject{{
+			ID: "chain", Path: path, ResolvedSHA256: sum, Status: pluginObjectStatusVerified,
+			Programs: []PluginObjectProgram{
+				{ID: "nf_observe", Section: "netfilter/observe", Type: pluginEngineNetfilter},
+				{ID: "nf_count", Section: "netfilter/count", Type: pluginEngineNetfilter},
+			},
+			StateMaps: []PluginObjectStateMap{{Name: "visit_count", Policy: pluginObjectMapPreserve, SchemaVersion: 1}},
+		}},
+		Hooks: []PluginHook{
+			{ID: "host-out", Engine: pluginEngineNetfilter, Attach: "none", Family: "inet", NetfilterHook: "output", Phase: "filter", Namespace: "host", Program: "chain:nf_count", Mode: "observe"},
+			{ID: "ns-in", Engine: pluginEngineNetfilter, Attach: "none", Family: "ipv4", NetfilterHook: "input", Phase: "mangle", Namespace: "rvns", Program: "chain:nf_observe", Mode: "observe", Priority: 5},
+		},
+		Status:  pluginStatusActive,
+		rootDir: dir,
+	}
+}
+
+func riirLiveCatalog(plugins ...LoadedPlugin) PluginCatalog {
+	return PluginCatalog{Plugins: append([]LoadedPlugin{builtinVeerPlugin()}, plugins...)}
+}
+
+// riirLiveSnapshot: the snapshot's plugin states as the API encodes them.
+func riirLiveSnapshot(snapshot pluginRuntimeSnapshot) any {
+	data, _ := json.Marshal(snapshot.Plugins)
+	return string(data)
+}
+
+// riirLiveArrayHex: every key of an array map as hex (per-CPU values
+// summed per 8-byte word are not needed here).
+func riirLiveArrayHex(m *ebpf.Map, keys int) []string {
+	out := make([]string, 0, keys)
+	for key := 0; key < keys; key++ {
+		value := make([]byte, m.ValueSize())
+		if err := m.Lookup(uint32(key), value); err != nil {
+			out = append(out, "error: "+err.Error())
+			continue
+		}
+		out = append(out, hex.EncodeToString(value))
+	}
+	return out
+}
+
+func riirLiveProgArraySlots(m *ebpf.Map) []int {
+	out := []int{}
+	for slot := 0; slot < int(m.MaxEntries()); slot++ {
+		var id uint32
+		if err := m.Lookup(uint32(slot), &id); err == nil && id != 0 {
+			out = append(out, slot)
+		}
+	}
+	return out
+}
+
+func riirLivePins() []string {
+	root := os.Getenv(veerBPFStateDirEnv)
+	out := []string{}
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			rel, _ := filepath.Rel(root, path)
+			out = append(out, rel)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// riirLiveAttach: per test interface the XDP mode and program name, the
+// cls_bpf filters (parent, priority, handle, name) and the number of tcx
+// programs at ingress and egress.
+func riirLiveAttach() map[string]any {
+	out := map[string]any{}
+	for _, name := range []string{"rva", "rvb", "rvc", "rvd"} {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			out[name] = "missing"
+			continue
+		}
+		entry := map[string]any{}
+		if xdp := l.Attrs().Xdp; xdp != nil && xdp.Attached {
+			entry["xdp_mode"] = int(xdp.AttachMode)
+			if prog, err := ebpf.NewProgramFromID(ebpf.ProgramID(xdp.ProgId)); err == nil {
+				info, _ := prog.Info()
+				entry["xdp_prog"] = info.Name
+				_ = prog.Close()
+			}
+		}
+		filters := []string{}
+		for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
+			list, _ := netlink.FilterList(l, parent)
+			for _, filter := range list {
+				attrs := filter.Attrs()
+				bpf, _ := filter.(*netlink.BpfFilter)
+				name := ""
+				if bpf != nil {
+					name = bpf.Name
+				}
+				filters = append(filters, fmt.Sprintf("%x/%d/%x/%s", parent, attrs.Priority, attrs.Handle, name))
+			}
+		}
+		sort.Strings(filters)
+		entry["filters"] = filters
+		for attach, label := range map[ebpf.AttachType]string{ebpf.AttachTCXIngress: "tcx_ingress", ebpf.AttachTCXEgress: "tcx_egress"} {
+			if result, err := link.QueryPrograms(link.QueryOptions{Target: l.Attrs().Index, Attach: attach}); err == nil {
+				names := []string{}
+				for _, prog := range result.Programs {
+					if p, err := ebpf.NewProgramFromID(prog.ID); err == nil {
+						info, _ := p.Info()
+						names = append(names, info.Name)
+						_ = p.Close()
+					}
+				}
+				entry[label] = names
+			}
+		}
+		out[name] = entry
+	}
+	return out
+}
+
+func riirLiveXDPMaps(rt *kernelXDPPluginPipelineRuntime) map[string]any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := map[string]any{}
+	if rt.dispatcher == nil {
+		return out
+	}
+	pieces, err := kernelXDPPluginCollectionPieces(rt.dispatcher)
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	out["config"] = riirLiveArrayHex(pieces.config, kernelXDPPluginConfigEntries)
+	out["interfaces"] = riirLiveHashHexIfnames(pieces.interfaces)
+	out["hooks"] = riirLiveProgArraySlots(pieces.hooks)
+	out["chain"] = riirLiveProgArraySlots(pieces.progChain)
+	positions := []string{}
+	for _, position := range rt.tcFallbacks {
+		l, _ := netlink.LinkByIndex(position.key.linkIndex)
+		name := ""
+		if l != nil {
+			name = l.Attrs().Name
+		}
+		positions = append(positions, fmt.Sprintf("%s/%x/%d/%x/%t/%s/%s/%s", name, position.key.parent, position.key.priority, position.key.handle, position.key.tcx, position.name, position.pluginID, position.hookID))
+	}
+	sort.Strings(positions)
+	out["tc_positions"] = positions
+	attachments := []string{}
+	for _, att := range rt.attachments {
+		l, _ := netlink.LinkByIndex(att.ifindex)
+		name := ""
+		if l != nil {
+			name = l.Attrs().Name
+		}
+		attachments = append(attachments, fmt.Sprintf("%s/%d", name, att.flags))
+	}
+	sort.Strings(attachments)
+	out["attachments"] = attachments
+	out["active_bank"] = rt.activeBank
+	return out
+}
+
+// riirLiveHashHexIfnames: the xdp_plugin_interfaces entries with the ifindex
+// replaced by the interface name (ifindexes are the same for both daemons
+// on one topology, names are easier to read).
+func riirLiveHashHexIfnames(m *ebpf.Map) []string {
+	out := []string{}
+	var key kernelXDPPluginInterfaceKey
+	var value kernelXDPPluginInterfaceValue
+	iterator := m.Iterate()
+	for iterator.Next(&key, &value) {
+		name := fmt.Sprint(key.IfIndex)
+		if l, err := netlink.LinkByIndex(int(key.IfIndex)); err == nil {
+			name = l.Attrs().Name
+		}
+		out = append(out, fmt.Sprintf("%s/bank%d=%x", name, key.Bank, value.Mask))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func riirLiveTCMaps(rt *linuxKernelRuleRuntime) map[string]any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := map[string]any{}
+	if rt.coll == nil {
+		return out
+	}
+	pieces, err := lookupKernelCollectionPieces(rt.coll)
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	out["config"] = riirLiveArrayHex(pieces.pluginConfigV4, kernelTCPluginConfigEntries)
+	entries := []string{}
+	var key kernelTCPluginInterfaceKeyV4
+	var value kernelTCPluginInterfaceValueV4
+	iterator := pieces.pluginInterfacesV4.Iterate()
+	for iterator.Next(&key, &value) {
+		name := fmt.Sprint(key.IfIndex)
+		if l, err := netlink.LinkByIndex(int(key.IfIndex)); err == nil {
+			name = l.Attrs().Name
+		}
+		entries = append(entries, fmt.Sprintf("%s/bank%d/attach%d=%d,%d,%d,%d,%d,%d", name, key.Bank, key.Attach, value.PreForwardMask, value.PostLookupMask, value.PreReplyMask, value.PostReplyMask, value.PostApplyMask, value.ReplyApplyMask))
+	}
+	sort.Strings(entries)
+	out["interfaces"] = entries
+	out["hooks"] = riirLiveProgArraySlots(pieces.pluginHooksV4)
+	out["chain"] = riirLiveProgArraySlots(pieces.progChainV4)
+	out["attachment_mode"] = string(rt.attachmentMode)
+	out["attachments"] = len(rt.attachments)
+	return out
+}
+
+func riirLiveNetfilterLinks(rt *kernelNetfilterPluginPipelineRuntime) []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := []string{}
+	for _, attached := range rt.attachments {
+		info, err := attached.link.Info()
+		if err != nil {
+			out = append(out, "error: "+err.Error())
+			continue
+		}
+		nf := info.Netfilter()
+		out = append(out, fmt.Sprintf("%s/%s/%s/%d/%d/%d/staging=%t", attached.plan.Group.Namespace, attached.plan.PluginID, attached.plan.HookID, nf.ProtocolFamily, nf.Hook, nf.Priority, attached.staging))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func riirLiveMetadata() map[string]string {
+	out := map[string]string{}
+	for label, path := range map[string]string{
+		"runtime":     kernelRuntimeMetadataPath(kernelXDPPluginRuntimeEngine),
+		"hot_restart": kernelHotRestartMetadataPath(kernelXDPPluginRuntimeEngine),
+	} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var meta kernelHotRestartMetadata
+		if err := json.Unmarshal(data, &meta); err != nil {
+			continue
+		}
+		meta.OwnerPID, meta.OwnerStartTicks = 0, 0
+		for i := range meta.XDPAttachments {
+			meta.XDPAttachments[i].ProgramID = 0
+		}
+		normalized, _ := json.Marshal(meta)
+		out[label] = string(normalized)
+	}
+	return out
+}
+
+func riirLivePause(t *testing.T, step string) {
+	dir := os.Getenv("RIIR_LIVE_PAUSE")
+	if dir == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready-"+step), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go-"+step)); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no go-%s from the script", step)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func riirLiveFrame(t *testing.T, sendIf, recvIf string, marker byte) bool {
+	send, err := netlink.LinkByName(sendIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv, err := netlink.LinkByName(recvIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := kernelXDPPluginTestFrame(recv.Attrs().HardwareAddr, send.Attrs().HardwareAddr, marker)
+	return sendAndReceiveKernelXDPPluginTestFrame(send.Attrs().Index, recv.Attrs().Index, frame) == nil
+}
+
+func riirLiveCounter(m *ebpf.Map, key uint32) uint64 {
+	var value uint64
+	if err := m.Lookup(key, &value); err != nil {
+		return 0
+	}
+	return value
+}
+
+func riirLiveRefMap(refs []loadedPluginObjectRef, pluginID, name string) *ebpf.Map {
+	for _, ref := range refs {
+		if ref.PluginID == pluginID && ref.coll != nil && ref.coll.Maps[name] != nil {
+			return ref.coll.Maps[name]
+		}
+	}
+	return nil
+}
+
+func riirLiveWrite(t *testing.T, report riirLiveReport) {
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(riirLiveEnv(t, "RIIR_LIVE_OUT"), append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func riirLiveStepOf(name string, xdp *kernelXDPPluginPipelineRuntime, tc *linuxKernelRuleRuntime, nf *kernelNetfilterPluginPipelineRuntime) riirLiveStep {
+	step := riirLiveStep{Name: name, Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()}
+	if xdp != nil {
+		step.Snapshots["xdp"] = riirLiveSnapshot(xdp.Snapshot())
+		step.Maps["xdp"] = riirLiveXDPMaps(xdp)
+	}
+	if tc != nil {
+		step.Snapshots["tc"] = riirLiveSnapshot(tc.PluginSnapshot())
+		step.Maps["tc"] = riirLiveTCMaps(tc)
+	}
+	if nf != nil {
+		step.Snapshots["netfilter"] = riirLiveSnapshot(nf.Snapshot())
+		step.Maps["netfilter"] = riirLiveNetfilterLinks(nf)
+	}
+	return step
+}
+
+func TestRIIRKernelPluginLive(t *testing.T) {
+	phase := os.Getenv("RIIR_LIVE_PHASE")
+	if phase == "" {
+		t.Skip("RIIR_LIVE_PHASE is not set")
+	}
+	root := t.TempDir()
+	report := riirLiveReport{Phase: phase}
+	cfg := riirLiveConfig()
+	switch phase {
+	case "state":
+		xdp := newKernelXDPPluginPipelineRuntime(cfg)
+		tc := newTCKernelRuleRuntime(cfg)
+		nf := newKernelNetfilterPluginPipelineRuntime(cfg)
+		xdpPlugins := riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})
+		xdp.Reconcile(riirLiveCatalog(xdpPlugins...))
+		tc.ReconcilePlugins(riirLiveCatalog(riirLiveTCPlugin(t, root)))
+		nf.Reconcile(riirLiveCatalog(riirLiveNetfilterPlugin(t, root)))
+		report.Steps = append(report.Steps, riirLiveStepOf("attached", xdp, tc, nf))
+		report.Metadata = riirLiveMetadata()
+		riirLivePause(t, "attached")
+
+		traffic := map[string]any{}
+		traffic["rva"] = []bool{riirLiveFrame(t, "rvap", "rva", 1), riirLiveFrame(t, "rvap", "rva", 2), riirLiveFrame(t, "rvap", "rva", 3)}
+		traffic["rvb"] = []bool{riirLiveFrame(t, "rvbp", "rvb", 1), riirLiveFrame(t, "rvbp", "rvb", 2)}
+		traffic["rvd"] = []bool{riirLiveFrame(t, "rvdp", "rvd", 1), riirLiveFrame(t, "rvdp", "rvd", 0xdd), riirLiveFrame(t, "rvdp", "rvd", 2)}
+		traffic["rvc"] = []bool{riirLiveFrame(t, "rvcp", "rvc", 1), riirLiveFrame(t, "rvcp", "rvc", 2)}
+		_ = exec.Command("ping", "-c", "2", "-W", "1", "127.0.0.1").Run()
+		time.Sleep(200 * time.Millisecond)
+		xdp.mu.Lock()
+		fb := riirLiveRefMap(xdp.loaded, "xdp_fb", "counters")
+		xdp.mu.Unlock()
+		if fb != nil {
+			traffic["fb_counters"] = []uint64{riirLiveCounter(fb, 0), riirLiveCounter(fb, 1), riirLiveCounter(fb, 2)}
+		}
+		tc.mu.Lock()
+		tcCounters := riirLiveRefMap(tc.pluginPipelineLoaded, "tc_chain", "tc_counters")
+		tc.mu.Unlock()
+		if tcCounters != nil {
+			traffic["tc_counters"] = []uint64{riirLiveCounter(tcCounters, 0)}
+		}
+		nf.mu.Lock()
+		visits := riirLiveRefMap(nf.loaded, "nf_chain", "visit_count")
+		nf.mu.Unlock()
+		if visits != nil {
+			traffic["nf_visits_nonzero"] = riirLiveCounter(visits, 0) > 0
+		}
+		report.Traffic = traffic
+		report.Steps = append(report.Steps, riirLiveStepOf("traffic", xdp, tc, nf))
+
+		// The TC pipeline: a hot update that scopes the hook to two
+		// interfaces (a bank switch), an update whose object fails its
+		// digest (the previous chain stays), an object upgrade that keeps
+		// the preserved counter map, and the plugin removed.
+		tcTraffic := map[string]any{}
+		scoped := riirLiveTCPlugin(t, root)
+		scoped.Hooks[0].Interfaces = []string{"rva", "rvc"}
+		tc.ReconcilePlugins(riirLiveCatalog(scoped))
+		report.Steps = append(report.Steps, riirLiveStepOf("tc_scoped", nil, tc, nil))
+		broken := riirLiveTCPlugin(t, root)
+		broken.Objects[0].ResolvedSHA256 = strings.Repeat("0", 64)
+		tc.ReconcilePlugins(riirLiveCatalog(broken))
+		report.Steps = append(report.Steps, riirLiveStepOf("tc_broken", nil, tc, nil))
+		tcTraffic["after_broken"] = riirLiveTCFrames(t, tc)
+		tc.ReconcilePlugins(riirLiveCatalog(riirLiveTCPluginV2(t, root)))
+		report.Steps = append(report.Steps, riirLiveStepOf("tc_upgraded", nil, tc, nil))
+		tcTraffic["after_upgrade"] = riirLiveTCFrames(t, tc)
+		tc.ReconcilePlugins(riirLiveCatalog())
+		report.Steps = append(report.Steps, riirLiveStepOf("tc_removed", nil, tc, nil))
+		traffic["tc"] = tcTraffic
+
+		// Update: the firewall leaves rvb, its tc fallback and egress go.
+		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva"})...))
+		report.Steps = append(report.Steps, riirLiveStepOf("updated", xdp, nil, nil))
+		riirLivePause(t, "updated")
+
+		closeErrs := map[string]string{}
+		if err := xdp.Close(); err != nil {
+			closeErrs["xdp"] = err.Error()
+		}
+		if err := tc.Close(); err != nil {
+			closeErrs["tc"] = err.Error()
+		}
+		if err := nf.Close(); err != nil {
+			closeErrs["netfilter"] = err.Error()
+		}
+		closed := riirLiveStep{Name: "closed", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins(), Extra: closeErrs}
+		report.Steps = append(report.Steps, closed)
+		riirLivePause(t, "closed")
+	case "pin":
+		xdp := newKernelXDPPluginPipelineRuntime(cfg)
+		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})...))
+		report.Steps = append(report.Steps, riirLiveStepOf("attached", xdp, nil, nil))
+		handoff := map[string]any{}
+		xdp.mu.Lock()
+		handoff["program_id"] = xdp.programID
+		links := map[string]any{}
+		for _, position := range xdp.tcFallbacks {
+			l, _ := netlink.LinkByIndex(position.key.linkIndex)
+			linkID := uint32(0)
+			if position.slot != nil {
+				linkID = uint32(position.slot.linkID)
+			}
+			links[fmt.Sprintf("%s/%x/%d", l.Attrs().Name, position.key.parent, position.key.priority)] = linkID
+		}
+		handoff["tc_links"] = links
+		xdp.mu.Unlock()
+		if err := xdp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		xdp.mu.Lock()
+		handoff["handed_off"] = xdp.handedOff
+		xdp.mu.Unlock()
+		report.Handoff = handoff
+		report.Metadata = riirLiveMetadata()
+		report.Steps = append(report.Steps, riirLiveStep{Name: "pinned", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+	case "adopt":
+		predecessor := map[string]any{}
+		if data, err := os.ReadFile(riirLiveEnv(t, "RIIR_LIVE_PREDECESSOR")); err == nil {
+			var previous riirLiveReport
+			if err := json.Unmarshal(data, &previous); err == nil {
+				predecessor = previous.Handoff
+			}
+		}
+		report.Steps = append(report.Steps, riirLiveStep{Name: "inherited", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+		xdp := newKernelXDPPluginPipelineRuntime(cfg)
+		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})...))
+		report.Steps = append(report.Steps, riirLiveStepOf("adopted", xdp, nil, nil))
+		handoff := map[string]any{}
+		xdp.mu.Lock()
+		predecessorID, _ := predecessor["program_id"].(float64)
+		handoff["new_dispatcher"] = xdp.programID != 0 && xdp.programID != uint32(predecessorID)
+		previousLinks, _ := predecessor["tc_links"].(map[string]any)
+		kept := map[string]bool{}
+		for _, position := range xdp.tcFallbacks {
+			l, _ := netlink.LinkByIndex(position.key.linkIndex)
+			key := fmt.Sprintf("%s/%x/%d", l.Attrs().Name, position.key.parent, position.key.priority)
+			linkID := uint32(0)
+			if position.slot != nil {
+				linkID = uint32(position.slot.linkID)
+			}
+			previousID, _ := previousLinks[key].(float64)
+			kept[key] = linkID != 0 && linkID == uint32(previousID)
+		}
+		handoff["tc_links_kept"] = kept
+		handoff["handoff_cleared"] = xdp.handoff == nil
+		xdp.mu.Unlock()
+		handoff["frames"] = []bool{riirLiveFrame(t, "rvap", "rva", 1), riirLiveFrame(t, "rvbp", "rvb", 1), riirLiveFrame(t, "rvdp", "rvd", 1), riirLiveFrame(t, "rvdp", "rvd", 0xdd)}
+		report.Handoff = handoff
+		report.Metadata = riirLiveMetadata()
+		if err := xdp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		report.Steps = append(report.Steps, riirLiveStep{Name: "closed", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+	case "crash":
+		// TestKernelXDPPluginPipelineRecoversOrphanAfterSIGKILL's helper:
+		// attach, report, and wait for the script's SIGKILL.
+		xdp := newKernelXDPPluginPipelineRuntime(cfg)
+		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})...))
+		report.Steps = append(report.Steps, riirLiveStepOf("attached", xdp, nil, nil))
+		xdp.mu.Lock()
+		report.Handoff = map[string]any{"program_id": xdp.programID}
+		xdp.mu.Unlock()
+		report.Metadata = riirLiveMetadata()
+		riirLiveWrite(t, report)
+		if err := os.WriteFile(filepath.Join(riirLiveEnv(t, "RIIR_LIVE_PAUSE"), "pid"), []byte(fmt.Sprint(os.Getpid())), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		riirLivePause(t, "crashed")
+		t.Fatal("the crash phase was not killed")
+	case "recover":
+		predecessor := map[string]any{}
+		if data, err := os.ReadFile(riirLiveEnv(t, "RIIR_LIVE_PREDECESSOR")); err == nil {
+			var previous riirLiveReport
+			if err := json.Unmarshal(data, &previous); err == nil {
+				predecessor = previous.Handoff
+			}
+		}
+		report.Steps = append(report.Steps, riirLiveStep{Name: "orphaned", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+		xdp := newKernelXDPPluginPipelineRuntime(cfg)
+		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})...))
+		report.Steps = append(report.Steps, riirLiveStepOf("recovered", xdp, nil, nil))
+		handoff := map[string]any{}
+		xdp.mu.Lock()
+		predecessorID, _ := predecessor["program_id"].(float64)
+		handoff["new_dispatcher"] = xdp.programID != 0 && xdp.programID != uint32(predecessorID)
+		attached := map[string]bool{}
+		for _, name := range []string{"rva", "rvb"} {
+			l, err := netlink.LinkByName(name)
+			attached[name] = err == nil && l.Attrs().Xdp != nil && l.Attrs().Xdp.Attached && l.Attrs().Xdp.ProgId == xdp.programID
+		}
+		handoff["dispatcher_attached"] = attached
+		xdp.mu.Unlock()
+		handoff["frames"] = []bool{riirLiveFrame(t, "rvap", "rva", 1), riirLiveFrame(t, "rvbp", "rvb", 1), riirLiveFrame(t, "rvdp", "rvd", 1), riirLiveFrame(t, "rvdp", "rvd", 0xdd)}
+		report.Handoff = handoff
+		report.Metadata = riirLiveMetadata()
+		if err := xdp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		report.Steps = append(report.Steps, riirLiveStep{Name: "closed", Snapshots: map[string]any{}, Maps: map[string]any{}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+	riirLiveWrite(t, report)
+	_ = bytes.MinRead
+	_ = strings.TrimSpace
+	_ = unix.ETH_P_ALL
+}

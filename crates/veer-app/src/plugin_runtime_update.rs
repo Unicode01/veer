@@ -440,9 +440,9 @@ pub mod pending {
     }
 
     /// Go's `pm.kernelRuntime.(pluginRuntimeDataApplier)` and
-    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)` (RIIR-NEEDS(3c-9,
-    /// 3c-10)): none of the kernel or plugin dataplane runtimes applies
-    /// resource data yet.
+    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)`: no kernel runtime
+    /// applies resource data (none implements the interface in Go either,
+    /// checked by 3c-9); the plugin dataplane runtime is RIIR-NEEDS(3c-10).
     pub fn kernel_and_dataplane_appliers(_pm: &ProcessManager) -> Vec<Arc<dyn PluginRuntimeDataApplier>> {
         Vec::new()
     }

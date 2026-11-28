@@ -756,6 +756,29 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
     fn as_attachment_heal(&self) -> Option<&dyn KernelAttachmentHealRuntime> {
         Some(self)
     }
+
+    fn as_plugin_pipeline(&self) -> Option<&dyn PluginPipelineRuntime> {
+        Some(self)
+    }
+
+    fn as_core_engine_pin_reporter(&self) -> Option<&dyn crate::kernel_runtime::KernelCoreEnginePinReporter> {
+        Some(self)
+    }
+}
+
+impl PluginPipelineRuntime for OrderedKernelRuleRuntime {
+    fn reconcile_plugins(&self, catalog: &PluginCatalog) -> PluginRuntimeSnapshot {
+        OrderedKernelRuleRuntime::reconcile_plugins(self, catalog)
+    }
+    fn plugin_snapshot(&self) -> PluginRuntimeSnapshot {
+        OrderedKernelRuleRuntime::plugin_snapshot(self)
+    }
+}
+
+impl crate::kernel_runtime::KernelCoreEnginePinReporter for OrderedKernelRuleRuntime {
+    fn core_engine_pinned_to_tc(&self) -> bool {
+        OrderedKernelRuleRuntime::core_engine_pinned_to_tc(self)
+    }
 }
 
 impl KernelReconcileProgressRuntime for OrderedKernelRuleRuntime {
@@ -895,50 +918,12 @@ pub mod pending {
 
     use crate::kernel_runtime::KernelRuleRuntime;
     use crate::kernel_runtime_linux::PluginRuntimeSnapshot;
-    use crate::model::{Config, PluginCatalog};
+    use crate::model::PluginCatalog;
 
-    // ======== 3c-9: kernel_plugin_xdp_linux.go ========
+    // ======== 3c-9: kernel_plugin_xdp_linux.go, kernel_plugin_pipeline_linux.go (ported; re-exported for the code above) ========
 
-    /// RIIR-NEEDS(3c-9): kernel_plugin_xdp_linux.go
-    /// `kernelXDPPluginPipelineRuntime` (its config; the rest is 3c-9's).
-    #[derive(Debug, Default)]
-    pub struct KernelXDPPluginPipelineRuntime {
-        pub cfg: Option<Arc<Config>>,
-    }
-
-    /// RIIR-NEEDS(3c-9): `newKernelXDPPluginPipelineRuntime` (faithful).
-    pub fn new_kernel_xdp_plugin_pipeline_runtime(cfg: Option<Arc<Config>>) -> KernelXDPPluginPipelineRuntime {
-        KernelXDPPluginPipelineRuntime { cfg }
-    }
-
-    impl KernelXDPPluginPipelineRuntime {
-        /// RIIR-NEEDS(3c-9): `Reconcile`.
-        pub fn reconcile(&self, catalog: &PluginCatalog) -> PluginRuntimeSnapshot {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::reconcile")
-        }
-        /// RIIR-NEEDS(3c-9): `Snapshot`.
-        pub fn snapshot(&self) -> PluginRuntimeSnapshot {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::snapshot")
-        }
-        /// RIIR-NEEDS(3c-9): `Maintain`.
-        pub fn maintain(&self) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::maintain")
-        }
-        /// RIIR-NEEDS(3c-9): `Close`.
-        pub fn close(&self) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::close")
-        }
-    }
-
-    /// RIIR-NEEDS(3c-9): kernel_plugin_xdp_linux.go `kernelXDPPluginCatalogHasRuntimeHooks`.
-    pub fn kernel_xdp_plugin_catalog_has_runtime_hooks(catalog: &PluginCatalog, cfg: Option<&Config>) -> bool {
-        todo!("RIIR-NEEDS(3c-9): kernel_xdp_plugin_catalog_has_runtime_hooks")
-    }
-
-    /// RIIR-NEEDS(3c-9): kernel_plugin_pipeline_linux.go `kernelPluginPipelineCatalogHasRuntimeHooks`.
-    pub fn kernel_plugin_pipeline_catalog_has_runtime_hooks(catalog: &PluginCatalog, cfg: Option<&Config>) -> bool {
-        todo!("RIIR-NEEDS(3c-9): kernel_plugin_pipeline_catalog_has_runtime_hooks")
-    }
+    pub use crate::kernel_plugin_pipeline_linux::kernel_plugin_pipeline_catalog_has_runtime_hooks;
+    pub use crate::kernel_plugin_xdp_linux::{kernel_xdp_plugin_catalog_has_runtime_hooks, new_kernel_xdp_plugin_pipeline_runtime, KernelXDPPluginPipelineRuntime};
 
     // ======== 3c-10: plugin_dataplane.go, plugin_ebpf_maps.go ========
 
@@ -948,12 +933,10 @@ pub mod pending {
         fn plugin_snapshot(&self) -> PluginRuntimeSnapshot;
     }
 
-    /// RIIR-NEEDS(3c-9, 3c-10): `rt.(pluginPipelineRuntime)`. No Rust engine
-    /// implements the interface yet (Go's TC runtime does, in
-    /// kernel_plugin_pipeline_linux.go); 3c-9 adds an `as_plugin_pipeline`
-    /// accessor to KernelRuleRuntime and this becomes it.
+    /// Go `rt.(pluginPipelineRuntime)`: the engine's plugin pipeline (the
+    /// TC engine, kernel_plugin_pipeline_linux.go).
     pub fn as_plugin_pipeline_runtime(rt: &dyn KernelRuleRuntime) -> Option<&dyn PluginPipelineRuntime> {
-        None
+        rt.as_plugin_pipeline()
     }
 
     /// RIIR-NEEDS(3c-10): the loop of `kernelRuntimePluginPipelineHasActiveAttachments`
@@ -1059,34 +1042,34 @@ pub mod pending {
 
     impl PluginEBPFMapController for KernelXDPPluginPipelineRuntime {
         fn get_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<u8>> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::get_plugin_map_value")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::get_plugin_map_value (plugin_ebpf_maps_linux.go)")
         }
         fn put_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8], value: &[u8]) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::put_plugin_map_value")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::put_plugin_map_value (plugin_ebpf_maps_linux.go)")
         }
         fn delete_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::delete_plugin_map_value")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::delete_plugin_map_value (plugin_ebpf_maps_linux.go)")
         }
         fn clear_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::clear_plugin_map")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::clear_plugin_map (plugin_ebpf_maps_linux.go)")
         }
     }
 
     impl PluginEBPFPerCPUMapController for KernelXDPPluginPipelineRuntime {
         fn get_plugin_map_per_cpu_values(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<Vec<u8>>> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::get_plugin_map_per_cpu_values")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::get_plugin_map_per_cpu_values (plugin_ebpf_maps_linux.go)")
         }
     }
 
     impl PluginEBPFMapTransactionController for KernelXDPPluginPipelineRuntime {
         fn transaction_plugin_maps(&self, plugin_id: &str, request: &PluginEBPFMapTransactionRequest) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::transaction_plugin_maps")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::transaction_plugin_maps (plugin_ebpf_maps_linux.go)")
         }
     }
 
     impl PluginEBPFMapScanController for KernelXDPPluginPipelineRuntime {
         fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::scan_plugin_map")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::scan_plugin_map (plugin_ebpf_maps_linux.go)")
         }
     }
 
@@ -1098,7 +1081,7 @@ pub mod pending {
             map_name: &str,
             request: &PluginEBPFRingReadRequest,
         ) -> Result<PluginEBPFRingReadResult> {
-            todo!("RIIR-NEEDS(3c-9): KernelXDPPluginPipelineRuntime::read_plugin_ring_buffer")
+            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::read_plugin_ring_buffer (plugin_ebpf_maps_linux.go)")
         }
     }
 
