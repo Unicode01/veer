@@ -1,0 +1,314 @@
+[
+  {"name": "plugin/empty", "kind": "plugin", "input": {"manifest": {"api_version": "v1", "id": "empty", "name": "Empty", "version": "1.0.0"}}},
+  {"name": "plugin/permissions", "kind": "plugin", "input": {
+    "manifest": {"api_version": "v1", "id": "perm", "name": "Perm", "version": "1.0.0", "kind": "control", "stability": "stable",
+      "control": {"main": "control.js", "permissions": ["kv", "plugin.register", "secret"]}},
+    "previous": {"manifest": {"api_version": "v1", "id": "perm", "name": "Perm", "version": "0.9.0", "kind": "control",
+      "control": {"main": "control.js", "permissions": ["kv"]}}},
+    "keys": [
+      {"id": "11111111111111111111111111111111", "name": "any", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z"},
+      {"id": "22222222222222222222222222222222", "name": "scoped", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"plugin_ids": ["perm"], "permissions": ["kv", "plugin.register", "secret"], "permissions_restricted": true}},
+      {"id": "33333333333333333333333333333333", "name": "narrow", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"permissions": ["kv"], "permissions_restricted": true}},
+      {"id": "44444444444444444444444444444444", "name": "other ids", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"plugin_ids": ["vendor_*"]}},
+      {"id": "55555555555555555555555555555555", "name": "lab only", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"stabilities": ["lab"]}},
+      {"id": "66666666666666666666666666666666", "name": "revoked", "public_key": "", "status": "revoked", "created_at": "2026-01-01T00:00:00Z", "revoked_at": "2026-01-02T00:00:00Z"}
+    ]}},
+  {"name": "plugin/access", "kind": "plugin", "input": {
+    "manifest": {"api_version": "v1", "id": "access", "name": "Access", "version": "1.0.0", "kind": "control",
+      "control": {"main": "control.js", "permissions": ["resource.read", "event", "net.admin", "net.namespace"],
+        "resource_access": [{"plugin": "wan_core", "resource": "links", "methods": ["list", "get"]}],
+        "action_access": [{"plugin": "wan_core", "actions": ["apply", "refresh"]}],
+        "event_access": [{"plugin": "wan_core", "topic_prefixes": ["plugin.wan_core.status", "plugin.wan_core.<&>"]}],
+        "net_access": [{"interfaces": ["eth*", "wan0"], "operations": ["link.read"], "remote_hosts": ["example.com"], "remote_cidrs": ["10.0.0.0/8"], "remote_ports": [53, 443]}, {}],
+        "namespace_access": ["veer-*", "plain"]}},
+    "surface": {"ui": {"static_dir": "ui", "entry": "index.html", "resources": [{"resource": "profiles", "methods": ["list", "create"]}], "actions": ["refresh", "apply"],
+      "resource_access": [{"plugin": "wan_core", "resource": "status", "methods": ["list"]}]}},
+    "keys": [
+      {"id": "77777777777777777777777777777777", "name": "perm subset", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"plugin_ids": ["acc*"], "permissions": ["event", "net.admin", "net.namespace", "resource.read"], "permissions_restricted": true, "execution_tiers": ["control"]}},
+      {"id": "88888888888888888888888888888888", "name": "missing perm", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"permissions": ["event"], "permissions_restricted": true}}
+    ]}},
+  {"name": "plugin/dataplane_permission", "kind": "plugin", "input": {
+    "manifest": {"api_version": "v1", "id": "dp", "name": "DP", "version": "1.0.0", "kind": "control", "stability": "preview",
+      "control": {"main": "control.js", "permissions": ["hook.attach"]}},
+    "keys": [
+      {"id": "99999999999999999999999999999999", "name": "control tier", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"execution_tiers": ["control"]}},
+      {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "preview", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"stabilities": ["preview", "stable"], "execution_tiers": ["dataplane"]}}
+    ]}},
+  {"name": "plugin/objects_and_hooks", "kind": "plugin", "input": {
+    "manifest": {"api_version": "v1", "id": "objs", "name": "Objs", "version": "2.0.0", "kind": "pipeline"},
+    "surface": {
+      "capabilities": ["observe", "filter"],
+      "virtual_interfaces": [{"id": "vtap0"}],
+      "objects": [
+        {"id": "main", "path": "main.o", "sha256": "abababababababababababababababababababababababababababababababab", "resolved_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "programs": [{"id": "ingress", "section": "tc", "type": "sched_cls"}], "state_maps": [{"name": "counters"}], "status": "loaded", "program_count": 1},
+        {"id": "variants", "variants": [{"architecture": "amd64", "path": "x86.o", "sha256": "0101010101010101010101010101010101010101010101010101010101010101"}]},
+        {"id": "bare", "path": "bare.o", "sha256": "0202020202020202020202020202020202020202020202020202020202020202"}
+      ],
+      "hooks": [{"id": "observe", "type": "tc", "object": "main", "program": "ingress", "interfaces": ["eth0"], "priority": 10}],
+      "resources": [{"id": "settings", "methods": ["list"], "schema_version": 1}],
+      "actions": [{"id": "apply", "runtime_update": "runtime_apply", "max_payload_bytes": 1024}],
+      "services": [{"id": "svc", "version": "1.0.0", "actions": ["apply"]}],
+      "event_subscriptions": [{"id": "sub", "topic": "plugin.objs.x", "handler": "onEvent"}]
+    },
+    "previous": {"manifest": {"api_version": "v1", "id": "objs", "name": "Objs", "version": "1.0.0", "kind": "pipeline"},
+      "surface": {"objects": [{"id": "bare", "path": "bare.o", "sha256": "0202020202020202020202020202020202020202020202020202020202020202"}]}},
+    "keys": [
+      {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "dataplane", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"plugin_ids": ["objs"], "execution_tiers": ["dataplane"]}},
+      {"id": "cccccccccccccccccccccccccccccccc", "name": "control", "public_key": "", "status": "active", "created_at": "2026-01-01T00:00:00Z",
+        "scope": {"plugin_ids": ["objs"], "execution_tiers": ["control"]}}
+    ]}},
+
+  {"name": "scope/nil", "kind": "scope", "input": {"scope": null, "other": {"plugin_ids": ["a"]}}},
+  {"name": "scope/empty", "kind": "scope", "input": {"scope": {}, "other": null}},
+  {"name": "scope/only_empty_values", "kind": "scope", "input": {"scope": {"plugin_ids": [" ", ""], "permissions": [], "execution_tiers": [""]}}},
+  {"name": "scope/normalized", "kind": "scope", "input": {
+    "scope": {"plugin_ids": [" Vendor_* ", "vendor_*", "alpha", "ALPHA"], "permissions": ["Plugin.Register", "kv", "kv"], "execution_tiers": ["Control", "dataplane", "control"], "stabilities": ["STABLE", "lab"]},
+    "other": {"plugin_ids": ["vendor_router", "alpha"], "permissions": ["kv"], "execution_tiers": ["control"], "stabilities": ["lab"]}}},
+  {"name": "scope/permissions_restricted_only", "kind": "scope", "input": {"scope": {"permissions_restricted": true}, "other": {"permissions": ["kv"]}}},
+  {"name": "scope/prefix_patterns", "kind": "scope", "input": {"scope": {"plugin_ids": ["ven*"]}, "other": {"plugin_ids": ["vendor_*", "venice"]}}},
+  {"name": "scope/prefix_not_covered", "kind": "scope", "input": {"scope": {"plugin_ids": ["vendor_*"]}, "other": {"plugin_ids": ["ven*"]}}},
+  {"name": "scope/inner_unrestricted", "kind": "scope", "input": {"scope": {"execution_tiers": ["control"]}, "other": {"plugin_ids": ["a"]}}},
+  {"name": "scope/bad_pattern_middle", "kind": "scope", "input": {"scope": {"plugin_ids": ["ven*dor"]}}},
+  {"name": "scope/bad_pattern_double", "kind": "scope", "input": {"scope": {"plugin_ids": ["vendor**"]}}},
+  {"name": "scope/bad_pattern_star", "kind": "scope", "input": {"scope": {"plugin_ids": ["*"]}}},
+  {"name": "scope/bad_plugin_id", "kind": "scope", "input": {"scope": {"plugin_ids": ["../escape"]}}},
+  {"name": "scope/bad_permission", "kind": "scope", "input": {"scope": {"permissions": ["bad permission!"]}}},
+  {"name": "scope/bad_tier", "kind": "scope", "input": {"scope": {"execution_tiers": ["native"]}}},
+  {"name": "scope/bad_stability", "kind": "scope", "input": {"scope": {"stabilities": ["unstable"]}}},
+  {"name": "scope/too_many", "kind": "scope", "input": {"scope": {"stabilities": ["lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab","lab"]}}},
+
+  {"name": "key/active", "kind": "key_state", "input": {"id": "k", "status": "active", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "key/bad_status", "kind": "key_state", "input": {"id": "k", "status": "disabled", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "key/bad_created", "kind": "key_state", "input": {"id": "k", "status": "active", "created_at": "yesterday"}},
+  {"name": "key/unnormalized_scope", "kind": "key_state", "input": {"id": "k", "status": "active", "created_at": "2026-01-01T00:00:00Z", "scope": {"plugin_ids": ["B", "a"]}}},
+  {"name": "key/permissions_implied", "kind": "key_state", "input": {"id": "k", "status": "active", "created_at": "2026-01-01T00:00:00Z", "scope": {"permissions": ["kv"]}}},
+  {"name": "key/active_with_revocation", "kind": "key_state", "input": {"id": "k", "status": "active", "created_at": "2026-01-01T00:00:00Z", "replaced_by": "x"}},
+  {"name": "key/revoked_no_time", "kind": "key_state", "input": {"id": "k", "status": "revoked", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "key/revoked_bad_replacement", "kind": "key_state", "input": {"id": "k", "status": "revoked", "created_at": "2026-01-01T00:00:00Z", "revoked_at": "2026-01-02T00:00:00.5+02:00", "replaced_by": "short"}},
+  {"name": "key/revoked_ok", "kind": "key_state", "input": {"id": "k", "status": "revoked", "created_at": "2026-01-01T00:00:00Z", "revoked_at": "2026-01-02T00:00:00Z", "replaced_by": "0123456789abcdef0123456789abcdef"}},
+
+  {"name": "decode/base64", "kind": "decode", "input": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI="},
+  {"name": "decode/raw_base64", "kind": "decode", "input": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"},
+  {"name": "decode/spaces", "kind": "decode", "input": "  QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=\n"},
+  {"name": "decode/hex64", "kind": "decode", "input": "4242424242424242424242424242424242424242424242424242424242424242"},
+  {"name": "decode/hex66", "kind": "decode", "input": "424242424242424242424242424242424242424242424242424242424242424242"},
+  {"name": "decode/short", "kind": "decode", "input": "AAAA"},
+  {"name": "decode/garbage", "kind": "decode", "input": "%%"},
+  {"name": "decode/empty", "kind": "decode", "input": ""},
+  {"name": "decode/signature", "kind": "decode", "input": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="},
+  {"name": "decode/signature_raw", "kind": "decode", "input": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw"},
+  {"name": "decode/signature_hex", "kind": "decode", "input": "07070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707"},
+
+  {"name": "sign/good", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "none", "trust": "none"}},
+  {"name": "sign/trusted", "kind": "sign", "input": {"seed": "0202020202020202020202020202020202020202020202020202020202020202", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0002", "mutate": "none", "trust": "active"}},
+  {"name": "sign/trusted_revoked", "kind": "sign", "input": {"seed": "0303030303030303030303030303030303030303030303030303030303030303", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0003", "mutate": "none", "trust": "revoked"}},
+  {"name": "sign/trust_other_key", "kind": "sign", "input": {"seed": "0404040404040404040404040404040404040404040404040404040404040404", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0004", "mutate": "none", "trust": "other_key"}},
+  {"name": "sign/trust_bad_state", "kind": "sign", "input": {"seed": "0505050505050505050505050505050505050505050505050505050505050505", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0005", "mutate": "none", "trust": "bad_state"}},
+  {"name": "sign/flip", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "flip", "trust": "none"}},
+  {"name": "sign/v1_domain", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "v1", "trust": "none"}},
+  {"name": "sign/upper_id", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "upper_id", "trust": "none"}},
+  {"name": "sign/raw_key_and_sig", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "C0FFEEC0FFEEC0FFEEC0FFEEC0FFEEC0FFEEC0FFEEC0FFEEC0FFEEC0FFEE0001", "mutate": "raw", "trust": "none"}},
+  {"name": "sign/hex_key", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "hex_key", "trust": "none"}},
+  {"name": "sign/other_id", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "other_id", "trust": "none"}},
+  {"name": "sign/missing_signature", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "missing_signature", "trust": "none"}},
+  {"name": "sign/unsigned", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffee0001", "mutate": "unsigned", "trust": "none"}},
+  {"name": "sign/bad_digest", "kind": "sign", "input": {"seed": "0101010101010101010101010101010101010101010101010101010101010101", "digest": "c0ffee", "mutate": "none", "trust": "none"}},
+
+  {"name": "probation/pending", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/pending_with_window", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:00Z", "expires_at": "", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/active", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "previous_history_id": "20260101T000000.000000000Z-01234567", "group_id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:01Z", "expires_at": "2026-01-01T00:10:01Z", "baseline_restarts": 2, "unclean_starts": 1, "clean_shutdown": true, "recovery_attempts": 2, "next_recovery_at": "2026-01-01T00:12:00Z", "last_failure": "x", "last_failure_at": "2026-01-01T00:11:00Z"}},
+  {"name": "probation/started_before_created", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:02Z", "started_at": "2026-01-01T00:00:01Z", "expires_at": "2026-01-01T00:10:01Z", "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/expires_not_after", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:01Z", "expires_at": "2026-01-01T00:00:01Z", "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/bad_id", "kind": "probation", "input": {"plugin_id": "veer", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/unnormalized_version", "kind": "probation", "input": {"plugin_id": "p", "version": "v1.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/bad_history", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "previous_history_id": "../x", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/bad_group", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "group_id": "zz", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/zero_created", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "0001-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false}},
+  {"name": "probation/negative_counters", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": -1, "clean_shutdown": false}},
+  {"name": "probation/bad_next", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false, "next_recovery_at": "soon"}},
+  {"name": "probation/bad_failure_time", "kind": "probation", "input": {"plugin_id": "p", "version": "1.0.0", "created_at": "2026-01-01T00:00:00Z", "pending": true, "baseline_restarts": 0, "unclean_starts": 0, "clean_shutdown": false, "last_failure_at": "earlier"}},
+
+  {"name": "group/ok", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "a", "version": "1.0.0", "operation": "install"},
+    {"plugin_id": "b", "version": "2.0.0", "operation": "update", "previous_history_id": "20260101T000000.000000000Z-01234567"},
+    {"plugin_id": "c", "version": "1.0.0", "operation": "rollback", "previous_history_id": "20260101T000000.000000000Z-89abcdef"}]}},
+  {"name": "group/unsorted", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "b", "version": "1.0.0", "operation": "install"}, {"plugin_id": "a", "version": "1.0.0", "operation": "install"}]}},
+  {"name": "group/duplicate", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "a", "version": "1.0.0", "operation": "install"}, {"plugin_id": "a", "version": "1.0.0", "operation": "install"}]}},
+  {"name": "group/install_with_history", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "a", "version": "1.0.0", "operation": "install", "previous_history_id": "20260101T000000.000000000Z-01234567"}]}},
+  {"name": "group/update_without_history", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "a", "version": "1.0.0", "operation": "update"}]}},
+  {"name": "group/bad_operation", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [
+    {"plugin_id": "a", "version": "1.0.0", "operation": "uninstall"}]}},
+  {"name": "group/no_members", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": []}},
+  {"name": "group/bad_id", "kind": "group", "input": {"id": "x", "created_at": "2026-01-01T00:00:00Z", "members": [{"plugin_id": "a", "version": "1.0.0", "operation": "install"}]}},
+  {"name": "group/bad_version", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "members": [{"plugin_id": "a", "version": "1", "operation": "install"}]}},
+  {"name": "group/negative_attempts", "kind": "group", "input": {"id": "0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z", "recovery_attempts": -2, "members": [{"plugin_id": "a", "version": "1.0.0", "operation": "install"}]}},
+
+  {"name": "provenance/ok", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "plugins/stable/p/1.0.0/package.tar.gz", "repository_channel": "", "repository_metadata_version": 3, "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": "2026-01-01T00:00:00Z"}}},
+  {"name": "provenance/nil", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": null}},
+  {"name": "provenance/identity", "kind": "provenance", "input": {"plugin_id": "p", "version": "2.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "preview", "repository_metadata_version": 1, "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": ""}}},
+  {"name": "provenance/format", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 2, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "", "applied_at": ""}}},
+  {"name": "provenance/target", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "a//b", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "", "applied_at": ""}}},
+  {"name": "provenance/channel", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "beta", "repository_metadata_version": 1, "archive_sha256": "", "applied_at": ""}}},
+  {"name": "provenance/digest", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": ""}}},
+  {"name": "provenance/applied", "kind": "provenance", "input": {"plugin_id": "p", "version": "1.0.0", "provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": "now"}}},
+
+  {"name": "history/plain", "kind": "history_id", "input": {"created_at": "2026-11-29T03:04:05.123456789Z", "tx": "0123456789abcdef0123456789abcdef"}},
+  {"name": "history/zone", "kind": "history_id", "input": {"created_at": "2026-11-29T03:04:05+08:00", "tx": "fedcba9876543210fedcba9876543210"}},
+  {"name": "history/valid_upper", "kind": "valid_history", "input": "20260101T000000.000000000Z-ABCDEF01"},
+  {"name": "history/valid_short", "kind": "valid_history", "input": "2026-01-01"},
+  {"name": "history/valid_slash", "kind": "valid_history", "input": "20260101T000000.000000000Z/0123"},
+  {"name": "history/valid_ok", "kind": "valid_history", "input": "20260101T000000.000000000Z-0123abcd"},
+
+  {"name": "batch_ids/mixed", "kind": "batch_ids", "input": [" B ", "a", "", "b", "A"]},
+  {"name": "batch_ids/empty", "kind": "batch_ids", "input": []},
+  {"name": "fatal/timeout", "kind": "fatal", "input": "  Plugin control execution TIMED OUT "},
+  {"name": "fatal/panic", "kind": "fatal", "input": "goroutine panic: boom"},
+  {"name": "fatal/external", "kind": "fatal", "input": "PPPoE discovery timed out"},
+
+  {"name": "tx/ok", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "update", "plugin_id": "p", "version": "2.0.0", "previous_version": "1.0.0", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "new_moved", "target_dir": "@PLUGINS@/p", "candidate_dir": "@STATE@/transactions/0123456789abcdef0123456789abcdef/candidate", "backup_dir": "@STATE@/transactions/0123456789abcdef0123456789abcdef/backup", "stage_dir": "@STATE@/staging/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/bad_history", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234568", "operation": "install", "plugin_id": "p", "version": "2.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/bad_operation", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "delete", "plugin_id": "p", "phase": "prepared", "target_dir": "@PLUGINS@/p", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/purge_install", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "purge_data": true, "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/bad_phase", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "done", "target_dir": "@PLUGINS@/p", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/bad_target", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/q", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/target_cleaned", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/x/../p", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/escaping_backup", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "backup_dir": "@STATE@/transactions/0123456789abcdef0123456789abcdef", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/bad_stage", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "stage_dir": "@STATE@/history/p", "created_at": "2026-01-01T00:00:00Z"}},
+  {"name": "tx/uninstall_candidate_provenance", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "uninstall", "plugin_id": "p", "previous_version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "created_at": "2026-01-01T00:00:00Z", "candidate_provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": ""}}},
+  {"name": "tx/new_previous_provenance", "kind": "tx", "input": {"id": "0123456789abcdef0123456789abcdef", "history_id": "20260101T000000.000000000Z-01234567", "operation": "install", "plugin_id": "p", "version": "1.0.0", "phase": "prepared", "target_dir": "@PLUGINS@/p", "created_at": "2026-01-01T00:00:00Z", "previous_provenance": {"format_version": 1, "plugin_id": "p", "version": "1.0.0", "source": "tuf", "repository_id": "repo", "repository_target": "t", "repository_channel": "", "repository_metadata_version": 1, "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "applied_at": ""}}},
+
+  {"name": "batch_tx/ok", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "sources_applied", "created_at": "2026-01-01T00:00:00Z", "items": [
+    {"transaction_id": "fedcba9876543210fedcba9876543210", "history_id": "20260101T000000.000000000Z-fedcba98", "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "operation": "update", "plugin_id": "p", "version": "2.0.0", "previous_version": "1.0.0", "previous_fingerprint": "f", "candidate_fingerprint": "c", "target_dir": "@PLUGINS@/p", "candidate_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/candidates/p", "backup_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/backups/p", "stage_dir": "@STATE@/staging/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}},
+  {"name": "batch_tx/recover_ok", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_recover", "resource_migration_id": "0123456789abcdef0123456789abcdef", "probation_group_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": [
+    {"transaction_id": "fedcba9876543210fedcba9876543210", "history_id": "20260101T000000.000000000Z-fedcba98", "stage_id": "", "operation": "uninstall", "plugin_id": "p", "version": "2.0.0", "previous_version": "2.0.0", "previous_fingerprint": "f", "candidate_fingerprint": "", "target_dir": "@PLUGINS@/p", "candidate_dir": "", "backup_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/backups/p", "stage_dir": ""}]}},
+  {"name": "batch_tx/bad_identity", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "x", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": []}},
+  {"name": "batch_tx/apply_with_group", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "probation_group_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": []}},
+  {"name": "batch_tx/no_items", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": []}},
+  {"name": "batch_tx/bad_phase", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "later", "created_at": "2026-01-01T00:00:00Z", "items": []}},
+  {"name": "batch_tx/bad_candidate", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": [
+    {"transaction_id": "fedcba9876543210fedcba9876543210", "history_id": "20260101T000000.000000000Z-fedcba98", "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "operation": "install", "plugin_id": "p", "version": "2.0.0", "candidate_fingerprint": "c", "target_dir": "@PLUGINS@/p", "candidate_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/candidates/q", "backup_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/backups/p", "stage_dir": "@STATE@/staging/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}},
+  {"name": "batch_tx/install_with_previous", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_apply", "resource_migration_id": "0123456789abcdef0123456789abcdef", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": [
+    {"transaction_id": "fedcba9876543210fedcba9876543210", "history_id": "20260101T000000.000000000Z-fedcba98", "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "operation": "install", "plugin_id": "p", "version": "2.0.0", "previous_version": "1.0.0", "candidate_fingerprint": "c", "target_dir": "@PLUGINS@/p", "candidate_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/candidates/p", "backup_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/backups/p", "stage_dir": "@STATE@/staging/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}},
+  {"name": "batch_tx/recover_stage", "kind": "batch_tx", "input": {"id": "0123456789abcdef0123456789abcdef", "operation": "batch_recover", "resource_migration_id": "0123456789abcdef0123456789abcdef", "probation_group_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "phase": "prepared", "created_at": "2026-01-01T00:00:00Z", "items": [
+    {"transaction_id": "fedcba9876543210fedcba9876543210", "history_id": "20260101T000000.000000000Z-fedcba98", "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "operation": "rollback", "plugin_id": "p", "version": "1.0.0", "previous_version": "2.0.0", "previous_fingerprint": "f", "candidate_fingerprint": "c", "target_dir": "@PLUGINS@/p", "candidate_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/candidates/p", "backup_dir": "@STATE@/batches/0123456789abcdef0123456789abcdef/backups/p", "stage_dir": ""}]}},
+
+  {"name": "quota/usage", "kind": "quota", "input": {"files": [{"path": "@PLUGINS@/a/plugin.json", "size": 120}, {"path": "@PLUGINS@/a/lib/x.bin", "size": 4096}, {"path": "@STATE@/history/a/h/plugin/plugin.json", "size": 77}], "dirs": ["@PLUGINS@/b", "@STATE@/staging/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "max_installed": 2, "max_staged": 1, "storage_mb": 1, "reserve": 1048000, "additional": 1}},
+  {"name": "quota/defaults", "kind": "quota", "input": {"files": [], "dirs": [], "max_installed": 0, "max_staged": 0, "storage_mb": 0, "reserve": 0, "additional": 0}},
+  {"name": "quota/negative_reserve", "kind": "quota", "input": {"files": [{"path": "@PLUGINS@/a/plugin.json", "size": 10}], "dirs": [], "max_installed": 1, "max_staged": 0, "storage_mb": 1, "reserve": -1, "additional": 1}},
+
+  {"name": "stage/minimal", "kind": "stage", "input": {"files": [{"name": "minimal/", "type": "dir"}, {"name": "minimal/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"minimal\",\"name\":\"Minimal\",\"version\":\"1.0.0\",\"kind\":\"control\"}\n"}], "apply": {"approve_unsigned": true}}},
+  {"name": "stage/control_surface", "kind": "stage", "input": {"files": [
+      {"name": "surface/", "type": "dir"},
+      {"name": "surface/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"surface\",\"name\":\"Surface <&>\",\"version\":\"1.2.3\",\"kind\":\"control\",\"description\":\"d\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"plugin.register\",\"kv\",\"ui\"]}}"},
+      {"name": "surface/control.js", "data": "plugin.capabilities(['observe']);\nplugin.resource({id: 'settings', methods: ['list', 'get']});\nplugin.action({id: 'apply', runtime_update: 'runtime_apply', max_payload_bytes: 2048, request_schema_version: 1, request_schema: {type: 'object', properties: {value: {type: 'string'}}}});\nplugin.service({id: 'surface.api', version: '1.0.0', actions: ['apply']});\nui.register({static_dir: 'ui', entry: 'index.html'});\nexports.onReconcile = function () {};\nexports.onAction = function () {};\n"},
+      {"name": "surface/ui/", "type": "dir"},
+      {"name": "surface/ui/index.html", "data": "<html>ui</html>"}],
+    "apply": {"approve_unsigned": true, "approve_digest": true}}},
+  {"name": "stage/stable_digest", "kind": "stage", "input": {"files": [
+      {"name": "stable/", "type": "dir"},
+      {"name": "stable/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"stable\",\"name\":\"Stable\",\"version\":\"1.0.0\",\"kind\":\"control\",\"stability\":\"stable\",\"control\":{\"main\":\"control.js\",\"sha256\":\"a1c8a06d29b75b0c1f7e5a9a0cf8a5f01bcf1d9b55f7a5ed1b7b5f2a3cb4d0aa\",\"permissions\":[\"kv\"]}}"},
+      {"name": "stable/control.js", "data": "exports.onReconcile = function () {};"}]}},
+  {"name": "stage/dataplane_signed_unknown", "kind": "stage", "input": {"signer": "0606060606060606060606060606060606060606060606060606060606060606", "files": [
+      {"name": "dataplane/", "type": "dir"},
+      {"name": "dataplane/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"dataplane\",\"name\":\"Dataplane\",\"version\":\"0.1.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"ebpf.load\",\"plugin.register\"]}}"},
+      {"name": "dataplane/control.js", "data": "exports.onReconcile = function () {};"}],
+    "apply": {"approve_publisher": true, "approve_digest": true, "remember_publisher": true}}},
+  {"name": "stage/signed_trusted_scoped", "kind": "stage", "input": {"signer": "0707070707070707070707070707070707070707070707070707070707070707",
+    "trust": [{"seed": "0707070707070707070707070707070707070707070707070707070707070707", "name": "Vendor", "scope": {"plugin_ids": ["vendor_*"], "permissions": ["kv"], "execution_tiers": ["control"]}}],
+    "files": [
+      {"name": "vendor_router/", "type": "dir"},
+      {"name": "vendor_router/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"vendor_router\",\"name\":\"Router\",\"version\":\"1.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"kv\"]}}"},
+      {"name": "vendor_router/control.js", "data": "exports.onReconcile = function () {};"}],
+    "apply": {"approve_digest": true}}},
+  {"name": "stage/signed_scope_mismatch", "kind": "stage", "input": {"signer": "0808080808080808080808080808080808080808080808080808080808080808",
+    "trust": [{"seed": "0808080808080808080808080808080808080808080808080808080808080808", "name": "Narrow", "scope": {"plugin_ids": ["other"]}}],
+    "files": [
+      {"name": "mismatch/", "type": "dir"},
+      {"name": "mismatch/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"mismatch\",\"name\":\"Mismatch\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}],
+    "apply": {}}},
+  {"name": "stage/signed_revoked", "kind": "stage", "input": {"signer": "0909090909090909090909090909090909090909090909090909090909090909",
+    "trust": [{"seed": "0909090909090909090909090909090909090909090909090909090909090909", "name": "Gone", "revoked": true}],
+    "files": [
+      {"name": "revoked/", "type": "dir"},
+      {"name": "revoked/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"revoked\",\"name\":\"Revoked\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}],
+    "apply": {"approve_publisher": true}}},
+  {"name": "stage/update_with_additions", "kind": "stage", "input": {
+    "installed": [[
+      {"name": "upd/", "type": "dir"},
+      {"name": "upd/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"upd\",\"name\":\"Upd\",\"version\":\"1.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"kv\"]}}"},
+      {"name": "upd/control.js", "data": "exports.onReconcile = function () {};"}]],
+    "files": [
+      {"name": "upd/", "type": "dir"},
+      {"name": "upd/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"upd\",\"name\":\"Upd\",\"version\":\"2.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"kv\",\"secret\"]}}"},
+      {"name": "upd/control.js", "data": "exports.onReconcile = function () {};"}],
+    "apply": {"approve_unsigned": true, "approve_digest": true}}},
+  {"name": "stage/affected_dependent", "kind": "stage", "input": {
+    "installed": [[
+      {"name": "consumer/", "type": "dir"},
+      {"name": "consumer/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"consumer\",\"name\":\"Consumer\",\"version\":\"1.0.0\",\"kind\":\"control\",\"dependencies\":[{\"id\":\"provider\",\"version\":\">=1.0.0\"}]}"}]],
+    "install_errors_ok": true,
+    "files": [
+      {"name": "provider/", "type": "dir"},
+      {"name": "provider/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"provider\",\"name\":\"Provider\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}],
+    "apply": {"approve_unsigned": true}}},
+  {"name": "stage/deferred", "kind": "stage", "input": {"deferred": true, "files": [
+      {"name": "deferred/", "type": "dir"},
+      {"name": "deferred/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"deferred\",\"name\":\"Deferred\",\"version\":\"1.0.0\",\"kind\":\"control\",\"dependencies\":[{\"id\":\"absent\"}]}"}],
+    "apply": {"approve_unsigned": true}}},
+  {"name": "stage/missing_dependency", "kind": "stage", "input": {"files": [
+      {"name": "needy/", "type": "dir"},
+      {"name": "needy/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"needy\",\"name\":\"Needy\",\"version\":\"1.0.0\",\"kind\":\"control\",\"dependencies\":[{\"id\":\"absent\",\"version\":\"^1.0.0\"}]}"}]}},
+  {"name": "stage/dir_mismatch", "kind": "stage", "input": {"files": [
+      {"name": "folder/", "type": "dir"},
+      {"name": "folder/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"other\",\"name\":\"Other\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}]}},
+  {"name": "stage/bad_manifest", "kind": "stage", "input": {"files": [
+      {"name": "broken/", "type": "dir"},
+      {"name": "broken/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"broken\",\"name\":\"Broken\",\"version\":\"1.0.0\",\"kind\":\"control\",\"actions\":[]}"}]}},
+  {"name": "stage/remote_exec", "kind": "stage", "input": {"remote_install": true, "files": [
+      {"name": "remote/", "type": "dir"},
+      {"name": "remote/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"remote\",\"name\":\"Remote\",\"version\":\"1.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"exec\"]}}"},
+      {"name": "remote/control.js", "data": "exports.onReconcile = function () {};"}]}},
+  {"name": "stage/require_signed", "kind": "stage", "input": {"require_signed": true, "files": [
+      {"name": "policy/", "type": "dir"},
+      {"name": "policy/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"policy\",\"name\":\"Policy\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}],
+    "apply": {"approve_unsigned": true}}},
+  {"name": "stage/two_top_levels", "kind": "stage", "input": {"files": [
+      {"name": "a/plugin.json", "data": "{}"}, {"name": "b/plugin.json", "data": "{}"}]}},
+  {"name": "interop/a", "kind": "stage", "input": {
+    "installed": [[
+      {"name": "interop_a/", "type": "dir"},
+      {"name": "interop_a/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"interop_a\",\"name\":\"Interop A\",\"version\":\"1.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"kv\"]}}"},
+      {"name": "interop_a/control.js", "data": "exports.onReconcile = function () {};"}]],
+    "files": [
+      {"name": "interop_a/", "type": "dir"},
+      {"name": "interop_a/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"interop_a\",\"name\":\"Interop A\",\"version\":\"2.0.0\",\"kind\":\"control\",\"control\":{\"main\":\"control.js\",\"permissions\":[\"kv\",\"plugin.register\"]}}"},
+      {"name": "interop_a/control.js", "data": "plugin.resource({id: 'settings', methods: ['list']});\nexports.onReconcile = function () {};"}],
+    "apply": {"approve_unsigned": true, "approve_digest": true}}},
+  {"name": "interop/b", "kind": "stage", "input": {
+    "installed": [[
+      {"name": "interop_b/", "type": "dir"},
+      {"name": "interop_b/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"interop_b\",\"name\":\"Interop B\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}]],
+    "files": [
+      {"name": "interop_b/", "type": "dir"},
+      {"name": "interop_b/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"interop_b\",\"name\":\"Interop B\",\"version\":\"2.0.0\",\"kind\":\"control\"}"},
+      {"name": "interop_b/README", "data": "b"}],
+    "apply": {"approve_unsigned": true}}},
+  {"name": "interop/signed", "kind": "stage", "input": {"signer": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "files": [
+      {"name": "interop_s/", "type": "dir"},
+      {"name": "interop_s/plugin.json", "data": "{\"api_version\":\"v1\",\"id\":\"interop_s\",\"name\":\"Interop S\",\"version\":\"1.0.0\",\"kind\":\"control\"}"}],
+    "apply": {"approve_publisher": true}}}
+]

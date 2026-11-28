@@ -307,8 +307,10 @@ impl PluginControlSocketRegistry {
                 ),
             };
         }
-        let Some(owner) = self.socket_entry_owner(entry) else { return (None, false, Some(anyhow::Error::new(crate::plugin_control_socket::PluginControlSocketNotFound))) };
-        let result = match self.read_with(&owner.plugin_id, &owner.generation, &entry.handle(), max_bytes, PLUGIN_CONTROL_SOCKET_WATCH_POLL_TIMEOUT, true) {
+        if !self.socket_entry_current(entry) {
+            return (None, false, Some(anyhow::Error::new(crate::plugin_control_socket::PluginControlSocketNotFound)));
+        }
+        let result = match self.read_entry(entry, &entry.handle(), max_bytes, PLUGIN_CONTROL_SOCKET_WATCH_POLL_TIMEOUT, true) {
             Err(err) => return (None, false, Some(err)),
             Ok(result) => result,
         };

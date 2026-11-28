@@ -301,12 +301,8 @@ pub fn plugin_resource_control_allows(resource: &PluginResource, method: &str) -
 
 // ======== 3c-8: plugin_resource_migration.go (and 3c-13) ========
 
-/// Go `newPluginPackageID` (plugin_package_trust.go, RIIR-NEEDS(3c-13), faithful).
-pub fn new_plugin_package_id() -> Result<String> {
-    let mut raw = [0u8; 16];
-    fill_random(&mut raw)?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
-}
+/// Go `newPluginPackageID` (plugin_package_trust.go, 3c-12).
+pub use crate::plugin_package_trust::new_plugin_package_id;
 
 pub use crate::plugin_resource_migration::{commit_plugin_resource_migration_transaction, rollback_plugin_resource_migration_transaction};
 

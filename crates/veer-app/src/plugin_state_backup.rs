@@ -711,9 +711,8 @@ pub mod pending {
     use veer_gocompat::flag::FlagSet;
     use veer_gocompat::json;
 
-    /// Go `pluginPackageStateSuffix` (plugin_package_types.go,
-    /// RIIR-NEEDS(3c-12), faithful).
-    pub const PLUGIN_PACKAGE_STATE_SUFFIX: &str = ".veer-state";
+    /// Go `pluginPackageStateSuffix` (plugin_package_types.go, 3c-12).
+    pub use crate::plugin_package_types::PLUGIN_PACKAGE_STATE_SUFFIX;
 
     /// Go `pluginBlobUploadDirectoryName` (plugin_blob_store.go).
     pub use crate::plugin_blob_store::PLUGIN_BLOB_UPLOAD_DIRECTORY_NAME;
@@ -785,56 +784,8 @@ pub mod pending {
         value
     }
 
-    /// Go `normalizePluginPackageEntryName` (plugin_package_archive.go,
-    /// RIIR-NEEDS(3c-12), faithful).
-    pub fn normalize_plugin_package_entry_name(value: &str) -> Result<String> {
-        if value.contains('\0') || value.contains('\\') {
-            return Err(anyhow!("plugin package entry {} contains invalid characters", veer_gocompat::fmt::quote(value)));
-        }
-        let value = value.strip_prefix("./").unwrap_or(value);
-        let value = value.strip_suffix('/').unwrap_or(value);
-        if value.is_empty() || value == "." {
-            return Ok(String::new());
-        }
-        if value.starts_with('/') {
-            return Err(anyhow!("plugin package entry {} is absolute", veer_gocompat::fmt::quote(value)));
-        }
-        let clean = veer_gocompat::filepath::clean(value);
-        if clean == "." || clean == ".." || clean.starts_with("../") || clean != value {
-            return Err(anyhow!("plugin package entry {} is not a canonical relative path", veer_gocompat::fmt::quote(value)));
-        }
-        if !clean.split('/').all(portable_plugin_package_path_component) {
-            return Err(anyhow!("plugin package entry {} has an invalid path component", veer_gocompat::fmt::quote(value)));
-        }
-        Ok(clean)
-    }
-
-    /// Go `portablePluginPackagePathComponent` (RIIR-NEEDS(3c-12), faithful).
-    fn portable_plugin_package_path_component(component: &str) -> bool {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.len() > 255
-            || component.ends_with('.')
-            || component.ends_with(' ')
-            || component.contains(['<', '>', ':', '"', '|', '?', '*'])
-        {
-            return false;
-        }
-        if component.chars().any(|c| (c as u32) < 0x20) {
-            return false;
-        }
-        let base = match component.find('.') {
-            Some(index) => &component[..index],
-            None => component,
-        };
-        let upper = base.to_uppercase();
-        let upper = upper.as_bytes();
-        match upper {
-            b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CLOCK$" => false,
-            _ => upper.len() != 4 || (&upper[..3] != b"COM" && &upper[..3] != b"LPT") || !(b'1'..=b'9').contains(&upper[3]),
-        }
-    }
+    /// Go `normalizePluginPackageEntryName` (plugin_package_archive.go, 3c-12).
+    pub use crate::plugin_package_archive::normalize_plugin_package_entry_name;
 }
 
 #[cfg(test)]

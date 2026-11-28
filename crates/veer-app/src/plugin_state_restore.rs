@@ -1099,79 +1099,9 @@ pub fn remove_plugin_state_restore_typed_path(path: &str, kind: &str) -> Result<
 
 /// Items of other groups' Go files the restore needs.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-    use veer_gocompat::json::{self, GoValue, Unmarshal};
-
-    use crate::plugin_state_backup::paths;
-
-    /// Go `readPluginPackageJSON` (plugin_package_trust.go,
-    /// RIIR-NEEDS(3c-13), faithful): a bounded (1 MiB) regular file, one
-    /// strictly decoded JSON value.
-    pub fn read_plugin_package_json<T: Unmarshal + Default>(path: &str) -> Result<T> {
-        let data = match crate::plugin_paths::read_bounded_regular_file_at_path(path, 1 << 20, false) {
-            Ok((data, _)) => data,
-            Err(err) if crate::plugin_paths::error_is_not_exist(&err) => return Err(err),
-            Err(err) => return Err(anyhow!("metadata path is not a bounded regular file: {err:#}")),
-        };
-        let mut decoder = json::Decoder::new(data.as_slice());
-        decoder.disallow_unknown_fields();
-        let mut target = T::default();
-        decoder.decode(&mut target).map_err(|err| anyhow!("{err}"))?;
-        let mut trailing = GoValue::Nil;
-        match decoder.decode(&mut trailing) {
-            Err(err) if err.is_eof() => Ok(target),
-            Ok(()) => Err(anyhow!("metadata contains trailing JSON values")),
-            Err(err) => Err(anyhow!("metadata contains trailing content: {err}")),
-        }
-    }
-
-    /// Go `writePluginPackageJSONAtomic` (plugin_package_trust.go,
-    /// RIIR-NEEDS(3c-13), faithful): indented JSON and a newline in a
-    /// random temporary file (0600), renamed over `path` (only when it does
-    /// not exist, unless `replace`).
-    pub fn write_plugin_package_json_atomic<T: json::Marshal + ?Sized>(path: &str, value: &T, replace: bool) -> Result<()> {
-        use super::fsx;
-        let mut data = json::marshal_indent(value, "", "  ").map_err(|err| anyhow!("{err}"))?;
-        data.push(b'\n');
-        veer_gocompat::os::mkdir_all(&paths::dir(path), 0o700)?;
-        let temp_id = crate::plugin_control_runtime::pending::new_plugin_package_id()?;
-        let temp_path = format!("{path}.tmp-{temp_id}");
-        let mut file = fsx::create_new(&temp_path)?;
-        let written = std::io::Write::write_all(&mut file, &data).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("write", &temp_path, &err)));
-        let synced = file.sync_all().map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("sync", &temp_path, &err)));
-        drop(file);
-        if let Err(err) = written.and(synced) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        if !replace {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow!("path already exists"));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow!("{}", veer_gocompat::os::path_error("lstat", path, &err)));
-                }
-            }
-        }
-        if let Err(mut err) = fsx::rename(&temp_path, path) {
-            if replace {
-                match std::fs::remove_file(path) {
-                    Err(remove_err) if remove_err.kind() != std::io::ErrorKind::NotFound => {}
-                    _ => match fsx::rename(&temp_path, path) {
-                        Ok(()) => return fsx::chmod(path, 0o600),
-                        Err(retry_err) => err = retry_err,
-                    },
-                }
-            }
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
-        fsx::chmod(path, 0o600)
-    }
+    /// Go `readPluginPackageJSON` and `writePluginPackageJSONAtomic`
+    /// (plugin_package_trust.go, 3c-12).
+    pub use crate::plugin_package_trust::{read_plugin_package_json, write_plugin_package_json_atomic};
 }
 
 #[cfg(test)]

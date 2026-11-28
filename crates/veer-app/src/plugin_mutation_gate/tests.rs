@@ -1,8 +1,8 @@
 //! Port of plugin_mutation_gate_test.go. The cases that run a real
-//! reconcile pass (TestPluginActionWaitsForBackgroundReconcilePass,
-//! TestPluginPackageMigrationWaitsForReconcilePass, and the second half of
-//! TestBackgroundReconcilePassDefersToAPIMutation) need
-//! `reconcile_plugins_for_runtime_with_error` (plugin_dataplane.go, 3c-10).
+//! reconcile pass (TestPluginActionWaitsForBackgroundReconcilePass and the
+//! second half of TestBackgroundReconcilePassDefersToAPIMutation) need
+//! `reconcile_plugins_for_runtime_with_error` (plugin_dataplane.go, 3c-10);
+//! TestPluginPackageMigrationWaitsForReconcilePass came with 3c-12.
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -67,4 +67,79 @@ fn a_pass_is_refused_while_another_runs() {
     assert!(!gate.try_enter_pass());
     drop(guard);
     assert_eq!(gate.busy(), (false, false));
+}
+
+/// Go TestPluginPackageMigrationWaitsForReconcilePass: a package install or
+/// batch that opens its resource migration while a reconcile pass owns one
+/// waits for the pass instead of failing.
+#[test]
+fn plugin_package_migration_waits_for_reconcile_pass() {
+    use crate::plugin_control_runtime::test_support::{new_test_runtime, open_test_db, test_config, write_plugin_control_script, write_test_plugin, TempDir};
+    use crate::plugin_package_trust::PluginPackageManager;
+    use crate::plugin_package_types::{PluginPackageBatchTransaction, PluginPackageTransaction};
+
+    let dir = TempDir::new();
+    let db = open_test_db();
+    let cfg = test_config(&dir.0);
+    write_test_plugin(
+        &dir.0,
+        "gate_slow",
+        r#"{
+  "api_version":"v1","id":"gate_slow","name":"Gate Slow","version":"1.0.0","kind":"control",
+  "control":{"main":"control.js","permissions":["plugin.register"]}
+}"#,
+    );
+    // The inner loop keeps the outer one under the test engine's loop
+    // iteration limit (see plugin_control_script/test_engine.rs).
+    write_plugin_control_script(
+        &dir.0,
+        "gate_slow",
+        r#"
+function spin() { for (var i = 0; i < 200; i++) {} }
+exports.onReconcile = function () { var end = Date.now() + 500; while (Date.now() < end) { spin(); } };
+"#,
+    );
+    let control = new_test_runtime(&db, &cfg);
+    let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(cfg.clone()), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(control.clone());
+
+    for kind in ["package", "batch"] {
+        let pass = {
+            let pm = pm.clone();
+            std::thread::spawn(move || pm.reconcile_plugins_for_runtime_with_error().1)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while control.plugin_resource_migration_transaction_id().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "{kind}: the pass never opened its transaction");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let id = crate::plugin_package_trust::new_plugin_package_id().unwrap();
+        let manager = PluginPackageManager {
+            cfg: Some(cfg.clone()),
+            db: Some(db.db.clone()),
+            pm: Some(&pm),
+            plugins_root: String::new(),
+            state_root: String::new(),
+            runtime_apply: None,
+            runtime_apply_batch: None,
+            batch_fault: None,
+            suppress_probation: Default::default(),
+            probation_recovery: Default::default(),
+            repository_http_client: None,
+        };
+        let begun = if kind == "package" {
+            manager.begin_package_resource_migration(&PluginPackageTransaction { resource_migration_id: id.clone(), ..Default::default() })
+        } else {
+            manager.begin_plugin_package_batch_resource_migration(&PluginPackageBatchTransaction { resource_migration_id: id.clone(), ..Default::default() })
+        };
+        if let Err(err) = begun {
+            panic!("{kind}: begin during a pass: {err:#}");
+        }
+        if let Err(err) = pass.join().unwrap() {
+            panic!("{kind}: pass: {err:#}");
+        }
+        assert_eq!(control.plugin_resource_migration_transaction_id(), id, "{kind}: open transaction");
+        control.rollback_plugin_resource_migration_transaction().unwrap();
+    }
+    let _ = control.close_runtime();
 }

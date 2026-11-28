@@ -1,0 +1,462 @@
+// Group 3c-12: package state written by one implementation, recovered by the
+// other. Copy to internal/app/zz_riir_plugin_package_interop_test.go in a
+// scratch checkout of riir-go-baseline, together with
+// plugin_package_fixture_test.go.txt (as zz_riir_plugin_package_fixture_test.go;
+// this file uses its helpers). Build once with GOTOOLCHAIN=go1.26.11:
+//
+//	go test -c -o pkg-interop.test .
+//
+// and run it per step:
+//
+//	RIIR_PACKAGE_STATE=<empty dir> RIIR_PACKAGE_STEP=write|recover \
+//	RIIR_PACKAGE_SCENARIO=<scenario> RIIR_PACKAGE_RESULT=<file> \
+//	RIIR_PACKAGE_ARCHIVES=<repo>/crates/veer-app/tests/fixtures/plugin_package/stage-archives.json \
+//	./pkg-interop.test -test.run '^TestRIIRPluginPackageStateInterop$'
+//
+// The write step leaves the scenario's state under <dir>/plugins,
+// <dir>/plugins.veer-state and <dir>/veer.db; the recover step opens a
+// manager there (startup recovery), finishes the scenario and writes the
+// masked state (every file, the plugin states and records, the audit log) to
+// RIIR_PACKAGE_RESULT. The Rust side is the ignored test
+// plugin_package_trust::interop_tests::riir_package_state_interop (the same
+// variables with a VEER_TEST_ prefix); scripts/riir/package-interop.sh (in the
+// report) runs the four Go/Rust pairings of every scenario and compares.
+// Scenarios: probation_update, stage_apply, tx_<phase> (prepared, old_moved,
+// new_moved, runtime_prepared, runtime_applied), batch_<phase> (prepared,
+// sources_applying, sources_applied, runtime_preparing, runtime_prepared,
+// runtime_applied), group_probation, trust_rotation, uninstall_purge,
+// startup_unclean.
+
+package app
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+const riirPkgInteropTime = "2026-01-01T00:00:00Z"
+
+func TestRIIRPluginPackageStateInterop(t *testing.T) {
+	dir := os.Getenv("RIIR_PACKAGE_STATE")
+	step := os.Getenv("RIIR_PACKAGE_STEP")
+	scenario := os.Getenv("RIIR_PACKAGE_SCENARIO")
+	if dir == "" || step == "" || scenario == "" {
+		t.Skip("RIIR_PACKAGE_STATE, RIIR_PACKAGE_STEP and RIIR_PACKAGE_SCENARIO")
+	}
+	dir = filepath.Clean(dir)
+	archiveData, err := os.ReadFile(os.Getenv("RIIR_PACKAGE_ARCHIVES"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archives := map[string]string{}
+	if err := json.Unmarshal(archiveData, &archives); err != nil {
+		t.Fatal(err)
+	}
+	archive := func(name string) []byte {
+		data, err := base64.StdEncoding.DecodeString(archives[name])
+		if err != nil || len(data) == 0 {
+			t.Fatalf("archive %s: %v", name, err)
+		}
+		return data
+	}
+	db, err := store.InitDB(filepath.Join(dir, "veer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := pluginsEnabledTestConfig(&Config{PluginsDir: filepath.Join(dir, "plugins")})
+	manager, err := newPluginPackageManager(cfg, db, nil)
+	if err != nil {
+		t.Fatalf("newPluginPackageManager: %v", err)
+	}
+	install := func(name string) PluginPackageOperationResult {
+		stage, err := manager.Stage(bytes.NewReader(archive(name)))
+		if err != nil {
+			t.Fatalf("stage %s: %v", name, err)
+		}
+		result, err := manager.ApplyStage(PluginPackageApplyRequest{StageID: stage.ID, ApprovedPrivilegeDigest: stage.PrivilegeDigest, ApproveUnsigned: true})
+		if err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+		return result
+	}
+	provenance := func(pluginID, version, digest string) *PluginPackageProvenance {
+		value := pluginPackageProvenanceForTest(pluginID, version, digest)
+		return value
+	}
+	phase := ""
+	if strings.HasPrefix(scenario, "tx_") {
+		phase = strings.TrimPrefix(scenario, "tx_")
+		scenario = "tx"
+	} else if strings.HasPrefix(scenario, "batch_") {
+		phase = strings.TrimPrefix(scenario, "batch_")
+		scenario = "batch"
+	}
+	if step == "write" {
+		switch scenario {
+		case "probation_update":
+			install("interop/a#0")
+			install("interop/a")
+		case "stage_apply":
+			if _, err := manager.Stage(bytes.NewReader(archive("interop/a#0"))); err != nil {
+				t.Fatal(err)
+			}
+		case "tx":
+			manager.suppressProbation = true
+			install("interop/a#0")
+			if err := manager.applyPluginPackageProvenance("interop_a", provenance("interop_a", "1.0.0", "a"), riirPkgInteropTime); err != nil {
+				t.Fatal(err)
+			}
+			stage, err := manager.Stage(bytes.NewReader(archive("interop/a")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stage.Provenance = provenance("interop_a", "2.0.0", "b")
+			current, err := manager.loadCurrentPlugin("interop_a")
+			if err != nil || current == nil {
+				t.Fatalf("current: %v", err)
+			}
+			tx, err := manager.prepareInstallTransaction(stage, current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch phase {
+			case "old_moved":
+				riirPkgRename(t, tx.TargetDir, tx.BackupDir)
+			case "new_moved", "runtime_prepared", "runtime_applied":
+				riirPkgRename(t, tx.TargetDir, tx.BackupDir)
+				riirPkgRename(t, tx.CandidateDir, tx.TargetDir)
+			}
+			tx.Phase = phase
+			if err := manager.writeTransaction(tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.applyPluginPackageProvenance("interop_a", tx.CandidateProvenance, tx.CreatedAt); err != nil {
+				t.Fatal(err)
+			}
+		case "batch":
+			manager.suppressProbation = true
+			install("interop/a#0")
+			install("interop/b#0")
+			for _, id := range []string{"interop_a", "interop_b"} {
+				if err := manager.applyPluginPackageProvenance(id, provenance(id, "1.0.0", "a"), riirPkgInteropTime); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requests := []PluginPackageApplyRequest{}
+			for _, name := range []string{"interop/a", "interop/b"} {
+				stage, err := manager.StageWithDeferredRelationships(bytes.NewReader(archive(name)), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requests = append(requests, PluginPackageApplyRequest{StageID: stage.ID, ApproveUnsigned: true, ApprovedPrivilegeDigest: stage.PrivilegeDigest})
+			}
+			candidates, err := manager.validatePluginPackageBatchRequest(PluginPackageBatchApplyRequest{Stages: requests})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range candidates {
+				candidates[i].stage.Provenance = provenance(candidates[i].stage.PluginID, "2.0.0", "b")
+			}
+			tx, err := manager.preparePluginPackageBatchTransaction(candidates)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if phase != pluginPackageBatchPhasePrepared {
+				limit := len(tx.Items)
+				if phase == pluginPackageBatchPhaseSourcesApplying {
+					limit = 1
+				}
+				for _, item := range tx.Items[:limit] {
+					riirPkgRename(t, item.TargetDir, item.BackupDir)
+					riirPkgRename(t, item.CandidateDir, item.TargetDir)
+				}
+			}
+			tx.Phase = phase
+			if err := manager.writePluginPackageBatchTransaction(tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.applyPluginPackageBatchProvenance(tx, true); err != nil {
+				t.Fatal(err)
+			}
+		case "group_probation":
+			manager.suppressProbation = true
+			install("interop/a#0")
+			install("interop/b#0")
+			manager.suppressProbation = false
+			requests := []PluginPackageApplyRequest{}
+			for _, name := range []string{"interop/a", "interop/b"} {
+				stage, err := manager.StageWithDeferredRelationships(bytes.NewReader(archive(name)), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requests = append(requests, PluginPackageApplyRequest{StageID: stage.ID, ApproveUnsigned: true, ApprovedPrivilegeDigest: stage.PrivilegeDigest})
+			}
+			manager.runtimeApplyBatch = func([]string) (bool, error) { return true, nil }
+			if _, err := manager.ApplyBatch(PluginPackageBatchApplyRequest{Stages: requests}); err != nil {
+				t.Fatal(err)
+			}
+		case "trust_rotation":
+			oldPublic, _ := riirPkgSeedKey(strings.Repeat("0a", 32))
+			oldKey, err := manager.AddTrustKey(PluginTrustKeyRequest{Name: "Old", PublicKey: base64.StdEncoding.EncodeToString(oldPublic)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.Stage(bytes.NewReader(archive("interop/signed"))); err != nil {
+				t.Fatal(err)
+			}
+			newPublic, _ := riirPkgSeedKey(strings.Repeat("0b", 32))
+			journal := pluginTrustRotationJournal{
+				FormatVersion: pluginTrustRotationFormatVersion, ID: strings.Repeat("c", 32), OldKeyID: oldKey.ID,
+				NewKey: PluginTrustKey{
+					ID: pluginTrustKeyID(newPublic), Name: "New", PublicKey: base64.StdEncoding.EncodeToString(newPublic),
+					Status: pluginTrustStatusActive, CreatedAt: riirPkgInteropTime,
+				},
+				CreatedAt: riirPkgInteropTime, RevokedAt: riirPkgInteropTime,
+			}
+			if err := writePluginPackageJSONAtomic(filepath.Join(manager.stateRoot, "trust-rotations", journal.ID+".json"), journal, false); err != nil {
+				t.Fatal(err)
+			}
+		case "uninstall_purge":
+			manager.suppressProbation = true
+			install("interop/a#0")
+			if err := manager.applyPluginPackageProvenance("interop_a", provenance("interop_a", "1.0.0", "d"), riirPkgInteropTime); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.AddPluginRecord(db, &store.PluginRecord{PluginID: "interop_a", ResourceID: "settings", RecordKey: "default", DataJSON: `{"v":1}`, Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+			blobs, err := newPluginBlobStore(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := blobs.Put("interop_a", "generation-a", "state", []byte("persistent"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := blobs.Close(); err != nil {
+				t.Fatal(err)
+			}
+			previous, err := manager.loadPluginPackageProvenance("interop_a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := manager.loadCurrentPlugin("interop_a")
+			if err != nil || current == nil {
+				t.Fatalf("current: %v", err)
+			}
+			txID, err := newPluginPackageID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txDir := filepath.Join(manager.stateRoot, "transactions", txID)
+			if err := os.Mkdir(txDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, privilegeDigest := pluginPrivilegeSummary(*current)
+			fingerprint, err := buildPluginDirectoryFingerprint(filepath.Join(manager.pluginsRoot, "interop_a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			createdAt, _ := time.Parse(time.RFC3339Nano, riirPkgInteropTime)
+			tx := pluginPackageTransaction{
+				ID: txID, HistoryID: pluginPackageHistoryID(createdAt, txID), Operation: "uninstall", PluginID: "interop_a",
+				PreviousVersion: current.Version, PreviousPrivilegeDigest: privilegeDigest, PreviousFingerprint: fingerprint,
+				Phase: "runtime_applied", TargetDir: filepath.Join(manager.pluginsRoot, "interop_a"), BackupDir: filepath.Join(txDir, "backup"),
+				PurgeData: true, CreatedAt: riirPkgInteropTime, PreviousProvenance: previous,
+			}
+			riirPkgRename(t, tx.TargetDir, tx.BackupDir)
+			if err := manager.writeTransaction(tx); err != nil {
+				t.Fatal(err)
+			}
+		case "startup_unclean":
+			manager.runtimeApply = func(string) (bool, error) { return true, nil }
+			install("interop/a#0")
+		default:
+			t.Fatalf("unknown scenario %q", scenario)
+		}
+		return
+	}
+
+	switch scenario {
+	case "probation_update", "group_probation":
+		records, err := manager.ListProbations()
+		if err != nil || len(records) == 0 {
+			t.Fatalf("probations = %+v, err=%v", records, err)
+		}
+		if _, err := manager.recoverPluginPackageProbation(records[0], "interop failure", "test"); err != nil {
+			t.Fatalf("recover probation: %v", err)
+		}
+	case "stage_apply", "trust_rotation":
+		entries, err := os.ReadDir(filepath.Join(manager.stateRoot, "staging"))
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("staging = %v, err=%v", entries, err)
+		}
+		stage, err := manager.LoadStage(entries[0].Name())
+		if err != nil {
+			t.Fatalf("LoadStage: %v", err)
+		}
+		if _, err := manager.ApplyStage(PluginPackageApplyRequest{
+			StageID: stage.ID, ApprovedPrivilegeDigest: stage.PrivilegeDigest, ApproveUnsigned: true, ApprovePublisher: true,
+		}); err != nil {
+			t.Fatalf("ApplyStage: %v", err)
+		}
+	case "startup_unclean":
+		for i := 0; i < pluginPackageProbationBoots; i++ {
+			if err := recoverPluginPackageStateIfPresent(cfg, db); err != nil {
+				t.Fatalf("recover start %d: %v", i, err)
+			}
+		}
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_PACKAGE_RESULT"), riirPkgDumpState(t, dir, db), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func riirPkgRename(t *testing.T, from, to string) {
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var riirPkgHexRun = regexp.MustCompile(`[0-9a-f]+`)
+
+// riirPkgMaskStateText masks the root, history ids and 32-digit hex ids
+// (longer hex runs, the digests, stay).
+func riirPkgMaskStateText(value, root string) string {
+	value = strings.ReplaceAll(value, root, "@ROOT@")
+	value = riirPkgHistoryID.ReplaceAllString(value, "<history>")
+	return riirPkgHexRun.ReplaceAllStringFunc(value, func(run string) string {
+		if len(run) == 32 {
+			return "<id>"
+		}
+		return run
+	})
+}
+
+func riirPkgMaskStateValue(value any, root, key string) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = riirPkgMaskStateValue(v, root, k)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i := range typed {
+			out[i] = riirPkgMaskStateValue(typed[i], root, key)
+		}
+		return out
+	case string:
+		if (key == "created_at" || key == "expires_at" || key == "started_at" || key == "revoked_at" || key == "applied_at" ||
+			key == "last_failure_at" || key == "next_recovery_at") && typed != "" {
+			return "<time>"
+		}
+		return riirPkgMaskStateText(typed, root)
+	default:
+		return typed
+	}
+}
+
+func riirPkgDumpState(t *testing.T, dir string, db *sql.DB) []byte {
+	files := []map[string]any{}
+	for _, root := range []string{"plugins", "plugins.veer-state"} {
+		_ = filepath.WalkDir(filepath.Join(dir, root), func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				t.Fatalf("walk %s: %v", path, err)
+			}
+			rel, _ := filepath.Rel(dir, path)
+			item := map[string]any{"path": riirPkgMaskStateText(filepath.ToSlash(rel), dir)}
+			if entry.IsDir() {
+				item["type"] = "dir"
+				files = append(files, item)
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			item["type"] = "file"
+			var decoded any
+			if strings.HasSuffix(path, ".json") && json.Unmarshal(data, &decoded) == nil {
+				item["json"] = riirPkgMaskStateValue(decoded, dir, "")
+			} else {
+				sum := sha256.Sum256(data)
+				item["sha256"] = hex.EncodeToString(sum[:])
+			}
+			files = append(files, item)
+			return nil
+		})
+	}
+	keyed := make([]string, len(files))
+	for i, item := range files {
+		data, _ := json.Marshal(item)
+		keyed[i] = string(data)
+	}
+	sort.Strings(keyed)
+	sortedFiles := make([]json.RawMessage, len(keyed))
+	for i := range keyed {
+		sortedFiles[i] = json.RawMessage(keyed[i])
+	}
+	query := func(sqlText string, columns int) []any {
+		rows, err := db.Query(sqlText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := []any{}
+		for rows.Next() {
+			values := make([]any, columns)
+			pointers := make([]any, columns)
+			for i := range values {
+				pointers[i] = &values[i]
+			}
+			if err := rows.Scan(pointers...); err != nil {
+				t.Fatal(err)
+			}
+			row := make([]any, columns)
+			for i, value := range values {
+				switch typed := value.(type) {
+				case []byte:
+					row[i] = riirPkgMaskStateText(string(typed), dir)
+				case string:
+					row[i] = riirPkgMaskStateText(typed, dir)
+				default:
+					row[i] = typed
+				}
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+	audit := []any{}
+	for _, row := range query(`SELECT plugin_id, operation, actor, outcome, details_json FROM plugin_audit_logs ORDER BY id`, 5) {
+		values := row.([]any)
+		var details any
+		_ = json.Unmarshal([]byte(values[4].(string)), &details)
+		audit = append(audit, []any{values[0], values[1], values[2], values[3], riirPkgMaskStateValue(details, dir, "")})
+	}
+	data, err := json.MarshalIndent(map[string]any{
+		"files":   sortedFiles,
+		"states":  query(`SELECT plugin_id, enabled FROM plugin_states ORDER BY plugin_id`, 2),
+		"records": query(`SELECT plugin_id, resource_id, record_key, data_json, enabled FROM plugin_records ORDER BY plugin_id, resource_id, record_key`, 5),
+		"audit":   audit,
+	}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(data, '\n')
+}

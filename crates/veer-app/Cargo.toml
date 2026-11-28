@@ -81,6 +81,14 @@ veer-ebpf = { path = "../veer-ebpf" }
 # CHAP) and crypto.randomBytes (Go crypto/rand). Both already in the lock
 # file (md-5 through veer-unixcrypt, getrandom through rand).
 md-5 = "0.10"
+# plugin_package_container.rs (3c-12): the CRC-32 of the signed package
+# ZIP entries (Go archive/zip checks it); already in the lock file through
+# flate2.
+crc32fast = "1"
+# plugin_package_trust.rs (3c-12): Go crypto/ed25519 for the package
+# signatures (verification; the tests sign with Ed25519KeyPair). Already in
+# the lock file through rustls; no new crypto crate.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
 # plugin_control_client.rs (3c-4): Go's crypto/tls for the plugins'
 # net.http.request (TLS 1.2+, private CA, client certificates) on the

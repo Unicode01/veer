@@ -1110,11 +1110,16 @@ impl PluginControlSocketRegistry {
 
     /// Go `Read`.
     pub fn read(&self, plugin_id: &str, generation: &str, handle: &str, max_bytes: i64, timeout: Duration) -> Result<PluginControlSocketReadResult> {
-        self.read_with(plugin_id, generation, handle, max_bytes, timeout, false)
+        let entry = self.entry(plugin_id, generation, handle)?;
+        self.read_entry(&entry, handle, max_bytes, timeout, false)
     }
 
-    pub(crate) fn read_with(&self, plugin_id: &str, generation: &str, handle: &str, max_bytes: i64, timeout: Duration, watched: bool) -> Result<PluginControlSocketReadResult> {
-        let entry = self.entry(plugin_id, generation, handle)?;
+    /// Go `read` on an entry already looked up (`handle` as the caller gave
+    /// it, for the messages). The watcher reads its own entry through it:
+    /// Go's watcher looked the entry up again by the owner it had just
+    /// read, and a generation transfer between the two stopped the watcher
+    /// (the upgraded plugin got no more data).
+    pub(crate) fn read_entry(&self, entry: &Arc<PluginControlSocketEntry>, handle: &str, max_bytes: i64, timeout: Duration, watched: bool) -> Result<PluginControlSocketReadResult> {
         if entry.listener.is_some() {
             return Err(anyhow!("socket {handle} is a listener"));
         }
@@ -1153,7 +1158,9 @@ impl PluginControlSocketRegistry {
             if let Some(err) = invalid {
                 entry.mark_error(&err);
                 drop(_read);
-                let _ = self.close(plugin_id, generation, handle);
+                if let Some(owner) = self.socket_entry_owner(entry) {
+                    let _ = self.close(&owner.plugin_id, &owner.generation, handle);
+                }
                 return Err(err);
             }
         }

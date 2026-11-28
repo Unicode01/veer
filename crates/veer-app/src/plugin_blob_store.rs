@@ -779,67 +779,11 @@ pub fn sync_plugin_blob_directory(path: &str) -> io::Result<()> {
     }
 }
 
-/// Items of the package groups the store calls.
+/// Items of the package group (3c-12) the store calls.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    /// Go `pluginPackageStateSuffix` (plugin_package_types.go,
-    /// RIIR-NEEDS(3c-12), faithful).
-    pub const PLUGIN_PACKAGE_STATE_SUFFIX: &str = ".veer-state";
-
-    /// Go `ensurePluginPackageDirectory` (plugin_package_trust.go,
-    /// RIIR-NEEDS(3c-13), faithful): a directory created with `mode`, or
-    /// an existing real directory chmodded only when its mode differs
-    /// (a no-op chmod still wakes inotify watchers of the plugins
-    /// directory). Windows keeps its default attributes.
-    pub fn ensure_plugin_package_directory(path: &str, mode: u32) -> Result<()> {
-        let info = match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(mode);
-                }
-                return builder.create(path).map_err(|err| anyhow::Error::new(veer_gocompat::os::PathError::new("mkdir", path, err)));
-            }
-            Err(err) => return Err(anyhow::Error::new(veer_gocompat::os::PathError::new("lstat", path, err))),
-            Ok(info) => info,
-        };
-        if info.file_type().is_symlink() || !info.is_dir() {
-            return Err(anyhow!("{path} is not a regular directory"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            const MODE_BITS: u32 = 0o7777;
-            if info.permissions().mode() & MODE_BITS != mode & MODE_BITS {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|err| anyhow::Error::new(veer_gocompat::os::PathError::new("chmod", path, err)))?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(())
-    }
-
-    /// Go `removePluginPackageManagedPath` (plugin_package_archive.go,
-    /// RIIR-NEEDS(3c-12), faithful): `os.RemoveAll` of a path strictly
-    /// beneath `root`.
-    pub fn remove_plugin_package_managed_path(root: &str, target: &str) -> Result<()> {
-        let abs_root = crate::plugin_control_runtime::pending::filepath_abs(root)?;
-        let abs_target = crate::plugin_control_runtime::pending::filepath_abs(target)?;
-        if abs_target == abs_root || !crate::plugin_paths::path_within_root(&abs_root, &abs_target) {
-            return Err(anyhow!("refuse to remove path outside plugin package state root"));
-        }
-        let result = match std::fs::symlink_metadata(&abs_target) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-            Ok(info) if info.is_dir() => std::fs::remove_dir_all(&abs_target),
-            Ok(_) => std::fs::remove_file(&abs_target),
-        };
-        result.map_err(|err| anyhow::Error::new(veer_gocompat::os::PathError::new("unlinkat", &abs_target, err)))
-    }
+    pub use crate::plugin_package_archive::remove_plugin_package_managed_path;
+    pub use crate::plugin_package_trust::ensure_plugin_package_directory;
+    pub use crate::plugin_package_types::PLUGIN_PACKAGE_STATE_SUFFIX;
 }
 
 #[cfg(test)]

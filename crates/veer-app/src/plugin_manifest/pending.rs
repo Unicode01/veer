@@ -55,9 +55,9 @@ pub use crate::plugin_host_protocol::{
     PLUGIN_HOST_PROTOCOL_VERSION,
 };
 
-// ---- plugin_package_types.go (RIIR-NEEDS(3c-12), faithful) ----
+// ---- plugin_package_types.go (3c-12) ----
 
-pub const PLUGIN_PACKAGE_MAX_ENTRY_BYTES: i64 = 16 << 20;
+pub use crate::plugin_package_types::PLUGIN_PACKAGE_MAX_ENTRY_BYTES;
 
 // ---- plugin_control_client.go (3c-4) ----
 

@@ -1,0 +1,713 @@
+// Group 3c-12 against the Go code. Copy to
+// internal/app/zz_riir_plugin_package_fixture_test.go in a scratch checkout of
+// riir-go-baseline and run from internal/app with GOTOOLCHAIN=go1.26.11:
+//
+//	RIIR_PACKAGE_OUT=<dir> go test -run '^TestRIIRPluginPackageContainerFixture$' .
+//
+// writes <dir>/container-archive.bin (fixed bytes), container-signature.json
+// (a valid signature file for them) and container.zip (Go's signed container
+// of the two). Commit them as tests/fixtures/plugin_package/; the Rust side is
+// plugin_package_container::tests (the writer must give the same bytes, the
+// reader must take Go's container).
+//
+//	RIIR_PACKAGE_CASES=<repo>/crates/veer-app/tests/fixtures/plugin_package/cases.json \
+//	RIIR_PACKAGE_OUT=<dir> go test -run '^TestRIIRPluginPackageCasesFixture$' .
+//
+// runs every case of cases.json through the Go functions and writes
+// <dir>/results.jsonl (one line per case) and <dir>/stage-archives.json (the
+// package archives and containers Go built for the stage cases, base64).
+// Commit both next to cases.json; the Rust side is
+// plugin_package_trust::fixture_tests, which builds nothing and stages Go's
+// bytes. Portable: generate on Windows or Linux (masked ids, times,
+// fingerprints and temporary paths make the lines the same on both).
+
+package app
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestRIIRPluginPackageContainerFixture(t *testing.T) {
+	dir := os.Getenv("RIIR_PACKAGE_OUT")
+	if dir == "" || os.Getenv("RIIR_PACKAGE_CASES") != "" {
+		t.Skip("RIIR_PACKAGE_OUT")
+	}
+	archive := bytes.Repeat([]byte("fixed plugin package archive <&>\n"), 97)
+	archivePath := filepath.Join(dir, "container-archive.bin")
+	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	publicKey := bytes.Repeat([]byte{0x42}, 32)
+	digest := sha256.Sum256(archive)
+	signature := pluginPackageSignatureFile{
+		Version: pluginPackageSignatureFileVersion, SignerID: pluginTrustKeyID(publicKey),
+		PublicKey: base64.StdEncoding.EncodeToString(publicKey), ArchiveSHA256: hex.EncodeToString(digest[:]),
+		Signature: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x07}, 64)), CreatedAt: "2026-11-29T03:00:00.123456789Z",
+	}
+	data, err := json.Marshal(signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "container-signature.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writePluginPackageContainer(archivePath, filepath.Join(dir, "container.zip"), signature, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type riirPkgPackageCase struct {
+	Name  string          `json:"name"`
+	Kind  string          `json:"kind"`
+	Input json.RawMessage `json:"input"`
+}
+
+type riirPkgTarFile struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Data string `json:"data"`
+}
+
+func TestRIIRPluginPackageCasesFixture(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PACKAGE_CASES")
+	out := os.Getenv("RIIR_PACKAGE_OUT")
+	if casesPath == "" || out == "" {
+		t.Skip("RIIR_PACKAGE_CASES and RIIR_PACKAGE_OUT")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirPkgPackageCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	archives := map[string]string{}
+	var lines bytes.Buffer
+	for _, c := range cases {
+		result := riirPkgRunPackageCase(t, c, archives)
+		result["name"] = c.Name
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		lines.Write(line)
+		lines.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(out, "results.jsonl"), lines.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archiveData, err := json.MarshalIndent(archives, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "stage-archives.json"), append(archiveData, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func riirPkgErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func riirPkgLoadedPlugin(t *testing.T, manifestRaw, surfaceRaw json.RawMessage) LoadedPlugin {
+	var manifest PluginManifest
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	plugin := LoadedPlugin{PluginManifest: manifest}
+	if len(surfaceRaw) > 0 && string(surfaceRaw) != "null" {
+		var surface PluginRuntimeSurface
+		if err := json.Unmarshal(surfaceRaw, &surface); err != nil {
+			t.Fatalf("surface: %v", err)
+		}
+		plugin.Capabilities = surface.Capabilities
+		plugin.VirtualInterfaces = surface.VirtualInterfaces
+		plugin.Objects = surface.Objects
+		plugin.Hooks = surface.Hooks
+		plugin.Resources = surface.Resources
+		plugin.Actions = surface.Actions
+		plugin.Services = surface.Services
+		plugin.EventSubscriptions = surface.EventSubscriptions
+		plugin.RingSubscriptions = surface.RingSubscriptions
+		plugin.UI = surface.UI
+	}
+	return plugin
+}
+
+// riirPkgMask marshals value and masks what differs between runs: ids, times,
+// directory fingerprints (by field name) and the temporary root. Error texts
+// go through riirPkgMaskText, which also masks random hex and history ids.
+func riirPkgMask(value any, root string) any {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err.Error()
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err.Error()
+	}
+	return riirPkgMaskValue(decoded, root, "")
+}
+
+var riirPkgMaskedFields = map[string]bool{
+	"id": true, "created_at": true, "expires_at": true, "started_at": true, "candidate_fingerprint": true,
+	"existing_fingerprint": true, "history_id": true, "previous_history_id": true, "group_id": true, "revoked_at": true,
+	"stage_id": true, "batch_id": true, "recovery_batch_id": true, "source_fingerprint": true, "applied_at": true,
+}
+
+var riirPkgHexID = regexp.MustCompile(`[0-9a-f]{32}`)
+var riirPkgHistoryID = regexp.MustCompile(`[0-9]{8}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{8}`)
+
+func riirPkgMaskText(value, root string) string {
+	if root != "" {
+		value = strings.ReplaceAll(value, root, "@ROOT@")
+	}
+	value = riirPkgHistoryID.ReplaceAllString(value, "<history>")
+	return riirPkgHexID.ReplaceAllString(value, "<id>")
+}
+
+func riirPkgMaskValue(value any, root, key string) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = riirPkgMaskValue(v, root, k)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i := range typed {
+			out[i] = riirPkgMaskValue(typed[i], root, key)
+		}
+		return out
+	case string:
+		if riirPkgMaskedFields[key] && typed != "" {
+			return "<masked>"
+		}
+		if root != "" {
+			return strings.ReplaceAll(typed, root, "@ROOT@")
+		}
+		return typed
+	default:
+		return typed
+	}
+}
+
+func riirPkgTestManager(t *testing.T) (*pluginPackageManager, string) {
+	root := t.TempDir()
+	cfg := pluginsEnabledTestConfig(&Config{PluginsDir: filepath.Join(root, "plugins")})
+	manager, err := newPluginPackageManager(cfg, openTestDB(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manager, root
+}
+
+func riirPkgJSONPath(value string) string {
+	data, _ := json.Marshal(value)
+	return string(data[1 : len(data)-1])
+}
+
+func riirPkgSeedKey(seedHex string) (ed25519.PublicKey, ed25519.PrivateKey) {
+	seed, _ := hex.DecodeString(seedHex)
+	private := ed25519.NewKeyFromSeed(seed)
+	return private.Public().(ed25519.PublicKey), private
+}
+
+func riirPkgBuildArchive(t *testing.T, files []riirPkgTarFile) []byte {
+	var buffer bytes.Buffer
+	gzipWriter := gzip.NewWriter(&buffer)
+	tarWriter := tar.NewWriter(gzipWriter)
+	for _, file := range files {
+		header := tar.Header{Name: file.Name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(file.Data))}
+		if file.Type == "dir" {
+			header = tar.Header{Name: file.Name, Typeflag: tar.TypeDir, Mode: 0o755}
+		}
+		if err := tarWriter.WriteHeader(&header); err != nil {
+			t.Fatal(err)
+		}
+		if file.Type != "dir" && len(file.Data) > 0 {
+			if _, err := tarWriter.Write([]byte(file.Data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
+
+func riirPkgSignedContainer(t *testing.T, archive []byte, seed string) []byte {
+	public, private := riirPkgSeedKey(seed)
+	digest := sha256.Sum256(archive)
+	signature := ed25519.Sign(private, append([]byte(pluginPackageSignatureDomain), digest[:]...))
+	metadata := pluginPackageSignatureFile{
+		Version: pluginPackageSignatureFileVersion, SignerID: pluginTrustKeyID(public),
+		PublicKey: base64.StdEncoding.EncodeToString(public), ArchiveSHA256: hex.EncodeToString(digest[:]),
+		Signature: base64.StdEncoding.EncodeToString(signature), CreatedAt: "2026-01-01T00:00:00Z",
+	}
+	metadataData, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	writer := zip.NewWriter(&output)
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{{pluginPackageContainerArchiveName, archive}, {pluginPackageContainerSignatureName, metadataData}} {
+		header := &zip.FileHeader{Name: entry.name, Method: zip.Store}
+		header.SetMode(0o644)
+		entryWriter, err := writer.CreateHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entryWriter.Write(entry.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return output.Bytes()
+}
+
+func riirPkgAudit(t *testing.T, manager *pluginPackageManager, root string) []any {
+	rows, err := manager.db.Query(`SELECT plugin_id, operation, actor, outcome, details_json FROM plugin_audit_logs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := []any{}
+	for rows.Next() {
+		var pluginID, operation, actor, outcome, details string
+		if err := rows.Scan(&pluginID, &operation, &actor, &outcome, &details); err != nil {
+			t.Fatal(err)
+		}
+		var decoded any
+		_ = json.Unmarshal([]byte(details), &decoded)
+		out = append(out, map[string]any{
+			"plugin_id": pluginID, "operation": operation, "actor": actor, "outcome": outcome,
+			"details": riirPkgMaskValue(decoded, root, ""),
+		})
+	}
+	return out
+}
+
+func riirPkgRunPackageCase(t *testing.T, c riirPkgPackageCase, archives map[string]string) map[string]any {
+	res := map[string]any{}
+	switch c.Kind {
+	case "plugin":
+		var in struct {
+			Manifest json.RawMessage `json:"manifest"`
+			Surface  json.RawMessage `json:"surface"`
+			Previous *struct {
+				Manifest json.RawMessage `json:"manifest"`
+				Surface  json.RawMessage `json:"surface"`
+			} `json:"previous"`
+			Keys []PluginTrustKey `json:"keys"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		plugin := riirPkgLoadedPlugin(t, in.Manifest, in.Surface)
+		entries, digest := pluginPrivilegeSummary(plugin)
+		res["entries"] = entries
+		res["digest"] = digest
+		res["surface_digest"] = pluginRuntimeSurfaceDigest(pluginRuntimeSurfaceFromLoaded(plugin))
+		res["surface"] = pluginRuntimeSurfaceFromLoaded(plugin)
+		res["tier"] = pluginPackageExecutionTier(plugin)
+		if in.Previous != nil {
+			previous := riirPkgLoadedPlugin(t, in.Previous.Manifest, in.Previous.Surface)
+			previousEntries, _ := pluginPrivilegeSummary(previous)
+			res["additions"] = pluginPrivilegeAdditions(previousEntries, entries)
+		}
+		_, unsigned := pluginPackagePublisherState(pluginPackageVerifiedSignature{}, plugin)
+		_, unknown := pluginPackagePublisherState(pluginPackageVerifiedSignature{Signed: true}, plugin)
+		res["unsigned"] = unsigned
+		res["unknown"] = unknown
+		scopes := []any{}
+		for _, key := range in.Keys {
+			key := key
+			trusted, status := pluginPackagePublisherState(pluginPackageVerifiedSignature{Signed: true, TrustKey: &key}, plugin)
+			scopes = append(scopes, map[string]any{
+				"key": key.ID, "trusted": trusted, "status": status, "error": riirPkgErrText(validatePluginTrustKeyScope(key, plugin)),
+			})
+		}
+		res["scopes"] = scopes
+	case "scope":
+		var in struct {
+			Scope *PluginTrustScope `json:"scope"`
+			Other *PluginTrustScope `json:"other"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		normalized, err := normalizePluginTrustScope(in.Scope)
+		res["normalized"] = normalized
+		res["error"] = riirPkgErrText(err)
+		res["contains"] = pluginTrustScopeContains(in.Scope, in.Other)
+		res["contained"] = pluginTrustScopeContains(in.Other, in.Scope)
+		res["equal"] = equalPluginTrustScopes(in.Scope, in.Other)
+		res["restricted"] = pluginTrustPermissionsRestricted(in.Scope)
+		otherNormalized, otherErr := normalizePluginTrustScope(in.Other)
+		if err == nil && otherErr == nil {
+			res["normalized_contains"] = pluginTrustScopeContains(normalized, otherNormalized)
+		} else {
+			res["normalized_contains"] = nil
+		}
+	case "key_state":
+		var key PluginTrustKey
+		if err := json.Unmarshal(c.Input, &key); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["error"] = riirPkgErrText(validatePluginTrustKeyState(key))
+	case "decode":
+		var value string
+		if err := json.Unmarshal(c.Input, &value); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		publicKey, err := decodePluginTrustPublicKey(value)
+		res["public_key"] = hex.EncodeToString(publicKey)
+		res["public_key_error"] = riirPkgErrText(err)
+		if err == nil {
+			res["key_id"] = pluginTrustKeyID(publicKey)
+		} else {
+			res["key_id"] = ""
+		}
+		signature, err := decodePluginPackageSignature(value)
+		res["signature"] = hex.EncodeToString(signature)
+		res["signature_error"] = riirPkgErrText(err)
+	case "sign":
+		var in struct {
+			Seed   string `json:"seed"`
+			Digest string `json:"digest"`
+			Mutate string `json:"mutate"`
+			Trust  string `json:"trust"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		public, private := riirPkgSeedKey(in.Seed)
+		digestBytes, _ := hex.DecodeString(in.Digest)
+		domain := pluginPackageSignatureDomain
+		if in.Mutate == "v1" {
+			domain = "veer-plugin-package-v1\x00"
+		}
+		signature := ed25519.Sign(private, append([]byte(domain), digestBytes...))
+		if in.Mutate == "flip" {
+			signature[0] ^= 0xff
+		}
+		signerID := pluginTrustKeyID(public)
+		candidate := pluginPackageSignature{SignerID: signerID, PublicKey: base64.StdEncoding.EncodeToString(public), Signature: base64.StdEncoding.EncodeToString(signature)}
+		switch in.Mutate {
+		case "upper_id":
+			candidate.SignerID = strings.ToUpper(candidate.SignerID)
+		case "raw":
+			candidate.PublicKey = base64.RawStdEncoding.EncodeToString(public)
+			candidate.Signature = base64.RawStdEncoding.EncodeToString(signature)
+		case "hex_key":
+			candidate.PublicKey = hex.EncodeToString(public)
+		case "other_id":
+			candidate.SignerID = strings.Repeat("0", 32)
+		case "missing_signature":
+			candidate.Signature = ""
+		case "unsigned":
+			candidate = pluginPackageSignature{}
+		}
+		manager, root := riirPkgTestManager(t)
+		key := PluginTrustKey{ID: signerID, Name: "T", PublicKey: base64.StdEncoding.EncodeToString(public), Status: pluginTrustStatusActive, CreatedAt: "2026-01-01T00:00:00Z"}
+		switch in.Trust {
+		case "revoked":
+			key.Status = pluginTrustStatusRevoked
+			key.RevokedAt = "2026-01-02T00:00:00Z"
+		case "other_key":
+			seed, _ := hex.DecodeString(in.Seed)
+			seed[0] ^= 1
+			other := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+			key.PublicKey = base64.StdEncoding.EncodeToString(other)
+		case "bad_state":
+			key.ReplacedBy = "x"
+		}
+		if in.Trust != "none" {
+			if err := writePluginPackageJSONAtomic(filepath.Join(manager.stateRoot, "trust", signerID+".json"), key, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		verified, err := manager.verifyArchiveSignature(in.Digest, candidate)
+		res["signature"] = base64.StdEncoding.EncodeToString(signature)
+		res["signer_id"] = signerID
+		res["error"] = riirPkgMaskText(riirPkgErrText(err), root)
+		res["signed"] = verified.Signed
+		res["verified_signer"] = verified.SignerID
+		res["verified_key"] = verified.PublicKey
+		res["trust_key"] = verified.TrustKey
+	case "probation":
+		var record PluginPackageProbation
+		if err := json.Unmarshal(c.Input, &record); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["error"] = riirPkgErrText(validatePluginPackageProbation(record))
+	case "group":
+		var group PluginPackageProbationGroup
+		if err := json.Unmarshal(c.Input, &group); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["error"] = riirPkgErrText(validatePluginPackageProbationGroup(group))
+	case "provenance":
+		var in struct {
+			PluginID   string                   `json:"plugin_id"`
+			Version    string                   `json:"version"`
+			Provenance *PluginPackageProvenance `json:"provenance"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["error"] = riirPkgErrText(validatePluginPackageProvenanceForPackage(in.Provenance, in.PluginID, in.Version))
+	case "history_id":
+		var in struct {
+			CreatedAt string `json:"created_at"`
+			Tx        string `json:"tx"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, in.CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := pluginPackageHistoryID(createdAt, in.Tx)
+		res["id"] = id
+		res["valid"] = validPluginPackageHistoryID(id)
+	case "valid_history":
+		var value string
+		if err := json.Unmarshal(c.Input, &value); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["valid"] = validPluginPackageHistoryID(value)
+	case "batch_ids":
+		var values []string
+		if err := json.Unmarshal(c.Input, &values); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["ids"] = normalizePluginPackageBatchPluginIDs(values)
+	case "fatal":
+		var value string
+		if err := json.Unmarshal(c.Input, &value); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		res["fatal"] = pluginPackageProbationFatalControlError(value)
+	case "tx", "batch_tx":
+		manager, _ := riirPkgTestManager(t)
+		raw := strings.ReplaceAll(string(c.Input), "@PLUGINS@", riirPkgJSONPath(manager.pluginsRoot))
+		raw = strings.ReplaceAll(raw, "@STATE@", riirPkgJSONPath(manager.stateRoot))
+		if c.Kind == "tx" {
+			var tx pluginPackageTransaction
+			if err := json.Unmarshal([]byte(raw), &tx); err != nil {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+			res["error"] = riirPkgErrText(manager.validateTransactionPaths(tx))
+		} else {
+			var tx pluginPackageBatchTransaction
+			if err := json.Unmarshal([]byte(raw), &tx); err != nil {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+			res["error"] = riirPkgErrText(manager.validatePluginPackageBatchTransaction(tx))
+		}
+	case "quota":
+		var in struct {
+			Files []struct {
+				Path string `json:"path"`
+				Size int64  `json:"size"`
+			} `json:"files"`
+			Dirs         []string `json:"dirs"`
+			MaxInstalled int      `json:"max_installed"`
+			MaxStaged    int      `json:"max_staged"`
+			StorageMB    int      `json:"storage_mb"`
+			Reserve      int64    `json:"reserve"`
+			Additional   int      `json:"additional"`
+		}
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		manager, root := riirPkgTestManager(t)
+		manager.cfg.PluginsMaxInstalled = in.MaxInstalled
+		manager.cfg.PluginsMaxStaged = in.MaxStaged
+		manager.cfg.PluginsStorageLimitMB = in.StorageMB
+		place := func(path string) string {
+			path = strings.ReplaceAll(path, "@PLUGINS@", manager.pluginsRoot)
+			return filepath.FromSlash(strings.ReplaceAll(path, "@STATE@", manager.stateRoot))
+		}
+		for _, dir := range in.Dirs {
+			if err := os.MkdirAll(place(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, file := range in.Files {
+			path := place(file.Path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			handle, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := handle.Truncate(file.Size); err != nil {
+				t.Fatal(err)
+			}
+			handle.Close()
+		}
+		usage, err := measurePluginPackageManagedUsage(manager.pluginsRoot, manager.stateRoot)
+		res["usage"] = map[string]any{"entries": usage.Entries, "bytes": usage.Bytes, "error": riirPkgErrText(err)}
+		installed, _ := countPluginPackageDirectories(manager.pluginsRoot)
+		staged, _ := countPluginPackageDirectories(filepath.Join(manager.stateRoot, "staging"))
+		res["counts"] = []int{installed, staged}
+		res["limits"] = []int64{int64(manager.pluginPackageMaxInstalled()), int64(manager.pluginPackageMaxStaged()), manager.pluginPackageStorageLimit()}
+		res["installed_error"] = riirPkgErrText(manager.enforcePluginPackageInstalledQuota(in.Additional))
+		res["storage_error"] = riirPkgMaskText(riirPkgErrText(manager.enforcePluginPackageStorageQuota(in.Reserve)), root)
+		res["stage_error"] = riirPkgMaskText(riirPkgErrText(manager.enforcePluginPackageStageQuota()), root)
+	case "stage":
+		riirPkgStageCase(t, c, res, archives)
+	default:
+		t.Fatalf("%s: unknown kind %q", c.Name, c.Kind)
+	}
+	return res
+}
+
+func riirPkgStageCase(t *testing.T, c riirPkgPackageCase, res map[string]any, archives map[string]string) {
+	var in struct {
+		Files           []riirPkgTarFile   `json:"files"`
+		Installed       [][]riirPkgTarFile `json:"installed"`
+		InstallErrorsOK bool            `json:"install_errors_ok"`
+		Signer          string          `json:"signer"`
+		Trust           []struct {
+			Seed    string            `json:"seed"`
+			Name    string            `json:"name"`
+			Scope   *PluginTrustScope `json:"scope"`
+			Revoked bool              `json:"revoked"`
+		} `json:"trust"`
+		Deferred      bool `json:"deferred"`
+		RemoteInstall bool `json:"remote_install"`
+		RequireSigned bool `json:"require_signed"`
+		Apply         *struct {
+			ApproveUnsigned   bool `json:"approve_unsigned"`
+			ApprovePublisher  bool `json:"approve_publisher"`
+			RememberPublisher bool `json:"remember_publisher"`
+			ApproveDigest     bool `json:"approve_digest"`
+		} `json:"apply"`
+	}
+	if err := json.Unmarshal(c.Input, &in); err != nil {
+		t.Fatalf("%s: %v", c.Name, err)
+	}
+	manager, root := riirPkgTestManager(t)
+	manager.cfg.PluginsRemoteInstallEnabled = in.RemoteInstall
+	if in.RequireSigned {
+		requireSigned := true
+		manager.cfg.PluginsRequireSigned = &requireSigned
+	}
+	installed := []any{}
+	for i, files := range in.Installed {
+		archive := riirPkgBuildArchive(t, files)
+		archives[c.Name+"#"+string(rune('0'+i))] = base64.StdEncoding.EncodeToString(archive)
+		stage, err := manager.Stage(bytes.NewReader(archive))
+		if err == nil {
+			_, err = manager.ApplyStage(PluginPackageApplyRequest{StageID: stage.ID, ApprovedPrivilegeDigest: stage.PrivilegeDigest, ApproveUnsigned: true})
+		}
+		if err != nil && !in.InstallErrorsOK {
+			t.Fatalf("%s: install %d: %v", c.Name, i, err)
+		}
+		installed = append(installed, riirPkgMaskText(riirPkgErrText(err), root))
+	}
+	res["installed"] = installed
+	for _, trust := range in.Trust {
+		public, _ := riirPkgSeedKey(trust.Seed)
+		key, err := manager.AddTrustKey(PluginTrustKeyRequest{Name: trust.Name, PublicKey: base64.StdEncoding.EncodeToString(public), Scope: trust.Scope})
+		if err != nil {
+			t.Fatalf("%s: trust: %v", c.Name, err)
+		}
+		if trust.Revoked {
+			if err := manager.DeleteTrustKey(key.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	upload := riirPkgBuildArchive(t, in.Files)
+	if in.Signer != "" {
+		upload = riirPkgSignedContainer(t, upload, in.Signer)
+	}
+	archives[c.Name] = base64.StdEncoding.EncodeToString(upload)
+	stage, err := manager.StageWithDeferredRelationships(bytes.NewReader(upload), in.Deferred)
+	res["stage_error"] = riirPkgMaskText(riirPkgErrText(err), root)
+	if err == nil {
+		res["stage"] = riirPkgMask(stage, root)
+		loaded, loadErr := manager.LoadStage(stage.ID)
+		res["load_error"] = riirPkgMaskText(riirPkgErrText(loadErr), root)
+		if loadErr == nil {
+			res["loaded"] = riirPkgMask(loaded, root)
+		}
+		if in.Apply != nil {
+			request := PluginPackageApplyRequest{
+				StageID: stage.ID, ApproveUnsigned: in.Apply.ApproveUnsigned, ApprovePublisher: in.Apply.ApprovePublisher,
+				RememberPublisher: in.Apply.RememberPublisher,
+			}
+			if in.Apply.ApproveDigest {
+				request.ApprovedPrivilegeDigest = stage.PrivilegeDigest
+			}
+			if in.Deferred {
+				result, applyErr := manager.ApplyBatch(PluginPackageBatchApplyRequest{Stages: []PluginPackageApplyRequest{request}})
+				res["apply_error"] = riirPkgMaskText(riirPkgErrText(applyErr), root)
+				res["apply"] = riirPkgMask(result, root)
+			} else {
+				result, applyErr := manager.ApplyStage(request)
+				res["apply_error"] = riirPkgMaskText(riirPkgErrText(applyErr), root)
+				res["apply"] = riirPkgMask(result, root)
+			}
+			keys, keysErr := manager.ListTrustKeys()
+			res["trust_keys"] = riirPkgMask(keys, root)
+			res["trust_error"] = riirPkgErrText(keysErr)
+			history, historyErr := manager.ListHistory(stage.PluginID)
+			res["history"] = riirPkgMask(history, root)
+			res["history_error"] = riirPkgErrText(historyErr)
+			probations, probationErr := manager.ListProbations()
+			res["probations"] = riirPkgMask(probations, root)
+			res["probation_error"] = riirPkgErrText(probationErr)
+			groups, groupErr := manager.ListProbationGroups()
+			res["groups"] = riirPkgMask(groups, root)
+			res["group_error"] = riirPkgErrText(groupErr)
+		}
+	}
+	res["audit"] = riirPkgAudit(t, manager, root)
+	names := []string{}
+	_ = filepath.WalkDir(manager.pluginsRoot, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && path != manager.pluginsRoot {
+			rel, _ := filepath.Rel(manager.pluginsRoot, path)
+			names = append(names, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	sort.Strings(names)
+	res["installed_files"] = names
+}

@@ -834,11 +834,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 pub mod pending {
     use std::sync::Arc;
 
-    use anyhow::Result;
-    use veer_store::Db;
-
     use super::ProcessManager;
-    use crate::model::Config;
 
     // ---- placeholder types ----
 
@@ -891,10 +887,8 @@ pub mod pending {
 
     // ---- stub functions ----
 
-    /// RIIR-NEEDS(3c-13): plugin_package_trust.go `recoverPluginPackageStateIfPresent`.
-    pub fn recover_plugin_package_state_if_present(_cfg: &Config, _db: &Db) -> Result<()> {
-        todo!("RIIR-NEEDS(3c-13): recover_plugin_package_state_if_present")
-    }
+    /// plugin_package_trust.go `recoverPluginPackageStateIfPresent` (3c-12).
+    pub use crate::plugin_package_trust::recover_plugin_package_state_if_present;
 
     pub use crate::plugin_resource_migration::recover_pending_plugin_resource_migrations;
 

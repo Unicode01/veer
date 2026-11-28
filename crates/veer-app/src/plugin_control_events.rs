@@ -1722,16 +1722,8 @@ impl ProcessManager {
 
 /// Items of other groups' Go files the event bus uses.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    /// Go `validatePluginPackageID` (plugin_package_stage.go,
-    /// RIIR-NEEDS(3c-12), faithful): 32 hex digits.
-    pub fn validate_plugin_package_id(value: &str) -> Result<()> {
-        if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(anyhow!("invalid plugin package identifier"));
-        }
-        Ok(())
-    }
+    /// Go `validatePluginPackageID` (plugin_package_stage.go, 3c-12).
+    pub use crate::plugin_package_stage::validate_plugin_package_id;
 }
 
 #[cfg(test)]
