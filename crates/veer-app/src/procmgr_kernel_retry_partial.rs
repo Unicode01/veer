@@ -1683,10 +1683,8 @@ pub mod pending {
     /// procmgr.go `annotateKernelCandidateRule` (3d-1): the faithful copy in
     /// egress_nat.rs's `pending`.
     pub use crate::egress_nat::annotate_kernel_candidate_rule;
-    /// The plugin egress NAT plan loader and compiler (3c-10): the copies in
-    /// effective_network_plan.rs's `pending`, faithful up to their early
-    /// returns.
-    pub use crate::effective_network_plan::{compile_plugin_egress_nat_plans_with_warnings, load_active_plugin_egress_nat_plan_records_with_catalog};
+    /// The plugin egress NAT plan loader and compiler (plugin_egress_nat_plan.go).
+    pub use crate::plugin_egress_nat_plan::{compile_plugin_egress_nat_plans_with_warnings, load_active_plugin_egress_nat_plan_records_with_catalog};
 
     /// RIIR-NEEDS(3d-1): procmgr.go `kernelOwnerEffectiveEngine` (faithful).
     pub fn kernel_owner_effective_engine(owner: &Owner, rule_plans: &Plans, range_plans: &Plans, egress_nat_plans: &Plans) -> String {
@@ -1717,19 +1715,11 @@ pub mod pending {
         candidates.iter().map(|candidate| candidate.rule.clone()).collect()
     }
 
-    /// RIIR-NEEDS(3c-10): plugin_forward_rule_plan.go `maxRuleID` (faithful).
-    pub fn max_rule_id(rules: &[Rule]) -> i64 {
-        rules.iter().map(|rule| rule.id).fold(0, i64::max)
-    }
+    pub use crate::plugin_forward_rule_plan::max_rule_id;
 
     pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
 
     impl ProcessManager {
-        /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginCatalogWithControlSurface`.
-        pub fn plugin_catalog_with_control_surface(&self, cfg: Option<&Config>) -> PluginCatalog {
-            todo!("RIIR-NEEDS(3c-10): plugin_catalog_with_control_surface")
-        }
-
         /// RIIR-NEEDS(3d-1): procmgr.go `updateTransparentRouting`.
         pub fn update_transparent_routing(&self, enabled_rules: &[Rule], enabled_ranges: &[PortRange]) {
             todo!("RIIR-NEEDS(3d-1): update_transparent_routing")
@@ -1751,8 +1741,8 @@ pub mod pending {
         }
     }
 
-    /// RIIR-NEEDS(3c-10): plugin_forward_rule_plan.go `loadPluginForwardRulesWithCatalog`
-    /// (rules, warnings).
+    /// Go `loadPluginForwardRulesWithCatalog` (plugin_forward_rule_plan.go)
+    /// with the catalog the incremental retry built.
     pub fn load_plugin_forward_rules_with_catalog(
         db: &Db,
         cfg: Option<&Config>,
@@ -1762,7 +1752,7 @@ pub mod pending {
         existing_ranges: &[PortRange],
         next_id: &mut i64,
     ) -> Result<(Vec<Rule>, Vec<String>)> {
-        todo!("RIIR-NEEDS(3c-10): load_plugin_forward_rules_with_catalog")
+        crate::plugin_forward_rule_plan::load_plugin_forward_rules_with_catalog(db, cfg, Some(catalog), existing_rules, existing_sites, existing_ranges, next_id)
     }
 
     /// RIIR-NEEDS(3d-1): procmgr.go `buildKernelCandidateRulesWithReservedEntries`.

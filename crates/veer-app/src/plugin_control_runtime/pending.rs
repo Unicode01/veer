@@ -31,141 +31,18 @@ use crate::config::go_trim_space;
 use crate::gosync::Mutex;
 use crate::model::{
     Config, LoadedPlugin, PluginAction, PluginCatalog, PluginResource, PluginResourceRecord,
-    PluginRuntimeState, PluginRuntimeSurface,
+    PluginRuntimeState,
 };
 use crate::plugin_manifest::pending::{
     plugin_control_has_permission, plugin_token_matches, PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS, PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES,
-    PLUGIN_RUNTIME_MODE_ERROR, PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_ERROR, PLUGIN_TOKEN_PATTERN,
+    PLUGIN_TOKEN_PATTERN,
 };
 
-// ======== 3c-10: plugin_dataplane.go (faithful) ========
+// ======== 3c-10: plugin_dataplane.go (ported) ========
 
-/// Go `pluginRuntimeSnapshot` (RIIR-NEEDS(3c-10), faithful; the Linux
-/// kernel runtime still has an empty placeholder of the same name).
-#[derive(Debug, Clone, Default)]
-pub struct PluginRuntimeSnapshot {
-    pub plugins: Option<BTreeMap<String, PluginRuntimeState>>,
-    pub surfaces: Option<BTreeMap<String, PluginRuntimeSurface>>,
-}
-
-impl PluginRuntimeSnapshot {
-    /// Go `stateFor`.
-    pub fn state_for(&self, id: &str) -> Option<PluginRuntimeState> {
-        self.plugins.as_ref()?.get(id).cloned()
-    }
-}
-
-/// Go `applyPluginRuntimeSnapshot` (RIIR-NEEDS(3c-10), faithful for
-/// surfaces and states).
-pub fn apply_plugin_runtime_snapshot(catalog: &mut PluginCatalog, snapshot: &PluginRuntimeSnapshot) {
-    if let Some(surfaces) = snapshot.surfaces.as_ref().filter(|surfaces| !surfaces.is_empty()) {
-        for plugin in catalog.plugins.iter_mut() {
-            if let Some(surface) = surfaces.get(plugin.id()) {
-                apply_plugin_runtime_surface(plugin, surface);
-            }
-        }
-        crate::plugin_resource_limits::enforce_plugin_catalog_global_resource_limits(catalog);
-    }
-    for plugin in catalog.plugins.iter_mut() {
-        if let Some(state) = snapshot.state_for(plugin.id()) {
-            plugin.runtime = state;
-        }
-    }
-}
-
-/// Go `pluginRuntimeErrorState` (RIIR-NEEDS(3c-10), faithful).
-pub fn plugin_runtime_error_state(message: &str) -> PluginRuntimeState {
-    PluginRuntimeState {
-        mode: PLUGIN_RUNTIME_MODE_ERROR.to_string(),
-        reason: "plugin runtime failed".to_string(),
-        error: message.to_string(),
-        ..Default::default()
-    }
-}
+pub use crate::plugin_dataplane::{apply_plugin_runtime_snapshot, apply_plugin_runtime_surface, plugin_runtime_error_state, PluginRuntimeSnapshot};
 
 pub use crate::plugin_runtime::disabled_plugin_runtime_state;
-
-/// Go `applyPluginRuntimeSurface` (RIIR-NEEDS(3c-10)): the surface copied
-/// in, then `finalizePluginRuntimeSurface`, faithful for the checks this
-/// crate already has (the aggregate object limits are 3c-10's).
-pub fn apply_plugin_runtime_surface(plugin: &mut LoadedPlugin, surface: &PluginRuntimeSurface) {
-    if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE {
-        return;
-    }
-    plugin.capabilities = surface.capabilities.to_vec().into();
-    plugin.virtual_interfaces = surface.virtual_interfaces.to_vec().into();
-    plugin.objects = surface.objects.to_vec().into();
-    plugin.hooks = surface.hooks.to_vec().into();
-    plugin.resources = surface.resources.to_vec().into();
-    plugin.actions = surface.actions.to_vec().into();
-    plugin.services = surface.services.to_vec().into();
-    plugin.event_subscriptions = surface.event_subscriptions.to_vec().into();
-    plugin.ring_subscriptions = surface.ring_subscriptions.to_vec().into();
-    plugin.ui = surface.ui.clone();
-    finalize_plugin_runtime_surface(plugin);
-}
-
-fn finalize_plugin_runtime_surface(plugin: &mut LoadedPlugin) {
-    if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE {
-        return;
-    }
-    if plugin.resource_limits.objects_per_plugin == 0 {
-        plugin.resource_limits = crate::plugin_resource_limits::plugin_resource_limits_from_config(None);
-    }
-    let checks: [fn(&mut LoadedPlugin) -> Result<()>; 9] = [
-        crate::plugin_resource_limits::validate_plugin_surface_definition_limits,
-        crate::plugin_services::validate_plugin_services,
-        crate::plugin_control_events::validate_plugin_event_subscriptions,
-        crate::plugin_control_ring::validate_plugin_ring_subscriptions,
-        validate_plugin_ui_access,
-        crate::plugin_object::resolve_plugin_objects,
-        crate::plugin_resource_limits::validate_plugin_aggregate_object_limits,
-        |p| crate::plugin_object::validate_plugin_hook_program_refs(p),
-        crate::plugin_assets::resolve_plugin_assets,
-    ];
-    for check in checks {
-        if let Err(err) = check(plugin) {
-            plugin.status = PLUGIN_STATUS_ERROR.to_string();
-            plugin.runtime = crate::plugin_compatibility::invalid_plugin_runtime_state();
-            plugin.error = format!("{err:#}");
-            plugin.static_dir.clear();
-            plugin.asset_base_path.clear();
-            return;
-        }
-    }
-}
-
-/// Go `validatePluginUIAccess` (plugin_dataplane.go, RIIR-NEEDS(3c-10), faithful).
-fn validate_plugin_ui_access(plugin: &mut LoadedPlugin) -> Result<()> {
-    let Some(ui) = plugin.ui.as_deref() else { return Ok(()) };
-    for access in ui.resources.iter() {
-        let Some(resource) = plugin.resources.iter().find(|resource| resource.id == access.resource) else {
-            return Err(anyhow!("ui.resources references undeclared resource {}", veer_gocompat::fmt::quote(&access.resource)));
-        };
-        for method in access.methods.iter() {
-            if !plugin_resource_allows(resource, method) {
-                return Err(anyhow!("ui.resources method {method} is not exposed by resource {}", veer_gocompat::fmt::quote(&access.resource)));
-            }
-        }
-    }
-    for action in ui.actions.iter() {
-        if !plugin.actions.iter().any(|declared| declared.id == *action) {
-            return Err(anyhow!("ui.actions references undeclared action {}", veer_gocompat::fmt::quote(action)));
-        }
-    }
-    for access in ui.resource_access.iter() {
-        for method in access.methods.iter() {
-            if !crate::plugin_control::plugin_control_has_resource_access(plugin, &access.plugin, &access.resource, method) {
-                return Err(anyhow!(
-                    "ui.resource_access {}/{} method {method} is not granted by control.resource_access",
-                    access.plugin,
-                    access.resource
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 pub use crate::plugin_control_lifecycle::{clone_plugin_runtime_surfaces, preserve_previous_plugin_control_runtime, preserved_plugin_control_runtime_state};
 
@@ -229,27 +106,32 @@ pub use crate::plugin_control_attachments::{host_core_engine_pinned_to_tc, host_
 pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
 pub use crate::plugin_runtime::load_plugin_catalog_with_state;
 
-/// Go `loadPluginCatalogWithControlRegistrationAndState` (RIIR-NEEDS(3c-10)):
-/// faithful without a config (Go's catalog then holds only the builtin
-/// plugin, which no host lookup accepts).
+/// Go `loadPluginCatalogWithControlRegistrationAndState` (plugin_dataplane.go)
+/// for the control runtime's catalog lookups; tests may override the
+/// catalog for a config.
 pub fn load_plugin_catalog_with_control_registration_and_state(cfg: Option<&Config>, db: Option<&Db>) -> PluginCatalog {
-    if cfg.is_none() {
-        return PluginCatalog::default();
-    }
     #[cfg(test)]
     if let Some(catalog) = cfg.and_then(|cfg| super::test_support::test_catalog_override(cfg, db)) {
         return catalog;
     }
-    todo!("RIIR-NEEDS(3c-10): load_plugin_catalog_with_control_registration_and_state")
+    crate::plugin_dataplane::load_plugin_catalog_with_control_registration_and_state(cfg, db.map(|db| db as &dyn veer_store::RuleStore))
 }
 
 /// Go's controller assertions on the `*ProcessManager` passed to
-/// `newPluginControlRuntime` (RIIR-NEEDS(3c-10, 3d-1)): the process
-/// manager's map controller and appliers are other groups'; until they
-/// land it is recorded for the catalog lookups and as the attachment status
-/// provider (plugin_control_attachments.go).
+/// `newPluginControlRuntime`: the manager is the map controller, every
+/// update provider and the attachment status provider.
 pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::ProcessManager>) -> PluginControlControllers {
+    let controller = Arc::new(crate::plugin_ebpf_maps::ProcessManagerController(pm.clone()));
     PluginControlControllers {
+        map: Some(controller.clone()),
+        per_cpu: Some(controller.clone()),
+        scan: Some(controller.clone()),
+        ring_read: Some(controller.clone()),
+        transaction: Some(controller.clone()),
+        data_applier_provider: Some(controller.clone()),
+        update_provider: Some(controller.clone()),
+        reconcile_provider: Some(controller.clone()),
+        action_update_provider: Some(controller),
         attachment_status: Some(Arc::new(crate::plugin_control_attachments::ProcessManagerAttachmentStatus(pm.clone()))),
         process_manager: Some(pm),
         ..Default::default()
@@ -464,70 +346,10 @@ pub const PLUGIN_CONTROL_RING_MAX_RECORDS: i64 = 256;
 pub const PLUGIN_CONTROL_RING_DEFAULT_BYTES: i64 = 256 << 10;
 pub const PLUGIN_CONTROL_RING_MAX_BYTES: i64 = 1 << 20;
 
-/// Go `pluginEBPFMapScanRequest` (plugin_ebpf_maps.go, RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFMapScanRequest {
-    pub cursor: Vec<u8>,
-    pub limit: i64,
-    pub max_bytes: i64,
-}
-
-/// Go `pluginEBPFMapScanEntry` (RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFMapScanEntry {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
-
-/// Go `pluginEBPFMapScanResult` (RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFMapScanResult {
-    pub entries: Vec<PluginEBPFMapScanEntry>,
-    pub cursor: Vec<u8>,
-    pub done: bool,
-}
-
-/// Go `pluginEBPFRingReadRequest` (RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFRingReadRequest {
-    pub max_records: i64,
-    pub max_bytes: i64,
-    pub timeout_ms: i64,
-}
-
-/// Go `pluginEBPFRingRecord` (RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFRingRecord {
-    pub raw_sample: Vec<u8>,
-    pub remaining: i64,
-}
-
-/// Go `pluginEBPFRingReadResult` (RIIR-NEEDS(3c-10), faithful).
-#[derive(Debug, Clone, Default)]
-pub struct PluginEBPFRingReadResult {
-    pub records: Vec<PluginEBPFRingRecord>,
-    pub bytes: i64,
-    pub dropped_records: u64,
-    pub remaining: i64,
-    pub timed_out: bool,
-    pub limit_reached: bool,
-}
-
-/// Go `pluginEBPFMapScanController` (RIIR-NEEDS(3c-10)).
-pub trait PluginEBPFMapScanController: Send + Sync {
-    fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult>;
-}
-
-/// Go `pluginEBPFRingReadController` (RIIR-NEEDS(3c-10)).
-pub trait PluginEBPFRingReadController: Send + Sync {
-    fn read_plugin_ring_buffer(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFRingReadRequest) -> Result<PluginEBPFRingReadResult>;
-}
-
-/// Go `pluginEBPFMapTransactionController` (RIIR-NEEDS(3c-10)); the
-/// request types are in plugin_control_ebpf_transaction.rs.
-pub trait PluginEBPFMapTransactionController: Send + Sync {
-    fn transaction_plugin_maps(&self, plugin_id: &str, request: &crate::plugin_control_ebpf_transaction::PluginEBPFMapTransactionRequest) -> Result<()>;
-}
+pub use crate::plugin_ebpf_maps::{
+    PluginEBPFMapScanController, PluginEBPFMapScanEntry, PluginEBPFMapScanRequest, PluginEBPFMapScanResult, PluginEBPFMapTransactionController,
+    PluginEBPFRingReadController, PluginEBPFRingReadRequest, PluginEBPFRingReadResult, PluginEBPFRingRecord,
+};
 
 pub use crate::plugin_control_socket_events::{plugin_control_socket_event_object, PluginControlSocketEvent};
 

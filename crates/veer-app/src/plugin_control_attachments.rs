@@ -168,25 +168,19 @@ pub mod pending {
     use crate::plugin_control_runtime::PluginRuntimeSnapshot;
 
     /// Go's `pm.kernelRuntime.(pluginPipelineRuntime).PluginSnapshot()` and
-    /// `pm.pluginRuntime.Snapshot()`. The kernel side is the TC plugin
-    /// pipeline (3c-9); the plugin dataplane runtime's snapshot is
-    /// RIIR-NEEDS(3c-10) (faithful without one).
+    /// `pm.pluginRuntime.Snapshot()`.
     pub fn process_manager_plugin_snapshots(pm: &ProcessManager) -> Vec<PluginRuntimeSnapshot> {
         let mut snapshots = Vec::with_capacity(2);
-        #[cfg(target_os = "linux")]
         if let Some(runtime) = pm.kernel_runtime.as_ref().and_then(|rt| rt.as_plugin_pipeline()) {
             snapshots.push(runtime.plugin_snapshot());
         }
-        if pm.plugin_runtime().is_some() {
-            todo!("RIIR-NEEDS(3c-10): the plugin dataplane runtime's plugin snapshot")
+        if let Some(runtime) = pm.plugin_runtime() {
+            snapshots.push(runtime.snapshot());
         }
         snapshots
     }
 
-    /// Go `combinePluginRuntimeStates` (plugin_dataplane.go, RIIR-NEEDS(3c-10)).
-    pub fn combine_plugin_runtime_states(_current: PluginRuntimeState, _next: PluginRuntimeState) -> PluginRuntimeState {
-        todo!("RIIR-NEEDS(3c-10): combine_plugin_runtime_states")
-    }
+    pub use crate::plugin_dataplane::combine_plugin_runtime_states;
 
     /// Go `pm.kernelRuntime.(kernelCoreEnginePinReporter)` (the ordered
     /// kernel runtime, kernel_runtime_chain_linux.go).

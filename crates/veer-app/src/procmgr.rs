@@ -783,7 +783,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         };
         // Read through the cache, so the first reconcile does not scan again.
         let (mut catalog, catalog_cfg, _) = pm.plugin_catalog_with_state(Some(&cfg));
-        apply_plugin_control_registration_surfaces(&mut catalog, &catalog_cfg);
+        apply_plugin_control_registration_surfaces(&mut catalog, Some(&catalog_cfg));
         let catalog = resolve_plugin_catalog_after_runtime_surfaces(catalog);
         if let Err(err) = secrets.migrate_plugin_secrets(&catalog) {
             let _ = control.close();
@@ -791,9 +791,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
             return Err(err.context("migrate plugin secrets"));
         }
     }
-    if let Some(runtime) = new_plugin_dataplane_runtime(&cfg) {
-        let _ = pm.plugin_runtime.set(runtime);
-    }
+    let _ = pm.plugin_runtime.set(new_plugin_dataplane_runtime(Some(cfg.clone())));
     match load_userspace_worker_handoff(&sock_path, userspace_worker_preserve_on_close()) {
         Err(err) => log::printf!("userspace worker handoff unavailable: {err:#}"),
         Ok(preserved) if !preserved.is_empty() => {
@@ -888,8 +886,7 @@ pub mod pending {
 
     pub use crate::plugin_control_runtime::PluginControlRuntime;
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginDataplaneRuntime`.
-    pub trait PluginDataplaneRuntime: Send + Sync {}
+    pub use crate::plugin_dataplane::PluginDataplaneRuntime;
 
     pub use crate::plugin_control_net::PluginControlNetAdmin;
 
@@ -926,20 +923,7 @@ pub mod pending {
         }
     }
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `applyPluginControlRegistrationSurfaces`.
-    pub fn apply_plugin_control_registration_surfaces(_catalog: &mut PluginCatalog, _cfg: &Config) {
-        todo!("RIIR-NEEDS(3c-10): apply_plugin_control_registration_surfaces")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `resolvePluginCatalogAfterRuntimeSurfaces`.
-    pub fn resolve_plugin_catalog_after_runtime_surfaces(_catalog: PluginCatalog) -> PluginCatalog {
-        todo!("RIIR-NEEDS(3c-10): resolve_plugin_catalog_after_runtime_surfaces")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dataplane_{linux,other}.go `newPluginDataplaneRuntime`.
-    pub fn new_plugin_dataplane_runtime(_cfg: &Config) -> Option<Arc<dyn PluginDataplaneRuntime>> {
-        todo!("RIIR-NEEDS(3c-10): new_plugin_dataplane_runtime")
-    }
+    pub use crate::plugin_dataplane::{apply_plugin_control_registration_surfaces, new_plugin_dataplane_runtime, resolve_plugin_catalog_after_runtime_surfaces};
 
     pub use crate::userspace_hotrestart::load_userspace_worker_handoff;
 

@@ -64,7 +64,7 @@ fn new_test_map(name: &str, map_type: MapType, key_size: u32, value_size: u32, m
 
 /// The private bpffs root of a root test (VEER_TEST_BPFFS), with a fresh
 /// directory per test; None skips the test like Go's t.Skip.
-fn test_bpf_state_root(test: &str) -> Option<String> {
+pub(crate) fn test_bpf_state_root(test: &str) -> Option<String> {
     let bpffs = std::env::var("VEER_TEST_BPFFS").ok()?;
     let root = format!("{bpffs}/veer-hot-restart-{test}-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&root);
@@ -73,7 +73,7 @@ fn test_bpf_state_root(test: &str) -> Option<String> {
 }
 
 /// A temp dir for metadata files (Go t.TempDir).
-fn temp_dir(test: &str) -> String {
+pub(crate) fn temp_dir(test: &str) -> String {
     let base = std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     let dir = format!("{base}/veer-hot-restart-meta-{test}-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&dir);

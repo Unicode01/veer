@@ -194,6 +194,47 @@ fn tc_frames(tc: &LinuxKernelRuleRuntime) -> Value {
     json!([before, passed, read()])
 }
 
+/// Go `riirLiveDirectPlugin`: the TC chain object behind an observe hook
+/// the plugin dataplane runtime attaches directly (on rvcp, both ways).
+fn direct_plugin(root: &std::path::Path) -> LoadedPlugin {
+    let dir = subdir(root, "tcdirect");
+    let chain = copy_object(&dir, &env("RIIR_LIVE_TC_OBJECT"), "tc_chain.o");
+    let mut object = object("chain", chain, vec![program("tc_first", "tc/first", crate::kernel_runtime::KERNEL_ENGINE_TC)], "");
+    object.state_maps = Default::default();
+    plugin(
+        "tc_direct",
+        "TC Direct",
+        PLUGIN_STABILITY_LAB,
+        &dir,
+        vec![object],
+        vec![PluginHook {
+            id: "observe".into(),
+            engine: crate::kernel_runtime::KERNEL_ENGINE_TC.into(),
+            attach: "both".into(),
+            stage: "pre_forward".into(),
+            priority: 5,
+            program: "chain:tc_first".into(),
+            mode: "observe".into(),
+            interfaces: vec!["rvcp".to_string()].into(),
+            ..Default::default()
+        }],
+    )
+}
+
+/// Go `riirLiveFilters`: the cls_bpf filters of an interface, both ways.
+fn filters(name: &str) -> Value {
+    let index = veer_sys::netlink::link_by_name(name).expect("link").attrs().index;
+    let mut out = Vec::new();
+    for parent in [HANDLE_MIN_INGRESS, HANDLE_MIN_EGRESS] {
+        for filter in tcnl::filter_list(index, parent).unwrap_or_default() {
+            let name = filter.bpf.as_ref().map(|bpf| bpf.name.clone()).unwrap_or_default();
+            out.push(format!("{parent:x}/{}/{:x}/{name}", filter.priority, filter.handle));
+        }
+    }
+    out.sort();
+    json!(out)
+}
+
 /// Go `riirLiveNetfilterPlugin`.
 fn netfilter_plugin(root: &std::path::Path) -> LoadedPlugin {
     let dir = subdir(root, "nfchain");
@@ -625,6 +666,19 @@ fn root_kernel_plugin_live() {
             traffic.insert("tc".into(), Value::Object(tc_traffic));
             report.insert("traffic".into(), Value::Object(traffic));
 
+            // The plugin dataplane runtime: a TC observe hook attached
+            // directly as cls_bpf filters (rvcp, both directions), then closed.
+            let direct = crate::plugin_dataplane::new_plugin_dataplane_runtime(Some(cfg.clone()));
+            let direct_snapshot = direct.reconcile(&catalog(vec![direct_plugin(&root)]));
+            let mut direct_step = bare_step("direct", None);
+            direct_step["snapshots"] = json!({"direct": snapshot_json(&direct_snapshot)});
+            direct_step["maps"] = json!({"direct": filters("rvcp")});
+            steps.push(direct_step);
+            let close = direct.close().err().map(|err| format!("{err:#}")).unwrap_or_default();
+            let mut closed_step = bare_step("direct_closed", Some(BTreeMap::from([("close".to_string(), close)])));
+            closed_step["maps"] = json!({"direct": filters("rvcp")});
+            steps.push(closed_step);
+
             xdp.reconcile(&catalog(xdp_plugins(&root, &["rva"])));
             steps.push(step("updated", Some(&xdp), None, None));
             pause("updated");
@@ -653,6 +707,11 @@ fn root_kernel_plugin_live() {
                 let links: serde_json::Map<String, Value> = st.tc_fallbacks.iter().map(|position| (tc_position_key(position), json!(position.link_id()))).collect();
                 handoff.insert("tc_links".into(), Value::Object(links));
             }
+            // The plugin state maps go with the hot restart: a marker in the
+            // fallback plugin's preserved counters, then the pins.
+            crate::plugin_ebpf_maps::PluginEBPFMapController::put_plugin_map_value(&xdp, "xdp_fb", "fb", "counters", &2u32.to_le_bytes(), &0x1234u64.to_le_bytes())
+                .expect("put the handoff marker");
+            crate::plugin_map_handoff_linux::hand_off_plugin_state_maps(&xdp.plugin_object_refs()).expect("hand off the plugin state maps");
             xdp.close().expect("close for the hot restart");
             handoff.insert("handed_off".into(), json!(xdp.state.lock().handed_off));
             report.insert("handoff".into(), Value::Object(handoff));
@@ -670,6 +729,9 @@ fn root_kernel_plugin_live() {
             xdp.reconcile(&catalog(xdp_plugins(&root, &["rva", "rvb"])));
             steps.push(step("adopted", Some(&xdp), None, None));
             let mut handoff = serde_json::Map::new();
+            let marker = crate::plugin_ebpf_maps::PluginEBPFMapController::get_plugin_map_value(&xdp, "xdp_fb", "fb", "counters", &2u32.to_le_bytes());
+            handoff.insert("plugin_map_kept".into(), json!(marker.is_ok_and(|value| value == 0x1234u64.to_le_bytes())));
+            crate::plugin_map_handoff_linux::release_plugin_map_handoff();
             {
                 let st = xdp.state.lock();
                 let predecessor_id = predecessor.get("program_id").and_then(Value::as_u64).unwrap_or(0) as u32;

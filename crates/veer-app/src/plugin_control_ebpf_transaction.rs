@@ -168,33 +168,12 @@ fn require_unique_ebpf_map_mutation(seen: &mut HashSet<Vec<u8>>, mutation: &Plug
     Ok(())
 }
 
-/// Items of plugin_ebpf_maps.go (3c-10) the transaction method needs.
+/// Items of plugin_ebpf_maps.go the transaction method uses.
 pub mod pending {
-    /// Go `pluginControlMapTransactionMaxOps` (RIIR-NEEDS(3c-10), faithful).
-    pub const PLUGIN_CONTROL_MAP_TRANSACTION_MAX_OPS: usize = 256;
-    /// Go `pluginControlMapTransactionMaxBytes` (RIIR-NEEDS(3c-10), faithful).
-    pub const PLUGIN_CONTROL_MAP_TRANSACTION_MAX_BYTES: usize = 1 << 20;
-    /// Go `pluginEBPFMapMutationPut` (RIIR-NEEDS(3c-10), faithful).
-    pub const PLUGIN_EBPF_MAP_MUTATION_PUT: &str = "put";
-    /// Go `pluginEBPFMapMutationDelete` (RIIR-NEEDS(3c-10), faithful).
-    pub const PLUGIN_EBPF_MAP_MUTATION_DELETE: &str = "delete";
-
-    /// Go `pluginEBPFMapMutation` (RIIR-NEEDS(3c-10), faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct PluginEBPFMapMutation {
-        pub operation: String,
-        pub object_id: String,
-        pub map_name: String,
-        pub key: Vec<u8>,
-        pub value: Vec<u8>,
-    }
-
-    /// Go `pluginEBPFMapTransactionRequest` (RIIR-NEEDS(3c-10), faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct PluginEBPFMapTransactionRequest {
-        pub operations: Vec<PluginEBPFMapMutation>,
-        pub commit: Option<PluginEBPFMapMutation>,
-    }
+    pub use crate::plugin_ebpf_maps::{
+        PluginEBPFMapMutation, PluginEBPFMapTransactionRequest, PLUGIN_CONTROL_MAP_TRANSACTION_MAX_BYTES, PLUGIN_CONTROL_MAP_TRANSACTION_MAX_OPS,
+        PLUGIN_EBPF_MAP_MUTATION_DELETE, PLUGIN_EBPF_MAP_MUTATION_PUT,
+    };
 }
 
 #[cfg(test)]

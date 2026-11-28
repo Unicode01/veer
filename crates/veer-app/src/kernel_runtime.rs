@@ -206,8 +206,22 @@ pub trait KernelRuleRuntime: Send + Sync {
     }
     /// `rt.(pluginPipelineRuntime)` (plugin_dataplane.go): the TC engine
     /// (kernel_plugin_pipeline_linux.go) and the ordered runtime.
+    fn as_plugin_pipeline(&self) -> Option<&dyn crate::plugin_dataplane::PluginPipelineRuntime> {
+        None
+    }
+    /// The plugin eBPF map controllers it implements (plugin_ebpf_maps.go).
+    fn plugin_map_controllers(&self) -> crate::plugin_ebpf_maps::PluginEBPFMapControllers<'_> {
+        Default::default()
+    }
+    /// `rt.(pluginObjectRefSource)` (plugin_map_handoff_linux.go): the
+    /// plugin objects the engine holds, for the hot-restart map handoff.
     #[cfg(target_os = "linux")]
-    fn as_plugin_pipeline(&self) -> Option<&dyn crate::kernel_runtime_chain_linux::PluginPipelineRuntime> {
+    fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
+        Vec::new()
+    }
+    /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
+    /// the TC engine.
+    fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {
         None
     }
     /// `rt.(kernelCoreEnginePinReporter)` (plugin_control_attachments.go):

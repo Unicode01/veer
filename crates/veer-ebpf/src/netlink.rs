@@ -355,7 +355,7 @@ pub fn filter_del(filter: &BpfFilter) -> Result<()> {
     execute(msg.finish()).map(|_| ())
 }
 
-/// netlink.FilterList(link, parent).
+/// netlink.FilterList(link, parent): the detailed filters (the ones with options).
 pub fn filter_list(link_index: i32, parent: u32) -> Result<Vec<Filter>> {
     let mut msg = Message::new(RTM_GETTFILTER, NLM_F_DUMP);
     msg.put(&tcmsg(link_index, 0, parent, 0));
@@ -378,6 +378,12 @@ pub fn filter_list(link_index: i32, parent: u32) -> Result<Vec<Filter>> {
                 TCA_OPTIONS => options = Some(v.to_vec()),
                 _ => {}
             }
+        }
+        // vishvananda returns only the detailed version of a filter (one
+        // with TCA_OPTIONS): the classifier head the kernel dumps for each
+        // priority (handle 0, no options) is left out.
+        if options.is_none() {
+            continue;
         }
         let bpf = if kind == "bpf" {
             let mut filter = BpfFilter { link_index: ifindex, handle, parent, priority, protocol, fd: -1, ..Default::default() };

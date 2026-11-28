@@ -33,6 +33,7 @@ package app
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -192,6 +193,60 @@ func riirLiveTCFrames(t *testing.T, tc *linuxKernelRuleRuntime) []any {
 	passed := riirLiveFrame(t, "rvcp", "rvc", 1)
 	time.Sleep(50 * time.Millisecond)
 	return []any{before, passed, counter()}
+}
+
+// riirLiveDirectPlugin: the TC chain object behind an observe hook the
+// plugin dataplane runtime attaches directly (on rvcp, both directions).
+func riirLiveDirectPlugin(t *testing.T, root string) LoadedPlugin {
+	dir := filepath.Join(root, "tcdirect")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path, sum := riirLiveObject(t, dir, riirLiveEnv(t, "RIIR_LIVE_TC_OBJECT"), "tc_chain.o")
+	return LoadedPlugin{
+		PluginManifest: PluginManifest{ID: "tc_direct", Name: "TC Direct", Version: "1.0.0", Kind: "pipeline", Stability: pluginStabilityLab},
+		Objects: []PluginObject{{
+			ID: "chain", Path: path, ResolvedSHA256: sum, Status: pluginObjectStatusVerified,
+			Programs: []PluginObjectProgram{{ID: "tc_first", Section: "tc/first", Type: kernelEngineTC}},
+		}},
+		Hooks: []PluginHook{{
+			ID: "observe", Engine: kernelEngineTC, Attach: "both", Stage: "pre_forward", Priority: 5,
+			Program: "chain:tc_first", Mode: "observe", Interfaces: []string{"rvcp"},
+		}},
+		Status:  pluginStatusActive,
+		rootDir: dir,
+	}
+}
+
+// riirLiveFilters: the cls_bpf filters of an interface, both directions.
+func riirLiveFilters(t *testing.T, name string) []string {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
+		list, _ := netlink.FilterList(l, parent)
+		for _, filter := range list {
+			attrs := filter.Attrs()
+			bpf, _ := filter.(*netlink.BpfFilter)
+			name := ""
+			if bpf != nil {
+				name = bpf.Name
+			}
+			out = append(out, fmt.Sprintf("%x/%d/%x/%s", parent, attrs.Priority, attrs.Handle, name))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func riirLiveU32(value uint32) []byte {
+	return binary.LittleEndian.AppendUint32(nil, value)
+}
+
+func riirLiveU64(value uint64) []byte {
+	return binary.LittleEndian.AppendUint64(nil, value)
 }
 
 func riirLiveNetfilterPlugin(t *testing.T, root string) LoadedPlugin {
@@ -604,6 +659,17 @@ func TestRIIRKernelPluginLive(t *testing.T) {
 		report.Steps = append(report.Steps, riirLiveStepOf("tc_removed", nil, tc, nil))
 		traffic["tc"] = tcTraffic
 
+		// The plugin dataplane runtime: a TC observe hook attached
+		// directly as cls_bpf filters (rvcp, both directions), then closed.
+		direct := newPluginDataplaneRuntime(cfg)
+		directSnapshot := direct.Reconcile(riirLiveCatalog(riirLiveDirectPlugin(t, root)))
+		report.Steps = append(report.Steps, riirLiveStep{Name: "direct", Snapshots: map[string]any{"direct": riirLiveSnapshot(directSnapshot)}, Maps: map[string]any{"direct": riirLiveFilters(t, "rvcp")}, Attach: riirLiveAttach(), Pins: riirLivePins()})
+		directCloseErr := ""
+		if err := direct.Close(); err != nil {
+			directCloseErr = err.Error()
+		}
+		report.Steps = append(report.Steps, riirLiveStep{Name: "direct_closed", Snapshots: map[string]any{}, Maps: map[string]any{"direct": riirLiveFilters(t, "rvcp")}, Attach: riirLiveAttach(), Pins: riirLivePins(), Extra: map[string]string{"close": directCloseErr}})
+
 		// Update: the firewall leaves rvb, its tc fallback and egress go.
 		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva"})...))
 		report.Steps = append(report.Steps, riirLiveStepOf("updated", xdp, nil, nil))
@@ -640,6 +706,14 @@ func TestRIIRKernelPluginLive(t *testing.T) {
 		}
 		handoff["tc_links"] = links
 		xdp.mu.Unlock()
+		// The plugin state maps go with the hot restart: a marker in the
+		// fallback plugin's preserved counters, then the pins.
+		if err := xdp.PutPluginMapValue("xdp_fb", "fb", "counters", riirLiveU32(2), riirLiveU64(0x1234)); err != nil {
+			t.Fatal(err)
+		}
+		if err := handOffPluginStateMaps(xdp.pluginObjectRefs()); err != nil {
+			t.Fatal(err)
+		}
 		if err := xdp.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -662,6 +736,9 @@ func TestRIIRKernelPluginLive(t *testing.T) {
 		xdp.Reconcile(riirLiveCatalog(riirLiveXDPPlugins(t, root, []string{"rva", "rvb"})...))
 		report.Steps = append(report.Steps, riirLiveStepOf("adopted", xdp, nil, nil))
 		handoff := map[string]any{}
+		marker, err := xdp.GetPluginMapValue("xdp_fb", "fb", "counters", riirLiveU32(2))
+		handoff["plugin_map_kept"] = err == nil && bytes.Equal(marker, riirLiveU64(0x1234))
+		releasePluginMapHandoff()
 		xdp.mu.Lock()
 		predecessorID, _ := predecessor["program_id"].(float64)
 		handoff["new_dispatcher"] = xdp.programID != 0 && xdp.programID != uint32(predecessorID)

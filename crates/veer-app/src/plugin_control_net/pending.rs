@@ -9,7 +9,7 @@
 //! - "stub": `todo!` with the owner's `RIIR-NEEDS`; the host catches the
 //!   panic as Go's recover and the plugin gets an error.
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
 pub use crate::plugin_resource_ownership::{plugin_owned_link_identity_matches, plugin_ownership_boot_id};
 pub use crate::plugin_control_netns::require_namespace_access;
@@ -20,40 +20,10 @@ pub use crate::plugin_control_netns::{network_provider_or_throw, plugin_control_
 
 // ======== plugin_ipv6_assignment_plan.go (3c-10) ========
 
-/// Go `pluginIPv6SubnetByIndex` (RIIR-NEEDS(3c-10), faithful): the subnet
-/// as Go's `(*net.IPNet).String()` prints it.
+/// Go `pluginIPv6SubnetByIndex` as `(*net.IPNet).String()` prints its
+/// subnet.
 pub fn plugin_ipv6_subnet_by_index(parent: &veer_sys::goip::IpNet, prefix_len: i64, index: u64) -> Result<String> {
-    use std::net::{IpAddr, Ipv6Addr};
-    if veer_sys::goip::to4(&parent.ip).is_some() {
-        return Err(anyhow!("parent_prefix must be IPv6"));
-    }
-    let (parent_len, bits) = parent.size();
-    let parent_len = parent_len as i64;
-    if parent_len < 0 || bits != 128 || prefix_len < parent_len || prefix_len > 128 {
-        return Err(anyhow!("assigned_prefix_length must be between /{parent_len} and /128"));
-    }
-    let extra_bits = prefix_len - parent_len;
-    if extra_bits > 64 {
-        return Err(anyhow!("assigned subnet selection wider than 64 bits is not supported"));
-    }
-    if extra_bits == 0 && index != 0 {
-        return Err(anyhow!("subnet_index must be zero when prefix lengths are equal"));
-    }
-    if extra_bits > 0 && extra_bits < 64 && index >= 1u64 << extra_bits {
-        return Err(anyhow!("subnet_index {index} exceeds /{prefix_len} capacity"));
-    }
-    let masked = parent.masked_ip().unwrap_or(parent.ip);
-    let mut ip = veer_sys::goip::to16(&masked);
-    for offset in 0..extra_bits {
-        if index & (1u64 << (extra_bits - 1 - offset)) == 0 {
-            continue;
-        }
-        let bit = (parent_len + offset) as usize;
-        ip[bit / 8] |= 1 << (7 - bit % 8);
-    }
-    let subnet = veer_sys::goip::IpNet::new(IpAddr::V6(Ipv6Addr::from(ip)), prefix_len as u8);
-    let masked = subnet.masked_ip().unwrap_or(subnet.ip);
-    Ok(veer_sys::goip::IpNet::new(masked, prefix_len as u8).to_string())
+    crate::plugin_ipv6_assignment_plan::plugin_ipv6_subnet_by_index(parent, prefix_len, index).map(|subnet| subnet.to_string())
 }
 
 // ======== plugin_resource_ownership.go (3c-8) ========

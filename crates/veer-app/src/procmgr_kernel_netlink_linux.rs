@@ -778,23 +778,12 @@ pub fn note_netservice_interface_change() {
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use std::sync::Arc;
-
-    use crate::procmgr::{Latch, ProcessManager};
-
     pub use crate::plugin_control_events::{
         PLUGIN_EVENT_TOPIC_NET_ADDR, PLUGIN_EVENT_TOPIC_NET_LINK, PLUGIN_EVENT_TOPIC_NET_NEIGH, PLUGIN_EVENT_TOPIC_NET_ROUTE,
     };
 
     pub use crate::procmgr_managed_network_reload::unique_managed_network_runtime_interface_names;
 
-    impl ProcessManager {
-        /// RIIR-NEEDS(3c-10): procmgr_plugin_netevents_linux.go
-        /// `startPluginNetEventMonitors` (the rule and offload monitors).
-        pub fn start_plugin_net_event_monitors(self: &Arc<Self>, stop: Arc<Latch>) {
-            todo!("RIIR-NEEDS(3c-10): start_plugin_net_event_monitors")
-        }
-    }
 }
 
 #[cfg(test)]

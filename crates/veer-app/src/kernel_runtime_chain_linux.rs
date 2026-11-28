@@ -764,6 +764,20 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
     fn as_core_engine_pin_reporter(&self) -> Option<&dyn crate::kernel_runtime::KernelCoreEnginePinReporter> {
         Some(self)
     }
+
+    fn plugin_map_controllers(&self) -> crate::plugin_ebpf_maps::PluginEBPFMapControllers<'_> {
+        self.plugin_map_controllers_of_ordered()
+    }
+
+    /// Go `pluginObjectRefs` (plugin_map_handoff_linux.go): every engine's
+    /// objects and the XDP plugin dispatcher's.
+    fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
+        let mut refs: Vec<_> = self.entries.iter().flat_map(|entry| entry.rt.plugin_object_refs_for_handoff()).collect();
+        if let Some(xdp) = &self.xdp_plugins {
+            refs.extend(xdp.plugin_object_refs());
+        }
+        refs
+    }
 }
 
 impl PluginPipelineRuntime for OrderedKernelRuleRuntime {
@@ -914,11 +928,9 @@ impl KernelRuleSupportRuntime for StaticUnavailableKernelRuleRuntime {
 pub mod pending {
     use std::sync::Arc;
 
-    use anyhow::Result;
 
     use crate::kernel_runtime::KernelRuleRuntime;
     use crate::kernel_runtime_linux::PluginRuntimeSnapshot;
-    use crate::model::PluginCatalog;
 
     // ======== 3c-9: kernel_plugin_xdp_linux.go, kernel_plugin_pipeline_linux.go (ported; re-exported for the code above) ========
 
@@ -927,11 +939,8 @@ pub mod pending {
 
     // ======== 3c-10: plugin_dataplane.go, plugin_ebpf_maps.go ========
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `pluginPipelineRuntime`.
-    pub trait PluginPipelineRuntime {
-        fn reconcile_plugins(&self, catalog: &PluginCatalog) -> PluginRuntimeSnapshot;
-        fn plugin_snapshot(&self) -> PluginRuntimeSnapshot;
-    }
+    /// Go `pluginPipelineRuntime` (plugin_dataplane.go).
+    pub use crate::plugin_dataplane::PluginPipelineRuntime;
 
     /// Go `rt.(pluginPipelineRuntime)`: the engine's plugin pipeline (the
     /// TC engine, kernel_plugin_pipeline_linux.go).
@@ -939,59 +948,21 @@ pub mod pending {
         rt.as_plugin_pipeline()
     }
 
-    /// RIIR-NEEDS(3c-10): the loop of `kernelRuntimePluginPipelineHasActiveAttachments`
-    /// over `snapshot.Plugins` (a dataplane-mode plugin with attachments).
+    /// The loop of Go `kernelRuntimePluginPipelineHasActiveAttachments` over
+    /// `snapshot.Plugins`: a dataplane-mode plugin with attachments.
     pub fn plugin_runtime_snapshot_has_active_dataplane_attachments(snapshot: &PluginRuntimeSnapshot) -> bool {
-        todo!("RIIR-NEEDS(3c-10): plugin_runtime_snapshot_has_active_dataplane_attachments")
+        snapshot.plugins.iter().flatten().any(|(_, state)| {
+            state.mode == crate::plugin_runtime::PLUGIN_RUNTIME_MODE_DATAPLANE && (state.attached || state.attachment_count > 0 || !state.attachments.is_empty())
+        })
     }
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `combinePluginDataplaneSnapshots`.
-    pub fn combine_plugin_dataplane_snapshots(catalog: &PluginCatalog, snapshots: &[PluginRuntimeSnapshot]) -> PluginRuntimeSnapshot {
-        todo!("RIIR-NEEDS(3c-10): combine_plugin_dataplane_snapshots")
-    }
+    pub use crate::plugin_dataplane::combine_plugin_dataplane_snapshots;
 
-    /// RIIR-NEEDS(3c-10): plugin_ebpf_maps.go `pluginEBPFMapTransactionRequest`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginEBPFMapTransactionRequest {}
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFMapScanRequest`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginEBPFMapScanRequest {}
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFMapScanResult`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginEBPFMapScanResult {}
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFRingReadRequest`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginEBPFRingReadRequest {}
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFRingReadResult`.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginEBPFRingReadResult {}
-
-    pub use crate::plugin_control_runtime::{PluginEBPFMapController, PluginEBPFPerCPUMapController};
-
-    /// RIIR-NEEDS(3c-10): plugin_ebpf_maps.go `pluginEBPFMapTransactionController`.
-    pub trait PluginEBPFMapTransactionController {
-        fn transaction_plugin_maps(&self, plugin_id: &str, request: &PluginEBPFMapTransactionRequest) -> Result<()>;
-    }
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFMapScanController`.
-    pub trait PluginEBPFMapScanController {
-        fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult>;
-    }
-
-    /// RIIR-NEEDS(3c-10): `pluginEBPFRingReadController`.
-    pub trait PluginEBPFRingReadController {
-        fn read_plugin_ring_buffer(
-            &self,
-            plugin_id: &str,
-            object_id: &str,
-            map_name: &str,
-            request: &PluginEBPFRingReadRequest,
-        ) -> Result<PluginEBPFRingReadResult>;
-    }
+    pub use crate::plugin_ebpf_maps::{
+        PluginEBPFMapController, PluginEBPFMapControllers, PluginEBPFMapScanController, PluginEBPFMapScanRequest, PluginEBPFMapScanResult,
+        PluginEBPFMapTransactionController, PluginEBPFMapTransactionRequest, PluginEBPFPerCPUMapController, PluginEBPFRingReadController,
+        PluginEBPFRingReadRequest, PluginEBPFRingReadResult,
+    };
 
     /// A candidate of Go's `pluginMapCandidates` (`[]any`): an engine or the
     /// XDP plugin dispatcher, asked for each controller interface.
@@ -1002,86 +973,27 @@ pub mod pending {
     }
 
     impl PluginMapCandidate {
-        /// RIIR-NEEDS(3c-10): `candidate.(pluginEBPFMapController)`; the
-        /// engines get accessors when 3c-10 ports their controllers.
+        /// Go's assertions of the candidate's controller interfaces.
+        pub fn controllers(&self) -> PluginEBPFMapControllers<'_> {
+            match self {
+                PluginMapCandidate::Engine(rt) => rt.plugin_map_controllers(),
+                PluginMapCandidate::XdpPlugins(rt) => rt.plugin_map_controllers(),
+            }
+        }
         pub fn map_controller(&self) -> Option<&dyn PluginEBPFMapController> {
-            match self {
-                PluginMapCandidate::Engine(_) => None,
-                PluginMapCandidate::XdpPlugins(rt) => Some(rt.as_ref()),
-            }
+            self.controllers().map
         }
-        /// RIIR-NEEDS(3c-10): `candidate.(pluginEBPFPerCPUMapController)`.
         pub fn per_cpu_controller(&self) -> Option<&dyn PluginEBPFPerCPUMapController> {
-            match self {
-                PluginMapCandidate::Engine(_) => None,
-                PluginMapCandidate::XdpPlugins(rt) => Some(rt.as_ref()),
-            }
+            self.controllers().per_cpu
         }
-        /// RIIR-NEEDS(3c-10): `candidate.(pluginEBPFMapTransactionController)`.
         pub fn transaction_controller(&self) -> Option<&dyn PluginEBPFMapTransactionController> {
-            match self {
-                PluginMapCandidate::Engine(_) => None,
-                PluginMapCandidate::XdpPlugins(rt) => Some(rt.as_ref()),
-            }
+            self.controllers().transaction
         }
-        /// RIIR-NEEDS(3c-10): `candidate.(pluginEBPFMapScanController)`.
         pub fn scan_controller(&self) -> Option<&dyn PluginEBPFMapScanController> {
-            match self {
-                PluginMapCandidate::Engine(_) => None,
-                PluginMapCandidate::XdpPlugins(rt) => Some(rt.as_ref()),
-            }
+            self.controllers().scan
         }
-        /// RIIR-NEEDS(3c-10): `candidate.(pluginEBPFRingReadController)`.
         pub fn ring_read_controller(&self) -> Option<&dyn PluginEBPFRingReadController> {
-            match self {
-                PluginMapCandidate::Engine(_) => None,
-                PluginMapCandidate::XdpPlugins(rt) => Some(rt.as_ref()),
-            }
-        }
-    }
-
-    impl PluginEBPFMapController for KernelXDPPluginPipelineRuntime {
-        fn get_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<u8>> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::get_plugin_map_value (plugin_ebpf_maps_linux.go)")
-        }
-        fn put_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8], value: &[u8]) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::put_plugin_map_value (plugin_ebpf_maps_linux.go)")
-        }
-        fn delete_plugin_map_value(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::delete_plugin_map_value (plugin_ebpf_maps_linux.go)")
-        }
-        fn clear_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::clear_plugin_map (plugin_ebpf_maps_linux.go)")
-        }
-    }
-
-    impl PluginEBPFPerCPUMapController for KernelXDPPluginPipelineRuntime {
-        fn get_plugin_map_per_cpu_values(&self, plugin_id: &str, object_id: &str, map_name: &str, key: &[u8]) -> Result<Vec<Vec<u8>>> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::get_plugin_map_per_cpu_values (plugin_ebpf_maps_linux.go)")
-        }
-    }
-
-    impl PluginEBPFMapTransactionController for KernelXDPPluginPipelineRuntime {
-        fn transaction_plugin_maps(&self, plugin_id: &str, request: &PluginEBPFMapTransactionRequest) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::transaction_plugin_maps (plugin_ebpf_maps_linux.go)")
-        }
-    }
-
-    impl PluginEBPFMapScanController for KernelXDPPluginPipelineRuntime {
-        fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::scan_plugin_map (plugin_ebpf_maps_linux.go)")
-        }
-    }
-
-    impl PluginEBPFRingReadController for KernelXDPPluginPipelineRuntime {
-        fn read_plugin_ring_buffer(
-            &self,
-            plugin_id: &str,
-            object_id: &str,
-            map_name: &str,
-            request: &PluginEBPFRingReadRequest,
-        ) -> Result<PluginEBPFRingReadResult> {
-            todo!("RIIR-NEEDS(3c-10): KernelXDPPluginPipelineRuntime::read_plugin_ring_buffer (plugin_ebpf_maps_linux.go)")
+            self.controllers().ring_read
         }
     }
 

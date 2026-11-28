@@ -379,10 +379,10 @@ fn tc_attach_on_loopback() {
     netlink::filter_replace(&filter).unwrap();
     filter.fd = b.fd();
     netlink::filter_replace(&filter).unwrap();
-    // The dump has the classifier's head (handle 0) and the filter, as
-    // `tc filter show` and vishvananda's FilterList list them.
+    // The dump has the filter but not the classifier head (handle 0, no
+    // options), as vishvananda's FilterList returns it.
     let listed = netlink::filter_list(lo, netlink::HANDLE_MIN_INGRESS).unwrap();
-    assert_eq!(listed.iter().map(|f| f.handle).collect::<Vec<_>>(), vec![0, 10]);
+    assert_eq!(listed.iter().map(|f| f.handle).collect::<Vec<_>>(), vec![10]);
     let at = listed.iter().find(|f| f.handle == 10).unwrap();
     let bpf = at.bpf.clone().unwrap();
     assert_eq!((at.priority, at.handle, at.protocol, at.kind.as_str()), (20, 10, netlink::ETH_P_ALL, "bpf"));

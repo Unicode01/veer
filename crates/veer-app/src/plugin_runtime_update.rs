@@ -363,64 +363,10 @@ pub mod pending {
     use super::*;
     use crate::plugin_control_runtime::PluginControlRuntime;
 
-    const PLUGIN_DHCPV4_PLANS_RESOURCE_ID: &str = "dhcpv4_plans";
-    const PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID: &str = "egress_nat_plans";
-    const PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID: &str = "forward_rule_plans";
-    const PLUGIN_IPV6_ASSIGNMENT_PLANS_RESOURCE_ID: &str = "ipv6_assignment_plans";
-
-    fn has_resource(plugin: &LoadedPlugin, id: &str) -> bool {
-        plugin.resources.iter().any(|resource| resource.id == id)
-    }
-
-    /// Go `pluginHasDHCPv4PlansResource` (plugin_dhcpv4_plan.go, RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_has_dhcpv4_plans_resource(plugin: &LoadedPlugin) -> bool {
-        has_resource(plugin, PLUGIN_DHCPV4_PLANS_RESOURCE_ID)
-    }
-
-    /// Go `pluginResourceAffectsCoreDHCPv4` (RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_resource_affects_core_dhcpv4(resource: &PluginResource) -> bool {
-        resource.id == PLUGIN_DHCPV4_PLANS_RESOURCE_ID
-    }
-
-    /// Go `pluginHasEgressNATPlansResource` (plugin_egress_nat_plan.go, RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_has_egress_nat_plans_resource(plugin: &LoadedPlugin) -> bool {
-        has_resource(plugin, PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID)
-    }
-
-    /// Go `pluginResourceAffectsCoreEgressNAT` (RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_resource_affects_core_egress_nat(resource: &PluginResource) -> bool {
-        resource.id == PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID
-    }
-
-    /// Go `pluginHasForwardRulePlansResource` (plugin_forward_rule_plan.go, RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_has_forward_rule_plans_resource(plugin: &LoadedPlugin) -> bool {
-        has_resource(plugin, PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID)
-    }
-
-    /// Go `pluginResourceAffectsCoreForwardRules` (RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_resource_affects_core_forward_rules(resource: &PluginResource) -> bool {
-        resource.id == PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID
-    }
-
-    /// Go `pluginHasIPv6AssignmentPlansResource` (plugin_ipv6_assignment_plan.go, RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_has_ipv6_assignment_plans_resource(plugin: &LoadedPlugin) -> bool {
-        has_resource(plugin, PLUGIN_IPV6_ASSIGNMENT_PLANS_RESOURCE_ID)
-    }
-
-    /// Go `pluginResourceAffectsCoreIPv6Assignments` (RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_resource_affects_core_ipv6_assignments(resource: &PluginResource) -> bool {
-        resource.id == PLUGIN_IPV6_ASSIGNMENT_PLANS_RESOURCE_ID
-    }
-
-    /// Go `pluginCoreResourceStabilityAllowed` (plugin_egress_nat_plan.go,
-    /// RIIR-NEEDS(3c-10), faithful).
-    pub fn plugin_core_resource_stability_allowed(plugin: &LoadedPlugin, _cfg: Option<&Config>) -> bool {
-        let stability = go_trim_space(&veer_gocompat::strings::to_lower(&plugin.plugin_manifest__stability)).to_string();
-        matches!(
-            if stability.is_empty() { crate::plugin_runtime::PLUGIN_STABILITY_LAB } else { stability.as_str() },
-            crate::plugin_runtime::PLUGIN_STABILITY_STABLE | crate::plugin_runtime::PLUGIN_STABILITY_PREVIEW | crate::plugin_runtime::PLUGIN_STABILITY_LAB
-        )
-    }
+    pub use crate::plugin_dhcpv4_plan::{plugin_has_dhcpv4_plans_resource, plugin_resource_affects_core_dhcpv4};
+    pub use crate::plugin_egress_nat_plan::{plugin_core_resource_stability_allowed, plugin_has_egress_nat_plans_resource, plugin_resource_affects_core_egress_nat};
+    pub use crate::plugin_forward_rule_plan::{plugin_has_forward_rule_plans_resource, plugin_resource_affects_core_forward_rules};
+    pub use crate::plugin_ipv6_assignment_plan::{plugin_has_ipv6_assignment_plans_resource, plugin_resource_affects_core_ipv6_assignments};
 
     /// The control runtime as a data applier (Go's interface conversion).
     pub fn control_runtime_as_applier(runtime: Arc<dyn PluginControlRuntime>) -> Arc<dyn PluginRuntimeDataApplier> {
@@ -440,9 +386,9 @@ pub mod pending {
     }
 
     /// Go's `pm.kernelRuntime.(pluginRuntimeDataApplier)` and
-    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)`: no kernel runtime
-    /// applies resource data (none implements the interface in Go either,
-    /// checked by 3c-9); the plugin dataplane runtime is RIIR-NEEDS(3c-10).
+    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)`: none of the kernel and
+    /// plugin dataplane runtimes applies resource data (none implements the
+    /// interface in Go either).
     pub fn kernel_and_dataplane_appliers(_pm: &ProcessManager) -> Vec<Arc<dyn PluginRuntimeDataApplier>> {
         Vec::new()
     }
@@ -453,17 +399,6 @@ pub mod pending {
     }
 
     impl ProcessManager {
-        /// Go `reconcilePluginsForRuntime` (plugin_dataplane.go, RIIR-NEEDS(3c-10)).
-        pub fn reconcile_plugins_for_runtime(&self) -> PluginRuntimeSnapshot {
-            self.reconcile_plugins_for_runtime_with_error().0
-        }
-
-        /// Go `reconcilePluginsForRuntimeWithError` (plugin_dataplane.go,
-        /// RIIR-NEEDS(3c-10)).
-        pub fn reconcile_plugins_for_runtime_with_error(&self) -> (PluginRuntimeSnapshot, Result<()>) {
-            todo!("RIIR-NEEDS(3c-10): reconcile_plugins_for_runtime_with_error")
-        }
-
         /// Go `redistributeWorkers` (procmgr.go, RIIR-NEEDS(3d-1)).
         pub fn redistribute_workers(&self) {
             todo!("RIIR-NEEDS(3d-1): redistribute_workers")

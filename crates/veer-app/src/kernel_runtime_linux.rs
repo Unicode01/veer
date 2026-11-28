@@ -1318,6 +1318,19 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    /// The impl is in kernel_plugin_pipeline_linux.rs.
+    fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {
+        Some(self)
+    }
+
+    fn plugin_map_controllers(&self) -> crate::plugin_ebpf_maps::PluginEBPFMapControllers<'_> {
+        self.plugin_map_controllers_of_engine()
+    }
+
+    fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
+        LinuxKernelRuleRuntime::plugin_object_refs(self)
+    }
+
     /// The impl is in kernel_bridge_path_hold_linux.rs.
     fn as_path_hold_releaser(&self) -> Option<&dyn crate::kernel_runtime::KernelPathHoldReleaser> {
         Some(self)
@@ -3103,12 +3116,12 @@ impl TcRuntimeState {
         let mut update = PluginDirectTCUpdate::default();
         for att in &self.attachments {
             if let Some(filter) = &att.filter {
-                update.previous.insert(plugin_tc_filter_slot(filter), filter.clone());
+                update.previous.insert(plugin_tc_filter_slot(filter), Arc::new(filter.clone()));
             }
         }
         for att in attachments {
             if let Some(filter) = &att.filter {
-                update.installed.push(filter.clone());
+                update.installed.push(Arc::new(filter.clone()));
             }
         }
         if let Err(err) = update.rollback() {
@@ -5524,12 +5537,6 @@ fn kernel_nat_map_capacity_mode(limit: i64) -> &'static str {
 /// callers here when the real item needs something else.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::collections::BTreeMap;
-
-    use anyhow::Result;
-    use veer_ebpf::netlink::BpfFilter;
-
-    use crate::model::{Config, PluginCatalog};
 
     // ======== 3c-3: plugin_runtime.go ========
 
@@ -5552,74 +5559,13 @@ pub mod pending {
 
     // ======== 3c-10: plugin_dataplane*.go ========
 
-    /// Go `pluginRuntimeSnapshot` (RIIR-NEEDS(3c-10): the faithful copy in
-    /// plugin_control_runtime's pending).
-    pub use crate::plugin_control_runtime::PluginRuntimeSnapshot;
+    pub use crate::plugin_dataplane::PluginRuntimeSnapshot;
 
-    /// Go `loadedPluginObjectRef` (RIIR-NEEDS(3c-10): the faithful copy in
-    /// kernel_plugin_pipeline_linux's pending).
-    pub use crate::kernel_plugin_pipeline_linux::LoadedPluginObjectRef;
+    pub use crate::plugin_dataplane_linux::LoadedPluginObjectRef;
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane_reconcile_linux.go `pluginTCSlot`
-    /// (faithful).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct PluginTCSlot {
-        pub index: i64,
-        pub parent: u32,
-        pub priority: u16,
-        pub handle: u32,
-    }
+    pub use crate::plugin_dataplane_reconcile_linux::{plugin_tc_filter_slot, PluginDirectTCUpdate, PluginTCSlot};
 
-    /// RIIR-NEEDS(3c-10): plugin_dataplane_reconcile_linux.go
-    /// `pluginDirectTCUpdate` (the fields the core rollback fills; `next`
-    /// left out).
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginDirectTCUpdate {
-        pub previous: BTreeMap<PluginTCSlot, BpfFilter>,
-        pub installed: Vec<BpfFilter>,
-    }
-
-    impl PluginDirectTCUpdate {
-        /// RIIR-NEEDS(3c-10): `rollback`.
-        pub fn rollback(&mut self) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-10): PluginDirectTCUpdate::rollback")
-        }
-    }
-
-    /// RIIR-NEEDS(3c-10): `pluginTCFilterSlot`.
-    pub fn plugin_tc_filter_slot(filter: &BpfFilter) -> PluginTCSlot {
-        todo!("RIIR-NEEDS(3c-10): plugin_tc_filter_slot")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `ensurePluginCatalogControlRegistration`,
-    /// faithful when no plugin needs it (`pluginCatalogNeedsControlRegistration`:
-    /// an active plugin with a legacy control script and no registered
-    /// surface); the registration itself is 3c-10's.
-    pub fn ensure_plugin_catalog_control_registration(catalog: &mut PluginCatalog, cfg: Option<&Config>) {
-        let needs = catalog.plugins.iter().any(|plugin| {
-            !plugin.builtin
-                && plugin.status == crate::plugin_runtime::PLUGIN_STATUS_ACTIVE
-                && !plugin.control_main_path.is_empty()
-                && plugin.capabilities.is_empty()
-                && plugin.virtual_interfaces.is_empty()
-                && plugin.objects.is_empty()
-                && plugin.hooks.is_empty()
-                && plugin.resources.is_empty()
-                && plugin.actions.is_empty()
-                && plugin.services.is_empty()
-                && plugin.event_subscriptions.is_empty()
-                && plugin.ui.is_none()
-        });
-        if !needs {
-            return;
-        }
-        todo!("RIIR-NEEDS(3c-10): ensure_plugin_catalog_control_registration")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dataplane.go `loadPluginCatalogWithControlRegistration`.
-    pub fn load_plugin_catalog_with_control_registration(cfg: Option<&Config>) -> PluginCatalog {
-        todo!("RIIR-NEEDS(3c-10): load_plugin_catalog_with_control_registration")
-    }
+    pub use crate::plugin_dataplane::{ensure_plugin_catalog_control_registration, load_plugin_catalog_with_control_registration};
 
     // ======== 3b-7: egress_nat.go (ported; re-exported for the code above) ========
 

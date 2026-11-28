@@ -420,6 +420,12 @@ impl GroupSocket {
     }
 }
 
+impl std::os::fd::AsFd for GroupSocket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.fd)
+    }
+}
+
 impl AsRawFd for GroupSocket {
     fn as_raw_fd(&self) -> RawFd {
         self.fd()

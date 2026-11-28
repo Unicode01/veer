@@ -405,7 +405,7 @@ impl NetfilterPluginState {
     /// Go `attachmentsHealthyLocked`: one live link per desired hook, with
     /// the expected program, placement and priority, in the namespace it
     /// was attached in.
-    fn attachments_healthy_locked(&self, desired: &[KernelNetfilterPluginDesiredPlugin]) -> bool {
+    pub(crate) fn attachments_healthy_locked(&self, desired: &[KernelNetfilterPluginDesiredPlugin]) -> bool {
         let wanted: usize = desired.iter().map(|item| item.hooks.len()).sum();
         if wanted == 0 || wanted != self.attachments.len() || self.loaded.is_empty() {
             return false;

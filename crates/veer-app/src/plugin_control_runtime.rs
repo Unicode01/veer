@@ -299,6 +299,45 @@ pub trait PluginControlRuntime: PluginRuntimeDataApplier {
     fn as_plugin_control_manager(&self) -> Option<&PluginControlManager> {
         None
     }
+    /// `runtime.(pluginResourceMigrationTransactionRuntime)`.
+    fn as_resource_migration_transaction_runtime(&self) -> Option<&dyn crate::plugin_resource_migration::PluginResourceMigrationTransactionRuntime> {
+        self.as_plugin_control_manager().map(|manager| manager as _)
+    }
+    /// `runtime.(pluginControlEBPFStateMigrator)`.
+    fn as_ebpf_state_migrator(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginControlEBPFStateMigrator> {
+        self.as_plugin_control_manager().map(|manager| manager as _)
+    }
+    /// `runtime.(pluginControlPostDataplaneReconciler)`.
+    fn as_post_dataplane_reconciler(&self) -> Option<&dyn PluginControlPostDataplaneReconciler> {
+        self.as_plugin_control_manager().map(|manager| manager as _)
+    }
+    /// `runtime.(pluginControlRingReconciler)`.
+    fn as_ring_reconciler(&self) -> Option<&dyn PluginControlRingReconciler> {
+        self.as_plugin_control_manager().map(|manager| manager as _)
+    }
+}
+
+/// Go `pluginControlPostDataplaneReconciler`: replays runtime resources
+/// once the dataplanes are up; the failures by plugin (None for none).
+pub trait PluginControlPostDataplaneReconciler {
+    fn reapply_plugin_runtime_resources_after_dataplane(&self, catalog: &PluginCatalog, snapshot: &PluginRuntimeSnapshot) -> Option<BTreeMap<String, anyhow::Error>>;
+}
+
+impl PluginControlPostDataplaneReconciler for PluginControlManager {
+    fn reapply_plugin_runtime_resources_after_dataplane(&self, catalog: &PluginCatalog, snapshot: &PluginRuntimeSnapshot) -> Option<BTreeMap<String, anyhow::Error>> {
+        PluginControlManager::reapply_plugin_runtime_resources_after_dataplane(self, catalog, snapshot)
+    }
+}
+
+/// Go `pluginControlRingReconciler`.
+pub trait PluginControlRingReconciler {
+    fn reconcile_plugin_ring_subscriptions_after_dataplane(&self, snapshot: &PluginRuntimeSnapshot);
+}
+
+impl PluginControlRingReconciler for PluginControlManager {
+    fn reconcile_plugin_ring_subscriptions_after_dataplane(&self, snapshot: &PluginRuntimeSnapshot) {
+        PluginControlManager::reconcile_plugin_ring_subscriptions_after_dataplane(self, snapshot)
+    }
 }
 
 /// Go `disabledPluginControlRuntime`.

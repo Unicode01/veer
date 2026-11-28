@@ -134,89 +134,10 @@ pub fn load_effective_network_plan(db: Option<&dyn SqlRuleStore>, cfg: Option<&C
     Ok(plan)
 }
 
-/// Items of other groups' files this module uses. The plugin plan loaders
-/// and compilers are faithful up to their early returns (plugins disabled,
-/// no records), which is all the managed network paths without plugins
-/// reach; the rest is 3c-10's.
+/// Items of other groups' files this module uses: the plugin plan loaders
+/// and compilers (group 3c-10).
 pub mod pending {
-    use anyhow::Result;
-    use veer_store::PluginRecord;
-
-    use crate::db::SqlRuleStore;
-    use crate::egress_nat::EgressNATInterfaceSnapshot;
-    use crate::model::{Config, EgressNAT, IPv6Assignment, ManagedNetwork, ManagedNetworkReservation, PluginCatalog};
-
-    fn plugins_enabled(cfg: Option<&Config>) -> bool {
-        cfg.is_some_and(Config::plugins_enabled)
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dhcpv4_plan.go
-    /// `loadActivePluginDHCPv4PlanRecordsWithCatalog` (faithful while
-    /// plugins are disabled).
-    pub fn load_active_plugin_dhcpv4_plan_records_with_catalog(_db: &dyn SqlRuleStore, cfg: Option<&Config>, _catalog: Option<&PluginCatalog>) -> Result<Vec<PluginRecord>> {
-        if !plugins_enabled(cfg) {
-            return Ok(Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): load_active_plugin_dhcpv4_plan_records_with_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_dhcpv4_plan.go
-    /// `compilePluginDHCPv4PlansAndReservationsWithWarnings` (faithful
-    /// without records).
-    pub fn compile_plugin_dhcpv4_plans_and_reservations_with_warnings(
-        records: &[PluginRecord],
-        _existing: &[ManagedNetwork],
-    ) -> (Vec<ManagedNetwork>, Vec<ManagedNetworkReservation>, Vec<String>) {
-        if records.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): compile_plugin_dhcpv4_plans_and_reservations_with_warnings")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_egress_nat_plan.go
-    /// `loadActivePluginEgressNATPlanRecordsWithCatalog` (faithful while
-    /// plugins are disabled).
-    pub fn load_active_plugin_egress_nat_plan_records_with_catalog(_db: &dyn SqlRuleStore, cfg: Option<&Config>, _catalog: Option<&PluginCatalog>) -> Result<Vec<PluginRecord>> {
-        if !plugins_enabled(cfg) {
-            return Ok(Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): load_active_plugin_egress_nat_plan_records_with_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_egress_nat_plan.go
-    /// `compilePluginEgressNATPlansWithWarnings` (faithful without records).
-    pub fn compile_plugin_egress_nat_plans_with_warnings(
-        records: &[PluginRecord],
-        _existing: &[EgressNAT],
-        _snapshot: &EgressNATInterfaceSnapshot,
-    ) -> (Vec<EgressNAT>, Vec<String>) {
-        if records.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): compile_plugin_egress_nat_plans_with_warnings")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_ipv6_assignment_plan.go
-    /// `loadActivePluginIPv6AssignmentPlanRecordsWithCatalog` (faithful
-    /// while plugins are disabled).
-    pub fn load_active_plugin_ipv6_assignment_plan_records_with_catalog(
-        _db: &dyn SqlRuleStore,
-        cfg: Option<&Config>,
-        _catalog: Option<&PluginCatalog>,
-    ) -> Result<Vec<PluginRecord>> {
-        if !plugins_enabled(cfg) {
-            return Ok(Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): load_active_plugin_ipv6_assignment_plan_records_with_catalog")
-    }
-
-    /// RIIR-NEEDS(3c-10): plugin_ipv6_assignment_plan.go
-    /// `compilePluginIPv6AssignmentPlansWithWarnings` (faithful without
-    /// records).
-    pub fn compile_plugin_ipv6_assignment_plans_with_warnings(records: &[PluginRecord], _existing: &[IPv6Assignment]) -> (Vec<IPv6Assignment>, Vec<String>) {
-        if records.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        todo!("RIIR-NEEDS(3c-10): compile_plugin_ipv6_assignment_plans_with_warnings")
-    }
+    pub use crate::plugin_dhcpv4_plan::{compile_plugin_dhcpv4_plans_and_reservations_with_warnings, load_active_plugin_dhcpv4_plan_records_with_catalog};
+    pub use crate::plugin_egress_nat_plan::{compile_plugin_egress_nat_plans_with_warnings, load_active_plugin_egress_nat_plan_records_with_catalog};
+    pub use crate::plugin_ipv6_assignment_plan::{compile_plugin_ipv6_assignment_plans_with_warnings, load_active_plugin_ipv6_assignment_plan_records_with_catalog};
 }

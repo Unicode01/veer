@@ -1,9 +1,9 @@
 //! Port of internal/app/plugin_netfilter_test.go: the netfilter placement
 //! of hooks in the manifest, the required host feature and the hook
 //! bindings. TestPluginControlNetfilterHookRequiresNamespacePermission and
-//! TestPluginControlNetfilterHookEnforcesNamespaceAccess load a catalog with
-//! control registration (`loadPluginCatalogWithControlRegistration`), which
-//! is group 3c-10's.
+//! TestPluginControlNetfilterHookEnforcesNamespaceAccess register control
+//! scripts through the test engine and are in plugin_dataplane's unit
+//! tests.
 
 use veer_app::model::{LoadedPlugin, PluginCatalog, PluginHook, PluginManifest, PluginObject, PluginObjectProgram, PluginResource};
 use veer_app::plugin_hook_bindings::{apply_plugin_hook_bindings_from_db, PLUGIN_HOOK_BINDINGS_RESOURCE_ID};
