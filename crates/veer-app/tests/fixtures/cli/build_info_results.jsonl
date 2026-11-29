@@ -1,0 +1,35 @@
+{"json":"{\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false\n}\n","name":"no VCS data","text":"veer devel\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e\",\n  \"commit_time\": \"2026-11-24T08:00:00Z\",\n  \"build_id\": \"0123456789abcdef0123456789abcdef\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v0.4.2\"\n}\n","name":"release tag","text":"veer v0.4.2\n  revision:       6e32b95ab12c\n  commit time:    2026-11-24T08:00:00Z\n  build id:       0123456789abcdef0123456789abcdef\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/arm64\",\n  \"kernel_helper\": true,\n  \"module_version\": \"v1.3.0-rc.1\"\n}\n","name":"release candidate","text":"veer v1.3.0-rc.1\n  revision:       6e32b95ab12c\n  go:             go1.26.11 linux/arm64\n  kernel helper:  yes (veer kfuncs status)\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e\",\n  \"commit_time\": \"2026-11-08T12:00:00Z\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v1.2.4-0.20261108120000-6e32b95ab12c\"\n}\n","name":"untagged commit","text":"veer 6e32b95ab12c\n  commit time:    2026-11-08T12:00:00Z\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e\",\n  \"modified\": true,\n  \"commit_time\": \"2026-11-08T12:00:00Z\",\n  \"build_id\": \"nonce\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v1.2.3+dirty\"\n}\n","name":"modified tree","text":"veer 6e32b95ab12c-dirty\n  commit time:    2026-11-08T12:00:00Z\n  build id:       nonce\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false\n}\n","name":"revision only","text":"veer 6e32b95ab12c\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"abc123\",\n  \"modified\": true,\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false\n}\n","name":"short revision","text":"veer abc123-dirty\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"revision\": \"6e32b95ab12c\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v0.0.1\"\n}\n","name":"twelve character revision","text":"veer v0.0.1\n  revision:       6e32b95ab12c\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v1.2.4-0.20261108120000-6e32b95ab12c\"\n}\n","name":"pseudo version without revision","text":"veer v1.2.4-0.20261108120000-6e32b95ab12c\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"(devel)\"\n}\n","name":"devel module version","text":"veer (devel)\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/arm\",\n  \"kernel_helper\": true\n}\n","name":"kernel helper","text":"veer devel\n  go:             go1.26.11 linux/arm\n  kernel helper:  yes (veer kfuncs status)\n"}
+{"json":"{\n  \"build_id\": \"\\u003cnonce\\u0026amp\\u003e\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false\n}\n","name":"build id only","text":"veer devel\n  build id:       \u003cnonce\u0026amp\u003e\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"commit_time\": \"2026-11-29T16:02:30Z\",\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false\n}\n","name":"commit time only","text":"veer devel\n  commit time:    2026-11-29T16:02:30Z\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"modified\": true,\n  \"go_version\": \"go1.26.11\",\n  \"platform\": \"linux/amd64\",\n  \"kernel_helper\": false,\n  \"module_version\": \"v0.4.2+dirty\"\n}\n","name":"modified without revision","text":"veer v0.4.2+dirty\n  go:             go1.26.11 linux/amd64\n  kernel helper:  no\n"}
+{"json":"{\n  \"go_version\": \"\",\n  \"platform\": \"\",\n  \"kernel_helper\": false\n}\n","name":"empty toolchain","text":"veer devel\n  go:              \n  kernel helper:  no\n"}
+{"match":true,"pattern":"v1.2.3"}
+{"match":true,"pattern":"v0.4.2"}
+{"match":true,"pattern":"v1.3.0-rc.1"}
+{"match":true,"pattern":"v1.3.0-rc..1"}
+{"match":true,"pattern":"v10.20.30-A.b9"}
+{"match":false,"pattern":"v1.2.3-"}
+{"match":false,"pattern":"v1.2.3+dirty"}
+{"match":false,"pattern":"v1.2.3-rc+meta"}
+{"match":false,"pattern":"v1.2"}
+{"match":false,"pattern":"1.2.3"}
+{"match":false,"pattern":"v1.2.3-rc_1"}
+{"match":false,"pattern":"v1.2.3.4"}
+{"match":false,"pattern":"v1.2.3-0.20261108120000-6e32b95ab12c"}
+{"match":false,"pattern":""}
+{"match":false,"pattern":"V1.2.3"}
+{"match":true,"pattern":"v01.2.3"}
+{"match":false,"pattern":"v1.2.3\n"}
+{"match":false,"pattern":"v１.2.3"}
+{"match":false,"pattern":"v1.2.3-rc.1-x"}
+{"match":false,"pattern":"v1.2.3-é"}

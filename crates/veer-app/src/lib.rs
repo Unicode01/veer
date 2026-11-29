@@ -14,6 +14,7 @@ pub mod api_pprof;
 pub mod api_request;
 pub mod api_tls;
 pub mod api_validation;
+pub mod cli_main;
 pub mod config;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;
@@ -322,6 +323,7 @@ pub mod procmgr_stats;
 pub mod procmgr_status;
 pub mod procmgr_workers;
 pub mod range_worker;
+pub mod run;
 pub mod runtime_env;
 pub mod runtime_support;
 pub mod shared_proxy;
@@ -332,6 +334,7 @@ pub mod shared_proxy_quic_initial;
 pub mod shared_proxy_tls;
 pub mod shared_site_domain;
 pub mod system_accounts;
+pub mod tls_cli;
 pub mod userspace_accept;
 pub mod userspace_binding;
 pub mod userspace_hotrestart;
@@ -342,8 +345,13 @@ pub mod web_auth;
 pub mod web_auth_api;
 pub mod worker;
 
-/// Entry point of the veer binary (Go `app.Main`); filled in by batch 3d.
-pub fn main() {
-    eprintln!("veer (Rust rewrite): not implemented yet");
-    std::process::exit(1);
+pub use cli_main::BuildStamp;
+
+/// Entry point of the veer binary (Go `app.Main(buildNonce)`, run.rs):
+/// `stamp` is what the build recorded (crates/veer/build.rs: the build
+/// nonce, the toolchain, the module version and the VCS settings).
+/// Arguments that are not UTF-8 are read lossily (Go took the bytes).
+pub fn main(stamp: BuildStamp) {
+    let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    run::veer_main(args, &stamp);
 }

@@ -1,0 +1,54 @@
+package app
+
+// Writes the Go side of crates/veer-app/tests/fixtures/cli/build_info_results.jsonl:
+// writeVeerBuildInfo (text) and `veer version --json`'s encoding of every
+// veerBuildInformation in build_info_cases.json, and releaseVersionPattern
+// on every string in its "patterns". Copy into a scratch riir-go-baseline
+// checkout (git archive) as internal/app/zz_riir_cli_build_info_test.go and
+// run with GOTOOLCHAIN=go1.26.11:
+//
+//	RIIR_CLI_BUILD_INFO_CASES=<cases.json> RIIR_CLI_BUILD_INFO_RESULTS=<out.jsonl> \
+//	    go test ./internal/app -run '^TestRIIRCLIBuildInfoFixtures$' -count=1
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+func TestRIIRCLIBuildInfoFixtures(t *testing.T) {
+	data, err := os.ReadFile(os.Getenv("RIIR_CLI_BUILD_INFO_CASES"))
+	if err != nil {
+		t.Skip("RIIR_CLI_BUILD_INFO_CASES not set")
+	}
+	var corpus struct {
+		Cases []struct {
+			Name string               `json:"name"`
+			Info veerBuildInformation `json:"info"`
+		} `json:"cases"`
+		Patterns []string `json:"patterns"`
+	}
+	if err := json.Unmarshal(data, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range corpus.Cases {
+		var text, js bytes.Buffer
+		writeVeerBuildInfo(&text, c.Info)
+		encoder := json.NewEncoder(&js)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(c.Info); err != nil {
+			t.Fatal(err)
+		}
+		line, _ := json.Marshal(map[string]string{"name": c.Name, "text": text.String(), "json": js.String()})
+		out.Write(append(line, '\n'))
+	}
+	for _, p := range corpus.Patterns {
+		line, _ := json.Marshal(map[string]any{"pattern": p, "match": releaseVersionPattern.MatchString(p)})
+		out.Write(append(line, '\n'))
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_CLI_BUILD_INFO_RESULTS"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

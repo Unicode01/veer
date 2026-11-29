@@ -74,6 +74,11 @@ pub fn kernel_helper_cli_install_dir(value: &str) -> Result<(String, String)> {
         let dir = filepath::dir(&executable);
         return Ok((executable, dir));
     }
+    // Off Linux, a drive path is absolute too (the Windows host tests;
+    // gocompat's filepath has Unix rules). RIIR(coordinator).
+    if cfg!(not(unix)) && std::path::Path::new(value).is_absolute() {
+        return Ok((executable, value.to_string()));
+    }
     let dir = filepath::abs(value)?;
     Ok((executable, dir))
 }

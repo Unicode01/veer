@@ -705,76 +705,18 @@ pub(crate) mod fsx {
 
 /// Items of other groups' Go files the backup and restore need.
 pub mod pending {
-    use std::io::Write;
-
-    use veer_gocompat::flag::FlagSet;
-    use veer_gocompat::json;
-
     /// Go `pluginPackageStateSuffix` (plugin_package_types.go, 3c-12).
     pub use crate::plugin_package_types::PLUGIN_PACKAGE_STATE_SUFFIX;
 
     /// Go `pluginBlobUploadDirectoryName` (plugin_blob_store.go).
     pub use crate::plugin_blob_store::PLUGIN_BLOB_UPLOAD_DIRECTORY_NAME;
 
-    /// Go `veerCLIDatabaseFile` (cli_main.go, RIIR-NEEDS(coordinator),
-    /// faithful).
-    pub const VEER_CLI_DATABASE_FILE: &str = "forward.db";
+    /// cli_main.go `veerCLIDatabaseFile`, `applyInstallStateDefaults` and
+    /// `applyInstallStateDefaultsFrom`.
+    pub use crate::cli_main::{apply_install_state_defaults, apply_install_state_defaults_from, VEER_CLI_DATABASE_FILE};
 
     /// Go `writePluginPackageCLIJSON` (plugin_package_cli.go).
     pub use crate::plugin_package_cli::write_plugin_package_cli_json;
-
-    /// Go `applyInstallStateDefaults` (cli_main.go, RIIR-NEEDS(coordinator),
-    /// faithful): with no `--database` and no database in the current
-    /// directory, the install beside the executable.
-    pub fn apply_install_state_defaults(flags: &FlagSet, database: &mut String, plugins: &mut String, stderr: &mut dyn Write) {
-        let Ok(executable) = std::env::current_exe() else { return };
-        let install_dir = executable.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-        apply_install_state_defaults_from(&install_dir, flags, database, plugins, stderr);
-    }
-
-    /// Go `applyInstallStateDefaultsFrom`.
-    pub fn apply_install_state_defaults_from(install_dir: &str, flags: &FlagSet, database: &mut String, plugins: &mut String, stderr: &mut dyn Write) {
-        let set = flags.visit();
-        if set.iter().any(|name| name == "database") {
-            return;
-        }
-        if std::fs::metadata(database.as_str()).is_ok() {
-            return;
-        }
-        let candidate = super::paths::join(install_dir, VEER_CLI_DATABASE_FILE);
-        match std::fs::metadata(&candidate) {
-            Ok(info) if info.is_file() => {}
-            _ => return,
-        }
-        *database = candidate;
-        if !set.iter().any(|name| name == "plugins-dir") {
-            *plugins = install_plugins_dir(install_dir);
-        }
-        let _ = writeln!(stderr, "using the Veer install in {install_dir} (pass --database and --plugins-dir to override)");
-    }
-
-    veer_gocompat::go_json_struct! {
-        #[derive(Debug, Clone, Default)]
-        struct InstallConfig ["app.installConfig"] {
-            plugins_dir: String => "plugins_dir",
-        }
-    }
-
-    /// Go `installPluginsDir`: plugins_dir of the install's config.json,
-    /// relative to the install.
-    fn install_plugins_dir(install_dir: &str) -> String {
-        let mut value = crate::plugin_runtime::DEFAULT_PLUGINS_DIR.to_string();
-        if let Ok(data) = std::fs::read(super::paths::join(install_dir, "config.json")) {
-            let mut cfg = InstallConfig::default();
-            if json::unmarshal(&data, &mut cfg).is_ok() {
-                value = crate::config::normalize_plugins_dir(&cfg.plugins_dir);
-            }
-        }
-        if !value.starts_with('/') && !(cfg!(not(unix)) && value.as_bytes().get(1) == Some(&b':')) {
-            value = super::paths::join(install_dir, &value);
-        }
-        value
-    }
 
     /// Go `normalizePluginPackageEntryName` (plugin_package_archive.go, 3c-12).
     pub use crate::plugin_package_archive::normalize_plugin_package_entry_name;

@@ -212,17 +212,8 @@ pub fn write_hot_restart_check_report(w: &mut dyn Write, report: &HotRestartChec
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use anyhow::Result;
-    use veer_gocompat::flag::ParseError;
-
-    /// RIIR-NEEDS(coordinator): cli_main.go `cliFlagError` (faithful): -h
-    /// and --help are success, the FlagSet already printed the usage.
-    pub fn cli_flag_error(err: anyhow::Error) -> Result<()> {
-        if err.downcast_ref::<ParseError>().is_some_and(ParseError::is_help) {
-            return Ok(());
-        }
-        Err(err)
-    }
+    /// cli_main.go `cliFlagError`.
+    pub use crate::cli_main::cli_flag_error;
 
     pub use crate::kernel_module_cli::kernel_helper_cli_install_dir;
 }

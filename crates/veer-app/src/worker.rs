@@ -622,42 +622,11 @@ pub fn rule_status_message(generation: u64, status: &str, error: &str, failed_id
 
 /// Functions of other groups' files the workers use.
 pub mod pending {
-    use sha2::{Digest, Sha256};
-    use veer_gocompat::log;
-
     /// procmgr.go `sameUserspaceRuleConfig` (procmgr_assign.rs).
     pub use crate::procmgr_assign::same_userspace_rule_config;
 
-    /// RIIR-NEEDS(coordinator): run.go `computeBinaryHash` (faithful; the
-    /// daemon must hash the same way): lowercase hex SHA-256 of the
-    /// executable (`os.Executable`, which drops a " (deleted)" suffix), ""
-    /// when it cannot be read.
-    pub fn compute_binary_hash() -> String {
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(err) => {
-                log::printf!("compute binary hash: get executable: {}", veer_gocompat::os::io_text(&err));
-                return String::new();
-            }
-        };
-        let mut path = exe.to_string_lossy().into_owned();
-        if let Some(stripped) = path.strip_suffix(" (deleted)") {
-            path = stripped.to_string();
-        }
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(err) => {
-                log::printf!("compute binary hash: open executable: {}", veer_gocompat::os::path_error("open", &path, &err));
-                return String::new();
-            }
-        };
-        let mut hasher = Sha256::new();
-        if let Err(err) = std::io::copy(&mut file, &mut hasher) {
-            log::printf!("compute binary hash: read executable: {}", veer_gocompat::os::path_error("read", &path, &err));
-            return String::new();
-        }
-        hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
-    }
+    /// run.go `computeBinaryHash`.
+    pub use crate::run::compute_binary_hash;
 }
 
 #[cfg(test)]

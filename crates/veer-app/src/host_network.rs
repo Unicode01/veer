@@ -15,9 +15,9 @@ use anyhow::Result;
 use crate::gosync::RwLock;
 pub use crate::model::HostNetworkInterface;
 /// Go model.go aliases `InterfaceInfo = netinfo.InterfaceInfo` and
-/// `HostInterfaceAddress = netinfo.HostInterfaceAddress`.
-// RIIR-NEEDS(coordinator): typegen could emit these two aliases in model.rs
-// next to HostNetworkInterface.
+/// `HostInterfaceAddress = netinfo.HostInterfaceAddress`: a Go type alias
+/// is the same type, as this re-export is (callers name them through this
+/// module; typegen emits no aliases).
 pub use veer_model::netinfo::{HostInterfaceAddress, InterfaceInfo};
 
 /// A replacement for [`load_host_network_interfaces`] (Go

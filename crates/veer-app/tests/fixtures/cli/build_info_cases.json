@@ -1,0 +1,24 @@
+{
+ "cases": [
+  {"name": "no VCS data", "info": {"go_version": "go1.26.11", "platform": "linux/amd64"}},
+  {"name": "release tag", "info": {"revision": "6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e", "commit_time": "2026-11-24T08:00:00Z", "build_id": "0123456789abcdef0123456789abcdef", "go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v0.4.2"}},
+  {"name": "release candidate", "info": {"revision": "6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e", "go_version": "go1.26.11", "platform": "linux/arm64", "kernel_helper": true, "module_version": "v1.3.0-rc.1"}},
+  {"name": "untagged commit", "info": {"revision": "6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e", "commit_time": "2026-11-08T12:00:00Z", "go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v1.2.4-0.20261108120000-6e32b95ab12c"}},
+  {"name": "modified tree", "info": {"revision": "6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e", "modified": true, "commit_time": "2026-11-08T12:00:00Z", "build_id": "nonce", "go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v1.2.3+dirty"}},
+  {"name": "revision only", "info": {"revision": "6e32b95ab12cd34ef56ab78cd90ef12ab34cd56e", "go_version": "go1.26.11", "platform": "linux/amd64"}},
+  {"name": "short revision", "info": {"revision": "abc123", "modified": true, "go_version": "go1.26.11", "platform": "linux/amd64"}},
+  {"name": "twelve character revision", "info": {"revision": "6e32b95ab12c", "go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v0.0.1"}},
+  {"name": "pseudo version without revision", "info": {"go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v1.2.4-0.20261108120000-6e32b95ab12c"}},
+  {"name": "devel module version", "info": {"go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "(devel)"}},
+  {"name": "kernel helper", "info": {"go_version": "go1.26.11", "platform": "linux/arm", "kernel_helper": true}},
+  {"name": "build id only", "info": {"build_id": "<nonce&amp>", "go_version": "go1.26.11", "platform": "linux/amd64"}},
+  {"name": "commit time only", "info": {"commit_time": "2026-11-29T16:02:30Z", "go_version": "go1.26.11", "platform": "linux/amd64"}},
+  {"name": "modified without revision", "info": {"modified": true, "go_version": "go1.26.11", "platform": "linux/amd64", "module_version": "v0.4.2+dirty"}},
+  {"name": "empty toolchain", "info": {}}
+ ],
+ "patterns": [
+  "v1.2.3", "v0.4.2", "v1.3.0-rc.1", "v1.3.0-rc..1", "v10.20.30-A.b9", "v1.2.3-", "v1.2.3+dirty", "v1.2.3-rc+meta",
+  "v1.2", "1.2.3", "v1.2.3-rc_1", "v1.2.3.4", "v1.2.3-0.20261108120000-6e32b95ab12c", "", "V1.2.3", "v01.2.3",
+  "v1.2.3\n", "v１.2.3", "v1.2.3-rc.1-x", "v1.2.3-é"
+ ]
+}

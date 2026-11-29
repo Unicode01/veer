@@ -289,48 +289,56 @@ pub struct Leaf {
     pub public_key_algorithm: Vec<u8>,
 }
 
-/// Go `x509.ParseCertificate`, reading what [`Leaf`] holds.
+/// Go `x509.ParseCertificate`, reading what [`Leaf`] holds. The structure
+/// is checked in Go's order with Go's texts (`x509: malformed tbs
+/// certificate`, `... serial number`, ...; RIIR(coordinator): the texts
+/// reach `veer tls fingerprint`), the trailing data last.
 pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
-    let mut top = Der::new(der);
-    let cert = top.expect(0x30)?;
-    if !top.is_empty() {
-        return Err(anyhow!("x509: trailing data"));
+    fn step<'a>(r: Result<Tlv<'a>>, what: &str) -> Result<Tlv<'a>> {
+        r.map_err(|_| anyhow!("x509: malformed {what}"))
     }
+    let mut top = Der::new(der);
+    let cert = step(top.expect(0x30), "certificate")?;
     let mut c = Der::new(cert.body);
-    let tbs = c.expect(0x30)?;
-    c.expect(0x30)?;
-    c.expect(0x03)?;
+    let tbs = step(c.expect(0x30), "tbs certificate")?;
     let mut t = Der::new(tbs.body);
     if t.peek_tag() == Some(0xa0) {
-        t.next()?;
+        let version = step(t.next(), "version")?;
+        step(Der::new(version.body).expect(0x02), "version")?;
     }
-    t.expect(0x02)?;
-    t.expect(0x30)?;
-    t.expect(0x30)?;
-    let validity = t.expect(0x30)?;
+    step(t.expect(0x02), "serial number")?;
+    let inner_sig = step(t.expect(0x30), "signature algorithm identifier")?;
+    let outer_sig = step(c.expect(0x30), "algorithm identifier")?;
+    if inner_sig.body != outer_sig.body {
+        return Err(anyhow!("x509: inner and outer signature algorithm identifiers don't match"));
+    }
+    step(t.expect(0x30), "issuer")?;
+    let validity = step(t.expect(0x30), "validity")?;
     let mut v = Der::new(validity.body);
-    let nb = v.next()?;
-    let na = v.next()?;
+    let nb = step(v.next(), "validity")?;
+    let na = step(v.next(), "validity")?;
     let mut leaf = Leaf { not_before: parse_der_time(&nb)?, not_after: parse_der_time(&na)?, ..Default::default() };
-    let subject = t.expect(0x30)?;
+    let subject = step(t.expect(0x30), "subject")?;
     let mut rdns = Der::new(subject.body);
+    // Go parseName.
+    let invalid = |what: &str| anyhow!("x509: invalid RDNSequence{what}");
     while !rdns.is_empty() {
-        let rdn = rdns.expect(0x31)?;
+        let rdn = rdns.expect(0x31).map_err(|_| invalid(""))?;
         let mut atvs = Der::new(rdn.body);
         while !atvs.is_empty() {
-            let atv = atvs.expect(0x30)?;
+            let atv = atvs.expect(0x30).map_err(|_| invalid(": invalid attribute"))?;
             let mut a = Der::new(atv.body);
-            let id = a.expect(0x06)?;
-            let value = a.next()?;
+            let id = a.expect(0x06).map_err(|_| invalid(": invalid attribute type"))?;
+            let value = a.next().map_err(|_| invalid(": invalid attribute value"))?;
             if id.body == OID_CN {
                 leaf.common_name = String::from_utf8_lossy(value.body).into_owned();
             }
         }
     }
-    let spki = t.expect(0x30)?;
+    let spki = step(t.expect(0x30), "spki")?;
     let mut s = Der::new(spki.body);
-    let alg = s.expect(0x30)?;
-    leaf.public_key_algorithm = Der::new(alg.body).expect(0x06)?.body.to_vec();
+    let alg = step(s.expect(0x30), "public key algorithm identifier")?;
+    leaf.public_key_algorithm = Der::new(alg.body).expect(0x06).map_err(|_| anyhow!("x509: malformed OID"))?.body.to_vec();
     while !t.is_empty() {
         let item = t.next()?;
         if item.tag != 0xa3 {
@@ -369,6 +377,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
                 }
             }
         }
+    }
+    step(c.expect(0x03), "signature")?;
+    if !top.is_empty() {
+        return Err(anyhow!("x509: trailing data"));
     }
     let _ = cert.raw;
     Ok(leaf)
