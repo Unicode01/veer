@@ -867,9 +867,9 @@ ipv4_address, remark`; status view adds `managed_network_name`,
 - **DELETE `?id=`** (`:344-377`): 200 **`{"id":N}`** (differs from other
   deletes).
 - **GET `/api/managed-network-reservation-candidates`** (`:185-192`):
-  `[]ManagedNetworkReservationCandidate` (`app/model.go:191-208`; `[]` when
-  no enabled networks; **UNSURE** may be `null` when networks exist but no
-  candidates). Fields: `managed_network_id`, `managed_network_name`,
+  `[]ManagedNetworkReservationCandidate` (`app/model.go:191-208`; always an
+  array, `[]` when there are no networks or no candidates:
+  `fromManagedNetReservationCandidates` substitutes `[]`). Fields: `managed_network_id`, `managed_network_name`,
   `managed_network_bridge`, `pve_vmid`?, `pve_guest_name`?, `pve_guest_nic`?,
   `child_interface`, `mac_address`, `suggested_ipv4`, `ipv4_candidates`?,
   `suggested_remark`, `status`, `status_message`?, `existing_reservation_id`?,
@@ -888,9 +888,8 @@ so runtime keys may be posted back harmlessly.
   prefixes, sorted by id, runtime stats merged; `[]`.
 - **POST/PUT** (`:109-187`): `normalizeAndValidateIPv6Assignment`
   (`app/ipv6_assignment.go:394`); PUT `id` required (`update/id/is required`)
-  and `ipv6 assignment not found` → 404. 200 → item. **UNSURE** whether
-  create forces `enabled=true` (no explicit assignment seen; the UI sends
-  `enabled`).
+  and `ipv6 assignment not found` → 404. 200 → item. Create stores the
+  body's `enabled` as sent (absent means `false`; the UI sends it).
 - **DELETE `?id=`** (`:189-222`) → `{"status":"deleted"}`.
 - Writes queue a managed-network runtime reload (`:62-67`).
 
@@ -970,8 +969,8 @@ each array non-null and sorted by id.
 (`app/plugin_runtime.go:122-128`): `external_plugins_enabled`, `directory`,
 `runtime` (`PluginRuntimeCapabilities`), `hot_reload`? (`:130-148`),
 `plugins` ([]LoadedPlugin). Full object model belongs to the plugin
-inventory. **UNSURE** whether `plugins` can be `null` (builtin `veer_core`
-is always present per docs).
+inventory. `plugins` is never `null`: the catalog starts from the builtin
+`veer_core` entry (`loadPluginCatalogWithState`).
 
 **GET `/api/plugin-sdk-contract`** → `currentPluginSDKAPIContract()`
 (`app/api.go:332-338`).
@@ -1225,8 +1224,9 @@ Risk ranking (highest first):
 
 Open questions (UNSURE): hot-restart listener sequencing (§1.1);
 `/debug/pprof` replacement (§5.1); timestamp time zones in kernel-runtime
-and managed-network reload views (§2.4); IPv6 assignment `enabled` on create (§5.9);
-candidates/plugins arrays possibly `null` (§5.8, §5.12); FileServer
-directory listings and method-agnostic static serving (§6); Go
-`mime.TypeByExtension` reading host `/etc/mime.types` for plugin assets
-(§5.12).
+and managed-network reload views (§2.4); FileServer directory listings
+and method-agnostic static serving (§6). Settled by 3d-3: IPv6 create keeps
+the body's `enabled` (§5.9), the candidates and plugins arrays are never
+`null` (§5.8, §5.12), and plugin asset types follow Go's
+`mime.TypeByExtension` including the host's mime files on Linux (gohttp's
+mime port reads them the same way).
