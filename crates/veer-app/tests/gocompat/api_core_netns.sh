@@ -1,13 +1,15 @@
 #!/bin/sh
-# The API corpus of group 3d-2 (tests/fixtures/api/cases.json, profile
-# "core") validates against the host's interfaces. This runs it in a
+# The API corpus of groups 3d-2 and 3d-3 (tests/fixtures/api/cases.json,
+# profiles "core" and "plugins") validates against the host's interfaces. This runs it in a
 # private network namespace holding a fixed set of links, the same for Go
 # and Rust, with a private mount namespace (/run/netns tmpfs, its own
 # bpffs). Linux, as root; the host's network is not touched.
 #
 # usage:
 #   api_core_netns.sh go <go test binary> <cases.json> <results.jsonl>
-#       Go writes the results (the first line records the host data).
+#       Go writes the results (the first line records the host data); the
+#       fixture plugins of the "plugins" profile are read from plugins.json
+#       next to cases.json.
 #   api_core_netns.sh rust <rust lib test binary> [<rust results file>]
 #       Rust compares against its embedded results.jsonl, reading the
 #       namespace's links instead of the recorded host data. With
@@ -31,16 +33,16 @@ mkdir -p "$BPFFS"
 mount -t bpf bpf "$BPFFS"
 export VEER_TEST_BPFFS="$BPFFS"
 ip link set lo up
-ip link add veer-br0 type bridge
+ip link add veer-br0 address 02:00:00:00:30:01 type bridge
 ip addr add 198.51.100.1/24 dev veer-br0
-ip link add veer-tap0 type dummy
+ip link add veer-tap0 address 02:00:00:00:10:01 type dummy
 ip link set veer-tap0 master veer-br0
-ip link add veer-tap1 type dummy
+ip link add veer-tap1 address 02:00:00:00:10:02 type dummy
 ip link set veer-tap1 master veer-br0
-ip link add veer-wan0 type dummy
+ip link add veer-wan0 address 02:00:00:00:20:01 type dummy
 ip addr add 192.0.2.10/24 dev veer-wan0
 ip -6 addr add 2001:db8::10/64 dev veer-wan0 nodad
-ip link add veer-wan1 type dummy
+ip link add veer-wan1 address 02:00:00:00:20:02 type dummy
 ip addr add 203.0.113.10/24 dev veer-wan1
 status=0
 case "$1" in

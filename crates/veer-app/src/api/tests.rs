@@ -346,7 +346,7 @@ fn start_api_reports_bind_failure() {
 }
 
 #[test]
-fn route_table_auth_method_and_stub_order() {
+fn route_table_auth_and_method_order() {
     let db = open_test_db();
     let cfg = Arc::new(Config { web_token: "tok".into(), plugin_admin_token: "admin-tok".into(), ..Default::default() });
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
@@ -383,14 +383,19 @@ fn route_table_auth_method_and_stub_order() {
     assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
     let rec = call("POST", "/api/plugin-event-dead-letters/retry", &[bearer]);
     assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
-    assert_eq!(call("GET", "/api/plugin-event-dead-letters/retry", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]).code(), 501);
+    // With the admin token the handler's own method check answers.
+    let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
+    assert_eq!((rec.code(), rec.body_string().as_str()), (405, "method not allowed
+"));
     let rec = call("GET", "/api/plugin-admin/status", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
     assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}\n");
     // /api/plugins/ subtree: auth without the JSON preset headers.
     let rec = call("GET", "/api/plugins/x/assets/a.js", &[]);
     assert_eq!((rec.code(), rec.result_header().get("Cache-Control")), (401, "no-store"));
     let rec = call("GET", "/api/plugins/x/assets/a.js", &[bearer]);
-    assert_eq!((rec.code(), rec.result_header().get("X-Veer-Riir-Pending")), (501, "handlePluginAsset"));
+    assert_eq!((rec.code(), rec.body_string().as_str()), (404, "404 page not found
+"), "an unknown plugin's asset");
+    assert_eq!(rec.result_header().get("Cache-Control"), "");
     let no_admin = build_api_handler(Arc::new(Config { web_token: "tok".into(), ..Default::default() }), Some(db.db.clone()), None);
     let mut r = Request::new("POST", "/api/plugin-event-dead-letters/discard", Vec::new());
     r.header.set("Authorization", "Bearer tok");

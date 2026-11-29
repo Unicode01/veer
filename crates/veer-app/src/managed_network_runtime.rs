@@ -854,66 +854,11 @@ pub fn managed_network_hash(network_id: i64, key: &str) -> u64 {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use crate::config::go_trim_space;
-    use crate::model::ManagedNetwork;
-    use veer_gocompat::strings::to_lower;
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go
-    /// `managedNetworkBridgeModeCreate` (faithful).
-    pub const MANAGED_NETWORK_BRIDGE_MODE_CREATE: &str = veer_managednet::BRIDGE_MODE_CREATE;
-    /// RIIR-NEEDS(3d-3): `managedNetworkBridgeModeExisting` (faithful).
-    pub const MANAGED_NETWORK_BRIDGE_MODE_EXISTING: &str = veer_managednet::BRIDGE_MODE_EXISTING;
-    /// RIIR-NEEDS(3d-3): `managedNetworkIPv6AssignmentModeSingle128` (faithful).
-    pub const MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_SINGLE128: &str = veer_managednet::IPV6_ASSIGNMENT_MODE_SINGLE_128;
-    /// RIIR-NEEDS(3d-3): `managedNetworkIPv6AssignmentModePrefix64` (faithful).
-    pub const MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_PREFIX64: &str = veer_managednet::IPV6_ASSIGNMENT_MODE_PREFIX_64;
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go `normalizeManagedNetwork`
-    /// (faithful).
-    pub fn normalize_managed_network(mut item: ManagedNetwork) -> ManagedNetwork {
-        for field in [
-            &mut item.name,
-            &mut item.bridge,
-            &mut item.uplink_interface,
-            &mut item.i_pv4_cidr,
-            &mut item.i_pv4_gateway,
-            &mut item.i_pv4_pool_start,
-            &mut item.i_pv4_pool_end,
-            &mut item.i_pv4_dns_servers,
-            &mut item.i_pv6_parent_interface,
-            &mut item.i_pv6_parent_prefix,
-            &mut item.remark,
-        ] {
-            *field = go_trim_space(field).to_string();
-        }
-        item.bridge_mode = normalize_managed_network_bridge_mode(&item.bridge_mode);
-        item.i_pv6_assignment_mode = normalize_managed_network_ipv6_assignment_mode(&item.i_pv6_assignment_mode);
-        if item.bridge_mode == MANAGED_NETWORK_BRIDGE_MODE_EXISTING {
-            item.bridge_mtu = 0;
-            item.bridge_vlan_aware = false;
-        }
-        item
-    }
-
-    /// RIIR-NEEDS(3d-3): `normalizeManagedNetworkBridgeMode` (faithful).
-    pub fn normalize_managed_network_bridge_mode(value: &str) -> String {
-        let lowered = to_lower(go_trim_space(value));
-        match lowered.as_str() {
-            "" | MANAGED_NETWORK_BRIDGE_MODE_CREATE => MANAGED_NETWORK_BRIDGE_MODE_CREATE.to_string(),
-            MANAGED_NETWORK_BRIDGE_MODE_EXISTING => MANAGED_NETWORK_BRIDGE_MODE_EXISTING.to_string(),
-            _ => lowered,
-        }
-    }
-
-    /// RIIR-NEEDS(3d-3): `normalizeManagedNetworkIPv6AssignmentMode` (faithful).
-    pub fn normalize_managed_network_ipv6_assignment_mode(value: &str) -> String {
-        let lowered = to_lower(go_trim_space(value));
-        match lowered.as_str() {
-            "" | "single" | "single_ip" | "single_128" | "ip_128" => MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_SINGLE128.to_string(),
-            "prefix" | "prefix64" | "prefix_64" => MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_PREFIX64.to_string(),
-            _ => lowered,
-        }
-    }
+    /// api_managed_networks.go's modes and `normalizeManagedNetwork`.
+    pub use crate::api::managed_networks::{
+        normalize_managed_network, normalize_managed_network_bridge_mode, normalize_managed_network_ipv6_assignment_mode, MANAGED_NETWORK_BRIDGE_MODE_CREATE,
+        MANAGED_NETWORK_BRIDGE_MODE_EXISTING, MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_PREFIX64, MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_SINGLE128,
+    };
 
     /// api.go `ruleProtocolsOverlap` and api_validation.go's egress NAT
     /// scope helpers (api_validation.rs).

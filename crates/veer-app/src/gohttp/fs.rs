@@ -164,20 +164,182 @@ fn is_zero_time(t: &Option<GoTime>) -> bool {
     }
 }
 
-/// Go `http.ParseTime`.
+/// Go `http.ParseTime`: `http.TimeFormat` (RFC 1123 with "GMT"), RFC 850
+/// and ANSI C dates, in that order. RIIR-NEEDS(veer-gocompat): `GoTime`'s
+/// `parse`/`format` handle numeric layouts only, so the day and month
+/// names of these three layouts are parsed here, with Go's rules: names
+/// case-insensitive, two-digit day (space-padded for ANSI C), minute and
+/// second, a one- or two-digit hour, ranges checked, a two-digit year from
+/// 1969, any zone name read as UTC (Go makes an unknown abbreviation a
+/// zero-offset zone; these dates are GMT).
 pub fn parse_http_time(text: &str) -> Option<GoTime> {
-    for layout in [TIME_FORMAT, "Monday, 02-Jan-06 15:04:05 MST", "Mon Jan _2 15:04:05 2006"] {
-        if let Ok(t) = GoTime::parse(layout, text) {
-            return Some(t);
+    parse_rfc1123(text).or_else(|| parse_rfc850(text)).or_else(|| parse_ansic(text))
+}
+
+const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const LONG_DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const SHORT_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// A cursor over the text of a date (Go's `time.Parse` steps).
+struct DateText<'a>(&'a str);
+
+impl DateText<'_> {
+    /// Go `skip`: the literal, a space matching a run of spaces.
+    fn literal(&mut self, lit: &str) -> Option<()> {
+        let mut lit = lit;
+        while let Some(c) = lit.chars().next() {
+            if c == ' ' {
+                if !self.0.starts_with(' ') {
+                    return None;
+                }
+                lit = lit.trim_start_matches(' ');
+                self.0 = self.0.trim_start_matches(' ');
+                continue;
+            }
+            self.0 = self.0.strip_prefix(c)?;
+            lit = &lit[c.len_utf8()..];
         }
+        Some(())
     }
-    None
+
+    /// Go `lookup`: the index of the name the text starts with (ASCII
+    /// case-insensitive).
+    fn name(&mut self, names: &[&str]) -> Option<usize> {
+        for (i, name) in names.iter().enumerate() {
+            if self.0.len() >= name.len() && self.0.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
+                self.0 = &self.0[name.len()..];
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Go `getnum(s, fixed)`.
+    fn num(&mut self, fixed: bool) -> Option<i64> {
+        let b = self.0.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_digit() {
+            return None;
+        }
+        if b.len() < 2 || !b[1].is_ascii_digit() {
+            if fixed {
+                return None;
+            }
+            self.0 = &self.0[1..];
+            return Some((b[0] - b'0') as i64);
+        }
+        self.0 = &self.0[2..];
+        Some(((b[0] - b'0') * 10 + (b[1] - b'0')) as i64)
+    }
+
+    fn digits(&mut self, n: usize) -> Option<i64> {
+        let b = self.0.as_bytes();
+        if b.len() < n || !b[..n].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        self.0 = &self.0[n..];
+        Some(b[..n].iter().fold(0, |acc, d| acc * 10 + (d - b'0') as i64))
+    }
+
+    /// Go's `stdTZ`: an upper-case zone abbreviation (3 to 5 letters, or
+    /// "UTC"/"GMT" forms Go accepts); the offset is UTC here.
+    fn zone(&mut self) -> Option<()> {
+        let n = self.0.bytes().take_while(u8::is_ascii_uppercase).count();
+        if n < 3 {
+            return None;
+        }
+        self.0 = &self.0[n..];
+        Some(())
+    }
+
+    fn clock(&mut self) -> Option<(i64, i64, i64)> {
+        let hour = self.num(false)?;
+        self.literal(":")?;
+        let min = self.num(true)?;
+        self.literal(":")?;
+        let sec = self.num(true)?;
+        (hour < 24 && min < 60 && sec < 60).then_some((hour, min, sec))
+    }
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn http_date(year: i64, month: i64, day: i64, (hour, min, sec): (i64, i64, i64)) -> Option<GoTime> {
+    (day >= 1 && day <= days_in(year, month)).then(|| GoTime::date(year, month, day, hour, min, sec, 0, veer_gocompat::time::Location::Utc))
+}
+
+fn parse_rfc1123(text: &str) -> Option<GoTime> {
+    let mut t = DateText(text);
+    t.name(&SHORT_DAYS)?;
+    t.literal(", ")?;
+    let day = t.num(true)?;
+    t.literal(" ")?;
+    let month = t.name(&SHORT_MONTHS)? as i64 + 1;
+    t.literal(" ")?;
+    let year = t.digits(4)?;
+    t.literal(" ")?;
+    let clock = t.clock()?;
+    t.literal(" GMT")?;
+    t.0.is_empty().then_some(())?;
+    http_date(year, month, day, clock)
+}
+
+fn parse_rfc850(text: &str) -> Option<GoTime> {
+    let mut t = DateText(text);
+    t.name(&LONG_DAYS)?;
+    t.literal(", ")?;
+    let day = t.num(true)?;
+    t.literal("-")?;
+    let month = t.name(&SHORT_MONTHS)? as i64 + 1;
+    t.literal("-")?;
+    let yy = t.digits(2)?;
+    let year = if yy >= 69 { 1900 + yy } else { 2000 + yy };
+    t.literal(" ")?;
+    let clock = t.clock()?;
+    t.literal(" ")?;
+    t.zone()?;
+    t.0.is_empty().then_some(())?;
+    http_date(year, month, day, clock)
+}
+
+fn parse_ansic(text: &str) -> Option<GoTime> {
+    let mut t = DateText(text);
+    t.name(&SHORT_DAYS)?;
+    t.literal(" ")?;
+    let month = t.name(&SHORT_MONTHS)? as i64 + 1;
+    t.literal(" ")?;
+    // Go `stdUnderDay`: a space then one digit, or two digits.
+    if t.0.starts_with(' ') {
+        t.0 = &t.0[1..];
+    }
+    let day = t.num(false)?;
+    t.literal(" ")?;
+    let clock = t.clock()?;
+    t.literal(" ")?;
+    let year = t.digits(4)?;
+    t.0.is_empty().then_some(())?;
+    http_date(year, month, day, clock)
+}
+
+/// `t.UTC().Format(http.TimeFormat)`. RIIR-NEEDS(veer-gocompat): see
+/// [`parse_http_time`].
+pub fn format_http_time(t: &GoTime) -> String {
+    let t = t.utc();
+    let (year, month, day, hour, min, sec) = t.fields();
+    let weekday = (t.unix_sec().div_euclid(86400) + 4).rem_euclid(7) as usize;
+    format!("{}, {day:02} {} {year:04} {hour:02}:{min:02}:{sec:02} GMT", SHORT_DAYS[weekday], SHORT_MONTHS[(month - 1) as usize])
 }
 
 fn set_last_modified(w: &mut ResponseWriter, modtime: &Option<GoTime>) {
     if let Some(t) = modtime {
         if !is_zero_time(modtime) {
-            w.header().set("Last-Modified", &t.utc().format(TIME_FORMAT));
+            w.header().set("Last-Modified", &format_http_time(t));
         }
     }
 }
@@ -677,6 +839,28 @@ mod tests {
         let mut w = ResponseWriter::new();
         server.serve_http(&mut w, &mut r);
         w
+    }
+
+    /// Go `http.TimeFormat` and `http.ParseTime` (net/http's three
+    /// layouts), as Go answers them.
+    #[test]
+    fn http_dates_format_and_parse_like_go() {
+        assert_eq!(format_http_time(&GoTime::unix(1700000000, 5)), "Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(format_http_time(&GoTime::unix(951782400, 0)), "Tue, 29 Feb 2000 00:00:00 GMT");
+        let at = |text: &str| parse_http_time(text).map(|t| t.unix_sec());
+        assert_eq!(at("Tue, 14 Nov 2023 22:13:20 GMT"), Some(1700000000));
+        assert_eq!(at("tue, 14 nov 2023 22:13:20 GMT"), Some(1700000000), "names fold case");
+        assert_eq!(at("Mon, 14 Nov 2023 22:13:20 GMT"), Some(1700000000), "the day name is not checked");
+        assert_eq!(at("Tue,  14 Nov 2023 22:13:20 GMT"), Some(1700000000), "a space matches a run");
+        assert_eq!(at("Tue, 14 Nov 2023 2:13:20 GMT"), Some(1699928000), "a one-digit hour");
+        assert_eq!(at("Tuesday, 14-Nov-23 22:13:20 GMT"), Some(1700000000));
+        assert_eq!(at("Friday, 14-Nov-69 22:13:20 UTC"), Some(-4067200), "a two-digit year from 1969");
+        assert_eq!(at("Wednesday, 14-Nov-68 22:13:20 UTC"), Some(3120156800), "68 is 2068");
+        assert_eq!(at("Tue Nov 14 22:13:20 2023"), Some(1700000000));
+        assert_eq!(at("Sun Nov  5 00:00:00 2023"), Some(1699142400));
+        for bad in ["", "Tue, 4 Nov 2023 22:13:20 GMT", "Tue, 31 Nov 2023 22:13:20 GMT", "Tue, 14 Nov 2023 24:00:00 GMT", "Tue, 14 Nov 2023 22:13:20 UTC", "Tue, 14 Nov 2023 22:13:20 GMT x", "2023-11-14T22:13:20Z"] {
+            assert_eq!(at(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

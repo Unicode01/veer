@@ -20,22 +20,15 @@ use std::sync::{Arc, Weak};
 
 use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, Value};
-use veer_gocompat::json::{self, GoValue};
+use veer_gocompat::json::GoValue;
 use veer_gocompat::log;
 use veer_store::{Db, PluginRecord};
 
 use super::host::{object_field, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
 use super::{PluginControlControllers, PluginControlManager, PluginControlVM};
-use crate::config::go_trim_space;
 use crate::gosync::Mutex;
-use crate::model::{
-    Config, LoadedPlugin, PluginAction, PluginCatalog, PluginResource, PluginResourceRecord,
-    PluginRuntimeState,
-};
-use crate::plugin_manifest::pending::{
-    plugin_control_has_permission, plugin_token_matches, PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS, PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES,
-    PLUGIN_TOKEN_PATTERN,
-};
+use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginResource, PluginResourceRecord, PluginRuntimeState};
+use crate::plugin_manifest::pending::plugin_control_has_permission;
 
 // ======== 3c-10: plugin_dataplane.go (ported) ========
 
@@ -138,166 +131,17 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
     }
 }
 
-/// Go `validatePluginActionRequest` (api_plugin_data.go, RIIR-NEEDS(3d-3)):
-/// faithful for actions without a request schema.
-pub fn validate_plugin_action_request(action: &PluginAction, payload: &[u8]) -> Result<()> {
-    if payload.len() as i64 > crate::plugin_manifest::pending::plugin_action_max_payload_bytes(action) {
-        return Err(anyhow!("payload exceeds action max_payload_bytes"));
-    }
-    if !action.request_schema.is_empty() {
-        todo!("RIIR-NEEDS(3d-3): validate_plugin_action_request schema")
-    }
-    Ok(())
-}
+/// Go `validatePluginActionRequest` and `validatePluginActionResponse`
+/// (plugin_action_schema.go).
+pub use crate::plugin_action_schema::{validate_plugin_action_request, validate_plugin_action_response};
 
-/// Go `validatePluginActionResponse` (RIIR-NEEDS(3d-3)): faithful for
-/// actions without a response schema.
-pub fn validate_plugin_action_response(action: &PluginAction, value: &GoValue) -> Result<()> {
-    if !action.response_schema.is_empty() {
-        todo!("RIIR-NEEDS(3d-3): validate_plugin_action_response schema")
-    }
-    Ok(())
-}
+// ======== 3d-3: api_plugin_data.go ========
 
-// ======== 3d-3: api_plugin_data.go (faithful) ========
-
-pub const PLUGIN_RESOURCE_LIST_DEFAULT_LIMIT: i64 = 1000;
-pub const PLUGIN_RESOURCE_LIST_HARD_LIMIT: i64 = 5000;
-
-/// Go `pluginRecordListPage`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PluginRecordListPage {
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// Go `normalizePluginRecordListPage` (RIIR-NEEDS(3d-3), faithful).
-pub fn normalize_plugin_record_list_page(limit: i64, has_limit: bool, offset: i64, has_offset: bool) -> Result<PluginRecordListPage> {
-    let limit = if has_limit { limit } else { PLUGIN_RESOURCE_LIST_DEFAULT_LIMIT };
-    let offset = if has_offset { offset } else { 0 };
-    if limit <= 0 || limit > PLUGIN_RESOURCE_LIST_HARD_LIMIT {
-        return Err(anyhow!("limit must be between 1 and {PLUGIN_RESOURCE_LIST_HARD_LIMIT}"));
-    }
-    if offset < 0 {
-        return Err(anyhow!("offset must be >= 0"));
-    }
-    Ok(PluginRecordListPage { limit, offset })
-}
-
-/// Go `url.PathUnescape`.
-fn path_unescape(value: &str) -> Result<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = |b: u8| (b as char).to_digit(16);
-            match (bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b))) {
-                (Some(hi), Some(lo)) => {
-                    out.push((hi * 16 + lo) as u8);
-                    i += 3;
-                }
-                _ => return Err(anyhow!("invalid URL escape")),
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Go `pluginPathToken` (RIIR-NEEDS(3d-3), faithful).
-pub fn plugin_path_token(value: &str) -> Result<String> {
-    let decoded = path_unescape(go_trim_space(value)).map_err(|_| anyhow!("invalid path token"))?;
-    let decoded = go_trim_space(&veer_gocompat::strings::to_lower(&decoded)).to_string();
-    if !plugin_token_matches(&decoded) {
-        return Err(anyhow!("token must match {PLUGIN_TOKEN_PATTERN}"));
-    }
-    Ok(decoded)
-}
-
-/// Go `canonicalPluginRecordJSON` (RIIR-NEEDS(3d-3), faithful).
-pub fn canonical_plugin_record_json(raw: &[u8]) -> Result<String> {
-    if raw.is_empty() {
-        return Err(anyhow!("data is required"));
-    }
-    if !json::valid(raw) {
-        return Err(anyhow!("data must be valid json"));
-    }
-    let mut decoder = json::Decoder::new(raw);
-    decoder.use_number();
-    let mut value = GoValue::Nil;
-    if decoder.decode(&mut value).is_err() {
-        return Err(anyhow!("data must be valid json"));
-    }
-    let out = json::marshal(&value).map_err(|err| anyhow!("marshal json: {err}"))?;
-    Ok(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Go `pluginResourceMaxRecordBytes` (faithful).
-pub fn plugin_resource_max_record_bytes(resource: &PluginResource) -> i64 {
-    if resource.max_record_bytes <= 0 {
-        PLUGIN_RESOURCE_DEFAULT_MAX_RECORD_BYTES
-    } else {
-        resource.max_record_bytes
-    }
-}
-
-/// Go `pluginResourceMaxRecords` (faithful).
-pub fn plugin_resource_max_records(resource: &PluginResource) -> i64 {
-    if resource.max_records <= 0 {
-        PLUGIN_RESOURCE_DEFAULT_MAX_RECORDS
-    } else {
-        resource.max_records
-    }
-}
-
-/// Go `pluginRecordDataJSON` (RIIR-NEEDS(3d-3), faithful).
-pub fn plugin_record_data_json(raw: &[u8], resource: &PluginResource) -> Result<String> {
-    if raw.is_empty() {
-        return Err(anyhow!("data is required"));
-    }
-    let out = canonical_plugin_record_json(raw)?;
-    if out.len() as i64 > plugin_resource_max_record_bytes(resource) {
-        return Err(anyhow!("data exceeds resource max_record_bytes"));
-    }
-    crate::plugin_schema::validate_plugin_schema(&resource.schema_digest, &resource.schema, out.as_bytes())
-        .map_err(|err| anyhow!("resource {} data {err:#}", resource.id))?;
-    Ok(out)
-}
-
-/// Go `pluginRecordDataJSONForUpdate` (RIIR-NEEDS(3d-3), faithful): the
-/// update with the stored secrets it omits or redacts kept.
-pub fn plugin_record_data_json_for_update(raw: &[u8], resource: &PluginResource, existing_data_json: &str) -> Result<String> {
-    let data_json = plugin_record_data_json(raw, resource)?;
-    if resource.secret_fields.is_empty() {
-        return Ok(data_json);
-    }
-    let (merged, changed) = crate::plugin_secret_fields::merge_plugin_secret_fields_for_update(data_json.as_bytes(), existing_data_json.as_bytes(), resource)?;
-    if !changed {
-        return Ok(data_json);
-    }
-    plugin_record_data_json(&merged, resource)
-}
-
-/// Go `redactPluginResourceData` (api_plugin_data.go, RIIR-NEEDS(3d-3)).
-pub use crate::plugin_secret_fields::redact_plugin_resource_data;
-
-/// Go `pluginResourceAllows` (RIIR-NEEDS(3d-3), faithful).
-pub fn plugin_resource_allows(resource: &PluginResource, method: &str) -> bool {
-    let method = go_trim_space(&veer_gocompat::strings::to_lower(method)).to_string();
-    resource.methods.iter().any(|value| *value == method)
-}
-
-/// Go `pluginResourceControlAllows` (RIIR-NEEDS(3d-3), faithful).
-pub fn plugin_resource_control_allows(resource: &PluginResource, method: &str) -> bool {
-    if resource.control_methods.is_empty() {
-        return plugin_resource_allows(resource, method);
-    }
-    let method = go_trim_space(&veer_gocompat::strings::to_lower(method)).to_string();
-    resource.control_methods.iter().any(|value| *value == method)
-}
+pub use crate::api::plugin_data::{
+    canonical_plugin_record_json, normalize_plugin_record_list_page, plugin_path_token, plugin_record_data_json, plugin_record_data_json_for_update,
+    plugin_resource_allows, plugin_resource_control_allows, plugin_resource_max_record_bytes, plugin_resource_max_records, redact_plugin_resource_data,
+    PluginRecordListPage, PLUGIN_RESOURCE_LIST_DEFAULT_LIMIT, PLUGIN_RESOURCE_LIST_HARD_LIMIT,
+};
 
 // ======== 3c-8: plugin_resource_migration.go (and 3c-13) ========
 

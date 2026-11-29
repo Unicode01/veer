@@ -2,9 +2,7 @@
 //!
 //! TestBundledVPNProfileSourceIPUpgradePreservesExistingRecords runs the
 //! bundled vpn_core native plugin's `onResourceMigrate` and needs its built
-//! library (the bundled-plugin runs); TestPluginResourceMigrationSurvivesCrashAndBlocksConcurrentWrites
-//! is ported with the store's refusal in place of its HTTP write (the API
-//! is group 3d's).
+//! library (the bundled-plugin runs).
 
 use std::sync::Arc;
 
@@ -115,13 +113,15 @@ exports.onReconcile = function () {
 }
 
 /// Go TestPluginResourceMigrationSurvivesCrashAndBlocksConcurrentWrites.
-/// Go writes through the HTTP API (group 3d) and expects 409 "migration is
-/// pending"; the refusal comes from the store check every writer runs.
 #[test]
 fn migration_survives_crash_and_blocks_concurrent_writes() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let cfg = test_config(&dir.0);
+    let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(crate::model::Config {
+        plugins_dir: dir.0.to_string_lossy().into_owned(),
+        web_token: "migration-token".into(),
+        ..Default::default()
+    }));
     write_resource_migration_plugin(&dir.0, "1.0.0", 1, MIGRATION_SCHEMA_V1, "");
     let rt = new_test_runtime(&db, &cfg);
     assert_plugin_reconcile_success(&rt, &test_catalog(&cfg, Some(&db)), "migration_plugin");
@@ -147,8 +147,12 @@ exports.onReconcile = function () {
     let pending_record = veer_store::get_plugin_record(&db.db, "migration_plugin", "profiles", "default").unwrap();
     assert_eq!(pending_record.data_json, r#"{"name":"pending","port":443}"#, "record written by migration owner");
 
-    let err = veer_store::ensure_plugin_resource_mutation_allowed(&db.db, "migration_plugin", "profiles").unwrap_err();
-    assert!(format!("{err:#}").contains("migration is pending") && plugin_resource_migration_error_is_pending(&err), "write during pending migration: {err:#}");
+    let handler = crate::api::build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), None);
+    let mut req = crate::gohttp::Request::new("PUT", "/api/plugins/migration_plugin/resources/profiles/default", br#"{"data":{"name":"changed","port":8443}}"#.to_vec());
+    req.header.set("Authorization", "Bearer migration-token");
+    let mut rec = crate::gohttp::ResponseWriter::for_request(&req);
+    crate::gohttp::Handler::serve_http(&*handler, &mut rec, &mut req);
+    assert!(rec.code() == 409 && rec.body_string().contains("migration is pending"), "write during pending migration status = {} body={}", rec.code(), rec.body_string());
 
     recover_pending_plugin_resource_migrations(&db).unwrap_or_else(|err| panic!("recoverPendingPluginResourceMigrations() error = {err:#}"));
     rt.rollback_plugin_resource_migration_transaction().unwrap_or_else(|err| panic!("clear recovered runtime migration: {err:#}"));

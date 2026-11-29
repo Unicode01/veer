@@ -134,7 +134,7 @@ mod tests {
 
     /// The request and response validation of Go
     /// TestPluginActionSchemasValidateHTTPRequestsAndQueryResponses (its
-    /// HTTP and control-runtime parts are 3d-3's and 3c-2's).
+    /// HTTP part is in api/plugin_tests.rs).
     #[test]
     fn plugin_action_schemas_validate_requests_and_responses() {
         let mut action = PluginAction {

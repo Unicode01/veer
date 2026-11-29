@@ -1,15 +1,20 @@
 //! Port of internal/app/plugin_assets.go: a plugin's static UI directory
-//! and entry page, and the file system its assets are served from.
-//!
-//! `handlePluginAsset` and `pluginAssetHandler` wrap Go's `http.FileServer`
-//! around [`PluginStaticFileSystem`]; they belong to the HTTP API
-//! (RIIR-NEEDS(3d-3): serve `/api/plugins/<id>/assets/` with
-//! `Cache-Control: no-store`, GET/HEAD only, 405 "method not allowed"
-//! otherwise, 404 for unknown plugins, through this file system).
+//! and entry page, the file system its assets are served from, and
+//! `/api/plugins/<id>/assets/` (`handlePluginAsset`, `pluginAssetHandler`:
+//! Go's `http.StripPrefix` and `http.FileServer` over
+//! [`PluginStaticFileSystem`], GET/HEAD only, `Cache-Control: no-store`).
 
 use std::fs::File;
+use std::io::Read;
 
 use anyhow::{anyhow, Result};
+use veer_gocompat::time::GoTime;
+use veer_store::Db;
+
+use crate::gohttp::fs::{File as HttpFile, FileInfo, FileServer, FileSystem, FsError};
+use crate::gohttp::{Handler, Request, ResponseWriter};
+use crate::model::Config;
+use crate::procmgr::ProcessManager;
 
 use crate::model::LoadedPlugin;
 use crate::plugin_manifest::pending::{PLUGIN_PACKAGE_MAX_ENTRY_BYTES, PLUGIN_STABILITY_PREVIEW, PLUGIN_STABILITY_STABLE};
@@ -111,6 +116,133 @@ impl PluginStaticFileSystem {
         }
         Ok(file)
     }
+}
+
+/// A file or directory [`PluginStaticFileSystem`] opened for Go's
+/// `http.FileServer`.
+struct PluginAssetFile {
+    info: FileInfo,
+    file: Option<File>,
+    dir: Option<cap_std::fs::Dir>,
+}
+
+/// Go's `toHTTPError` classes of an open error. An os.Root path that
+/// escapes the root is neither "not exist" nor "permission" in Go (500);
+/// cap-std reports it as permission denied.
+fn plugin_asset_fs_error(err: &std::io::Error) -> FsError {
+    if err.to_string().contains("outside of the filesystem") {
+        return FsError::Other(err.to_string());
+    }
+    match err.kind() {
+        std::io::ErrorKind::NotFound => FsError::NotExist,
+        std::io::ErrorKind::PermissionDenied => FsError::Permission,
+        // ENOTDIR: Go's os.ErrNotExist too (a file used as a directory).
+        _ if err.raw_os_error() == Some(20) && cfg!(unix) => FsError::NotExist,
+        _ => FsError::Other(err.to_string()),
+    }
+}
+
+fn mod_time_of(meta: &std::fs::Metadata) -> Option<GoTime> {
+    let modified = meta.modified().ok()?;
+    let d = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(GoTime::unix(d.as_secs() as i64, d.subsec_nanos() as i64))
+}
+
+impl FileSystem for PluginStaticFileSystem {
+    /// Go `pluginStaticFileSystem.Open` behind `http.FileServer`.
+    fn open(&self, name: &str) -> std::result::Result<Box<dyn HttpFile>, FsError> {
+        let clean = path_clean(&format!("/{}", name.trim_start_matches('/')));
+        let clean_name = match clean.trim_start_matches('/') {
+            "." => String::new(),
+            other => other.to_string(),
+        };
+        let root = cap_std::fs::Dir::open_ambient_dir(&self.root, cap_std::ambient_authority()).map_err(|err| plugin_asset_fs_error(&err))?;
+        let native_name = if clean_name.is_empty() { ".".to_string() } else { clean_name };
+        let meta = root.metadata(&native_name).map_err(|err| plugin_asset_fs_error(&err))?;
+        let base = if native_name == "." { ".".to_string() } else { crate::gohttp::url::path_base(&native_name) };
+        if !meta.is_dir() {
+            let file = root.open(&native_name).map_err(|err| plugin_asset_fs_error(&err))?.into_std();
+            let meta = file.metadata().map_err(|err| plugin_asset_fs_error(&err))?;
+            let info = FileInfo { name: base, size: meta.len() as i64, is_dir: false, mod_time: mod_time_of(&meta) };
+            return Ok(Box::new(PluginAssetFile { info, file: Some(file), dir: None }));
+        }
+        if root.open(format!("{native_name}/index.html")).is_err() {
+            return Err(FsError::NotExist);
+        }
+        let dir = root.open_dir(&native_name).map_err(|err| plugin_asset_fs_error(&err))?;
+        let dir_meta = dir.dir_metadata().map_err(|err| plugin_asset_fs_error(&err))?;
+        let modified = dir_meta.modified().ok().and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok());
+        let info = FileInfo { name: base, size: 0, is_dir: true, mod_time: modified.map(|d| GoTime::unix(d.as_secs() as i64, d.subsec_nanos() as i64)) };
+        Ok(Box::new(PluginAssetFile { info, file: None, dir: Some(dir) }))
+    }
+}
+
+impl HttpFile for PluginAssetFile {
+    fn stat(&self) -> std::result::Result<FileInfo, FsError> {
+        Ok(self.info.clone())
+    }
+
+    fn read_dir(&mut self) -> std::result::Result<Vec<FileInfo>, FsError> {
+        let Some(dir) = &self.dir else { return Err(FsError::Other("not a directory".into())) };
+        let mut entries = Vec::new();
+        for entry in dir.entries().map_err(|err| plugin_asset_fs_error(&err))? {
+            let entry = entry.map_err(|err| plugin_asset_fs_error(&err))?;
+            let meta = entry.metadata().map_err(|err| plugin_asset_fs_error(&err))?;
+            entries.push(FileInfo { name: entry.file_name().to_string_lossy().into_owned(), size: meta.len() as i64, is_dir: meta.is_dir(), mod_time: None });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn read_all(&mut self) -> std::result::Result<Vec<u8>, FsError> {
+        let Some(file) = &mut self.file else { return Err(FsError::Other("is a directory".into())) };
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).map_err(|err| plugin_asset_fs_error(&err))?;
+        Ok(out)
+    }
+}
+
+/// Go `pluginAssetHandler`: GET/HEAD, `Cache-Control: no-store`, then
+/// `http.StripPrefix(prefix, http.FileServer(fs))`.
+pub fn plugin_asset_handler(w: &mut ResponseWriter, r: &mut Request, prefix: &str, static_dir: &str) {
+    if r.method != "GET" && r.method != "HEAD" {
+        return crate::gohttp::error(w, "method not allowed", 405);
+    }
+    w.header().set("Cache-Control", "no-store");
+    // Go `http.StripPrefix`: both the path and a raw path must carry it.
+    let Some(path) = r.url.path.strip_prefix(prefix).map(str::to_string) else { return crate::gohttp::not_found(w, r) };
+    let raw_path = r.url.raw_path.strip_prefix(prefix).map(str::to_string);
+    if !r.url.raw_path.is_empty() && raw_path.is_none() {
+        return crate::gohttp::not_found(w, r);
+    }
+    let old_path = std::mem::replace(&mut r.url.path, path);
+    let old_raw = std::mem::replace(&mut r.url.raw_path, raw_path.unwrap_or_default());
+    FileServer { root: new_plugin_static_file_system(static_dir) }.serve_http(w, r);
+    r.url.path = old_path;
+    r.url.raw_path = old_raw;
+}
+
+/// Go `handlePluginAsset`: `/api/plugins/<id>/assets/<path>` of an active
+/// plugin with a static directory; the id is matched as written (not
+/// lower-cased).
+pub fn handle_plugin_asset(w: &mut ResponseWriter, r: &mut Request, cfg: &Config, db: Option<&Db>, pm: Option<&ProcessManager>) {
+    if r.method != "GET" && r.method != "HEAD" {
+        return crate::gohttp::error(w, "method not allowed", 405);
+    }
+    let rest = r.url.path.strip_prefix("/api/plugins/").unwrap_or(&r.url.path).to_string();
+    let parts: Vec<&str> = rest.splitn(3, '/').collect();
+    if parts.len() != 3 || parts[1] != "assets" || !crate::plugin_manifest::pending::plugin_id_matches(parts[0]) {
+        return crate::gohttp::not_found(w, r);
+    }
+    let id = parts[0];
+    let catalog = crate::api::plugin_data::control_api_plugin_catalog(cfg, db, pm);
+    for plugin in catalog.plugins.iter() {
+        if plugin.id() != id || plugin.status != crate::plugin_runtime::PLUGIN_STATUS_ACTIVE || plugin.static_dir.is_empty() || plugin.asset_base_path.is_empty() {
+            continue;
+        }
+        return plugin_asset_handler(w, r, &plugin.asset_base_path, &plugin.static_dir);
+    }
+    crate::gohttp::not_found(w, r)
 }
 
 #[cfg(test)]

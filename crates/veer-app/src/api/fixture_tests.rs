@@ -1,7 +1,11 @@
-//! The differential corpus of groups 3d-2a and 3d-2:
+//! The differential corpus of groups 3d-2a, 3d-2 and 3d-3:
 //! tests/fixtures/api/cases.json run against the Rust server on loopback,
 //! compared with Go's answers (results.jsonl from
-//! tests/gocompat/api_server_fixture_test.go.txt).
+//! tests/gocompat/api_server_fixture_test.go.txt). The "plugins" profile
+//! serves the fixture plugins of tests/fixtures/api/plugins.json, which
+//! both harnesses write into the profile's plugins directory (one fixed
+//! modification time); its process manager has the profile's database and
+//! configuration and is shutting down (no reconcile runs).
 //!
 //! Normalized on both sides (and only there): the Date header, the random
 //! session id and signature inside session cookies (the ticket's JSON is
@@ -10,7 +14,11 @@
 //! multipart boundaries, the server's loopback address, the test binary's
 //! directory (`{{exe_dir}}/`, under which the kernel runtime view shows the
 //! module path), the 8-character session ids in log lines, and bodies over
-//! 4 KiB (compared by SHA-256).
+//! 4 KiB (compared by SHA-256); for 3d-3 also the profile's directory
+//! (`{{dir}}`, the plugins directory is under it), record, audit and
+//! runtime status times, the managed network reload times and the catalog
+//! hot reload check and reload times (`<time>`),
+//! the secret store's random key ID and the host's uptime.
 //!
 //! Host data: Go ran the corpus in a network namespace with a fixed set of
 //! links (tests/gocompat/api_core_netns.sh) and recorded what its handlers
@@ -27,15 +35,17 @@
 //!
 //! Compare modes: "" everything; "status" and "status_body" for requests
 //! the HTTP parser decides (hyper's own replies differ in headers, see the
-//! deviations); "handler" for routes whose handler is a 3d-3 stub: a stub
-//! answer is skipped (Go's answer must then not be one the chain decides),
-//! any other answer is compared in full; "host": everything when the test
+//! deviations); "host": everything when the test
 //! reads the real host (`RIIR_API_REAL_HOST=1` in the namespace script),
 //! the status otherwise (the kernel runtime view reads the kernel's
 //! capabilities and every link's XDP support, which the injected data does
-//! not cover); "pprof": Go serves a profile, Rust 501.
+//! not cover); "host_summary": `/api/host-network`, whose host summary
+//! (name, kernel, uptime) is Go's recorded one in injected mode;
+//! "pprof": Go serves a profile, Rust 501.
 //!
 //! `RIIR_API_RUST_RESULTS=<file>` also writes the Rust lines there;
+//! `RIIR_API_DUMP_DIR=<dir>` (both harnesses) writes each hashed body, as
+//! compared, to `<dir>/<case name>.body`;
 //! `RIIR_API_GO_RESULTS=<file>` compares with that Go output instead of the
 //! embedded results.jsonl (a `veer_kfuncs` build against a Go binary built
 //! with `-tags veer_kfuncs`: the kernel runtime view says whether the
@@ -60,6 +70,7 @@ use crate::web_auth::{raw_url_decode, WebAuthOptions, WEB_SESSION_COOKIE_NAME};
 
 const CASES: &str = include_str!("../../tests/fixtures/api/cases.json");
 const RESULTS: &str = include_str!("../../tests/fixtures/api/results.jsonl");
+const PLUGINS: &str = include_str!("../../tests/fixtures/api/plugins.json");
 
 const TOKEN: &str = "corpus-web-token-0123456789";
 const ADMIN: &str = "corpus-admin-token-0123456789";
@@ -80,13 +91,32 @@ fn profile_config(name: &str) -> Config {
         }
         "tokenonly" => cfg.web_auth_realms_setting = Default::default(),
         "tls" => cfg.web_tls_setting = Some(Box::new(true)),
+        "plugins" => {
+            cfg = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(cfg);
+            cfg.plugins_remote_install_enabled = true;
+        }
         _ => {}
     }
     cfg
 }
 
+/// Go `riirAPIInstallPlugins`: the fixture plugins under `root`, every
+/// file with the fixture's modification time.
+fn install_plugins(root: &std::path::Path) {
+    let fixture: Value = serde_json::from_str(PLUGINS).unwrap();
+    let mtime = std::time::UNIX_EPOCH + Duration::from_secs(fixture["mtime_unix"].as_u64().unwrap());
+    for (name, content) in fixture["files"].as_object().unwrap() {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content.as_str().unwrap()).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    }
+}
+
 struct Profile {
     addr: SocketAddr,
+    /// The profile's directory as JSON shows it.
+    dir_json: String,
     pm: Arc<ProcessManager>,
     auth: Arc<WebAuth>,
     now: Arc<Mutex<GoTime>>,
@@ -100,9 +130,15 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     let _enter = rt.enter();
     let dir = TempDir::new();
     let files = standard_test_accounts(&dir);
-    let cfg = Arc::new(profile_config(name));
+    let mut cfg = profile_config(name);
+    cfg.plugins_dir = dir.join("plugins");
+    if name == "plugins" {
+        install_plugins(&dir.0.join("plugins"));
+    }
+    let cfg = Arc::new(cfg);
+    let dir_json = serde_json::to_string(&dir.0.to_string_lossy()).unwrap().trim_matches('"').to_string();
     let db = open_test_db();
-    let pm = Arc::new(profile_pm(name));
+    let pm = Arc::new(profile_pm(name, &db, &cfg));
     let now = Arc::new(Mutex::new(test_accounts_now()));
     let logs = Arc::new(Mutex::new(Vec::new()));
     let (clock, sink) = (Arc::clone(&now), Arc::clone(&logs));
@@ -124,7 +160,7 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = serve_api_listener(listener, handler, panel, Some(panel_relay), api_server_params()).unwrap();
-    Profile { addr, pm, auth, now, logs, server, _db: db, _dir: dir }
+    Profile { addr, dir_json, pm, auth, now, logs, server, _db: db, _dir: dir }
 }
 
 #[derive(Default, Clone)]
@@ -310,25 +346,36 @@ fn mask_session_ids(line: &str) -> String {
 
 fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<String>) -> Value {
     let addr = p.addr.to_string();
+    let mask_dir = |text: &str| if p.dir_json.is_empty() { text.to_string() } else { text.replace(&p.dir_json, "{{dir}}") };
     let mut logs: Vec<Value> =
-        logs.into_iter().map(|l| Value::String(mask_session_ids(&mask_client_port(&l.replace(&addr, "{{addr}}"))))).collect();
+        logs.into_iter().map(|l| Value::String(mask_session_ids(&mask_client_port(&mask_dir(&l.replace(&addr, "{{addr}}")))))).collect();
     let Some(resp) = resp else {
         return serde_json::json!({"name": name, "status": 0, "reason": "", "proto": "", "headers": [], "body": "", "framing": "", "logs": logs, "error": "no response"});
     };
     // A masked reconcile time leaves the body's length to the clock, a
     // masked binary directory to where the binary runs.
-    let timed = { let body = String::from_utf8_lossy(&resp.body); mask_reconcile_time(&body) != body };
+    let timed = { let body = String::from_utf8_lossy(&resp.body); mask_volatile(&body) != body };
     let exe_dir = exe_dir_json();
     let has_exe_dir = !exe_dir.is_empty() && String::from_utf8_lossy(&resp.body).contains(&exe_dir);
-    let mask_exe_dir = |text: &str| if has_exe_dir { text.replace(&exe_dir, "{{exe_dir}}/") } else { text.to_string() };
+    let has_dir = !p.dir_json.is_empty() && String::from_utf8_lossy(&resp.body).contains(&p.dir_json);
+    // The profile's directory first: it may lie under the binary's (a
+    // TMPDIR next to the test binary).
+    let mask_exe_dir = |text: &str| {
+        let text = if has_dir { mask_dir(text) } else { text.to_string() };
+        if has_exe_dir {
+            text.replace(&exe_dir, "{{exe_dir}}/")
+        } else {
+            text
+        }
+    };
     let mut headers: Vec<(String, String)> = resp
         .headers
         .iter()
         .map(|(k, v)| {
             let k = canonical(k);
-            let v = v.replace(&addr, "{{addr}}");
+            let v = mask_dir(&v.replace(&addr, "{{addr}}"));
             let v = match k.as_str() {
-                "Content-Length" if timed || has_exe_dir => "<length>".to_string(),
+                "Content-Length" if timed || has_exe_dir || has_dir => "<length>".to_string(),
                 "Date" => "<date>".to_string(),
                 "Set-Cookie" => normalize_cookie(&v),
                 _ => v,
@@ -339,13 +386,16 @@ fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<Strin
     headers.sort_by(|a, b| a.0.cmp(&b.0));
     let body_text = String::from_utf8(resp.body.clone()).ok().filter(|t| resp.body.len() <= 4096 && !t.contains('\u{FFFD}'));
     let body = match body_text {
-        Some(t) => mask_hex60(&mask_reconcile_time(&mask_csrf(&mask_exe_dir(&t).replace(&addr, "{{addr}}")))),
+        Some(t) => mask_hex60(&mask_volatile(&mask_csrf(&mask_exe_dir(&t).replace(&addr, "{{addr}}")))),
         None => {
             let hashed = match std::str::from_utf8(&resp.body) {
-                Ok(text) if timed => mask_reconcile_time(&mask_exe_dir(text)).into_bytes(),
-                Ok(text) if has_exe_dir => mask_exe_dir(text).into_bytes(),
+                Ok(text) if timed => mask_volatile(&mask_exe_dir(text)).into_bytes(),
+                Ok(text) if has_exe_dir || has_dir => mask_exe_dir(text).into_bytes(),
                 _ => resp.body.clone(),
             };
+            if let Ok(dir) = std::env::var("RIIR_API_DUMP_DIR") {
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.body", name.replace('/', "_"))), &hashed);
+            }
             format!("sha256:{}:{}", hex(&sha2::Sha256::digest(&hashed)), hashed.len())
         }
     };
@@ -408,22 +458,6 @@ fn exchange(rt: &tokio::runtime::Runtime, p: &Profile, c: &Value, saved: &BTreeM
     testclient::raw_exchange(p.addr, &request, head).ok()
 }
 
-/// Go's answers that only the chain gives.
-fn chain_decided(v: &Value) -> bool {
-    let status = v["status"].as_u64().unwrap_or(0);
-    let body = v["body"].as_str().unwrap_or("");
-    status == 401
-        || status == 429
-        || status == 403
-            && ["plugin administration API is disabled", "plugin administrator authorization is required", "remote plugin installation is disabled", "\"code\":\"csrf\"", "\"code\":\"cross_origin\""]
-                .iter()
-                .any(|m| body.contains(m))
-}
-
-fn header_value(v: &Value, name: &str) -> String {
-    v["headers"].as_array().into_iter().flatten().find(|h| h[0] == name).map(|h| h[1].as_str().unwrap_or("").to_string()).unwrap_or_default()
-}
-
 #[test]
 fn api_fixture_corpus_matches_go() {
     let go_results = std::env::var("RIIR_API_GO_RESULTS").ok().map(|path| std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")));
@@ -442,6 +476,7 @@ fn api_fixture_corpus_matches_go() {
         })
         .collect();
     let _host = want.get("<host>").filter(|_| std::env::var("RIIR_API_REAL_HOST").is_err()).map(HostData::install);
+    let host_summary = want.get("<host>").and_then(|record| record["host_summary"].as_str().map(str::to_string));
     let std_lines = Arc::new(Mutex::new(Vec::<String>::new()));
     struct Capture(Arc<Mutex<Vec<String>>>);
     impl std::io::Write for Capture {
@@ -485,6 +520,9 @@ fn api_fixture_corpus_matches_go() {
         }
         p.logs.lock().clear();
         std_lines.lock().clear();
+        if let Some(host) = &_host {
+            host.refresh();
+        }
         let resp = exchange(&rt, p, c, &saved[&profile]);
         std::thread::sleep(Duration::from_millis(20));
         let mut logs: Vec<String> = std::mem::take(&mut *p.logs.lock());
@@ -514,21 +552,32 @@ fn api_fixture_corpus_matches_go() {
             continue;
         };
         let mode = s(c, "compare");
-        let stub = got["status"] == 501 && !header_value(&got, "X-Veer-Riir-Pending").is_empty();
         let ok = match mode.as_str() {
-            "handler" if stub => {
-                skipped += 1;
-                if chain_decided(want) {
-                    failures.push(format!("{name}: Rust reached the stub, Go's chain answered {}", want["status"]));
-                }
-                continue;
-            }
             "pprof" => {
                 skipped += 1;
                 if !(got["status"] == 501 && want["status"] == 200) {
                     failures.push(format!("{name}: pprof Go {} Rust {}", want["status"], got["status"]));
                 }
                 continue;
+            }
+            "host_summary" if std::env::var("RIIR_API_REAL_HOST").is_err() => {
+                let summary = host_summary.as_deref().unwrap_or("");
+                let mut got = got.clone();
+                if let Some(body) = got["body"].as_str() {
+                    got["body"] = Value::String(replace_host_summary(body, summary));
+                }
+                for h in got["headers"].as_array_mut().into_iter().flatten() {
+                    if h[0] == "Content-Length" {
+                        h[1] = Value::String("<length>".into());
+                    }
+                }
+                let mut want = want.clone();
+                for h in want["headers"].as_array_mut().into_iter().flatten() {
+                    if h[0] == "Content-Length" {
+                        h[1] = Value::String("<length>".into());
+                    }
+                }
+                got == want
             }
             "status" => got["status"] == want["status"],
             "host" if std::env::var("RIIR_API_REAL_HOST").is_err() => got["status"] == want["status"],
@@ -547,7 +596,7 @@ fn api_fixture_corpus_matches_go() {
     if let Ok(path) = std::env::var("RIIR_API_RUST_RESULTS") {
         std::fs::write(path, got_lines.join("\n") + "\n").unwrap();
     }
-    eprintln!("api corpus: {compared} compared, {skipped} at stubs or pprof, {} failures", failures.len());
+    eprintln!("api corpus: {compared} compared, {skipped} pprof, {} failures", failures.len());
     assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
 }
 
@@ -557,12 +606,14 @@ fn api_fixture_corpus_matches_go() {
 const CORE_BINARY_HASH: &str = "corpus-binary-hash";
 
 /// Go `riirAPIProfilePM`: the "core" profile's manager is shutting down,
-/// so the reconcile after a write returns at once (superseded).
-fn profile_pm(profile: &str) -> ProcessManager {
-    if profile != "core" {
-        return ProcessManager::bare();
-    }
-    let pm = ProcessManager { binary_hash: CORE_BINARY_HASH.into(), ..ProcessManager::bare() };
+/// so the reconcile after a write returns at once (superseded); the
+/// "plugins" profile's too, with the profile's database and configuration.
+fn profile_pm(profile: &str, db: &TestDb, cfg: &Arc<Config>) -> ProcessManager {
+    let pm = match profile {
+        "core" => ProcessManager { binary_hash: CORE_BINARY_HASH.into(), ..ProcessManager::bare() },
+        "plugins" => ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::clone(cfg)), ..ProcessManager::bare() },
+        _ => return ProcessManager::bare(),
+    };
     pm.state.lock().shutting_down = true;
     pm
 }
@@ -745,18 +796,19 @@ fn exe_dir_json() -> String {
     quoted.trim_matches('"').to_string()
 }
 
-/// Go `riirAPIReconcileTime`: `"last_attempt_at":"..."` and
-/// `"last_applied_at":"..."` become `"<time>"`.
-fn mask_reconcile_time(body: &str) -> String {
+/// `"<key>":"..."` becomes `"<key>":"<replacement>"` (Go's
+/// `"(key|...)":"[^"]*"` regexps).
+fn mask_string_values(body: &str, keys: &[&str], replacement: &str) -> String {
     let mut out = body.to_string();
-    for key in ["\"last_attempt_at\":\"", "\"last_applied_at\":\""] {
+    for key in keys {
+        let key = format!("\"{key}\":\"");
         let mut masked = String::new();
         let mut rest = out.as_str();
-        while let Some(i) = rest.find(key) {
+        while let Some(i) = rest.find(&key) {
             let start = i + key.len();
             let Some(end) = rest[start..].find('"') else { break };
             masked.push_str(&rest[..start]);
-            masked.push_str("<time>");
+            masked.push_str(replacement);
             rest = &rest[start + end..];
         }
         masked.push_str(rest);
@@ -765,10 +817,47 @@ fn mask_reconcile_time(body: &str) -> String {
     out
 }
 
+/// Go `riirAPIMaskVolatile`: the reconcile times (`riirAPIReconcileTime`),
+/// the 3d-3 routes' times, the secret store's key ID and the uptime.
+fn mask_volatile(body: &str) -> String {
+    let out = mask_string_values(body, &["last_attempt_at", "last_applied_at"], "<time>");
+    let out = mask_string_values(
+        &out,
+        &["created_at", "updated_at", "due_at", "last_requested_at", "last_started_at", "last_completed_at", "rotated_at", "last_check_at", "last_reload_at"],
+        "<time>",
+    );
+    let out = mask_string_values(&out, &["active_key"], "<key>");
+    let key = "\"uptime_seconds\":";
+    let mut masked = String::new();
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find(key) {
+        let start = i + key.len();
+        let n = rest[start..].bytes().take_while(|c| c.is_ascii_digit() || b"-+.eE".contains(c)).count();
+        masked.push_str(&rest[..start]);
+        if n > 0 {
+            masked.push_str("\"<uptime>\"");
+        }
+        rest = &rest[start + n..];
+    }
+    masked.push_str(rest);
+    masked
+}
+
+/// The `/api/host-network` body with Go's recorded host summary in place
+/// of this host's (`{"interfaces":[...],"host":{...}}`).
+fn replace_host_summary(body: &str, summary: &str) -> String {
+    match body.rfind(",\"host\":") {
+        Some(i) => format!("{},\"host\":{summary}}}\n", &body[..i]),
+        None => body.to_string(),
+    }
+}
+
 /// The host data of Go's run (results.jsonl's `<host>` line), installed as
 /// the API's host data and the egress NAT inventory until dropped.
 struct HostData {
     _egress_guard: crate::gosync::MutexGuard<'static, ()>,
+    _managed_guard: crate::gosync::MutexGuard<'static, ()>,
+    host_network: Vec<crate::host_network::HostNetworkInterface>,
 }
 
 impl HostData {
@@ -796,8 +885,24 @@ impl HostData {
         }
         let egress_infos = infos.clone();
         crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(move || Ok(egress_infos.clone()))));
+        let managed_guard = super::managed_networks::managed_network_api_test_hook_guard();
+        let preview_infos = infos.clone();
+        *super::managed_networks::LOAD_INTERFACE_INFOS_FOR_MANAGED_NETWORK_PREVIEW_TESTS.write() = Some(Arc::new(move || Ok(preview_infos.clone())));
         crate::api_validation::set_host_validation_data_for_tests(Some(crate::api_validation::HostValidationDataOverride { interface_infos: infos, host_addrs }));
-        HostData { _egress_guard: egress_guard }
+        let host_network: Vec<crate::host_network::HostNetworkInterface> = match &record["host_network_interfaces"] {
+            Value::Null => Vec::new(),
+            value => veer_gocompat::json::from_slice(value.to_string().as_bytes()).expect("host_network_interfaces"),
+        };
+        let data = HostData { _egress_guard: egress_guard, _managed_guard: managed_guard, host_network };
+        data.refresh();
+        data
+    }
+
+    /// (Re)installs the host network inventory hook, which another test
+    /// may clear (it has no guard of its own).
+    fn refresh(&self) {
+        let items = self.host_network.clone();
+        crate::host_network::set_load_host_network_interfaces_for_tests(Some(Arc::new(move || Ok(items.clone()))));
     }
 }
 
@@ -805,6 +910,8 @@ impl Drop for HostData {
     fn drop(&mut self) {
         crate::api_validation::set_host_validation_data_for_tests(None);
         crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(None);
+        crate::host_network::set_load_host_network_interfaces_for_tests(None);
+        *super::managed_networks::LOAD_INTERFACE_INFOS_FOR_MANAGED_NETWORK_PREVIEW_TESTS.write() = None;
     }
 }
 

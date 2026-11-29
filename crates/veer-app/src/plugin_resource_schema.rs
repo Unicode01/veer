@@ -20,7 +20,7 @@ pub fn validate_plugin_resource_data(resource: &PluginResource, data: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     //! Port of plugin_resource_schema_test.go (TestPluginResourceSchemaIsEnforcedByHTTPAPI
-    //! drives the HTTP API, group 3d).
+    //! drives the HTTP API: api/plugin_tests.rs).
 
     use veer_gocompat::json::RawJson;
 

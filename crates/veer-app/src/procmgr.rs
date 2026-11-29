@@ -671,6 +671,10 @@ pub struct ProcessManager {
 
     // Wakeups (Go buffered(1) channels) and lifecycle latches.
     pub managed_runtime_reload_wake: Notify,
+    /// Go `managedRuntimeReloadWake != nil`: the manager runs the reload
+    /// loop (set by [`new_process_manager`]), so an API change only wakes
+    /// it instead of reloading in place.
+    pub managed_runtime_reload_loop: AtomicBool,
     pub redistribute_wake: Notify,
     /// Go `shutdownCh`.
     pub shutdown: Latch,
@@ -714,6 +718,7 @@ impl ProcessManager {
             netlink_inventory_watched: AtomicBool::new(false),
             listener: Mutex::new(None),
             managed_runtime_reload_wake: Notify::new(),
+            managed_runtime_reload_loop: AtomicBool::new(false),
             redistribute_wake: Notify::new(),
             shutdown: Latch::new(),
             monitor_done: Latch::new(),
@@ -829,6 +834,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 
     let runtime = tokio::runtime::Handle::current();
     runtime.spawn(pm.clone().monitor_loop());
+    pm.managed_runtime_reload_loop.store(true, Ordering::SeqCst);
     runtime.spawn(pm.clone().managed_runtime_reload_loop());
     runtime.spawn(pm.clone().redistribute_loop());
     if cfg.plugins_enabled() {

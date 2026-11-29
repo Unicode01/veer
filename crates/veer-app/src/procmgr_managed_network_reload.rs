@@ -1589,21 +1589,8 @@ pub fn managed_network_runtime_interface_names_from_set(items: &BTreeSet<String>
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    use crate::db::db_get_managed_networks;
-    use crate::managed_network_support::{repair_managed_network_host_state_with_hook, ManagedNetworkRepairResult};
-    use crate::procmgr::ProcessManager;
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go
-    /// `repairManagedNetworkHostStateForProcessManager` (faithful).
-    pub fn repair_managed_network_host_state_for_process_manager(pm: &ProcessManager) -> (ManagedNetworkRepairResult, Result<()>) {
-        let Some(db) = &pm.db else { return (ManagedNetworkRepairResult::default(), Ok(())) };
-        match db_get_managed_networks(db) {
-            Ok(networks) => repair_managed_network_host_state_with_hook(&networks),
-            Err(err) => (ManagedNetworkRepairResult::default(), Err(anyhow!("load managed networks: {err:#}"))),
-        }
-    }
+    /// api_managed_networks.go `repairManagedNetworkHostStateForProcessManager`.
+    pub use crate::api::managed_networks::repair_managed_network_host_state_for_process_manager;
 }
 
 #[cfg(test)]

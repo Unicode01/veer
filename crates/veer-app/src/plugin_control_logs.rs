@@ -381,18 +381,8 @@ pub fn plugin_log_entry_from_store(item: veer_store::PluginLog) -> PluginLogEntr
 
 /// Items of other groups' Go files the logs API uses.
 pub mod pending {
-    use crate::model::Config;
-    use crate::procmgr::ProcessManager;
-
-    /// Go `externalPluginExists` (api_plugin_data.go, RIIR-NEEDS(3d-3),
-    /// faithful): whether the catalog has a non-builtin plugin `plugin_id`.
-    pub fn external_plugin_exists(cfg: Option<&Config>, pm: Option<&ProcessManager>, plugin_id: &str) -> bool {
-        let catalog = match pm {
-            Some(pm) => pm.plugin_catalog_with_state(cfg).0,
-            None => crate::plugin_runtime::load_plugin_catalog(cfg),
-        };
-        catalog.plugins.iter().any(|plugin| plugin.id() == plugin_id && !plugin.builtin)
-    }
+    /// api_plugin_data.go `externalPluginExists`.
+    pub use crate::api::plugin_data::external_plugin_exists;
 }
 
 #[cfg(test)]

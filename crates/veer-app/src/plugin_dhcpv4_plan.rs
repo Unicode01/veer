@@ -258,17 +258,8 @@ pub fn plugin_synthetic_id(kind: &str, plugin_id: &str, key: &str) -> i64 {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    /// RIIR-NEEDS(3d-3): api_managed_network_reservations.go
-    /// `normalizeManagedNetworkReservationMACAddress` (faithful): an
-    /// Ethernet MAC in Go's lower-case colon form.
-    pub fn normalize_managed_network_reservation_mac_address(value: &str) -> Result<String> {
-        match veer_sys::goip::parse_mac(crate::config::go_trim_space(value)) {
-            Some(hw) if hw.len() == 6 => Ok(hw.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")),
-            _ => Err(anyhow!("must be a valid Ethernet MAC address")),
-        }
-    }
+    /// api_managed_network_reservations.go `normalizeManagedNetworkReservationMACAddress`.
+    pub use crate::api::reservations::normalize_managed_network_reservation_mac_address;
 }
 
 #[cfg(test)]

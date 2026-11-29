@@ -8,17 +8,30 @@
 //! The core routes' handlers (the rest of api.go, group 3d-2) are in
 //! [`rules`], [`sites`], [`ranges`], [`egress_nats`], [`workers`] and
 //! [`stats`] (shared pieces in [`support`], validation in
-//! [`crate::api_validation`]). The handlers of routes owned by group 3d-3
-//! are stubs in [`pending`] (named after their Go handlers,
-//! `RIIR-NEEDS(3d-3)`): they answer 501 until that group ports them.
+//! [`crate::api_validation`]); the area routes (group 3d-3) in [`ipv6`]
+//! (with `/api/host-network`), [`managed_networks`], [`reservations`],
+//! [`plugin_data`] (the `/api/plugins/` sub-routes and
+//! `/api/plugins/reload`), [`plugin_metrics`], [`plugin_packages`],
+//! [`plugin_repositories`], [`plugin_audit`], [`plugin_events`] and
+//! [`plugin_secrets`]; plugin assets are served by
+//! [`crate::plugin_assets`], plugin logs by [`crate::plugin_control_logs`].
 //!
 //! Handlers are synchronous and run on tokio's blocking pool (see
 //! [`crate::gohttp`]), so they call the store and other blocking code
 //! directly.
 
 pub mod egress_nats;
-pub mod pending;
+pub mod ipv6;
+pub mod managed_networks;
+pub mod plugin_audit;
+pub mod plugin_data;
+pub mod plugin_events;
+pub mod plugin_metrics;
+pub mod plugin_packages;
+pub mod plugin_repositories;
+pub mod plugin_secrets;
 pub mod ranges;
+pub mod reservations;
 pub mod rules;
 pub mod sites;
 pub mod stats;
@@ -302,7 +315,10 @@ fn method_not_allowed(w: &mut ResponseWriter) {
 /// securityHeadersMiddleware -> webAuth.middleware ->
 /// pluginInstallationPolicyMiddleware -> ServeMux.
 pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>) -> BoxHandler {
-    use pending as p;
+    use managed_networks as mn;
+    use plugin_packages as pkg;
+    use plugin_repositories as repo;
+    use reservations as res;
     let d = ApiDeps { cfg: Arc::clone(&cfg), db, pm };
     let mut mux = ServeMux::new();
     auth.register(&mut mux);
@@ -333,7 +349,7 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
         let deps = d.clone();
         mux.handle(pattern, plugin_admin_middleware(&d.cfg, Arc::new(move |w: &mut ResponseWriter, r: &mut Request| f(w, r, &deps))));
     };
-    auth_route(&mut mux, "/metrics", &d, |w, r, d| p::handle_plugin_prometheus_metrics(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/metrics", &d, |w, r, d| plugin_metrics::handle_plugin_prometheus_metrics(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     register_pprof_handlers(&mut mux, &cfg);
 
     let web_ui_enabled = cfg.web_ui_enabled();
@@ -349,29 +365,29 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
         static_file_server.serve_http(w, r);
     });
 
-    auth_route(&mut mux, "/api/host-network", &d, |w, r, d| p::handle_host_network(w, r, d.db.as_ref()));
+    auth_route(&mut mux, "/api/host-network", &d, |w, r, d| ipv6::handle_host_network(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/interfaces", &d, |w, r, d| workers::handle_interfaces(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/managed-networks", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_managed_networks(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => mn::handle_list_managed_networks(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => mn::handle_add_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => mn::handle_update_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => mn::handle_delete_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
-    auth_route(&mut mux, "/api/managed-networks/toggle", &d, |w, r, d| p::handle_toggle_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/managed-networks/toggle", &d, |w, r, d| mn::handle_toggle_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/managed-networks/persist-bridge", &d, |w, r, d| {
-        p::handle_persist_managed_network_bridge(w, r, d.db.as_ref(), d.pm.as_ref())
+        mn::handle_persist_managed_network_bridge(w, r, d.db.as_ref(), d.pm.as_ref())
     });
-    auth_route(&mut mux, "/api/managed-networks/reload-runtime", &d, |w, r, d| p::handle_reload_managed_network_runtime(w, r, d.pm.as_ref()));
-    auth_route(&mut mux, "/api/managed-networks/repair", &d, |w, r, d| p::handle_repair_managed_network_runtime(w, r, d.pm.as_ref()));
+    auth_route(&mut mux, "/api/managed-networks/reload-runtime", &d, |w, r, d| mn::handle_reload_managed_network_runtime(w, r, d.pm.as_ref()));
+    auth_route(&mut mux, "/api/managed-networks/repair", &d, |w, r, d| mn::handle_repair_managed_network_runtime(w, r, d.pm.as_ref()));
     auth_route(&mut mux, "/api/managed-networks/runtime-status", &d, |w, r, d| {
-        p::handle_managed_network_runtime_reload_status(w, r, d.pm.as_ref())
+        mn::handle_managed_network_runtime_reload_status(w, r, d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/managed-network-reservations", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_managed_network_reservations(w, r, d.db.as_ref()),
-        "POST" => p::handle_add_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => res::handle_list_managed_network_reservations(w, r, d.db.as_ref()),
+        "POST" => res::handle_add_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => res::handle_update_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => res::handle_delete_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/managed-network-reservation-candidates", &d, |w, r, d| {
@@ -379,13 +395,13 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
             method_not_allowed(w);
             return;
         }
-        p::handle_list_managed_network_reservation_candidates(w, r, d.db.as_ref())
+        res::handle_list_managed_network_reservation_candidates(w, r, d.db.as_ref())
     });
     auth_route(&mut mux, "/api/ipv6-assignments", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_ipv6_assignments(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => ipv6::handle_list_ipv6_assignments(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => ipv6::handle_add_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => ipv6::handle_update_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => ipv6::handle_delete_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/tags", &d, |w, r, d| {
@@ -421,60 +437,60 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
             method_not_allowed(w);
             return;
         }
-        p::handle_plugins_reload(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        plugin_data::handle_plugins_reload(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
-    admin_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| p::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    admin_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| p::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    admin_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| pkg::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    admin_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| pkg::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     admin_route(&mut mux, "/api/plugin-packages/apply-batch", &d, |w, r, d| {
-        p::handle_plugin_package_batch_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_batch_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-packages/history", &d, |w, r, d| {
-        p::handle_plugin_package_history_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_history_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-packages/provenance", &d, |w, r, d| {
-        p::handle_plugin_package_provenance_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_provenance_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-packages/probations", &d, |w, r, d| {
-        p::handle_plugin_package_probations_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_probations_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-packages/probation-groups", &d, |w, r, d| {
-        p::handle_plugin_package_probation_groups_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_probation_groups_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-packages/rollback", &d, |w, r, d| {
-        p::handle_plugin_package_rollback_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_rollback_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-packages/uninstall", &d, |w, r, d| {
-        p::handle_plugin_package_uninstall_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        pkg::handle_plugin_package_uninstall_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
-    auth_route(&mut mux, "/api/plugin-trust", &d, |w, r, d| p::handle_plugin_trust_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/plugin-repositories", &d, |w, r, d| p::handle_plugin_repositories_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/plugin-trust", &d, |w, r, d| pkg::handle_plugin_trust_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/plugin-repositories", &d, |w, r, d| repo::handle_plugin_repositories_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/plugin-repositories/catalog", &d, |w, r, d| {
-        p::handle_plugin_repository_catalog_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_catalog_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-repositories/refresh", &d, |w, r, d| {
-        p::handle_plugin_repository_refresh_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_refresh_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-repositories/stage", &d, |w, r, d| {
-        p::handle_plugin_repository_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-repositories/plan", &d, |w, r, d| {
-        p::handle_plugin_repository_plan_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_plan_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-repository-policies", &d, |w, r, d| {
-        p::handle_plugin_repository_policies_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_policies_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-repositories/updates", &d, |w, r, d| {
-        p::handle_plugin_repository_updates_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        repo::handle_plugin_repository_updates_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
     });
-    auth_route(&mut mux, "/api/plugin-audit", &d, |w, r, d| p::handle_plugin_audit_api(w, r, d.db.as_ref()));
-    auth_route(&mut mux, "/api/plugin-event-dead-letters", &d, |w, r, d| p::handle_plugin_event_dead_letters_api(w, r, d.db.as_ref()));
+    auth_route(&mut mux, "/api/plugin-audit", &d, |w, r, d| plugin_audit::handle_plugin_audit_api(w, r, d.db.as_ref()));
+    auth_route(&mut mux, "/api/plugin-event-dead-letters", &d, |w, r, d| plugin_events::handle_plugin_event_dead_letters_api(w, r, d.db.as_ref()));
     admin_route(&mut mux, "/api/plugin-event-dead-letters/retry", &d, |w, r, d| {
-        p::handle_plugin_event_dead_letter_retry_api(w, r, d.db.as_ref(), d.pm.as_ref())
+        plugin_events::handle_plugin_event_dead_letter_retry_api(w, r, d.db.as_ref(), d.pm.as_ref())
     });
     admin_route(&mut mux, "/api/plugin-event-dead-letters/discard", &d, |w, r, d| {
-        p::handle_plugin_event_dead_letter_discard_api(w, r, d.db.as_ref(), d.pm.as_ref())
+        plugin_events::handle_plugin_event_dead_letter_discard_api(w, r, d.db.as_ref(), d.pm.as_ref())
     });
-    auth_route(&mut mux, "/api/plugin-secrets", &d, |w, r, d| p::handle_plugin_secrets_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/plugin-secrets", &d, |w, r, d| plugin_secrets::handle_plugin_secrets_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/plugin-admin/status", &d, |w, r, d| {
         if r.method != "GET" {
             method_not_allowed(w);
@@ -497,10 +513,10 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
         auth_static_middleware(
             &cfg,
             Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
-                if p::handle_plugin_api_route(w, r, &deps.cfg, deps.db.as_ref(), deps.pm.as_ref()) {
+                if plugin_data::handle_plugin_api_route(w, r, &deps.cfg, deps.db.as_ref(), deps.pm.as_ref()) {
                     return;
                 }
-                p::handle_plugin_asset(w, r, &deps.cfg, deps.db.as_ref(), deps.pm.as_ref());
+                crate::plugin_assets::handle_plugin_asset(w, r, &deps.cfg, deps.db.as_ref(), deps.pm.as_deref());
             }),
         ),
     );
@@ -825,3 +841,9 @@ mod fixture_tests;
 
 #[cfg(test)]
 mod core_tests;
+
+#[cfg(test)]
+mod area_tests;
+
+#[cfg(test)]
+mod plugin_tests;

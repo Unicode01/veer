@@ -84,15 +84,9 @@ pub use crate::plugin_control_net::LINUX_INTERFACE_NAME_MAX_BYTES;
 
 pub use crate::plugin_resource_schema::normalize_plugin_resource_schema;
 
-// ---- api_plugin_data.go (RIIR-NEEDS(3d-3), faithful) ----
+// ---- api_plugin_data.go (3d-3) ----
 
-/// Go `pluginActionMaxPayloadBytes`.
-pub fn plugin_action_max_payload_bytes(action: &crate::model::PluginAction) -> i64 {
-    if action.max_payload_bytes <= 0 {
-        return PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES;
-    }
-    action.max_payload_bytes
-}
+pub use crate::api::plugin_data::plugin_action_max_payload_bytes;
 
 #[cfg(test)]
 mod tests {

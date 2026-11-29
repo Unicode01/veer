@@ -1,7 +1,7 @@
-//! Port of plugin_mutation_gate_test.go. The cases that run a real
-//! reconcile pass (TestPluginActionWaitsForBackgroundReconcilePass and the
-//! second half of TestBackgroundReconcilePassDefersToAPIMutation) need
-//! `reconcile_plugins_for_runtime_with_error` (plugin_dataplane.go, 3c-10);
+//! Port of plugin_mutation_gate_test.go. TestPluginActionWaitsForBackgroundReconcilePass
+//! (through the HTTP API) is in api/plugin_tests.rs; the second half of
+//! TestBackgroundReconcilePassDefersToAPIMutation runs a real reconcile
+//! pass (`reconcile_plugins_for_runtime_with_error`, 3c-10);
 //! TestPluginPackageMigrationWaitsForReconcilePass came with 3c-12.
 
 use std::sync::mpsc;

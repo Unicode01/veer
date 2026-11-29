@@ -372,26 +372,8 @@ pub fn from_managed_net_reservation_candidate(item: &veer_managednet::Reservatio
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use std::sync::Arc;
-
-    use anyhow::Result;
-
-    use crate::gosync::RwLock;
-    use crate::host_network::{load_interface_infos, InterfaceInfo};
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go
-    /// `loadInterfaceInfosForManagedNetworkPreviewTests` (faithful).
-    pub static LOAD_INTERFACE_INFOS_FOR_MANAGED_NETWORK_PREVIEW_TESTS: RwLock<Option<Arc<dyn Fn() -> Result<Vec<InterfaceInfo>> + Send + Sync>>> = RwLock::new(None);
-
-    /// RIIR-NEEDS(3d-3): api_managed_networks.go
-    /// `loadManagedNetworkPreviewInterfaceInfos` (faithful).
-    pub fn load_managed_network_preview_interface_infos() -> Result<Vec<InterfaceInfo>> {
-        let hook = LOAD_INTERFACE_INFOS_FOR_MANAGED_NETWORK_PREVIEW_TESTS.read().clone();
-        match hook {
-            Some(load) => load(),
-            None => load_interface_infos(),
-        }
-    }
+    /// api_managed_networks.go's preview inventory and its test hook.
+    pub use crate::api::managed_networks::{load_managed_network_preview_interface_infos, LOAD_INTERFACE_INFOS_FOR_MANAGED_NETWORK_PREVIEW_TESTS};
 }
 
 #[cfg(test)]

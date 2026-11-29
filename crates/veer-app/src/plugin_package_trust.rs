@@ -871,25 +871,13 @@ pub fn read_dir_sorted(dir: &str) -> Result<Vec<PluginPackageDirEntry>> {
 
 /// Items of later groups' Go files the manager uses.
 pub mod pending {
-    use crate::gosync::{Mutex, MutexGuard};
-    use crate::procmgr::ProcessManager;
-
     /// Go's `*http.Client` of the repository code (plugin_repository.go):
     /// the manager's repository HTTP client, which only the repository code
     /// sets and uses.
     pub use crate::plugin_repository::PluginRepositoryHttpClient;
 
-    static PLUGIN_PACKAGE_FALLBACK_MU: Mutex<()> = Mutex::new(());
-
-    /// Go `lockPluginPackageOperations` (api_plugin_packages.go,
-    /// RIIR-NEEDS(3d-3), faithful): the ProcessManager's package mutex, or
-    /// a process-wide one without a manager. Blocking threads only.
-    pub fn lock_plugin_package_operations(pm: Option<&ProcessManager>) -> MutexGuard<'_, ()> {
-        match pm {
-            Some(pm) => pm.plugin_package_mu.lock(),
-            None => PLUGIN_PACKAGE_FALLBACK_MU.lock(),
-        }
-    }
+    /// Go `lockPluginPackageOperations` (api_plugin_packages.go).
+    pub use crate::api::plugin_packages::lock_plugin_package_operations;
 }
 
 #[cfg(test)]

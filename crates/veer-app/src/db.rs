@@ -618,9 +618,8 @@ pub fn db_get_managed_network_reservation(db: &dyn SqlRuleStore, id: i64) -> Res
 pub(crate) mod pending {
     pub use crate::egress_nat::{normalize_egress_nat_protocol, normalize_egress_nat_type};
     pub use crate::ipv6_assignment::hydrate_ipv6_assignment_compatibility_fields;
-    /// api_managed_networks.go `normalizeManagedNetwork` (3d-3): the
-    /// faithful copy in managed_network_runtime.rs's `pending`.
-    pub use crate::managed_network_runtime::normalize_managed_network;
+    /// api_managed_networks.go `normalizeManagedNetwork`.
+    pub use crate::api::managed_networks::normalize_managed_network;
 }
 
 /// Go's `openTestDB` (rule_source_ip_test.go) for the crate's unit tests:

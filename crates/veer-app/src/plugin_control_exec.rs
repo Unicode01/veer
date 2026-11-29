@@ -402,50 +402,8 @@ pub fn run_plugin_exec(request: &PluginExecRequest, timeout: Duration, stopped: 
 
 /// Items of other groups' Go files the host methods call.
 pub mod pending {
-    use std::collections::BTreeMap;
-
-    use veer_gocompat::json::{self, GoValue};
-    use veer_gocompat::log;
-    use veer_store::Db;
-
-    use crate::config::go_trim_space;
-
-    pub const PLUGIN_AUDIT_MAX_DETAILS_SIZE: usize = 16 << 10;
-
-    /// Go `recordPluginAudit` (api_plugin_audit.go, RIIR-NEEDS(3d-3),
-    /// faithful): an audit row with sanitized details (16 KiB at most);
-    /// failures are logged.
-    pub fn record_plugin_audit(db: Option<&Db>, plugin_id: &str, operation: &str, actor: &str, outcome: &str, details: BTreeMap<String, GoValue>) {
-        let Some(db) = db else { return };
-        let lower = |value: &str| go_trim_space(&veer_gocompat::strings::to_lower(value)).to_string();
-        let plugin_id = lower(plugin_id);
-        let operation = lower(operation);
-        let mut actor = lower(actor);
-        let outcome = lower(outcome);
-        if actor.is_empty() {
-            actor = "system".to_string();
-        }
-        let sanitized = match crate::plugin_control_logs::sanitize_plugin_log_fields(Some(details), 0) {
-            Some(fields) => GoValue::Object(fields),
-            None => GoValue::Nil,
-        };
-        let raw = match json::marshal(&sanitized) {
-            Ok(raw) if raw.len() <= PLUGIN_AUDIT_MAX_DETAILS_SIZE => String::from_utf8_lossy(&raw).into_owned(),
-            _ => r#"{"_truncated":true}"#.to_string(),
-        };
-        if let Err(err) = veer_store::add_plugin_audit_log(
-            Some(db as &dyn veer_store::RuleStore),
-            veer_store::PluginAuditLog { plugin_id: plugin_id.clone(), operation: operation.clone(), actor, outcome: outcome.clone(), details_json: raw, ..Default::default() },
-        ) {
-            log::printf!(
-                "plugin audit write failed: plugin={} operation={} outcome={} error={}",
-                crate::plugin_control_runtime::quote_to_ascii(&plugin_id),
-                crate::plugin_control_runtime::quote_to_ascii(&operation),
-                crate::plugin_control_runtime::quote_to_ascii(&outcome),
-                crate::plugin_control_runtime::quote_to_ascii(&format!("{err:#}"))
-            );
-        }
-    }
+    /// api_plugin_audit.go `recordPluginAudit`.
+    pub use crate::api::plugin_audit::{record_plugin_audit, PLUGIN_AUDIT_MAX_DETAILS_SIZE};
 }
 
 #[cfg(test)]
