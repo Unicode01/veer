@@ -144,7 +144,7 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 | 1. eBPF 加载验证 | Rust 加载器加载 TC、TC-stats、XDP 对象，做折叠、tail call、挂载，并接管 Go 版 pin 的 map | 6.12、5.15.0-25、5.10 上所有程序都通过验证器，处理的指令数与 Go 版一致或有合理解释；tcx 和 cls_bpf 挂载后流量正常；能接管 Go 版留下的 map，条目完整 |
 | 2. 基础层 | 建好全部 crate 和移植规范（`docs/riir/CONVENTIONS.md`）；并行完成底层 crate：`veer-gocompat` 与类型生成器、`veer-model`、`veer-store`、`veer-sys`、`veer-unixcrypt`、`veer-netservice`、`veer-managednet`，以及生产版 `veer-ebpf`；集成测试改成都能指定外部二进制 | 底层 crate 的单元测试（从 Go 测试移植）全部通过；Go 生成的样本数据逐字节一致；Rust 能读写 Go 生成的数据库，Go 也能读写 Rust 写过的数据库 |
 | 3. 移植 `internal/app` | 按依赖层分批，每批由多个 agent 并行移植一组 Go 文件，我负责协调和合并 | 每组都有从 Go 移植来的单元测试并通过；最后一批完成后，Rust 版能用现有安装的配置和数据库启动 |
-| 4. 集成与内核矩阵 | 全量单元测试与集成测试；kernel-load-matrix；四目标构建；测试机和测试 VM 上的特权测试 | 现有 CI 的全部检查都改为针对 Rust 版并通过 |
+| 4. 集成与内核矩阵 | 全量单元测试与集成测试；kernel-load-matrix；四目标构建；测试机和测试 VM 上的特权测试（盘点与分组见 `docs/riir/phase4.md`） | 现有 CI 的全部检查都改为针对 Rust 版并通过 |
 | 5. A/B 对照 | 同配置同流量下对比 Go 基线和 Rust 版：功能、性能、内存、热重启；Go→Rust→Go 升级和回滚演练；churn soak | 没有功能回退；第 5 节列出的指标不比 Go 版差 |
 | 6. 切换 | 合并、发版、部署到 PVE | 需要你确认后才做 |
 
