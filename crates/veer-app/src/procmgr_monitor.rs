@@ -1,0 +1,542 @@
+//! Port of the monitor of internal/app/procmgr.go: `monitorLoop` (every
+//! 2 s: kernel maintenance, attachment checks and self-heal, the idle
+//! degraded rebuild check, kernel pressure, the transient fallback retry,
+//! the kernel stats refresh, worker retries, restarts, ACK timeouts and
+//! stale controls, draining worker cleanup, the managed network and plugin
+//! catalog drift checks, the plugin reconcile retry and the plugin package
+//! probation check) and `scheduleKernelDegradedIdleRebuildCheck`.
+//!
+//! The loop is a tokio task; each pass blocks (store, netlink, bpf, worker
+//! starts and stops) and runs on a blocking thread.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use veer_gocompat::log;
+use veer_gocompat::time::{GoDuration, GoTime};
+
+use crate::config::go_trim_space;
+use crate::controlplane_reconcile::next_dataplane_reconcile_retry_delay;
+use crate::db::db_get_sites;
+use crate::kernel_runtime_pressure::{kernel_runtime_needs_redistribute_snapshot, kernel_runtime_pressure_cleared, snapshot_kernel_runtime_pressure, KernelRuntimePressureSnapshot};
+use crate::kernel_runtime_recovery::{
+    heal_kernel_attachments, kernel_attachment_heal_error_is_disappearing_interface, kernel_attachment_heal_error_requires_redistribute,
+    kernel_attachment_heal_outcome_summary, next_kernel_attachment_heal_state, snapshot_kernel_attachment_health, summarize_kernel_attachment_heal_results,
+    summarize_unhealthy_kernel_attachments,
+};
+use crate::kernel_runtime_view::snapshot_kernel_runtime_engines;
+use crate::plugin_package_probation::PLUGIN_PACKAGE_PROBATION_CHECK_EVERY;
+use crate::procmgr::{
+    ProcessManager, WorkerInfo, KERNEL_ATTACHMENT_CHECK_EVERY, KERNEL_DEGRADED_REBUILD_COOLDOWN, KERNEL_FALLBACK_RETRY_INTERVAL, MANAGED_NETWORK_RELOAD_DEBOUNCE,
+    REDISTRIBUTE_RETRY_DELAY, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED,
+};
+use crate::procmgr_ipc::{mark_worker_config_ack_timeout, WorkerConn};
+use crate::procmgr_managed_network_reload::managed_runtime_drift_check_due;
+use crate::procmgr_redistribute::CloseOnDrop;
+use crate::procmgr_shutdown::round_duration;
+use crate::procmgr_workers::{kill_worker_info, next_worker_retry_delay, should_log_worker_issue, should_recover_stale_worker_control};
+use crate::userspace_hotrestart::{refresh_adopted_worker_process, should_start_missing_userspace_worker};
+
+#[cfg(target_os = "linux")]
+use crate::kernel_runtime_degraded_linux::kernel_runtime_idle_degraded_rebuild_reason;
+#[cfg(not(target_os = "linux"))]
+use crate::kernel_runtime_view::kernel_runtime_idle_degraded_rebuild_reason;
+
+/// The monitor's tick.
+pub const MONITOR_INTERVAL: GoDuration = GoDuration::from_secs(2);
+
+/// Go `scheduleKernelDegradedIdleRebuildCheck`: (check now, next last
+/// check time), at most every 30 s and only with a kernel runtime.
+pub fn schedule_kernel_degraded_idle_rebuild_check(last_checked_at: &GoTime, now: &GoTime, runtime_present: bool) -> (bool, GoTime) {
+    if !runtime_present {
+        return (false, last_checked_at.clone());
+    }
+    if !last_checked_at.is_zero() && now.sub(last_checked_at) < KERNEL_DEGRADED_REBUILD_COOLDOWN {
+        return (false, last_checked_at.clone());
+    }
+    (true, now.clone())
+}
+
+/// Go's `workerRetryTask`.
+struct WorkerRetryTask {
+    index: i64,
+    failure_count: i64,
+}
+
+/// Go's `staleControlTask`.
+struct StaleControlTask {
+    kind: &'static str,
+    index: i64,
+    conn: Option<Arc<WorkerConn>>,
+    last_message_at: GoTime,
+    log_issue: bool,
+}
+
+/// What a slot needs this pass (the per-slot part of Go's loop body).
+enum SlotAction {
+    None,
+    Stale(StaleControlTask),
+    RetryConfig(WorkerRetryTask),
+    Restart,
+}
+
+fn check_worker_slot(wi: &mut WorkerInfo, kind: &'static str, index: i64, now: &GoTime, ready: bool) -> SlotAction {
+    refresh_adopted_worker_process(wi);
+    mark_worker_config_ack_timeout(wi, now);
+    if should_recover_stale_worker_control(wi, now) {
+        let task = StaleControlTask {
+            kind,
+            index,
+            conn: wi.conn.clone(),
+            last_message_at: wi.last_message_at.clone(),
+            log_issue: should_log_worker_issue(wi, "stale control connection", now),
+        };
+        wi.conn = None;
+        wi.running = false;
+        return SlotAction::Stale(task);
+    }
+    if wi.errored {
+        if wi.next_retry.is_zero() {
+            wi.next_retry = now.add(next_worker_retry_delay(wi.retry_count + 1));
+        }
+        if !now.before(&wi.next_retry) {
+            wi.next_retry = now.add(next_worker_retry_delay(wi.retry_count + 1));
+            if wi.conn.is_some() {
+                return SlotAction::RetryConfig(WorkerRetryTask { index, failure_count: wi.retry_count });
+            }
+            if should_start_missing_userspace_worker(Some(wi), now, ready) {
+                return SlotAction::Restart;
+            }
+        }
+        return SlotAction::None;
+    }
+    if should_start_missing_userspace_worker(Some(wi), now, ready) {
+        return SlotAction::Restart;
+    }
+    SlotAction::None
+}
+
+impl ProcessManager {
+    /// Go `monitorLoop` (a tokio task): a pass every 2 s until shutdown.
+    pub async fn monitor_loop(self: Arc<Self>) {
+        let _done = CloseOnDrop(&self.monitor_done);
+        let _watch = CloseWatchOnDrop(&self);
+        let period = MONITOR_INTERVAL.to_std();
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = self.shutdown.wait() => return,
+                _ = ticker.tick() => {}
+            }
+            let pm = self.clone();
+            match tokio::task::spawn_blocking(move || pm.monitor_pass()).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return,
+            }
+        }
+    }
+
+    /// One pass of the monitor (the body of Go's loop); false once the
+    /// manager shuts down. Blocks.
+    pub fn monitor_pass(self: &Arc<Self>) -> bool {
+        let mut restart_rule_idx = Vec::new();
+        let mut retry_rule_config = Vec::new();
+        let mut restart_range_idx = Vec::new();
+        let mut retry_range_config = Vec::new();
+        let mut retry_shared_proxy = false;
+        let mut shared_proxy_failure_count = 0;
+        let mut stale_controls = Vec::new();
+        let mut stop_draining = Vec::new();
+        let mut proxy_dead = false;
+        let mut refresh_kernel_stats = false;
+        let mut run_kernel_maintenance = false;
+        let mut check_kernel_attachments = false;
+        let check_kernel_degraded_idle_rebuild;
+        let mut retry_kernel_fallbacks = false;
+        let mut retry_kernel_log_line = String::new();
+        let mut recover_pressure_fallbacks = false;
+        let mut pressure_recovery_log_line = String::new();
+        let mut check_managed_runtime_drift = false;
+        let mut check_plugin_catalog_drift = false;
+        let mut check_plugin_probations = false;
+        let mut repair_plugin_dataplane = false;
+        let mut retry_plugin_reconcile = false;
+        let mut kernel_attachment_recovered = String::new();
+        let mut attempt_kernel_attachment_heal = false;
+        let mut kernel_degraded_idle_rebuild_reason = String::new();
+        let mut kernel_pressure_prev = KernelRuntimePressureSnapshot::default();
+        let mut has_pressure_fallbacks = false;
+        let now = GoTime::now();
+        let recheck_stable_network_inventory = self.take_network_inventory_stable_recheck(now.clone());
+
+        if self.is_shutting_down() {
+            return false;
+        }
+
+        let runtime = self.kernel_runtime.clone();
+        {
+            let mut st = self.state.lock();
+            if st.shutting_down {
+                return false;
+            }
+            st.reap_exited_workers_locked();
+            let ready = st.reconcile.ready;
+            if st.should_refresh_kernel_stats_locked(self, &now) {
+                refresh_kernel_stats = true;
+            }
+            if runtime.is_some() && (st.kernel.kernel_maintenance_at.is_zero() || now.sub(&st.kernel.kernel_maintenance_at) >= self.kernel_maintenance_every) {
+                run_kernel_maintenance = true;
+                st.kernel.kernel_maintenance_at = now.clone();
+            }
+            let netlink_watched = self.netlink_inventory_watched.load(Ordering::SeqCst);
+            if runtime.is_some() && (st.kernel.kernel_attachment_check_at.is_zero() || now.sub(&st.kernel.kernel_attachment_check_at) >= KERNEL_ATTACHMENT_CHECK_EVERY) {
+                check_kernel_attachments = true;
+                st.kernel.kernel_attachment_check_at = now.clone();
+            }
+            if managed_runtime_drift_check_due(&st.managed.managed_runtime_drift_check_at, &now, netlink_watched, self.managed_runtime_drift_dirty.load(Ordering::SeqCst)) {
+                check_managed_runtime_drift = true;
+                st.managed.managed_runtime_drift_check_at = now.clone();
+                self.managed_runtime_drift_dirty.store(false, Ordering::SeqCst);
+            }
+            if st.should_check_plugin_catalog_drift_locked(self.cfg.as_deref(), now.clone()) {
+                check_plugin_catalog_drift = true;
+                st.plugin_catalog.plugin_catalog_check_at = now.clone();
+            }
+            let probation_at = &st.plugin_reconcile.plugin_probation_check_at;
+            if probation_at.is_zero() || now.sub(probation_at) >= PLUGIN_PACKAGE_PROBATION_CHECK_EVERY {
+                check_plugin_probations = true;
+                st.plugin_reconcile.plugin_probation_check_at = now.clone();
+            }
+            let pr = &mut st.plugin_reconcile;
+            if !go_trim_space(&pr.plugin_reconcile_last_error).is_empty() && (pr.plugin_reconcile_next_retry_at.is_zero() || !now.before(&pr.plugin_reconcile_next_retry_at)) {
+                retry_plugin_reconcile = true;
+                pr.plugin_reconcile_next_retry_at = now.add(next_dataplane_reconcile_retry_delay(pr.plugin_reconcile_retry_count + 1));
+            }
+            let (check, checked_at) = schedule_kernel_degraded_idle_rebuild_check(&st.kernel.kernel_degraded_check_at, &now, runtime.is_some());
+            check_kernel_degraded_idle_rebuild = check;
+            st.kernel.kernel_degraded_check_at = checked_at;
+            if runtime.is_some() {
+                let transient_summary = st.summarize_transient_kernel_fallbacks_locked();
+                has_pressure_fallbacks = st.has_pressure_triggered_kernel_fallbacks_locked();
+                kernel_pressure_prev = st.kernel.kernel_pressure_snapshot.clone();
+                if transient_summary.is_empty() {
+                    st.take_kernel_retry_log_line_locked("", &now);
+                } else if st.kernel_retry.kernel_retry_at.is_zero() || now.sub(&st.kernel_retry.kernel_retry_at) >= KERNEL_FALLBACK_RETRY_INTERVAL {
+                    retry_kernel_fallbacks = true;
+                    let retry = &mut st.kernel_retry;
+                    retry.kernel_retry_at = now.clone();
+                    retry.kernel_retry_count += 1;
+                    retry.last_kernel_retry_at = now.clone();
+                    retry.last_kernel_retry_reason = transient_summary.clone();
+                    retry_kernel_log_line = st.take_kernel_retry_log_line_locked(&transient_summary, &now);
+                }
+            }
+            for (idx, wi) in st.workers.rule_workers.iter_mut() {
+                if wi.rules.is_empty() {
+                    continue;
+                }
+                match check_worker_slot(wi, WORKER_KIND_RULE, *idx, &now, ready) {
+                    SlotAction::None => {}
+                    SlotAction::Stale(task) => stale_controls.push(task),
+                    SlotAction::RetryConfig(task) => retry_rule_config.push(task),
+                    SlotAction::Restart => restart_rule_idx.push(*idx),
+                }
+            }
+            for (idx, wi) in st.workers.range_workers.iter_mut() {
+                if wi.ranges.is_empty() {
+                    continue;
+                }
+                match check_worker_slot(wi, WORKER_KIND_RANGE, *idx, &now, ready) {
+                    SlotAction::None => {}
+                    SlotAction::Stale(task) => stale_controls.push(task),
+                    SlotAction::RetryConfig(task) => retry_range_config.push(task),
+                    SlotAction::Restart => restart_range_idx.push(*idx),
+                }
+            }
+            if let Some(proxy) = st.workers.shared_proxy.as_mut() {
+                match check_worker_slot(proxy, WORKER_KIND_SHARED, 0, &now, ready) {
+                    SlotAction::None => {}
+                    SlotAction::Stale(task) => stale_controls.push(task),
+                    SlotAction::RetryConfig(task) => {
+                        retry_shared_proxy = true;
+                        shared_proxy_failure_count = task.failure_count;
+                    }
+                    SlotAction::Restart => proxy_dead = true,
+                }
+            }
+            if !st.workers.draining_workers.is_empty() {
+                let drain_timeout = GoDuration(self.cfg.as_ref().map_or(0, |cfg| cfg.drain_timeout_hours).saturating_mul(GoDuration::HOUR.0));
+                let mut kept = Vec::new();
+                for mut dw in std::mem::take(&mut st.workers.draining_workers) {
+                    let mut stop_now = match dw.kind.as_str() {
+                        WORKER_KIND_RULE => dw.draining && !dw.running && dw.active_rule_ids.is_empty(),
+                        WORKER_KIND_RANGE => dw.draining && !dw.running && dw.active_range_ids.is_empty(),
+                        WORKER_KIND_SHARED => dw.draining && !dw.running,
+                        _ => false,
+                    };
+                    if !stop_now && !dw.draining && !dw.running {
+                        stop_now = true;
+                    }
+                    if drain_timeout.0 > 0 && !stop_now && !dw.last_start.is_zero() && now.sub(&dw.last_start) > drain_timeout {
+                        log::printf!("draining {} worker[{}]: timeout after {}, force stopping", dw.kind, dw.worker_index, drain_timeout.go_string());
+                        stop_now = true;
+                    }
+                    if stop_now {
+                        dw.draining = false;
+                        dw.running = false;
+                        stop_draining.push(dw);
+                        continue;
+                    }
+                    kept.push(dw);
+                }
+                st.workers.draining_workers = kept;
+            }
+        }
+
+        if run_kernel_maintenance {
+            if let Some(rt) = &runtime {
+                if let Err(err) = rt.maintain() {
+                    log::printf!("kernel dataplane maintenance failed: {err:#}");
+                }
+                if rt.as_path_hold_releaser().is_some_and(|releaser| releaser.take_kernel_path_hold_release()) {
+                    self.request_redistribute_workers(GoDuration(0));
+                }
+            }
+        }
+        if recheck_stable_network_inventory {
+            log::print!("network runtime: interface inventory settle window elapsed, re-evaluating deferred runtime state");
+            self.request_redistribute_workers(GoDuration(0));
+        }
+        let mut kernel_attachment_issue = String::new();
+        if check_kernel_attachments {
+            if let Some(rt) = &runtime {
+                kernel_attachment_issue = summarize_unhealthy_kernel_attachments(&snapshot_kernel_attachment_health(Some(rt.as_ref())));
+                let mut st = self.state.lock();
+                let k = &mut st.kernel;
+                let (issue, recovered, attempt, heal_at) =
+                    next_kernel_attachment_heal_state(&k.last_kernel_attachment_issue, &k.kernel_attachment_heal_at, &now, &kernel_attachment_issue);
+                k.last_kernel_attachment_issue = issue;
+                kernel_attachment_recovered = recovered;
+                attempt_kernel_attachment_heal = attempt;
+                k.kernel_attachment_heal_at = heal_at;
+            }
+            if self.plugin_runtime().and_then(|rt| rt.as_health()).is_some_and(|health| !health.plugin_dataplane_healthy()) {
+                repair_plugin_dataplane = true;
+            }
+        }
+        if attempt_kernel_attachment_heal {
+            if let Some(rt) = &runtime {
+                let (heal_results, heal_err) = heal_kernel_attachments(Some(rt.as_ref()));
+                match heal_err {
+                    Some(heal_err) => {
+                        {
+                            let mut st = self.state.lock();
+                            st.kernel.last_kernel_attachment_heal_summary.clear();
+                            st.kernel.last_kernel_attachment_heal_error = format!("{heal_err:#}");
+                        }
+                        if kernel_attachment_heal_error_requires_redistribute(Some(&heal_err)) {
+                            if kernel_attachment_heal_error_is_disappearing_interface(Some(&heal_err)) {
+                                log::printf!(
+                                    "kernel dataplane self-heal: targeted attachment repair hit a disappearing interface ({kernel_attachment_issue}): {heal_err:#}; scheduling full re-evaluation"
+                                );
+                                self.request_redistribute_workers(MANAGED_NETWORK_RELOAD_DEBOUNCE);
+                            } else {
+                                log::printf!("kernel dataplane self-heal: targeted attachment repair failed ({kernel_attachment_issue}): {heal_err:#}");
+                                self.request_redistribute_workers(GoDuration(0));
+                            }
+                        } else {
+                            log::printf!(
+                                "kernel dataplane self-heal: targeted attachment repair hit a disappearing interface ({kernel_attachment_issue}): {heal_err:#}; waiting for link-driven recovery"
+                            );
+                        }
+                    }
+                    None => {
+                        let raw_summary = summarize_kernel_attachment_heal_results(&heal_results);
+                        let post_heal_issue = summarize_unhealthy_kernel_attachments(&snapshot_kernel_attachment_health(Some(rt.as_ref())));
+                        let heal_summary = kernel_attachment_heal_outcome_summary(&raw_summary, &post_heal_issue);
+                        {
+                            let mut st = self.state.lock();
+                            st.kernel.last_kernel_attachment_issue = post_heal_issue.clone();
+                            st.kernel.last_kernel_attachment_heal_summary = heal_summary;
+                            st.kernel.last_kernel_attachment_heal_error.clear();
+                        }
+                        if go_trim_space(&post_heal_issue).is_empty() {
+                            if !go_trim_space(&raw_summary).is_empty() {
+                                log::printf!("kernel dataplane self-heal: repaired attachments: {raw_summary}");
+                            } else {
+                                log::printf!("kernel dataplane self-heal: attachment issue cleared without a full redistribute");
+                            }
+                        } else {
+                            if !go_trim_space(&raw_summary).is_empty() {
+                                log::printf!("kernel dataplane self-heal: partial repair applied ({raw_summary}), remaining issue: {post_heal_issue}");
+                            } else {
+                                log::printf!("kernel dataplane self-heal: targeted repair could not clear attachment issue ({post_heal_issue}), re-evaluating kernel assignments");
+                            }
+                            self.request_redistribute_workers(GoDuration(0));
+                        }
+                    }
+                }
+            }
+        }
+        if check_kernel_degraded_idle_rebuild {
+            if let Some(rt) = &runtime {
+                for engine in snapshot_kernel_runtime_engines(Some(rt.as_ref())) {
+                    let reason = kernel_runtime_idle_degraded_rebuild_reason(&engine);
+                    if !reason.is_empty() {
+                        kernel_degraded_idle_rebuild_reason = reason;
+                        break;
+                    }
+                }
+            }
+        }
+        let kernel_pressure_current = snapshot_kernel_runtime_pressure(runtime.as_deref());
+        self.state.lock().kernel.kernel_pressure_snapshot = kernel_pressure_current.clone();
+        if kernel_runtime_needs_redistribute_snapshot(&kernel_pressure_current).0 {
+            self.request_redistribute_workers(GoDuration(0));
+        }
+        if has_pressure_fallbacks && kernel_runtime_pressure_cleared(&kernel_pressure_prev, &kernel_pressure_current) {
+            let mut engine = go_trim_space(&kernel_pressure_prev.engine).to_string();
+            if engine.is_empty() {
+                engine = "kernel".into();
+            }
+            recover_pressure_fallbacks = true;
+            pressure_recovery_log_line = format!("kernel dataplane retry: {engine} pressure cleared, re-evaluating table pressure fallbacks");
+        }
+        if refresh_kernel_stats {
+            self.refresh_kernel_stats_cache();
+        }
+        if !retry_kernel_log_line.is_empty() {
+            log::print!("{retry_kernel_log_line}");
+        }
+        if !pressure_recovery_log_line.is_empty() {
+            log::print!("{pressure_recovery_log_line}");
+        }
+        if !kernel_attachment_recovered.is_empty() {
+            log::printf!("kernel dataplane attachments recovered: {kernel_attachment_recovered}");
+        }
+        if retry_kernel_fallbacks {
+            self.request_redistribute_workers(REDISTRIBUTE_RETRY_DELAY);
+        }
+        if recover_pressure_fallbacks {
+            self.request_redistribute_workers(GoDuration(0));
+        }
+        if !kernel_degraded_idle_rebuild_reason.is_empty() {
+            log::printf!("kernel dataplane self-heal: {kernel_degraded_idle_rebuild_reason}; rebuilding kernel dataplane now");
+            self.request_redistribute_workers(GoDuration(0));
+        }
+        // Both passes yield to a plugin action or resource write made
+        // through the API (the plugin mutation gate); the next attachment
+        // check repeats a deferred self-heal, a deferred retry comes back
+        // shortly.
+        if repair_plugin_dataplane {
+            match self.reconcile_plugins_in_background() {
+                (_, Err(err)) => log::printf!("plugin dataplane self-heal failed: {err:#}"),
+                (true, Ok(())) => log::printf!("plugin dataplane self-heal: reconciled unhealthy attachments"),
+                (false, Ok(())) => {}
+            }
+        }
+        if retry_plugin_reconcile && !repair_plugin_dataplane {
+            match self.reconcile_plugins_in_background() {
+                (_, Err(err)) => log::printf!("plugin runtime retry failed: {err:#}"),
+                (true, Ok(())) => log::printf!("plugin runtime retry: desired state applied"),
+                (false, Ok(())) => {
+                    self.state.lock().plugin_reconcile.plugin_reconcile_next_retry_at = GoTime::now().add(REDISTRIBUTE_RETRY_DELAY);
+                }
+            }
+        }
+        if check_managed_runtime_drift {
+            self.detect_managed_network_runtime_drift();
+        }
+        if check_plugin_catalog_drift {
+            self.start_plugin_catalog_drift_check();
+        }
+        if check_plugin_probations {
+            self.check_plugin_package_probations(&now);
+        }
+
+        for task in &stale_controls {
+            let Some(conn) = &task.conn else { continue };
+            if task.log_issue {
+                let age = round_duration(GoTime::since(&task.last_message_at), GoDuration::SECOND).go_string();
+                match task.kind {
+                    WORKER_KIND_RULE => log::printf!("worker[{}]: stale control connection after {age}, forcing reconnect", task.index),
+                    WORKER_KIND_RANGE => log::printf!("range worker[{}]: stale control connection after {age}, forcing reconnect", task.index),
+                    _ => log::printf!("shared proxy: stale control connection after {age}, forcing reconnect"),
+                }
+            }
+            conn.close();
+        }
+        for idx in restart_rule_idx {
+            log::printf!("restarting rule worker[{idx}]");
+            if let Err(err) = self.start_rule_worker(idx) {
+                log::printf!("restart rule worker[{idx}]: {err:#}");
+            }
+        }
+        for idx in restart_range_idx {
+            log::printf!("restarting range worker[{idx}]");
+            if let Err(err) = self.start_range_worker(idx) {
+                log::printf!("restart range worker[{idx}]: {err:#}");
+            }
+        }
+        for task in retry_rule_config {
+            let id = {
+                let st = self.state.lock();
+                st.workers.rule_workers.get(&task.index).filter(|wi| wi.conn.is_some() && !wi.rules.is_empty()).map(|wi| wi.id)
+            };
+            let Some(id) = id else { continue };
+            log::printf!("retrying rule worker[{}] config (failure_count={})", task.index, task.failure_count);
+            let _ = self.send_rule_config(id);
+        }
+        for task in retry_range_config {
+            let id = {
+                let st = self.state.lock();
+                st.workers.range_workers.get(&task.index).filter(|wi| wi.conn.is_some() && !wi.ranges.is_empty()).map(|wi| wi.id)
+            };
+            let Some(id) = id else { continue };
+            log::printf!("retrying range worker[{}] config (failure_count={})", task.index, task.failure_count);
+            let _ = self.send_range_config(id);
+        }
+        for dw in &stop_draining {
+            log::printf!("stopping stale draining {} worker[{}]", dw.kind, dw.worker_index);
+            kill_worker_info(dw);
+        }
+
+        if retry_shared_proxy || proxy_dead {
+            let sites = match self.db.as_ref() {
+                Some(db) => db_get_sites(db).ok(),
+                None => None,
+            };
+            if let Some(sites) = sites {
+                let enabled_sites = sites.iter().filter(|s| s.enabled).count();
+                if retry_shared_proxy {
+                    let id = {
+                        let st = self.state.lock();
+                        st.workers.shared_proxy.as_ref().filter(|p| p.conn.is_some()).map(|p| p.id)
+                    };
+                    if let Some(id) = id.filter(|_| enabled_sites > 0) {
+                        log::printf!("retrying shared proxy config (failure_count={shared_proxy_failure_count})");
+                        let _ = self.send_sites_config(id);
+                    }
+                }
+                if proxy_dead && enabled_sites > 0 {
+                    log::println!("restarting shared proxy");
+                    self.start_shared_proxy();
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Go's `defer pm.closePluginCatalogWatch()` of the monitor.
+struct CloseWatchOnDrop<'a>(&'a ProcessManager);
+
+impl Drop for CloseWatchOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close_plugin_catalog_watch();
+    }
+}
+
+#[cfg(test)]
+mod tests;

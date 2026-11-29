@@ -404,10 +404,5 @@ pub mod pending {
         Vec::new()
     }
 
-    impl ProcessManager {
-        /// Go `redistributeWorkers` (procmgr.go, RIIR-NEEDS(3d-1)).
-        pub fn redistribute_workers(&self) {
-            todo!("RIIR-NEEDS(3d-1): redistribute_workers")
-        }
-    }
+    // procmgr.go's `redistributeWorkers` is in procmgr_redistribute.rs.
 }

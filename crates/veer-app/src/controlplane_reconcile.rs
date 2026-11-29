@@ -268,33 +268,15 @@ pub fn worker_reconcile_error(name: &str, wi: &WorkerInfo) -> String {
     format!("{name}: {message}")
 }
 
-/// Items of other groups' files this module uses.
-#[allow(unused_variables)]
-pub mod pending {
-    use veer_gocompat::time::{GoDuration, GoTime};
-
-    use crate::procmgr::{PmState, ProcessManager};
-
-    impl ProcessManager {
-        /// RIIR-NEEDS(3d-1): procmgr.go `requestRedistributeRetry`.
-        pub fn request_redistribute_retry(&self, generation: u64, delay: GoDuration) {
-            todo!("RIIR-NEEDS(3d-1): request_redistribute_retry")
-        }
-    }
-
-    impl PmState {
-        /// RIIR-NEEDS(3d-1): procmgr.go `isReadyLocked`.
-        pub fn is_ready_locked(&self, now: &GoTime) -> bool {
-            todo!("RIIR-NEEDS(3d-1): is_ready_locked")
-        }
-    }
-}
+// procmgr.go's `requestRedistributeRetry` and `isReadyLocked` are in
+// procmgr_redistribute.rs and procmgr_workers.rs.
 
 #[cfg(test)]
 mod tests {
-    //! Port of controlplane_reconcile_test.go. The ready checks go through
-    //! procmgr.go's `isReady` (3d-1), and the IPC write and registration
-    //! tests test procmgr.go's IPC helpers; those move with procmgr.go.
+    //! Port of controlplane_reconcile_test.go. Its isReady checks are in
+    //! procmgr_workers/tests.rs, the IPC write and registration tests in
+    //! procmgr_ipc/tests.rs and the stale assignment test in
+    //! procmgr_assign/tests.rs (procmgr.go's functions).
     use std::sync::Arc;
 
     use super::*;
@@ -305,7 +287,7 @@ mod tests {
     }
 
     // TestDataplaneReconcileRequiresCurrentWorkerGeneration, without the
-    // isReady checks (3d-1): the applied generation follows the ACKs.
+    // isReady checks: the applied generation follows the ACKs.
     #[test]
     fn dataplane_reconcile_requires_current_worker_generation() {
         let pm = ProcessManager::bare();

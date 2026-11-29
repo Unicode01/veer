@@ -1,0 +1,670 @@
+// Copy to internal/app/zz_riir_procmgr_fixture_test.go in a scratch
+// checkout of riir-go-baseline (alone: other groups' harnesses removed) and
+// run (any OS; nothing here touches the host):
+//   RIIR_PM_RESULTS=results.jsonl GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRPMFixtures$' ./internal/app
+// The output is crates/veer-app/tests/fixtures/procmgr/results.jsonl. The
+// cases come from the LCG below, which the Rust side
+// (crates/veer-app/tests/procmgr_fixtures.rs) runs the same way: the kernel
+// candidates with reserved entries, owner constraints and the pressure
+// policy, the owner failures with their fallback metadata, the fallback
+// reason classes and summaries, the retry log line, userspace assignments
+// and slots, assignment equality, the status builders, the plan and planner
+// log lines, current connection counts, traffic speeds and retry delays.
+
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+type riirPMLCG struct{ state uint64 }
+
+func (g *riirPMLCG) next() uint64 {
+	g.state = g.state*6364136223846793005 + 1442695040888963407
+	return g.state >> 11
+}
+
+func (g *riirPMLCG) pick(n int) int { return int(g.next() % uint64(n)) }
+
+func (g *riirPMLCG) one(values []string) string { return values[g.pick(len(values))] }
+
+type riirPMLine struct {
+	F string   `json:"f"`
+	I int      `json:"i"`
+	O []string `json:"o"`
+}
+
+var (
+	riirPMProtocols   = []string{"tcp", "udp", "tcp+udp", "icmp", "", "tcp+udp+icmp"}
+	riirPMEnginePrefs = []string{"", "auto", "kernel", "userspace", " Kernel ", "bogus"}
+	riirPMInIPs       = []string{"192.0.2.10", "0.0.0.0", "2001:db8::1", "", "198.51.100.7"}
+	riirPMOutIPs      = []string{"203.0.113.5", "192.0.2.1", "2001:db8::2", "198.51.100.9", ""}
+	riirPMInIfaces    = []string{"eno1", "vmbr1", ""}
+	riirPMOutIfaces   = []string{"eno2", "vmbr1", ""}
+	riirPMSourceIPs   = []string{"", "198.51.100.2", "2001:db8::9"}
+	riirPMDefaults    = []string{"auto", "kernel", "userspace", ""}
+	riirPMLimits      = []int{0, 1, 2, 3, 5, 8, 64}
+	riirPMReserved    = []int{0, 0, 1, 2, 5}
+	riirPMLevels      = []kernelRuntimePressureLevel{kernelRuntimePressureLevelNone, kernelRuntimePressureLevelHold, kernelRuntimePressureLevelShed, kernelRuntimePressureLevelFull}
+	riirPMReasons     = []string{
+		`xdp: xdp dataplane requires a learned IPv4 neighbor entry for 192.0.2.10 on "eno1"; tc: skipped`,
+		`tc: resolve outbound path on "vmbr1": no forwarding database entry matched the backend MAC`,
+		"outbound source IP is not assigned to the selected outbound interface",
+		"tc: preferred source IPv6 2001:db8::1 is not assigned",
+		"route lookup returned no usable source IPv4",
+		"kernel dataplane pressure: flows 242000/262144 (92.3%) exceeded 92% high watermark",
+		"tc: create kernel collection: verifier rejected program",
+		"a; b; a",
+		" ; ",
+		"",
+		" Something Else ",
+		`xdp: "quoted" <reason> & more; tc: ünïcode`,
+	}
+)
+
+// riirPMSupport is the fixture kernel runtime: available or not, and a
+// rule support answer that follows the rule's ports.
+type riirPMSupport struct {
+	available bool
+	reason    string
+}
+
+func (rt riirPMSupport) Available() (bool, string) { return rt.available, rt.reason }
+func (rt riirPMSupport) SupportsRule(rule Rule) (bool, string) {
+	if rule.OutPort%7 == 3 {
+		return false, fmt.Sprintf("fixture: out_port %d unsupported", rule.OutPort)
+	}
+	if rule.InPort%13 == 5 && rule.Protocol == "udp" {
+		return false, `tc: resolve outbound path on "vmbr1": no forwarding database entry matched the backend MAC`
+	}
+	return true, ""
+}
+func (rt riirPMSupport) Reconcile([]Rule) (map[int64]kernelRuleApplyResult, error) { return nil, nil }
+func (rt riirPMSupport) SnapshotStats() (kernelRuleStatsSnapshot, error) {
+	return emptyKernelRuleStatsSnapshot(), nil
+}
+func (rt riirPMSupport) Maintain() error                       { return nil }
+func (rt riirPMSupport) SnapshotAssignments() map[int64]string { return nil }
+func (rt riirPMSupport) Close() error                          { return nil }
+
+// riirPMPlanner is newRuleDataplanePlanner with fixed host addresses.
+func riirPMPlanner(rt riirPMSupport, defaultEngine string) *ruleDataplanePlanner {
+	hostAddrs := hostInterfaceAddrs{"eno1": {"192.0.2.1": {}}}
+	available, reason := rt.Available()
+	fallback := tcEBPFRuleDataplane{hostAddrs: hostAddrs, available: available, reason: reason}
+	return &ruleDataplanePlanner{
+		userspace:               userspaceRuleDataplane{},
+		defaultEngine:           normalizeRuleEnginePreference(defaultEngine),
+		kernel:                  kernelRuntimeRuleDataplane{supporter: rt, fallback: fallback, available: available, reason: reason},
+		kernelAvailable:         available,
+		kernelUnavailableReason: reason,
+		hostAddrs:               hostAddrs,
+	}
+}
+
+func riirPMRules(g *riirPMLCG, n int) []Rule {
+	var rules []Rule
+	id := int64(0)
+	for i := 0; i < n; i++ {
+		id += int64(1 + g.pick(5))
+		ruleID := id
+		if g.pick(20) == 0 {
+			ruleID = int64(^uint32(0)) + 5 + id
+		}
+		rules = append(rules, Rule{
+			ID:               ruleID,
+			InInterface:      g.one(riirPMInIfaces),
+			InIP:             g.one(riirPMInIPs),
+			InPort:           1000 + g.pick(9000),
+			OutInterface:     g.one(riirPMOutIfaces),
+			OutIP:            g.one(riirPMOutIPs),
+			OutSourceIP:      g.one(riirPMSourceIPs),
+			OutPort:          1 + g.pick(200),
+			Protocol:         g.one(riirPMProtocols),
+			Remark:           g.one([]string{"", "web"}),
+			Enabled:          g.pick(5) != 0,
+			Transparent:      g.pick(4) == 0,
+			EnginePreference: g.one(riirPMEnginePrefs),
+		})
+	}
+	return rules
+}
+
+func riirPMRanges(g *riirPMLCG, n int) []PortRange {
+	var ranges []PortRange
+	id := int64(0)
+	for i := 0; i < n; i++ {
+		id += int64(1 + g.pick(4))
+		start := 1000 + g.pick(60000)
+		width := g.pick(6)
+		outStarts := []int{start, 65534, 30000, 0}
+		ranges = append(ranges, PortRange{
+			ID:           id,
+			InInterface:  g.one(riirPMInIfaces),
+			InIP:         g.one(riirPMInIPs),
+			StartPort:    start,
+			EndPort:      start + width - 1,
+			OutInterface: g.one(riirPMOutIfaces),
+			OutIP:        g.one(riirPMOutIPs),
+			OutSourceIP:  g.one(riirPMSourceIPs),
+			OutStartPort: outStarts[g.pick(len(outStarts))],
+			Protocol:     g.one(riirPMProtocols),
+			Enabled:      g.pick(5) != 0,
+			Transparent:  g.pick(4) == 0,
+		})
+	}
+	return ranges
+}
+
+func riirPMPlanString(p ruleDataplanePlan) string {
+	return fmt.Sprintf("%s|%s|%t|%s|%s|%s|%s|%s|%s|%s|%s", p.PreferredEngine, p.EffectiveEngine, p.KernelEligible, p.KernelReason, p.FallbackReason,
+		p.TransientFallback.ReasonClass, p.TransientFallback.OutInterface, p.TransientFallback.BackendIP, p.TransientFallback.BackendMAC,
+		p.AddrRefresh.OutInterface, p.AddrRefresh.Family)
+}
+
+func riirPMPlans(prefix string, plans map[int64]ruleDataplanePlan) []string {
+	ids := make([]int64, 0, len(plans))
+	for id := range plans {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var out []string
+	for _, id := range ids {
+		out = append(out, fmt.Sprintf("%s %d %s", prefix, id, riirPMPlanString(plans[id])))
+	}
+	return out
+}
+
+func riirPMCandidates(items []kernelCandidateRule) []string {
+	var out []string
+	for _, c := range items {
+		r := c.rule
+		out = append(out, fmt.Sprintf("c %s:%d:%d:%s:%d:%d:%s:%d:%t:%s", c.owner.kind, c.owner.id, r.ID, r.Protocol, r.InPort, r.OutPort, r.kernelLogKind, r.kernelLogOwnerID, r.Transparent, r.OutIP))
+	}
+	return out
+}
+
+func riirPMPrevious(g *riirPMLCG, ids []int64) map[int64]bool {
+	out := map[int64]bool{}
+	for _, id := range ids {
+		if g.pick(2) == 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func riirPMCandidatesCase(g *riirPMLCG) []string {
+	rules := riirPMRules(g, g.pick(6))
+	ranges := riirPMRanges(g, g.pick(4))
+	rt := riirPMSupport{available: g.pick(5) != 0}
+	if rt.available {
+		rt.reason = "fixture kernel ready"
+	} else {
+		rt.reason = "fixture kernel offline"
+	}
+	planner := riirPMPlanner(rt, g.one(riirPMDefaults))
+	limit := riirPMLimits[g.pick(len(riirPMLimits))]
+	reserved := riirPMReserved[g.pick(len(riirPMReserved))]
+	candidates, rulePlans, rangePlans := buildKernelCandidateRulesWithReservedEntries(rules, ranges, planner, limit, reserved)
+	out := []string{fmt.Sprintf("limit=%d reserved=%d", limit, reserved)}
+	out = append(out, riirPMCandidates(candidates)...)
+	out = append(out, riirPMPlans("rule", rulePlans)...)
+	out = append(out, riirPMPlans("range", rangePlans)...)
+
+	applyKernelOwnerConstraints(candidates, rulePlans, rangePlans)
+	var ruleIDs, rangeIDs []int64
+	for _, r := range rules {
+		ruleIDs = append(ruleIDs, r.ID)
+	}
+	for _, pr := range ranges {
+		rangeIDs = append(rangeIDs, pr.ID)
+	}
+	snapshot := kernelRuntimePressureSnapshot{
+		Level:  riirPMLevels[g.pick(len(riirPMLevels))],
+		Active: g.pick(2) == 0,
+		Reason: g.one([]string{"", "kernel dataplane pressure: flows 9/10", " shed "}),
+	}
+	prevRules := riirPMPrevious(g, ruleIDs)
+	prevRanges := riirPMPrevious(g, rangeIDs)
+	applyKernelPressurePolicy(snapshot, candidates, prevRules, prevRanges, rulePlans, rangePlans)
+	out = append(out, fmt.Sprintf("pressure level=%s active=%t", snapshot.Level, snapshot.Active))
+	out = append(out, riirPMPlans("rule", rulePlans)...)
+	out = append(out, riirPMPlans("range", rangePlans)...)
+	active := filterActiveKernelCandidates(candidates, rulePlans, rangePlans, nil)
+	out = append(out, fmt.Sprintf("active=%d count=%d kernel_rules=%d kernel_ranges=%d enabled_rules=%d enabled_ranges=%d",
+		len(active), countActiveKernelCandidates(candidates, rulePlans, rangePlans, nil), countKernelRulePlans(rules, rulePlans),
+		countKernelRangePlans(ranges, rangePlans), countEnabledRules(rules), countEnabledRanges(ranges)))
+	for _, line := range riirPMCandidates(active) {
+		out = append(out, "a"+line[1:])
+	}
+	return out
+}
+
+var riirPMOwnerPool = []kernelCandidateOwner{{kind: workerKindRule, id: 1}, {kind: workerKindRule, id: 2}, {kind: workerKindRange, id: 3}, {kind: workerKindEgressNAT, id: 4}}
+
+func riirPMOwnerString(o kernelCandidateOwner) string { return fmt.Sprintf("%s:%d", o.kind, o.id) }
+
+func riirPMFailuresCase(g *riirPMLCG) []string {
+	n := 1 + g.pick(6)
+	var candidates []kernelCandidateRule
+	results := map[int64]kernelRuleApplyResult{}
+	for i := 0; i < n; i++ {
+		owner := riirPMOwnerPool[g.pick(len(riirPMOwnerPool))]
+		rule := Rule{
+			ID:           int64(100 + i),
+			OutInterface: g.one([]string{"vmbr1", "eno2", ""}),
+			OutIP:        g.one([]string{"192.0.2.10", "2001:db8::5", "", "bad"}),
+			OutSourceIP:  g.one(riirPMSourceIPs),
+			Protocol:     g.one(riirPMProtocols),
+		}
+		candidates = append(candidates, kernelCandidateRule{owner: owner, rule: rule})
+		switch g.pick(3) {
+		case 0:
+		case 1:
+			results[rule.ID] = kernelRuleApplyResult{Running: true, Engine: kernelEngineTC}
+		default:
+			results[rule.ID] = kernelRuleApplyResult{Error: g.one(riirPMReasons)}
+		}
+	}
+	var err error
+	if g.pick(6) == 0 {
+		err = errors.New(g.one(riirPMReasons))
+	}
+	failures := collectKernelOwnerFailures(candidates, results, err)
+	metadata := collectKernelOwnerFallbackMetadata(candidates, failures)
+	var out []string
+	keys := make([]kernelCandidateOwner, 0, len(failures))
+	for owner := range failures {
+		keys = append(keys, owner)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].kind != keys[j].kind {
+			return keys[i].kind < keys[j].kind
+		}
+		return keys[i].id < keys[j].id
+	})
+	rulePlans := map[int64]ruleDataplanePlan{}
+	rangePlans := map[int64]ruleDataplanePlan{}
+	egressPlans := map[int64]ruleDataplanePlan{}
+	for _, owner := range riirPMOwnerPool {
+		plan := ruleDataplanePlan{EffectiveEngine: ruleEngineKernel, KernelEligible: true}
+		if g.pick(4) == 0 {
+			plan.FallbackReason = "earlier"
+		}
+		switch owner.kind {
+		case workerKindRule:
+			rulePlans[owner.id] = plan
+		case workerKindRange:
+			rangePlans[owner.id] = plan
+		default:
+			egressPlans[owner.id] = plan
+		}
+	}
+	for _, owner := range keys {
+		md := metadata[owner]
+		out = append(out, fmt.Sprintf("f %s=%s", riirPMOwnerString(owner), failures[owner]))
+		out = append(out, fmt.Sprintf("m %s=%s|%s|%s|%s", riirPMOwnerString(owner), md.ReasonClass, md.OutInterface, md.BackendIP, md.BackendMAC))
+		applyKernelOwnerFallbackWithMetadata(owner, failures[owner], md, rulePlans, rangePlans, egressPlans)
+	}
+	out = append(out, fmt.Sprintf("metadata=%d", len(metadata)))
+	out = append(out, riirPMPlans("rule", rulePlans)...)
+	out = append(out, riirPMPlans("range", rangePlans)...)
+	out = append(out, riirPMPlans("egress", egressPlans)...)
+	return out
+}
+
+func riirPMReasonsCase(g *riirPMLCG, i int) []string {
+	reason := riirPMReasons[i%len(riirPMReasons)]
+	if i >= len(riirPMReasons) {
+		reason = g.one(riirPMReasons) + g.one([]string{"", "; ", " (retry) "}) + strings.ToUpper(g.one(riirPMReasons))
+	}
+	out := []string{fmt.Sprintf("%t %t %s", isTransientKernelFallbackReason(reason), isPressureTriggeredKernelFallbackReason(reason), normalizeTransientKernelFallbackReason(reason))}
+	out = append(out, splitKernelFailureReason(reason)...)
+	out = append(out, strings.Join(appendKernelFailureReasons([]string{"a"}, reason), "|"))
+	pm := &ProcessManager{rulePlans: map[int64]ruleDataplanePlan{}, rangePlans: map[int64]ruleDataplanePlan{}}
+	for j := 0; j < g.pick(6); j++ {
+		plan := ruleDataplanePlan{
+			EffectiveEngine: g.one([]string{ruleEngineKernel, ruleEngineUserspace, ""}),
+			KernelEligible:  g.pick(3) != 0,
+			FallbackReason:  g.one(riirPMReasons),
+		}
+		if g.pick(2) == 0 {
+			pm.rulePlans[int64(j)] = plan
+		} else {
+			pm.rangePlans[int64(j)] = plan
+		}
+	}
+	out = append(out, fmt.Sprintf("summary=%s transient=%t pressure=%t", pm.summarizeTransientKernelFallbacksLocked(), pm.hasTransientKernelFallbacksLocked(), pm.hasPressureTriggeredKernelFallbacksLocked()))
+	now := time.Unix(1_700_000_000, 0)
+	for j := 0; j < 4; j++ {
+		now = now.Add(time.Duration(g.pick(4)) * 4 * time.Minute)
+		summary := g.one([]string{"", "rules=1 ranges=0 reasons=fdb_missing=1", " rules=1 ranges=0 reasons=fdb_missing=1 ", "rules=0 ranges=2 reasons=neighbor_missing=2"})
+		out = append(out, "log="+pm.takeKernelRetryLogLineLocked(summary, now))
+	}
+	out = append(out, fmt.Sprintf("merge=%s", mergeKernelEngineName(g.one([]string{"", " tc", "xdp", "tc"}), g.one([]string{"", "tc ", "xdp", " "}))))
+	return out
+}
+
+func riirPMAssignCase(g *riirPMLCG) []string {
+	var rules []Rule
+	var ranges []PortRange
+	rulePlans := map[int64]ruleDataplanePlan{}
+	rangePlans := map[int64]ruleDataplanePlan{}
+	id := int64(0)
+	for i := 0; i < g.pick(12); i++ {
+		id += int64(1 + g.pick(40))
+		rules = append(rules, Rule{ID: id, Enabled: g.pick(4) != 0, InPort: int(id)})
+		switch g.pick(3) {
+		case 0:
+			rulePlans[id] = ruleDataplanePlan{EffectiveEngine: ruleEngineKernel}
+		case 1:
+			rulePlans[id] = ruleDataplanePlan{EffectiveEngine: ruleEngineUserspace}
+		}
+	}
+	id = 0
+	for i := 0; i < g.pick(8); i++ {
+		id += int64(1 + g.pick(40))
+		ranges = append(ranges, PortRange{ID: id, Enabled: g.pick(4) != 0, StartPort: int(id)})
+		if g.pick(3) == 0 {
+			rangePlans[id] = ruleDataplanePlan{EffectiveEngine: ruleEngineKernel}
+		}
+	}
+	total := 1 + g.pick(12)
+	enabledRules, enabledRanges, ruleAssignments, rangeAssignments := buildUserspaceAssignments(rules, ranges, rulePlans, rangePlans, total)
+	var out []string
+	var ids []string
+	for _, r := range enabledRules {
+		ids = append(ids, fmt.Sprint(r.ID))
+	}
+	out = append(out, fmt.Sprintf("total=%d rules=%s", total, strings.Join(ids, ",")))
+	ids = nil
+	for _, r := range enabledRanges {
+		ids = append(ids, fmt.Sprint(r.ID))
+	}
+	out = append(out, "ranges="+strings.Join(ids, ","))
+	for idx, slot := range ruleAssignments {
+		ids = nil
+		for _, r := range slot {
+			ids = append(ids, fmt.Sprint(r.ID))
+		}
+		out = append(out, fmt.Sprintf("r%d=%s", idx, strings.Join(ids, ",")))
+	}
+	for idx, slot := range rangeAssignments {
+		ids = nil
+		for _, r := range slot {
+			ids = append(ids, fmt.Sprint(r.ID))
+		}
+		out = append(out, fmt.Sprintf("g%d=%s", idx, strings.Join(ids, ",")))
+	}
+	ruleCount, rangeCount := computeWorkerCounts(g.pick(24) - 3)
+	slotID := int64(g.next()) - int64(g.next())
+	out = append(out, fmt.Sprintf("counts=%d,%d slot=%d", ruleCount, rangeCount, stableWorkerSlotForID(slotID, 1+g.pick(16))))
+	return out
+}
+
+func riirPMMutateRule(g *riirPMLCG, r Rule) Rule {
+	switch g.pick(14) {
+	case 0:
+		r.ID++
+	case 1:
+		r.InInterface += "x"
+	case 2:
+		r.InIP += "1"
+	case 3:
+		r.InPort++
+	case 4:
+		r.OutInterface += "x"
+	case 5:
+		r.OutIP += "1"
+	case 6:
+		r.OutSourceIP += "1"
+	case 7:
+		r.OutPort++
+	case 8:
+		r.Protocol += "x"
+	case 9:
+		r.Transparent = !r.Transparent
+	case 10:
+		r.Remark += "x"
+	case 11:
+		r.Tag += "x"
+	case 12:
+		r.Enabled = !r.Enabled
+	default:
+		r.EnginePreference += "x"
+	}
+	return r
+}
+
+func riirPMMutateRange(g *riirPMLCG, r PortRange) PortRange {
+	switch g.pick(14) {
+	case 0:
+		r.ID++
+	case 1:
+		r.InInterface += "x"
+	case 2:
+		r.InIP += "1"
+	case 3:
+		r.StartPort++
+	case 4:
+		r.EndPort++
+	case 5:
+		r.OutInterface += "x"
+	case 6:
+		r.OutIP += "1"
+	case 7:
+		r.OutSourceIP += "1"
+	case 8:
+		r.OutStartPort++
+	case 9:
+		r.Protocol += "x"
+	case 10:
+		r.Transparent = !r.Transparent
+	case 11:
+		r.Remark += "x"
+	case 12:
+		r.Tag += "x"
+	default:
+		r.Enabled = !r.Enabled
+	}
+	return r
+}
+
+func riirPMEqualCase(g *riirPMLCG) []string {
+	rules := riirPMRules(g, g.pick(4))
+	other := append([]Rule(nil), rules...)
+	if len(other) > 0 && g.pick(3) != 0 {
+		idx := g.pick(len(other))
+		other[idx] = riirPMMutateRule(g, other[idx])
+	}
+	ranges := riirPMRanges(g, g.pick(4))
+	otherRanges := append([]PortRange(nil), ranges...)
+	if len(otherRanges) > 0 && g.pick(3) != 0 {
+		idx := g.pick(len(otherRanges))
+		otherRanges[idx] = riirPMMutateRange(g, otherRanges[idx])
+	}
+	a := [][]Rule{rules}
+	b := [][]Rule{other}
+	for i := 0; i < g.pick(3); i++ {
+		a = append(a, nil)
+	}
+	for i := 0; i < g.pick(3); i++ {
+		b = append(b, []Rule{})
+	}
+	if g.pick(5) == 0 {
+		b = append([][]Rule{nil}, b...)
+	}
+	ar := [][]PortRange{ranges}
+	br := [][]PortRange{otherRanges}
+	for i := 0; i < g.pick(3); i++ {
+		ar = append(ar, nil)
+	}
+	return []string{fmt.Sprintf("rules=%t ranges=%t slices=%t range_slices=%t", rulesEqual(rules, other), rangesEqual(ranges, otherRanges), ruleAssignmentSlicesEqual(a, b), rangeAssignmentSlicesEqual(ar, br))}
+}
+
+func riirPMRandomPlan(g *riirPMLCG) ruleDataplanePlan {
+	return ruleDataplanePlan{
+		PreferredEngine: g.one([]string{ruleEngineKernel, ruleEngineAuto, ruleEngineUserspace}),
+		EffectiveEngine: g.one([]string{ruleEngineKernel, ruleEngineUserspace}),
+		KernelEligible:  g.pick(2) == 0,
+		KernelReason:    g.one([]string{"", egressNATFullyOverriddenReason, egressNATWaitingForChildrenReason, "no kernel <path>", " "}),
+		FallbackReason:  g.one([]string{"", "fixture fallback", " "}),
+	}
+}
+
+func riirPMStatusCase(g *riirPMLCG) []string {
+	pm := &ProcessManager{
+		rulePlans:              map[int64]ruleDataplanePlan{},
+		rangePlans:             map[int64]ruleDataplanePlan{},
+		egressNATPlans:         map[int64]ruleDataplanePlan{},
+		kernelRuleEngines:      map[int64]string{},
+		kernelRangeEngines:     map[int64]string{},
+		kernelEgressNATEngines: map[int64]string{},
+		kernelEgressNATs:       map[int64]bool{},
+	}
+	if g.pick(3) != 0 {
+		pm.rulePlans[1] = riirPMRandomPlan(g)
+		pm.rangePlans[2] = riirPMRandomPlan(g)
+		pm.egressNATPlans[3] = riirPMRandomPlan(g)
+	}
+	engine := g.one([]string{"", "tc", "xdp", "mixed"})
+	pm.kernelRuleEngines[1] = engine
+	pm.kernelRangeEngines[2] = engine
+	pm.kernelEgressNATEngines[3] = engine
+	pm.kernelEgressNATs[3] = g.pick(2) == 0
+	rule := riirPMRules(g, 1)[0]
+	rule.ID = 1
+	pr := riirPMRanges(g, 1)[0]
+	pr.ID = 2
+	nat := EgressNAT{ID: 3, ParentInterface: "vmbr0", ChildInterface: g.one([]string{"", "tap100i0"}), OutInterface: "eno1", Protocol: g.one(riirPMProtocols), NATType: g.one([]string{"", "symmetric", "full_cone"}), RedirectMode: g.one([]string{"", "prepared_l2"}), Enabled: g.pick(3) != 0}
+	status := g.one([]string{"running", "stopped", "error", ""})
+	var out []string
+	for _, v := range []any{pm.buildRuleStatus(rule, status), pm.buildRangeStatus(pr, status), pm.buildEgressNATStatus(nat, pm.egressNATRuntimeStatus(nat.ID, nat.Enabled))} {
+		data, err := json.Marshal(v)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, string(data))
+	}
+	if plan, ok := pm.egressNATPlans[3]; ok {
+		out = append(out, fmt.Sprintf("unavailable=%t overridden=%t waiting=%t nothing=%t", egressNATPlanIsUnavailable(plan), egressNATPlanIsFullyOverridden(plan), egressNATPlanIsWaitingForChildren(plan), egressNATPlanHasNothingToApply(plan)))
+	}
+	return out
+}
+
+func riirPMPlanLogCase(g *riirPMLCG) []string {
+	rules := riirPMRules(g, 1+g.pick(4))
+	ranges := riirPMRanges(g, g.pick(3))
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(os.Stderr)
+		log.SetFlags(log.LstdFlags)
+	}()
+	pm := &ProcessManager{lastRulePlanLog: map[int64]string{}, lastRangePlanLog: map[int64]string{}}
+	var out []string
+	for round := 0; round < 3; round++ {
+		rulePlans := map[int64]ruleDataplanePlan{}
+		rangePlans := map[int64]ruleDataplanePlan{}
+		for _, r := range rules {
+			if g.pick(4) != 0 {
+				plan := riirPMRandomPlan(g)
+				plan.FallbackReason = g.one(riirPMReasons)
+				if g.pick(3) == 0 {
+					plan = ruleDataplanePlan{}
+				}
+				rulePlans[r.ID] = plan
+			}
+		}
+		for _, pr := range ranges {
+			if g.pick(4) != 0 {
+				rangePlans[pr.ID] = riirPMRandomPlan(g)
+			}
+		}
+		defaultEngine := g.one(riirPMDefaults)
+		buf.Reset()
+		pm.logRuleDataplanePlans(rules, rulePlans, defaultEngine)
+		pm.logRangeDataplanePlans(ranges, rangePlans, defaultEngine)
+		pm.logPlannerSummary(
+			"kernel dataplane planner summary: default_engine=%s enabled_rules=%d enabled_ranges=%d enabled_egress_nats=%d kernel_target_rules=%d kernel_target_ranges=%d kernel_target_egress_nats=%d kernel_target_entries=%d kernel_rules_map_capacity=%d capacity_mode=%s %s",
+			defaultEngine, g.pick(3), g.pick(3), g.pick(2), g.pick(2), g.pick(2), g.pick(2), g.pick(9), riirPMLimits[g.pick(len(riirPMLimits))], g.one([]string{"adaptive", "fixed"}), g.one([]string{"map_profile=small", "map_profile=large total_memory_bytes=1"}),
+		)
+		out = append(out, fmt.Sprintf("round %d", round))
+		for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+	}
+	return out
+}
+
+func riirPMNumbersCase(g *riirPMLCG, i int) []string {
+	protocol := g.one([]string{"tcp", "udp", "icmp", "udp+icmp", "tcp+udp+icmp", "", " TCP ", "sctp", "tcp+udp"})
+	active, nat, icmp := int64(g.pick(20)), int64(g.pick(20)), int64(g.pick(20))
+	stats := currentConnProtocolStatsFromReport(active, nat, icmp)
+	next, prev := int64(g.next()%1_000_000_000_000), int64(g.next()%1_000_000_000_000)
+	elapsed := time.Duration(int64(g.next()%10_000_000_000) - 1_000_000_000)
+	return []string{fmt.Sprintf("%d %d %d %d %d %d %d %d %d",
+		currentConnCountForProtocolDatagrams(protocol, active, nat, icmp),
+		currentConnCountForProtocolWithICMP(protocol, active, nat, icmp),
+		stats.ActiveConns, stats.UDPNatEntries, stats.ICMPNatEntries,
+		kernelTrafficSpeed(next, prev, elapsed), kernelTrafficSpeed(prev, next, elapsed),
+		nextWorkerRetryDelay(i%12-1).Milliseconds(), kernelPressureShedTargetEntries([]kernelPressureOwnerInfo{{entries: g.pick(30)}, {entries: g.pick(3)}}))}
+}
+
+func TestRIIRPMFixtures(t *testing.T) {
+	path := os.Getenv("RIIR_PM_RESULTS")
+	if path == "" {
+		t.Skip("RIIR_PM_RESULTS is not set")
+	}
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	write := func(family string, i int, lines []string) {
+		if lines == nil {
+			lines = []string{}
+		}
+		data, err := json.Marshal(riirPMLine{F: family, I: i, O: lines})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.Write(append(data, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	families := []struct {
+		name  string
+		seed  uint64
+		count int
+		run   func(g *riirPMLCG, i int) []string
+	}{
+		{"candidates", 1, 400, func(g *riirPMLCG, _ int) []string { return riirPMCandidatesCase(g) }},
+		{"failures", 2, 300, func(g *riirPMLCG, _ int) []string { return riirPMFailuresCase(g) }},
+		{"reasons", 3, 200, riirPMReasonsCase},
+		{"assign", 4, 300, func(g *riirPMLCG, _ int) []string { return riirPMAssignCase(g) }},
+		{"equal", 5, 300, func(g *riirPMLCG, _ int) []string { return riirPMEqualCase(g) }},
+		{"status", 6, 200, func(g *riirPMLCG, _ int) []string { return riirPMStatusCase(g) }},
+		{"planlog", 7, 150, func(g *riirPMLCG, _ int) []string { return riirPMPlanLogCase(g) }},
+		{"numbers", 8, 300, riirPMNumbersCase},
+	}
+	for _, family := range families {
+		g := &riirPMLCG{state: family.seed}
+		for i := 0; i < family.count; i++ {
+			write(family.name, i, family.run(g, i))
+		}
+	}
+}

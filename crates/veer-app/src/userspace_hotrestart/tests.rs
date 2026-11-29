@@ -1,6 +1,7 @@
 //! userspace_hotrestart_test.go (TestShouldStartMissingUserspaceWorker;
-//! the rest of that file tests procmgr.go's connection handling, group
-//! 3d-1) and userspace_hotrestart_linux_test.go.
+//! the rest of that file tests procmgr.go's connection handling and is in
+//! procmgr_ipc/tests.rs and procmgr_workers/tests.rs) and
+//! userspace_hotrestart_linux_test.go.
 
 use std::sync::Arc;
 

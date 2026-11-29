@@ -610,33 +610,8 @@ pub mod pending {
         host_addrs.values().any(|addrs| addrs.contains(ip))
     }
 
-    /// RIIR-NEEDS(3d-1): procmgr.go `normalizeTransientKernelFallbackReason`
-    /// (faithful): the class of a fallback reason the retries match on.
-    pub fn normalize_transient_kernel_fallback_reason(reason: &str) -> String {
-        let text = crate::config::go_trim_space(reason).to_lowercase();
-        let has = |needle: &str| text.contains(needle);
-        if has("no learned ipv4 neighbor entry was found") || has("requires a learned ipv4 neighbor entry") {
-            return "neighbor_missing".to_string();
-        }
-        if has("no forwarding database entry matched the backend mac") {
-            return "fdb_missing".to_string();
-        }
-        if has("outbound source ip is not assigned to the selected outbound interface")
-            || (has("preferred source ipv4") && has("is not assigned"))
-            || (has("preferred source ipv6") && has("is not assigned"))
-            || has("route lookup returned no usable source ipv4")
-            || has("route lookup returned no usable source ipv6")
-        {
-            return "source_ip_unassigned".to_string();
-        }
-        if has("kernel dataplane pressure") {
-            return "table_pressure".to_string();
-        }
-        if text.is_empty() {
-            return "unknown".to_string();
-        }
-        text
-    }
+    /// procmgr.go `normalizeTransientKernelFallbackReason` (procmgr_kernel_plan.rs).
+    pub use crate::procmgr_kernel_plan::normalize_transient_kernel_fallback_reason;
 }
 
 #[cfg(test)]

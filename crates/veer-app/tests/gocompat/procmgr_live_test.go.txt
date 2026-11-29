@@ -1,0 +1,184 @@
+// The Go side of the process manager hand-off pairings (Go -> Rust and
+// Rust -> Go). Copy to internal/app/zz_riir_procmgr_live_test.go in a
+// scratch checkout of riir-go-baseline (alone: it defines TestMain, and
+// other groups' harnesses share helper names), cross-build on Windows:
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=go1.26.11 go test -c -ldflags='-s -w' -o app-pm.test ./internal/app
+// and stage app-pm.test next to the Rust lib test binary (both daemons put
+// their control socket in <binary dir>/.forward-run, which the hand-off
+// file sits next to). The Rust test root_live_go_rust_userspace_hand_off
+// (procmgr_workers/live_tests.rs) runs it with RIIR_PM_GO_BINARY; Linux,
+// root, inside the private network namespace of the test wrapper.
+//
+// TestMain makes the binary act as the daemon's worker processes: the Go
+// daemon spawns os.Executable() with run.go's worker flags.
+// TestRIIRPMLiveGo runs a Go ProcessManager the way run.go does
+// (newProcessManager, redistributeWorkers, startAccepting, setReady) on
+// the database RIIR_PM_DB, writes RIIR_PM_DIR/status.json and ready once
+// its workers serve, and on RIIR_PM_DIR/stop calls stopAll (a hand-off
+// when the hot restart marker exists) and writes done.
+
+package app
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func TestMain(m *testing.M) {
+	args := os.Args[1:]
+	value := func(flag string) string {
+		for i, a := range args {
+			if (a == flag || a == "-"+flag[2:]) && i+1 < len(args) {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	for _, a := range args {
+		switch a {
+		case "--worker", "-worker":
+			id, _ := strconv.Atoi(value("--id"))
+			runWorker(id, value("--sock"))
+			os.Exit(0)
+		case "--range-worker", "-range-worker":
+			id, _ := strconv.Atoi(value("--id"))
+			runRangeWorker(id, value("--sock"))
+			os.Exit(0)
+		case "--shared-proxy", "-shared-proxy":
+			runSharedProxy(value("--sock"))
+			os.Exit(0)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+type riirPMLiveWorker struct {
+	Kind       string `json:"kind"`
+	Index      int    `json:"index"`
+	PID        int    `json:"pid"`
+	Adopted    bool   `json:"adopted"`
+	Running    bool   `json:"running"`
+	Connected  bool   `json:"connected"`
+	Draining   bool   `json:"draining"`
+	BinaryHash string `json:"binary_hash"`
+}
+
+type riirPMLiveStatus struct {
+	BinaryHash string                   `json:"binary_hash"`
+	Ready      bool                     `json:"ready"`
+	Reconcile  DataplaneReconcileStatus `json:"reconcile"`
+	Workers    []riirPMLiveWorker       `json:"workers"`
+	Draining   []riirPMLiveWorker       `json:"draining"`
+}
+
+func riirPMLiveWorkerOf(wi *WorkerInfo) riirPMLiveWorker {
+	out := riirPMLiveWorker{Kind: wi.kind, Index: wi.workerIndex, Adopted: wi.adoptedProcess, Running: wi.running, Connected: wi.conn != nil, Draining: wi.draining, BinaryHash: wi.binaryHash}
+	if wi.process != nil {
+		out.PID = wi.process.Pid
+	}
+	return out
+}
+
+func riirPMLiveSnapshot(pm *ProcessManager, hash string) (riirPMLiveStatus, bool) {
+	ready := pm.isReady()
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	status := riirPMLiveStatus{BinaryHash: hash, Ready: ready, Reconcile: pm.dataplaneReconcileStatusLocked()}
+	all := true
+	var slots []*WorkerInfo
+	for _, wi := range pm.ruleWorkers {
+		slots = append(slots, wi)
+	}
+	for _, wi := range pm.rangeWorkers {
+		slots = append(slots, wi)
+	}
+	if pm.sharedProxy != nil {
+		slots = append(slots, pm.sharedProxy)
+	}
+	for _, wi := range slots {
+		w := riirPMLiveWorkerOf(wi)
+		all = all && w.Running && w.Connected && !wi.errored
+		status.Workers = append(status.Workers, w)
+	}
+	for _, wi := range pm.drainingWorkers {
+		status.Draining = append(status.Draining, riirPMLiveWorkerOf(wi))
+	}
+	for _, list := range [][]riirPMLiveWorker{status.Workers, status.Draining} {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Kind != list[j].Kind {
+				return list[i].Kind < list[j].Kind
+			}
+			return list[i].Index < list[j].Index
+		})
+	}
+	return status, all && len(slots) > 0 && ready
+}
+
+func riirPMLiveWrite(t *testing.T, path string, v any) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRIIRPMLiveGo(t *testing.T) {
+	dbPath, dir := os.Getenv("RIIR_PM_DB"), os.Getenv("RIIR_PM_DIR")
+	if dbPath == "" || dir == "" {
+		t.Skip("RIIR_PM_DB and RIIR_PM_DIR are not set")
+	}
+	db, err := initDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := &Config{DefaultEngine: ruleEngineUserspace, MaxWorkers: 3}
+	hash := computeBinaryHash()
+	pm, err := newProcessManager(db, cfg, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm.redistributeWorkers()
+	pm.startAccepting()
+	pm.setReady(true)
+
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		status, ok := riirPMLiveSnapshot(pm, hash)
+		if ok && len(status.Draining) == 0 || ok && os.Getenv("RIIR_PM_WAIT_DRAINED") == "" {
+			riirPMLiveWrite(t, filepath.Join(dir, "status.json"), status)
+			break
+		}
+		if time.Now().After(deadline) {
+			riirPMLiveWrite(t, filepath.Join(dir, "status.json"), status)
+			t.Fatalf("workers did not come up: %+v", status)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
+			break
+		}
+		status, _ := riirPMLiveSnapshot(pm, hash)
+		riirPMLiveWrite(t, filepath.Join(dir, "status.json"), status)
+		time.Sleep(200 * time.Millisecond)
+	}
+	pm.stopAll()
+	if err := os.WriteFile(filepath.Join(dir, "done"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

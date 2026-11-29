@@ -1,8 +1,9 @@
 //! Port of egress_nat_test.go and egress_nat_subset_test.go: the parts that
-//! test egress_nat.go. Their checks of api_validation.go
-//! (normalizeAndValidateEgressNAT, validateProjectedEgressNATs: 3d-2),
-//! procmgr.go (egressNATRuntimeStatus, buildEgressNATStatus, readiness:
-//! 3d-1) and plugin_egress_nat_plan.go (3c-10, with
+//! test egress_nat.go, with procmgr.go's status and readiness checks
+//! (egressNATRuntimeStatus, isReady; TestBuildEgressNATStatusReportsKernelOnlyError
+//! is in procmgr_status/tests.rs). Their checks of api_validation.go
+//! (normalizeAndValidateEgressNAT, validateProjectedEgressNATs: 3d-2)
+//! and plugin_egress_nat_plan.go (3c-10, with
 //! TestEgressNATSubsetsEffectivePlanRefreshesPluginDefaultAfterChildDeletion)
 //! move with those files.
 
@@ -210,8 +211,7 @@ fn collect_dynamic_egress_nat_parents_includes_normalized_single_target_parent()
     assert_eq!(got, BTreeSet::from(["vmbr0".to_string(), "vmbr1".to_string()]));
 }
 
-// TestUnavailableEgressNATRetainsDropSelectors (the status check is
-// procmgr.go's egressNATRuntimeStatus, 3d-1).
+// TestUnavailableEgressNATRetainsDropSelectors.
 #[test]
 fn unavailable_egress_nat_retains_drop_selectors() {
     for mode in ["", EGRESS_NAT_REDIRECT_MODE_PREPARED_L2] {
@@ -245,6 +245,13 @@ fn unavailable_egress_nat_retains_drop_selectors() {
         }
         let (restored, restored_plans) = build_egress_nat_kernel_candidates_with_snapshot(&[item.clone()], &planner(), 0, 0, &mut next_id, &snapshot);
         assert!(restored.len() == 3 && restored_plans[&item.id].kernel_eligible, "restored exit {restored:?}");
+        let pm = crate::procmgr::ProcessManager::bare();
+        {
+            let mut st = pm.state.lock();
+            st.kernel.kernel_egress_nats.insert(item.id, true);
+            st.plans.egress_nat_plans = plans.clone();
+        }
+        assert_eq!(pm.egress_nat_runtime_status(item.id, true), "error", "guarded WAN status");
         assert!(restored.iter().all(|c| !c.rule.kernel_unavailable), "restored exit retained a drop selector");
         item.enabled = false;
         let (candidates, _) = build_egress_nat_kernel_candidates_with_snapshot(&[item.clone()], &planner(), 0, 0, &mut next_id, &snapshot);
@@ -455,8 +462,7 @@ fn enabled_egress_nat_ids_excludes_disabled_items() {
     assert_eq!(ids, BTreeMap::from([(1, true), (3, true)]));
 }
 
-// TestEgressNATWithoutChildInterfacesIsIdleAndReady (the planning half;
-// the readiness and status checks are procmgr.go's, 3d-1).
+// TestEgressNATWithoutChildInterfacesIsIdleAndReady.
 #[test]
 fn egress_nat_without_child_interfaces_is_idle() {
     let item = EgressNAT { id: 9, parent_interface: "vmbr1".into(), out_interface: "vmbr0".into(), protocol: "tcp+udp+icmp".into(), enabled: true, ..Default::default() };
@@ -469,6 +475,16 @@ fn egress_nat_without_child_interfaces_is_idle() {
         (plan.effective_engine.as_str(), plan.kernel_eligible, plan.kernel_reason.as_str(), plan.fallback_reason.as_str()),
         (RULE_ENGINE_KERNEL, true, EGRESS_NAT_WAITING_FOR_CHILDREN_REASON, "")
     );
+    assert!(crate::procmgr_status::egress_nat_plan_is_waiting_for_children(plan));
+    let pm = crate::procmgr::ProcessManager::bare();
+    {
+        let mut st = pm.state.lock();
+        st.reconcile.ready = true;
+        st.plans.enabled_egress_nats.insert(item.id, true);
+        st.plans.egress_nat_plans.insert(item.id, plan.clone());
+    }
+    assert!(pm.readiness_reconcile_snapshot().0, "an egress NAT waiting for child interfaces keeps the daemon unready");
+    assert_eq!(pm.egress_nat_runtime_status(item.id, true), "idle");
     // Once a guest's tap joins the bridge the NAT has work.
     let (candidates, plans) = build_egress_nat_kernel_candidates_with_snapshot(
         &[item.clone()],
@@ -480,6 +496,10 @@ fn egress_nat_without_child_interfaces_is_idle() {
     );
     assert_eq!(candidates.len(), 3);
     assert_eq!(plans[&item.id].kernel_reason, "");
+    assert!(!crate::procmgr_status::egress_nat_plan_has_nothing_to_apply(&plans[&item.id]));
+    // Readiness waits for its kernel entries again.
+    pm.state.lock().plans.egress_nat_plans.insert(item.id, plans[&item.id].clone());
+    assert!(!pm.readiness_reconcile_snapshot().0, "ready before the NAT's kernel entries are applied");
 }
 
 // ---- egress_nat_subset_test.go ----
@@ -638,8 +658,7 @@ fn subsets_keep_unrelated_rule_identities() {
     }
 }
 
-// TestEgressNATSubsetsFullyCoveredDefaultHasExplicitStatus (the planning
-// half; the status and readiness checks are procmgr.go's, 3d-1).
+// TestEgressNATSubsetsFullyCoveredDefaultHasExplicitStatus.
 #[test]
 fn subsets_fully_covered_default_is_idle() {
     let (mut items, snapshot) = subset_fixture();
@@ -651,6 +670,21 @@ fn subsets_fully_covered_default_is_idle() {
     let (candidates, plans) = subset_candidates(&items, &snapshot);
     assert!(candidates.len() == 6 && plans[&1].fallback_reason.is_empty() && plans[&1].kernel_eligible, "fully covered default: {plans:?}");
     assert_eq!(plans[&1].kernel_reason, EGRESS_NAT_FULLY_OVERRIDDEN_REASON);
+    let pm = crate::procmgr::ProcessManager::bare();
+    {
+        let mut st = pm.state.lock();
+        st.reconcile.ready = true;
+        st.plans.egress_nat_plans = plans.clone();
+        st.plans.enabled_egress_nats = BTreeMap::from([(1, true), (2, true), (3, true)]);
+        st.kernel.kernel_egress_nats = BTreeMap::from([(2, true), (3, true)]);
+        st.kernel.kernel_egress_nat_engines = BTreeMap::from([(2, crate::kernel_runtime::KERNEL_ENGINE_TC.to_string()), (3, crate::kernel_runtime::KERNEL_ENGINE_TC.to_string())]);
+    }
+    assert_eq!(pm.egress_nat_runtime_status(1, true), "overridden");
+    assert_eq!(pm.egress_nat_runtime_status(1, false), "stopped");
+    assert!(!crate::procmgr_status::egress_nat_plan_is_unavailable(&plans[&1]), "fully covered default reported an unavailable plan");
+    assert!(pm.is_ready(), "fully covered default made healthy child exits unready");
+    pm.state.lock().kernel.kernel_egress_nats.remove(&2);
+    assert!(!pm.is_ready(), "fully covered default hid an unavailable child exit");
 }
 
 // TestPluginAndManagedEgressNATDefaultsAllowExplicitChildSubsets (the

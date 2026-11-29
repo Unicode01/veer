@@ -2,18 +2,16 @@
 //! TestCollectDynamicEgressNATOwnersForTriggerFollowsChildScopedLinks of
 //! procmgr_kernel_netlink_test.go).
 //!
-//! The Go tests that run a whole incremental retry reach the planning
-//! stubs of procmgr.go (3d-1), egress_nat.go and the managed networks
-//! (3b-7), the plugin plans (3c-3, 3c-10) and the listen scopes (3b-8); the
-//! first of them is here, ignored, with the stub runtime the others use.
-//! The rest (AllowsRuleRecoveryWhileEgressNATActive, the addr/egress NAT
-//! refresh and deferral tests, the neighbour/FDB/link targeting tests,
-//! RespectsPressureHold, RecordsAndClearsOwnerCooldown,
-//! EscalatesOwnerCooldownAfterRepeatedFailures, SkipsSharedProxyRefresh, the
-//! two stats refresh tests) move to the group that removes the last stub on
-//! that path. TestAddrRetryRetainsActiveEgressNATWhenInterfaceInventoryFails
-//! and the two TestRedistributeWorkers* tests test procmgr.go's
-//! redistributeWorkers (3d-1).
+//! The Go tests that run a whole incremental retry use the stub runtime
+//! below; RecoversOwnersIncrementally, SkipsOwnerCooldown, RespectsPressureHold,
+//! TestAddrRetryRetainsActiveEgressNATWhenInterfaceInventoryFails and the
+//! two TestRedistributeWorkers* tests (procmgr.go's redistributeWorkers)
+//! are ported. Not ported yet (no stub is left on their path):
+//! AllowsRuleRecoveryWhileEgressNATActive, the addr/egress NAT refresh and
+//! deferral tests, the neighbour/FDB/link targeting tests,
+//! RecordsAndClearsOwnerCooldown,
+//! EscalatesOwnerCooldownAfterRepeatedFailures, SkipsSharedProxyRefresh and
+//! the two stats refresh tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -274,7 +272,6 @@ fn retry_without_runtime_or_matching_owners_is_handled() {
 
 // TestRetryNetlinkTriggeredKernelFallbackOwnersRecoversOwnersIncrementally.
 #[test]
-#[ignore = "RIIR-NEEDS(3c-10, 3d-1): the incremental retry reaches plugin_catalog_with_control_surface, planning and userspace assignment stubs"]
 fn retry_recovers_owners_incrementally() {
     let (_db, rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.10", 10001, "198.51.100.10", 20001), tcp_rule("192.0.2.11", 10002, "198.51.100.11", 20002));
     pm.state.lock().plans.rule_plans.insert(
@@ -670,4 +667,221 @@ fn reconcile_uses_the_retaining_interface_when_owners_are_retained() {
     let s = rt.s.lock();
     assert_eq!(s.incremental_calls.len(), 1);
     assert_eq!(s.assignments, BTreeMap::from([(10, KERNEL_ENGINE_TC.to_string()), (20, KERNEL_ENGINE_TC.to_string())]));
+}
+
+// ---- procmgr.go's redistributeWorkers with a transient egress NAT ----
+
+/// Go `newTransientEgressNATRedistributeFixture`: an egress NAT whose child
+/// tap is active in the kernel, while the interface inventory misses it.
+/// Holds the egress NAT inventory hook until dropped.
+struct TransientEgressNATFixture {
+    db: crate::db::test_support::TestDb,
+    item: EgressNAT,
+    active_rule: Rule,
+    rt: Arc<StubIncrementalKernelRuntime>,
+    pm: ProcessManager,
+    _hook: crate::gosync::MutexGuard<'static, ()>,
+}
+
+impl Drop for TransientEgressNATFixture {
+    fn drop(&mut self) {
+        crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(None);
+    }
+}
+
+fn iface(name: &str, parent: &str, kind: &str) -> InterfaceInfo {
+    InterfaceInfo { name: name.into(), parent: parent.into(), kind: kind.into(), ..Default::default() }
+}
+
+fn set_inventory(infos: Vec<InterfaceInfo>) {
+    crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(move || Ok(infos.clone()))));
+}
+
+fn transient_egress_nat_redistribute_fixture(kernel_rules_map_limit: i64) -> TransientEgressNATFixture {
+    let hook = crate::egress_nat::egress_nat_test_hook_guard();
+    let db = crate::db::test_support::open_test_db();
+    let mut item = EgressNAT {
+        parent_interface: "vmbr1".into(),
+        out_interface: "eno1".into(),
+        out_source_ip: "203.0.113.40".into(),
+        protocol: "tcp".into(),
+        nat_type: "symmetric".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    item.id = crate::db::db_add_egress_nat(&*db, &item).unwrap();
+    let nat_owner = owner(WORKER_KIND_EGRESS_NAT, item.id);
+    let mut active_rule = build_egress_nat_synthetic_rule(&item, "tap100i0", u32::MAX as i64, "tcp");
+    annotate_kernel_candidate_rule(&mut active_rule, &nat_owner);
+    let rt = Arc::new(StubIncrementalKernelRuntime::default());
+    {
+        let mut s = rt.s.lock();
+        s.assignments.insert(active_rule.id, KERNEL_ENGINE_TC.into());
+        s.retained_egress_nats.insert(item.id, vec![active_rule.clone()]);
+    }
+    let pm = ProcessManager {
+        db: Some(db.db.clone()),
+        cfg: Some(Arc::new(Config { default_engine: RULE_ENGINE_KERNEL.into(), max_workers: 1, kernel_rules_map_limit, ..Default::default() })),
+        kernel_runtime: Some(rt.clone()),
+        ..ProcessManager::bare()
+    };
+    {
+        let mut st = pm.state.lock();
+        st.plans.egress_nat_plans.insert(
+            item.id,
+            RuleDataplanePlan { preferred_engine: RULE_ENGINE_KERNEL.into(), kernel_eligible: true, effective_engine: RULE_ENGINE_KERNEL.into(), ..Default::default() },
+        );
+        st.kernel.kernel_egress_nats.insert(item.id, true);
+        st.kernel.kernel_egress_nat_engines.insert(item.id, KERNEL_ENGINE_TC.into());
+        st.kernel.kernel_flow_owners.insert(active_rule.id as u32, nat_owner);
+    }
+    pm.stabilize_network_interface_snapshot_at(
+        crate::egress_nat::new_egress_nat_interface_snapshot(vec![iface("vmbr1", "", "bridge"), iface("tap100i0", "vmbr1", "tuntap"), iface("eno1", "", "device")], None),
+        GoTime::now().add(-GoDuration::SECOND),
+    );
+    set_inventory(vec![iface("vmbr1", "", "bridge"), iface("eno1", "", "device")]);
+    TransientEgressNATFixture { db, item, active_rule, rt, pm, _hook: hook }
+}
+
+// TestRedistributeWorkersRetainsMissingEgressNATOnlyWhileConfigurationMatches.
+#[test]
+fn redistribute_retains_missing_egress_nat_only_while_configuration_matches() {
+    type Mutate = fn(&crate::db::test_support::TestDb, &mut EgressNAT);
+    let cases: [(&str, Mutate); 3] = [
+        ("parameter change", |db, item| {
+            item.out_source_ip = "203.0.113.41".into();
+            crate::db::db_update_egress_nat(&**db, item).unwrap();
+        }),
+        ("disable", |db, item| {
+            item.enabled = false;
+            crate::db::db_update_egress_nat(&**db, item).unwrap();
+        }),
+        ("delete", |db, item| crate::db::db_delete_egress_nat(&**db, item.id).unwrap()),
+    ];
+    for (name, mutate) in cases {
+        let mut f = transient_egress_nat_redistribute_fixture(0);
+        f.pm.redistribute_workers();
+        assert!(f.pm.state.lock().kernel.kernel_egress_nats.get(&f.item.id).copied().unwrap_or(false), "{name}: the owner was not retained");
+        {
+            let s = f.rt.s.lock();
+            assert_eq!(s.incremental_calls.len(), 1, "{name}: retaining reconcile calls");
+            let retained = &s.incremental_calls[0].retained_by_engine[KERNEL_ENGINE_TC];
+            assert!(retained.len() == 1 && retained[0].id == f.active_rule.id, "{name}: retained {retained:?}");
+        }
+        let mut item = f.item.clone();
+        mutate(&f.db, &mut item);
+        f.item = item;
+        f.pm.redistribute_workers();
+        assert!(!f.pm.state.lock().kernel.kernel_egress_nats.get(&f.item.id).copied().unwrap_or(false), "{name}: the old owner stayed");
+        assert!(!f.rt.s.lock().assignments.contains_key(&f.active_rule.id), "{name}: the old rule stayed in the kernel");
+    }
+}
+
+// TestRedistributeWorkersReservesFixedCapacityForTransientEgressNAT.
+#[test]
+fn redistribute_reserves_fixed_capacity_for_transient_egress_nat() {
+    let f = transient_egress_nat_redistribute_fixture(2);
+    let add = |parent: &str, child: &str, source: &str| {
+        let mut item = EgressNAT {
+            parent_interface: parent.into(),
+            child_interface: child.into(),
+            out_interface: "eno1".into(),
+            out_source_ip: source.into(),
+            protocol: "tcp".into(),
+            nat_type: "symmetric".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        item.id = crate::db::db_add_egress_nat(&*f.db, &item).unwrap();
+        item
+    };
+    let second = add("vmbr2", "tap200i0", "203.0.113.60");
+    let third = add("vmbr3", "tap300i0", "203.0.113.61");
+    set_inventory(vec![
+        iface("vmbr1", "", "bridge"),
+        iface("vmbr2", "", "bridge"),
+        iface("tap200i0", "vmbr2", "tuntap"),
+        iface("vmbr3", "", "bridge"),
+        iface("tap300i0", "vmbr3", "tuntap"),
+        iface("eno1", "", "device"),
+    ]);
+    f.pm.redistribute_workers();
+    let st = f.pm.state.lock();
+    let kernel = |id: i64| st.kernel.kernel_egress_nats.get(&id).copied().unwrap_or(false);
+    assert!(kernel(f.item.id) && kernel(second.id) && !kernel(third.id), "{:?}", st.kernel.kernel_egress_nats);
+    let s = f.rt.s.lock();
+    assert!(s.assignments.len() == 2 && s.assignments.contains_key(&f.active_rule.id), "{:?}", s.assignments);
+    let new_rules = &s.incremental_calls[0].new_rules;
+    assert!(new_rules.len() == 1 && kernel_rule_log_owner_id(&new_rules[0]) == second.id && new_rules[0].id != f.active_rule.id, "{new_rules:?}");
+    let plan = &st.plans.egress_nat_plans[&third.id];
+    assert!(plan.effective_engine == RULE_ENGINE_USERSPACE && plan.fallback_reason.contains("capacity"), "{plan:?}");
+}
+
+// TestAddrRetryRetainsActiveEgressNATWhenInterfaceInventoryFails.
+#[test]
+fn addr_retry_retains_active_egress_nat_when_interface_inventory_fails() {
+    let f = transient_egress_nat_redistribute_fixture(0);
+    crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| Err(anyhow::anyhow!("netlink inventory: no such device")))));
+    {
+        let mut st = f.pm.state.lock();
+        let plan = st.plans.egress_nat_plans.get_mut(&f.item.id).unwrap();
+        plan.addr_refresh = crate::dataplane::KernelAddressRefreshMetadata { out_interface: "eno1".into(), family: crate::ip_family::IP_FAMILY_IPV4.into() };
+    }
+    // Deleted links can no longer be resolved by index: the unscoped
+    // address event must not turn one failed inventory read into a
+    // withdrawal.
+    let mut trigger = new_kernel_netlink_recovery_trigger("addr");
+    trigger.add_addr_family(crate::ip_family::IP_FAMILY_IPV4);
+    let result = f.pm.retry_netlink_triggered_kernel_fallback_owners_for_trigger(trigger);
+    assert!(result.handled && result.deferred_egress_nats == 1 && result.recovered_egress_nats == 0, "{result:?}");
+    {
+        let st = f.pm.state.lock();
+        assert!(st.kernel.kernel_egress_nats.get(&f.item.id).copied().unwrap_or(false));
+        assert!(!st.inventory.network_inventory_stable_recheck_at.is_zero(), "the failed inventory did not schedule a recheck");
+    }
+    assert_eq!(f.rt.s.lock().assignments.get(&f.active_rule.id).map(String::as_str), Some(KERNEL_ENGINE_TC));
+    assert!(f.rt.s.lock().incremental_calls.is_empty(), "no mutation during the failed inventory read");
+    let stable = crate::network_inventory_stability::interface_info_map_to_sorted_slice(&f.pm.state.lock().inventory.stable_interface_infos);
+    set_inventory(stable);
+    let due = f.pm.state.lock().inventory.network_inventory_stable_recheck_at.add(GoDuration::from_nanos(1));
+    assert!(f.pm.take_network_inventory_stable_recheck(due), "the inventory recheck did not become due");
+    f.pm.redistribute_workers();
+    let st = f.pm.state.lock();
+    assert!(st.kernel.kernel_egress_nats.get(&f.item.id).copied().unwrap_or(false));
+    assert_eq!(st.kernel.kernel_egress_nat_engines.get(&f.item.id).map(String::as_str), Some(KERNEL_ENGINE_TC));
+    assert_eq!(f.rt.s.lock().assignments.len(), 1, "the active NAT was lost after the inventory recovered");
+}
+
+// TestRetryNetlinkTriggeredKernelFallbackOwnersRespectsPressureHold.
+#[test]
+fn retry_respects_pressure_hold() {
+    let (_db, rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.20", 11001, "198.51.100.20", 21001), tcp_rule("192.0.2.21", 11002, "198.51.100.21", 21002));
+    rt.s.lock().pressure = KernelRuntimePressureSnapshot {
+        engine: KERNEL_ENGINE_TC.into(),
+        level: crate::kernel_runtime_pressure::KernelRuntimePressureLevel::Hold,
+        active: true,
+        reason: "kernel dataplane pressure: flows 242000/262144 (92.3%) exceeded 92% high watermark, keeping existing kernel owners and routing new owners to userspace until usage drops below 85%".into(),
+        assigned_entries: 1,
+        ..Default::default()
+    };
+    pm.state.lock().plans.rule_plans.insert(
+        rule2.id,
+        RuleDataplanePlan {
+            kernel_eligible: true,
+            effective_engine: RULE_ENGINE_USERSPACE.into(),
+            fallback_reason: r#"xdp: xdp dataplane requires a learned IPv4 neighbor entry for 198.51.100.21 on "eno2"; tc: skipped"#.into(),
+            ..Default::default()
+        },
+    );
+    let result = pm.retry_netlink_triggered_kernel_fallback_owners();
+    assert!(result.handled, "requested a full redistribute under hold pressure: {result:?}");
+    assert!(result.attempted);
+    assert_eq!((result.recovered_rule_owners, result.recovered_range_owners), (0, 0));
+    assert_eq!((result.retained_rule_owners, result.retained_range_owners), (1, 0));
+    assert!(rt.s.lock().incremental_calls.is_empty(), "the pressure policy blocks new owners");
+    let st = pm.state.lock();
+    assert!(st.kernel.kernel_rules.get(&rule1.id).copied().unwrap_or(false));
+    assert!(!st.kernel.kernel_rules.get(&rule2.id).copied().unwrap_or(false));
+    assert_eq!(st.plans.rule_plans[&rule2.id].effective_engine, RULE_ENGINE_USERSPACE);
+    assert!(result.detail.contains("no recoverable owners"), "{}", result.detail);
 }

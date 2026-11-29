@@ -30,8 +30,8 @@ pub type IpcRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type IpcWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Go `writeIPC`'s bytes: `json.Marshal(msg)` and a newline.
-// RIIR-NEEDS(3d-1): procmgr.go `writeIPC`/`writeIPCWithTimeout` are the
-// daemon's side of the same framing; build them on this encoder.
+// procmgr.go's `writeIPC`/`writeIPCWithTimeout` (the daemon's side of the
+// same framing) are in procmgr_ipc.rs.
 pub fn encode_ipc_line(msg: &IPCMessage) -> Result<Vec<u8>> {
     let mut data = veer_gocompat::json::marshal(msg).map_err(|err| anyhow!("encode control message: {err}"))?;
     data.push(b'\n');

@@ -315,21 +315,11 @@ pub fn kernel_runtime_availability_from_views(order: &[String], views: &[KernelE
 /// Items of other groups' files this module uses.
 #[allow(unused_variables)]
 pub mod pending {
-    use crate::procmgr::PmState;
-
     pub use crate::kernel_module_status::optional_kernel_module_runtime_status;
 
-    /// RIIR-NEEDS(3d-1): procmgr.go `isTransientKernelFallbackReason`.
-    pub fn is_transient_kernel_fallback_reason(reason: &str) -> bool {
-        todo!("RIIR-NEEDS(3d-1): is_transient_kernel_fallback_reason")
-    }
-
-    impl PmState {
-        /// RIIR-NEEDS(3d-1): procmgr.go `summarizeTransientKernelFallbacksLocked`.
-        pub fn summarize_transient_kernel_fallbacks_locked(&self) -> String {
-            todo!("RIIR-NEEDS(3d-1): summarize_transient_kernel_fallbacks_locked")
-        }
-    }
+    /// procmgr.go `isTransientKernelFallbackReason` (procmgr_kernel_plan.rs;
+    /// `PmState::summarize_transient_kernel_fallbacks_locked` is there too).
+    pub use crate::procmgr_kernel_plan::is_transient_kernel_fallback_reason;
 
     pub use crate::procmgr_kernel_netlink::summarize_kernel_netlink_recovery_trigger;
     pub use crate::procmgr_kernel_retry_partial::{

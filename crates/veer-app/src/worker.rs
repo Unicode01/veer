@@ -625,23 +625,8 @@ pub mod pending {
     use sha2::{Digest, Sha256};
     use veer_gocompat::log;
 
-    use crate::model::Rule;
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `sameUserspaceRuleConfig` (faithful): the
-    /// fields that make a listener; remark, tag, enabled and engine changes
-    /// do not rebind.
-    pub fn same_userspace_rule_config(a: &Rule, b: &Rule) -> bool {
-        a.id == b.id
-            && a.in_interface == b.in_interface
-            && a.in_ip == b.in_ip
-            && a.in_port == b.in_port
-            && a.out_interface == b.out_interface
-            && a.out_ip == b.out_ip
-            && a.out_source_ip == b.out_source_ip
-            && a.out_port == b.out_port
-            && a.protocol == b.protocol
-            && a.transparent == b.transparent
-    }
+    /// procmgr.go `sameUserspaceRuleConfig` (procmgr_assign.rs).
+    pub use crate::procmgr_assign::same_userspace_rule_config;
 
     /// RIIR-NEEDS(coordinator): run.go `computeBinaryHash` (faithful; the
     /// daemon must hash the same way): lowercase hex SHA-256 of the

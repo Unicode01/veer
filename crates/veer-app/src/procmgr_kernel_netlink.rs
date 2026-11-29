@@ -842,35 +842,7 @@ impl ProcessManager {
     }
 }
 
-/// Items of other groups' files this module uses.
-pub mod pending {
-    use veer_gocompat::time::{GoDuration, GoTime};
-
-    use crate::procmgr::ProcessManager;
-
-    impl ProcessManager {
-        /// RIIR-NEEDS(3d-1): procmgr.go `requestRedistributeWorkers`
-        /// (faithful): schedules a redistribute after `delay` and wakes the
-        /// loop.
-        pub fn request_redistribute_workers(&self, delay: GoDuration) {
-            let delay = if delay.0 < 0 { GoDuration(0) } else { delay };
-            let due_at = GoTime::now().add(delay);
-            {
-                let mut st = self.state.lock();
-                if st.shutting_down {
-                    return;
-                }
-                let r = &mut st.redistribute;
-                if !r.redistribute_pending || due_at.before(&r.redistribute_due_at) {
-                    r.redistribute_due_at = due_at;
-                }
-                r.redistribute_pending = true;
-                r.redistribute_generation = 0;
-            }
-            self.redistribute_wake.notify_one();
-        }
-    }
-}
+// procmgr.go's `requestRedistributeWorkers` is in procmgr_redistribute.rs.
 
 #[cfg(test)]
 mod tests;

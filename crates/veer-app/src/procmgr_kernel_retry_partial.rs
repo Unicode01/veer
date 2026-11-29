@@ -1658,18 +1658,10 @@ pub fn count_kernel_candidate_owners_by_kind(candidates: &[KernelCandidateRule])
 /// the rest are `todo!()` stubs.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub mod pending {
-    use std::collections::BTreeMap;
-
     use anyhow::Result;
     use veer_store::Db;
 
-    use super::{Owner, Plans};
-    use crate::dataplane::{KernelTransientFallbackMetadata, RuleDataplanePlanner};
-    use crate::kernel_rule_id::pending::KernelCandidateRule;
-    use crate::kernel_runtime::KernelRuleApplyResults;
-    use crate::kernel_runtime_pressure::KernelRuntimePressureSnapshot;
     use crate::model::{Config, PluginCatalog, PortRange, Rule, Site};
-    use crate::procmgr::{ProcessManager, WORKER_KIND_RULE};
 
     pub use crate::egress_nat::{
         build_egress_nat_kernel_candidates_with_snapshot, build_egress_nat_synthetic_rule, collect_dynamic_egress_nat_parents_with_snapshot,
@@ -1686,60 +1678,22 @@ pub mod pending {
     /// The plugin egress NAT plan loader and compiler (plugin_egress_nat_plan.go).
     pub use crate::plugin_egress_nat_plan::{compile_plugin_egress_nat_plans_with_warnings, load_active_plugin_egress_nat_plan_records_with_catalog};
 
-    /// RIIR-NEEDS(3d-1): procmgr.go `kernelOwnerEffectiveEngine` (faithful).
-    pub fn kernel_owner_effective_engine(owner: &Owner, rule_plans: &Plans, range_plans: &Plans, egress_nat_plans: &Plans) -> String {
-        let plans = if owner.kind == WORKER_KIND_RULE {
-            rule_plans
-        } else if owner.kind == WORKER_KIND_EGRESS_NAT {
-            egress_nat_plans
-        } else {
-            range_plans
-        };
-        plans.get(&owner.id).map(|plan| plan.effective_engine.clone()).unwrap_or_default()
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `mergeKernelEngineName` (faithful).
-    pub fn merge_kernel_engine_name(current: &str, next: &str) -> String {
-        let (current, next) = (crate::config::go_trim_space(current), crate::config::go_trim_space(next));
-        if current.is_empty() {
-            return next.to_string();
-        }
-        if next.is_empty() || current == next {
-            return current.to_string();
-        }
-        "mixed".to_string()
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `kernelCandidateRules` (faithful).
-    pub fn kernel_candidate_rules(candidates: &[KernelCandidateRule]) -> Vec<Rule> {
-        candidates.iter().map(|candidate| candidate.rule.clone()).collect()
-    }
+    /// procmgr.go's kernel planning (procmgr_kernel_plan.rs).
+    pub use crate::procmgr_kernel_plan::{
+        apply_kernel_owner_constraints, apply_kernel_owner_fallback_with_metadata, apply_kernel_pressure_policy, build_kernel_candidate_rules_with_reserved_entries,
+        collect_kernel_owner_failures, collect_kernel_owner_fallback_metadata, count_active_kernel_candidates, filter_active_kernel_candidates, kernel_candidate_rules,
+        kernel_owner_effective_engine, merge_kernel_engine_name,
+    };
+    /// procmgr.go's userspace assignments (procmgr_assign.rs).
+    pub use crate::procmgr_assign::{build_userspace_assignments, range_assignment_slices_equal, rule_assignment_slices_equal};
 
     pub use crate::plugin_forward_rule_plan::max_rule_id;
 
     pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
 
-    impl ProcessManager {
-        /// RIIR-NEEDS(3d-1): procmgr.go `updateTransparentRouting`.
-        pub fn update_transparent_routing(&self, enabled_rules: &[Rule], enabled_ranges: &[PortRange]) {
-            todo!("RIIR-NEEDS(3d-1): update_transparent_routing")
-        }
-
-        /// RIIR-NEEDS(3d-1): procmgr.go `applyRuleAssignments`.
-        pub fn apply_rule_assignments(&self, assignments: Vec<Vec<Rule>>) {
-            todo!("RIIR-NEEDS(3d-1): apply_rule_assignments")
-        }
-
-        /// RIIR-NEEDS(3d-1): procmgr.go `applyRangeAssignments`.
-        pub fn apply_range_assignments(&self, assignments: Vec<Vec<PortRange>>) {
-            todo!("RIIR-NEEDS(3d-1): apply_range_assignments")
-        }
-
-        /// RIIR-NEEDS(3d-1): procmgr.go `refreshKernelStatsCache`.
-        pub fn refresh_kernel_stats_cache(&self) {
-            todo!("RIIR-NEEDS(3d-1): refresh_kernel_stats_cache")
-        }
-    }
+    // procmgr.go's `updateTransparentRouting`, `applyRuleAssignments`,
+    // `applyRangeAssignments` and `refreshKernelStatsCache` are in
+    // procmgr_assign.rs and procmgr_stats.rs.
 
     /// Go `loadPluginForwardRulesWithCatalog` (plugin_forward_rule_plan.go)
     /// with the catalog the incremental retry built.
@@ -1753,91 +1707,6 @@ pub mod pending {
         next_id: &mut i64,
     ) -> Result<(Vec<Rule>, Vec<String>)> {
         crate::plugin_forward_rule_plan::load_plugin_forward_rules_with_catalog(db, cfg, Some(catalog), existing_rules, existing_sites, existing_ranges, next_id)
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `buildKernelCandidateRulesWithReservedEntries`.
-    pub fn build_kernel_candidate_rules_with_reserved_entries(
-        rules: &[Rule],
-        ranges: &[PortRange],
-        planner: &RuleDataplanePlanner,
-        configured_kernel_rules_map_limit: i64,
-        initial_reserved_kernel_entries: i64,
-    ) -> (Vec<KernelCandidateRule>, Plans, Plans) {
-        todo!("RIIR-NEEDS(3d-1): build_kernel_candidate_rules_with_reserved_entries")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `applyKernelOwnerConstraints`.
-    pub fn apply_kernel_owner_constraints(candidates: &[KernelCandidateRule], rule_plans: &mut Plans, range_plans: &mut Plans) {
-        todo!("RIIR-NEEDS(3d-1): apply_kernel_owner_constraints")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `applyKernelPressurePolicy`.
-    pub fn apply_kernel_pressure_policy(
-        snapshot: &KernelRuntimePressureSnapshot,
-        candidates: &[KernelCandidateRule],
-        previous_kernel_rules: &BTreeMap<i64, bool>,
-        previous_kernel_ranges: &BTreeMap<i64, bool>,
-        rule_plans: &mut Plans,
-        range_plans: &mut Plans,
-    ) {
-        todo!("RIIR-NEEDS(3d-1): apply_kernel_pressure_policy")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `countActiveKernelCandidates`.
-    pub fn count_active_kernel_candidates(candidates: &[KernelCandidateRule], rule_plans: &Plans, range_plans: &Plans, egress_nat_plans: Option<&Plans>) -> i64 {
-        todo!("RIIR-NEEDS(3d-1): count_active_kernel_candidates")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `filterActiveKernelCandidates`.
-    pub fn filter_active_kernel_candidates(candidates: &[KernelCandidateRule], rule_plans: &Plans, range_plans: &Plans, egress_nat_plans: &Plans) -> Vec<KernelCandidateRule> {
-        todo!("RIIR-NEEDS(3d-1): filter_active_kernel_candidates")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `collectKernelOwnerFailures`.
-    pub fn collect_kernel_owner_failures(candidates: &[KernelCandidateRule], results: &KernelRuleApplyResults, err: Option<&anyhow::Error>) -> BTreeMap<Owner, String> {
-        todo!("RIIR-NEEDS(3d-1): collect_kernel_owner_failures")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `collectKernelOwnerFallbackMetadata`.
-    pub fn collect_kernel_owner_fallback_metadata(
-        candidates: &[KernelCandidateRule],
-        reasons: &BTreeMap<Owner, String>,
-    ) -> BTreeMap<Owner, KernelTransientFallbackMetadata> {
-        todo!("RIIR-NEEDS(3d-1): collect_kernel_owner_fallback_metadata")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `applyKernelOwnerFallbackWithMetadata`.
-    pub fn apply_kernel_owner_fallback_with_metadata(
-        owner: &Owner,
-        reason: &str,
-        metadata: KernelTransientFallbackMetadata,
-        rule_plans: &mut Plans,
-        range_plans: &mut Plans,
-        egress_nat_plans: &mut Plans,
-    ) {
-        todo!("RIIR-NEEDS(3d-1): apply_kernel_owner_fallback_with_metadata")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `buildUserspaceAssignments` (enabled
-    /// rules, enabled ranges, rule and range assignments by worker).
-    pub fn build_userspace_assignments(
-        rules: &[Rule],
-        ranges: &[PortRange],
-        rule_plans: &Plans,
-        range_plans: &Plans,
-        total_workers: i64,
-    ) -> (Vec<Rule>, Vec<PortRange>, Vec<Vec<Rule>>, Vec<Vec<PortRange>>) {
-        todo!("RIIR-NEEDS(3d-1): build_userspace_assignments")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `ruleAssignmentSlicesEqual`.
-    pub fn rule_assignment_slices_equal(a: &[Vec<Rule>], b: &[Vec<Rule>]) -> bool {
-        todo!("RIIR-NEEDS(3d-1): rule_assignment_slices_equal")
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `rangeAssignmentSlicesEqual`.
-    pub fn range_assignment_slices_equal(a: &[Vec<PortRange>], b: &[Vec<PortRange>]) -> bool {
-        todo!("RIIR-NEEDS(3d-1): range_assignment_slices_equal")
     }
 
     pub use crate::userspace_listen_scope::{new_userspace_listen_scope, release_userspace_listen_interfaces, UserspaceListenScope};

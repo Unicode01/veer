@@ -217,14 +217,9 @@ pub fn allocate_stable_kernel_candidate_rule_id(identity: &KernelCandidateIdenti
 /// Items of other groups' files this module uses.
 pub mod pending {
     pub use crate::procmgr::KernelCandidateOwner;
-    use crate::model::Rule;
 
-    /// RIIR-NEEDS(3d-1): procmgr.go `kernelCandidateRule` (faithful).
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelCandidateRule {
-        pub owner: KernelCandidateOwner,
-        pub rule: Rule,
-    }
+    /// procmgr.go `kernelCandidateRule` (procmgr_kernel_plan.rs).
+    pub use crate::procmgr_kernel_plan::KernelCandidateRule;
 }
 
 /// The case generator of tests/gocompat/kernel_helpers_fixture_test.go.txt

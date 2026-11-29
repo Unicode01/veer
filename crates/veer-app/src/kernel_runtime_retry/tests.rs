@@ -89,7 +89,6 @@ fn should_reuse_kernel_rule_after_prepare_failure_rejects_changes_and_disabled_r
 // TestShouldReuseKernelRuleAfterPrepareFailure: the cases that read the
 // transient-reason list.
 #[test]
-#[ignore = "RIIR-NEEDS(3d-1): is_transient_kernel_fallback_reason (procmgr.go) is a stub"]
 fn should_reuse_kernel_rule_after_prepare_failure_follows_the_reason() {
     let rule = range_rule(7, 55);
     let fdb = "resolve outbound path on \"vmbr1\": no forwarding database entry matched the backend MAC";

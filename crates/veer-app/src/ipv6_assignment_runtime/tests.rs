@@ -1,7 +1,8 @@
 //! Port of ipv6_assignment_runtime_test.go and
-//! ipv6_assignment_route_sweep_test.go. TestRedistributeWorkersReconcilesIPv6Assignments
-//! and TestStopAllClosesIPv6AssignmentRuntime test procmgr.go's
-//! redistributeWorkers/stopAll and move with it (3d-1).
+//! ipv6_assignment_route_sweep_test.go, with
+//! TestRedistributeWorkersReconcilesIPv6Assignments (procmgr.go's
+//! redistributeWorkers) at the end; TestStopAllClosesIPv6AssignmentRuntime
+//! is in procmgr_shutdown/tests.rs.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -601,4 +602,63 @@ fn time_conversion_and_helpers() {
     assert_eq!(sort_and_dedupe_strings(&[" b".into(), "a".into(), "b".into(), " ".into()]), vec!["a".to_string(), "b".to_string()]);
     assert!(is_managed_network_dynamic_guest_link("fwpr100p0") && is_managed_network_dynamic_guest_link("TAPx") && !is_managed_network_dynamic_guest_link("eno1"));
     assert_eq!(ipv6_assignment_route_key(None), "");
+}
+
+/// Go `fakeIPv6AssignmentRuntime` (the calls the reconcile makes).
+#[derive(Default)]
+struct FakeIpv6AssignmentRuntime {
+    reconcile_calls: Mutex<Vec<Vec<crate::model::IPv6Assignment>>>,
+    close_calls: Mutex<usize>,
+}
+
+impl Ipv6AssignmentRuntime for FakeIpv6AssignmentRuntime {
+    fn reconcile(&self, items: &[crate::model::IPv6Assignment]) -> anyhow::Result<()> {
+        self.reconcile_calls.lock().push(items.to_vec());
+        Ok(())
+    }
+    fn snapshot_stats(&self) -> std::collections::BTreeMap<i64, Ipv6AssignmentRuntimeStats> {
+        Default::default()
+    }
+    fn close(&self) -> anyhow::Result<()> {
+        *self.close_calls.lock() += 1;
+        Ok(())
+    }
+}
+
+// TestRedistributeWorkersReconcilesIPv6Assignments (procmgr.go's
+// redistributeWorkers).
+#[test]
+fn redistribute_workers_reconciles_ipv6_assignments() {
+    let db = crate::db::test_support::open_test_db();
+    let add = |parent: &str, target: &str, prefix: &str, assigned: &str, enabled: bool| {
+        crate::db::db_add_ipv6_assignment(
+            &*db,
+            &crate::model::IPv6Assignment {
+                parent_interface: parent.into(),
+                target_interface: target.into(),
+                parent_prefix: prefix.into(),
+                assigned_prefix: assigned.into(),
+                enabled,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    add("vmbr0", "tap100i0", "2402:db8::/64", "2402:db8::10/128", true);
+    add("vmbr1", "tap101i0", "2402:db8:1::/64", "2402:db8:1::20/128", false);
+    let fake = Arc::new(FakeIpv6AssignmentRuntime::default());
+    let pm = crate::procmgr::ProcessManager {
+        db: Some(db.db.clone()),
+        cfg: Some(Arc::new(crate::model::Config { default_engine: "auto".into(), ..Default::default() })),
+        ipv6_runtime: Some(fake.clone()),
+        ..crate::procmgr::ProcessManager::bare()
+    };
+    pm.redistribute_workers();
+    let calls = fake.reconcile_calls.lock();
+    assert_eq!(calls.len(), 1, "reconcile calls");
+    assert_eq!(calls[0].len(), 2, "both assignments reach the runtime");
+    let st = pm.state.lock();
+    assert!(st.managed.ipv6_assignments_configured);
+    assert!(st.managed.ipv6_assignment_interfaces.contains("vmbr0") && st.managed.ipv6_assignment_interfaces.contains("tap100i0"));
+    assert!(!st.managed.ipv6_assignment_interfaces.contains("vmbr1"), "a disabled assignment's interface");
 }

@@ -132,20 +132,6 @@ pub fn run_range_worker(worker_index: i64, sock_path: &str) {
 
 /// Functions of other groups' files the range worker uses.
 pub mod pending {
-    use crate::model::PortRange;
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `sameUserspaceRangeConfig` (faithful).
-    pub fn same_userspace_range_config(a: &PortRange, b: &PortRange) -> bool {
-        a.id == b.id
-            && a.in_interface == b.in_interface
-            && a.in_ip == b.in_ip
-            && a.start_port == b.start_port
-            && a.end_port == b.end_port
-            && a.out_interface == b.out_interface
-            && a.out_ip == b.out_ip
-            && a.out_source_ip == b.out_source_ip
-            && a.out_start_port == b.out_start_port
-            && a.protocol == b.protocol
-            && a.transparent == b.transparent
-    }
+    /// procmgr.go `sameUserspaceRangeConfig` (procmgr_assign.rs).
+    pub use crate::procmgr_assign::same_userspace_range_config;
 }

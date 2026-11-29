@@ -777,90 +777,11 @@ pub fn build_egress_nat_kernel_candidates_with_snapshot(
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
-    use crate::model::Rule;
-    use crate::procmgr::KernelCandidateOwner;
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `allocateSyntheticKernelRuleID`
-    /// (faithful).
-    pub fn allocate_synthetic_kernel_rule_id(next_id: &mut i64) -> Result<i64> {
-        let limit = u32::MAX as i64;
-        if *next_id <= 0 {
-            *next_id = 1;
-        }
-        if *next_id > limit {
-            return Err(anyhow!("kernel dataplane synthetic rule ids exhausted uint32 range"));
-        }
-        let id = *next_id;
-        *next_id += 1;
-        Ok(id)
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `annotateKernelCandidateRule`
-    /// (faithful).
-    pub fn annotate_kernel_candidate_rule(rule: &mut Rule, owner: &KernelCandidateOwner) {
-        rule.kernel_log_kind = owner.kind.clone();
-        rule.kernel_log_owner_id = owner.id;
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `kernelOwnerPlanAccumulator`
-    /// (faithful): one owner's plan from the plans of its kernel entries.
-    #[derive(Debug, Clone, Default)]
-    pub struct KernelOwnerPlanAccumulator {
-        pub plan: RuleDataplanePlan,
-        pub initialized: bool,
-        pub all_kernel: bool,
-        pub all_eligible: bool,
-    }
-
-    /// RIIR-NEEDS(3d-1): procmgr.go `newKernelOwnerPlanAccumulator`
-    /// (faithful).
-    pub fn new_kernel_owner_plan_accumulator(preferred: &str) -> KernelOwnerPlanAccumulator {
-        KernelOwnerPlanAccumulator {
-            plan: RuleDataplanePlan { preferred_engine: preferred.to_string(), effective_engine: RULE_ENGINE_USERSPACE.into(), ..Default::default() },
-            initialized: false,
-            all_kernel: true,
-            all_eligible: true,
-        }
-    }
-
-    impl KernelOwnerPlanAccumulator {
-        /// Go `Add` (faithful).
-        pub fn add(&mut self, item: &RuleDataplanePlan) {
-            self.initialized = true;
-            if self.plan.addr_refresh.out_interface.is_empty() && !item.addr_refresh.out_interface.is_empty() {
-                self.plan.addr_refresh = item.addr_refresh.clone();
-            }
-            if !item.kernel_eligible {
-                self.all_eligible = false;
-                if self.plan.kernel_reason.is_empty() {
-                    self.plan.kernel_reason = item.kernel_reason.clone();
-                }
-            }
-            if item.effective_engine != RULE_ENGINE_KERNEL {
-                self.all_kernel = false;
-                if self.plan.fallback_reason.is_empty() && !item.fallback_reason.is_empty() {
-                    self.plan.fallback_reason = item.fallback_reason.clone();
-                    self.plan.transient_fallback = item.transient_fallback.clone();
-                }
-            }
-        }
-
-        /// Go `Result` (faithful).
-        pub fn result(&self) -> RuleDataplanePlan {
-            let mut plan = self.plan.clone();
-            if !self.initialized {
-                return plan;
-            }
-            plan.kernel_eligible = self.all_eligible;
-            if self.all_kernel {
-                plan.effective_engine = RULE_ENGINE_KERNEL.into();
-            }
-            plan
-        }
-    }
+    /// procmgr.go's synthetic rule ids and the per-owner plan accumulator
+    /// (procmgr_kernel_plan.rs).
+    pub use crate::procmgr_kernel_plan::{
+        allocate_synthetic_kernel_rule_id, annotate_kernel_candidate_rule, new_kernel_owner_plan_accumulator, KernelOwnerPlanAccumulator,
+    };
 }
 
 #[cfg(test)]

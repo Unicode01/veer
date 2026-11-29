@@ -305,15 +305,8 @@ pub fn active_owner_rules_match_range(items: &[Rule], pr: &PortRange) -> bool {
 pub mod pending {
     pub use crate::egress_nat::{active_owner_rules_match_egress_nat, WORKER_KIND_EGRESS_NAT};
 
-    /// RIIR-NEEDS(3d-1): procmgr.go `kernelProtocolVariants` (faithful).
-    pub fn kernel_protocol_variants(protocol: &str) -> &'static [&'static str] {
-        match protocol {
-            "tcp" => &["tcp"],
-            "udp" => &["udp"],
-            "tcp+udp" => &["tcp", "udp"],
-            _ => &[],
-        }
-    }
+    /// procmgr.go `kernelProtocolVariants` (procmgr_kernel_plan.rs).
+    pub use crate::procmgr_kernel_plan::kernel_protocol_variants;
 }
 
 #[cfg(test)]

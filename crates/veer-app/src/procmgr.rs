@@ -1,9 +1,14 @@
 //! Port of the `ProcessManager` struct and constructor of
 //! internal/app/procmgr.go, with the types and constants the struct needs
 //! (`WorkerInfo`, `kernelCandidateOwner`, the timing constants,
-//! `configuredKernelMaintenanceInterval`). The methods follow in later
-//! groups (3d-1 for procmgr.go itself; every other file adds its own `impl
-//! ProcessManager` block).
+//! `configuredKernelMaintenanceInterval`). The methods of procmgr.go are in
+//! the procmgr_* modules named after their family: procmgr_workers.rs
+//! (retry state, readiness, worker processes), procmgr_ipc.rs (the control
+//! socket), procmgr_kernel_plan.rs (kernel candidates, fallbacks, plan
+//! logs), procmgr_assign.rs (userspace assignments), procmgr_redistribute.rs
+//! (the reconcile and its loop), procmgr_stats.rs, procmgr_status.rs,
+//! procmgr_shutdown.rs and procmgr_monitor.rs; every other file adds its
+//! own `impl ProcessManager` block.
 //!
 //! # Concurrency design
 //!
@@ -64,6 +69,15 @@
 //! collections of [`WorkerState`]; code that kept a pointer across an
 //! unlock keeps the worker's [`WorkerId`] and looks it up again
 //! ([`WorkerState::find_mut`]); Go's pointer comparisons compare ids.
+//!
+//! **Workers.** The accept loop is a tokio task
+//! ([`ProcessManager::start_accepting`]: call it on a blocking thread of the
+//! daemon's runtime, after the initial reconcile); every worker connection
+//! is served on a thread of its own with blocking I/O, and its write lock
+//! lives in the connection ([`WorkerConn`]). A reaper thread per own worker
+//! process closes [`WorkerInfo::wait`] at exit; the slot is cleared at the
+//! next look ([`PmState::reap_exited_workers_locked`]). Tests whose binary
+//! is not the daemon set `procmgr_workers::set_worker_command_builder`.
 //!
 //! **Tests.** Go tests build `&ProcessManager{...}` literals; Rust tests use
 //! `ProcessManager { db: Some(db), ..ProcessManager::bare() }` and fill
@@ -242,11 +256,12 @@ impl WorkerId {
     }
 }
 
-/// A worker process the daemon started or adopted (Go `*os.Process`). The
-/// task that spawned it owns the child and reaps it, then closes
-/// [`WorkerInfo::wait`].
-// RIIR-NEEDS(3d-1): signalling (kill/terminate) goes through veer-sys; Go
-// used os.Process.Kill/Signal and os.FindProcess for adopted workers.
+/// A worker process the daemon started or adopted (Go `*os.Process`). For
+/// an own child, a reaper thread owns the `Child`, reaps it and closes
+/// [`WorkerInfo::wait`]; it is killed through that handle
+/// (procmgr_workers.rs), never by a pid that may have been reused. An
+/// adopted worker is signalled by pid after its start time is checked
+/// (userspace_hotrestart.rs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerProcess {
     pub pid: i64,
@@ -832,10 +847,6 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
 /// `todo!()` stubs. Each names the group that owns it (`RIIR-NEEDS`); the
 /// coordinator moves the real ones in at merge and deletes these.
 pub mod pending {
-    use std::sync::Arc;
-
-    use super::ProcessManager;
-
     // ---- placeholder types ----
 
     pub use crate::dataplane::{RangeDataplanePlan, RuleDataplanePlan};
@@ -861,11 +872,8 @@ pub mod pending {
 
     pub use crate::procmgr_managed_network_reload::ManagedRuntimeLinkInstance;
 
-    /// RIIR-NEEDS(3d-1): a worker's control connection: an id for Go's
-    /// `wi.conn == conn` comparisons, the write half behind a tokio Mutex
-    /// (Go `writeMu`, held across the write), and close.
-    #[derive(Debug, Default)]
-    pub struct WorkerConn {}
+    /// A worker's control connection (procmgr_ipc.rs).
+    pub use crate::procmgr_ipc::WorkerConn;
 
     pub use crate::plugin_control_runtime::PluginControlManager;
 
@@ -915,20 +923,8 @@ pub mod pending {
 
     pub use crate::kernel_capacity::{current_kernel_adaptive_map_profile, kernel_adaptive_map_profile_log_fields};
 
-    // ---- stub methods ----
-
-    impl ProcessManager {
-        /// RIIR-NEEDS(3d-1): procmgr.go `monitorLoop` (a tokio task).
-        pub async fn monitor_loop(self: Arc<Self>) {
-            todo!("RIIR-NEEDS(3d-1): monitor_loop")
-        }
-
-        /// RIIR-NEEDS(3d-1): procmgr.go `redistributeLoop` (a tokio task).
-        pub async fn redistribute_loop(self: Arc<Self>) {
-            todo!("RIIR-NEEDS(3d-1): redistribute_loop")
-        }
-
-    }
+    // The loops (`monitor_loop`, `redistribute_loop`) are in
+    // procmgr_monitor.rs and procmgr_redistribute.rs.
 }
 
 #[cfg(test)]

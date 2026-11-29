@@ -7,14 +7,12 @@
 //! TestReloadManagedNetworkRuntimeOnlyRetainsKernelRulesWhileRefreshingManagedAutoEgressNAT,
 //! TestReconcileManagedNetworkAutoEgressNATsReturnsRetainedOnlyKernelError,
 //! TestReconcileManagedNetworkAutoEgressNATsRetainsWholeNegativeOwnersDuringPartialInventoryJitter
-//! (a stub incremental kernel runtime, and the 3c-3/3c-10 plugin catalog
-//! and 3d-1 owner-failure stubs the kernel half reaches), and the tests
-//! that seed the state with procmgr.go's redistributeWorkers (3d-1):
-//! TestRedistributeWorkersSeedsManagedRuntimeReloadFingerprintForAddrChangeSkip,
-//! TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipDynamicSourceEgressRefresh,
+//! (a stub incremental kernel runtime and the plugin catalog the kernel
+//! half reaches; no stub is left on their path), and of the tests that seed
+//! the state with procmgr.go's redistributeWorkers
 //! TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipIPv6ParentPrefixRotation
-//! and TestDetectManagedNetworkRuntimeDriftQueuesReloadWhenIPv6ParentPrefixRotates.
-//! They move with 3d-1.
+//! and TestDetectManagedNetworkRuntimeDriftQueuesReloadWhenIPv6ParentPrefixRotates
+//! (the other two are at the end of this file).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -810,4 +808,83 @@ fn loop_test_guards() -> (crate::gosync::MutexGuard<'static, ()>, crate::gosync:
     let ipv6 = crate::ipv6_assignment::ipv6_assignment_test_hook_guard();
     let egress = egress_nat_test_hook_guard();
     (managed, ipv6, egress)
+}
+
+// ---- seeded by procmgr.go's redistributeWorkers ----
+
+// TestRedistributeWorkersSeedsManagedRuntimeReloadFingerprintForAddrChangeSkip.
+#[test]
+fn redistribute_seeds_managed_runtime_reload_fingerprint_for_addr_change_skip() {
+    let _guards = loop_test_guards();
+    set_managed_network_addr_reload_skip_check(Some(Arc::new(|_: &[ManagedNetwork], _: &[ManagedNetworkReservation]| true)));
+    set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| {
+        Ok(vec![InterfaceInfo { name: "vmbr1".into(), kind: "bridge".into(), ..Default::default() }])
+    })));
+    let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
+    let db = open_test_db();
+    db_add_managed_network(&*db, &lab_network()).unwrap();
+    let pm = ProcessManager {
+        db: Some(db.db.clone()),
+        cfg: Some(auto_repair(None)),
+        managed_network_runtime: Some(managed.clone()),
+        ipv6_runtime: Some(ipv6.clone()),
+        ..ProcessManager::bare()
+    };
+    pm.redistribute_workers();
+    assert_eq!(calls(&managed.reconcile_calls), 1, "managed runtime reconciles after the redistribute");
+    assert!(!pm.state.lock().managed.managed_runtime_reload_applied_fingerprint.is_empty(), "the redistribute seeds the reload fingerprint");
+    pm.state.lock().managed.managed_runtime_reload_last_request_source = "addr_change".into();
+    pm.reload_managed_network_runtime_only().unwrap();
+    set_managed_network_addr_reload_skip_check(None);
+    set_load_interface_infos_for_egress_nat_tests(None);
+    assert_eq!(calls(&managed.reconcile_calls), 1, "the address-change reload skips after the seeded fingerprint");
+}
+
+// TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipDynamicSourceEgressRefresh.
+#[test]
+fn reload_addr_change_does_not_skip_dynamic_source_egress_refresh() {
+    let _guards = loop_test_guards();
+    let addrs = Arc::new(Mutex::new(vec!["198.51.100.10".to_string()]));
+    {
+        let addrs = addrs.clone();
+        set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(move || {
+            Ok(vec![
+                InterfaceInfo { name: "eno1".into(), kind: "device".into(), addrs: addrs.lock().clone().into(), ..Default::default() },
+                InterfaceInfo { name: "vmbr1".into(), kind: "bridge".into(), ..Default::default() },
+                InterfaceInfo { name: "tap100i0".into(), parent: "vmbr1".into(), kind: "tap".into(), ..Default::default() },
+            ])
+        })));
+    }
+    let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
+    let db = open_test_db();
+    db_add_managed_network(
+        &*db,
+        &ManagedNetwork {
+            name: "lab".into(),
+            bridge_mode: MANAGED_NETWORK_BRIDGE_MODE_CREATE.into(),
+            bridge: "vmbr1".into(),
+            uplink_interface: "eno1".into(),
+            auto_egress_nat: true,
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pm = ProcessManager {
+        db: Some(db.db.clone()),
+        cfg: Some(auto_repair(None)),
+        managed_network_runtime: Some(managed.clone()),
+        ipv6_runtime: Some(ipv6.clone()),
+        ..ProcessManager::bare()
+    };
+    pm.redistribute_workers();
+    assert_eq!(calls(&managed.reconcile_calls), 1);
+    let initial = pm.state.lock().managed.managed_runtime_reload_applied_fingerprint.clone();
+    assert!(!initial.is_empty());
+    *addrs.lock() = vec!["198.51.100.11".to_string()];
+    pm.state.lock().managed.managed_runtime_reload_last_request_source = "addr_change".into();
+    pm.reload_managed_network_runtime_only().unwrap();
+    set_load_interface_infos_for_egress_nat_tests(None);
+    assert_eq!(calls(&managed.reconcile_calls), 2, "a dynamic source address change refreshes");
+    assert_ne!(pm.state.lock().managed.managed_runtime_reload_applied_fingerprint, initial, "the fingerprint follows the address");
 }
