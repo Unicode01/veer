@@ -761,7 +761,8 @@ backend_https_port, quic, tag, enabled, transparent`.
   `{scope:"create",index:1,field:"site",message}`; listen_ip default
   `0.0.0.0`; created enabled; DB unique-domain constraint → 400 issue
   `field:"domain"` `HTTP|HTTPS route conflicts with site #<id> domain=<d> [HTTP|HTTPS]`
-  (`:3118-3177`). 200 → Site. Sync reconcile.
+  (`:3118-3177`). 200 → Site. Sync reconcile. An `id` in the body is
+  ignored (rule and egress NAT creates reject one).
 - **PUT** (`:2237-2278`): `site not found` → 404. Sync reconcile.
 - **DELETE `?id=`** (`:2329-2364`): as rules; 200 `{"status":"deleted"}`.
 - **POST `/api/sites/toggle?id=`**, **`/api/sites/enabled?id=&enabled=`**
@@ -803,8 +804,9 @@ redirect_mode?, enabled`.
   `full_cone`; out_source_ip IPv4 only and local to out_interface. Issue
   field derived from message prefix (`egressNATValidationField`), fallback
   `egress_nat`. Created enabled; `egress nat not found` → 404. Sync
-  reconcile. **UNSURE**: `redirect_mode` is accepted by the decoder but not
-  validated for core NATs; whether it is persisted.
+  reconcile. `redirect_mode` is accepted by the decoder, not validated, and
+  echoed in the POST/PUT answer, but not stored (no DB column): lists never
+  show it (settled by the 3d-2 corpus).
 - **DELETE `?id=`** → `{"status":"deleted"}`; **POST `/toggle?id=`** →
   `{"enabled","id"}` (`:3448-3527`).
 
@@ -923,7 +925,9 @@ always-present keys include `available`, `kernel_capabilities`,
 `omitempty`, and `engines`.
 
 **POST `/api/kernel/runtime/dismiss-note`** (`app/api.go:3188-3204`):
-`{"key":"..."}` (trimmed; empty → 400 `{"error":"key is required"}`) →
+`{"key":"..."}` (strict decode: malformed body or unknown field → 400
+`{"error":"invalid request body"}`; trimmed; empty → 400
+`{"error":"key is required"}`) →
 200 `{"dismissed_note_keys":[sorted keys]}`; in-memory only, invalidates
 the cached snapshot (`app/kernel_runtime_log.go:253-295`).
 
@@ -1221,8 +1225,7 @@ Risk ranking (highest first):
 
 Open questions (UNSURE): hot-restart listener sequencing (§1.1);
 `/debug/pprof` replacement (§5.1); timestamp time zones in kernel-runtime
-and managed-network reload views (§2.4); `redirect_mode` persistence on core
-egress NATs (§5.6); IPv6 assignment `enabled` on create (§5.9);
+and managed-network reload views (§2.4); IPv6 assignment `enabled` on create (§5.9);
 candidates/plugins arrays possibly `null` (§5.8, §5.12); FileServer
 directory listings and method-agnostic static serving (§6); Go
 `mime.TypeByExtension` reading host `/etc/mime.types` for plugin assets
