@@ -1,0 +1,16 @@
+--- a/internal/app/churn_soak_integration_linux_test.go
++++ b/internal/app/churn_soak_integration_linux_test.go
+@@ -395,6 +395,13 @@
+ 	} else {
+ 		sample.threads = len(entries)
+ 	}
++	// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++	// the goroutine count is a Go runtime number. The Rust daemon has no Go
++	// profiles and answers 501 (docs/RIIR.md 5.1); its sample then has no
++	// goroutines, so the growth check covers descriptors and threads are logged.
++	if status, _, err := churnSoakRequest(c.harness.APIBase, http.MethodGet, "/debug/pprof/goroutine?debug=1", nil); err == nil && status == http.StatusNotImplemented {
++		return sample
++	}
+ 	body := c.mustAPI(http.MethodGet, "/debug/pprof/goroutine?debug=1", nil)
+ 	line, _, _ := bufio.NewReader(bytes.NewReader(body)).ReadLine()
+ 	total := strings.TrimPrefix(string(line), "goroutine profile: total ")

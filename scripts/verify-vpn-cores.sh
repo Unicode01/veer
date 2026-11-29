@@ -27,11 +27,21 @@ if [ -z "${VEER_TEST_MIHOMO:-}" ] || [ -z "${VEER_TEST_SING_BOX:-}" ]; then
 fi
 export VEER_TEST_MIHOMO VEER_TEST_SING_BOX
 cd "$ROOT_DIR"
-node --test plugins/vpn_core/test-share.test.js
-# The native control side generates the core configurations the cores check.
-cargo test -p veer-plugin-vpn-core generated_configurations_pass_the_real_core_check
-bash scripts/build-native-plugins.sh
-go test -c -o "$WORK_DIR/vpn.test" ./internal/app
+# The daemon the VPN integration tests start is FORWARD_PERF_BINARY when it
+# is set (the Rust veer, for example), else one they build. With
+# VEER_VPN_TEST_BINARY=<go test -c ./internal/app binary> this script uses
+# that driver and skips the source checks and builds below (the bundled
+# plugins must already be built in this tree), for a test host without Go,
+# cargo or node.
+if [ -n "${VEER_VPN_TEST_BINARY:-}" ]; then
+    cp "$VEER_VPN_TEST_BINARY" "$WORK_DIR/vpn.test"
+else
+    node --test plugins/vpn_core/test-share.test.js
+    # The native control side generates the core configurations the cores check.
+    cargo test -p veer-plugin-vpn-core generated_configurations_pass_the_real_core_check
+    bash scripts/build-native-plugins.sh
+    go test -c -o "$WORK_DIR/vpn.test" ./internal/app
+fi
 VEER_RUN_VPN_CORE_TESTS=1 "$WORK_DIR/vpn.test" -test.run='^(TestPluginManagedProcess.*|TestPluginBinary.*|TestVPNCoreLinuxIntegration|TestVPNMultiExit.*|TestVPNChainedExitLinuxIntegration)$' -test.count=1 -test.v -test.timeout=20m
 # A service-owned delegated cgroup lets the strict test verify real quotas,
 # rather than silently degrading in the go command's shared runner cgroup.

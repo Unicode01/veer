@@ -33,10 +33,36 @@ if ! mountpoint -q /sys/fs/bpf; then
     mounted_bpffs=1
 fi
 mkdir -p "$BPF_STATE_DIR"
+# VEER_PLATFORM_TEST_BINARY: a prebuilt test binary to run as the service
+# instead of building one. VEER_PLATFORM_TEST_FORMAT says which: go (the
+# default, go test -c ./internal/app) or rust (the veer-app library test
+# binary, cargo test --no-run -p veer-app), which runs the Rust ports of the
+# two tests through libtest filters.
+format=${VEER_PLATFORM_TEST_FORMAT:-go}
+case "$format" in
+go)
+    lifecycle_args='-test.v -test.run=^TestPluginHostMountNamespaceServiceLifecycle$ -test.count=1 -test.timeout=2m'
+    worker_args='-test.v -test.run=^TestPluginNativeWorkerServiceLaunch$ -test.count=1 -test.timeout=2m'
+    ;;
+rust)
+    lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
+    worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
+    ;;
+*) echo "VEER_PLATFORM_TEST_FORMAT must be go or rust" >&2; exit 1 ;;
+esac
 if [[ -n "${VEER_PLATFORM_TEST_BINARY:-}" ]]; then
     install -m 755 "$VEER_PLATFORM_TEST_BINARY" "${INSTALL_DIR}/veer"
-else
+elif [[ "$format" == go ]]; then
     (cd "$ROOT_DIR" && CGO_ENABLED=0 go test -c -o "${INSTALL_DIR}/veer" ./internal/app)
+else
+    echo 'VEER_PLATFORM_TEST_FORMAT=rust needs VEER_PLATFORM_TEST_BINARY' >&2; exit 1
+fi
+if [[ "$format" == rust ]]; then
+    # An --exact filter that matches nothing passes with "0 passed".
+    for args in "$lifecycle_args" "$worker_args"; do
+        # shellcheck disable=SC2086
+        [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
+    done
 fi
 python3 "$ROOT_DIR/scripts/verify-platform-behavior.py" --library deploy > "${INSTALL_DIR}/service-functions.sh"
 # shellcheck source=/dev/null
@@ -50,7 +76,7 @@ for phase in create reuse delete; do
 [Service]
 Type=oneshot
 Restart=no
-ExecStart=${INSTALL_DIR}/veer -test.v -test.run=^TestPluginHostMountNamespaceServiceLifecycle$ -test.count=1 -test.timeout=2m
+ExecStart=${INSTALL_DIR}/veer ${lifecycle_args}
 Environment=VEER_RUN_SERVICE_PLATFORM_TEST=1
 Environment=VEER_SERVICE_TEST_PHASE=${phase}
 Environment=VEER_SERVICE_TEST_NAMESPACE=${namespace}
@@ -75,16 +101,21 @@ cat >> "$SERVICE_FILE" <<EOF
 [Service]
 Type=oneshot
 Restart=no
-ExecStart=${INSTALL_DIR}/veer -test.v -test.run=^TestPluginNativeWorkerServiceLaunch$ -test.count=1 -test.timeout=2m
+ExecStart=${INSTALL_DIR}/veer ${worker_args}
 EOF
 prepare_selinux_labels
 systemd-analyze verify "$SERVICE_FILE"
 systemctl daemon-reload
 systemctl start "$SERVICE_NAME"
 journalctl -u "$SERVICE_NAME" --no-pager -o cat > "${INSTALL_DIR}/service.log"
-if grep -F -- '--- SKIP:' "${INSTALL_DIR}/service.log"; then
+if [[ "$format" == go ]]; then
+    skipped='--- SKIP:' passed='--- PASS: TestPluginNativeWorkerServiceLaunch'
+else
+    skipped='skip:' passed='test result: ok. 1 passed'
+fi
+if grep -F -- "$skipped" "${INSTALL_DIR}/service.log"; then
     echo 'deployment service plugin worker test was skipped' >&2
     exit 1
 fi
-grep -F -- '--- PASS: TestPluginNativeWorkerServiceLaunch' "${INSTALL_DIR}/service.log"
+grep -F -- "$passed" "${INSTALL_DIR}/service.log"
 echo 'deployment service plugin worker: passed'

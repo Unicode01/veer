@@ -182,7 +182,12 @@ production PVE host (<pve-host>).
 Root tests run only inside the wrapper
 `flock /root/.veer-fw.lock unshare --net --mount sh -c "mount --make-rprivate /; mkdir -p /run/netns; mount -t tmpfs tmpfs /run/netns; mkdir -p /dev/shm/bpffs-X; mount -t bpf bpf /dev/shm/bpffs-X; ip link set lo up; export VEER_TEST_BPFFS=/dev/shm/bpffs-X; ..."`
 (private network namespace, private /run/netns for named namespaces,
-private bpffs). Put it in a script file, scp it and run it with `sh`;
+private bpffs). Tests and daemons that read /sys/class/net also need
+`mount -t sysfs sysfs /sys; mount -t cgroup2 cgroup2 /sys/fs/cgroup;
+mount -t bpf bpf /sys/fs/bpf` inside it: sysfs shows the network
+namespace of whoever mounted it, so without a new mount /sys/class/net
+lists the host's links (4b; crates/veer-app/tests/gocompat/blackbox_run.sh
+has the full wrapper). Put it in a script file, scp it and run it with `sh`;
 never inline it in an `ssh '...'` command: a quote inside once ended the
 ssh argument early and the root suite ran in the host namespace, leaving
 test links and default routes there. Check `ip -br link` (lo and ens18
