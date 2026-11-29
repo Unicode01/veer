@@ -1713,4 +1713,4 @@ pub mod pending {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

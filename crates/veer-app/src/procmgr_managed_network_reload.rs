@@ -973,13 +973,10 @@ impl ProcessManager {
             let reconciled = reconcile_incremental_kernel_retry(runtime.as_ref(), &retained_by_engine, &active_retry_candidates, Some(&plugin_catalog));
             let (results, err) = match reconciled {
                 Ok(results) => (results, None),
+                // Go returns the runtime's error itself (errors.Is holds).
+                Err(err) if active_retry_candidates.is_empty() || total_retained_kernel_assignments(&retained_by_engine) > 0 => return Err(err),
                 Err(err) => (Default::default(), Some(err)),
             };
-            if let Some(err) = err.as_ref() {
-                if active_retry_candidates.is_empty() || total_retained_kernel_assignments(&retained_by_engine) > 0 {
-                    return Err(anyhow!("{err:#}"));
-                }
-            }
             if active_retry_candidates.is_empty() {
                 break;
             }
