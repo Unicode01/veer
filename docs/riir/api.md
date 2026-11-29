@@ -232,8 +232,9 @@ exact message (`rule not found`, `site not found`, `range not found`,
   to `/` which returns **404** for anything under `/api/` (`app/api.go:225-229`).
   That 404 is returned **without an auth check** (unknown `/api/x` → 404
   even unauthenticated; a wrong Bearer still counts as a failure).
-- Unclean paths (`//`, `/./`, `/../`) → `301` to the cleaned path.
-- `/debug/pprof` (no slash) → `301` to `/debug/pprof/`.
+- Unclean paths (`//`, `/./`, `/../`) → `307` to the cleaned path (Go 1.22+
+  ServeMux; FileServer's own redirects below are `301`).
+- `/debug/pprof` (no slash) → `307` to `/debug/pprof/`.
 - `HEAD` is not mapped to `GET` by handlers that check `r.Method == GET` → 405.
 
 ---
