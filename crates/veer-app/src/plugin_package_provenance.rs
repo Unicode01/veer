@@ -223,60 +223,10 @@ pub fn plugin_package_provenance_status(value: &PluginPackageProvenance, status:
 }
 
 /// Items of plugin_repository.go and plugin_repository_types.go (3c-13)
-/// the provenance and stage code use.
+/// the provenance and stage code use; the repository methods
+/// (`validate_repository_stage`, `load_plugin_repository`,
+/// `load_repository_catalog`) are in plugin_repository.rs.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
-    use crate::config::go_trim_space;
-    use crate::model::{PluginRepository, PluginRepositoryCatalog};
-    use crate::plugin_package_trust::PluginPackageManager;
-    use crate::plugin_package_types::PluginPackageStage;
-
-    /// Go `pluginRepositoryFormatVersion` (RIIR-NEEDS(3c-13), faithful).
-    pub const PLUGIN_REPOSITORY_FORMAT_VERSION: i64 = 1;
-    /// Go `pluginRepositoryChannelStable` (RIIR-NEEDS(3c-13), faithful).
-    pub const PLUGIN_REPOSITORY_CHANNEL_STABLE: &str = "stable";
-    /// Go `pluginRepositoryChannelPreview` (RIIR-NEEDS(3c-13), faithful).
-    pub const PLUGIN_REPOSITORY_CHANNEL_PREVIEW: &str = "preview";
-
-    /// Go `normalizePluginRepositoryChannel` (RIIR-NEEDS(3c-13), faithful).
-    pub fn normalize_plugin_repository_channel(value: &str) -> Result<String> {
-        let mut value = go_trim_space(&veer_gocompat::strings::to_lower(value)).to_string();
-        if value.is_empty() {
-            value = PLUGIN_REPOSITORY_CHANNEL_STABLE.to_string();
-        }
-        if value != PLUGIN_REPOSITORY_CHANNEL_STABLE && value != PLUGIN_REPOSITORY_CHANNEL_PREVIEW {
-            return Err(anyhow!("channel must be stable or preview"));
-        }
-        Ok(value)
-    }
-
-    /// Go `validPluginRepositoryTargetPath` (RIIR-NEEDS(3c-13), faithful).
-    pub fn valid_plugin_repository_target_path(value: &str) -> bool {
-        if value.is_empty() || value.len() > 512 || value.contains('\\') || value.starts_with('/') || value.contains('\0') {
-            return false;
-        }
-        value.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-    }
-
-    impl PluginPackageManager<'_> {
-        /// Go `validateRepositoryStage` (plugin_repository.go,
-        /// RIIR-NEEDS(3c-13)): a repository stage checked against its
-        /// repository's current metadata.
-        pub fn validate_repository_stage(&self, _stage: &PluginPackageStage) -> Result<()> {
-            todo!("RIIR-NEEDS(3c-13): validate_repository_stage")
-        }
-
-        /// Go `loadPluginRepository` (plugin_repository.go,
-        /// RIIR-NEEDS(3c-13)).
-        pub fn load_plugin_repository(&self, _id: &str) -> Result<PluginRepository> {
-            todo!("RIIR-NEEDS(3c-13): load_plugin_repository")
-        }
-
-        /// Go `LoadRepositoryCatalog` (plugin_repository.go,
-        /// RIIR-NEEDS(3c-13)).
-        pub fn load_repository_catalog(&self, _id: &str) -> Result<PluginRepositoryCatalog> {
-            todo!("RIIR-NEEDS(3c-13): load_repository_catalog")
-        }
-    }
+    pub use crate::plugin_repository::{normalize_plugin_repository_channel, valid_plugin_repository_target_path};
+    pub use crate::plugin_repository_types::{PLUGIN_REPOSITORY_CHANNEL_PREVIEW, PLUGIN_REPOSITORY_CHANNEL_STABLE, PLUGIN_REPOSITORY_FORMAT_VERSION};
 }

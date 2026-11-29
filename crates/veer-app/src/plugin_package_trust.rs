@@ -874,11 +874,10 @@ pub mod pending {
     use crate::gosync::{Mutex, MutexGuard};
     use crate::procmgr::ProcessManager;
 
-    /// Go's `*http.Client` of the repository code (plugin_repository.go,
-    /// RIIR-NEEDS(3c-13)): the manager's repository HTTP client, which
-    /// only the repository code sets and uses.
-    #[derive(Debug, Clone, Default)]
-    pub struct PluginRepositoryHttpClient;
+    /// Go's `*http.Client` of the repository code (plugin_repository.go):
+    /// the manager's repository HTTP client, which only the repository code
+    /// sets and uses.
+    pub use crate::plugin_repository::PluginRepositoryHttpClient;
 
     static PLUGIN_PACKAGE_FALLBACK_MU: Mutex<()> = Mutex::new(());
 

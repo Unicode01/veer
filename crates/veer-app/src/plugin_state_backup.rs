@@ -707,7 +707,6 @@ pub(crate) mod fsx {
 pub mod pending {
     use std::io::Write;
 
-    use anyhow::{anyhow, Result};
     use veer_gocompat::flag::FlagSet;
     use veer_gocompat::json;
 
@@ -721,15 +720,8 @@ pub mod pending {
     /// faithful).
     pub const VEER_CLI_DATABASE_FILE: &str = "forward.db";
 
-    /// Go `writePluginPackageCLIJSON` (plugin_package_cli.go,
-    /// RIIR-NEEDS(3c-13), faithful): `json.Encoder` with a two-space
-    /// indent.
-    pub fn write_plugin_package_cli_json<T: json::Marshal + ?Sized>(w: &mut dyn Write, value: &T) -> Result<()> {
-        let mut data = json::marshal_indent(value, "", "  ").map_err(|err| anyhow!("{err}"))?;
-        data.push(b'\n');
-        w.write_all(&data)?;
-        Ok(())
-    }
+    /// Go `writePluginPackageCLIJSON` (plugin_package_cli.go).
+    pub use crate::plugin_package_cli::write_plugin_package_cli_json;
 
     /// Go `applyInstallStateDefaults` (cli_main.go, RIIR-NEEDS(coordinator),
     /// faithful): with no `--database` and no database in the current

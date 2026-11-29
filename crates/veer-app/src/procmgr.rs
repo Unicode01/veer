@@ -928,13 +928,6 @@ pub mod pending {
             todo!("RIIR-NEEDS(3d-1): redistribute_loop")
         }
 
-        /// RIIR-NEEDS(3c-13): plugin_repository_refresh.go
-        /// `pluginRepositoryRefreshLoop` (a tokio task; closes
-        /// plugin_repository_refresh_done when it ends).
-        pub async fn plugin_repository_refresh_loop(self: Arc<Self>) {
-            todo!("RIIR-NEEDS(3c-13): plugin_repository_refresh_loop")
-        }
-
     }
 }
 

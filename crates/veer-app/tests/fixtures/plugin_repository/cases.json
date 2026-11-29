@@ -1,0 +1,1004 @@
+{
+  "gzip": [
+    {
+      "name": "empty",
+      "kind": "zeros",
+      "size": 0
+    },
+    {
+      "name": "one",
+      "kind": "text",
+      "size": 1
+    },
+    {
+      "name": "tiny",
+      "kind": "text",
+      "size": 5
+    },
+    {
+      "name": "small_text",
+      "kind": "text",
+      "size": 100
+    },
+    {
+      "name": "small_random",
+      "kind": "random",
+      "size": 100,
+      "seed": 1
+    },
+    {
+      "name": "page_text",
+      "kind": "text",
+      "size": 4096
+    },
+    {
+      "name": "store_boundary_random",
+      "kind": "random",
+      "size": 65535,
+      "seed": 2
+    },
+    {
+      "name": "store_boundary_text",
+      "kind": "text",
+      "size": 65536
+    },
+    {
+      "name": "window_mixed",
+      "kind": "mixed",
+      "size": 70000,
+      "seed": 3
+    },
+    {
+      "name": "shifts_mixed",
+      "kind": "mixed",
+      "size": 200000,
+      "seed": 4
+    },
+    {
+      "name": "random_256k",
+      "kind": "random",
+      "size": 262144,
+      "seed": 5
+    },
+    {
+      "name": "text_1m",
+      "kind": "text",
+      "size": 1048576
+    },
+    {
+      "name": "mixed_1m",
+      "kind": "mixed",
+      "size": 1048576,
+      "seed": 6
+    },
+    {
+      "name": "zeros_17m_rebase",
+      "kind": "zeros",
+      "size": 17825792
+    }
+  ],
+  "pack": [
+    {
+      "name": "ui_basic",
+      "plugin_id": "pack_basic",
+      "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"pack_basic\",\n  \"name\": \"Pack Basic\",\n  \"version\": \"1.2.3\",\n  \"kind\": \"ui\",\n  \"stability\": \"stable\"\n}\n",
+      "files": [
+        {
+          "path": "ui/index.html",
+          "text": "plugin asset ok"
+        }
+      ]
+    },
+    {
+      "name": "nested_and_sizes",
+      "plugin_id": "pack_nested",
+      "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"pack_nested\",\n  \"name\": \"Pack Nested\",\n  \"description\": \"Entries of many sizes <&>.\",\n  \"version\": \"0.9.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\"\n}\n",
+      "files": [
+        {
+          "path": "ui/index.html",
+          "text": "<html>plugin asset ok</html>\n"
+        },
+        {
+          "path": "ui/assets/empty.txt",
+          "text": ""
+        },
+        {
+          "path": "ui/assets/block.bin",
+          "kind": "random",
+          "size": 512,
+          "seed": 11
+        },
+        {
+          "path": "ui/assets/text.txt",
+          "kind": "text",
+          "size": 70000
+        },
+        {
+          "path": "ui/assets/random.bin",
+          "kind": "random",
+          "size": 100000,
+          "seed": 12
+        },
+        {
+          "path": "ui/assets/mixed.bin",
+          "kind": "mixed",
+          "size": 300000,
+          "seed": 13
+        },
+        {
+          "path": "docs/README.md",
+          "text": "# Pack nested\n"
+        },
+        {
+          "dir": "empty_dir"
+        }
+      ]
+    },
+    {
+      "name": "long_names",
+      "plugin_id": "pack_long",
+      "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"pack_long\",\n  \"name\": \"Pack Long\",\n  \"version\": \"2.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"stable\"\n}\n",
+      "files": [
+        {
+          "path": "ui/index.html",
+          "text": "plugin asset ok"
+        },
+        {
+          "path": "ui/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccc/split.txt",
+          "text": "split into prefix and name\n"
+        },
+        {
+          "path": "ui/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.txt",
+          "text": "one component longer than a name field\n"
+        },
+        {
+          "path": "ui/données.txt",
+          "text": "a name USTAR cannot hold\n"
+        }
+      ]
+    },
+    {
+      "name": "native_sources_skipped",
+      "plugin_id": "pack_native",
+      "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"pack_native\",\n  \"name\": \"Pack Native\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\"\n}\n",
+      "files": [
+        {
+          "path": "ui/index.html",
+          "text": "plugin asset ok"
+        },
+        {
+          "path": "Cargo.toml",
+          "text": "[package]\nname = \"pack-native\"\n"
+        },
+        {
+          "path": "Cargo.lock",
+          "text": "# lock\n"
+        },
+        {
+          "path": "src/lib.rs",
+          "text": "// skipped\n"
+        },
+        {
+          "path": "target/release/libx.so",
+          "kind": "random",
+          "size": 2048,
+          "seed": 21
+        },
+        {
+          "path": "lib/notes.txt",
+          "text": "kept\n"
+        }
+      ]
+    }
+  ],
+  "cli": [
+    {
+      "name": "dispatcher",
+      "setup": [],
+      "commands": [
+        [],
+        [
+          "help"
+        ],
+        [
+          "frobnicate"
+        ],
+        [
+          "repository"
+        ],
+        [
+          "repository",
+          "help"
+        ]
+      ]
+    },
+    {
+      "name": "pack",
+      "setup": [
+        {
+          "plugin": "cli_pack",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_pack\",\n  \"name\": \"CLI Pack\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"stable\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "file": "note.txt",
+          "text": "not a directory"
+        }
+      ],
+      "commands": [
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_pack",
+          "--output",
+          "$ROOT/cli_pack/inside.tar.gz"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_pack",
+          "--output",
+          "$ROOT/out/a.tar.gz"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_pack",
+          "--output",
+          "$ROOT/out/a.tar.gz"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_pack",
+          "--output",
+          "$ROOT/out/a.tar.gz",
+          "--force"
+        ],
+        [
+          "pack"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/note.txt"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_pack",
+          "extra"
+        ],
+        [
+          "pack",
+          "--bogus"
+        ],
+        [
+          "pack",
+          "-h"
+        ]
+      ]
+    },
+    {
+      "name": "invalid_source",
+      "setup": [
+        {
+          "plugin": "broken",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"broken\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "plugin": "mismatch_dir",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"other_id\",\n  \"name\": \"Other\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        }
+      ],
+      "commands": [
+        [
+          "pack",
+          "--source",
+          "$ROOT/broken"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/broken"
+        ],
+        [
+          "pack",
+          "--source",
+          "$ROOT/mismatch_dir",
+          "--output",
+          "$ROOT/m.tar.gz"
+        ]
+      ]
+    },
+    {
+      "name": "keygen",
+      "setup": [],
+      "commands": [
+        [
+          "keygen",
+          "--private-key",
+          "$ROOT/keys/a.key",
+          "--public-key",
+          "$ROOT/keys/a.pub"
+        ],
+        [
+          "keygen",
+          "--private-key",
+          "$ROOT/b.key"
+        ],
+        [
+          "keygen",
+          "extra",
+          "--private-key",
+          "x"
+        ]
+      ]
+    },
+    {
+      "name": "sign_verify",
+      "setup": [
+        {
+          "plugin": "cli_signed",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_signed\",\n  \"name\": \"CLI Signed\",\n  \"version\": \"2.1.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"stable\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "key": "k.pem",
+          "seed": 7,
+          "format": "pkcs8_pem"
+        },
+        {
+          "key": "k.pub",
+          "seed": 7,
+          "format": "base64_public"
+        },
+        {
+          "key": "k.pkix",
+          "seed": 7,
+          "format": "pkix_pem"
+        },
+        {
+          "key": "other.pub",
+          "seed": 8,
+          "format": "base64_public"
+        },
+        {
+          "key": "hex.key",
+          "seed": 7,
+          "format": "hex_seed"
+        },
+        {
+          "key": "b64.key",
+          "seed": 7,
+          "format": "base64_seed"
+        },
+        {
+          "key": "raw.key",
+          "seed": 7,
+          "format": "raw_base64_seed"
+        },
+        {
+          "key": "full.key",
+          "seed": 7,
+          "format": "base64_private"
+        },
+        {
+          "key": "bad.key",
+          "seed": 7,
+          "format": "bad_private"
+        },
+        {
+          "key": "x25519.pem",
+          "seed": 7,
+          "format": "x25519_pem"
+        },
+        {
+          "key": "x25519.pub",
+          "seed": 7,
+          "format": "x25519_pkix_pem"
+        },
+        {
+          "key": "garbage.key",
+          "seed": 7,
+          "format": "garbage"
+        },
+        {
+          "key": "bad_der.pem",
+          "seed": 7,
+          "format": "bad_der_pem"
+        },
+        {
+          "key": "short.key",
+          "seed": 7,
+          "format": "short"
+        }
+      ],
+      "commands": [
+        [
+          "pack",
+          "--source",
+          "$ROOT/cli_signed",
+          "--output",
+          "$ROOT/cli_signed-2.1.0.tar.gz"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/k.pem"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.veerpkg",
+          "--public-key",
+          "$ROOT/k.pub"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.veerpkg",
+          "--public-key",
+          "$ROOT/k.pkix"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.veerpkg",
+          "--public-key",
+          "$ROOT/other.pub"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.veerpkg",
+          "--public-key",
+          "$ROOT/x25519.pub"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--public-key",
+          "$ROOT/k.pub"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/k.pem"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/hex.key",
+          "--output",
+          "$ROOT/hex.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/b64.key",
+          "--output",
+          "$ROOT/b64.VEERPKG"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/raw.key",
+          "--output",
+          "$ROOT/raw.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/full.key",
+          "--output",
+          "$ROOT/full.veerpkg",
+          "--force"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/bad.key",
+          "--output",
+          "$ROOT/bad.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/x25519.pem",
+          "--output",
+          "$ROOT/x.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/garbage.key",
+          "--output",
+          "$ROOT/g.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/bad_der.pem",
+          "--output",
+          "$ROOT/d.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/short.key",
+          "--output",
+          "$ROOT/s.veerpkg"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/cli_signed-2.1.0.tar.gz",
+          "--private-key",
+          "$ROOT/k.pem",
+          "--output",
+          "$ROOT/legacy.sig"
+        ],
+        [
+          "sign",
+          "--archive",
+          "$ROOT/k.pub",
+          "--private-key",
+          "$ROOT/k.pem"
+        ],
+        [
+          "sign",
+          "--private-key",
+          "$ROOT/k.pem"
+        ],
+        [
+          "verify",
+          "--package",
+          "$ROOT/cli_signed-2.1.0.veerpkg"
+        ]
+      ]
+    },
+    {
+      "name": "lint_test",
+      "setup": [
+        {
+          "plugin": "cli_lint",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_lint\",\n  \"name\": \"CLI Lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "plugin": "cli_windows",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_windows\",\n  \"name\": \"CLI Windows\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\",\n  \"compatibility\": {\"os\": [\"windows\"]}\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "plugin": "cli_stable",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_stable\",\n  \"name\": \"CLI Stable\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"stable\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        }
+      ],
+      "commands": [
+        [
+          "lint",
+          "--source",
+          "$ROOT/cli_lint",
+          "--os",
+          "linux",
+          "--architecture",
+          "x86_64"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/cli_lint",
+          "--os",
+          "linux",
+          "--architecture",
+          "arm64",
+          "--format",
+          "text"
+        ],
+        [
+          "test",
+          "--source",
+          "$ROOT/cli_lint",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64"
+        ],
+        [
+          "test",
+          "--source",
+          "$ROOT/cli_lint",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64",
+          "--format",
+          "TEXT"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/cli_lint",
+          "--format",
+          "yaml"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/cli_lint",
+          "--os",
+          "bad os"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/cli_windows",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64"
+        ],
+        [
+          "test",
+          "--source",
+          "$ROOT/cli_stable",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64"
+        ],
+        [
+          "lint"
+        ]
+      ]
+    },
+    {
+      "name": "contract",
+      "setup": [
+        {
+          "file": "bad-contract.json",
+          "text": "{\"version\": 1, \"extra\": true}"
+        }
+      ],
+      "commands": [
+        [
+          "contract"
+        ],
+        [
+          "contract",
+          "--output",
+          "$ROOT/api-contract.json"
+        ],
+        [
+          "contract",
+          "--check",
+          "$ROOT/api-contract.json"
+        ],
+        [
+          "contract",
+          "--output",
+          "$ROOT/api-contract.json"
+        ],
+        [
+          "contract",
+          "--output",
+          "$ROOT/api-contract.json",
+          "--force"
+        ],
+        [
+          "contract",
+          "--check",
+          "$ROOT/a",
+          "--output",
+          "$ROOT/b"
+        ],
+        [
+          "contract",
+          "--check",
+          "$ROOT/bad-contract.json"
+        ],
+        [
+          "contract",
+          "extra"
+        ]
+      ]
+    },
+    {
+      "name": "init",
+      "setup": [
+        {
+          "sdk_crate": "sdk/native/rust/veer-plugin"
+        },
+        {
+          "file": "include/veer_plugin_helpers.h",
+          "text": "/* veer plugin helpers */\n"
+        }
+      ],
+      "dump": [
+        "sample_control",
+        "sample_ui",
+        "sample_pipeline"
+      ],
+      "commands": [
+        [
+          "init",
+          "--id",
+          "Sample_Control",
+          "--directory",
+          "$ROOT/sample_control",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin"
+        ],
+        [
+          "init",
+          "--id",
+          "sample_ui",
+          "--name",
+          "Sample <UI> & \"Co\"",
+          "--kind",
+          "UI",
+          "--directory",
+          "$ROOT/sample_ui",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin"
+        ],
+        [
+          "init",
+          "--id",
+          "sample_pipeline",
+          "--kind",
+          "pipeline",
+          "--directory",
+          "$ROOT/sample_pipeline",
+          "--sdk-include",
+          "$ROOT/include",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin"
+        ],
+        [
+          "init",
+          "--id",
+          "sample_control",
+          "--directory",
+          "$ROOT/sample_control",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin"
+        ],
+        [
+          "init",
+          "--id",
+          "sample_control",
+          "--directory",
+          "$ROOT/sample_control",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin",
+          "--force"
+        ],
+        [
+          "init",
+          "--id",
+          "bad id",
+          "--sdk-crate",
+          "$ROOT/sdk/native/rust/veer-plugin"
+        ],
+        [
+          "init",
+          "--id",
+          "x1",
+          "--kind",
+          "daemon"
+        ],
+        [
+          "init",
+          "--id",
+          "nocrate",
+          "--directory",
+          "$ROOT/nocrate",
+          "--sdk-crate",
+          "$ROOT/nowhere"
+        ],
+        [
+          "lint",
+          "--source",
+          "$ROOT/sample_pipeline",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64"
+        ],
+        [
+          "test",
+          "--source",
+          "$ROOT/sample_control",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64",
+          "--format",
+          "text"
+        ],
+        [
+          "test",
+          "--source",
+          "$ROOT/sample_ui",
+          "--os",
+          "linux",
+          "--architecture",
+          "amd64"
+        ]
+      ]
+    },
+    {
+      "name": "build",
+      "setup": [
+        {
+          "plugin": "cli_build",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_build\",\n  \"name\": \"CLI Build\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            }
+          ]
+        },
+        {
+          "plugin": "cli_bpf",
+          "manifest": "{\n  \"api_version\": \"v1\",\n  \"id\": \"cli_bpf\",\n  \"name\": \"CLI BPF\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\"\n}\n",
+          "files": [
+            {
+              "path": "ui/index.html",
+              "text": "plugin asset ok"
+            },
+            {
+              "path": "main.bpf.c",
+              "text": "int x;\n"
+            }
+          ]
+        }
+      ],
+      "commands": [
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_build"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--architectures",
+          "mips"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--architectures",
+          " , "
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--cflag",
+          "-o"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--cflag",
+          "--target=bpf"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--cflag",
+          "  "
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--source-file",
+          "../escape.bpf.c"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--source-file",
+          "ui/index.html"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--output-dir",
+          "$ROOT/abs"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--output-dir",
+          "../out"
+        ],
+        [
+          "build",
+          "--source",
+          "$ROOT/cli_bpf",
+          "--clang",
+          " "
+        ],
+        [
+          "build"
+        ]
+      ]
+    }
+  ]
+}

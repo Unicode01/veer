@@ -507,26 +507,11 @@ pub fn validate_plugin_package_signature_file(value: &PluginPackageSignatureFile
 /// Items of plugin_package_trust.go (3c-12) and plugin_package_cli.go
 /// (3c-13) the container needs.
 pub mod pending {
-    use anyhow::{anyhow, Result};
-
     /// The trust core's decoders (plugin_package_trust.rs, 3c-12).
     pub use crate::plugin_package_trust::{decode_plugin_package_signature, decode_plugin_trust_public_key, plugin_trust_key_id};
 
-    /// Go `readPluginCLIRegularFile` (plugin_package_cli.go,
-    /// RIIR-NEEDS(3c-13), faithful): the absolute path, data and metadata of
-    /// a non-empty regular file of at most `max_bytes` (not a symlink).
-    pub fn read_plugin_cli_regular_file(path: &str, max_bytes: i64) -> Result<(String, Vec<u8>, std::fs::Metadata)> {
-        let abs = crate::plugin_control_runtime::pending::filepath_abs(path)?;
-        let info = std::fs::symlink_metadata(&abs).map_err(|err| anyhow::Error::new(veer_gocompat::os::PathError::new("lstat", &abs, err)))?;
-        if info.file_type().is_symlink() || !info.is_file() || info.len() == 0 || info.len() as i64 > max_bytes {
-            return Err(anyhow!("path must be a non-empty regular file no larger than {max_bytes} bytes"));
-        }
-        let data = std::fs::read(&abs).map_err(|err| anyhow::Error::new(veer_gocompat::os::PathError::new("open", &abs, err)))?;
-        if data.len() as u64 != info.len() {
-            return Err(anyhow!("file changed while reading"));
-        }
-        Ok((abs, data, info))
-    }
+    /// Go `readPluginCLIRegularFile` (plugin_package_cli.go).
+    pub use crate::plugin_package_cli::read_plugin_cli_regular_file;
 }
 
 #[cfg(test)]
