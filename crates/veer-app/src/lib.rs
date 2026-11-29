@@ -13,6 +13,7 @@ pub mod api_plugin_install_policy;
 pub mod api_pprof;
 pub mod api_request;
 pub mod api_tls;
+pub mod api_validation;
 pub mod config;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;

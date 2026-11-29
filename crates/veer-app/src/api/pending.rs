@@ -1,6 +1,6 @@
 //! The handlers behind the route table of `buildAPIHandlerWithAuth` that
-//! groups 3d-2 (core routes, api.go and api_validation.go) and 3d-3 (area
-//! routes: api_ipv6.go, api_managed_network*.go, api_plugin_*.go) port.
+//! group 3d-3 (area routes: api_ipv6.go, api_managed_network*.go,
+//! api_plugin_*.go) ports.
 //! Each stub is named after its Go handler and takes the Go arguments; it
 //! answers `501` with a `X-Veer-Riir-Pending: <Go name>` header until its
 //! group replaces the body (the chain, authentication and the route
@@ -31,39 +31,6 @@ macro_rules! stub {
         }
     };
 }
-
-// ---- 3d-2: api.go handlers ----
-stub!("3d-2", "handleInterfaces", handle_interfaces(db: Option<&Db>));
-stub!("3d-2", "handleListRules", handle_list_rules(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleAddRule", handle_add_rule(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleUpdateRule", handle_update_rule(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleDeleteRule", handle_delete_rule(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleValidateRules", handle_validate_rules(db: Option<&Db>));
-stub!("3d-2", "handleBatchRules", handle_batch_rules(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleToggleRule", handle_toggle_rule(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListSites", handle_list_sites(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleAddSite", handle_add_site(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleUpdateSite", handle_update_site(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleDeleteSite", handle_delete_site(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleToggleSite", handle_toggle_site(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListRanges", handle_list_ranges(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleAddRange", handle_add_range(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleUpdateRange", handle_update_range(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleDeleteRange", handle_delete_range(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleToggleRange", handle_toggle_range(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListEgressNATs", handle_list_egress_nats(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleAddEgressNAT", handle_add_egress_nat(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleUpdateEgressNAT", handle_update_egress_nat(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleDeleteEgressNAT", handle_delete_egress_nat(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleToggleEgressNAT", handle_toggle_egress_nat(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListWorkers", handle_list_workers(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleKernelRuntime", handle_kernel_runtime(pm: Pm<'_>));
-stub!("3d-2", "handleDismissKernelRuntimeNote", handle_dismiss_kernel_runtime_note(pm: Pm<'_>));
-stub!("3d-2", "handleListRuleStats", handle_list_rule_stats(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListRangeStats", handle_list_range_stats(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListEgressNATStats", handle_list_egress_nat_stats(db: Option<&Db>, pm: Pm<'_>));
-stub!("3d-2", "handleListSiteStats", handle_list_site_stats(pm: Pm<'_>));
-stub!("3d-2", "handleListCurrentConns", handle_list_current_conns(db: Option<&Db>, pm: Pm<'_>));
 
 // ---- 3d-3: api_ipv6.go, api_managed_network*.go, api_plugin_*.go ----
 stub!("3d-3", "handlePluginPrometheusMetrics", handle_plugin_prometheus_metrics(cfg: &Config, db: Option<&Db>, pm: Pm<'_>));

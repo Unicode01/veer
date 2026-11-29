@@ -151,17 +151,34 @@ pub(crate) mod pending {
     pub use crate::managed_network_support::{to_managed_net_managed_network_reservations, to_managed_net_managed_networks};
 }
 
+/// Serializes the tests that replace the transparent routing error provider
+/// (it is process-wide).
+#[cfg(test)]
+pub static TRANSPARENT_ERROR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn transparent_routing_last_error_reads_the_provider() {
+        let _serial = TRANSPARENT_ERROR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_transparent_routing_last_error_provider(Some(Arc::new(|| Some("ip rule add failed".to_string()))));
         assert_eq!(transparent_routing_last_error(), "ip rule add failed");
         set_transparent_routing_last_error_provider(Some(Arc::new(|| None)));
         assert_eq!(transparent_routing_last_error(), "");
         set_transparent_routing_last_error_provider(None);
+    }
+
+    // TestConfigureOutboundTCPDialerAcceptsIPv6SourceIP
+    // (ipv6_userspace_support_test.go).
+    #[test]
+    fn configure_outbound_tcp_dialer_accepts_ipv6_source_ip() {
+        let mut dialer = Dialer::default();
+        configure_outbound_tcp_dialer(&mut dialer, "", "2001:db8::2").unwrap();
+        let addr = dialer.local_addr.expect("LocalAddr set");
+        assert_eq!(addr.ip().to_string(), "2001:db8::2");
+        assert_eq!(addr.port(), 0);
     }
 
     #[test]

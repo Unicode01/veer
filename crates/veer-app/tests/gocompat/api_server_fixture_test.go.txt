@@ -1,17 +1,29 @@
-// Group 3d-2a differential harness: the management API server, its chain,
-// authentication and TLS, run as real servers on loopback.
+// Differential harness of groups 3d-2a and 3d-2: the management API server,
+// its chain, authentication and TLS (3d-2a), and the core routes (3d-2:
+// rules, sites, ranges, egress NATs, workers, kernel runtime, stats), run
+// as real servers on loopback.
 //
 // Copy to internal/app/zz_riir_api_fixture_test.go in a scratch checkout of
-// riir-go-baseline (alone: other groups' harnesses removed) and run
-// (Windows or Linux, loopback only, nothing else on the host is touched):
+// riir-go-baseline (alone: other groups' harnesses removed). The "core"
+// profile validates against the host's interfaces, so the corpus runs in a
+// private network namespace holding a fixed set of links, on Linux as
+// root (crates/veer-app/tests/gocompat/api_core_netns.sh says how):
 //
-//   RIIR_API_CASES=<repo>/crates/veer-app/tests/fixtures/api/cases.json \
-//   RIIR_API_RESULTS=results.jsonl \
-//   GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRAPIFixtures$' ./internal/app
+//   GOOS=linux CGO_ENABLED=0 GOTOOLCHAIN=go1.26.11 go test -c -o veer-go.test ./internal/app
+//   sh api_core_netns.sh go ./veer-go.test <repo>/crates/veer-app/tests/fixtures/api/cases.json results.jsonl
 //
-// The output is crates/veer-app/tests/fixtures/api/results.jsonl; the Rust
-// side (crates/veer-app/src/api/fixture_tests.rs) runs the same cases
-// against the Rust server and compares the normalized lines.
+// The output is crates/veer-app/tests/fixtures/api/results.jsonl; its
+// first line records the interfaces and addresses the Go handlers saw. The
+// Rust side (crates/veer-app/src/api/fixture_tests.rs) injects that host
+// data, runs the same cases against the Rust server and compares the
+// normalized lines.
+//
+// TestRIIRAPIValidators runs the validators and conflict checks as pure
+// functions on fixed host data (Windows or Linux, nothing touched):
+//
+//   RIIR_API_VALIDATOR_CASES=<repo>/crates/veer-app/tests/fixtures/api/validators.json
+//   RIIR_API_VALIDATOR_RESULTS=validators.jsonl
+//   GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRAPIValidators$' ./internal/app
 //
 // The cross-implementation tests (sessions, TLS certificates, shutdown) are
 // TestRIIRAPIAuthInterop, TestRIIRAPITLSInterop and TestRIIRAPIShutdown,
@@ -26,6 +38,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -106,6 +119,7 @@ func riirAPIProfileConfig(name string) *Config {
 type riirAPIServer struct {
 	addr   string
 	cfg    *Config
+	db     *sql.DB
 	pm     *ProcessManager
 	auth   *webAuth
 	server *apiServer
@@ -179,8 +193,9 @@ func riirAPIStart(t *testing.T, profile string) *riirAPIServer {
 	dir := t.TempDir()
 	files := standardTestAccounts(t, dir)
 	cfg := riirAPIProfileConfig(profile)
-	s := &riirAPIServer{cfg: cfg, now: testAccountsNow, pm: &ProcessManager{}}
+	s := &riirAPIServer{cfg: cfg, now: testAccountsNow, pm: riirAPIProfilePM(profile)}
 	db := openTestDB(t)
+	s.db = db
 	s.auth = newWebAuth(cfg, db, s.pm, webAuthOptions{key: bytes.Repeat([]byte{7}, webSessionKeyBytes), accounts: files, now: s.clock, logf: s.logf})
 	handler := buildAPIHandlerWithAuth(cfg, db, s.pm, s.auth)
 	var panel *panelTLS
@@ -401,6 +416,16 @@ var (
 	riirAPISession8 = regexp.MustCompile(`session=[A-Za-z0-9_-]{8}`)
 	// The client's port in log lines (the server's address is {{addr}}).
 	riirAPIClientPort = regexp.MustCompile(`127\.0\.0\.1:[0-9]+`)
+	// The test binary's directory as JSON shows it, with a slash: the kernel
+	// runtime view's module path is under it ({{exe_dir}}/).
+	riirAPIExeDir = func() string {
+		exe, err := os.Executable()
+		if err != nil {
+			return ""
+		}
+		quoted, _ := json.Marshal(filepath.Dir(exe) + "/")
+		return strings.Trim(string(quoted), `"`)
+	}()
 )
 
 // riirAPINormalizeCookie shows a session cookie's ticket with its random
@@ -436,9 +461,17 @@ func riirAPINormalizeCookie(v string) string {
 
 func riirAPINormalize(s *riirAPIServer, res *riirAPIResult) {
 	var headers [][2]string
+	// A masked reconcile time leaves the body's length to the clock, a
+	// masked binary directory to where the binary runs.
+	timed := riirAPIReconcileTime.MatchString(res.Body)
+	exeDir := riirAPIExeDir != "" && strings.Contains(res.Body, riirAPIExeDir)
 	for _, h := range res.Headers {
 		k, v := http.CanonicalHeaderKey(h[0]), strings.ReplaceAll(h[1], s.addr, "{{addr}}")
 		switch k {
+		case "Content-Length":
+			if timed || exeDir {
+				v = "<length>"
+			}
 		case "Date":
 			v = "<date>"
 		case "Set-Cookie":
@@ -452,12 +485,19 @@ func riirAPINormalize(s *riirAPIServer, res *riirAPIResult) {
 	}
 	res.Headers = headers
 	body := res.Body
-	if len(body) > 4096 || !isValidUTF8(body) {
+	if exeDir {
+		body = strings.ReplaceAll(body, riirAPIExeDir, "{{exe_dir}}/")
+	}
+	if len(res.Body) > 4096 || !isValidUTF8(body) {
+		if timed {
+			body = riirAPIReconcileTime.ReplaceAllString(body, `"$1":"<time>"`)
+		}
 		sum := sha256.Sum256([]byte(body))
-		body = fmt.Sprintf("sha256:%s:%d", hex.EncodeToString(sum[:]), len(res.Body))
+		body = fmt.Sprintf("sha256:%s:%d", hex.EncodeToString(sum[:]), len(body))
 	} else {
 		body = strings.ReplaceAll(body, s.addr, "{{addr}}")
 		body = riirAPICSRF.ReplaceAllString(body, `"csrf_token":"<csrf>"`)
+		body = riirAPIReconcileTime.ReplaceAllString(body, `"$1":"<time>"`)
 		body = riirAPIBoundary.ReplaceAllString(body, "<boundary>")
 	}
 	res.Body = body
@@ -498,6 +538,8 @@ func riirAPIAction(t *testing.T, s *riirAPIServer, action string) {
 		desired := s.pm.desiredGeneration
 		s.pm.mu.Unlock()
 		s.pm.markDataplaneReconcileFailed(desired, fmt.Errorf("attach failed"))
+	case "runtime_state":
+		riirAPIRuntimeState(t, s)
 	default:
 		t.Fatalf("unknown action %q", action)
 	}
@@ -522,6 +564,8 @@ func TestRIIRAPIFixtures(t *testing.T) {
 	servers := map[string]*riirAPIServer{}
 	saved := map[string]map[string]riirAPISession{}
 	var out bytes.Buffer
+	out.Write(riirAPIHostRecord(t))
+	out.WriteByte(10)
 	for _, c := range cases {
 		s := servers[c.Profile]
 		if s == nil {
@@ -635,7 +679,11 @@ func TestRIIRAPIAuthInterop(t *testing.T) {
 	now := time.Unix(state.Clock, 0)
 	cfg := riirAPIProfileConfig("plain")
 	auth := newWebAuth(cfg, db, nil, webAuthOptions{key: key, accounts: files, now: func() time.Time { return now },
-		logf: func(format string, args ...any) { logMu.Lock(); logs = append(logs, fmt.Sprintf(format, args...)); logMu.Unlock() }})
+		logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		}})
 	handler := buildAPIHandlerWithAuth(cfg, db, &ProcessManager{}, auth)
 	do := func(method, path, body string, headers ...string) *riirAPIResult {
 		req, _ := http.NewRequest(method, "http://127.0.0.1:8080"+path, strings.NewReader(body))
@@ -899,3 +947,300 @@ func riirAPIHeader(res *riirAPIResult, name string) string {
 }
 
 var _ = hmac.Equal
+
+// ---- group 3d-2: the core routes ----
+
+// riirAPICoreBinaryHash is the "core" profile manager's binary hash.
+const riirAPICoreBinaryHash = "corpus-binary-hash"
+
+// riirAPIProfilePM is the profile's process manager. The "core" profile's
+// is shutting down: the reconcile after a write returns at once
+// (superseded), so no worker process starts and no host state changes.
+func riirAPIProfilePM(profile string) *ProcessManager {
+	if profile == "core" {
+		return &ProcessManager{binaryHash: riirAPICoreBinaryHash, shuttingDown: true}
+	}
+	return &ProcessManager{}
+}
+
+// riirAPIRuntimeState fills the manager with workers, stats and plans
+// derived from the stored rules, ranges, sites and egress NATs (the Rust
+// harness builds the same).
+func riirAPIRuntimeState(t *testing.T, s *riirAPIServer) {
+	t.Helper()
+	rules, err := dbGetRules(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges, err := dbGetRanges(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites, err := dbGetSites(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nats, err := dbGetEgressNATs(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := s.pm
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.kernelRules = map[int64]bool{}
+	pm.kernelRuleEngines = map[int64]string{}
+	pm.kernelRuleStats = map[int64]RuleStatsReport{}
+	pm.rulePlans = map[int64]ruleDataplanePlan{}
+	var workerRules []Rule
+	for _, rule := range rules {
+		if rule.Enabled && len(pm.kernelRules) == 0 {
+			pm.kernelRules[rule.ID] = true
+			pm.kernelRuleEngines[rule.ID] = kernelEngineTC
+			pm.rulePlans[rule.ID] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineKernel}
+			pm.kernelRuleStats[rule.ID] = RuleStatsReport{RuleID: rule.ID, ActiveConns: 4, TotalConns: 9, BytesIn: 77, NatTableSize: 2, ICMPNatSize: 1}
+			continue
+		}
+		workerRules = append(workerRules, rule)
+	}
+	rw := &WorkerInfo{kind: workerKindRule, workerIndex: 0, running: true, binaryHash: riirAPICoreBinaryHash, rules: workerRules,
+		ruleStats: map[int64]RuleStatsReport{}, failedRules: map[int64]bool{}, ruleErrors: map[int64]string{}}
+	for i, rule := range workerRules {
+		id := rule.ID
+		rw.ruleStats[id] = RuleStatsReport{RuleID: id, ActiveConns: id % 3, TotalConns: 10 * id, RejectedConns: id % 2, BytesIn: 1000 - 7*id, BytesOut: 50 * id,
+			SpeedIn: id * id, SpeedOut: 3, NatTableSize: int(id % 4), ICMPNatSize: int(id % 2)}
+		if i == 0 {
+			pm.rulePlans[id] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineUserspace, FallbackReason: "tc: verifier rejected program"}
+		}
+		if i == 1 {
+			rw.failedRules[id] = true
+			rw.ruleErrors[id] = "bind: address already in use"
+			rw.lastError = "1 rule binding failed"
+		}
+	}
+	pm.ruleWorkers = map[int]*WorkerInfo{0: rw}
+	gw := &WorkerInfo{kind: workerKindRange, workerIndex: 1, errored: true, binaryHash: "old-binary-hash", ranges: ranges,
+		rangeStats: map[int64]RangeStatsReport{}, failedRanges: map[int64]bool{}, rangeErrors: map[int64]string{}, lastError: "range worker exited"}
+	for i, pr := range ranges {
+		id := pr.ID
+		gw.rangeStats[id] = RangeStatsReport{RangeID: id, ActiveConns: id, TotalConns: 2 * id, BytesIn: 5 * id, NatTableSize: int(id % 3)}
+		if i == 0 {
+			gw.failedRanges[id] = true
+			gw.rangeErrors[id] = "port bindings failed"
+		}
+	}
+	pm.rangeWorkers = map[int]*WorkerInfo{1: gw}
+	proxy := &WorkerInfo{kind: workerKindShared, running: true, binaryHash: riirAPICoreBinaryHash, failedSites: map[int64]bool{}, lastError: "listener unavailable"}
+	for i := len(sites) - 1; i >= 0; i-- {
+		site := sites[i]
+		proxy.siteStatsMap = append(proxy.siteStatsMap, SiteStatsReport{SiteID: site.ID, Domain: site.Domain, ActiveConns: site.ID, TotalConns: 3 * site.ID, BytesIn: 11 * site.ID})
+		if i == 0 {
+			proxy.failedSites[site.ID] = true
+		}
+	}
+	pm.sharedProxy = proxy
+	pm.drainingWorkers = nil
+	if len(workerRules) >= 2 {
+		pm.drainingWorkers = []*WorkerInfo{{kind: workerKindRule, workerIndex: 7, draining: true, binaryHash: "old-binary-hash", rules: workerRules[:2],
+			activeRuleIDs: []int64{workerRules[0].ID}, ruleStats: map[int64]RuleStatsReport{workerRules[0].ID: {RuleID: workerRules[0].ID, ActiveConns: 1, TotalConns: 1, BytesIn: 1}}}}
+	}
+	pm.kernelEgressNATs = map[int64]bool{}
+	pm.kernelEgressNATEngines = map[int64]string{}
+	pm.kernelEgressNATStats = map[int64]EgressNATStatsReport{}
+	pm.egressNATPlans = map[int64]ruleDataplanePlan{}
+	enabledNATs := 0
+	for _, item := range nats {
+		if !item.Enabled {
+			continue
+		}
+		id := item.ID
+		pm.kernelEgressNATs[id] = true
+		pm.kernelEgressNATStats[id] = EgressNATStatsReport{EgressNATID: id, ActiveConns: id, TotalConns: 4 * id, BytesIn: 9 * id, BytesOut: id, NatTableSize: int(id + 1), ICMPNatSize: int(id % 2)}
+		switch enabledNATs {
+		case 0:
+			pm.egressNATPlans[id] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineKernel}
+			pm.kernelEgressNATEngines[id] = kernelEngineTC
+		case 1:
+			pm.egressNATPlans[id] = ruleDataplanePlan{KernelEligible: false, EffectiveEngine: ruleEngineUserspace, KernelReason: "tc map ABI mismatch"}
+		}
+		enabledNATs++
+	}
+}
+
+// riirAPIReconcileTime masks the reconcile timestamps (time.Now()).
+var riirAPIReconcileTime = regexp.MustCompile(`"(last_attempt_at|last_applied_at)":"[^"]*"`)
+
+// riirAPIHostInterface is an interface as the host record shows it.
+type riirAPIHostInterface struct {
+	Name         string   `json:"name"`
+	Addrs        []string `json:"addrs"`
+	Parent       string   `json:"parent,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	IPv4Networks []string `json:"ipv4_networks"`
+}
+
+// riirAPIHostRecord is the first line of results.jsonl: the interfaces and
+// addresses the handlers saw (the Rust harness uses them as its host data).
+func riirAPIHostRecord(t *testing.T) []byte {
+	t.Helper()
+	infos, err := loadInterfaceInfos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs, err := loadHostInterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := struct {
+		Name       string                 `json:"name"`
+		Interfaces []riirAPIHostInterface `json:"interfaces"`
+		HostAddrs  map[string][]string    `json:"host_addrs"`
+	}{Name: "<host>", Interfaces: []riirAPIHostInterface{}, HostAddrs: map[string][]string{}}
+	for _, info := range infos {
+		record.Interfaces = append(record.Interfaces, riirAPIHostInterface{Name: info.Name, Addrs: info.Addrs, Parent: info.Parent, Kind: info.Kind, IPv4Networks: info.IPv4Networks})
+	}
+	for name, set := range addrs {
+		list := []string{}
+		for ip := range set {
+			list = append(list, ip)
+		}
+		sort.Strings(list)
+		record.HostAddrs[name] = list
+	}
+	line, _ := json.Marshal(record)
+	return line
+}
+
+// ---- the validators as pure functions ----
+
+type riirAPIValidatorProjected struct {
+	Rule         *Rule      `json:"rule,omitempty"`
+	Site         *Site      `json:"site,omitempty"`
+	Range        *PortRange `json:"range,omitempty"`
+	ContentScope string     `json:"content_scope"`
+	ContentIndex int        `json:"content_index"`
+	EnableScope  string     `json:"enable_scope"`
+	EnableIndex  int        `json:"enable_index"`
+}
+
+type riirAPIValidatorCase struct {
+	Name        string                      `json:"name"`
+	Kind        string                      `json:"kind"`
+	Rule        *Rule                       `json:"rule,omitempty"`
+	Site        *Site                       `json:"site,omitempty"`
+	Range       *PortRange                  `json:"range,omitempty"`
+	NAT         *EgressNAT                  `json:"nat,omitempty"`
+	Scope       string                      `json:"scope,omitempty"`
+	Index       int                         `json:"index,omitempty"`
+	ID          int64                       `json:"id,omitempty"`
+	RequireID   bool                        `json:"require_id,omitempty"`
+	RuleStates  []riirAPIValidatorProjected `json:"rule_states,omitempty"`
+	SiteStates  []riirAPIValidatorProjected `json:"site_states,omitempty"`
+	RangeStates []riirAPIValidatorProjected `json:"range_states,omitempty"`
+	NATs        []EgressNAT                 `json:"nats,omitempty"`
+}
+
+type riirAPIValidatorFile struct {
+	Interfaces []InterfaceInfo        `json:"interfaces"`
+	Cases      []riirAPIValidatorCase `json:"cases"`
+}
+
+type riirAPIValidatorResult struct {
+	Name    string                `json:"name"`
+	Item    any                   `json:"item,omitempty"`
+	Message string                `json:"message"`
+	Field   string                `json:"field,omitempty"`
+	Issues  []ruleValidationIssue `json:"issues"`
+	Summary string                `json:"summary"`
+}
+
+// TestRIIRAPIValidators runs api_validation.go's validators and conflict
+// checks on the cases of RIIR_API_VALIDATOR_CASES (fixed host data, no
+// host access) and writes one result line per case to
+// RIIR_API_VALIDATOR_RESULTS.
+func TestRIIRAPIValidators(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_API_VALIDATOR_CASES"), os.Getenv("RIIR_API_VALIDATOR_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_API_VALIDATOR_CASES and RIIR_API_VALIDATOR_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file riirAPIValidatorFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	knownIfaces := map[string]struct{}{}
+	hostAddrs := hostInterfaceAddrs{}
+	for _, info := range file.Interfaces {
+		knownIfaces[info.Name] = struct{}{}
+		set := map[string]struct{}{}
+		for _, ip := range info.Addrs {
+			set[ip] = struct{}{}
+		}
+		hostAddrs[info.Name] = set
+	}
+	ifaceByName := buildInterfaceInfoMap(file.Interfaces)
+	projectRules := func(states []riirAPIValidatorProjected) []projectedRuleState {
+		var out []projectedRuleState
+		for _, st := range states {
+			out = append(out, projectedRuleState{Rule: *st.Rule, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	projectSites := func(states []riirAPIValidatorProjected) []projectedSiteState {
+		var out []projectedSiteState
+		for _, st := range states {
+			out = append(out, projectedSiteState{Site: *st.Site, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	projectRanges := func(states []riirAPIValidatorProjected) []projectedRangeState {
+		var out []projectedRangeState
+		for _, st := range states {
+			out = append(out, projectedRangeState{PortRange: *st.Range, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	var out bytes.Buffer
+	for _, c := range file.Cases {
+		res := riirAPIValidatorResult{Name: c.Name}
+		switch c.Kind {
+		case "rule":
+			rule, issues := normalizeAndValidateRule(*c.Rule, c.Scope, c.Index, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Issues = rule, issues
+		case "site":
+			site, msg := normalizeAndValidateSite(*c.Site, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Message = site, msg
+		case "range":
+			pr, msg := normalizeAndValidateRange(*c.Range, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Message = pr, msg
+		case "egress_nat":
+			item, msg := normalizeAndValidateEgressNAT(*c.NAT, c.RequireID, knownIfaces, ifaceByName, hostAddrs)
+			res.Item, res.Message = item, msg
+			if msg != "" {
+				res.Field = egressNATValidationField(msg)
+			}
+		case "conflicts":
+			res.Issues = detectProjectedConflicts(projectRules(c.RuleStates), projectSites(c.SiteStates), projectRanges(c.RangeStates))
+		case "projected_egress":
+			res.Issues = validateProjectedEgressNATs(c.NATs, ifaceByName, c.Scope, c.ID)
+		default:
+			t.Fatalf("unknown kind %q", c.Kind)
+		}
+		if res.Issues == nil {
+			res.Issues = []ruleValidationIssue{}
+		}
+		res.Summary = summarizeRuleIssues(res.Issues)
+		line, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d validator cases written to %s", len(file.Cases), resultsPath)
+}

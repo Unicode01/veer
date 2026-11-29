@@ -592,23 +592,13 @@ pub fn is_valid_rule_engine_preference(value: &str) -> bool {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use super::HostInterfaceAddrs;
-
     /// The egress NAT predicates (egress_nat.go) and the TC runtime's
     /// backend MAC lookup.
     pub use crate::egress_nat::{is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule};
     pub use crate::kernel_runtime::resolve_kernel_transient_fallback_backend_mac;
 
-    /// RIIR-NEEDS(3d-2): api.go `hostHasIP` (faithful).
-    pub fn host_has_ip(host_addrs: &HostInterfaceAddrs, iface_name: &str, ip: &str) -> bool {
-        if ip.is_empty() {
-            return false;
-        }
-        if !iface_name.is_empty() {
-            return host_addrs.get(iface_name).is_some_and(|addrs| addrs.contains(ip));
-        }
-        host_addrs.values().any(|addrs| addrs.contains(ip))
-    }
+    /// api.go `hostHasIP` (api_validation.rs).
+    pub use crate::api_validation::host_has_ip;
 
     /// procmgr.go `normalizeTransientKernelFallbackReason` (procmgr_kernel_plan.rs).
     pub use crate::procmgr_kernel_plan::normalize_transient_kernel_fallback_reason;
@@ -705,6 +695,26 @@ mod tests {
         assert_eq!(plan.kernel_reason, want);
         assert_eq!(plan.effective_engine, RULE_ENGINE_USERSPACE);
         assert_eq!(plan.fallback_reason, want);
+    }
+
+    // TestRuleDataplanePlannerHandlesIPv6KernelEligibility
+    // (ipv6_userspace_support_test.go).
+    #[test]
+    fn rule_dataplane_planner_handles_ipv6_kernel_eligibility() {
+        let cases = [
+            ("ipv6 fullnat", 1, 8080, "2001:db8::20", false, true, RULE_ENGINE_KERNEL, ""),
+            ("transparent ipv6", 2, 8081, "2001:db8::20", true, false, RULE_ENGINE_USERSPACE, "kernel dataplane currently does not support transparent IPv6 rules"),
+            ("mixed family", 3, 8082, "192.0.2.20", false, false, RULE_ENGINE_USERSPACE, "kernel dataplane does not support mixed IPv4/IPv6 forwarding"),
+        ];
+        let planner = planner(true, "");
+        for (name, id, in_port, out_ip, transparent, want_kernel, want_engine, want_reason) in cases {
+            let r = Rule { id, in_ip: "::".into(), in_port, out_ip: out_ip.into(), transparent, ..rule("eno1", "eno2") };
+            let plan = planner.plan(&r);
+            assert_eq!(plan.kernel_eligible, want_kernel, "{name}");
+            assert_eq!(plan.kernel_reason, want_reason, "{name}");
+            assert_eq!(plan.effective_engine, want_engine, "{name}");
+            assert_eq!(plan.fallback_reason, want_reason, "{name}");
+        }
     }
 
     // TestKernelRuleFamilyFallbackReasonFromIPs.

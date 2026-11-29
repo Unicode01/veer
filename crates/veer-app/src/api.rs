@@ -5,15 +5,25 @@
 //! `/healthz`, `/readyz` and the embedded WebUI (`//go:embed web`, served
 //! like Go's `http.FileServer`).
 //!
-//! The handlers of routes owned by groups 3d-2 and 3d-3 are stubs in
-//! [`pending`] (named after their Go handlers, `RIIR-NEEDS(3d-2)` /
-//! `RIIR-NEEDS(3d-3)`): they answer 501 until those groups port them.
+//! The core routes' handlers (the rest of api.go, group 3d-2) are in
+//! [`rules`], [`sites`], [`ranges`], [`egress_nats`], [`workers`] and
+//! [`stats`] (shared pieces in [`support`], validation in
+//! [`crate::api_validation`]). The handlers of routes owned by group 3d-3
+//! are stubs in [`pending`] (named after their Go handlers,
+//! `RIIR-NEEDS(3d-3)`): they answer 501 until that group ports them.
 //!
 //! Handlers are synchronous and run on tokio's blocking pool (see
 //! [`crate::gohttp`]), so they call the store and other blocking code
 //! directly.
 
+pub mod egress_nats;
 pub mod pending;
+pub mod ranges;
+pub mod rules;
+pub mod sites;
+pub mod stats;
+pub mod support;
+pub mod workers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -340,7 +350,7 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
     });
 
     auth_route(&mut mux, "/api/host-network", &d, |w, r, d| p::handle_host_network(w, r, d.db.as_ref()));
-    auth_route(&mut mux, "/api/interfaces", &d, |w, r, d| p::handle_interfaces(w, r, d.db.as_ref()));
+    auth_route(&mut mux, "/api/interfaces", &d, |w, r, d| workers::handle_interfaces(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/managed-networks", &d, |w, r, d| match r.method.as_str() {
         "GET" => p::handle_list_managed_networks(w, r, d.db.as_ref(), d.pm.as_ref()),
         "POST" => p::handle_add_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
@@ -499,49 +509,49 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
             method_not_allowed(w);
             return;
         }
-        p::handle_validate_rules(w, r, d.db.as_ref())
+        rules::handle_validate_rules(w, r, d.db.as_ref())
     });
     auth_route(&mut mux, "/api/rules/batch", &d, |w, r, d| {
         if r.method != "POST" {
             method_not_allowed(w);
             return;
         }
-        p::handle_batch_rules(w, r, d.db.as_ref(), d.pm.as_ref())
+        rules::handle_batch_rules(w, r, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/rules", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_rules(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => rules::handle_list_rules(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => rules::handle_add_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => rules::handle_update_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => rules::handle_delete_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/sites", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_sites(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_site(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_site(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => sites::handle_list_sites(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => sites::handle_add_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => sites::handle_update_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => sites::handle_delete_site(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/ranges", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_ranges(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_range(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_range(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_range(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => ranges::handle_list_ranges(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => ranges::handle_add_range(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => ranges::handle_update_range(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => ranges::handle_delete_range(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/egress-nats", &d, |w, r, d| match r.method.as_str() {
-        "GET" => p::handle_list_egress_nats(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => p::handle_add_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => p::handle_update_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => p::handle_delete_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "GET" => egress_nats::handle_list_egress_nats(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "POST" => egress_nats::handle_add_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "PUT" => egress_nats::handle_update_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
+        "DELETE" => egress_nats::handle_delete_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
-    auth_route(&mut mux, "/api/rules/toggle", &d, |w, r, d| p::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/sites/toggle", &d, |w, r, d| p::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/rules/enabled", &d, |w, r, d| p::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/sites/enabled", &d, |w, r, d| p::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/ranges/toggle", &d, |w, r, d| p::handle_toggle_range(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/egress-nats/toggle", &d, |w, r, d| p::handle_toggle_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/rules/toggle", &d, |w, r, d| rules::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/sites/toggle", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/rules/enabled", &d, |w, r, d| rules::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/sites/enabled", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/ranges/toggle", &d, |w, r, d| ranges::handle_toggle_range(w, r, d.db.as_ref(), d.pm.as_ref()));
+    auth_route(&mut mux, "/api/egress-nats/toggle", &d, |w, r, d| egress_nats::handle_toggle_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()));
     let get_only = |mux: &mut ServeMux, pattern: &str, d: &ApiDeps, f: fn(&mut ResponseWriter, &mut Request, &ApiDeps)| {
         let deps = d.clone();
         mux.handle(
@@ -558,20 +568,20 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
             ),
         );
     };
-    get_only(&mut mux, "/api/workers", &d, |w, r, d| p::handle_list_workers(w, r, d.db.as_ref(), d.pm.as_ref()));
-    get_only(&mut mux, "/api/kernel/runtime", &d, |w, r, d| p::handle_kernel_runtime(w, r, d.pm.as_ref()));
+    get_only(&mut mux, "/api/workers", &d, |w, r, d| workers::handle_list_workers(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/kernel/runtime", &d, |w, r, d| workers::handle_kernel_runtime(w, r, d.pm.as_ref()));
     auth_route(&mut mux, "/api/kernel/runtime/dismiss-note", &d, |w, r, d| {
         if r.method != "POST" {
             method_not_allowed(w);
             return;
         }
-        p::handle_dismiss_kernel_runtime_note(w, r, d.pm.as_ref())
+        workers::handle_dismiss_kernel_runtime_note(w, r, d.pm.as_ref())
     });
-    get_only(&mut mux, "/api/rules/stats", &d, |w, r, d| p::handle_list_rule_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
-    get_only(&mut mux, "/api/ranges/stats", &d, |w, r, d| p::handle_list_range_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
-    get_only(&mut mux, "/api/egress-nats/stats", &d, |w, r, d| p::handle_list_egress_nat_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
-    get_only(&mut mux, "/api/sites/stats", &d, |w, r, d| p::handle_list_site_stats(w, r, d.pm.as_ref()));
-    get_only(&mut mux, "/api/stats/current-conns", &d, |w, r, d| p::handle_list_current_conns(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/rules/stats", &d, |w, r, d| stats::handle_list_rule_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/ranges/stats", &d, |w, r, d| stats::handle_list_range_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/egress-nats/stats", &d, |w, r, d| stats::handle_list_egress_nat_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/sites/stats", &d, |w, r, d| stats::handle_list_site_stats(w, r, d.pm.as_ref()));
+    get_only(&mut mux, "/api/stats/current-conns", &d, |w, r, d| stats::handle_list_current_conns(w, r, d.db.as_ref(), d.pm.as_ref()));
     let mux: BoxHandler = Arc::new(mux);
     security_headers_middleware(auth.middleware(plugin_installation_policy_middleware(&cfg, mux)))
 }
@@ -812,3 +822,6 @@ mod tests;
 
 #[cfg(test)]
 mod fixture_tests;
+
+#[cfg(test)]
+mod core_tests;

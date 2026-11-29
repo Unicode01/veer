@@ -854,12 +854,8 @@ pub fn managed_network_hash(network_id: i64, key: &str) -> u64 {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use std::collections::BTreeMap;
-
     use crate::config::go_trim_space;
-    use crate::egress_nat::{normalize_egress_nat_scope, protocol_mask_from_string};
-    use crate::host_network::InterfaceInfo;
-    use crate::model::{EgressNAT, ManagedNetwork};
+    use crate::model::ManagedNetwork;
     use veer_gocompat::strings::to_lower;
 
     /// RIIR-NEEDS(3d-3): api_managed_networks.go
@@ -919,53 +915,11 @@ pub mod pending {
         }
     }
 
-    /// RIIR-NEEDS(3d-2): api.go `ruleProtocolsOverlap` (faithful).
-    pub fn rule_protocols_overlap(a: &str, b: &str) -> bool {
-        protocol_mask_from_string(a) & protocol_mask_from_string(b) != 0
-    }
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `egressNATScopeDescriptor`
-    /// (faithful).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct EgressNATScopeDescriptor {
-        pub parent: String,
-        pub target: String,
-        pub wildcard: bool,
-    }
-
-    /// RIIR-NEEDS(3d-2): `describeEgressNATScope` (faithful).
-    pub fn describe_egress_nat_scope(item: &EgressNAT, iface_by_name: &BTreeMap<String, InterfaceInfo>) -> EgressNATScopeDescriptor {
-        let item = normalize_egress_nat_scope(item.clone(), iface_by_name);
-        let parent = go_trim_space(&item.parent_interface).to_string();
-        let child = go_trim_space(&item.child_interface).to_string();
-        if !child.is_empty() {
-            return EgressNATScopeDescriptor { parent, target: child, wildcard: false };
-        }
-        EgressNATScopeDescriptor { parent, target: String::new(), wildcard: true }
-    }
-
-    /// RIIR-NEEDS(3d-2): `egressNATScopesOverlap` (faithful).
-    pub fn egress_nat_scopes_overlap(a: &EgressNAT, b: &EgressNAT, iface_by_name: &BTreeMap<String, InterfaceInfo>) -> bool {
-        let (scope_a, scope_b) = (describe_egress_nat_scope(a, iface_by_name), describe_egress_nat_scope(b, iface_by_name));
-        if scope_a.parent.is_empty() || scope_b.parent.is_empty() {
-            return false;
-        }
-        if scope_a.wildcard || scope_b.wildcard {
-            return scope_a.parent == scope_b.parent;
-        }
-        !scope_a.target.is_empty() && scope_a.target == scope_b.target
-    }
-
-    /// RIIR-NEEDS(3d-2): `egressNATScopesConflict` (faithful): a child
-    /// scope overrides its parent's default for the selected protocols;
-    /// equal scopes stay ambiguous.
-    pub fn egress_nat_scopes_conflict(a: &EgressNAT, b: &EgressNAT, iface_by_name: &BTreeMap<String, InterfaceInfo>) -> bool {
-        if !egress_nat_scopes_overlap(a, b, iface_by_name) {
-            return false;
-        }
-        let (scope_a, scope_b) = (describe_egress_nat_scope(a, iface_by_name), describe_egress_nat_scope(b, iface_by_name));
-        scope_a.wildcard == scope_b.wildcard || scope_a.parent != scope_b.parent
-    }
+    /// api.go `ruleProtocolsOverlap` and api_validation.go's egress NAT
+    /// scope helpers (api_validation.rs).
+    pub use crate::api_validation::{
+        describe_egress_nat_scope, egress_nat_scopes_conflict, egress_nat_scopes_overlap, rule_protocols_overlap, EgressNATScopeDescriptor,
+    };
 }
 
 #[cfg(test)]

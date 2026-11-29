@@ -213,6 +213,25 @@ fn root_kfuncs_build_load_and_probe() {
         return;
     }
     assert!(std::fs::metadata("/sys/module/veer_kfuncs").is_err(), "a veer_kfuncs module is already loaded");
+    // The build installs next to the test binary; a module this test put
+    // there is removed again (later tests of the same directory, such as
+    // the API corpus's kernel runtime view, read whether one is installed).
+    struct RemoveInstalled(Option<std::path::PathBuf>);
+    impl Drop for RemoveInstalled {
+        fn drop(&mut self) {
+            if let Some(module) = self.0.take() {
+                let _ = std::fs::remove_file(&module);
+                if let Some(release_dir) = module.parent() {
+                    let _ = std::fs::remove_dir(release_dir);
+                    if let Some(kernel_dir) = release_dir.parent() {
+                        let _ = std::fs::remove_dir(kernel_dir);
+                    }
+                }
+            }
+        }
+    }
+    let (_, before) = crate::kernel_module_install::current_kernel_helper_install().unwrap();
+    let _remove = RemoveInstalled((!before.module_installed).then(|| before.module_path.clone().into()));
     let cli = |items: &[&str]| -> String {
         let args: Vec<String> = items.iter().map(|s| s.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());

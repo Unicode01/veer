@@ -369,9 +369,11 @@ fn route_table_auth_method_and_stub_order() {
     assert_eq!(rec.result_header().get("Content-Type"), "text/plain; charset=utf-8");
     assert_eq!(rec.result_header().get("Cache-Control"), "no-store");
     assert_eq!(call("PATCH", "/api/rules", &[bearer]).code(), 405);
-    // A stub answers once the chain let the request through.
+    // The handler answers once the chain let the request through.
     let rec = call("GET", "/api/rules", &[bearer]);
-    assert_eq!((rec.code(), rec.result_header().get("X-Veer-Riir-Pending")), (501, "handleListRules"));
+    assert_eq!((rec.code(), rec.body_string().as_str()), (200, "[]
+"));
+    assert_eq!(rec.result_header().get("Content-Type"), "application/json");
     // Plugin admin before the method; the install gate before both.
     let rec = call("POST", "/api/plugin-packages/stage", &[bearer]);
     assert_eq!(rec.code(), 403, "{}", rec.body_string());

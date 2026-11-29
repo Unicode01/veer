@@ -468,9 +468,8 @@ fn web_session_rejects_forged_cookies() {
     }
 }
 
-// TestWebSessionCSRFProtection. Go posts to /api/rules/validate (a 3d-2
-// route); the checks only look at the chain's 401/403 answers, so the
-// route's stub (501) passes where the Go handler answered.
+// TestWebSessionCSRFProtection: posts to /api/rules/validate; the accepted
+// requests reach its handler (an empty batch: 200 with the issue).
 #[test]
 fn web_session_csrf_protection() {
     let mut f = WebAuthFixture::new(|_| {});
@@ -508,6 +507,7 @@ fn web_session_csrf_protection() {
     for (name, opts) in ok_cases {
         let rec = post(&f, opts);
         assert!(rec.code() != 403 && rec.code() != 401, "{name}: {} {}", rec.code(), rec.body_string());
+        assert!(rec.code() == 200 && rec.body_string().contains("at least one batch operation is required"), "{name}: {}", rec.body_string());
     }
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&login.cookie)]).code(), 200);
     let token = f.cfg.web_token.clone();

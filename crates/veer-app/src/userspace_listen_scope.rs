@@ -329,24 +329,9 @@ pub fn lookup_userspace_secondary_uplink(_routes: &mut UserspaceUplinkRoutes, _i
 
 /// Functions of other groups' files this module uses.
 pub mod pending {
-    use crate::ip_family::{ip_literal_family, ip_literal_is_wildcard};
-
-    pub use crate::panel_relay::pending::rule_protocol_mask;
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `portRangesOverlap` (faithful).
-    pub fn port_ranges_overlap(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> bool {
-        a_start <= b_end && b_start <= a_end
-    }
-
-    /// RIIR-NEEDS(3d-2): api.go `ruleIPsOverlap` (faithful).
-    pub fn rule_ips_overlap(a: &str, b: &str) -> bool {
-        let a_family = ip_literal_family(a);
-        let b_family = ip_literal_family(b);
-        if a_family.is_empty() || b_family.is_empty() || a_family != b_family {
-            return false;
-        }
-        ip_literal_is_wildcard(a) || ip_literal_is_wildcard(b) || a == b
-    }
+    /// api.go `ruleProtocolMask` and `ruleIPsOverlap`, api_validation.go
+    /// `portRangesOverlap` (api_validation.rs).
+    pub use crate::api_validation::{port_ranges_overlap, rule_ips_overlap, rule_protocol_mask};
 }
 
 #[cfg(test)]

@@ -1,21 +1,45 @@
-//! The differential corpus of group 3d-2a: tests/fixtures/api/cases.json
-//! run against the Rust server on loopback, compared with Go's answers
-//! (results.jsonl from tests/gocompat/api_server_fixture_test.go.txt).
+//! The differential corpus of groups 3d-2a and 3d-2:
+//! tests/fixtures/api/cases.json run against the Rust server on loopback,
+//! compared with Go's answers (results.jsonl from
+//! tests/gocompat/api_server_fixture_test.go.txt).
 //!
 //! Normalized on both sides (and only there): the Date header, the random
 //! session id and signature inside session cookies (the ticket's JSON is
-//! compared), CSRF tokens in bodies (derived from the session id),
-//! multipart boundaries, the server's loopback address, the 8-character
-//! session ids in log lines, and bodies over 4 KiB (compared by SHA-256).
+//! compared), CSRF tokens in bodies (derived from the session id), the
+//! reconcile timestamps (`last_attempt_at`, `last_applied_at`),
+//! multipart boundaries, the server's loopback address, the test binary's
+//! directory (`{{exe_dir}}/`, under which the kernel runtime view shows the
+//! module path), the 8-character session ids in log lines, and bodies over
+//! 4 KiB (compared by SHA-256).
+//!
+//! Host data: Go ran the corpus in a network namespace with a fixed set of
+//! links (tests/gocompat/api_core_netns.sh) and recorded what its handlers
+//! saw in the first line of results.jsonl (`<host>`); this test injects
+//! that inventory and those addresses (the API's host data hook and the
+//! egress NAT inventory hook), so it compares on any OS. With
+//! `RIIR_API_REAL_HOST=1` it reads the real host instead (run it inside the
+//! same namespace script on Linux).
+//!
+//! The "core" profile's process manager is shutting down (Go's too): the
+//! synchronous reconcile after a write returns at once as superseded, so
+//! writes start no worker; the `runtime_state` action fills the manager
+//! with the same workers, stats and plans on both sides.
 //!
 //! Compare modes: "" everything; "status" and "status_body" for requests
 //! the HTTP parser decides (hyper's own replies differ in headers, see the
-//! deviations); "handler" for routes whose handler is a 3d-2/3d-3 stub: a
-//! stub answer is skipped (Go's answer must then not be one the chain
-//! decides), any other answer is compared in full; "pprof": Go serves a
-//! profile, Rust 501.
+//! deviations); "handler" for routes whose handler is a 3d-3 stub: a stub
+//! answer is skipped (Go's answer must then not be one the chain decides),
+//! any other answer is compared in full; "host": everything when the test
+//! reads the real host (`RIIR_API_REAL_HOST=1` in the namespace script),
+//! the status otherwise (the kernel runtime view reads the kernel's
+//! capabilities and every link's XDP support, which the injected data does
+//! not cover); "pprof": Go serves a profile, Rust 501.
 //!
-//! `RIIR_API_RUST_RESULTS=<file>` also writes the Rust lines there.
+//! `RIIR_API_RUST_RESULTS=<file>` also writes the Rust lines there;
+//! `RIIR_API_GO_RESULTS=<file>` compares with that Go output instead of the
+//! embedded results.jsonl (a `veer_kfuncs` build against a Go binary built
+//! with `-tags veer_kfuncs`: the kernel runtime view says whether the
+//! helper module support is compiled in).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -78,7 +102,7 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     let files = standard_test_accounts(&dir);
     let cfg = Arc::new(profile_config(name));
     let db = open_test_db();
-    let pm = Arc::new(ProcessManager::bare());
+    let pm = Arc::new(profile_pm(name));
     let now = Arc::new(Mutex::new(test_accounts_now()));
     let logs = Arc::new(Mutex::new(Vec::new()));
     let (clock, sink) = (Arc::clone(&now), Arc::clone(&logs));
@@ -291,6 +315,12 @@ fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<Strin
     let Some(resp) = resp else {
         return serde_json::json!({"name": name, "status": 0, "reason": "", "proto": "", "headers": [], "body": "", "framing": "", "logs": logs, "error": "no response"});
     };
+    // A masked reconcile time leaves the body's length to the clock, a
+    // masked binary directory to where the binary runs.
+    let timed = { let body = String::from_utf8_lossy(&resp.body); mask_reconcile_time(&body) != body };
+    let exe_dir = exe_dir_json();
+    let has_exe_dir = !exe_dir.is_empty() && String::from_utf8_lossy(&resp.body).contains(&exe_dir);
+    let mask_exe_dir = |text: &str| if has_exe_dir { text.replace(&exe_dir, "{{exe_dir}}/") } else { text.to_string() };
     let mut headers: Vec<(String, String)> = resp
         .headers
         .iter()
@@ -298,6 +328,7 @@ fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<Strin
             let k = canonical(k);
             let v = v.replace(&addr, "{{addr}}");
             let v = match k.as_str() {
+                "Content-Length" if timed || has_exe_dir => "<length>".to_string(),
                 "Date" => "<date>".to_string(),
                 "Set-Cookie" => normalize_cookie(&v),
                 _ => v,
@@ -308,8 +339,15 @@ fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<Strin
     headers.sort_by(|a, b| a.0.cmp(&b.0));
     let body_text = String::from_utf8(resp.body.clone()).ok().filter(|t| resp.body.len() <= 4096 && !t.contains('\u{FFFD}'));
     let body = match body_text {
-        Some(t) => mask_hex60(&mask_csrf(&t.replace(&addr, "{{addr}}"))),
-        None => format!("sha256:{}:{}", hex(&sha2::Sha256::digest(&resp.body)), resp.body.len()),
+        Some(t) => mask_hex60(&mask_reconcile_time(&mask_csrf(&mask_exe_dir(&t).replace(&addr, "{{addr}}")))),
+        None => {
+            let hashed = match std::str::from_utf8(&resp.body) {
+                Ok(text) if timed => mask_reconcile_time(&mask_exe_dir(text)).into_bytes(),
+                Ok(text) if has_exe_dir => mask_exe_dir(text).into_bytes(),
+                _ => resp.body.clone(),
+            };
+            format!("sha256:{}:{}", hex(&sha2::Sha256::digest(&hashed)), hashed.len())
+        }
     };
     logs.retain(|_| true);
     serde_json::json!({
@@ -330,6 +368,7 @@ fn hex(b: &[u8]) -> String {
 
 fn action(p: &Profile, what: &str) {
     match what {
+        "runtime_state" => runtime_state(p),
         "set_ready" => p.pm.set_ready(true),
         "set_unready" => p.pm.set_ready(false),
         "begin_reconcile" => {
@@ -387,19 +426,22 @@ fn header_value(v: &Value, name: &str) -> String {
 
 #[test]
 fn api_fixture_corpus_matches_go() {
-    if RESULTS.trim().is_empty() {
+    let go_results = std::env::var("RIIR_API_GO_RESULTS").ok().map(|path| std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")));
+    let results = go_results.as_deref().unwrap_or(RESULTS);
+    if results.trim().is_empty() {
         eprintln!("tests/fixtures/api/results.jsonl is empty: generate it with the Go harness");
         return;
     }
     let _guard = crate::api_listener::tests::LOCAL_OVERRIDE_LOCK.lock();
     let cases: Vec<Value> = serde_json::from_str(CASES).unwrap();
-    let want: BTreeMap<String, Value> = RESULTS
+    let want: BTreeMap<String, Value> = results
         .lines()
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();
             (s(&v, "name"), v)
         })
         .collect();
+    let _host = want.get("<host>").filter(|_| std::env::var("RIIR_API_REAL_HOST").is_err()).map(HostData::install);
     let std_lines = Arc::new(Mutex::new(Vec::<String>::new()));
     struct Capture(Arc<Mutex<Vec<String>>>);
     impl std::io::Write for Capture {
@@ -489,6 +531,7 @@ fn api_fixture_corpus_matches_go() {
                 continue;
             }
             "status" => got["status"] == want["status"],
+            "host" if std::env::var("RIIR_API_REAL_HOST").is_err() => got["status"] == want["status"],
             "status_body" => got["status"] == want["status"] && got["body"] == want["body"],
             _ => got == *want,
         };
@@ -506,6 +549,263 @@ fn api_fixture_corpus_matches_go() {
     }
     eprintln!("api corpus: {compared} compared, {skipped} at stubs or pprof, {} failures", failures.len());
     assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
+}
+
+// ---- group 3d-2: the core routes ----
+
+/// The "core" profile manager's binary hash (Go `riirAPICoreBinaryHash`).
+const CORE_BINARY_HASH: &str = "corpus-binary-hash";
+
+/// Go `riirAPIProfilePM`: the "core" profile's manager is shutting down,
+/// so the reconcile after a write returns at once (superseded).
+fn profile_pm(profile: &str) -> ProcessManager {
+    if profile != "core" {
+        return ProcessManager::bare();
+    }
+    let pm = ProcessManager { binary_hash: CORE_BINARY_HASH.into(), ..ProcessManager::bare() };
+    pm.state.lock().shutting_down = true;
+    pm
+}
+
+/// Go `riirAPIRuntimeState`: workers, stats and plans derived from the
+/// stored rules, ranges, sites and egress NATs.
+fn runtime_state(p: &Profile) {
+    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+    use crate::kernel_runtime::KERNEL_ENGINE_TC;
+    use crate::model::{EgressNATStatsReport, RangeStatsReport, RuleStatsReport, SiteStatsReport};
+    use crate::procmgr::{WorkerInfo, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED};
+    let db = &p._db.db;
+    let rules = crate::db::db_get_rules(db).unwrap();
+    let ranges = crate::db::db_get_ranges(db).unwrap();
+    let sites = crate::db::db_get_sites(db).unwrap();
+    let nats = crate::db::db_get_egress_nats(db).unwrap();
+    let mut st = p.pm.state.lock();
+    st.kernel.kernel_rules.clear();
+    st.kernel.kernel_rule_engines.clear();
+    st.kernel_stats.kernel_rule_stats.clear();
+    st.plans.rule_plans.clear();
+    let mut worker_rules = Vec::new();
+    for rule in rules {
+        if rule.enabled && st.kernel.kernel_rules.is_empty() {
+            st.kernel.kernel_rules.insert(rule.id, true);
+            st.kernel.kernel_rule_engines.insert(rule.id, KERNEL_ENGINE_TC.into());
+            st.plans.rule_plans.insert(rule.id, RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_KERNEL.into(), ..Default::default() });
+            st.kernel_stats.kernel_rule_stats.insert(
+                rule.id,
+                RuleStatsReport { rule_id: rule.id, active_conns: 4, total_conns: 9, bytes_in: 77, nat_table_size: 2, icmp_nat_size: 1, ..Default::default() },
+            );
+            continue;
+        }
+        worker_rules.push(rule);
+    }
+    let mut rw = WorkerInfo {
+        kind: WORKER_KIND_RULE.into(),
+        worker_index: 0,
+        running: true,
+        binary_hash: CORE_BINARY_HASH.into(),
+        rules: worker_rules.clone(),
+        ..Default::default()
+    };
+    for (i, rule) in worker_rules.iter().enumerate() {
+        let id = rule.id;
+        rw.rule_stats.insert(
+            id,
+            RuleStatsReport {
+                rule_id: id,
+                active_conns: id % 3,
+                total_conns: 10 * id,
+                rejected_conns: id % 2,
+                bytes_in: 1000 - 7 * id,
+                bytes_out: 50 * id,
+                speed_in: id * id,
+                speed_out: 3,
+                nat_table_size: id % 4,
+                icmp_nat_size: id % 2,
+            },
+        );
+        if i == 0 {
+            st.plans.rule_plans.insert(
+                id,
+                RuleDataplanePlan {
+                    kernel_eligible: true,
+                    effective_engine: RULE_ENGINE_USERSPACE.into(),
+                    fallback_reason: "tc: verifier rejected program".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        if i == 1 {
+            rw.failed_rules.insert(id, true);
+            rw.rule_errors.insert(id, "bind: address already in use".into());
+            rw.last_error = "1 rule binding failed".into();
+        }
+    }
+    st.workers.rule_workers = BTreeMap::from([(0, rw)]);
+    let mut gw = WorkerInfo {
+        kind: WORKER_KIND_RANGE.into(),
+        worker_index: 1,
+        errored: true,
+        binary_hash: "old-binary-hash".into(),
+        ranges: ranges.clone(),
+        last_error: "range worker exited".into(),
+        ..Default::default()
+    };
+    for (i, pr) in ranges.iter().enumerate() {
+        let id = pr.id;
+        gw.range_stats.insert(id, RangeStatsReport { range_id: id, active_conns: id, total_conns: 2 * id, bytes_in: 5 * id, nat_table_size: id % 3, ..Default::default() });
+        if i == 0 {
+            gw.failed_ranges.insert(id, true);
+            gw.range_errors.insert(id, "port bindings failed".into());
+        }
+    }
+    st.workers.range_workers = BTreeMap::from([(1, gw)]);
+    let mut proxy = WorkerInfo {
+        kind: WORKER_KIND_SHARED.into(),
+        running: true,
+        binary_hash: CORE_BINARY_HASH.into(),
+        last_error: "listener unavailable".into(),
+        ..Default::default()
+    };
+    for (i, site) in sites.iter().enumerate().rev() {
+        proxy.site_stats_map.push(SiteStatsReport {
+            site_id: site.id,
+            domain: site.domain.clone(),
+            active_conns: site.id,
+            total_conns: 3 * site.id,
+            bytes_in: 11 * site.id,
+            ..Default::default()
+        });
+        if i == 0 {
+            proxy.failed_sites.insert(site.id, true);
+        }
+    }
+    st.workers.shared_proxy = Some(proxy);
+    st.workers.draining_workers.clear();
+    if worker_rules.len() >= 2 {
+        let first = worker_rules[0].id;
+        st.workers.draining_workers.push(WorkerInfo {
+            kind: WORKER_KIND_RULE.into(),
+            worker_index: 7,
+            draining: true,
+            binary_hash: "old-binary-hash".into(),
+            rules: worker_rules[..2].to_vec(),
+            active_rule_ids: vec![first],
+            rule_stats: BTreeMap::from([(first, RuleStatsReport { rule_id: first, active_conns: 1, total_conns: 1, bytes_in: 1, ..Default::default() })]),
+            ..Default::default()
+        });
+    }
+    st.kernel.kernel_egress_nats.clear();
+    st.kernel.kernel_egress_nat_engines.clear();
+    st.kernel_stats.kernel_egress_nat_stats.clear();
+    st.plans.egress_nat_plans.clear();
+    let mut enabled_nats = 0;
+    for item in nats.iter().filter(|item| item.enabled) {
+        let id = item.id;
+        st.kernel.kernel_egress_nats.insert(id, true);
+        st.kernel_stats.kernel_egress_nat_stats.insert(
+            id,
+            EgressNATStatsReport {
+                egress_natid: id,
+                active_conns: id,
+                total_conns: 4 * id,
+                bytes_in: 9 * id,
+                bytes_out: id,
+                nat_table_size: id + 1,
+                icmp_nat_size: id % 2,
+                ..Default::default()
+            },
+        );
+        match enabled_nats {
+            0 => {
+                st.plans.egress_nat_plans.insert(id, RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_KERNEL.into(), ..Default::default() });
+                st.kernel.kernel_egress_nat_engines.insert(id, KERNEL_ENGINE_TC.into());
+            }
+            1 => {
+                st.plans.egress_nat_plans.insert(
+                    id,
+                    RuleDataplanePlan {
+                        kernel_eligible: false,
+                        effective_engine: RULE_ENGINE_USERSPACE.into(),
+                        kernel_reason: "tc map ABI mismatch".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            _ => {}
+        }
+        enabled_nats += 1;
+    }
+}
+
+/// Go `riirAPIExeDir`: the test binary's directory with a slash, as JSON
+/// shows it (the kernel runtime view's module path is under it).
+fn exe_dir_json() -> String {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_string_lossy().into_owned())) else { return String::new() };
+    let quoted = serde_json::to_string(&format!("{dir}/")).unwrap_or_default();
+    quoted.trim_matches('"').to_string()
+}
+
+/// Go `riirAPIReconcileTime`: `"last_attempt_at":"..."` and
+/// `"last_applied_at":"..."` become `"<time>"`.
+fn mask_reconcile_time(body: &str) -> String {
+    let mut out = body.to_string();
+    for key in ["\"last_attempt_at\":\"", "\"last_applied_at\":\""] {
+        let mut masked = String::new();
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(key) {
+            let start = i + key.len();
+            let Some(end) = rest[start..].find('"') else { break };
+            masked.push_str(&rest[..start]);
+            masked.push_str("<time>");
+            rest = &rest[start + end..];
+        }
+        masked.push_str(rest);
+        out = masked;
+    }
+    out
+}
+
+/// The host data of Go's run (results.jsonl's `<host>` line), installed as
+/// the API's host data and the egress NAT inventory until dropped.
+struct HostData {
+    _egress_guard: crate::gosync::MutexGuard<'static, ()>,
+}
+
+impl HostData {
+    fn install(record: &Value) -> HostData {
+        let egress_guard = crate::egress_nat::egress_nat_test_hook_guard();
+        let mut infos = Vec::new();
+        for item in record["interfaces"].as_array().cloned().unwrap_or_default() {
+            let list = |key: &str| -> veer_gocompat::json::GoSlice<String> {
+                match item[key].as_array() {
+                    Some(values) => values.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().into(),
+                    None => veer_gocompat::json::GoSlice::nil(),
+                }
+            };
+            infos.push(crate::host_network::InterfaceInfo {
+                name: s(&item, "name"),
+                addrs: list("addrs"),
+                parent: s(&item, "parent"),
+                kind: s(&item, "kind"),
+                i_pv4_networks: list("ipv4_networks"),
+            });
+        }
+        let mut host_addrs = crate::dataplane::HostInterfaceAddrs::new();
+        for (name, ips) in record["host_addrs"].as_object().cloned().unwrap_or_default() {
+            host_addrs.insert(name, ips.as_array().into_iter().flatten().map(|ip| ip.as_str().unwrap_or("").to_string()).collect());
+        }
+        let egress_infos = infos.clone();
+        crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(move || Ok(egress_infos.clone()))));
+        crate::api_validation::set_host_validation_data_for_tests(Some(crate::api_validation::HostValidationDataOverride { interface_infos: infos, host_addrs }));
+        HostData { _egress_guard: egress_guard }
+    }
+}
+
+impl Drop for HostData {
+    fn drop(&mut self) {
+        crate::api_validation::set_host_validation_data_for_tests(None);
+        crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(None);
+    }
 }
 
 // ---- across implementations (tests/gocompat/api_interop.sh) ----

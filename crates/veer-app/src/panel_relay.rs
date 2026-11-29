@@ -92,11 +92,8 @@ impl ProcessManager {
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    /// RIIR-NEEDS(3d-2): api.go `ruleProtocolMask` (faithful): egress_nat.go
-    /// `protocolMaskFromString`.
-    pub fn rule_protocol_mask(protocol: &str) -> i64 {
-        crate::egress_nat::protocol_mask_from_string(protocol)
-    }
+    /// api.go `ruleProtocolMask` (api_validation.rs).
+    pub use crate::api_validation::rule_protocol_mask;
 }
 
 #[cfg(test)]

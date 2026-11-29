@@ -22,7 +22,7 @@ pub fn requested_resource_enabled(r: &Request) -> Result<Option<bool>> {
 mod tests {
     //! The query rules of api_enabled_test.go's
     //! TestExplicitResourceEnabledRejectsAmbiguousInput; both tests of that
-    //! file run handleToggleRule/handleToggleSite and move with them (3d-2).
+    //! file run handleToggleRule/handleToggleSite and are in api/core_tests.rs.
 
     use super::*;
 

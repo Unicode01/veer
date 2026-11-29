@@ -13,7 +13,7 @@ use crate::dataplane::HostInterfaceAddrs;
 use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginResource, PortRange, Rule, Site};
 use crate::plugin_runtime::PLUGIN_STATUS_ACTIVE;
 
-use pending::{
+use crate::api_validation::{
     detect_projected_conflicts, load_host_validation_data, normalize_and_validate_rule, project_existing_range_states, project_existing_rule_states,
     project_existing_site_states, summarize_rule_issues, ProjectedRuleState,
 };
@@ -224,88 +224,4 @@ pub fn plugin_resource_affects_core_forward_rules(resource: &PluginResource) -> 
 /// Go `maxRuleID`.
 pub fn max_rule_id(rules: &[Rule]) -> i64 {
     rules.iter().map(|rule| rule.id).fold(0, i64::max)
-}
-
-/// Items of other groups' files this module uses: the API's rule
-/// validation (api.go, api_validation.go), group 3d-2's.
-pub mod pending {
-    use std::collections::BTreeSet;
-
-    use anyhow::Result;
-
-    use crate::dataplane::HostInterfaceAddrs;
-    use crate::model::{PortRange, Rule, Site};
-
-    /// Go `ruleValidationIssue` (RIIR-NEEDS(3d-2)).
-    #[derive(Debug, Clone, Default)]
-    pub struct RuleValidationIssue {
-        pub scope: String,
-        pub index: i64,
-        pub field: String,
-        pub message: String,
-    }
-
-    /// Go `projectedRuleState` (RIIR-NEEDS(3d-2)).
-    #[derive(Debug, Clone, Default)]
-    pub struct ProjectedRuleState {
-        pub rule: Rule,
-        pub content_scope: String,
-        pub content_index: i64,
-        pub enable_scope: String,
-        pub enable_index: i64,
-    }
-
-    /// Go `projectedSiteState` (RIIR-NEEDS(3d-2)).
-    #[derive(Debug, Clone, Default)]
-    pub struct ProjectedSiteState {}
-
-    /// Go `projectedRangeState` (RIIR-NEEDS(3d-2)).
-    #[derive(Debug, Clone, Default)]
-    pub struct ProjectedRangeState {}
-
-    /// RIIR-NEEDS(3d-2): api.go `loadHostValidationData`.
-    pub fn load_host_validation_data() -> Result<(BTreeSet<String>, HostInterfaceAddrs)> {
-        todo!("RIIR-NEEDS(3d-2): load_host_validation_data")
-    }
-
-    /// RIIR-NEEDS(3d-2): api.go `normalizeAndValidateRule`.
-    pub fn normalize_and_validate_rule(
-        _rule: Rule,
-        _scope: &str,
-        _index: i64,
-        _require_id: bool,
-        _known_ifaces: &BTreeSet<String>,
-        _host_addrs: &HostInterfaceAddrs,
-    ) -> (Rule, Vec<RuleValidationIssue>) {
-        todo!("RIIR-NEEDS(3d-2): normalize_and_validate_rule")
-    }
-
-    /// RIIR-NEEDS(3d-2): api.go `summarizeRuleIssues`.
-    pub fn summarize_rule_issues(_issues: &[RuleValidationIssue]) -> String {
-        todo!("RIIR-NEEDS(3d-2): summarize_rule_issues")
-    }
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `projectExistingRuleStates`.
-    pub fn project_existing_rule_states(_rules: &[Rule]) -> Vec<ProjectedRuleState> {
-        todo!("RIIR-NEEDS(3d-2): project_existing_rule_states")
-    }
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `projectExistingSiteStates`.
-    pub fn project_existing_site_states(_sites: &[Site]) -> Vec<ProjectedSiteState> {
-        todo!("RIIR-NEEDS(3d-2): project_existing_site_states")
-    }
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `projectExistingRangeStates`.
-    pub fn project_existing_range_states(_ranges: &[PortRange]) -> Vec<ProjectedRangeState> {
-        todo!("RIIR-NEEDS(3d-2): project_existing_range_states")
-    }
-
-    /// RIIR-NEEDS(3d-2): api_validation.go `detectProjectedConflicts`.
-    pub fn detect_projected_conflicts(
-        _rules: &[ProjectedRuleState],
-        _sites: &[ProjectedSiteState],
-        _ranges: &[ProjectedRangeState],
-    ) -> Vec<RuleValidationIssue> {
-        todo!("RIIR-NEEDS(3d-2): detect_projected_conflicts")
-    }
 }

@@ -462,13 +462,8 @@ pub fn normalize_and_validate_ipv6_assignment(
 
 /// Items of other groups' files this module uses.
 pub mod pending {
-    use crate::model::RuleValidationIssue;
-
-    /// RIIR-NEEDS(3d-2): api.go `appendRuleIssue` (faithful), appending in
-    /// place.
-    pub fn append_rule_issue(issues: &mut Vec<RuleValidationIssue>, scope: &str, index: i64, id: i64, field: &str, message: &str) {
-        issues.push(RuleValidationIssue { scope: scope.to_string(), index, id, field: field.to_string(), message: message.to_string() });
-    }
+    /// api.go `appendRuleIssue` (api_validation.rs).
+    pub use crate::api_validation::append_rule_issue;
 }
 
 #[cfg(test)]
