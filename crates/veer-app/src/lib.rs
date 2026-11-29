@@ -7,6 +7,12 @@
 pub mod model;
 
 pub mod api;
+pub mod api_enabled;
+pub mod api_listener;
+pub mod api_plugin_install_policy;
+pub mod api_pprof;
+pub mod api_request;
+pub mod api_tls;
 pub mod config;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;
@@ -15,6 +21,7 @@ pub mod effective_network_plan;
 pub mod egress_nat;
 pub mod db;
 pub mod goerr;
+pub mod gohttp;
 pub mod gocontext;
 pub mod gosync;
 pub mod host_network;
@@ -330,6 +337,8 @@ pub mod userspace_hotrestart;
 pub mod userspace_limits;
 pub mod userspace_listen_scope;
 pub mod userspace_transparent_dial;
+pub mod web_auth;
+pub mod web_auth_api;
 pub mod worker;
 
 /// Entry point of the veer binary (Go `app.Main`); filled in by batch 3d.

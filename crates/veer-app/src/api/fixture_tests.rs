@@ -1,0 +1,752 @@
+//! The differential corpus of group 3d-2a: tests/fixtures/api/cases.json
+//! run against the Rust server on loopback, compared with Go's answers
+//! (results.jsonl from tests/gocompat/api_server_fixture_test.go.txt).
+//!
+//! Normalized on both sides (and only there): the Date header, the random
+//! session id and signature inside session cookies (the ticket's JSON is
+//! compared), CSRF tokens in bodies (derived from the session id),
+//! multipart boundaries, the server's loopback address, the 8-character
+//! session ids in log lines, and bodies over 4 KiB (compared by SHA-256).
+//!
+//! Compare modes: "" everything; "status" and "status_body" for requests
+//! the HTTP parser decides (hyper's own replies differ in headers, see the
+//! deviations); "handler" for routes whose handler is a 3d-2/3d-3 stub: a
+//! stub answer is skipped (Go's answer must then not be one the chain
+//! decides), any other answer is compared in full; "pprof": Go serves a
+//! profile, Rust 501.
+//!
+//! `RIIR_API_RUST_RESULTS=<file>` also writes the Rust lines there.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use sha2::Digest;
+use veer_gocompat::time::GoTime;
+
+use super::*;
+use crate::api_listener::serve_api_listener;
+use crate::db::test_support::{open_test_db, TempDir, TestDb};
+use crate::gohttp::testclient::{self, RawResponse};
+use crate::model::WebSessionTicket;
+use crate::system_accounts::tests::{standard_test_accounts, test_accounts_now};
+use crate::web_auth::{raw_url_decode, WebAuthOptions, WEB_SESSION_COOKIE_NAME};
+
+const CASES: &str = include_str!("../../tests/fixtures/api/cases.json");
+const RESULTS: &str = include_str!("../../tests/fixtures/api/results.jsonl");
+
+const TOKEN: &str = "corpus-web-token-0123456789";
+const ADMIN: &str = "corpus-admin-token-0123456789";
+
+fn profile_config(name: &str) -> Config {
+    let mut cfg = Config {
+        web_token: TOKEN.into(),
+        web_auth_realms_setting: vec!["system".to_string(), "token".to_string()].into_iter().collect(),
+        plugin_admin_token: ADMIN.into(),
+        ..Default::default()
+    };
+    match name {
+        "proxy" => cfg.web_trusted_proxies = vec!["127.0.0.1".to_string()].into_iter().collect(),
+        "gate_open" => cfg.plugins_remote_install_enabled = true,
+        "noui" => {
+            cfg.web_ui_enabled_setting = Some(Box::new(false));
+            cfg.plugin_admin_token = String::new();
+        }
+        "tokenonly" => cfg.web_auth_realms_setting = Default::default(),
+        "tls" => cfg.web_tls_setting = Some(Box::new(true)),
+        _ => {}
+    }
+    cfg
+}
+
+struct Profile {
+    addr: SocketAddr,
+    pm: Arc<ProcessManager>,
+    auth: Arc<WebAuth>,
+    now: Arc<Mutex<GoTime>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    server: crate::api_listener::ApiServer,
+    _db: TestDb,
+    _dir: TempDir,
+}
+
+fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
+    let _enter = rt.enter();
+    let dir = TempDir::new();
+    let files = standard_test_accounts(&dir);
+    let cfg = Arc::new(profile_config(name));
+    let db = open_test_db();
+    let pm = Arc::new(ProcessManager::bare());
+    let now = Arc::new(Mutex::new(test_accounts_now()));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let (clock, sink) = (Arc::clone(&now), Arc::clone(&logs));
+    let relay_pm = Arc::clone(&pm);
+    let panel_relay: crate::api_listener::PanelRelayFn = Arc::new(move || relay_pm.panel_relay_forward());
+    let auth = Arc::new(crate::web_auth::new_web_auth(
+        Arc::clone(&cfg),
+        Some(db.db.clone()),
+        Some(Arc::clone(&panel_relay)),
+        WebAuthOptions {
+            key: vec![7u8; 32],
+            accounts: files,
+            now: Some(Arc::new(move || clock.lock().clone())),
+            logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+        },
+    ));
+    let handler = build_api_handler_with_auth(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)), Arc::clone(&auth));
+    let panel = cfg.web_tls_enabled().then(|| Arc::new(crate::api_tls::setup_panel_tls(Some(&cfg), &dir.0.to_string_lossy()).unwrap()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = serve_api_listener(listener, handler, panel, Some(panel_relay), api_server_params()).unwrap();
+    Profile { addr, pm, auth, now, logs, server, _db: db, _dir: dir }
+}
+
+#[derive(Default, Clone)]
+struct Saved {
+    cookie: String,
+    csrf: String,
+}
+
+fn s(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn ticket(p: &Profile, realm: &str, iat: i64, seen: i64) -> String {
+    let now = p.now.lock().unix_sec();
+    let t = WebSessionTicket {
+        version: 1,
+        id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+        realm: realm.into(),
+        user: if realm == "system" { "root".into() } else { String::new() },
+        issued_at: now + iat,
+        seen_at: now + seen,
+        fingerprint: p.auth.token_fingerprint(),
+    };
+    p.auth.encode_ticket(&t)
+}
+
+fn expand(p: &Profile, text: &str, saved: &BTreeMap<String, Saved>) -> String {
+    let mut text = text.replace("{{addr}}", &p.addr.to_string()).replace("{{token}}", TOKEN).replace("{{admin}}", ADMIN);
+    for (name, session) in saved {
+        text = text.replace(&format!("{{{{cookie:{name}}}}}"), &session.cookie).replace(&format!("{{{{csrf:{name}}}}}"), &session.csrf);
+    }
+    while let Some(i) = text.find("{{ticket:") {
+        let j = i + text[i..].find("}}").unwrap();
+        let parts: Vec<&str> = text[i + 9..j].split(':').collect();
+        let t = ticket(p, parts[0], parts[1].parse().unwrap(), parts[2].parse().unwrap());
+        text = format!("{}{}{}", &text[..i], t, &text[j + 2..]);
+    }
+    while let Some(i) = text.find("{{repeat:") {
+        let j = i + text[i..].find("}}").unwrap();
+        let inner = &text[i + 9..j];
+        let (what, n) = inner.rsplit_once(':').unwrap();
+        let repeated = what.repeat(n.parse().unwrap());
+        text = format!("{}{}{}", &text[..i], repeated, &text[j + 2..]);
+    }
+    text
+}
+
+fn request_bytes(p: &Profile, c: &Value, saved: &BTreeMap<String, Saved>) -> Vec<u8> {
+    let raw = s(c, "raw");
+    if !raw.is_empty() {
+        return expand(p, &raw, saved).into_bytes();
+    }
+    let method = s(c, "method");
+    let mut body = expand(p, &s(c, "body"), saved);
+    body.push_str(&"a".repeat(c.get("body_repeat").and_then(Value::as_u64).unwrap_or(0) as usize));
+    body.push_str(&s(c, "body_suffix"));
+    let host = if s(c, "host").is_empty() { p.addr.to_string() } else { s(c, "host") };
+    let mut out = format!("{method} {} HTTP/1.1\r\nHost: {host}\r\n", expand(p, &s(c, "target"), saved));
+    for h in c.get("headers").and_then(Value::as_array).cloned().unwrap_or_default() {
+        out.push_str(&format!("{}: {}\r\n", h[0].as_str().unwrap(), expand(p, h[1].as_str().unwrap(), saved)));
+    }
+    if !body.is_empty() || method == "POST" || method == "PUT" {
+        if !c.get("no_content_type").and_then(Value::as_bool).unwrap_or(false) && !body.is_empty() {
+            out.push_str("Content-Type: application/json\r\n");
+        }
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.push_str(&body);
+    out.into_bytes()
+}
+
+/// Go `http.CanonicalHeaderKey`.
+fn canonical(k: &str) -> String {
+    crate::gohttp::header::canonical_mime_header_key(&k.to_ascii_lowercase())
+}
+
+fn normalize_cookie(v: &str) -> String {
+    let (value, rest) = match v.split_once(';') {
+        Some((a, b)) => (a, Some(b)),
+        None => (v, None),
+    };
+    let Some((name, ticket)) = value.split_once('=') else { return v.to_string() };
+    if name != WEB_SESSION_COOKIE_NAME || ticket.is_empty() {
+        return v.to_string();
+    }
+    let body = ticket.split('.').next().unwrap_or("");
+    let Some(payload) = raw_url_decode(body) else { return v.to_string() };
+    let mut payload_text = String::from_utf8_lossy(&payload).into_owned();
+    if let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&payload) {
+        if fields.contains_key("sid") {
+            fields.insert("sid".into(), Value::String("<sid>".into()));
+        }
+        // Go's json.Marshal of a map: keys sorted, as serde_json's map is.
+        payload_text = serde_json::to_string(&Value::Object(fields)).unwrap();
+    }
+    let mut out = format!("{name}=<ticket {payload_text}>");
+    if let Some(rest) = rest {
+        out.push(';');
+        out.push_str(rest);
+    }
+    out
+}
+
+fn mask_hex60(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let run = b[i..].iter().take_while(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)).count();
+        if run >= 60 {
+            // Go's regexp [0-9a-f]{60}: leftmost matches, one after another.
+            out.push_str(&"<boundary>".repeat(run / 60));
+            out.push_str(&s[i + run / 60 * 60..i + run]);
+            i += run;
+        } else if run > 0 {
+            out.push_str(&s[i..i + run]);
+            i += run;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn mask_csrf(body: &str) -> String {
+    let key = "\"csrf_token\":\"";
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(i) = rest.find(key) {
+        let start = i + key.len();
+        let token_len = rest[start..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_').count();
+        if token_len == 24 && rest[start + 24..].starts_with('"') {
+            out.push_str(&rest[..start]);
+            out.push_str("<csrf>");
+            rest = &rest[start + 24..];
+        } else {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The client's port in log lines (Go: `127\.0\.0\.1:[0-9]+`).
+fn mask_client_port(line: &str) -> String {
+    let key = "127.0.0.1:";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find(key) {
+        let start = i + key.len();
+        let n = rest[start..].bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(&rest[..start]);
+        if n > 0 {
+            out.push_str("<port>");
+        }
+        rest = &rest[start + n..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_session_ids(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("session=") {
+        let start = i + 8;
+        let n = rest[start..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_').count();
+        out.push_str(&rest[..start]);
+        if n >= 8 {
+            out.push_str("<sid>");
+            rest = &rest[start + 8..];
+        } else {
+            rest = &rest[start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize(p: &Profile, name: &str, resp: Option<RawResponse>, logs: Vec<String>) -> Value {
+    let addr = p.addr.to_string();
+    let mut logs: Vec<Value> =
+        logs.into_iter().map(|l| Value::String(mask_session_ids(&mask_client_port(&l.replace(&addr, "{{addr}}"))))).collect();
+    let Some(resp) = resp else {
+        return serde_json::json!({"name": name, "status": 0, "reason": "", "proto": "", "headers": [], "body": "", "framing": "", "logs": logs, "error": "no response"});
+    };
+    let mut headers: Vec<(String, String)> = resp
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            let k = canonical(k);
+            let v = v.replace(&addr, "{{addr}}");
+            let v = match k.as_str() {
+                "Date" => "<date>".to_string(),
+                "Set-Cookie" => normalize_cookie(&v),
+                _ => v,
+            };
+            (k, mask_hex60(&v))
+        })
+        .collect();
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let body_text = String::from_utf8(resp.body.clone()).ok().filter(|t| resp.body.len() <= 4096 && !t.contains('\u{FFFD}'));
+    let body = match body_text {
+        Some(t) => mask_hex60(&mask_csrf(&t.replace(&addr, "{{addr}}"))),
+        None => format!("sha256:{}:{}", hex(&sha2::Sha256::digest(&resp.body)), resp.body.len()),
+    };
+    logs.retain(|_| true);
+    serde_json::json!({
+        "name": name,
+        "status": resp.status,
+        "reason": resp.reason,
+        "proto": resp.proto,
+        "headers": headers.into_iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
+        "body": body,
+        "framing": resp.framing,
+        "logs": logs,
+    })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn action(p: &Profile, what: &str) {
+    match what {
+        "set_ready" => p.pm.set_ready(true),
+        "set_unready" => p.pm.set_ready(false),
+        "begin_reconcile" => {
+            p.pm.begin_dataplane_reconcile();
+        }
+        "prepare_reconcile" => {
+            let desired = p.pm.state.lock().reconcile.desired_generation;
+            p.pm.mark_dataplane_reconcile_prepared(desired);
+        }
+        "fail_reconcile" => {
+            let desired = p.pm.state.lock().reconcile.desired_generation;
+            p.pm.mark_dataplane_reconcile_failed(desired, Some(&anyhow!("attach failed")));
+        }
+        other => panic!("unknown action {other}"),
+    }
+}
+
+fn exchange(rt: &tokio::runtime::Runtime, p: &Profile, c: &Value, saved: &BTreeMap<String, Saved>) -> Option<RawResponse> {
+    let conn = s(c, "conn");
+    let head = s(c, "method") == "HEAD" || s(c, "raw").starts_with("HEAD ");
+    if conn == "h2" {
+        let headers: Vec<(String, String)> = c
+            .get("headers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|h| (h[0].as_str().unwrap().to_string(), expand(p, h[1].as_str().unwrap(), saved)))
+            .collect();
+        let (status, headers, body, _) = rt.block_on(testclient::h2_request(p.addr, &s(c, "method"), &expand(p, &s(c, "target"), saved), &headers)).ok()?;
+        return Some(RawResponse { proto: "HTTP/2.0".into(), status, reason: String::new(), headers, body, framing: "h2".into() });
+    }
+    let request = request_bytes(p, c, saved);
+    if conn == "tls" {
+        return testclient::raw_tls_exchange(p.addr, &request, head, &[b"http/1.1"]).ok().map(|x| x.response);
+    }
+    testclient::raw_exchange(p.addr, &request, head).ok()
+}
+
+/// Go's answers that only the chain gives.
+fn chain_decided(v: &Value) -> bool {
+    let status = v["status"].as_u64().unwrap_or(0);
+    let body = v["body"].as_str().unwrap_or("");
+    status == 401
+        || status == 429
+        || status == 403
+            && ["plugin administration API is disabled", "plugin administrator authorization is required", "remote plugin installation is disabled", "\"code\":\"csrf\"", "\"code\":\"cross_origin\""]
+                .iter()
+                .any(|m| body.contains(m))
+}
+
+fn header_value(v: &Value, name: &str) -> String {
+    v["headers"].as_array().into_iter().flatten().find(|h| h[0] == name).map(|h| h[1].as_str().unwrap_or("").to_string()).unwrap_or_default()
+}
+
+#[test]
+fn api_fixture_corpus_matches_go() {
+    if RESULTS.trim().is_empty() {
+        eprintln!("tests/fixtures/api/results.jsonl is empty: generate it with the Go harness");
+        return;
+    }
+    let _guard = crate::api_listener::tests::LOCAL_OVERRIDE_LOCK.lock();
+    let cases: Vec<Value> = serde_json::from_str(CASES).unwrap();
+    let want: BTreeMap<String, Value> = RESULTS
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            (s(&v, "name"), v)
+        })
+        .collect();
+    let std_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            for line in String::from_utf8_lossy(buf).trim_end_matches('\n').split('\n') {
+                let line = if line.len() > 20 && line.as_bytes()[4] == b'/' && line.as_bytes()[7] == b'/' { &line[20..] } else { line };
+                if line.starts_with("web server: plain HTTP") {
+                    self.0.lock().push(line.to_string());
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    veer_gocompat::log::set_output(Some(Box::new(Capture(Arc::clone(&std_lines)))));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let mut profiles: BTreeMap<String, Profile> = BTreeMap::new();
+    let mut saved: BTreeMap<String, BTreeMap<String, Saved>> = BTreeMap::new();
+    let mut got_lines = Vec::new();
+    let mut failures = Vec::new();
+    let (mut compared, mut skipped) = (0, 0);
+    for c in &cases {
+        let profile = s(c, "profile");
+        let name = s(c, "name");
+        if !profiles.contains_key(&profile) {
+            profiles.insert(profile.clone(), start_profile(&rt, &profile));
+            saved.insert(profile.clone(), BTreeMap::new());
+        }
+        let p = &profiles[&profile];
+        if let Some(adv) = c.get("advance").and_then(Value::as_i64) {
+            let next = p.now.lock().add(veer_gocompat::time::GoDuration::SECOND * adv);
+            *p.now.lock() = next;
+        }
+        if !s(c, "action").is_empty() {
+            action(p, &s(c, "action"));
+        }
+        if s(c, "method").is_empty() && s(c, "raw").is_empty() {
+            continue;
+        }
+        p.logs.lock().clear();
+        std_lines.lock().clear();
+        let resp = exchange(&rt, p, c, &saved[&profile]);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut logs: Vec<String> = std::mem::take(&mut *p.logs.lock());
+        logs.extend(std::mem::take(&mut *std_lines.lock()));
+        for key in ["save", "save_cookie"] {
+            let target = s(c, key);
+            if target.is_empty() {
+                continue;
+            }
+            let session = saved.get_mut(&profile).unwrap().entry(target).or_default();
+            if let Some(resp) = &resp {
+                for v in resp.headers_named("Set-Cookie") {
+                    if let Some(rest) = v.strip_prefix(&format!("{WEB_SESSION_COOKIE_NAME}=")) {
+                        session.cookie = rest.split(';').next().unwrap_or("").to_string();
+                    }
+                }
+                if key == "save" {
+                    let view: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+                    session.csrf = s(&view, "csrf_token");
+                }
+            }
+        }
+        let got = normalize(p, &name, resp, logs);
+        got_lines.push(serde_json::to_string(&got).unwrap());
+        let Some(want) = want.get(&name) else {
+            failures.push(format!("{name}: no Go result"));
+            continue;
+        };
+        let mode = s(c, "compare");
+        let stub = got["status"] == 501 && !header_value(&got, "X-Veer-Riir-Pending").is_empty();
+        let ok = match mode.as_str() {
+            "handler" if stub => {
+                skipped += 1;
+                if chain_decided(want) {
+                    failures.push(format!("{name}: Rust reached the stub, Go's chain answered {}", want["status"]));
+                }
+                continue;
+            }
+            "pprof" => {
+                skipped += 1;
+                if !(got["status"] == 501 && want["status"] == 200) {
+                    failures.push(format!("{name}: pprof Go {} Rust {}", want["status"], got["status"]));
+                }
+                continue;
+            }
+            "status" => got["status"] == want["status"],
+            "status_body" => got["status"] == want["status"] && got["body"] == want["body"],
+            _ => got == *want,
+        };
+        compared += 1;
+        if !ok {
+            failures.push(format!("{name} ({mode}):\n  go:   {want}\n  rust: {got}"));
+        }
+    }
+    veer_gocompat::log::set_output(None);
+    for p in profiles.values() {
+        p.server.close();
+    }
+    if let Ok(path) = std::env::var("RIIR_API_RUST_RESULTS") {
+        std::fs::write(path, got_lines.join("\n") + "\n").unwrap();
+    }
+    eprintln!("api corpus: {compared} compared, {skipped} at stubs or pprof, {} failures", failures.len());
+    assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
+}
+
+// ---- across implementations (tests/gocompat/api_interop.sh) ----
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+/// One step of the session interop, Go's TestRIIRAPIAuthInterop:
+/// VEER_TEST_API_INTEROP_STEP mint|use|expire, VEER_TEST_API_INTEROP_DIR
+/// (shared key, database, account files, state.json),
+/// VEER_TEST_API_INTEROP_RESULT.
+#[test]
+#[ignore = "run by tests/gocompat/api_interop.sh"]
+fn riir_api_auth_interop() {
+    let (step, dir, result) = (env("VEER_TEST_API_INTEROP_STEP"), env("VEER_TEST_API_INTEROP_DIR"), env("VEER_TEST_API_INTEROP_RESULT"));
+    if step.is_empty() {
+        eprintln!("set VEER_TEST_API_INTEROP_STEP (tests/gocompat/api_interop.sh)");
+        return;
+    }
+    let join = |name: &str| std::path::Path::new(&dir).join(name).to_string_lossy().into_owned();
+    if !std::path::Path::new(&join("passwd")).exists() {
+        crate::system_accounts::tests::standard_test_accounts_in(&dir);
+    }
+    let files = crate::system_accounts::SystemAccountFiles { passwd: join("passwd"), shadow: join("shadow"), group: join("group") };
+    let key = crate::web_auth::load_or_create_web_session_key(&dir).unwrap();
+    let db = crate::db::init_db(&join("veer.db")).unwrap();
+    let mut state: Value = std::fs::read(join("state.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or(serde_json::json!({}));
+    if state["clock"].as_i64().unwrap_or(0) == 0 {
+        state["clock"] = Value::from(test_accounts_now().unix_sec());
+    }
+    let now = Arc::new(Mutex::new(GoTime::unix(state["clock"].as_i64().unwrap(), 0)));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cfg = Arc::new(profile_config("plain"));
+    let (clock, sink) = (Arc::clone(&now), Arc::clone(&logs));
+    let auth = Arc::new(crate::web_auth::new_web_auth(
+        Arc::clone(&cfg),
+        Some(db.clone()),
+        None,
+        WebAuthOptions {
+            key,
+            accounts: files,
+            now: Some(Arc::new(move || clock.lock().clone())),
+            logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+        },
+    ));
+    let handler = build_api_handler_with_auth(cfg, Some(db.clone()), Some(Arc::new(ProcessManager::bare())), auth);
+    let mut report: Vec<String> = if step == "mint" {
+        Vec::new()
+    } else {
+        state["report"].as_array().cloned().unwrap_or_default().iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()
+    };
+    let do_req = |method: &str, path: &str, body: &str, headers: &[(&str, &str)]| -> ResponseWriter {
+        let mut r = Request::client(method, &format!("http://127.0.0.1:8080{path}"), body.as_bytes().to_vec());
+        r.remote_addr = "127.0.0.1:40000".into();
+        r.host = "127.0.0.1:8080".into();
+        if !body.is_empty() {
+            r.header.set("Content-Type", "application/json");
+        }
+        for (k, v) in headers {
+            r.header.add(k, v);
+        }
+        let mut w = ResponseWriter::for_request(&r);
+        handler.serve_http(&mut w, &mut r);
+        w
+    };
+    let session_of = |w: &ResponseWriter| -> Value {
+        let mut cookie = String::new();
+        for v in w.result_header().values("Set-Cookie") {
+            if let Some(rest) = v.strip_prefix("veer_session=") {
+                cookie = rest.split(';').next().unwrap_or("").to_string();
+            }
+        }
+        let view: Value = serde_json::from_slice(w.body()).unwrap_or(Value::Null);
+        serde_json::json!({"cookie": cookie, "csrf": s(&view, "csrf_token")})
+    };
+    let add = |report: &mut Vec<String>, label: &str, w: &ResponseWriter| {
+        let reason = w.result_header().get(crate::web_auth::WEB_AUTH_REASON_HEADER).to_string();
+        report.push(format!("{label}: {} {reason} {}", w.code(), mask_csrf(w.body_string().trim())));
+    };
+    let cookie = |name: &str, state: &Value| format!("veer_session={}", s(&state[name], "cookie"));
+    match step.as_str() {
+        "mint" => {
+            let w = do_req("POST", "/api/auth/login", &format!("{{\"realm\":\"token\",\"token\":\"{TOKEN}\"}}"), &[]);
+            add(&mut report, "mint token", &w);
+            state["token"] = session_of(&w);
+            let w = do_req("POST", "/api/auth/login", "{\"realm\":\"system\",\"username\":\"root\",\"password\":\"Hello world!\"}", &[]);
+            add(&mut report, "mint root", &w);
+            state["root"] = session_of(&w);
+            let w = do_req("POST", "/api/auth/login", "{\"realm\":\"system\",\"username\":\"alice\",\"password\":\"Hello world!\"}", &[]);
+            add(&mut report, "mint alice", &w);
+            state["alice"] = session_of(&w);
+        }
+        "use" => {
+            add(&mut report, "use token tags", &do_req("GET", "/api/tags", "", &[("Cookie", &cookie("token", &state))]));
+            add(&mut report, "use root session", &do_req("GET", "/api/auth/session", "", &[("Cookie", &cookie("root", &state))]));
+            let csrf = s(&state["root"], "csrf");
+            add(&mut report, "use root unsafe csrf", &do_req("POST", "/api/tags", "", &[("Cookie", &cookie("root", &state)), ("X-Veer-CSRF", &csrf)]));
+            add(&mut report, "use root unsafe no csrf", &do_req("POST", "/api/tags", "", &[("Cookie", &cookie("root", &state))]));
+            let csrf = s(&state["alice"], "csrf");
+            add(&mut report, "use alice logout", &do_req("POST", "/api/auth/logout", "", &[("Cookie", &cookie("alice", &state)), ("X-Veer-CSRF", &csrf)]));
+            add(&mut report, "use alice after logout", &do_req("GET", "/api/tags", "", &[("Cookie", &cookie("alice", &state))]));
+            state["clock"] = Value::from(state["clock"].as_i64().unwrap() + 20 * 60);
+        }
+        "expire" => {
+            add(&mut report, "expire alice revoked", &do_req("GET", "/api/tags", "", &[("Cookie", &cookie("alice", &state))]));
+            add(&mut report, "expire root idle refresh", &do_req("GET", "/api/tags", "", &[("Cookie", &cookie("root", &state))]));
+            let later = state["clock"].as_i64().unwrap() + 13 * 3600;
+            state["clock"] = Value::from(later);
+            *now.lock() = GoTime::unix(later, 0);
+            add(&mut report, "expire token after 13h", &do_req("GET", "/api/tags", "", &[("Cookie", &cookie("token", &state))]));
+            add(&mut report, "expire session view", &do_req("GET", "/api/auth/session", "", &[("Cookie", &cookie("token", &state))]));
+        }
+        other => panic!("unknown step {other}"),
+    }
+    for line in logs.lock().iter() {
+        report.push(format!("log {}", mask_session_ids(line)));
+    }
+    state["report"] = Value::from(report.clone());
+    std::fs::write(join("state.json"), serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    std::fs::write(&result, report.join("\n") + "\n").unwrap();
+}
+
+/// Go's TestRIIRAPITLSInterop: VEER_TEST_API_TLS_STEP generate|serve with
+/// VEER_TEST_API_TLS_DIR and VEER_TEST_API_TLS_RESULT.
+#[test]
+#[ignore = "run by tests/gocompat/api_interop.sh"]
+fn riir_api_tls_interop() {
+    let (step, dir, result) = (env("VEER_TEST_API_TLS_STEP"), env("VEER_TEST_API_TLS_DIR"), env("VEER_TEST_API_TLS_RESULT"));
+    if step.is_empty() {
+        eprintln!("set VEER_TEST_API_TLS_STEP (tests/gocompat/api_interop.sh)");
+        return;
+    }
+    let cfg = profile_config("tls");
+    let mut lines = Vec::new();
+    match step.as_str() {
+        "generate" => {
+            let panel = crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap();
+            lines.push(format!("generated {}", panel.fingerprint));
+        }
+        "serve" => {
+            let (cert_path, _) = crate::api_tls::panel_tls_paths(&dir);
+            let (fingerprint, leaf) = crate::api_tls::panel_certificate_file_fingerprint(&cert_path).unwrap();
+            let panel = Arc::new(crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap());
+            lines.push(format!("file {fingerprint} served {} same {}", panel.fingerprint, fingerprint == panel.fingerprint));
+            let ips: Vec<String> = leaf.ip_addresses.iter().map(veer_sys::goip::ip_string).collect();
+            lines.push(format!(
+                "leaf cn {} dns [{}] has-loopback {} ten-years {}",
+                veer_gocompat::fmt::quote(&leaf.common_name),
+                leaf.dns_names.first().cloned().unwrap_or_default(),
+                ips.join(",").contains("127.0.0.1"),
+                leaf.not_after - leaf.not_before > 9 * 365 * 24 * 3600
+            ));
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let _enter = rt.enter();
+            let db = open_test_db();
+            let handler = build_api_handler(Arc::new(cfg.clone()), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = serve_api_listener(listener, handler, Some(Arc::clone(&panel)), None, api_server_params()).unwrap();
+            let get = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let (status, body, _) = rt.block_on(testclient::h2_get(addr, "/healthz")).unwrap();
+            let h1 = testclient::raw_tls_exchange(addr, get.as_bytes(), false, &[b"http/1.1"]).unwrap();
+            let fp = crate::api_tls::panel_certificate_fingerprint(&h1.peer_certificate);
+            lines.push(format!("tls h2: HTTP/2.0 {status} {} cert {fp}", String::from_utf8_lossy(&body).trim()));
+            lines.push(format!("tls http/1.1: {} {} {} cert {fp}", h1.response.proto, h1.response.status, h1.response.body_string().trim()));
+            let plain = testclient::raw_exchange(addr, get.as_bytes(), false).unwrap();
+            lines.push(format!("plain loopback: {}", plain.status));
+            let relayed_req = format!("GET /api/tags HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: 198.51.100.9\r\nConnection: close\r\n\r\n");
+            let relayed = testclient::raw_exchange(addr, relayed_req.as_bytes(), false).unwrap();
+            lines.push(format!("plain relayed: {} {}", relayed.status, relayed.header("Location").replace(&addr.to_string(), "{{addr}}")));
+            server.close();
+        }
+        other => panic!("unknown step {other}"),
+    }
+    std::fs::write(&result, lines.join("\n") + "\n").unwrap();
+}
+
+/// Go's TestRIIRAPIShutdown: VEER_TEST_API_SHUTDOWN_RESULT names the report.
+#[test]
+#[ignore = "run by tests/gocompat/api_interop.sh"]
+fn riir_api_shutdown() {
+    use std::io::{BufReader, Read, Write};
+    let result = env("VEER_TEST_API_SHUTDOWN_RESULT");
+    if result.is_empty() {
+        eprintln!("set VEER_TEST_API_SHUTDOWN_RESULT (tests/gocompat/api_interop.sh)");
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let _enter = rt.enter();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = Mutex::new(tx);
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
+        if r.url.path == "/slow" {
+            let _ = tx.lock().send(());
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        w.write_str(&format!("done {}", r.url.path));
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = serve_api_listener(listener, handler, None, None, api_server_params()).unwrap();
+    let quote = veer_gocompat::fmt::quote;
+    let mut lines = Vec::new();
+    let fresh = std::net::TcpStream::connect(addr).unwrap();
+    let idle = std::net::TcpStream::connect(addr).unwrap();
+    (&idle).write_all(b"GET /idle HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut idle_reader = BufReader::new(idle.try_clone().unwrap());
+    let first = testclient::read_response(&mut idle_reader, false).unwrap();
+    lines.push(format!("idle first: {} {} connection={}", first.status, quote(&first.body_string()), quote(&first.header("Connection"))));
+    let busy = std::net::TcpStream::connect(addr).unwrap();
+    (&busy).write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    rx.recv().unwrap();
+    let begin = std::time::Instant::now();
+    let shut = server.clone();
+    let done = rt.spawn(async move { shut.shutdown(Duration::from_secs(10)).await });
+    busy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    match testclient::read_response(&mut BufReader::new(busy), false) {
+        Ok(r) => lines.push(format!("busy: {} {} connection={}", r.status, quote(&r.body_string()), quote(&r.header("Connection")))),
+        Err(e) => lines.push(format!("busy: {e}")),
+    }
+    let shutdown = rt.block_on(done).unwrap();
+    let elapsed = begin.elapsed();
+    let err = match &shutdown {
+        Ok(()) => "<nil>".to_string(),
+        Err(e) => e.clone(),
+    };
+    lines.push(format!("shutdown: err={err} within-2s={} waited-for-busy={}", elapsed < Duration::from_secs(2), elapsed >= Duration::from_millis(500)));
+    let mut closed = Vec::new();
+    for (name, conn) in [("fresh", fresh), ("idle", idle)] {
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 1];
+        let is_closed = match (&conn).read(&mut b) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        };
+        closed.push(format!("{name} after shutdown: closed={is_closed}"));
+    }
+    closed.sort();
+    lines.extend(closed);
+    lines.push(format!("dial after shutdown refused={}", std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err()));
+    std::fs::write(&result, lines.join("\n") + "\n").unwrap();
+}

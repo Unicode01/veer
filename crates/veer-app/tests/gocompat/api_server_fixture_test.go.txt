@@ -1,0 +1,901 @@
+// Group 3d-2a differential harness: the management API server, its chain,
+// authentication and TLS, run as real servers on loopback.
+//
+// Copy to internal/app/zz_riir_api_fixture_test.go in a scratch checkout of
+// riir-go-baseline (alone: other groups' harnesses removed) and run
+// (Windows or Linux, loopback only, nothing else on the host is touched):
+//
+//   RIIR_API_CASES=<repo>/crates/veer-app/tests/fixtures/api/cases.json \
+//   RIIR_API_RESULTS=results.jsonl \
+//   GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRAPIFixtures$' ./internal/app
+//
+// The output is crates/veer-app/tests/fixtures/api/results.jsonl; the Rust
+// side (crates/veer-app/src/api/fixture_tests.rs) runs the same cases
+// against the Rust server and compares the normalized lines.
+//
+// The cross-implementation tests (sessions, TLS certificates, shutdown) are
+// TestRIIRAPIAuthInterop, TestRIIRAPITLSInterop and TestRIIRAPIShutdown,
+// driven by crates/veer-app/tests/gocompat/api_interop.sh.
+
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	riirAPIToken = "corpus-web-token-0123456789"
+	riirAPIAdmin = "corpus-admin-token-0123456789"
+)
+
+type riirAPICase struct {
+	Name          string      `json:"name"`
+	Profile       string      `json:"profile"`
+	Action        string      `json:"action,omitempty"`
+	Advance       int64       `json:"advance,omitempty"`
+	Conn          string      `json:"conn,omitempty"`
+	Raw           string      `json:"raw,omitempty"`
+	Method        string      `json:"method,omitempty"`
+	Target        string      `json:"target,omitempty"`
+	Host          string      `json:"host,omitempty"`
+	Headers       [][2]string `json:"headers,omitempty"`
+	Body          string      `json:"body,omitempty"`
+	BodyRepeat    int         `json:"body_repeat,omitempty"`
+	BodySuffix    string      `json:"body_suffix,omitempty"`
+	NoContentType bool        `json:"no_content_type,omitempty"`
+	Save          string      `json:"save,omitempty"`
+	SaveCookie    string      `json:"save_cookie,omitempty"`
+	Compare       string      `json:"compare,omitempty"`
+}
+
+type riirAPIResult struct {
+	Name    string      `json:"name"`
+	Status  int         `json:"status"`
+	Reason  string      `json:"reason"`
+	Proto   string      `json:"proto"`
+	Headers [][2]string `json:"headers"`
+	Body    string      `json:"body"`
+	Framing string      `json:"framing"`
+	Logs    []string    `json:"logs"`
+	Error   string      `json:"error,omitempty"`
+}
+
+func riirAPIProfileConfig(name string) *Config {
+	cfg := &Config{WebToken: riirAPIToken, WebAuthRealmsSetting: []string{webAuthRealmSystem, webAuthRealmToken}, PluginAdminToken: riirAPIAdmin}
+	switch name {
+	case "proxy":
+		cfg.WebTrustedProxies = []string{"127.0.0.1"}
+	case "gate_open":
+		cfg.PluginsRemoteInstallEnabled = true
+	case "noui":
+		off := false
+		cfg.WebUIEnabledSetting = &off
+		cfg.PluginAdminToken = ""
+	case "tokenonly":
+		cfg.WebAuthRealmsSetting = nil
+	case "tls":
+		on := true
+		cfg.WebTLSSetting = &on
+	}
+	return cfg
+}
+
+// riirAPIServer is one profile's server with a fixed clock and captured logs.
+type riirAPIServer struct {
+	addr   string
+	cfg    *Config
+	pm     *ProcessManager
+	auth   *webAuth
+	server *apiServer
+
+	mu   sync.Mutex
+	now  time.Time
+	logs []string
+}
+
+func (s *riirAPIServer) clock() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+func (s *riirAPIServer) logf(format string, args ...any) {
+	s.mu.Lock()
+	s.logs = append(s.logs, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+
+func (s *riirAPIServer) takeLogs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	logs := s.logs
+	s.logs = nil
+	return logs
+}
+
+// riirAPIStdLog collects the standard logger's lines of the plain-HTTP guard.
+type riirAPIStdLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *riirAPIStdLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		if len(line) > 20 && line[4] == '/' && line[7] == '/' {
+			line = line[20:]
+		}
+		if strings.HasPrefix(line, "web server: plain HTTP") {
+			l.lines = append(l.lines, line)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *riirAPIStdLog) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lines := l.lines
+	l.lines = nil
+	return lines
+}
+
+func riirAPIServerParams(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: apiServerReadHeaderTimeout,
+		ReadTimeout:       apiServerReadTimeout,
+		WriteTimeout:      apiServerWriteTimeout,
+		IdleTimeout:       apiServerIdleTimeout,
+		MaxHeaderBytes:    apiServerMaxHeaderBytes,
+	}
+}
+
+func riirAPIStart(t *testing.T, profile string) *riirAPIServer {
+	t.Helper()
+	dir := t.TempDir()
+	files := standardTestAccounts(t, dir)
+	cfg := riirAPIProfileConfig(profile)
+	s := &riirAPIServer{cfg: cfg, now: testAccountsNow, pm: &ProcessManager{}}
+	db := openTestDB(t)
+	s.auth = newWebAuth(cfg, db, s.pm, webAuthOptions{key: bytes.Repeat([]byte{7}, webSessionKeyBytes), accounts: files, now: s.clock, logf: s.logf})
+	handler := buildAPIHandlerWithAuth(cfg, db, s.pm, s.auth)
+	var panel *panelTLS
+	if cfg.WebTLSEnabled() {
+		var err error
+		if panel, err = setupPanelTLS(cfg, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.addr = ln.Addr().String()
+	s.server = serveAPIListener(ln, handler, panel, s.pm.panelRelayForward, riirAPIServerParams)
+	t.Cleanup(func() { _ = s.server.Close() })
+	return s
+}
+
+var riirAPIRepeat = regexp.MustCompile(`\{\{repeat:((?s).*?):(\d+)\}\}`)
+
+// riirAPITicket signs a ticket with the corpus key: realm, iat and seen as
+// offsets from the clock.
+func riirAPITicket(s *riirAPIServer, realm string, iat, seen int64) string {
+	now := s.clock().Unix()
+	ticket := &webSessionTicket{Version: 1, ID: "AAAAAAAAAAAAAAAAAAAAAA", Realm: realm, IssuedAt: now + iat, SeenAt: now + seen, Fingerprint: s.auth.tokenFingerprint()}
+	if realm == webAuthRealmSystem {
+		ticket.User = "root"
+	}
+	return s.auth.encodeTicket(ticket)
+}
+
+type riirAPISession struct{ cookie, csrf string }
+
+func riirAPIExpand(s *riirAPIServer, text string, saved map[string]riirAPISession) string {
+	text = strings.ReplaceAll(text, "{{addr}}", s.addr)
+	text = strings.ReplaceAll(text, "{{token}}", riirAPIToken)
+	text = strings.ReplaceAll(text, "{{admin}}", riirAPIAdmin)
+	for name, session := range saved {
+		text = strings.ReplaceAll(text, "{{cookie:"+name+"}}", session.cookie)
+		text = strings.ReplaceAll(text, "{{csrf:"+name+"}}", session.csrf)
+	}
+	for {
+		i := strings.Index(text, "{{ticket:")
+		if i < 0 {
+			break
+		}
+		j := strings.Index(text[i:], "}}") + i
+		parts := strings.Split(text[i+len("{{ticket:"):j], ":")
+		iat, _ := strconv.ParseInt(parts[1], 10, 64)
+		seen, _ := strconv.ParseInt(parts[2], 10, 64)
+		text = text[:i] + riirAPITicket(s, parts[0], iat, seen) + text[j+2:]
+	}
+	return riirAPIRepeat.ReplaceAllStringFunc(text, func(m string) string {
+		sub := riirAPIRepeat.FindStringSubmatch(m)
+		n, _ := strconv.Atoi(sub[2])
+		return strings.Repeat(sub[1], n)
+	})
+}
+
+func riirAPIRequestBytes(s *riirAPIServer, c riirAPICase, saved map[string]riirAPISession) []byte {
+	if c.Raw != "" {
+		return []byte(riirAPIExpand(s, c.Raw, saved))
+	}
+	body := riirAPIExpand(s, c.Body, saved) + strings.Repeat("a", c.BodyRepeat) + c.BodySuffix
+	var b strings.Builder
+	host := s.addr
+	if c.Host != "" {
+		host = c.Host
+	}
+	fmt.Fprintf(&b, "%s %s HTTP/1.1\r\nHost: %s\r\n", c.Method, riirAPIExpand(s, c.Target, saved), host)
+	for _, h := range c.Headers {
+		fmt.Fprintf(&b, "%s: %s\r\n", h[0], riirAPIExpand(s, h[1], saved))
+	}
+	if body != "" || c.Method == "POST" || c.Method == "PUT" {
+		if !c.NoContentType && body != "" {
+			b.WriteString("Content-Type: application/json\r\n")
+		}
+		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	}
+	b.WriteString("Connection: close\r\n\r\n")
+	b.WriteString(body)
+	return []byte(b.String())
+}
+
+func riirAPIReadLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if line == "" && err != nil {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// riirAPIReadResponse reads one response off the wire as it was framed.
+func riirAPIReadResponse(r *bufio.Reader, head bool) (*riirAPIResult, error) {
+	statusLine, err := riirAPIReadLine(r)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.SplitN(statusLine, " ", 3)
+	res := &riirAPIResult{Proto: parts[0]}
+	if len(parts) > 1 {
+		res.Status, _ = strconv.Atoi(parts[1])
+	}
+	if len(parts) > 2 {
+		res.Reason = parts[2]
+	}
+	for {
+		line, err := riirAPIReadLine(r)
+		if err != nil {
+			return nil, err
+		}
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			res.Headers = append(res.Headers, [2]string{k, strings.TrimSpace(v)})
+		}
+	}
+	header := func(name string) string {
+		for _, h := range res.Headers {
+			if strings.EqualFold(h[0], name) {
+				return h[1]
+			}
+		}
+		return ""
+	}
+	var body []byte
+	switch {
+	case head || res.Status/100 == 1 || res.Status == 204 || res.Status == 304:
+		res.Framing = "none"
+	case strings.EqualFold(header("Transfer-Encoding"), "chunked"):
+		res.Framing = "chunked"
+		for {
+			sizeLine, err := riirAPIReadLine(r)
+			if err != nil {
+				return nil, err
+			}
+			size, _ := strconv.ParseInt(strings.TrimSpace(strings.Split(sizeLine, ";")[0]), 16, 64)
+			if size == 0 {
+				for {
+					if line, err := riirAPIReadLine(r); err != nil || line == "" {
+						break
+					}
+				}
+				break
+			}
+			chunk := make([]byte, size)
+			if _, err := io.ReadFull(r, chunk); err != nil {
+				return nil, err
+			}
+			body = append(body, chunk...)
+			riirAPIReadLine(r)
+		}
+	default:
+		if n, err := strconv.Atoi(header("Content-Length")); err == nil {
+			res.Framing = "length"
+			body = make([]byte, n)
+			if _, err := io.ReadFull(r, body); err != nil {
+				return nil, err
+			}
+		} else {
+			res.Framing = "close"
+			body, _ = io.ReadAll(r)
+		}
+	}
+	res.Body = string(body)
+	return res, nil
+}
+
+func riirAPIExchange(s *riirAPIServer, c riirAPICase, request []byte) (*riirAPIResult, error) {
+	head := c.Method == "HEAD" || strings.HasPrefix(c.Raw, "HEAD ")
+	var conn net.Conn
+	var err error
+	if c.Conn == "tls" {
+		conn, err = tls.Dial("tcp", s.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	} else {
+		conn, err = net.Dial("tcp", s.addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	go func() { _, _ = conn.Write(request) }()
+	return riirAPIReadResponse(bufio.NewReader(conn), head)
+}
+
+func riirAPIExchangeH2(s *riirAPIServer, c riirAPICase, saved map[string]riirAPISession) (*riirAPIResult, error) {
+	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequest(c.Method, "https://"+s.addr+riirAPIExpand(s, c.Target, saved), nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range c.Headers {
+		req.Header.Add(h[0], riirAPIExpand(s, h[1], saved))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	res := &riirAPIResult{Proto: resp.Proto, Status: resp.StatusCode, Body: string(body), Framing: "h2"}
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			res.Headers = append(res.Headers, [2]string{k, v})
+		}
+	}
+	return res, nil
+}
+
+var (
+	riirAPICSRF     = regexp.MustCompile(`"csrf_token":"[A-Za-z0-9_-]{24}"`)
+	riirAPIBoundary = regexp.MustCompile(`[0-9a-f]{60}`)
+	riirAPISession8 = regexp.MustCompile(`session=[A-Za-z0-9_-]{8}`)
+	// The client's port in log lines (the server's address is {{addr}}).
+	riirAPIClientPort = regexp.MustCompile(`127\.0\.0\.1:[0-9]+`)
+)
+
+// riirAPINormalizeCookie shows a session cookie's ticket with its random
+// id and signature masked.
+func riirAPINormalizeCookie(v string) string {
+	value, rest, _ := strings.Cut(v, ";")
+	name, ticket, ok := strings.Cut(value, "=")
+	if !ok || name != webSessionCookieName || ticket == "" {
+		return v
+	}
+	body, _, _ := strings.Cut(ticket, ".")
+	payload, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil {
+		return v
+	}
+	var fields map[string]any
+	if json.Unmarshal(payload, &fields) == nil {
+		if _, ok := fields["sid"]; ok {
+			fields["sid"] = "<sid>"
+		}
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(fields)
+		payload = bytes.TrimRight(b.Bytes(), "\n")
+	}
+	out := name + "=<ticket " + string(payload) + ">"
+	if rest != "" {
+		out += ";" + rest
+	}
+	return out
+}
+
+func riirAPINormalize(s *riirAPIServer, res *riirAPIResult) {
+	var headers [][2]string
+	for _, h := range res.Headers {
+		k, v := http.CanonicalHeaderKey(h[0]), strings.ReplaceAll(h[1], s.addr, "{{addr}}")
+		switch k {
+		case "Date":
+			v = "<date>"
+		case "Set-Cookie":
+			v = riirAPINormalizeCookie(v)
+		}
+		headers = append(headers, [2]string{k, riirAPIBoundary.ReplaceAllString(v, "<boundary>")})
+	}
+	sort.SliceStable(headers, func(i, j int) bool { return headers[i][0] < headers[j][0] })
+	if headers == nil {
+		headers = [][2]string{}
+	}
+	res.Headers = headers
+	body := res.Body
+	if len(body) > 4096 || !isValidUTF8(body) {
+		sum := sha256.Sum256([]byte(body))
+		body = fmt.Sprintf("sha256:%s:%d", hex.EncodeToString(sum[:]), len(res.Body))
+	} else {
+		body = strings.ReplaceAll(body, s.addr, "{{addr}}")
+		body = riirAPICSRF.ReplaceAllString(body, `"csrf_token":"<csrf>"`)
+		body = riirAPIBoundary.ReplaceAllString(body, "<boundary>")
+	}
+	res.Body = body
+	for i, line := range res.Logs {
+		line = strings.ReplaceAll(line, s.addr, "{{addr}}")
+		line = riirAPIClientPort.ReplaceAllString(line, "127.0.0.1:<port>")
+		res.Logs[i] = riirAPISession8.ReplaceAllString(line, "session=<sid>")
+	}
+	if res.Logs == nil {
+		res.Logs = []string{}
+	}
+}
+
+func isValidUTF8(s string) bool {
+	for _, r := range s {
+		if r == '�' {
+			return false
+		}
+	}
+	return true
+}
+
+func riirAPIAction(t *testing.T, s *riirAPIServer, action string) {
+	switch action {
+	case "set_ready":
+		s.pm.setReady(true)
+	case "set_unready":
+		s.pm.setReady(false)
+	case "begin_reconcile":
+		s.pm.beginDataplaneReconcile()
+	case "prepare_reconcile":
+		s.pm.mu.Lock()
+		desired := s.pm.desiredGeneration
+		s.pm.mu.Unlock()
+		s.pm.markDataplaneReconcilePrepared(desired)
+	case "fail_reconcile":
+		s.pm.mu.Lock()
+		desired := s.pm.desiredGeneration
+		s.pm.mu.Unlock()
+		s.pm.markDataplaneReconcileFailed(desired, fmt.Errorf("attach failed"))
+	default:
+		t.Fatalf("unknown action %q", action)
+	}
+}
+
+func TestRIIRAPIFixtures(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_API_CASES"), os.Getenv("RIIR_API_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_API_CASES and RIIR_API_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirAPICase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	stdLog := &riirAPIStdLog{}
+	log.SetOutput(stdLog)
+	defer log.SetOutput(os.Stderr)
+	servers := map[string]*riirAPIServer{}
+	saved := map[string]map[string]riirAPISession{}
+	var out bytes.Buffer
+	for _, c := range cases {
+		s := servers[c.Profile]
+		if s == nil {
+			s = riirAPIStart(t, c.Profile)
+			servers[c.Profile] = s
+			saved[c.Profile] = map[string]riirAPISession{}
+		}
+		if c.Advance != 0 {
+			s.mu.Lock()
+			s.now = s.now.Add(time.Duration(c.Advance) * time.Second)
+			s.mu.Unlock()
+		}
+		if c.Action != "" {
+			riirAPIAction(t, s, c.Action)
+		}
+		if c.Method == "" && c.Raw == "" {
+			continue
+		}
+		s.takeLogs()
+		stdLog.take()
+		var res *riirAPIResult
+		if c.Conn == "h2" {
+			res, err = riirAPIExchangeH2(s, c, saved[c.Profile])
+		} else {
+			res, err = riirAPIExchange(s, c, riirAPIRequestBytes(s, c, saved[c.Profile]))
+		}
+		time.Sleep(20 * time.Millisecond) // log lines written after the response
+		if err != nil {
+			res = &riirAPIResult{Error: "no response"}
+		}
+		res.Name = c.Name
+		res.Logs = append(s.takeLogs(), stdLog.take()...)
+		if c.Save != "" || c.SaveCookie != "" {
+			name := c.Save
+			if name == "" {
+				name = c.SaveCookie
+			}
+			session := saved[c.Profile][name]
+			for _, h := range res.Headers {
+				if strings.EqualFold(h[0], "Set-Cookie") && strings.HasPrefix(h[1], webSessionCookieName+"=") {
+					value, _, _ := strings.Cut(strings.TrimPrefix(h[1], webSessionCookieName+"="), ";")
+					session.cookie = value
+				}
+			}
+			if c.Save != "" {
+				var view struct {
+					CSRF string `json:"csrf_token"`
+				}
+				_ = json.Unmarshal([]byte(res.Body), &view)
+				session.csrf = view.CSRF
+			}
+			saved[c.Profile][name] = session
+		}
+		riirAPINormalize(s, res)
+		line, _ := json.Marshal(res)
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d cases written to %s", len(cases), resultsPath)
+}
+
+// ---- sessions across implementations ----
+
+type riirAPIInteropState struct {
+	Token  riirAPIInteropSession `json:"token"`
+	Root   riirAPIInteropSession `json:"root"`
+	Alice  riirAPIInteropSession `json:"alice"`
+	Clock  int64                 `json:"clock"`
+	Report []string              `json:"report"`
+}
+
+type riirAPIInteropSession struct {
+	Cookie string `json:"cookie"`
+	CSRF   string `json:"csrf"`
+}
+
+// TestRIIRAPIAuthInterop runs one step of the session interop
+// (api_interop.sh): RIIR_API_INTEROP_STEP mint|use|expire,
+// RIIR_API_INTEROP_DIR holding the shared key, database, account files and
+// state.json, RIIR_API_INTEROP_RESULT the report to write.
+func TestRIIRAPIAuthInterop(t *testing.T) {
+	step, dir, result := os.Getenv("RIIR_API_INTEROP_STEP"), os.Getenv("RIIR_API_INTEROP_DIR"), os.Getenv("RIIR_API_INTEROP_RESULT")
+	if step == "" {
+		t.Skip("set RIIR_API_INTEROP_STEP")
+	}
+	files := systemAccountFiles{passwd: filepath.Join(dir, "passwd"), shadow: filepath.Join(dir, "shadow"), group: filepath.Join(dir, "group")}
+	if _, err := os.Stat(files.passwd); err != nil {
+		standardTestAccounts(t, dir)
+	}
+	key, err := loadOrCreateWebSessionKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := initDB(filepath.Join(dir, "veer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var state riirAPIInteropState
+	if data, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil {
+		_ = json.Unmarshal(data, &state)
+	}
+	if state.Clock == 0 {
+		state.Clock = testAccountsNow.Unix()
+	}
+	var logs []string
+	var logMu sync.Mutex
+	now := time.Unix(state.Clock, 0)
+	cfg := riirAPIProfileConfig("plain")
+	auth := newWebAuth(cfg, db, nil, webAuthOptions{key: key, accounts: files, now: func() time.Time { return now },
+		logf: func(format string, args ...any) { logMu.Lock(); logs = append(logs, fmt.Sprintf(format, args...)); logMu.Unlock() }})
+	handler := buildAPIHandlerWithAuth(cfg, db, &ProcessManager{}, auth)
+	do := func(method, path, body string, headers ...string) *riirAPIResult {
+		req, _ := http.NewRequest(method, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.Host = "127.0.0.1:8080"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		rec := &riirAPIRecorder{header: http.Header{}}
+		handler.ServeHTTP(rec, req)
+		res := &riirAPIResult{Status: rec.code, Body: rec.body.String()}
+		for k, vs := range rec.header {
+			for _, v := range vs {
+				res.Headers = append(res.Headers, [2]string{k, v})
+			}
+		}
+		return res
+	}
+	sessionOf := func(res *riirAPIResult) riirAPIInteropSession {
+		var s riirAPIInteropSession
+		for _, h := range res.Headers {
+			if h[0] == "Set-Cookie" && strings.HasPrefix(h[1], webSessionCookieName+"=") {
+				s.Cookie, _, _ = strings.Cut(strings.TrimPrefix(h[1], webSessionCookieName+"="), ";")
+			}
+		}
+		var view struct {
+			CSRF string `json:"csrf_token"`
+		}
+		_ = json.Unmarshal([]byte(res.Body), &view)
+		s.CSRF = view.CSRF
+		return s
+	}
+	report := func(label string, res *riirAPIResult) {
+		reason := ""
+		for _, h := range res.Headers {
+			if h[0] == webAuthReasonHeader {
+				reason = h[1]
+			}
+		}
+		state.Report = append(state.Report, fmt.Sprintf("%s: %d %s %s", label, res.Status, reason, riirAPICSRF.ReplaceAllString(strings.TrimSpace(res.Body), `"csrf_token":"<csrf>"`)))
+	}
+	cookie := func(s riirAPIInteropSession) string { return webSessionCookieName + "=" + s.Cookie }
+	switch step {
+	case "mint":
+		state.Report = nil
+		r := do("POST", webAuthLoginPath, `{"realm":"token","token":"`+riirAPIToken+`"}`)
+		report("mint token", r)
+		state.Token = sessionOf(r)
+		r = do("POST", webAuthLoginPath, `{"realm":"system","username":"root","password":"Hello world!"}`)
+		report("mint root", r)
+		state.Root = sessionOf(r)
+		r = do("POST", webAuthLoginPath, `{"realm":"system","username":"alice","password":"Hello world!"}`)
+		report("mint alice", r)
+		state.Alice = sessionOf(r)
+	case "use":
+		report("use token tags", do("GET", "/api/tags", "", "Cookie", cookie(state.Token)))
+		report("use root session", do("GET", webAuthSessionPath, "", "Cookie", cookie(state.Root)))
+		report("use root unsafe csrf", do("POST", "/api/tags", "", "Cookie", cookie(state.Root), webCSRFHeader, state.Root.CSRF))
+		report("use root unsafe no csrf", do("POST", "/api/tags", "", "Cookie", cookie(state.Root)))
+		report("use alice logout", do("POST", webAuthLogoutPath, "", "Cookie", cookie(state.Alice), webCSRFHeader, state.Alice.CSRF))
+		report("use alice after logout", do("GET", "/api/tags", "", "Cookie", cookie(state.Alice)))
+		state.Clock += 20 * 60
+	case "expire":
+		report("expire alice revoked", do("GET", "/api/tags", "", "Cookie", cookie(state.Alice)))
+		report("expire root idle refresh", do("GET", "/api/tags", "", "Cookie", cookie(state.Root)))
+		state.Clock += 13 * 3600
+		now = time.Unix(state.Clock, 0)
+		report("expire token after 13h", do("GET", "/api/tags", "", "Cookie", cookie(state.Token)))
+		report("expire session view", do("GET", webAuthSessionPath, "", "Cookie", cookie(state.Token)))
+	}
+	for _, line := range logs {
+		state.Report = append(state.Report, "log "+riirAPISession8.ReplaceAllString(line, "session=<sid>"))
+	}
+	data, _ := json.MarshalIndent(state, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(result, []byte(strings.Join(state.Report, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type riirAPIRecorder struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (r *riirAPIRecorder) Header() http.Header { return r.header }
+func (r *riirAPIRecorder) WriteHeader(code int) {
+	if r.code == 0 {
+		r.code = code
+	}
+}
+func (r *riirAPIRecorder) Write(p []byte) (int, error) {
+	if r.code == 0 {
+		r.code = 200
+	}
+	return r.body.Write(p)
+}
+
+// ---- TLS certificates across implementations ----
+
+// TestRIIRAPITLSInterop: RIIR_API_TLS_STEP generate|serve with
+// RIIR_API_TLS_DIR. generate writes tls/panel.crt and panel.key; serve
+// loads the pair the other side wrote (it must not create a new one),
+// serves it on loopback with the protocol split and reports what clients
+// see in RIIR_API_TLS_RESULT.
+func TestRIIRAPITLSInterop(t *testing.T) {
+	step, dir, result := os.Getenv("RIIR_API_TLS_STEP"), os.Getenv("RIIR_API_TLS_DIR"), os.Getenv("RIIR_API_TLS_RESULT")
+	if step == "" {
+		t.Skip("set RIIR_API_TLS_STEP")
+	}
+	cfg := riirAPIProfileConfig("tls")
+	var lines []string
+	switch step {
+	case "generate":
+		panel, err := setupPanelTLS(cfg, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, "generated "+panel.fingerprint)
+	case "serve":
+		certPath, _ := panelTLSPaths(dir)
+		fingerprint, leaf, err := panelCertificateFileFingerprint(certPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		panel, err := setupPanelTLS(cfg, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, fmt.Sprintf("file %s served %s same %v", fingerprint, panel.fingerprint, fingerprint == panel.fingerprint))
+		var ips []string
+		for _, ip := range leaf.IPAddresses {
+			ips = append(ips, ip.String())
+		}
+		lines = append(lines, fmt.Sprintf("leaf cn %q dns %v has-loopback %v ten-years %v", leaf.Subject.CommonName, leaf.DNSNames[:1], strings.Contains(strings.Join(ips, ","), "127.0.0.1"), leaf.NotAfter.Sub(leaf.NotBefore) > 9*365*24*time.Hour))
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		handler := buildAPIHandler(cfg, openTestDB(t), &ProcessManager{})
+		server := serveAPIListener(ln, handler, panel, nil, riirAPIServerParams)
+		defer server.Close()
+		for _, proto := range []string{"h2", "http/1.1"} {
+			client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}}, ForceAttemptHTTP2: proto == "h2"}}
+			resp, err := client.Get("https://" + addr + "/healthz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			lines = append(lines, fmt.Sprintf("tls %s: %s %d %s cert %s", proto, resp.Proto, resp.StatusCode, strings.TrimSpace(string(body)), panelCertificateFingerprint(resp.TLS.PeerCertificates[0].Raw)))
+			client.CloseIdleConnections()
+		}
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		lines = append(lines, fmt.Sprintf("plain loopback: %d", resp.StatusCode))
+		noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req, _ := http.NewRequest("GET", "http://"+addr+"/api/tags", nil)
+		req.Header.Set("X-Forwarded-For", "198.51.100.9")
+		resp, err = noFollow.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		lines = append(lines, fmt.Sprintf("plain relayed: %d %s", resp.StatusCode, strings.ReplaceAll(resp.Header.Get("Location"), addr, "{{addr}}")))
+	}
+	if err := os.WriteFile(result, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- shutdown ----
+
+// TestRIIRAPIShutdown reports what clients see when the panel shuts down:
+// a connection that never sent a request, an idle keep-alive connection
+// and a request in flight. RIIR_API_SHUTDOWN_RESULT names the report.
+func TestRIIRAPIShutdown(t *testing.T) {
+	result := os.Getenv("RIIR_API_SHUTDOWN_RESULT")
+	if result == "" {
+		t.Skip("set RIIR_API_SHUTDOWN_RESULT")
+	}
+	started := make(chan struct{}, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			started <- struct{}{}
+			time.Sleep(700 * time.Millisecond)
+		}
+		_, _ = io.WriteString(w, "done "+r.URL.Path)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	server := serveAPIListener(ln, handler, nil, nil, riirAPIServerParams)
+	defer server.Close()
+	var lines []string
+	fresh, _ := net.Dial("tcp", addr)
+	idle, _ := net.Dial("tcp", addr)
+	fmt.Fprintf(idle, "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")
+	idleReader := bufio.NewReader(idle)
+	first, err := riirAPIReadResponse(idleReader, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines = append(lines, fmt.Sprintf("idle first: %d %q connection=%q", first.Status, first.Body, riirAPIHeader(first, "Connection")))
+	busy, _ := net.Dial("tcp", addr)
+	fmt.Fprintf(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-started
+	begin := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		done <- server.Shutdown(ctx)
+	}()
+	busyResp, err := riirAPIReadResponse(bufio.NewReader(busy), false)
+	if err != nil {
+		lines = append(lines, "busy: "+err.Error())
+	} else {
+		lines = append(lines, fmt.Sprintf("busy: %d %q connection=%q", busyResp.Status, busyResp.Body, riirAPIHeader(busyResp, "Connection")))
+	}
+	shutdownErr := <-done
+	elapsed := time.Since(begin)
+	lines = append(lines, fmt.Sprintf("shutdown: err=%v within-2s=%v waited-for-busy=%v", shutdownErr, elapsed < 2*time.Second, elapsed >= 500*time.Millisecond))
+	for name, conn := range map[string]net.Conn{"fresh": fresh, "idle": idle} {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := conn.Read(make([]byte, 1))
+		lines = append(lines, fmt.Sprintf("%s after shutdown: closed=%v", name, n == 0 && err != nil && !isTimeout(err)))
+	}
+	_, err = net.DialTimeout("tcp", addr, time.Second)
+	lines = append(lines, fmt.Sprintf("dial after shutdown refused=%v", err != nil))
+	sort.Strings(lines[len(lines)-3 : len(lines)-1])
+	if err := os.WriteFile(result, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+func riirAPIHeader(res *riirAPIResult, name string) string {
+	for _, h := range res.Headers {
+		if strings.EqualFold(h[0], name) {
+			return h[1]
+		}
+	}
+	return ""
+}
+
+var _ = hmac.Equal

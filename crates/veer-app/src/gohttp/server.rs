@@ -1,0 +1,869 @@
+//! Go `http.Server` on hyper: one accept loop, HTTP/1.1 on plain
+//! connections, and on TLS connections HTTP/2 or HTTP/1.1 by ALPN (Go's
+//! `ServeTLS`; no h2c). With [`ServerConfig::tls`] set, both protocols
+//! share the listener and the first byte of a connection picks one
+//! (api_listener.go: 0x16 is a TLS handshake), waiting at most 10 s for it.
+//!
+//! Go's timeouts and limits:
+//! - ReadHeaderTimeout from the first byte of a request (from the start of
+//!   a new connection for its first request), IdleTimeout between
+//!   requests, both closing the connection;
+//! - ReadTimeout over the whole request: a body read past it fails with
+//!   "i/o timeout";
+//! - WriteTimeout from the end of the request header: a response not sent
+//!   by then is lost and the connection closed (an HTTP/2 stream reset);
+//! - MaxHeaderBytes (+4096 like Go) on the request head: 431;
+//! - the TLS handshake bounded by the shortest of the three timeouts.
+//!
+//! Handlers run on tokio's blocking pool; a panicking handler closes its
+//! connection without a response (an HTTP/2 stream reset), as Go's server
+//! recovers it (`http: panic serving <addr>: <value>`).
+//!
+//! `shutdown` stops accepting, closes connections that have not sent a
+//! request (Go's StateNew and StateIdle: Veer's apiFreshConns sweep and
+//! `closeIdleConns`), lets requests in flight finish and waits for every
+//! connection; `close` drops them all.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::http::{HeaderName, HeaderValue, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
+
+use super::header::{canonical_mime_header_key, trim_string, Header};
+use super::request::{Body, BodySource, ConnShared, Request, RequestContext, StreamSource, TlsState};
+use super::response::{Framing, ResponseWriter};
+use super::url;
+use super::{status_text, BoxHandler};
+
+/// Go `http.DefaultMaxHeaderBytes`.
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 1 << 20;
+
+/// The `http.Server` fields the daemon sets; `None` is Go's zero (no
+/// limit).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerParams {
+    pub read_header_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+    pub write_timeout: Option<Duration>,
+    pub idle_timeout: Option<Duration>,
+    /// 0 is Go's default (1 MiB).
+    pub max_header_bytes: usize,
+}
+
+impl ServerParams {
+    fn header_timeout(&self) -> Option<Duration> {
+        self.read_header_timeout.or(self.read_timeout)
+    }
+
+    fn idle(&self) -> Option<Duration> {
+        self.idle_timeout.or(self.read_timeout)
+    }
+
+    /// Go `tlsHandshakeTimeout`: the shortest non-zero of the three.
+    fn tls_handshake_timeout(&self) -> Option<Duration> {
+        [self.read_header_timeout, self.read_timeout, self.write_timeout].into_iter().flatten().min()
+    }
+
+    fn max_header(&self) -> usize {
+        if self.max_header_bytes == 0 {
+            DEFAULT_MAX_HEADER_BYTES
+        } else {
+            self.max_header_bytes
+        }
+    }
+}
+
+/// The TLS side of a server.
+pub struct TlsSetup {
+    pub config: Arc<rustls::ServerConfig>,
+    pub handler: BoxHandler,
+    /// Blocking work before each handshake (the configured certificate's
+    /// reload check); run on the blocking pool.
+    pub before_handshake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub struct ServerConfig {
+    pub params: ServerParams,
+    /// Serves plain HTTP connections.
+    pub plain_handler: BoxHandler,
+    /// With TLS, the first byte of each connection picks the protocol.
+    pub tls: Option<TlsSetup>,
+}
+
+const STATE_RUNNING: u8 = 0;
+const STATE_SHUTDOWN: u8 = 1;
+const STATE_CLOSED: u8 = 2;
+
+struct Shared {
+    cfg: ServerConfig,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    state: watch::Sender<u8>,
+    active: AtomicUsize,
+    idle: Notify,
+    next_id: AtomicU64,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    conns: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+}
+
+/// A running server (Go `*http.Server` after `Serve`).
+#[derive(Clone)]
+pub struct Server {
+    shared: Arc<Shared>,
+    local_addr: SocketAddr,
+}
+
+/// Go `net.TCPAddr.String()`: IPv4-mapped addresses print as IPv4.
+pub fn go_addr_string(addr: &SocketAddr) -> String {
+    let ip = veer_sys::goip::ip_string(&addr.ip());
+    super::join_host_port(&ip, &addr.port().to_string())
+}
+
+struct ConnGuard {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.shared.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        if self.shared.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shared.idle.notify_waiters();
+        }
+    }
+}
+
+impl Server {
+    /// Go `srv.Serve(listener)` (and `ServeTLS` with `cfg.tls`): serves on
+    /// the current tokio runtime until `shutdown` or `close`.
+    pub fn serve(listener: std::net::TcpListener, cfg: ServerConfig) -> io::Result<Server> {
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let listener = TcpListener::from_std(listener)?;
+        let acceptor = cfg.tls.as_ref().map(|t| tokio_rustls::TlsAcceptor::from(Arc::clone(&t.config)));
+        let (state, _) = watch::channel(STATE_RUNNING);
+        let shared = Arc::new(Shared {
+            cfg,
+            acceptor,
+            state,
+            active: AtomicUsize::new(0),
+            idle: Notify::new(),
+            next_id: AtomicU64::new(1),
+            accept_task: Mutex::new(None),
+            conns: Mutex::new(HashMap::new()),
+        });
+        let task = tokio::spawn(accept_loop(Arc::clone(&shared), listener));
+        *shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        Ok(Server { shared, local_addr })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Go `srv.Shutdown(ctx)` with a deadline: Err("context deadline
+    /// exceeded") when connections remain.
+    pub async fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+        let current = *self.shared.state.borrow();
+        self.shared.state.send_replace(STATE_SHUTDOWN.max(current));
+        let accept = self.shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(task) = accept {
+            task.abort();
+            // The aborted task has dropped (closed) the listener once its
+            // handle resolves: Go's Shutdown closes the listeners first.
+            let _ = task.await;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.shared.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.active.load(Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return if self.shared.active.load(Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err("context deadline exceeded".into())
+                };
+            }
+        }
+    }
+
+    /// Go `srv.Close()`: closes the listener and every connection.
+    pub fn close(&self) {
+        self.shared.state.send_replace(STATE_CLOSED);
+        if let Some(task) = self.shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
+        for (_, handle) in self.shared.conns.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            handle.abort();
+        }
+    }
+
+    /// The number of open connections (tests).
+    pub fn open_connections(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+}
+
+async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match listener.accept().await {
+            Ok((tcp, remote)) => {
+                delay = Duration::from_millis(5);
+                if *shared.state.borrow() != STATE_RUNNING {
+                    return;
+                }
+                let _ = tcp.set_nodelay(true);
+                let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+                shared.active.fetch_add(1, Ordering::SeqCst);
+                let guard = ConnGuard { shared: Arc::clone(&shared), id };
+                let task_shared = Arc::clone(&shared);
+                let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+                let handle = tokio::spawn(async move {
+                    let _guard = guard;
+                    serve_tcp(task_shared, tcp, remote).await;
+                });
+                conns.insert(id, handle.abort_handle());
+            }
+            Err(err) => {
+                // Go's Serve backs off on temporary accept errors.
+                veer_gocompat::log::printf!("http: Accept error: {}; retrying in {}", err, veer_gocompat::time::GoDuration::from_std(delay).go_string());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// Go `apiTLSRecordHandshake`.
+const TLS_RECORD_HANDSHAKE: u8 = 0x16;
+/// Go `apiProtocolPeekWait`.
+const PROTOCOL_PEEK_WAIT: Duration = Duration::from_secs(10);
+
+async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
+    let local = tcp.local_addr().ok();
+    let mut state = shared.state.subscribe();
+    let Some(acceptor) = shared.acceptor.clone() else {
+        let handler = Arc::clone(&shared.cfg.plain_handler);
+        serve_http1(&shared, tcp, remote, local, None, handler, state).await;
+        return;
+    };
+    let mut first = [0u8; 1];
+    let peeked = tokio::select! {
+        r = tokio::time::timeout(PROTOCOL_PEEK_WAIT, tcp.peek(&mut first)) => r,
+        _ = state.wait_for(|s| *s != STATE_RUNNING) => return,
+    };
+    match peeked {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => return,
+    }
+    if first[0] != TLS_RECORD_HANDSHAKE {
+        let handler = Arc::clone(&shared.cfg.plain_handler);
+        serve_http1(&shared, tcp, remote, local, None, handler, state).await;
+        return;
+    }
+    let tls = shared.cfg.tls.as_ref().expect("tls setup");
+    if let Some(hook) = tls.before_handshake.clone() {
+        let _ = tokio::task::spawn_blocking(move || hook()).await;
+    }
+    let handler = Arc::clone(&tls.handler);
+    let handshake = async { acceptor.accept(tcp).await };
+    let result = match shared.cfg.params.tls_handshake_timeout() {
+        Some(d) => tokio::select! {
+            r = tokio::time::timeout(d, handshake) => r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")).and_then(|r| r),
+            _ = state.wait_for(|s| *s != STATE_RUNNING) => return,
+        },
+        None => tokio::select! {
+            r = handshake => r,
+            _ = state.wait_for(|s| *s != STATE_RUNNING) => return,
+        },
+    };
+    let stream = match result {
+        Ok(s) => s,
+        Err(err) => {
+            veer_gocompat::log::printf!("http: TLS handshake error from {}: {}", go_addr_string(&remote), err);
+            return;
+        }
+    };
+    let (_, conn) = stream.get_ref();
+    let tls_state = TlsState {
+        negotiated_protocol: conn.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default(),
+        server_name: conn.server_name().unwrap_or_default().to_string(),
+    };
+    if tls_state.negotiated_protocol == "h2" {
+        serve_http2(&shared, stream, remote, local, tls_state, handler, state).await;
+    } else {
+        serve_http1(&shared, stream, remote, local, Some(tls_state), handler, state).await;
+    }
+}
+
+/// Where an HTTP/1 connection is between requests (Go's conn states).
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    /// Waiting for a request head; `first_byte` once one started.
+    AwaitingHead { since: Instant, first_byte: Option<Instant>, first_request: bool },
+    /// A request is being served; its header was read at `header_done`.
+    InRequest { header_done: Instant },
+}
+
+struct ConnTimers {
+    phase: Mutex<Phase>,
+    changed: Notify,
+}
+
+impl ConnTimers {
+    fn new() -> Arc<ConnTimers> {
+        Arc::new(ConnTimers {
+            phase: Mutex::new(Phase::AwaitingHead { since: Instant::now(), first_byte: None, first_request: true }),
+            changed: Notify::new(),
+        })
+    }
+
+    fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, phase: Phase) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
+        self.changed.notify_waiters();
+    }
+
+    fn note_read(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if let Phase::AwaitingHead { first_byte: first @ None, .. } = &mut *phase {
+            *first = Some(Instant::now());
+            drop(phase);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// The request's start for Go's ReadTimeout, when a request began.
+    fn request_start(&self) -> Instant {
+        match self.phase() {
+            Phase::AwaitingHead { since, first_byte, first_request } => {
+                if first_request {
+                    since
+                } else {
+                    first_byte.unwrap_or(since)
+                }
+            }
+            Phase::InRequest { header_done } => header_done,
+        }
+    }
+
+    fn deadline(&self, params: &ServerParams) -> Option<Instant> {
+        match self.phase() {
+            Phase::AwaitingHead { since, first_byte, first_request } => {
+                if first_request {
+                    params.header_timeout().map(|d| since + d)
+                } else {
+                    match first_byte {
+                        None => params.idle().map(|d| since + d),
+                        Some(t) => params.header_timeout().map(|d| t + d),
+                    }
+                }
+            }
+            Phase::InRequest { header_done } => params.write_timeout.map(|d| header_done + d),
+        }
+    }
+
+    /// Whether the connection has not started a request (Go StateNew or
+    /// StateIdle).
+    fn fresh(&self) -> bool {
+        matches!(self.phase(), Phase::AwaitingHead { first_byte: None, .. })
+    }
+}
+
+/// An IO that tells [`ConnTimers`] when request bytes arrive.
+struct TimedIo<T> {
+    inner: T,
+    timers: Arc<ConnTimers>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            if buf.filled().len() > before {
+                self.timers.note_read();
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+/// The response body: Go's buffered response, then a signal that it was
+/// written (or dropped).
+pub(crate) struct RespBody {
+    data: Option<Bytes>,
+    exact: Option<u64>,
+    _done: Option<DoneGuard>,
+}
+
+enum DoneGuard {
+    H1(Arc<ConnTimers>),
+    H2(Arc<StreamCount>),
+}
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        match self {
+            DoneGuard::H1(timers) => {
+                timers.set(Phase::AwaitingHead { since: Instant::now(), first_byte: None, first_request: false });
+            }
+            DoneGuard::H2(count) => count.end(),
+        }
+    }
+}
+
+impl hyper::body::Body for RespBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Ready(self.data.take().map(|d| Ok(Frame::data(d))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.exact {
+            Some(n) => SizeHint::with_exact(n),
+            None => SizeHint::default(),
+        }
+    }
+}
+
+struct StreamCount {
+    active: Mutex<(usize, Instant)>,
+    changed: Notify,
+}
+
+impl StreamCount {
+    fn begin(&self) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        self.changed.notify_waiters();
+    }
+
+    fn end(&self) {
+        let mut a = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        a.0 = a.0.saturating_sub(1);
+        if a.0 == 0 {
+            a.1 = Instant::now();
+        }
+        drop(a);
+        self.changed.notify_waiters();
+    }
+
+    fn idle_since(&self) -> Option<Instant> {
+        let a = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        (a.0 == 0).then_some(a.1)
+    }
+}
+
+struct ConnInfo {
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    tls: Option<TlsState>,
+    params: ServerParams,
+    handler: BoxHandler,
+    h2: bool,
+}
+
+/// Go's `badRequestError` answers and other replies the server writes
+/// before any handler runs.
+fn server_reply(status: u16, body: &str) -> hyper::Response<RespBody> {
+    let mut res = hyper::Response::new(RespBody { data: Some(Bytes::from(body.to_string())), exact: Some(body.len() as u64), _done: None });
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+    let h = res.headers_mut();
+    h.insert(HeaderName::from_static("content-type"), HeaderValue::from_static("text/plain; charset=utf-8"));
+    h.insert(HeaderName::from_static("connection"), HeaderValue::from_static("close"));
+    set_reason(&mut res, status);
+    res
+}
+
+fn set_reason(res: &mut hyper::Response<RespBody>, status: u16) {
+    let text = status_text(status);
+    let reason = if text.is_empty() { format!("status code {status}") } else { text.to_string() };
+    if res.status().canonical_reason() != Some(reason.as_str()) {
+        if let Ok(phrase) = hyper::ext::ReasonPhrase::try_from(reason) {
+            res.extensions_mut().insert(phrase);
+        }
+    }
+}
+
+/// Go `httpguts.ValidHostHeader`.
+fn valid_host_header(h: &str) -> bool {
+    h.bytes().all(|c| c.is_ascii_alphanumeric() || b"!$%&()*+,-.:;=['_~]".contains(&c))
+}
+
+/// Go's `readRequest` checks and conversion into a [`Request`].
+fn build_request(
+    req: hyper::Request<Incoming>,
+    info: &ConnInfo,
+    body_deadline: Option<Instant>,
+) -> Result<Request, hyper::Response<RespBody>> {
+    let (parts, incoming) = req.into_parts();
+    let (proto, major, minor) = match parts.version {
+        hyper::Version::HTTP_10 => ("HTTP/1.0", 1, 0),
+        hyper::Version::HTTP_2 => ("HTTP/2.0", 2, 0),
+        hyper::Version::HTTP_09 => ("HTTP/0.9", 0, 9),
+        _ => ("HTTP/1.1", 1, 1),
+    };
+    let mut header = Header::new();
+    let mut hosts: Vec<String> = Vec::new();
+    for (name, value) in parts.headers.iter() {
+        let value = trim_string(&String::from_utf8_lossy(value.as_bytes())).to_string();
+        let key = canonical_mime_header_key(name.as_str());
+        if key == "Host" {
+            hosts.push(value);
+            continue;
+        }
+        header.add_raw(key, value);
+    }
+    let request_uri = if info.h2 {
+        parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into())
+    } else {
+        parts.uri.to_string()
+    };
+    // Go's statusError answers: the text in the status line and the body.
+    let bad = |msg: &str| {
+        let mut res = server_reply(400, &format!("400 Bad Request: {msg}"));
+        if let Ok(phrase) = hyper::ext::ReasonPhrase::try_from(format!("Bad Request: {msg}")) {
+            res.extensions_mut().insert(phrase);
+        }
+        res
+    };
+    let url = match url::parse_request_uri(&request_uri) {
+        Ok(u) => u,
+        Err(_) => return Err(server_reply(400, "400 Bad Request")),
+    };
+    let mut host = if info.h2 { parts.uri.authority().map(|a| a.as_str().to_string()).unwrap_or_default() } else { url.host.clone() };
+    if !info.h2 {
+        if hosts.len() > 1 {
+            // Go: a plain error (not a statusError), so the generic reply.
+            return Err(server_reply(400, "400 Bad Request"));
+        }
+        if (major, minor) >= (1, 1) && hosts.is_empty() && parts.method != hyper::Method::CONNECT {
+            return Err(bad("missing required Host header"));
+        }
+        if let Some(h) = hosts.first() {
+            if !valid_host_header(h) {
+                return Err(bad("malformed Host header"));
+            }
+        }
+        if host.is_empty() {
+            host = hosts.first().cloned().unwrap_or_default();
+        }
+    }
+    if (major, minor) >= (1, 1) {
+        let expect = header.get("Expect").to_string();
+        if !expect.is_empty() && !expect.split(',').any(|t| trim_string(t).eq_ignore_ascii_case("100-continue")) {
+            let mut res = server_reply(417, "");
+            res.headers_mut().remove("content-type");
+            return Err(res);
+        }
+    }
+    use hyper::body::Body as _;
+    let content_length = match incoming.size_hint().exact() {
+        Some(n) => n as i64,
+        None if incoming.is_end_stream() => 0,
+        None => -1,
+    };
+    let shared = Arc::new(ConnShared::default());
+    let src = if content_length == 0 {
+        BodySource::Empty
+    } else {
+        BodySource::Stream(StreamSource {
+            incoming: Some(incoming),
+            buf: Bytes::new(),
+            handle: tokio::runtime::Handle::current(),
+            deadline: body_deadline,
+        })
+    };
+    Ok(Request {
+        method: parts.method.as_str().to_string(),
+        url,
+        proto: proto.to_string(),
+        proto_major: major,
+        proto_minor: minor,
+        header,
+        host,
+        remote_addr: go_addr_string(&info.remote),
+        local_addr: info.local,
+        tls: info.tls.clone(),
+        content_length,
+        request_uri,
+        body: Body::new(src, shared),
+        ctx: RequestContext::default(),
+    })
+}
+
+/// Go `globalOptionsHandler`: 200 with an empty body; up to 4 KiB of a
+/// request body is read.
+fn global_options_handler(w: &mut ResponseWriter, r: &mut Request) {
+    w.header().set("Content-Length", "0");
+    if r.content_length != 0 {
+        r.body.limit(4 << 10);
+        let _ = std::io::copy(&mut r.body, &mut std::io::sink());
+    }
+}
+
+struct CancelOnDrop(RequestContext);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Runs the handler for one request and builds hyper's response.
+async fn handle(
+    req: hyper::Request<Incoming>,
+    info: Arc<ConnInfo>,
+    start: Instant,
+    done: DoneGuard,
+) -> Result<hyper::Response<RespBody>, io::Error> {
+    let body_deadline = info.params.read_timeout.map(|d| start + d);
+    let write_deadline = info.params.write_timeout.map(|d| Instant::now() + d);
+    let mut r = match build_request(req, &info, body_deadline) {
+        Ok(r) => r,
+        Err(mut res) => {
+            res.body_mut()._done = Some(done);
+            return Ok(res);
+        }
+    };
+    let _cancel = CancelOnDrop(r.ctx.clone());
+    // Go serverHandler: "OPTIONS *" goes to globalOptionsHandler.
+    let handler: BoxHandler =
+        if r.request_uri == "*" && r.method == "OPTIONS" { Arc::new(global_options_handler) } else { Arc::clone(&info.handler) };
+    let method = r.method.clone();
+    let proto11 = r.proto_at_least(1, 1);
+    let remote = r.remote_addr.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        let mut w = ResponseWriter::for_request(&r);
+        handler.serve_http(&mut w, &mut r);
+        let finished = w.finish(&method, proto11);
+        drop(r);
+        finished
+    });
+    let joined = match write_deadline {
+        Some(d) => match tokio::time::timeout_at(d, job).await {
+            Ok(j) => j,
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
+        },
+        None => job.await,
+    };
+    let f = match joined {
+        Ok(f) => f,
+        Err(err) => {
+            let msg = if err.is_panic() {
+                let payload = err.into_panic();
+                if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = payload.downcast_ref::<&str>() {
+                    s.to_string()
+                } else {
+                    "panic".into()
+                }
+            } else {
+                "handler cancelled".into()
+            };
+            veer_gocompat::log::printf!("http: panic serving {remote}: {msg}");
+            return Err(io::Error::other(msg));
+        }
+    };
+    let exact = match f.framing {
+        Framing::Length(n) => Some(n),
+        Framing::NoBody => Some(0),
+        Framing::Chunked | Framing::Close => None,
+    };
+    let data = if f.body.is_empty() { None } else { Some(Bytes::from(f.body)) };
+    let mut res = hyper::Response::new(RespBody { data, exact, _done: Some(done) });
+    *res.status_mut() = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let headers = res.headers_mut();
+    for (key, values) in f.header.iter() {
+        let Ok(name) = HeaderName::from_bytes(key.to_ascii_lowercase().as_bytes()) else { continue };
+        for v in values {
+            let v: String = v.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+            if let Ok(value) = HeaderValue::from_str(trim_string(&v)) {
+                headers.append(name.clone(), value);
+            }
+        }
+    }
+    if !info.h2 {
+        set_reason(&mut res, f.status);
+    }
+    Ok(res)
+}
+
+async fn serve_http1<IO>(
+    shared: &Arc<Shared>,
+    io: IO,
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    tls: Option<TlsState>,
+    handler: BoxHandler,
+    mut state: watch::Receiver<u8>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let params = shared.cfg.params;
+    let timers = ConnTimers::new();
+    let info = Arc::new(ConnInfo { remote, local, tls, params, handler, h2: false });
+    let svc_timers = Arc::clone(&timers);
+    let service = hyper::service::service_fn(move |req| {
+        let start = svc_timers.request_start();
+        svc_timers.set(Phase::InRequest { header_done: Instant::now() });
+        let done = DoneGuard::H1(Arc::clone(&svc_timers));
+        handle(req, Arc::clone(&info), start, done)
+    });
+    let max = params.max_header() + 4096;
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(None)
+        .title_case_headers(true)
+        .half_close(true)
+        .max_headers(512)
+        .max_header_size(max)
+        .max_buf_size(max + 8192);
+    let conn = builder.serve_connection(TokioIo::new(TimedIo { inner: io, timers: Arc::clone(&timers) }), service);
+    tokio::pin!(conn);
+    let mut graceful = false;
+    loop {
+        if !graceful && *state.borrow() == STATE_SHUTDOWN {
+            if timers.fresh() {
+                return;
+            }
+            conn.as_mut().graceful_shutdown();
+            graceful = true;
+        }
+        if *state.borrow() == STATE_CLOSED {
+            return;
+        }
+        // Registered before the deadline is read, so no phase change is
+        // missed in between.
+        let changed = timers.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let deadline = timers.deadline(&params);
+        tokio::select! {
+            _ = conn.as_mut() => return,
+            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
+                if timers.deadline(&params).map(|d| d <= Instant::now()).unwrap_or(false) {
+                    return;
+                }
+            }
+            _ = changed => {}
+            r = state.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                if graceful && timers.fresh() {
+                    return;
+                }
+            }
+        }
+        if graceful && timers.fresh() {
+            return;
+        }
+    }
+}
+
+async fn serve_http2<IO>(
+    shared: &Arc<Shared>,
+    io: IO,
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    tls: TlsState,
+    handler: BoxHandler,
+    mut state: watch::Receiver<u8>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let params = shared.cfg.params;
+    let info = Arc::new(ConnInfo { remote, local, tls: Some(tls), params, handler, h2: true });
+    let streams = Arc::new(StreamCount { active: Mutex::new((0, Instant::now())), changed: Notify::new() });
+    let svc_streams = Arc::clone(&streams);
+    let service = hyper::service::service_fn(move |req| {
+        svc_streams.begin();
+        let done = DoneGuard::H2(Arc::clone(&svc_streams));
+        handle(req, Arc::clone(&info), Instant::now(), done)
+    });
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    builder.timer(TokioTimer::new()).max_header_list_size((params.max_header() + 10 * 32) as u32);
+    let conn = builder.serve_connection(TokioIo::new(io), service);
+    tokio::pin!(conn);
+    let mut graceful = false;
+    loop {
+        if !graceful && *state.borrow() == STATE_SHUTDOWN {
+            conn.as_mut().graceful_shutdown();
+            graceful = true;
+        }
+        if *state.borrow() == STATE_CLOSED {
+            return;
+        }
+        let changed = streams.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let idle_deadline = params.idle().and_then(|d| streams.idle_since().map(|s| s + d));
+        tokio::select! {
+            _ = conn.as_mut() => return,
+            _ = async { match idle_deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
+                if params.idle().and_then(|d| streams.idle_since().map(|s| s + d)).map(|d| d <= Instant::now()).unwrap_or(false) && !graceful {
+                    conn.as_mut().graceful_shutdown();
+                    graceful = true;
+                }
+            }
+            _ = changed => {}
+            r = state.changed() => {
+                if r.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}

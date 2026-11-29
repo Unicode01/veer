@@ -27,6 +27,9 @@ cap-std = "4"
 # the veer_kfuncs module `veer kfuncs build/status` checks. Already in the
 # lock file through aya-obj.
 object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+# internal/unixcrypt (3d-2a): the system account password hashes of the web
+# login (system_accounts.rs).
+veer-unixcrypt = { path = "../veer-unixcrypt" }
 # internal/netservice: the IPv6 assignment runtime (ipv6_assignment_runtime.rs,
 # all platforms: Go aliases its types), and on Linux the netlink monitor
 # (procmgr_kernel_netlink_linux.rs) tells the DHCP and RA servers when
@@ -47,7 +50,12 @@ socket2 = { version = "0.6", features = ["all"] }
 # the sites' HTTP port (HTTP/1.1 framing, keep-alive, pipelining, 100
 # continue, upgrades). hyper-util only for its tokio IO adapter and timer;
 # http-body-util for the empty and full bodies of the proxy's own replies.
-hyper = { version = "1", features = ["http1", "server", "client"] }
+#
+# 3d-2a: the management API server (gohttp/server.rs) serves HTTP/1.1 on
+# plain connections and, like Go's ServeTLS, HTTP/2 or HTTP/1.1 by ALPN on
+# TLS ("http2": hyper's h2 server; no h2c). hyper-util's TokioExecutor runs
+# the HTTP/2 streams ("tokio" feature, already enabled).
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"

@@ -23,6 +23,9 @@
 //! OUT_DIR/plugin_native_workers.rs; without any, nothing is embedded and
 //! the worker comes from VEER_PLUGIN_WORKER or a file next to the
 //! executable, as in Go.
+//!
+//! The WebUI (Go api.go `//go:embed web`, 3d-2a): internal/app/web is
+//! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs.
 
 use std::env;
 use std::fs;
@@ -104,6 +107,7 @@ fn main() {
         copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
     }
     embed_plugin_workers(&manifest, &out, linux);
+    embed_web_ui(&manifest, &out);
     if kfuncs {
         for name in KFUNCS_OBJECTS {
             copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
@@ -115,4 +119,40 @@ fn main() {
             copy_or_empty(&source.join(name), &dest.join(name), linux, "veer_kfuncs source");
         }
     }
+}
+
+/// The WebUI (Go internal/app/api.go `//go:embed web`): every file under
+/// internal/app/web except names starting with '.' or '_' (Go's rule for
+/// a directory pattern), listed in OUT_DIR/web_files.rs for api.rs.
+fn embed_web_ui(manifest: &Path, out: &Path) {
+    fn collect(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.starts_with('_') {
+                continue;
+            }
+            let path = entry.path();
+            let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if path.is_dir() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                collect(&path, &child, files);
+            } else {
+                files.push((child, path));
+            }
+        }
+    }
+    let root = manifest.join("..").join("..").join("internal").join("app").join("web");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut files = Vec::new();
+    collect(&root, "", &mut files);
+    files.sort();
+    let mut src = String::from("/// internal/app/web as Go embeds it (`//go:embed web`).\npub static WEB_FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let abs = path;
+        src.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", abs.display().to_string()));
+    }
+    src.push_str("];\n");
+    fs::write(out.join("web_files.rs"), src).expect("write web_files.rs");
 }
