@@ -66,7 +66,8 @@ Status: `todo` → `running` → `merged` (with commit).
 
 | Group | Go files | Lines | Status |
 |---|---|---|---|
-| 3d-1 process manager | procmgr.go (methods) | ~5.5k | running |
+| 3d-1 process manager | procmgr.go (methods) | ~5.5k | merged: a248e78 (agent, coordinator review); split into procmgr_{workers,ipc,kernel_plan,assign,redistribute,stats,status,shutdown,monitor}.rs; 2150 Go planning cases (candidates, constraints, pressure, fallbacks, reason classes, assignments, status builders, plan log lines, counts, speeds) byte-identical, regenerated on Windows and Linux; live on the box in a private netns: a Rust manager with real workers (TCP/UDP rules, a range, a shared proxy site) through config change, removal, a SIGKILLed worker and a hot restart to a second Rust manager without dropping a live connection, then Go -> Rust and Rust -> Go hot restarts (same userspace-workers.json, same status, the live connection survives); accept loop is a tokio task, each worker connection a blocking thread with the write lock in the connection; own children waited with waitid(WNOWAIT) and killed through their Child handle (coordinator: replaced a 25 ms try_wait poll per worker); 21 Go tests of procmgr_kernel_retry_partial and procmgr_managed_network_reload never ported (they waited for 3d-1) go to 3d-1b |
+| 3d-1b orphan tests | the 16 incremental retry tests of procmgr_kernel_retry_partial_test.go and 5 of procmgr_managed_network_reload_test.go | tests | running |
 | 3d-2 API core | api.go, api_request.go, api_enabled.go, api_pprof.go, api_validation.go, api_listener.go | ~5.6k | todo |
 | 3d-3 API areas and auth | api_ipv6.go, api_managed_network{s,_reservations}.go, api_tls.go, api_plugin_*.go (8 files), web_auth.go, web_auth_api.go, system_accounts.go | ~5.4k | todo |
 | coordinator | run.go, cli_main.go, tls_cli.go, main.go wiring, startup/shutdown order | ~0.6k | todo |
