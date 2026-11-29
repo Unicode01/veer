@@ -122,25 +122,22 @@ jobs:
 
   platform-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A release build of veer per image, with the Rust toolchain bootstrap
+    # installs for a source build (scripts/verify-distro-build.sh).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         image: ["debian:11", "ubuntu:22.04", "rockylinux:9", "fedora:latest", "alpine:3.19"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build with distribution dependencies and compiler
+      - name: Build from source as bootstrap does and start the static binary
         env:
           PLATFORM_IMAGE: ${{ matrix.image }}
         run: |
           docker run --rm \
             --env VEER_PLATFORM_TEST_CONTAINER=1 \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
-            --mount "type=bind,source=$(go env GOROOT),target=/opt/veer-go,readonly" \
             "$PLATFORM_IMAGE" sh /src/scripts/verify-distro-build.sh
 
   platform-runtime:

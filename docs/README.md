@@ -477,10 +477,12 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 
 构建要求：
 
-- Go 1.26.11+
+- Rust（stable）与 cargo；veer、插件 worker 和 bundled 原生插件都由 Rust 编译，不再需要 Go
+- 交叉构建与发布：rustup 目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（veer）与 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（插件 worker 与插件），以及 `cargo-zigbuild` 和 zig（`pip install ziglang cargo-zigbuild`）
 - `clang`
 - Debian/Ubuntu 通常需要 `linux-libc-dev`
 - RHEL-compatible/Fedora 通常需要 `kernel-headers`
+- `release.sh` 的发布前检查在 Linux 构建机上按本机目标编译，需要 C 编译器 `cc`
 
 运行内核 dataplane、透明转发或低位端口可能需要：
 
@@ -492,11 +494,13 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 
 ## 构建与测试
 
-本地构建：
+本地构建（本机目标，`target/release/veer`；先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
 
 ```bash
-go build -o veer .
+cargo build --release -p veer
 ```
+
+`cargo build` 的输出目录可用 `CARGO_TARGET_DIR` 改到别处，`release.sh` 与 `scripts/build-native-plugins.sh` 同样使用它。
 
 交叉构建 Linux 二进制：
 
@@ -511,7 +515,7 @@ go build -o veer .
 ./release.sh arm64
 ```
 
-`release.sh` 会先编译并嵌入 core eBPF 对象，同时生成可选的 `veer-plugins.tar.gz` 和独立开发者产物 `veer-plugin-sdk.tar.gz`：
+`release.sh` 用 `cargo zigbuild --release --target <arch>-unknown-linux-musl -p veer` 为每个架构编译一个静态链接的 musl 二进制，其中嵌入 core eBPF 对象和该架构的 glibc 与 musl 两份插件 worker（运行时按宿主 libc 选用）；`VEER_KFUNCS_SUPPORT=1` 时加 `--features veer_kfuncs`。每个二进制编译时生成随机的 `VEER_BUILD_NONCE`（16 字节 hex，即 `veer version --json` 的 `build_id`；自行 `cargo build` 不设置时为空），版本号由 `crates/veer/build.rs` 从 git 读取。没有 cargo-zigbuild 时只能编译本机架构（`VEER_BUILD_PLUGIN_BUNDLE=0`），二进制按本机工具链链接本机 libc。编译前 `release.sh` 在 Linux 构建机上校验 eBPF map ABI 与 stable 插件目录（`crates/veer/tests/release_checks.rs`）。同时生成可选的 `veer-plugins.tar.gz` 和独立开发者产物 `veer-plugin-sdk.tar.gz`：
 
 - `internal/app/ebpf/forward-tc-bpf.o`
 - `internal/app/ebpf/forward-xdp-bpf.o`
@@ -548,7 +552,7 @@ git tag v1.2.3 <已通过 CI 的 main 提交>
 git push origin v1.2.3
 ```
 
-tag 只能使用 `v0.x.y` 或 `v1.x.y`：模块路径没有 `/vN` 后缀，Go 不会把 v2 及以上的 tag 写入二进制。工作流会检查 `veer version` 是否等于 tag，不一致时不发布。bootstrap 默认安装最新 release，因此打 tag 即对所有新部署生效；未打 tag 的 `main` 只影响显式设置 `VEER_REF` 的部署和尚无 release 时的回退构建。
+tag 只能使用 `v0.x.y` 或 `v1.x.y`：`crates/veer/build.rs` 按 Go 模块的版本规则读取 tag（模块路径没有 `/vN` 后缀），v2 及以上的 tag 不会写入二进制。工作流会检查 `veer version` 是否等于 tag，不一致时不发布。bootstrap 默认安装最新 release，因此打 tag 即对所有新部署生效；未打 tag 的 `main` 只影响显式设置 `VEER_REF` 的部署和尚无 release 时的回退构建。
 
 常规测试：
 
@@ -568,7 +572,7 @@ sudo env "PATH=$PATH" VEER_RUN_FLOW_CHURN_AUDIT=1 go test ./internal/app -run '^
 
 它启动真实进程并保持 TCP/UDP 流量，对上联、网桥和子接口做 down/up、脱离与重新加入网桥、删除重建和地址变更，每一步之后读取内核 flow 与 NAT 端口表，要求没有条目指向已不存在的接口、已撤下的规则或旧的规则版本，并核对流量恢复；接口只是短暂失去载波或地址、或全 NAT 端口转发在网桥与成员口路径间变化时，还要求原有 TCP 连接不中断。`VEER_FLOW_CHURN_SCENARIO=<名称>` 只运行单个场景。
 
-兼容性门槛包括：Debian 11、Ubuntu 22.04、Rocky Linux 9、Alpine 3.19 和当前 Fedora 容器中的真实依赖安装与 release 构建；Ubuntu amd64/arm64 原生 Linux 测试和 core dataplane；实际部署 unit 下命名 namespace 的创建、跨服务退出保留、重启复用和删除。容器只验证发行版用户环境与编译器。
+兼容性门槛包括：Debian 11、Ubuntu 22.04、Rocky Linux 9、Alpine 3.19 和当前 Fedora 容器中按 bootstrap 源码构建方式进行的真实依赖安装、Rust 工具链安装与 release 构建，以及在该镜像中启动构建出的静态二进制；Ubuntu amd64/arm64 原生 Linux 测试和 core dataplane；实际部署 unit 下命名 namespace 的创建、跨服务退出保留、重启复用和删除。容器只验证发行版用户环境与编译器。
 
 CI 另外启动官方 Alpine 3.19.8 和 Rocky Linux 9.8 云镜像的 QEMU VM，使用各自默认内核验证实际安装、热更新、崩溃恢复、开机启动、插件沙箱与 TC/XDP 的 IPv4/IPv6 转发和 egress NAT；Alpine 验证 OpenRC 及保留 worker 时的 cgroup 隔离，Rocky 全程保持 SELinux enforcing。镜像固定版本并校验摘要，关键测试被跳过会使验收失败，串口与测试日志保留为 CI artifact。这些结果只覆盖所列镜像与默认策略，自定义内核或 SELinux 策略仍需单独验收。
 

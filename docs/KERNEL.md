@@ -41,13 +41,13 @@ VEER_BUILD_KERNEL_MODULE=1 bash release.sh amd64
 VEER_INSTALL_KERNEL_MODULE=1 bash deploy.sh
 ```
 
-ARM64 主机使用 `arm64`。Go 二进制可以交叉构建；`.ko` 必须匹配目标架构、内核配置、符号版本和 vermagic，不能把一台主机的模块作为通用 Linux 发布物。内核更新后的重建见下文“内核升级”。bootstrap 不自动安装构建模块所需的 headers 和工具。
+ARM64 主机使用 `arm64`。veer 二进制可以交叉构建；`.ko` 必须匹配目标架构、内核配置、符号版本和 vermagic，不能把一台主机的模块作为通用 Linux 发布物。内核更新后的重建见下文“内核升级”。bootstrap 不自动安装构建模块所需的 headers 和工具。
 
 单独构建及非默认 build tree：
 
 ```sh
 KDIR=/lib/modules/$(uname -r)/build sh scripts/build-kernel-module.sh
-go build -tags veer_kfuncs -o veer .
+cargo build --release -p veer --features veer_kfuncs   # target/release/veer
 ```
 
 若 headers 包缺少 vmlinux，脚本仅在模块尚无 BTF 时，使用匹配的 base BTF、pahole 和 `resolve_btfids` 补齐，兼容工具原地更新 ELF 和输出独立 BTF 文件的两种方式。原生构建默认读取 `/sys/kernel/btf/vmlinux`；跨内核必须显式提供 `VMLINUX_BTF`。发行版没打包工具时可从对应内核源码构建 `tools/bpf/resolve_btfids`，通过 `RESOLVE_BTFIDS=/absolute/path/resolve_btfids` 指定。不能使用其他内核的 base BTF 冒充匹配版本。

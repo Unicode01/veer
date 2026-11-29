@@ -28,15 +28,30 @@ if [ -n "$VERIFY_BIN" ]; then
 		exit 1
 	fi
 else
-	TMP_DIR=$(mktemp -d "$ROOT_DIR/.veer-plugin-verify.XXXXXX")
-	VERIFY_BIN="$TMP_DIR/veer-plugin-verify"
-	case "$(go env GOOS)" in
-		windows) VERIFY_BIN="${VERIFY_BIN}.exe" ;;
+	# A development build of veer for this host (release.sh's release
+	# checks build the same artifacts).
+	# shellcheck source=scripts/rust-env.sh
+	. "$ROOT_DIR/scripts/rust-env.sh"
+	command -v cargo >/dev/null 2>&1 || {
+		echo "cargo is required to build veer for the conformance runtime (or set VEER_PLUGIN_VERIFY_BINARY)" >&2
+		exit 1
+	}
+	TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
+	case "$TARGET_DIR" in
+		/*) ;;
+		*) TARGET_DIR="$ROOT_DIR/$TARGET_DIR" ;;
+	esac
+	exe=
+	case "$(uname -s)" in
+		MINGW* | MSYS* | CYGWIN*) exe=.exe ;;
 	esac
 	(
 		cd "$ROOT_DIR"
-		go build -trimpath -o "$VERIFY_BIN" .
+		cargo build --locked -p veer >&2
 	)
+	TMP_DIR=$(mktemp -d "$ROOT_DIR/.veer-plugin-verify.XXXXXX")
+	VERIFY_BIN="$TMP_DIR/veer-plugin-verify$exe"
+	cp "$TARGET_DIR/debug/veer$exe" "$VERIFY_BIN"
 fi
 
 checked=0
@@ -57,4 +72,4 @@ if [ "$checked" -eq 0 ]; then
 	exit 1
 fi
 
-echo "verified $checked plugin manifest(s) with the Go conformance runtime"
+echo "verified $checked plugin manifest(s) with the veer conformance runtime"

@@ -22,6 +22,10 @@ BOOTSTRAP_FUNCTIONS = (
     "resolve_release_base_urls", "release_asset_checksum", "download_release", "count_installed_plugins",
     "rust_targets_for_arch", "zig_available", "missing_rust_tools", "describe_rust_tools", "bootstrap_workdir_space",
     "ask_rust_install", "check_source_build_plugins", "pinned_zig_sha256", "resolve_zig_download_urls", "install_zig",
+    # The source build's Rust installer, which verify-distro-build.sh runs.
+    "normalize_go_region", "detect_timezone_name", "timezone_indicates_cn", "fetch_country_code",
+    "detect_go_download_region", "rustup_host_triple", "install_rustup_toolchain", "install_rust_toolchain",
+    "prepare_rust_build_env",
 )
 DEPLOY_FUNCTIONS = (
     "write_service_definition", "prepare_selinux_labels", "collect_kernel_helper_modules", "safe_remove_install_path",

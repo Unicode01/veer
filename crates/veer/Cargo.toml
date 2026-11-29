@@ -17,3 +17,8 @@ veer-app = { path = "../veer-app" }
 
 [features]
 veer_kfuncs = ["veer-app/veer_kfuncs"]
+
+[dev-dependencies]
+# tests/release_checks.rs reads the bundled plugin manifests (release.sh's
+# catalog check); already a workspace dependency.
+serde_json = { workspace = true }
