@@ -1407,3 +1407,101 @@ fn area_validators_match_go() {
     }
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), file.cases.as_slice().len(), failures.join("\n"));
 }
+
+// controlplane_bench_test.go BenchmarkBuildManagedNetworkStatuses (a phase 3
+// leftover, ported in 4g-1) as a timing test: 32 managed networks on
+// existing bridges, each with 8 guest taps, 4 reservations, an egress NAT
+// and IPv4 and IPv6 runtime statuses, built `VEER_BENCH_REPEAT` times
+// (default 200; Go's adaptive b.N). Prints the mean per build.
+#[test]
+#[ignore = "timing test: --ignored --nocapture --exact api::area_tests::benchmark_build_managed_network_statuses"]
+fn benchmark_build_managed_network_statuses() {
+    use crate::egress_nat::EGRESS_NAT_TYPE_SYMMETRIC;
+    use crate::model::EgressNAT;
+    let (network_count, children_per_network, reservations_per_network) = (32i64, 8i64, 4i64);
+    let db = open_test_db();
+    let mut infos = vec![InterfaceInfo { name: "eno1".into(), kind: "device".into(), addrs: vec!["198.51.100.1".to_string()].into(), ..Default::default() }];
+    for i in 0..network_count {
+        let bridge = format!("vmbr{i}");
+        infos.push(info(&bridge, "", "bridge"));
+        for child in 0..children_per_network {
+            infos.push(info(&format!("tap{}i0", 1000 + i * children_per_network + child), &bridge, "tap"));
+        }
+    }
+    for i in 0..network_count {
+        let octet = i + 1;
+        let bridge = format!("vmbr{i}");
+        let id = db_add_managed_network(
+            &*db,
+            &ManagedNetwork {
+                name: format!("network-{i}"),
+                bridge_mode: MANAGED_NETWORK_BRIDGE_MODE_EXISTING.into(),
+                bridge: bridge.clone(),
+                uplink_interface: "eno1".into(),
+                i_pv4_enabled: true,
+                i_pv4_cidr: format!("192.168.{octet}.1/24"),
+                i_pv4_gateway: format!("192.168.{octet}.1"),
+                i_pv4_pool_start: format!("192.168.{octet}.10"),
+                i_pv4_pool_end: format!("192.168.{octet}.200"),
+                i_pv4_dns_servers: "1.1.1.1,8.8.8.8".into(),
+                i_pv6_enabled: true,
+                i_pv6_parent_interface: "eno1".into(),
+                i_pv6_parent_prefix: format!("2001:db8:{octet:x}::/64"),
+                i_pv6_assignment_mode: MANAGED_NETWORK_IPV6_ASSIGNMENT_MODE_SINGLE128.into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for child in 0..reservations_per_network {
+            // Go `benchmarkMACAddress`.
+            let mac = format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff, child & 0xff, (i + child) & 0xff);
+            let reservation = ManagedNetworkReservation {
+                managed_network_id: id,
+                mac_address: mac,
+                i_pv4_address: format!("192.168.{octet}.{}", 10 + child),
+                remark: format!("reservation-{i}-{child}"),
+                ..Default::default()
+            };
+            db_add_managed_network_reservation(&*db, &reservation).unwrap();
+        }
+        let egress = EgressNAT { parent_interface: bridge, out_interface: "eno1".into(), protocol: "tcp+udp".into(), nat_type: EGRESS_NAT_TYPE_SYMMETRIC.into(), enabled: true, ..Default::default() };
+        crate::db::db_add_egress_nat(&*db, &egress).unwrap();
+    }
+    let items = crate::db::db_get_managed_networks(&*db).unwrap();
+    let explicit_ipv6 = crate::db::db_get_ipv6_assignments(&*db).unwrap();
+    let explicit_egress_nat = crate::db::db_get_egress_nats(&*db).unwrap();
+    let compiled = crate::managed_network_runtime::compile_managed_network_runtime(&items, &explicit_ipv6, &explicit_egress_nat, &infos);
+    let mut managed_statuses = BTreeMap::new();
+    let mut ipv6_stats = BTreeMap::new();
+    for item in &items {
+        managed_statuses.insert(item.id, ManagedNetworkRuntimeStatus { runtime_status: "running".into(), runtime_detail: "listening for dhcpv4".into(), dhcpv4_reply_count: 1024 });
+        for assignment_id in compiled.previews.get(&item.id).map(|preview| preview.generated_ipv6_assignment_ids.clone()).unwrap_or_default() {
+            ipv6_stats.insert(
+                assignment_id,
+                Ipv6AssignmentRuntimeStats {
+                    runtime_status: "running".into(),
+                    runtime_detail: "router advertisement: active".into(),
+                    ra_advertisement_count: 256,
+                    dhcpv6_reply_count: 128,
+                },
+            );
+        }
+    }
+    let pm = ProcessManager {
+        managed_network_runtime: Some(Arc::new(FakeManagedNetworkRuntime { statuses: managed_statuses, ..Default::default() })),
+        ipv6_runtime: Some(Arc::new(FakeIpv6AssignmentRuntime { stats: ipv6_stats, ..Default::default() })),
+        ..ProcessManager::bare()
+    };
+    let _hooks = ManagedHooks::set(None, Some(infos));
+    let repeat: u32 = std::env::var("VEER_BENCH_REPEAT").ok().and_then(|value| value.parse().ok()).filter(|value| *value > 0).unwrap_or(200);
+    let statuses = build_managed_network_statuses(&*db, &items, Some(&pm)).unwrap();
+    assert_eq!(statuses.len(), network_count as usize);
+    assert!(statuses.iter().all(|status| status.child_interface_count == children_per_network && status.reservation_count == reservations_per_network), "fixture statuses: {:?}", statuses.first());
+    let started = std::time::Instant::now();
+    for _ in 0..repeat {
+        std::hint::black_box(build_managed_network_statuses(&*db, &items, Some(&pm)).unwrap());
+    }
+    let per_op = started.elapsed().as_nanos() as f64 / f64::from(repeat);
+    eprintln!("BenchmarkBuildManagedNetworkStatuses\t{repeat}\t{per_op:.0} ns/op");
+}

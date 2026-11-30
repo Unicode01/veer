@@ -16,11 +16,14 @@
 # names are exact); PLUGIN_ITEST_COUNT repeats Go tests (-test.count).
 #
 # Each run is one private network and mount namespace under flock
-# /root/.veer-fw.lock: /run/netns on a tmpfs, sysfs mounted again (so
-# /sys/class/net shows the private namespace's links), cgroup2, a fresh
-# bpffs over /sys/fs/bpf and VEER_TEST_BPFFS, /run/udev on a tmpfs (see
-# below), loopback up, and TMPDIR a
-# fresh directory whose leftovers are listed afterwards (and removed). The
+# /root/.veer-fw.lock (netns_wrap.sh next to this script): /run/netns on a
+# tmpfs, sysfs mounted again (so /sys/class/net shows the private
+# namespace's links), cgroup2, a fresh bpffs over /sys/fs/bpf and
+# VEER_TEST_BPFFS, /run/udev on a tmpfs (the host's udevd never sees this
+# namespace's devices: Go's assertPluginOwnedLinkMACStable would wait
+# forever in `udevadm trigger --settle`; without /run/udev/control it skips
+# the trigger, as CI's host namespace never needed), loopback up, and TMPDIR
+# a fresh directory whose leftovers are listed afterwards (and removed). The
 # host's network is not touched; its links, default route, rules and named
 # namespaces are printed before and after.
 #
@@ -35,52 +38,14 @@ OUT=$4
 go_tests='TestPluginNetPolicyProviderLinuxIntegration TestPluginNetPolicyTransactionsLinuxIntegration TestPluginMultipathRouteLinuxIntegration TestPluginNamespaceTunTapLinuxIntegration TestPluginNamespaceTunTapCrashRecoveryLinuxIntegration TestPluginNetTransactionCrashRecoveryLinuxIntegration TestPluginWANCoreLinuxIntegration TestPluginVToLocalLinuxIntegration TestPluginLANCoreLinuxIntegration TestPluginActionApplyPersistsAndRepairsLinuxIntegration TestPluginLANCoreResolvesWANCoreStatusLinuxIntegration TestPluginControlNetEnsureVethRejectsMismatchedExistingPeersLinuxIntegration TestPluginControlNetEnsureMacvlanLinuxIntegration TestPluginControlNetSetGSOLinuxIntegration TestPluginControlNetAddrReplaceIdempotentLinuxIntegration TestPluginControlNetOwnedLinkMACLinuxIntegration TestPluginNetRecoveryInterfaceFaultsLinuxIntegration TestPluginIPv6AssignmentPlanLinuxIntegration TestNativePluginLocalCallsMatchHost TestNativePluginLocalL2FramesMatchHost TestPluginHostIsolationBrokersTypedServiceDiscoveryAndCall TestPluginHostIsolationLoadsRelativeControlModulesInMainAndWorker TestPluginResourceAPIAllowsPrivilegedLabRuntimeApplyByDefault TestPluginActionAPIAllowsPrivilegedLabRuntimeApplyByDefault TestPluginActionRuntimeApplyReportsError TestPluginRuntimeApplyStatusPreservesAppliedRevision TestPluginEgressNATPlanAppearsInEffectiveEgressNATItems TestPluginEgressNATPlanRequiresActivePluginAndNoOverlap TestBundledLANCoreApplyNetworkCreatesBridgeAndEgressPlan TestBackgroundReconcilePassDefersToAPIMutation TestApplyPluginActionRuntimeUpdateRuntimeApplyMarksRuntimeError TestPluginGojaControlResourceSetApplyUsesProcessApplierWhenHandlerMissing TestPluginGojaControlPluginResourceSetUsesProcessApplierChain'
 rust_root='plugin_control_net_linux::tests::root_ plugin_control_netns_linux::tests::root_ plugin_control_net_journal::linux_tests::root_ plugin_control_runtime::integration_linux_tests::root_ ipv6_assignment_runtime_linux::tests::root_ plugin_native_engine::tests::linux::root_native_plugin_local_l2_frames_match_host'
 
-host_state() {
-	echo "host $1: links=[$(ip -br link | awk '{print $1}' | tr '\n' ' ')] default=[$(ip route show default | tr '\n' ' ')] rules=$(ip rule | wc -l) netns=[$(ip netns list | tr '\n' ' ')]"
-}
-
 if [ "${PLUGIN_ITEST_INNER:-}" != 1 ]; then
 	mkdir -p "$OUT"
-	host_state before
-	flock /root/.veer-fw.lock unshare --net --mount env PLUGIN_ITEST_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
-	code=$?
-	host_state after
-	exit $code
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag "$KIND" --mask-udev --scratch "$OUT/tmp-$KIND" -- \
+		env PLUGIN_ITEST_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
 fi
 
-mount --make-rprivate /
-mount -t sysfs sysfs /sys
-mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-mount -t bpf bpf /sys/fs/bpf
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-# The host's udevd never sees this namespace's devices: Go's
-# assertPluginOwnedLinkMACStable would wait forever in `udevadm trigger
-# --settle`. Without /run/udev/control it skips the trigger (CI runs it in
-# the host namespace, where udev answers).
-[ -d /run/udev ] && mount -t tmpfs tmpfs /run/udev
-BPFFS=/dev/shm/bpffs-plugin-itest-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
-SCRATCH=$OUT/tmp-$KIND
-rm -rf "$SCRATCH"
-mkdir -p "$SCRATCH"
-cleanup() {
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
-	left=$(cd "$SCRATCH" && ls -A)
-	if [ -n "$left" ]; then
-		echo "left in TMPDIR after $KIND:"
-		(cd "$SCRATCH" && ls -A | sed 's/^/  /')
-	else
-		echo "TMPDIR after $KIND: empty"
-	fi
-	rm -rf "$SCRATCH"
-}
-trap cleanup EXIT
-export TMPDIR="$SCRATCH"
+# Inside the wrapper's namespaces; TMPDIR is the fresh scratch directory.
+SCRATCH=$TMPDIR
 export VEER_PLUGIN_WORKER="$TREE/veer-plugin-worker"
 export VEER_TEST_NATIVE_ECHO="$TREE/libnative_echo.so"
 export VEER_TEST_PLUGINS_DIR="$TREE/plugins"

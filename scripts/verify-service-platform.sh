@@ -33,12 +33,14 @@ if ! mountpoint -q /sys/fs/bpf; then
     mounted_bpffs=1
 fi
 mkdir -p "$BPF_STATE_DIR"
-# VEER_PLATFORM_TEST_BINARY: a prebuilt test binary to run as the service
-# instead of building one. VEER_PLATFORM_TEST_FORMAT says which: go (the
-# default, go test -c ./internal/app) or rust (the veer-app library test
-# binary, cargo test --no-run -p veer-app), which runs the Rust ports of the
-# two tests through libtest filters.
-format=${VEER_PLATFORM_TEST_FORMAT:-go}
+# The service runs a test binary: VEER_PLATFORM_TEST_FORMAT says which,
+# rust (the default: the veer-app library test binary, the Rust ports of
+# the two tests through libtest filters) or go (go test -c ./internal/app
+# of the Go sources, the riir-go-baseline A/B). VEER_PLATFORM_TEST_BINARY
+# is a prebuilt one; else it is built here (cargo test --no-run --lib -p
+# veer-app, or go test -c). The Rust binary must embed the plugin worker
+# (scripts/build-all-ebpf.sh or build-native-plugins.sh before cargo).
+format=${VEER_PLATFORM_TEST_FORMAT:-rust}
 case "$format" in
 go)
     lifecycle_args='-test.v -test.run=^TestPluginHostMountNamespaceServiceLifecycle$ -test.count=1 -test.timeout=2m'
@@ -55,7 +57,15 @@ if [[ -n "${VEER_PLATFORM_TEST_BINARY:-}" ]]; then
 elif [[ "$format" == go ]]; then
     (cd "$ROOT_DIR" && CGO_ENABLED=0 go test -c -o "${INSTALL_DIR}/veer" ./internal/app)
 else
-    echo 'VEER_PLATFORM_TEST_FORMAT=rust needs VEER_PLATFORM_TEST_BINARY' >&2; exit 1
+    # shellcheck source=/dev/null
+    . "$ROOT_DIR/scripts/rust-env.sh"
+    rust_test_binary=$(cd "$ROOT_DIR" && cargo test --locked --no-run --lib -p veer-app --message-format=json-render-diagnostics |
+        python3 -c 'import json, sys
+found = [m["executable"] for m in (json.loads(l) for l in sys.stdin if l.startswith("{"))
+         if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test")]
+print(found[-1] if found else "")')
+    [[ -n "$rust_test_binary" ]] || { echo 'cargo did not report the veer-app test binary' >&2; exit 1; }
+    install -m 755 "$rust_test_binary" "${INSTALL_DIR}/veer"
 fi
 if [[ "$format" == rust ]]; then
     # An --exact filter that matches nothing passes with "0 passed".

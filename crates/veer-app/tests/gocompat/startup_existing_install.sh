@@ -4,8 +4,10 @@
 # again on the directory the Rust daemon used (rollback).
 #
 # In a private network namespace with fixed links (the api_core_netns.sh
-# topology) and a private mount namespace (/run/netns tmpfs, a private
-# bpffs for the pinned objects, also over /sys/fs/bpf):
+# topology) and a private mount namespace (netns_wrap.sh next to this
+# script: /run/netns tmpfs, sysfs and cgroup2 mounted again, a private
+# bpffs for the pinned objects, a fresh one over /sys/fs/bpf, new bridges
+# given a fixed MAC):
 #   1. Go creates the installation: config.json, then through the API the
 #      rules, a site, a range, an egress NAT, a managed network with a
 #      reservation, an IPv6 assignment and records of a native fixture
@@ -30,7 +32,8 @@
 # comparison fails.
 set -eu
 if [ "${RIIR_STARTUP_INNER:-}" != 1 ]; then
-	exec flock /root/.veer-fw.lock unshare --net --mount env RIIR_STARTUP_INNER=1 sh "$0" "$@"
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag startup --pin-bridges -- \
+		env RIIR_STARTUP_INNER=1 sh "$0" "$@"
 fi
 GO_BIN=$1
 RUST_BIN=$2
@@ -40,15 +43,7 @@ ECHO_LIB=$5
 HERE=$(cd "$(dirname "$0")" && pwd)
 DRIVER="python3 $HERE/startup_driver.py"
 
-mount --make-rprivate /
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-BPFFS=/dev/shm/bpffs-startup-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-mount -t bpf bpf /sys/fs/bpf
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
+BPFFS=$VEER_TEST_BPFFS
 ip link add veer-br0 address 02:00:00:00:30:01 type bridge
 ip addr add 198.51.100.1/24 dev veer-br0
 ip link add veer-tap0 address 02:00:00:00:10:01 type dummy
@@ -121,9 +116,6 @@ cleanup() {
 	[ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null || true
 	[ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null || true
 	for p in $(pgrep -f "^($GO_BIN|$RUST_BIN|$WORKER)( |$)" 2>/dev/null); do kill -KILL "$p" 2>/dev/null || true; done
-	umount /sys/fs/bpf 2>/dev/null || true
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
 }
 trap cleanup EXIT
 

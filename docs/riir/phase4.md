@@ -80,7 +80,7 @@ rewritten in Rust.
 | 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | done (agent; the coordinator reran every run on the box), §7: the 15 privileged TC pipeline tests (kernel_plugin_pipeline_linux/tests/root.rs over a port of Go's dataplane perf topology and probes, dataplane_perf_test_support.rs), the 3 TC egress tests, the TC fallback and XDP hot-restart handoffs, the orphan recovery after SIGKILL and the ordered XDP->TC chain (the "named" ones the live differential test covered, now their own tests with helper processes), TestPluginXDPDetachOwnershipLinuxIntegration and BenchmarkKernelXDPPluginChain (a timing test) ported; the netfilter, map handoff, sync/pin and chain/fallback ports checked and finished (an nft chain, a missing counter wait, Go's map-controller reads, env vars put back). On the box all 34 Go originals (and the benchmark) and all 40 Rust root tests pass (plain and kfuncs, twice each), and the unit suite (plain 1826, kfuncs 1834): no Rust bug, no fix. Scripts: plugin_pipeline_{build,run}.sh |
 | 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | done (agent; the coordinator reran every run on the box), §8: the 29 Go tests of the group's files that call Go internals: 18 ported (flow cache programs and established-flow cases, the hook added mid-stream, later fragments, the map layout copy, the egress NAT flow refresh, SYN retry, next-hop cache and transparent proxy cases, hairpin, the bridge neighbour keepalive, the flow prune scan time, the fdinfo map ID, the direct TC incremental reconcile, the PPPoE MSS clamp), 3 finished (embedded load smoke: tc-stats, validation and the XDP dispatcher; direct TC cleanup: the generations' maps; the layout copy plan), 8 checked complete, over a new test support module (core_dataplane_test_support.rs: Go's egress NAT topology and helpers, the rule mutation steady client) and 4d's (its TC runtime and packet_observer helpers moved there). On the box 28 of 29 Go originals and the same 28 Rust ports pass (plain and kfuncs); TestKernelTCHairpinReachesForwardFromGuest fails for both in the namespace wrapper, an environment effect (the bridge's MAC follows its ports there, udev does not see the namespace) that 4b's loopback matrix hairpin cells probably share. No Rust bug, no fix. Scripts: core_dataplane_{build,run}.sh |
 | 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | done (agent; the coordinator reran every run on the box), §9: the 10 Go tests of plugin_firewall_prog_linux_test.go and plugin_firewall_prog_ext_linux_test.go (BPF_PROG_TEST_RUN against both entry points of plugins/firewall's firewall.o, and the tc_egress program) and the two benchmarks (timing tests) ported to plugin_firewall_prog_linux_tests/, with Go's key and frame builders checked against the literals of plugins/firewall/src/tests.rs; veer-ebpf's `RunOptions` gained cilium's `context` (Go's TC runs pass a struct __sk_buff, its XDP runs on an interface a struct xdp_md). On the box all 10 Go originals and both benchmarks pass, and all 10 Rust ports and both benchmark ports pass (plain and kfuncs) with the same firewall.o; the ports' first run failed one test on a frame builder of the port (an IPv6 frame with an IPv4 destination), fixed in the test: no Rust bug, no fix. The system, coexistence, integration and perf tests start a daemon (4b's black-box runner drives them). Scripts: firewall_prog_{build,run}.sh |
-| 4g gates and matrix | plugin-release.yml jobs on Rust (portable: cargo test/clippy/audit, WebUI e2e against the Rust daemon; the privileged, core-dataplane and flow-churn gates on the Rust test binaries and binary; kernel-load-matrix, platform-vm and optional-kernel-module scripts on libtest filters and the Rust binary) | todo |
+| 4g gates and matrix | plugin-release.yml jobs on Rust (portable: cargo test/clippy/audit, WebUI e2e against the Rust daemon; the privileged, core-dataplane and flow-churn gates on the Rust test binaries and binary; kernel-load-matrix, platform-vm and optional-kernel-module scripts on libtest filters and the Rust binary) | 4g-1 done (agent), §10: verify-plugin-release.sh runs the Rust ports by exact libtest name and the Go tests that start a daemon through a black-box driver (go_driver_build.sh: the checkout's Go sources with blackbox_driver.patch through go's -overlay) against the Rust veer, every root run in one shared wrapper (netns_wrap.sh, now also under the five runners and the two phase 3 harnesses), prebuilt inputs through VEER_GATE_*, a skip still failing the gate; portable: cargo test after the eBPF build, clippy (correctness denied; `-D warnings` waits for clippy counts), cargo audit, the Go product checks dropped; the six plugin-release.yml jobs on rustup and cargo (Go only for the driver) and a new `wireguard` profile; verify-vpn-cores.sh and verify-service-platform.sh on the Rust binaries; bootstrap's source build without Go, Rust required; four ports the gates needed (netfilter performance, the VPN TC attachment rollback, the real-cores install, BenchmarkBuildManagedNetworkStatuses); a rustc lint baseline in Cargo.toml. On the box every root profile passed from prebuilt inputs (performance: its XDP, firewall-benchmark and netfilter parts; the TC matrix and firewall throughput need a bigger host), the unit suite plain and kfuncs: no Rust bug, no fix. 4g-2 (kernel-load-matrix, platform-vm, optional-kernel-module) todo |
 | 4h CI on GitHub | push `riir` (ask), run both workflows, fix until green | todo |
 
 Leftovers from phase 3 that land here: 3c-3's four runtime-applier fake
@@ -99,7 +99,8 @@ tcp_native_protected_vs_noop margin (§5); the phase 3
 harnesses startup_existing_install.sh and api_core_netns.sh do not mount
 sysfs again in their namespace, so their daemons read the host's
 /sys/class/net (reads only, and both daemons alike; fix when 4g moves
-them).
+them). Done in 4g-1 (§10): both run in the shared wrapper, and
+BenchmarkBuildManagedNetworkStatuses (4e's leftover) is a timing test.
 
 ## 5. 4b: the Go black-box tests against the Rust daemon (2026-11-30)
 
@@ -313,8 +314,10 @@ bash crates/veer-app/tests/gocompat/blackbox_build.sh <out>
 
 Copy `<out>/tree.tgz` and `<out>/{app.test,veer-go,veer-rust}.gz` (unpack
 the binaries into one directory, /dev/shm on the box) and
-`crates/veer-app/tests/gocompat/blackbox_{box,run}.sh` and
-`blackbox_compare.py` to the test host, then as root:
+`crates/veer-app/tests/gocompat/blackbox_{box,run}.sh`,
+`blackbox_compare.py`, `netns_wrap.sh` and `bridge_mac_pin.sh` (one
+directory; since 4g-1 the runners share the wrapper, §10) to the test
+host, then as root:
 
 ```sh
 sh blackbox_box.sh setup <work> <work>/tree.tgz    # plugin eBPF objects with clang-18
@@ -474,8 +477,8 @@ PLUGIN_ITEST_ARTIFACTS=<release.sh clone> PLUGIN_ITEST_ECHO=<libnative_echo.so> 
 
 Copy `<out>/tree.tgz`, one binary `.gz` at a time (`app.test`,
 `veer-app-plain`, `veer-app-kfuncs`; about 60 and 190 MB unpacked) and
-`plugin_integration_run.sh` to /dev/shm on the test host, unpack, then as
-root:
+`plugin_integration_run.sh` with `netns_wrap.sh` (§10) to /dev/shm on the
+test host, unpack, then as root:
 
 ```sh
 sh plugin_integration_run.sh <tree> go <app.test> <out>          # the Go originals
@@ -631,8 +634,8 @@ PLUGIN_PIPELINE_ARTIFACTS=<release.sh clone> \
 
 Copy `<out>/tree.tgz`, one binary `.gz` at a time (`app.test`,
 `veer-app-plain`, `veer-app-kfuncs`; about 60 and 190 MB unpacked; the root
-disk has room for one, /dev/shm does not) and `plugin_pipeline_run.sh` to
-the test host, unpack, then as root:
+disk has room for one, /dev/shm does not) and `plugin_pipeline_run.sh` with
+`netns_wrap.sh` (§10) to the test host, unpack, then as root:
 
 ```sh
 sh plugin_pipeline_run.sh <tree> go <app.test> <out>          # the Go originals
@@ -809,7 +812,8 @@ CORE_DATAPLANE_ARTIFACTS=<release.sh clone> \
 
 Copy `<out>/tree.tgz`, the binary `.gz` files (`app.test`, `veer-app-plain`,
 `veer-app-kfuncs`; unpack one at a time on the root disk) and
-`core_dataplane_run.sh` to the test host, then as root:
+`core_dataplane_run.sh` with `netns_wrap.sh` and `bridge_mac_pin.sh` (§10)
+to the test host, then as root:
 
 ```sh
 sh core_dataplane_run.sh <tree> go <app.test> <out>          # the 29 Go originals
@@ -973,7 +977,8 @@ core_dataplane_build.sh (its tree kept as core-tree.tgz), veer-ebpf-test
 (the veer-ebpf library tests) and fw-tree.tgz (go.mod, internal/app/,
 plugins/include, the firewall sources). Copy fw-tree.tgz, the binary `.gz`
 files (unpack one at a time on the root disk) and `firewall_prog_run.sh`
-with `bridge_mac_pin.sh` to the test host, then as root:
+with `netns_wrap.sh` and `bridge_mac_pin.sh` (§10) to the test host, then
+as root:
 
 ```sh
 sh firewall_prog_run.sh <tree> setup                         # firewall.o with clang-18, capped
@@ -993,3 +998,273 @@ kernel_plugin_xdp_linux::tests::root" sh core_dataplane_run.sh <core tree>
 rust-root <veer-app> <out>`, and the whole unit suite through 4c's
 `plugin_integration_run.sh <4c tree> rust-unit <veer-app> <out>`. Delete
 the binaries, trees and output afterwards.
+
+## 10. 4g-1: the release gates on the Rust build (2026-11-30)
+
+**What the gates run now.** `scripts/verify-plugin-release.sh` checks the
+Rust build in every profile. The Go tests that call Go internals are
+replaced by their Rust ports (§6-§9), run from the veer-app library test
+binary by exact libtest name (`--include-ignored --exact
+--test-threads=1 --show-output`, root and unit tests alike); the Go tests
+that drive a daemon from outside keep their Go originals as a black-box
+driver against the Rust `veer` (FORWARD_PERF_BINARY; the PPPoE black box's
+VEER_BINARY). The driver is this tree's Go sources (unchanged from
+riir-go-baseline) with blackbox_driver.patch applied through go's
+`-overlay` (crates/veer-app/tests/gocompat/go_driver_build.sh), so the
+checkout is never patched. Gate semantics are kept: a skip fails the gate
+(Go's `--- SKIP:`; the Rust tests' `skip:`/`skipped:` lines, which
+`--show-output` prints), Go tests must print `--- PASS: <name>` (the two
+rule-mutation subtests too), and the Rust names must all exist (`--list`;
+libtest passes an `--exact` filter that matches nothing) and the run's
+summary must count every one as passed (a test's own log lines can split
+libtest's `test <name> ... ok` line, so that line is not used). The perf
+ratios and limits are unchanged.
+
+**One wrapper.** Every root run, on CI as on the box, goes through
+crates/veer-app/tests/gocompat/netns_wrap.sh: `flock /root/.veer-fw.lock`
+(VEER_TEST_LOCK), `unshare --net --mount`, / rprivate, sysfs, cgroup2 and a
+fresh bpffs over /sys/fs/bpf mounted again, /run/netns on a tmpfs, a
+private bpffs in VEER_TEST_BPFFS, loopback up, the host's links, default
+route (gateway masked), rules and named namespaces printed before and
+after; options `--pin-bridges` (bridge_mac_pin.sh), `--mask-udev`,
+`--scratch` (a fresh TMPDIR whose leftovers are listed), `--state` (a fresh
+VEER_RUNTIME_STATE_DIR), `--clang` (clang-18/llvm-strip-19, else clang and
+llvm-strip, on PATH). The Rust in-process runs use all of them (as 4c-4f's
+runners did), the driver runs `--pin-bridges --clang` (as 4b's). The five
+runners (blackbox_run.sh, plugin_integration_run.sh, plugin_pipeline_run.sh,
+core_dataplane_run.sh, firewall_prog_run.sh) and the two phase 3 harnesses
+(api_core_netns.sh, startup_existing_install.sh) call it instead of their
+own copies; their commands and variables are unchanged (netns_wrap.sh and
+bridge_mac_pin.sh must sit next to them). The phase 3 harnesses now see
+their namespace's /sys/class/net and pin new bridges' MACs (the leftover of
+§4): the API corpus still matches Go and the startup harness passes (below).
+
+**Inputs.** On CI the gate builds everything: `scripts/build-all-ebpf.sh`
+(core and plugin eBPF objects, native plugins, the worker veer embeds),
+`cargo test --no-run --lib -p veer-app` and `-p veer-netservice` (paths from
+cargo's JSON messages), `cargo build --release -p veer` with
+`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`
+(the release code without the 14-minute LTO link; release.yml checks the
+shipped profile), `cargo build --release -p veer-plugin-example-echo`
+(CARGO_TARGET_DIR honoured, the leftover of §4) and the Go driver. A host
+without cargo or a recent Go passes Linux builds instead:
+`VEER_GATE_APP_TEST`, `VEER_GATE_NETSERVICE_TEST`, `VEER_GATE_VEER`,
+`VEER_GATE_GO_DRIVER`, `VEER_GATE_NATIVE_ECHO`, `VEER_GATE_PLUGIN_WORKER`
+(default internal/app/pluginworker/<triple>/veer-plugin-worker) and
+`VEER_GATE_PREBUILT=1` (the tree holds the built objects and libraries).
+verify-vpn-cores.sh takes `VEER_VPN_APP_TEST`, `VEER_VPN_TEST_BINARY` (the
+driver) and `FORWARD_PERF_BINARY`; verify-service-platform.sh defaults to
+`VEER_PLATFORM_TEST_FORMAT=rust` and builds the veer-app test binary when
+`VEER_PLATFORM_TEST_BINARY` is not given.
+
+**Gate by gate** (Go before -> Rust now):
+
+| Profile / job | Go before | Rust now |
+|---|---|---|
+| portable | `go mod verify`, `go mod tidy -diff`; `cargo test --workspace` before the eBPF build; `go build` of the conformance veer; `go test ./...`, `go test -race ./...`, `go vet ./...`; Node, Playwright, tsc; SDK contract, package, scaffolds and plugin conformance with the Go veer; govulncheck; seven Go fuzz targets; the job's staticcheck | `go mod verify`; build-all-ebpf.sh, then `cargo test --locked --workspace` (VEER_REQUIRE_NATIVE_PLUGINS=1 on Linux, as Go's go test); `cargo clippy --workspace --all-targets -- -D clippy::correctness`; `cargo audit`; `cargo build -p veer` as the conformance veer; go_driver_build.sh `vet` (go vet and go test -c of the patched driver); Node, Playwright (a static server with mocked answers: no daemon), tsc, SDK contract, package, scaffolds, conformance and package round trip unchanged on the Rust veer |
+| core-dataplane | Go test binary: 23 bundled-plugin tests, 32 core tests | 22 Rust tests (§6, §7, §8, §9) and TestFirewallPluginLinuxIntegration (driver); 17 Rust tests (TestKernelPreparersRejectPortTruncation is its TC and XDP halves) and the 16 core tests that start a daemon (driver) |
+| privileged | Go test binary: the 79-test pattern under systemd-run with Delegate=yes; netservice test under `unshare --net`; 5 PPPoE black-box variants and 8 firewall system tests against a `go build` veer | 81 Rust tests for the 77 in-process ones (TestNativePluginLocalCallsMatchHost and TestPluginActionApplyPersistsAndRepairsLinuxIntegration are three each), the 2 LAN core egress NAT tests (driver); the veer-netservice port (VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1); the 5 PPPoE variants (VEER_PPPOE_BLACKBOX_SYSTEMD=0) and the 8 firewall tests (driver) against the Rust veer; all in the wrapper (no systemd-run: its unit would leave the namespace) |
+| flow-churn | Go test binary: the 20-test pattern, TestDaemonChurnSoak (10/10) | 18 Rust tests (unit and root), the 2 rule-mutation tests with their two required subtests and TestDaemonChurnSoak (driver, the patch skips the goroutine sample) |
+| stability | `go test` TestDataplanePluginPipelineStability (a Go veer it builds) | the driver against the Rust veer, same profile (≥120 s) |
+| performance | TestDataplanePerfMatrix pairs (Go veer), BenchmarkKernelXDPPluginChain and BenchmarkFirewallProgram(Stages) (`-count=3`), TestKernelNetfilterPluginPerformance, the firewall throughput and floods (Go veer) | the TC pairs and firewall throughput/floods through the driver against the Rust veer; the XDP and firewall benchmark ports three times each (the kernel's ns/op, same limits), the firewall stages in a namespace with fwbench0; the netfilter port; `VEER_PLUGIN_RELEASE_PERF_PARTS` selects parts |
+| wireguard (new) | platform-runtime: `go test -run TestVPNWireGuardLinuxIntegration` | the driver against the Rust veer (VEER_RUN_WIREGUARD_TESTS=1) |
+| verify-vpn-cores.sh | a Go test binary: TestPluginManagedProcess.*, TestPluginBinary.*, the VPN tests (daemon: FORWARD_PERF_BINARY if set, else a Go build), the delegated-cgroup limits test | the Rust managed-process, hand-off, binary-store ports (real_cores included) and the rollback port in the wrapper; the 3 VPN daemon tests (driver, Rust veer); `plugin_control_process::tests::full_resource_limits` under systemd-run, its pass and no skip checked |
+| verify-service-platform.sh | `go test -c ./internal/app` by default | the veer-app test binary by default (`VEER_PLATFORM_TEST_FORMAT=go` keeps the Go one) |
+| platform-runtime unit step | `go test ./internal/app ./internal/kernelcap ./internal/tproxysetup` | `cargo test -p veer-app -p veer-sys` |
+
+**New Rust tests** (ports the gates needed that no group had made):
+`plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_performance`
+(TestKernelNetfilterPluginPerformance, the performance profile; 4d had left
+it to the perf group), `kernel_runtime_linux::tests::root_vpn_multi_exit_tc_attachment_rollback`
+(TestVPNMultiExitTCAttachmentRollback, matched by verify-vpn-cores.sh's
+`TestVPNMultiExit.*`; Go re-ran itself under `unshare --net`, the port runs
+in the wrapper's namespace), `plugin_process_binaries::tests::real_cores`
+(TestPluginBinaryRealCores, gated by VEER_RUN_VPN_CORE_TESTS like Go) and
+the phase 3 leftover `api::area_tests::benchmark_build_managed_network_statuses`
+(BenchmarkBuildManagedNetworkStatuses as an `#[ignore]`d timing test:
+Go's fixture of 32 networks, 8 taps, 4 reservations and an egress NAT each,
+`VEER_BENCH_REPEAT` builds, default 200). No Rust code under test changed.
+
+**Lints and advisories.** `cargo clippy --workspace --all-targets -- -D
+clippy::correctness`: the correctness group fails the gate, everything else
+is reported. `-D warnings` needs a baseline of clippy's own lints, and their
+counts need the clippy component, which this host does not have (a tool
+download; the coordinator left the counts to CI's first portable run in
+4h). rustc's warnings
+on the Linux target (`--workspace --all-targets`) were 117: 107
+`non_snake_case` (veer-app's generated model keeps Go's names where two Go
+fields map to one snake-case name, e.g. `plugin_manifest__control`), 7
+`mismatched_lifetime_syntaxes` (the vendored boon), 2 `unused_mut`
+(vpn_core), 1 `unused_imports` (veer-managednet). The baseline is in
+Cargo.toml: `[workspace.lints.rust] non_snake_case = "allow"`, which
+crates/veer-app takes with `[lints] workspace = true`; 10 warnings are
+left (the three small ones are in a plugin and a crate outside this
+group). Next: fix those, count clippy's lints, add the groups that are
+clean or nearly so to `[workspace.lints.clippy]` and gate with `-D
+warnings`. Advisories: `cargo audit` (cargo-audit, installed by the
+portable job with `cargo install --locked`) checks Cargo.lock against the
+RustSec database and fails on a vulnerability; it needs no configuration,
+which `cargo deny` would (its licenses, bans and sources checks beyond
+advisories), and it does govulncheck's job, without govulncheck's
+reachability analysis (neither tool has one).
+
+**Dropped from the gates** (they test Go code): `go test ./...`, `go test
+-race ./...`, `go vet ./...`, govulncheck, staticcheck and the seven Go fuzz
+targets (`FuzzPluginHostFrameDecode` no longer existed in the baseline;
+the others fuzz Go's package, manifest, blob, operation and secret
+decoders). The Rust ports of those decoders have unit tests but no fuzz
+harness: a follow-up (cargo-fuzz needs nightly; a seeded randomized test
+per decoder would run on stable). Kept for the driver: `go mod verify`,
+`go vet` of the patched driver package and its `go test -c` build.
+
+**plugin-release.yml.** portable, core-dataplane, privileged, flow-churn,
+platform-runtime and vpn-cores install the stable Rust toolchain with
+rustup (portable: with clippy, and cargo-audit), keep setup-go for the
+driver, and call the gates as above; root steps pass the runner user's
+CARGO_HOME and RUSTUP_HOME through sudo so one job's builds share their
+downloads and target directory. platform-runtime builds natively on both
+runners (x86_64, arm64): `cargo test -p veer-app -p veer-sys` for Go's
+internal/app, kernelcap and tproxysetup, the new `wireguard` gate profile
+(TestVPNWireGuardLinuxIntegration through the driver against the Rust
+veer), verify-service-platform.sh (Rust) and the core-dataplane gate. Job
+timeouts grew for the Rust builds (portable 75, core-dataplane 60,
+privileged 75, flow-churn 50, platform-runtime 90, vpn-cores 60 minutes).
+The YAML parses (python3 yaml on the test box); actionlint was not run.
+
+**bootstrap.sh.** The source build no longer installs Go or configures Go
+module proxies (install_go_if_needed, configure_go_module_env and the Go
+download code are gone, with VEER_GO_VERSION, VEER_GO_SHA256,
+VEER_GO_BASE_URL, VEER_GO_CN_BASE_URL, VEER_GOPROXY*, VEER_GOSUMDB* and
+VEER_SKIP_GO). Rust is required: without the tools,
+VEER_INSTALL_RUST=ask asks on the terminal (default yes) and installs them
+without one (as Go was installed), 0 stops before building, 1 installs.
+The download region is VEER_DOWNLOAD_REGION (VEER_GO_REGION still read);
+the release mode is unchanged. Checked with `bash -n`, `sh
+scripts/verify-platform-support.sh` and `python3
+scripts/verify-platform-behavior.py` (its source-build decision cases
+updated) on the box; the source build itself runs in 4h's platform-build
+job (the box has no room for a Rust toolchain).
+
+**Results on the test box** (Debian 12, 6.12.117 cloud kernel, 4 vCPU,
+967 MB; prebuilt x86_64 musl inputs: the veer-app test binary plain and
+kfuncs, the veer-netservice test binary, the gate's release veer without
+LTO, the driver; the gate tree a copy of this checkout's tracked files with
+the core objects, the 4a clone's plugin libraries and workers and the
+plugin objects built there with clang-18; every run in the wrapper):
+
+| Run | Result | Time on the box |
+|---|---|---|
+| `core-dataplane` | passed: 22 Rust tests and TestFirewallPluginLinuxIntegration (driver); 17 Rust tests (the hairpin test among them) and the 16 driver tests, TestEgressNATTCSubsetOverridesIntegration and TestLoopbackAccessMatrix included | 380 s |
+| `flow-churn` | passed: 18 Rust tests; the 2 rule-mutation tests (both required subtests); TestDaemonChurnSoak 10/10 (descriptors 142 -> 152, threads 44 -> 52, 129.7 s) | 230 s |
+| `privileged` | passed: 81 Rust tests; the 2 LAN core egress NAT tests; the netservice port; the 5 PPPoE variants against the Rust veer (the plain one 329 Mbit/s over 8 s); the 8 firewall system and coexistence tests | 540 s |
+| `stability` | passed: TestDataplanePluginPipelineStability, 120 s, 213 new-flow batches, 6816 new connections, 24.0 GB long-flow payload | 128 s |
+| `wireguard` | passed: TestVPNWireGuardLinuxIntegration against the Rust veer | 80 s |
+| `performance`, `VEER_PLUGIN_RELEASE_PERF_PARTS="xdp netfilter"` | passed: XDP plain 27 ns, dispatcher 32 ns (overhead 5 ns, limit 30), 30-34 ns per hook (limit 75); the 30 firewall cases 38-385 ns (limit 1000); netfilter ratios 1.011, 1.020, 0.892 at 1, 4, 8 hooks (limit 0.80) | 61 s |
+| `performance`, parts `tc firewall` | not run: the TC matrix and the firewall throughput and floods need several cores and 4 GB (4b ran their driver tests against the Rust veer on a PVE test VM, with the user's OK) | - |
+| `portable` | not run as a whole: the box has no cargo, no recent Go and no node. Its parts ran where they can: `riir_test --workspace` on Windows (green), go_driver_build.sh `vet` on Windows (GOOS=linux), verify-platform-support.sh, verify-platform-behavior.py and the job's shellcheck command on the box (clean) | - |
+| The new root tests through core_dataplane_run.sh | passed (netfilter ratios 1.022, 0.970, 0.956; Go's original from the driver binary 0.959, 0.955, 0.951; the Go rollback original passed too) | 34 s |
+| The root tests of the modules 4g-1 touched (`kernel_runtime_linux::tests::root_`, `plugin_dataplane_linux::tests::root_`), plain / kfuncs | 16 / 16 passed, no skip | 62 s / 61 s |
+| The whole unit suite through plugin_integration_run.sh, plain / kfuncs | passed: 1830 / 1838 (4f's 1829 / 1837 and `real_cores`, which skips without VEER_RUN_VPN_CORE_TESTS), TMPDIR empty | 396 s / 406 s |
+| plugin_pipeline_run.sh, firewall_prog_run.sh, blackbox_run.sh `lancore` after the refactor | passed (two 4d tests, the ten 4f ports, the two LAN core tests) | 5 s, 10 s, 16 s |
+| api_core_netns.sh rust (sysfs mounted again, bridges pinned) | passed: the corpus still matches Go's results | 32 s |
+| startup_existing_install.sh (a Go veer of this tree, the gate's Rust veer) | passed: Go creates, Go, Rust and Go again start on the directory, snapshots and logs compare | 46 s |
+| verify-vpn-cores.sh's in-process part (no real cores: real_cores skips without VEER_RUN_VPN_CORE_TESTS) | 31 passed (managed process, hand-off, binary store, the rollback port) | 12 s |
+| verify-service-platform.sh (Rust by default) | passed: the namespace lifecycle (create, reuse, delete) and the worker launch in the unit, no skip | 5 s |
+
+The host's links, default route, rules and named namespaces were the same
+before and after every run (the wrapper prints them); TMPDIR was empty
+after every Rust run. One run left a directory in /tmp: the Go driver's
+`veer-plugin-catalog-*` copy of wan_core and vpn_core after blackbox_run.sh
+`lancore` (its TMPDIR is /tmp, as in 4b), removed. Windows: `riir_test -p
+veer-app` plain and kfuncs green (library 1378, one more than 4f: the
+real-cores port, which skips there), `riir_test --workspace` green (1951
+passed), TMPDIR empty; the Rust timing port of
+BenchmarkBuildManagedNetworkStatuses 11.9 ms per build (a debug test
+binary) against Go's 9.4-9.6 ms (`go test -bench`, 200 builds, 3 runs),
+both on the Windows host.
+
+Coordinator rerun (same day, from the final tree: inputs rebuilt, the
+gate tree remade, the driver built with the host's Go): Windows
+`riir_test -p veer-app` plain and kfuncs 1378 each, `riir_test
+--workspace` 1951, TMPDIR empty, the timing port 12.4 ms per build. On the
+box, plain app binary, one profile after another: core-dataplane 382 s,
+flow-churn 227 s (churn soak descriptors 153 -> 156, threads 45 -> 51),
+privileged 539 s (PPPoE plain variant 336 Mbit/s), stability 128 s (212
+new-flow batches, 6784 connections), wireguard 81 s, performance with the
+xdp and netfilter parts 61 s (XDP overhead 6 ns, 28-32 ns per hook;
+netfilter ratios 0.979, 0.966, 0.927), and verify-vpn-cores.sh's
+in-process part (31 passed): all pass, no skip line, every libtest
+summary all passed, the host's links, default route, rules and namespaces
+the same before and after all 50 wrapper runs. The privileged gate's LAN
+core tests left the Go driver's `veer-plugin-catalog-*` copy in /tmp
+again (driver runs keep TMPDIR=/tmp), removed. Clippy: no local download;
+the portable job's first run (4h) gives the counts for the `-D warnings`
+baseline.
+
+**What CI meets that the box could not show.**
+- Runner kernels: ubuntu-latest and ubuntu-22.04 run azure kernels (the
+  optional-kernel-module job notes 7.0.0-1017/1019-azure on 24.04/26.04),
+  not the box's 6.12 cloud kernel; the wrapper has not run there. Mounting
+  sysfs, cgroup2 and bpffs in a private mount namespace is plain root on
+  any of them, but GitHub's runner cgroup layout differs: the privileged
+  tests no longer run under `systemd-run --property=Delegate=yes`, so the
+  native-plugin and cgroup tests see the runner session's cgroup (as on the
+  box, where they pass); TestCleanupOrphanPluginHostCgroups' port skips
+  (and so fails the gate) if the cgroup2 root is not writable there.
+- clang: ubuntu-24.04's `clang` is 18 and ubuntu-22.04's (platform-runtime)
+  14; there is no `clang-18`/`llvm-strip-19` on 22.04, so the wrapper falls
+  back to `clang`/`llvm-strip` for the objects the tests compile at run
+  time (Go's runs used the same clang). The core objects come from
+  build-all-ebpf.sh with the runner's clang, as before.
+- arm64 (ubuntu-24.04-arm, platform-runtime): the whole Rust build, the
+  veer-app unit suite, the Go driver, the wireguard and core-dataplane
+  gates and the service platform check on aarch64 were not run anywhere
+  in 4g-1 (the box is x86_64); the worker triple is aarch64-linux-gnu.
+- Build time: each gate job now builds the veer-app test binary (debug),
+  veer (release, LTO off), the native plugins and the driver from scratch
+  (no cache action); the timeouts were raised by estimate (the box cannot
+  build). The portable job also installs cargo-audit from source.
+- cargo audit and clippy have not run on this tree (no cargo-audit, no
+  clippy component here); their first results come from CI.
+- `cargo test --workspace` in portable now runs after build-all-ebpf.sh,
+  so veer-app embeds real objects and the worker, and with
+  VEER_REQUIRE_NATIVE_PLUGINS=1: the unit tests that skipped on empty
+  embeds run there for the first time on GitHub (they pass on the box).
+- udev: on CI the wrapper hides the runner's udev from the tests (as on
+  the box): new bridges get their MAC from bridge_mac_pin.sh, not udev.
+- vpn-cores needs the real cores (downloaded by the script) and runs its
+  daemon tests in the runner's namespace, as before; it ran in 4b on a PVE
+  test VM, not with this script.
+
+**Rerun.** On the development host:
+
+```sh
+source scripts/riir/env.sh
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app          # (+ --features veer_kfuncs)
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-netservice
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer
+GOOS=linux GOARCH=amd64 GOTOOLCHAIN=go1.26.11 sh crates/veer-app/tests/gocompat/go_driver_build.sh <out>/driver.test
+```
+
+Strip the test binaries (rust-objcopy --strip-debug), copy them, a tree of
+this checkout (its tracked files, internal/app/ebpf/*.o, plugins/*/lib of a
+release.sh clone, internal/app/pluginworker/<triple>/ and the worker at the
+tree's root, libnative_echo.so) to the test host, build the plugin eBPF
+objects there (`sh ./build.sh` in plugins/{packet_observer,pppoe_client,vpn_core,firewall}
+with clang-18 under `systemd-run --scope -p MemoryMax=720M`), make the
+workers executable, then as root, for each profile:
+
+```sh
+env VEER_GATE_PREBUILT=1 VEER_GATE_APP_TEST=<veer-app> VEER_GATE_NETSERVICE_TEST=<veer-netservice> \
+  VEER_GATE_VEER=<veer> VEER_GATE_GO_DRIVER=<driver.test> VEER_GATE_NATIVE_ECHO=<tree>/libnative_echo.so \
+  VEER_GATE_PLUGIN_WORKER=<tree>/veer-plugin-worker \
+  sh <tree>/scripts/verify-plugin-release.sh core-dataplane   # privileged flow-churn stability wireguard performance
+```
+
+On a kernel without CONFIG_PPP load the PPP modules and make /dev/ppp
+before `privileged` (as blackbox_box.sh does). `VEER_PLUGIN_RELEASE_PERF_PARTS`
+picks parts of `performance` (tc xdp netfilter firewall). Delete the
+binaries and the tree afterwards; the gate removes its own temporary
+directories (/tmp/veer-gate.*, <tree>/.veer-plugin-release.*).

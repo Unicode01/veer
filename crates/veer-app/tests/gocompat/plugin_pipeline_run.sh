@@ -18,9 +18,10 @@
 # names); PLUGIN_PIPELINE_COUNT repeats Go tests (-test.count).
 #
 # Each run is one private network and mount namespace under flock
-# /root/.veer-fw.lock: /run/netns on a tmpfs (the topologies' named
-# namespaces), sysfs mounted again (so /sys/class/net shows the private
-# namespace's links), cgroup2, a fresh bpffs over /sys/fs/bpf and
+# /root/.veer-fw.lock (netns_wrap.sh next to this script): /run/netns on a
+# tmpfs (the topologies' named namespaces), sysfs mounted again (so
+# /sys/class/net shows the private namespace's links), cgroup2, a fresh
+# bpffs over /sys/fs/bpf and
 # VEER_TEST_BPFFS, /run/udev on a tmpfs, loopback up, TMPDIR a fresh
 # directory whose leftovers are listed afterwards (and removed), and
 # clang/llvm-strip on PATH as clang-18/llvm-strip-19 (both sides compile
@@ -39,63 +40,23 @@ OUT=$4
 go_tests='TestKernelPluginPipelineRuntimeChainsPreForwardPlugin TestKernelPluginPipelineRuntimePreservesDeclaredMapAcrossObjectUpgrade TestKernelPluginPipelineRuntimeMigratesStateMapAndRollsBackToPreservedSource TestKernelPluginPipelineRuntimeIPv6PostApplyForwardsTraffic TestKernelPluginPipelineRuntimePacketMetadataAcrossPluginsDualStack TestKernelPluginPipelineRuntimeAttachesExplicitInterfaceWithoutRules TestKernelPluginPipelineRuntimeAttachesExplicitEgressInterfaceWithoutRules TestKernelPluginPipelineRuntimeReconcilePluginsBootstrapsExplicitInterfaceWithoutRules TestKernelPluginPipelineRuntimeNoRulePostLookupPluginAttachesWithCoreDisabled TestKernelPluginPipelineRuntimeNoRulePreCorePluginCanDropTraffic TestKernelPluginPipelineRuntimeScopesHooksPerInterface TestKernelPluginPipelineRuntimeNoRulePreCorePluginCanRedirectBetweenInterfaces TestKernelPluginPipelineRuntimeChainsPostLookupPlugin TestKernelPluginPipelineRuntimeChainsPostReplyPlugin TestKernelPluginPipelineRuntimePersistsReplyFlowSnapshotState TestKernelXDPPluginTCEgressAttachesOnBoundInterfaces TestKernelXDPPluginTCEgressBesideNativeXDP TestKernelXDPPluginTCEgressHotRestartHandsOffInPlace TestKernelNetfilterPluginPipelineIntegration TestKernelNetfilterPluginPriorityIntegration TestKernelNetfilterPluginNamespaceRecreateIntegration TestKernelNetfilterPluginInitialMissingNamespaceRecoversIntegration TestKernelXDPPluginPipelineChainHotUpdateAndConflict TestKernelXDPPluginPipelineHotRestartHandsOffInPlace TestKernelXDPPluginPipelineRecoversOrphanAfterSIGKILL TestKernelXDPPluginTCFallbackRunsAheadOfCore TestKernelXDPPluginTCFallbackHotRestartHandsOffInPlace TestOrderedKernelRuntimeChainsXDPIntoTCPlugin TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD TestSyncKernelPluginConfigsWriteBankBeforeHeader TestPluginMapHandoffKeepsPreservedMaps TestPluginMapHandoffSkipsMapsThatDoNotMatchTheirRecord TestPluginMapHandoffNeedsHotRestart TestPluginXDPDetachOwnershipLinuxIntegration'
 rust_root='kernel_plugin_pipeline_linux::tests::root kernel_plugin_xdp_linux::tests::root kernel_plugin_xdp_tc_fallback_linux::tests::root plugin_dataplane_linux::tests::root_ plugin_map_handoff_linux::tests::root_'
 
-host_state() {
-	echo "host $1: links=[$(ip -br link | awk '{print $1}' | tr '\n' ' ')] default=[$(ip route show default | sed 's/via [^ ]*/via <gw>/' | tr '\n' ' ')] rules=$(ip rule | wc -l) netns=[$(ip netns list | tr '\n' ' ')]"
-}
-
 if [ "${PLUGIN_PIPELINE_INNER:-}" != 1 ]; then
 	mkdir -p "$OUT"
-	host_state before
-	flock /root/.veer-fw.lock unshare --net --mount env PLUGIN_PIPELINE_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
-	code=$?
-	host_state after
-	exit $code
+	# The kernel runtimes keep their metadata in a fresh directory (Go and
+	# the root tests; the unit suite keeps its defaults).
+	state=
+	[ "$KIND" = rust-unit ] || state="--state $OUT/kernel-state-$KIND"
+	# shellcheck disable=SC2086
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag "$KIND" --mask-udev --scratch "$OUT/tmp-$KIND" $state --clang "$OUT/tools" -- \
+		env PLUGIN_PIPELINE_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
 fi
 
-mount --make-rprivate /
-mount -t sysfs sysfs /sys
-mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-mount -t bpf bpf /sys/fs/bpf
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-[ -d /run/udev ] && mount -t tmpfs tmpfs /run/udev
-BPFFS=/dev/shm/bpffs-plugin-pipeline-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
-SCRATCH=$OUT/tmp-$KIND
-STATE=$OUT/kernel-state-$KIND
-TOOLS=$OUT/tools
-rm -rf "$SCRATCH" "$STATE"
-mkdir -p "$SCRATCH" "$STATE" "$TOOLS"
-ln -sf "$(command -v clang-18)" "$TOOLS/clang"
-ln -sf "$(command -v llvm-strip-19 || command -v llvm-strip)" "$TOOLS/llvm-strip"
-cleanup() {
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
-	left=$(cd "$SCRATCH" && ls -A)
-	if [ -n "$left" ]; then
-		echo "left in TMPDIR after $KIND:"
-		(cd "$SCRATCH" && ls -A | sed 's/^/  /')
-	else
-		echo "TMPDIR after $KIND: empty"
-	fi
-	state_left=$(cd "$STATE" && find . -mindepth 1 | head -20)
-	[ -n "$state_left" ] && { echo "left in the kernel state dir after $KIND:"; echo "$state_left" | sed 's/^/  /'; }
-	rm -rf "$SCRATCH" "$STATE"
-}
-trap cleanup EXIT
-export TMPDIR="$SCRATCH"
-export PATH="$TOOLS:$PATH"
-# The kernel runtimes keep their metadata here (Go and the root tests;
-# the unit suite keeps its defaults).
-[ "$KIND" = rust-unit ] || export VEER_RUNTIME_STATE_DIR="$STATE"
+# Inside the wrapper's namespaces; TMPDIR is the fresh scratch directory.
+SCRATCH=$TMPDIR
 export VEER_PLUGIN_WORKER="$TREE/veer-plugin-worker"
 export VEER_TEST_PLUGINS_DIR="$TREE/plugins"
 [ "$KIND" = rust-unit ] || export VEER_TEST_REQUIRE_CLANG=1
 chmod +x "$VEER_PLUGIN_WORKER" "$BIN"
-echo "clang: $(clang --version | head -1)"
 
 log=$OUT/$KIND.log
 case "$KIND" in

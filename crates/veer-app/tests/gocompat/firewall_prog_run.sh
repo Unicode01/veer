@@ -37,7 +37,8 @@
 # -test.bench pattern, or libtest filters separated by spaces).
 #
 # Each run is one private network and mount namespace under flock
-# /root/.veer-fw.lock, as core_dataplane_run.sh: /run/netns on a tmpfs,
+# /root/.veer-fw.lock (netns_wrap.sh next to this script), as
+# core_dataplane_run.sh: /run/netns on a tmpfs,
 # sysfs mounted again, cgroup2, a fresh bpffs over /sys/fs/bpf and
 # VEER_TEST_BPFFS, /run/udev on a tmpfs, loopback up, bridges given a fixed
 # MAC (bridge_mac_pin.sh next to this script; VEER_TEST_PIN_BRIDGE_MAC=0
@@ -58,10 +59,6 @@ OUT=${4:-}
 go_tests='TestFirewallMapKeysMatchCompiler TestFirewallExtMapKeysMatchCompiler TestFirewallProgramVerdicts TestFirewallProgramWithoutConfigPasses TestFirewallProgramSynLimit TestFirewallProgramProtocolsAndCatchAll TestFirewallProgramBaseline TestFirewallProgramSets TestFirewallProgramNewOnly TestFirewallProgramConnectionTracking'
 rust_root='plugin_firewall_prog_linux_tests::'
 
-host_state() {
-	echo "host $1: links=[$(ip -br link | awk '{print $1}' | tr '\n' ' ')] default=[$(ip route show default | sed 's/via [^ ]*/via <gw>/' | tr '\n' ' ')] rules=$(ip rule | wc -l) netns=[$(ip netns list | tr '\n' ' ')]"
-}
-
 if [ "$KIND" = setup ]; then
 	TOOLS=$TREE/.tools
 	mkdir -p "$TOOLS"
@@ -80,67 +77,16 @@ fi
 
 if [ "${FIREWALL_PROG_INNER:-}" != 1 ]; then
 	mkdir -p "$OUT"
-	host_state before
-	flock /root/.veer-fw.lock unshare --net --mount env FIREWALL_PROG_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
-	code=$?
-	host_state after
-	exit $code
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag "$KIND" --pin-bridges --mask-udev \
+		--scratch "$OUT/tmp-$KIND" --state "$OUT/kernel-state-$KIND" --clang "$OUT/tools" -- \
+		env FIREWALL_PROG_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
 fi
 
-mount --make-rprivate /
-mount -t sysfs sysfs /sys
-mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-mount -t bpf bpf /sys/fs/bpf
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-[ -d /run/udev ] && mount -t tmpfs tmpfs /run/udev
-BPFFS=/dev/shm/bpffs-firewall-prog-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
-pin_pid=
-if [ "${VEER_TEST_PIN_BRIDGE_MAC:-1}" = 1 ]; then
-	# udev never sees this namespace's devices: give its bridges a fixed
-	# MAC as udev does on a host (bridge_mac_pin.sh).
-	pin=$(cd "$(dirname "$0")" && pwd)/bridge_mac_pin.sh
-	if [ -f "$pin" ]; then
-		sh "$pin" &
-		pin_pid=$!
-	else
-		echo "warning: no $pin: bridges keep a MAC that follows their ports" >&2
-	fi
-fi
-SCRATCH=$OUT/tmp-$KIND
-STATE=$OUT/kernel-state-$KIND
-TOOLS=$OUT/tools
-rm -rf "$SCRATCH" "$STATE"
-mkdir -p "$SCRATCH" "$STATE" "$TOOLS"
-ln -sf "$(command -v clang-18)" "$TOOLS/clang"
-ln -sf "$(command -v llvm-strip-19 || command -v llvm-strip)" "$TOOLS/llvm-strip"
-cleanup() {
-	[ -z "${pin_pid:-}" ] || { pkill -P "$pin_pid" 2>/dev/null; kill "$pin_pid" 2>/dev/null; }
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
-	left=$(cd "$SCRATCH" && ls -A)
-	if [ -n "$left" ]; then
-		echo "left in TMPDIR after $KIND:"
-		(cd "$SCRATCH" && ls -A | sed 's/^/  /')
-	else
-		echo "TMPDIR after $KIND: empty"
-	fi
-	state_left=$(cd "$STATE" && find . -mindepth 1 | head -20)
-	[ -n "$state_left" ] && { echo "left in the kernel state dir after $KIND:"; echo "$state_left" | sed 's/^/  /'; }
-	rm -rf "$SCRATCH" "$STATE" "$TOOLS"
-}
-trap cleanup EXIT
-export TMPDIR="$SCRATCH"
-export PATH="$TOOLS:$PATH"
-export VEER_RUNTIME_STATE_DIR="$STATE"
+# Inside the wrapper's namespaces; TMPDIR is the fresh scratch directory.
+SCRATCH=$TMPDIR
 export VEER_TEST_PLUGINS_DIR="$TREE/plugins"
 export VEER_TEST_REQUIRE_CLANG=1
 chmod +x "$BIN"
-echo "clang: $(clang --version | head -1)"
 if [ -f "$TREE/plugins/firewall/firewall.o" ]; then
 	echo "firewall.o: $(sha256sum "$TREE/plugins/firewall/firewall.o" | cut -c1-16)"
 else

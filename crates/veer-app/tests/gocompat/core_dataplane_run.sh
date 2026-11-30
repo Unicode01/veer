@@ -19,9 +19,10 @@
 # names); CORE_DATAPLANE_COUNT repeats Go tests (-test.count).
 #
 # Each run is one private network and mount namespace under flock
-# /root/.veer-fw.lock: /run/netns on a tmpfs (the topologies' named
-# namespaces), sysfs mounted again (so /sys/class/net shows the private
-# namespace's links), cgroup2, a fresh bpffs over /sys/fs/bpf and
+# /root/.veer-fw.lock (netns_wrap.sh next to this script): /run/netns on a
+# tmpfs (the topologies' named namespaces), sysfs mounted again (so
+# /sys/class/net shows the private namespace's links), cgroup2, a fresh
+# bpffs over /sys/fs/bpf and
 # VEER_TEST_BPFFS, /run/udev on a tmpfs, loopback up, every bridge created
 # there given a fixed MAC as udev would give it on a host (bridge_mac_pin.sh;
 # VEER_TEST_PIN_BRIDGE_MAC=0 turns it off), TMPDIR a fresh
@@ -44,76 +45,23 @@ go_tests='TestTCFlowCacheServesOnlyMatchingPackets TestTCFlowCacheV6ServesOnlyMa
 # pipeline cases, whose helpers moved into the shared test support).
 rust_root='kernel_tc_flow_cache_linux:: kernel_tc_fragment_linux:: kernel_runtime_map_layout_copy_linux:: hot_restart_check::tests::root_ kernel_runtime_linux::tests::root_ kernel_hairpin_linux:: egress_nat:: kernel_bridge_neighbor_keepalive_linux:: kernel_runtime_xdp_linux::tests::root_ kernel_runtime_stats_linux:: plugin_dataplane_reconcile_linux:: plugin_dataplane_linux::tests::root_ plugin_ebpf_maps_linux:: plugin_control_l2_linux:: kernel_plugin_pipeline_linux::tests::root'
 
-host_state() {
-	echo "host $1: links=[$(ip -br link | awk '{print $1}' | tr '\n' ' ')] default=[$(ip route show default | sed 's/via [^ ]*/via <gw>/' | tr '\n' ' ')] rules=$(ip rule | wc -l) netns=[$(ip netns list | tr '\n' ' ')]"
-}
-
 if [ "${CORE_DATAPLANE_INNER:-}" != 1 ]; then
 	mkdir -p "$OUT"
-	host_state before
-	flock /root/.veer-fw.lock unshare --net --mount env CORE_DATAPLANE_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
-	code=$?
-	host_state after
-	exit $code
+	# The kernel runtimes keep their metadata in a fresh directory (Go and
+	# the root tests; the unit suite keeps its defaults).
+	state=
+	[ "$KIND" = rust-unit ] || state="--state $OUT/kernel-state-$KIND"
+	# shellcheck disable=SC2086
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag "$KIND" --pin-bridges --mask-udev --scratch "$OUT/tmp-$KIND" $state --clang "$OUT/tools" -- \
+		env CORE_DATAPLANE_INNER=1 sh "$0" "$TREE" "$KIND" "$BIN" "$OUT"
 fi
 
-mount --make-rprivate /
-mount -t sysfs sysfs /sys
-mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-mount -t bpf bpf /sys/fs/bpf
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-[ -d /run/udev ] && mount -t tmpfs tmpfs /run/udev
-BPFFS=/dev/shm/bpffs-core-dataplane-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
-pin_pid=
-if [ "${VEER_TEST_PIN_BRIDGE_MAC:-1}" = 1 ]; then
-	# udev never sees this namespace's devices: give its bridges a fixed
-	# MAC as udev does on a host (bridge_mac_pin.sh).
-	pin=$(cd "$(dirname "$0")" && pwd)/bridge_mac_pin.sh
-	if [ -f "$pin" ]; then
-		sh "$pin" &
-		pin_pid=$!
-	else
-		echo "warning: no $pin: bridges keep a MAC that follows their ports" >&2
-	fi
-fi
-SCRATCH=$OUT/tmp-$KIND
-STATE=$OUT/kernel-state-$KIND
-TOOLS=$OUT/tools
-rm -rf "$SCRATCH" "$STATE"
-mkdir -p "$SCRATCH" "$STATE" "$TOOLS"
-ln -sf "$(command -v clang-18)" "$TOOLS/clang"
-ln -sf "$(command -v llvm-strip-19 || command -v llvm-strip)" "$TOOLS/llvm-strip"
-cleanup() {
-	[ -z "${pin_pid:-}" ] || { pkill -P "$pin_pid" 2>/dev/null; kill "$pin_pid" 2>/dev/null; }
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
-	left=$(cd "$SCRATCH" && ls -A)
-	if [ -n "$left" ]; then
-		echo "left in TMPDIR after $KIND:"
-		(cd "$SCRATCH" && ls -A | sed 's/^/  /')
-	else
-		echo "TMPDIR after $KIND: empty"
-	fi
-	state_left=$(cd "$STATE" && find . -mindepth 1 | head -20)
-	[ -n "$state_left" ] && { echo "left in the kernel state dir after $KIND:"; echo "$state_left" | sed 's/^/  /'; }
-	rm -rf "$SCRATCH" "$STATE"
-}
-trap cleanup EXIT
-export TMPDIR="$SCRATCH"
-export PATH="$TOOLS:$PATH"
-# The kernel runtimes keep their metadata here (Go and the root tests;
-# the unit suite keeps its defaults).
-[ "$KIND" = rust-unit ] || export VEER_RUNTIME_STATE_DIR="$STATE"
+# Inside the wrapper's namespaces; TMPDIR is the fresh scratch directory.
+SCRATCH=$TMPDIR
 export VEER_PLUGIN_WORKER="$TREE/veer-plugin-worker"
 export VEER_TEST_PLUGINS_DIR="$TREE/plugins"
 [ "$KIND" = rust-unit ] || export VEER_TEST_REQUIRE_CLANG=1
 chmod +x "$VEER_PLUGIN_WORKER" "$BIN"
-echo "clang: $(clang --version | head -1)"
 
 log=$OUT/$KIND.log
 case "$KIND" in

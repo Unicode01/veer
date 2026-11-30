@@ -366,6 +366,49 @@ fn request_validation_follows_go() {
     assert_eq!(format!("{:#}", validate_plugin_binary_request(&direct).unwrap_err()), "binary SHA256 is required");
 }
 
+/// Go TestPluginBinaryRealCores: the real Mihomo and sing-box cores
+/// (VEER_TEST_MIHOMO, VEER_TEST_SING_BOX), packed as their releases ship
+/// them (gzip, tar.gz with release/sing-box), install through the store
+/// and pass its version check. scripts/verify-vpn-cores.sh runs it with
+/// VEER_RUN_VPN_CORE_TESTS=1.
+#[test]
+fn real_cores() {
+    if std::env::var("VEER_RUN_VPN_CORE_TESTS").as_deref() != Ok("1") {
+        eprintln!("skip: requires real downloaded VPN cores (VEER_RUN_VPN_CORE_TESTS=1)");
+        return;
+    }
+    for driver in ["mihomo", "sing_box"] {
+        let (executable, env_name, format, member, check) = if driver == "sing_box" {
+            ("sing-box", "VEER_TEST_SING_BOX", "tar.gz", "release/sing-box", "version")
+        } else {
+            ("mihomo", "VEER_TEST_MIHOMO", "gzip", "", "-v")
+        };
+        let core = std::env::var(env_name).unwrap_or_default();
+        let data = std::fs::read(&core).unwrap_or_else(|err| panic!("{driver}: read {env_name} {core:?}: {err}"));
+        let archive = test_archive(format, member, &data, true);
+        let req = PluginBinaryRequest {
+            id: driver.into(),
+            version: "vtest".into(),
+            url: format!("{SOURCE}/core"),
+            sha256: hex(&Sha256::digest(&archive)),
+            executable: executable.into(),
+            format: format.into(),
+            archive_path: member.into(),
+            check_args: vec![check.to_string()].into(),
+            ..Default::default()
+        };
+        let (store, _dir) = test_store(move |_, _| Ok(archive.clone()));
+        store.install("vpn_test", req.clone()).unwrap();
+        let job = store.job("vpn_test", &req.id).unwrap();
+        // A real core is tens of MB to hash, unpack and check.
+        assert!(job.done.wait_timeout(Duration::from_secs(120)), "{driver}: binary installation did not finish");
+        let status = store.status("vpn_test", &req.id).unwrap();
+        assert_eq!(install_state(&status), "ready", "{driver}: real core failed install: {:?}", status.install);
+        assert!(std::fs::metadata(&status.path).is_ok(), "{driver}: installed core {} is missing", status.path);
+        store.cancel_owner("", true);
+    }
+}
+
 /// The HTTPS fetcher against a real GitHub release: the release metadata,
 /// then the first asset through its redirect (the first 64 KiB, then the
 /// download is cancelled). Ignored; needs the network and

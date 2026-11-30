@@ -48,6 +48,14 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
 
+# The lint baseline the release gate starts from (docs/riir/phase4.md §10;
+# crates opt in with `[lints] workspace = true`). veer-app's generated model
+# keeps Go's field names where two Go fields map to one snake-case name
+# (`plugin_manifest__control`): 107 warnings, part of the Go contract.
+# clippy's groups follow once their counts are known.
+[workspace.lints.rust]
+non_snake_case = "allow"
+
 [profile.release]
 opt-level = "s"
 lto = true

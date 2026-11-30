@@ -6720,4 +6720,65 @@ mod tests {
         want.sort_unstable();
         assert_eq!(names, want, "plans = {plans:?}, want IPv4/IPv6 ingress and egress attachments");
     }
+
+    // plugin_vpn_multi_linux_test.go TestVPNMultiExitTCAttachmentRollback
+    // (the VPN cores gate, scripts/verify-vpn-cores.sh): a pass that fails
+    // on a missing interface rolls its attachments back without losing the
+    // live program, leaking a new slot or removing an external replacement.
+    // Go re-ran itself under `unshare --net`; here the dummy link lives in
+    // the namespace of the test wrapper.
+    #[test]
+    #[ignore = "needs root: a dummy link and tc filters (run in the test wrapper's namespace)"]
+    fn root_vpn_multi_exit_tc_attachment_rollback() {
+        let _ = veer_ebpf::features::remove_memlock();
+        struct Link(&'static str);
+        impl Drop for Link {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("ip").args(["link", "del", self.0]).output();
+            }
+        }
+        let _ = std::process::Command::new("ip").args(["link", "del", "rollback0"]).output();
+        let output = std::process::Command::new("ip").args(["link", "add", "rollback0", "type", "dummy"]).output().expect("run ip");
+        assert!(output.status.success(), "add rollback0: {}", String::from_utf8_lossy(&output.stderr));
+        let link = Link("rollback0");
+        let ifindex = veer_sys::netlink::link_by_name(link.0).unwrap_or_else(|err| panic!("rollback0: {err:#}")).attrs().index as i64;
+        let program = |name: &str, action: i32| {
+            let spec = ProgramSpec::new(name, ProgramType::SCHED_CLS, AttachType::NONE, vec![Instruction::mov64_imm(0, action), Instruction::exit()], "GPL");
+            Program::new(&spec).expect("load a test program")
+        };
+        let (old, candidate, foreign) = (program("old", 0), program("candidate", 2), program("foreign", 0));
+        fn plan(ifindex: i64, handle: u16, prog: &Program) -> KernelAttachmentPlan<'_> {
+            KernelAttachmentPlan {
+                key: KernelAttachmentKey { link_index: ifindex, parent: tcnl::HANDLE_MIN_INGRESS, priority: 49100, handle: tcnl::make_handle(0, handle), tcx: false },
+                ifindex,
+                priority: 49100,
+                handle_minor: handle,
+                name: "rollback",
+                prog: Some(prog),
+                reply: false,
+                attach: 0,
+            }
+        }
+        let mut rt = TcRuntimeState::default();
+        let attach = |rt: &TcRuntimeState, dst: &mut Vec<KernelAttachment>, handle: u16, prog: &Program| {
+            rt.attach_program_locked(dst, &plan(ifindex, handle, prog), &[]).unwrap_or_else(|err| panic!("attach handle {handle}: {err:#}"));
+        };
+        let mut live = Vec::new();
+        attach(&rt, &mut live, 1, &old);
+        attach(&rt, &mut live, 3, &old);
+        rt.attachments = live;
+        let mut installed = Vec::new();
+        attach(&rt, &mut installed, 1, &candidate);
+        attach(&rt, &mut installed, 2, &candidate);
+        attach(&rt, &mut installed, 3, &candidate);
+        let mut external = Vec::new();
+        attach(&rt, &mut external, 3, &foreign);
+        assert!(rt.attach_program_locked(&mut installed, &plan(1 << 30, 1, &candidate), &[]).is_err(), "missing target interface did not fail");
+        rt.discard_attachments_locked(&installed);
+        let exists = |att: &KernelAttachment| crate::plugin_dataplane_linux::plugin_tc_filter_exists(att.filter.as_ref().expect("a cls_bpf attachment"));
+        assert!(exists(&rt.attachments[0]) && !exists(&installed[0]), "rollback lost the original live program");
+        assert!(!exists(&installed[1]), "rollback leaked a new candidate slot");
+        assert!(exists(&external[0]), "rollback removed an external replacement");
+        drop(link);
+    }
 }

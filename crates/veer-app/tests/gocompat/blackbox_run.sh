@@ -46,14 +46,15 @@
 # daemon logs, egress NAT state, TC attachments).
 #
 # Each group runs in its own private network and mount namespace under
-# flock /root/.veer-fw.lock: /run/netns on a tmpfs for the tests' named
-# namespaces, sysfs mounted again so /sys/class/net shows the private
-# namespace's links (the tests and the daemons read it), cgroup2 and a
-# fresh bpffs over /sys/fs/bpf (pins never reach the host's), loopback up,
-# and every bridge created there gets a fixed MAC as udev would give it on
-# a host (bridge_mac_pin.sh; VEER_TEST_PIN_BRIDGE_MAC=0 turns it off).
-# The tests set ip_forward themselves, inside that namespace. The host's
-# network is not touched.
+# flock /root/.veer-fw.lock (netns_wrap.sh, the wrapper the release gates
+# use too): /run/netns on a tmpfs for the tests' named namespaces, sysfs
+# mounted again so /sys/class/net shows the private namespace's links (the
+# tests and the daemons read it), cgroup2 and a fresh bpffs over
+# /sys/fs/bpf (pins never reach the host's), loopback up, and every bridge
+# created there gets a fixed MAC as udev would give it on a host
+# (bridge_mac_pin.sh; VEER_TEST_PIN_BRIDGE_MAC=0 turns it off). The tests
+# set ip_forward themselves, inside that namespace. The host's network is
+# not touched.
 #
 # Output: <out dir>/<group>.log (the -test.v output, or each PPPoE
 # variant's output in <out dir>/pppoe-<variant>.log) and
@@ -76,7 +77,8 @@ if [ "${BLACKBOX_INNER:-}" != 1 ]; then
 	status=0
 	for group in "$@"; do
 		start=$(date +%s)
-		flock /root/.veer-fw.lock unshare --net --mount env BLACKBOX_INNER=1 sh "$0" "$TREE" "$TEST_BIN" "$VEER" "$OUT" "$group"
+		sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag blackbox --pin-bridges --no-host-state -- \
+			env BLACKBOX_INNER=1 sh "$0" "$TREE" "$TEST_BIN" "$VEER" "$OUT" "$group"
 		code=$?
 		echo "group $group: exit $code after $(( $(date +%s) - start )) s"
 		[ "$code" = 0 ] || status=1
@@ -84,38 +86,13 @@ if [ "${BLACKBOX_INNER:-}" != 1 ]; then
 	exit $status
 fi
 
+# Inside the wrapper's namespaces.
 group=$1
-mount --make-rprivate /
-mount -t sysfs sysfs /sys
-mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-mount -t bpf bpf /sys/fs/bpf
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-BPFFS=/dev/shm/bpffs-blackbox-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
-pin_pid=
-if [ "${VEER_TEST_PIN_BRIDGE_MAC:-1}" = 1 ]; then
-	# udev never sees this namespace's devices: give its bridges a fixed
-	# MAC as udev does on a host (bridge_mac_pin.sh).
-	pin=$(cd "$(dirname "$0")" && pwd)/bridge_mac_pin.sh
-	if [ -f "$pin" ]; then
-		sh "$pin" &
-		pin_pid=$!
-	else
-		echo "warning: no $pin: bridges keep a MAC that follows their ports" >&2
-	fi
-fi
 STOP=/dev/shm/blackbox-observe-stop-$$
 cleanup() {
-	[ -z "${pin_pid:-}" ] || { pkill -P "$pin_pid" 2>/dev/null; kill "$pin_pid" 2>/dev/null; }
 	touch "$STOP"
 	[ -z "${observer_pid:-}" ] || wait "$observer_pid" 2>/dev/null
 	rm -f "$STOP"
-	umount "$BPFFS" 2>/dev/null || true
-	rmdir "$BPFFS" 2>/dev/null || true
 }
 trap cleanup EXIT
 observer_pid=

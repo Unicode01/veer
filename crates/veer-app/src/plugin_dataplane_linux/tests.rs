@@ -561,3 +561,120 @@ fn root_kernel_netfilter_plugin_initial_missing_namespace_recovers_integration()
     assert!(rt.plugin_dataplane_healthy(), "plugin dataplane is unhealthy after the namespace appeared");
     rt.close().unwrap();
 }
+
+/// Go `runKernelNetfilterIPerf`: one 2 s iperf3 run (1 s omitted) over lo
+/// in the namespace: received bits per second, client and server CPU.
+fn netfilter_iperf(namespace: &str) -> (f64, f64, f64) {
+    struct Server(Option<std::process::Child>);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut server = Server(Some(
+        std::process::Command::new("ip")
+            .args(["netns", "exec", namespace, "iperf3", "-s", "-1", "-B", "127.0.0.1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| panic!("start iperf3 server: {err}")),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let client = std::process::Command::new("ip")
+        .args(["netns", "exec", namespace, "iperf3", "-c", "127.0.0.1", "-t", "2", "-O", "1", "-J"])
+        .output()
+        .unwrap_or_else(|err| panic!("run iperf3 client: {err}"));
+    let stdout = String::from_utf8_lossy(&client.stdout);
+    assert!(client.status.success(), "run iperf3 client: {}: {}{}", client.status, stdout.trim(), String::from_utf8_lossy(&client.stderr).trim());
+    let output = server.0.take().unwrap().wait_with_output().unwrap();
+    assert!(output.status.success(), "iperf3 server: {}: {}", output.status, String::from_utf8_lossy(&output.stdout).trim());
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("decode iperf3 JSON: {err}: {}", stdout.trim()));
+    let error = report["error"].as_str().unwrap_or_default();
+    let bits = report["end"]["sum_received"]["bits_per_second"].as_f64().unwrap_or_default();
+    assert!(error.is_empty() && bits > 0.0, "invalid iperf3 report: error={error:?} throughput={bits}");
+    let cpu = &report["end"]["cpu_utilization_percent"];
+    (bits, cpu["host_total"].as_f64().unwrap_or_default(), cpu["remote_total"].as_f64().unwrap_or_default())
+}
+
+// TestKernelNetfilterPluginPerformance (the release gate's performance
+// profile sets VEER_RUN_NETFILTER_PLUGIN_PERF=1 and
+// VEER_NETFILTER_PLUGIN_MIN_RATIO, default 0.8): iperf3 over lo in a
+// namespace without hooks, with 1, 4 and 8 observe hooks on its IPv4
+// output, and without again; each hook count's throughput (the mean of two
+// runs, Go's median of two) against the mean of the two baselines.
+#[test]
+#[ignore = "needs root, clang, iperf3 and a private network namespace; VEER_RUN_NETFILTER_PLUGIN_PERF=1"]
+fn root_kernel_netfilter_plugin_performance() {
+    if std::env::var("VEER_RUN_NETFILTER_PLUGIN_PERF").as_deref() != Ok("1") {
+        eprintln!("skipped: set VEER_RUN_NETFILTER_PLUGIN_PERF=1 to run the privileged Netfilter plugin performance test");
+        return;
+    }
+    if !std::process::Command::new("iperf3").arg("--version").output().is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: iperf3 is unavailable");
+        return;
+    }
+    let minimum_ratio = match std::env::var("VEER_NETFILTER_PLUGIN_MIN_RATIO").unwrap_or_default().trim() {
+        "" => 0.8,
+        value => match value.parse::<f64>() {
+            Ok(ratio) if ratio > 0.0 && ratio <= 1.0 => ratio,
+            _ => panic!("VEER_NETFILTER_PLUGIN_MIN_RATIO must be greater than 0 and no greater than 1, got {value:?}"),
+        },
+    };
+    let ns = TestNamespace::add(&format!("veer-nf-perf-{}", std::process::id()));
+    let root = TempDir::new();
+    let Some(object) = compile_netfilter_object(&root.0) else { return };
+    let base = with_hook(&netfilter_plugin(&root.0, &object, &ns.0), |hook| hook.family = "ipv4".into());
+    let rt = netfilter_runtime();
+    let apply_hooks = |count: usize| {
+        let plugins: Vec<LoadedPlugin> = (0..count)
+            .map(|index| {
+                let plugin = clone_netfilter_plugin(&base, &format!("nf_perf_{index:02}"), "observe", "chain:nf_observe", "observe");
+                with_hook(&plugin, |hook| hook.priority = index as i64)
+            })
+            .collect();
+        let snapshot = rt.reconcile(&with_builtin(plugins.clone()));
+        for plugin in &plugins {
+            let state = snapshot.state_for(plugin.id());
+            assert!(
+                state.as_ref().is_some_and(|state| state.error.is_empty() && state.attached && state.attachment_count == 1),
+                "{count}-hook state for {} = {state:?}",
+                plugin.id()
+            );
+        }
+    };
+    let measure = |label: &str| -> f64 {
+        let samples = [netfilter_iperf(&ns.0), netfilter_iperf(&ns.0)];
+        let mean = |pick: fn(&(f64, f64, f64)) -> f64| samples.iter().map(pick).sum::<f64>() / samples.len() as f64;
+        let (bits, client, server) = (mean(|s| s.0), mean(|s| s.1), mean(|s| s.2));
+        eprintln!("{label}: {:.2} Gbps, client CPU {client:.2}%, server CPU {server:.2}%", bits / 1e9);
+        bits
+    };
+
+    apply_hooks(0);
+    let baseline_before = measure("baseline-before");
+    let mut results = Vec::new();
+    for hooks in [1, 4, 8] {
+        apply_hooks(hooks);
+        results.push((hooks, measure(&format!("{hooks}-hooks"))));
+    }
+    apply_hooks(0);
+    let baseline_after = measure("baseline-after");
+    rt.close().unwrap();
+    let baseline = (baseline_before + baseline_after) / 2.0;
+    assert!(baseline > 0.0, "invalid Netfilter baseline {:.2} Gbps", baseline / 1e9);
+    for (hooks, bits) in results {
+        let ratio = bits / baseline;
+        eprintln!("{hooks}-hook paired baseline ratio: {ratio:.4} (minimum {minimum_ratio:.4})");
+        assert!(
+            ratio >= minimum_ratio,
+            "{hooks}-hook throughput {:.2} Gbps is {:.2}% of {:.2} Gbps baseline, below {:.2}%",
+            bits / 1e9,
+            ratio * 100.0,
+            baseline / 1e9,
+            minimum_ratio * 100.0
+        );
+    }
+}

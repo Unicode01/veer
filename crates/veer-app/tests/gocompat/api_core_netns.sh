@@ -2,8 +2,10 @@
 # The API corpus of groups 3d-2 and 3d-3 (tests/fixtures/api/cases.json,
 # profiles "core" and "plugins") validates against the host's interfaces. This runs it in a
 # private network namespace holding a fixed set of links, the same for Go
-# and Rust, with a private mount namespace (/run/netns tmpfs, its own
-# bpffs). Linux, as root; the host's network is not touched.
+# and Rust, with a private mount namespace (netns_wrap.sh next to this
+# script: /run/netns tmpfs, sysfs, cgroup2 and bpffs mounted again, its own
+# bpffs in VEER_TEST_BPFFS, new bridges given a fixed MAC). Linux, as root;
+# the host's network is not touched.
 #
 # usage:
 #   api_core_netns.sh go <go test binary> <cases.json> <results.jsonl>
@@ -23,16 +25,9 @@
 # absolute paths.
 set -eu
 if [ "${RIIR_API_NETNS_INNER:-}" != 1 ]; then
-	exec flock /root/.veer-fw.lock unshare --net --mount env RIIR_API_NETNS_INNER=1 sh "$0" "$@"
+	exec sh "$(cd "$(dirname "$0")" && pwd)/netns_wrap.sh" --tag api-core --pin-bridges -- \
+		env RIIR_API_NETNS_INNER=1 sh "$0" "$@"
 fi
-mount --make-rprivate /
-mkdir -p /run/netns
-mount -t tmpfs tmpfs /run/netns
-BPFFS=/dev/shm/bpffs-api-core-$$
-mkdir -p "$BPFFS"
-mount -t bpf bpf "$BPFFS"
-export VEER_TEST_BPFFS="$BPFFS"
-ip link set lo up
 ip link add veer-br0 address 02:00:00:00:30:01 type bridge
 ip addr add 198.51.100.1/24 dev veer-br0
 ip link add veer-tap0 address 02:00:00:00:10:01 type dummy
@@ -61,6 +56,4 @@ rust)
 	status=2
 	;;
 esac
-umount "$BPFFS"
-rmdir "$BPFFS"
 exit $status

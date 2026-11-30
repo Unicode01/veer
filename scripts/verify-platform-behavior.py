@@ -367,9 +367,9 @@ install_bundled_plugins
                     self.assertFalse((root / "args").exists())
 
     def test_source_build_rust_decision(self):
-        # A source build without the Rust tools makes a veer that runs no
-        # plugin: bootstrap installs them on request, and stops without them
-        # when this host runs plugins or the plugin bundle is wanted.
+        # veer and its plugins are Rust: a source build without the Rust
+        # tools installs them (asked on a terminal, directly without one) or
+        # stops before building; installed plugins also ask for the bundle.
         source = library("bootstrap") + """
 missing_rust_tools() { printf '%s' "$TEST_MISSING"; }
 ask_rust_install() { echo asked; return "$TEST_ANSWER"; }
@@ -382,12 +382,13 @@ printf 'install=%s bundle=%s\\n' "$FORWARD_RUST_INSTALL" "$FORWARD_BUILD_PLUGIN_
         cases = {
             "asked and accepted": (True, [script, native], "0", "rust zig", "ask", 0, 0, "install=1 bundle=1"),
             "declined with plugins": (True, [native], "0", "rust", "ask", 1, 1, "本机已安装并启用 1 个插件"),
-            "no terminal with plugins": (True, [native], "0", "zig", "ask", 2, 1, "VEER_INSTALL_RUST=1"),
+            "no terminal with plugins": (True, [native], "0", "zig", "ask", 2, 0, "install=1 bundle=1"),
             "VEER_INSTALL_RUST=1 does not ask": (True, [native], "0", "rust", "1", 9, 0, "install=1 bundle=1"),
             "VEER_INSTALL_RUST=0 with plugins": (True, [native], "0", "rust", "0", 0, 1, "Rust 1.88.0+"),
-            "bundle wanted": (None, [], "1", "cargo-zigbuild", "ask", 1, 1, "VEER_INSTALL_PLUGINS=1"),
-            "no plugins, no terminal": (False, [script], "0", "rust", "ask", 2, 0, "install=0 bundle=0"),
-            "no plugins, declined": (None, [], "0", "rust", "ask", 1, 0, "不能运行插件"),
+            "VEER_INSTALL_RUST=0 without plugins": (None, [], "0", "rust", "0", 0, 1, "veer 与插件都由 Rust 编写"),
+            "bundle wanted, declined": (None, [], "1", "cargo-zigbuild", "ask", 1, 1, "VEER_INSTALL_RUST=1"),
+            "no plugins, no terminal": (False, [script], "0", "rust", "ask", 2, 0, "install=1 bundle=0"),
+            "no plugins, declined": (None, [], "0", "rust", "ask", 1, 1, "VEER_INSTALL_MODE=release"),
             "tools present": (True, [script], "0", "", "ask", 9, 0, "install=0 bundle=1"),
         }
         for name, (enabled, manifests, bundle, missing, mode, answer, expected, output) in cases.items():
