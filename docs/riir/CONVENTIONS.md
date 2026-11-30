@@ -187,7 +187,12 @@ private bpffs). Tests and daemons that read /sys/class/net also need
 mount -t bpf bpf /sys/fs/bpf` inside it: sysfs shows the network
 namespace of whoever mounted it, so without a new mount /sys/class/net
 lists the host's links (4b; crates/veer-app/tests/gocompat/blackbox_run.sh
-has the full wrapper). Put it in a script file, scp it and run it with `sh`;
+has the full wrapper). udev never sees the wrapper's links either, so a
+bridge a test creates keeps a MAC that follows its lowest port and moves
+when a port joins; tests that pin a guest's neighbour entry for such a
+bridge need `sh bridge_mac_pin.sh &` inside the wrapper (beside
+blackbox_run.sh; it fixes each new bridge's MAC as udev does on a host).
+Put it in a script file, scp it and run it with `sh`;
 never inline it in an `ssh '...'` command: a quote inside once ended the
 ssh argument early and the root suite ran in the host namespace, leaving
 test links and default routes there. Check `ip -br link` (lo and ens18

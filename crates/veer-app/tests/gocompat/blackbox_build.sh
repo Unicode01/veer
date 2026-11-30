@@ -5,7 +5,8 @@
 #                      GOTOOLCHAIN=go1.26.11 go test -c ./internal/app of a
 #                      `git archive riir-go-baseline` copy, with
 #                      blackbox_driver.patch applied (the churn soak's
-#                      goroutine sample; BLACKBOX_DRIVER_UNPATCHED=1 skips it)
+#                      goroutine sample, the firewall perf harness's stale
+#                      control.js check; BLACKBOX_DRIVER_UNPATCHED=1 skips it)
 #   <out>/veer-go      the Go baseline daemon from the same copy (-tags
 #                      veer_kfuncs, like release.sh with VEER_KFUNCS_SUPPORT=1)
 #   <out>/veer-rust    cargo zigbuild --release --target

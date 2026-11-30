@@ -22,7 +22,9 @@
 # /root/.veer-fw.lock: /run/netns on a tmpfs (the topologies' named
 # namespaces), sysfs mounted again (so /sys/class/net shows the private
 # namespace's links), cgroup2, a fresh bpffs over /sys/fs/bpf and
-# VEER_TEST_BPFFS, /run/udev on a tmpfs, loopback up, TMPDIR a fresh
+# VEER_TEST_BPFFS, /run/udev on a tmpfs, loopback up, every bridge created
+# there given a fixed MAC as udev would give it on a host (bridge_mac_pin.sh;
+# VEER_TEST_PIN_BRIDGE_MAC=0 turns it off), TMPDIR a fresh
 # directory whose leftovers are listed afterwards (and removed), and
 # clang/llvm-strip on PATH as clang-18/llvm-strip-19 (both sides compile
 # their test objects with them). The host's network is not touched; its
@@ -67,6 +69,18 @@ mkdir -p "$BPFFS"
 mount -t bpf bpf "$BPFFS"
 export VEER_TEST_BPFFS="$BPFFS"
 ip link set lo up
+pin_pid=
+if [ "${VEER_TEST_PIN_BRIDGE_MAC:-1}" = 1 ]; then
+	# udev never sees this namespace's devices: give its bridges a fixed
+	# MAC as udev does on a host (bridge_mac_pin.sh).
+	pin=$(cd "$(dirname "$0")" && pwd)/bridge_mac_pin.sh
+	if [ -f "$pin" ]; then
+		sh "$pin" &
+		pin_pid=$!
+	else
+		echo "warning: no $pin: bridges keep a MAC that follows their ports" >&2
+	fi
+fi
 SCRATCH=$OUT/tmp-$KIND
 STATE=$OUT/kernel-state-$KIND
 TOOLS=$OUT/tools
@@ -75,6 +89,7 @@ mkdir -p "$SCRATCH" "$STATE" "$TOOLS"
 ln -sf "$(command -v clang-18)" "$TOOLS/clang"
 ln -sf "$(command -v llvm-strip-19 || command -v llvm-strip)" "$TOOLS/llvm-strip"
 cleanup() {
+	[ -z "${pin_pid:-}" ] || { pkill -P "$pin_pid" 2>/dev/null; kill "$pin_pid" 2>/dev/null; }
 	umount "$BPFFS" 2>/dev/null || true
 	rmdir "$BPFFS" 2>/dev/null || true
 	left=$(cd "$SCRATCH" && ls -A)

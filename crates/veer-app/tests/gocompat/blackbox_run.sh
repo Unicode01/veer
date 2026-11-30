@@ -35,7 +35,8 @@
 #             BLACKBOX_PERF_SAMPLES rounds, default 3, of
 #             BLACKBOX_PERF_SECONDS, default 6; values in perf-tc.status),
 #             then TestFirewallPluginThroughput, TestFirewallPluginSYNFlood
-#             and TestFirewallPluginEstablishedFlood with the gate's ratios.
+#             and TestFirewallPluginEstablishedFlood with the gate's ratios
+#             (BLACKBOX_PERF_TC=0: the firewall tests alone).
 #             Needs more than a 1 GB host: several cores, 4 GB, iperf3, nft.
 # BLACKBOX_RUN=<regexp> replaces a Go group's test pattern (one group);
 # BLACKBOX_COUNT=<n> runs each test n times (-test.count).
@@ -48,7 +49,9 @@
 # flock /root/.veer-fw.lock: /run/netns on a tmpfs for the tests' named
 # namespaces, sysfs mounted again so /sys/class/net shows the private
 # namespace's links (the tests and the daemons read it), cgroup2 and a
-# fresh bpffs over /sys/fs/bpf (pins never reach the host's), loopback up.
+# fresh bpffs over /sys/fs/bpf (pins never reach the host's), loopback up,
+# and every bridge created there gets a fixed MAC as udev would give it on
+# a host (bridge_mac_pin.sh; VEER_TEST_PIN_BRIDGE_MAC=0 turns it off).
 # The tests set ip_forward themselves, inside that namespace. The host's
 # network is not touched.
 #
@@ -93,8 +96,21 @@ mkdir -p "$BPFFS"
 mount -t bpf bpf "$BPFFS"
 export VEER_TEST_BPFFS="$BPFFS"
 ip link set lo up
+pin_pid=
+if [ "${VEER_TEST_PIN_BRIDGE_MAC:-1}" = 1 ]; then
+	# udev never sees this namespace's devices: give its bridges a fixed
+	# MAC as udev does on a host (bridge_mac_pin.sh).
+	pin=$(cd "$(dirname "$0")" && pwd)/bridge_mac_pin.sh
+	if [ -f "$pin" ]; then
+		sh "$pin" &
+		pin_pid=$!
+	else
+		echo "warning: no $pin: bridges keep a MAC that follows their ports" >&2
+	fi
+fi
 STOP=/dev/shm/blackbox-observe-stop-$$
 cleanup() {
+	[ -z "${pin_pid:-}" ] || { pkill -P "$pin_pid" 2>/dev/null; kill "$pin_pid" 2>/dev/null; }
 	touch "$STOP"
 	[ -z "${observer_pid:-}" ] || wait "$observer_pid" 2>/dev/null
 	rm -f "$STOP"
@@ -165,7 +181,7 @@ perf)
 	: > "$OUT/perf-tc.log"
 	status=0
 	round=1
-	while [ "$round" -le "$samples" ]; do
+	while [ "${BLACKBOX_PERF_TC:-1}" = 1 ] && [ "$round" -le "$samples" ]; do
 		for pair in "enabled 1 0 noop" "noop 1 1 noop" "observer 1 1 observer" "firewall 1 1 firewall" "noop2 1 2 noop" "noop4 1 4 noop" "noop8 1 8 noop"; do
 			set -- $pair
 			for side in baseline profile; do

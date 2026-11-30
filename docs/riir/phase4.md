@@ -75,7 +75,7 @@ rewritten in Rust.
 | Group | Content | Status |
 |---|---|---|
 | 4a build and release | release.sh / package-release.sh / build-native-plugins.sh on cargo for amd64 and arm64 (static musl daemon embedding the glibc and musl workers, kfuncs feature, VEER_BUILD_NONCE, version stamping from the tag), release.yml, a release-mode size/startup check, the four plugin worker targets; platform-build retargeted (the static binary on each distro image instead of a distro toolchain build, or rustup in the image: decide and say why) | done: 64dcfb7 (agent, coordinator review): release.sh builds veer with `cargo zigbuild --locked --release --target <arch>-unknown-linux-musl -p veer` (static non-PIE ELF embedding the eBPF objects and the gnu and musl workers of its architecture; `--features veer_kfuncs` for VEER_KFUNCS_SUPPORT=1; a random VEER_BUILD_NONCE per binary; `--remap-path-prefix` for Go's -trimpath; `cargo fetch --locked` for `go mod download`; without cargo-zigbuild the host architecture only, linked against the host libc); its two `go test` checks are crates/veer/tests/release_checks.rs (`--ignored`, built for the Linux build host), verify-plugin-manifests.sh builds a host veer with cargo, build-native-plugins.sh and release.sh follow CARGO_TARGET_DIR; nothing in the release flow calls Go (bootstrap's source build still installs Go and treats Rust as optional: follow-up). release.yml: no setup-go, timeout 90 min, the arm64 binary checked with `file` and qemu (first `version` line equal to amd64's). platform-build: bootstrap's source build in each image (its own Rust installer, release.sh amd64), then the static binary it built started there (version, help, plugin preflight finding the worker of the image's libc), the BPF weak-inline header check and the Rust ports of the Go tests the job ran; checked in a Debian 11 chroot on the box with a prebuilt binary (VEER_PLATFORM_BINARY), the source build itself only on GitHub. Box, kfuncs release builds, Go -> Rust: size amd64 42.6 -> 30.2 MB, arm64 39.8 -> 27.9 MB; `veer version` median 12.6 -> 1.3 ms; readyz on an existing install (startup harness, release binaries, identical results) 8.4 -> 8.2 s; idle CPU over 120 s daemon 0.09-0.10 -> 0.19-0.20 % (children 0.03-0.05 -> 0.01-0.02 %), daemon PSS 50-68 -> 21.5-23.4 MB, children PSS 35-44 -> 6.9-7.0 MB. opt-level 3 instead of "s": idle CPU 0.15-0.16 %, +21 % size, +4.5 MB PSS, +50 % build time, so the profile stays; the idle gap is the native plugin VM thread and runtime wakeups, not codegen (phase 5). Local release.sh amd64 arm64: 33 min on 8 cores, about 14 min per daemon (one codegen unit). Left for 4g/4h: both jobs on GitHub, the five source builds, arm64 on the arm64 runner |
-| 4b black-box retarget | the 34 Go-driven tests, PPPoE black box (5 variants), churn soak, VPN cores, service platform against the Rust binary on the box (perf matrix and floods on the PVE test VM, ask first); fix the Rust bugs found; scripts take the binary to test | done (agent; the coordinator reran every group on the box), §5: the riir-go-baseline test binary drove the Go baseline daemon and the Rust release daemon (both kfuncs release builds, same tree, same kernel, alternating per group): core 16, firewall 9, LAN core 2, rule mutation 2, churn soak, PPPoE 5 variants, plugin pipeline stability, service platform. No Rust-only failure, so no Rust fix. Two core tests fail on the box for both daemons alike (subset overrides: 1 of 4 runs passed each; loopback matrix: Go 0 of 6, Rust 2 of 6, its hairpin cells; with its 4 uplink rules alone they pass), a shared behaviour for a follow-up. The churn soak's goroutine sample is a Go internal (Rust answers /debug/pprof with 501): a one-hunk driver patch (blackbox_driver.patch) skips it, fds are still checked. Not run: verify-vpn-cores.sh (needs the user's OK to download Mihomo 1.19.33 and sing-box 1.14.4), the perf matrix and the three firewall perf/flood tests (perf group, a test VM with several cores and 4 GB) |
+| 4b black-box retarget | the 34 Go-driven tests, PPPoE black box (5 variants), churn soak, VPN cores, service platform against the Rust binary on the box (perf matrix and floods on the PVE test VM, ask first); fix the Rust bugs found; scripts take the binary to test | done (agent; the coordinator reran every group on the box), §5: the riir-go-baseline test binary drove the Go baseline daemon and the Rust release daemon (both kfuncs release builds, same tree, same kernel, alternating per group): core 16, firewall 9, LAN core 2, rule mutation 2, churn soak, PPPoE 5 variants, plugin pipeline stability, service platform. No Rust-only failure, so no Rust fix. Two core tests fail on the box for both daemons alike (subset overrides: 1 of 4 runs passed each; loopback matrix: Go 0 of 6, Rust 2 of 6, its hairpin cells; with its 4 uplink rules alone they pass), a shared behaviour for a follow-up. The churn soak's goroutine sample is a Go internal (Rust answers /debug/pprof with 501): a one-hunk driver patch (blackbox_driver.patch) skips it, fds are still checked. Then on a PVE test VM (4 cores, 8 GB, Debian 13, 6.12.100; user's OK, deleted after): verify-vpn-cores.sh with the real Mihomo 1.19.33 and sing-box 1.14.4 passes for both daemons (and the vpn_core real-core config check); the perf group: TestDataplanePerfMatrix passes every gate ratio for both, the firewall SYN and established floods pass for both, TestFirewallPluginThroughput's tcp_native_protected_vs_noop ratio straddles the gate's 0.88 for both (0.82-0.92 over alternating runs: VM noise on a thin margin, the per-packet path is the same eBPF object); the Go driver's firewall perf harness needed a patch (it checked for the control.js native plugins dropped). The two shared core failures were the test wrapper's: udev never sees its namespace, so a test bridge's MAC follows its lowest port and moves when a port joins, after the test pinned the guest's neighbour entry for it; with each new bridge's MAC fixed as udev fixes it on a host (bridge_mac_pin.sh, now in blackbox_run.sh and core_dataplane_run.sh) both pass 5 of 5 for Go and for Rust, as does 4e's hairpin test. The 7 black-box tests no gate runs pass for both |
 | 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | done (agent; the coordinator reran every run on the box), §6: the 15 tests of plugin_integration_linux_test.go (17 Rust tests and 2 helper processes), the IPv6 plan integration test, the host isolation service test, the four applier-fake API cases (and three more plugin_runtime_test.go cases with that fake), the three lan_core bundled-tree cases and the second half of TestBackgroundReconcilePassDefersToAPIMutation ported; owned-link MAC, interface fault recovery, local calls and relative modules were already ported (checked; one manifest aligned). On the box all 33 Go originals and all Rust ports pass (plain and kfuncs, root and the whole unit suite): no Rust bug, no fix. A small seam (`as_plugin_runtime_data_applier` on the kernel and dataplane runtime traits) and test-only cleanups (nothing left under TMPDIR); the box runner masks /run/udev for Go's udev trigger. Scripts: plugin_integration_{build,run}.sh |
 | 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | done (agent; the coordinator reran every run on the box), §7: the 15 privileged TC pipeline tests (kernel_plugin_pipeline_linux/tests/root.rs over a port of Go's dataplane perf topology and probes, dataplane_perf_test_support.rs), the 3 TC egress tests, the TC fallback and XDP hot-restart handoffs, the orphan recovery after SIGKILL and the ordered XDP->TC chain (the "named" ones the live differential test covered, now their own tests with helper processes), TestPluginXDPDetachOwnershipLinuxIntegration and BenchmarkKernelXDPPluginChain (a timing test) ported; the netfilter, map handoff, sync/pin and chain/fallback ports checked and finished (an nft chain, a missing counter wait, Go's map-controller reads, env vars put back). On the box all 34 Go originals (and the benchmark) and all 40 Rust root tests pass (plain and kfuncs, twice each), and the unit suite (plain 1826, kfuncs 1834): no Rust bug, no fix. Scripts: plugin_pipeline_{build,run}.sh |
 | 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | done (agent; the coordinator reran every run on the box), §8: the 29 Go tests of the group's files that call Go internals: 18 ported (flow cache programs and established-flow cases, the hook added mid-stream, later fragments, the map layout copy, the egress NAT flow refresh, SYN retry, next-hop cache and transparent proxy cases, hairpin, the bridge neighbour keepalive, the flow prune scan time, the fdinfo map ID, the direct TC incremental reconcile, the PPPoE MSS clamp), 3 finished (embedded load smoke: tc-stats, validation and the XDP dispatcher; direct TC cleanup: the generations' maps; the layout copy plan), 8 checked complete, over a new test support module (core_dataplane_test_support.rs: Go's egress NAT topology and helpers, the rule mutation steady client) and 4d's (its TC runtime and packet_observer helpers moved there). On the box 28 of 29 Go originals and the same 28 Rust ports pass (plain and kfuncs); TestKernelTCHairpinReachesForwardFromGuest fails for both in the namespace wrapper, an environment effect (the bridge's MAC follows its ports there, udev does not see the namespace) that 4b's loopback matrix hairpin cells probably share. No Rust bug, no fix. Scripts: core_dataplane_{build,run}.sh |
@@ -92,9 +92,10 @@ plugin_control_process), the one-off handoff_file_follows_go failure.
 The 4c items and the TMPDIR leftovers are done (§6).
 
 Leftovers from 4b: TestEgressNATTCSubsetOverridesIntegration and
-TestLoopbackAccessMatrix fail on the box for both daemons (§5), to be
-looked at on the PVE test VM and in CI (4g/4h); verify-vpn-cores.sh (needs
-the two cores downloaded) and the perf group (a test VM); the phase 3
+TestLoopbackAccessMatrix failed in the test wrapper for both daemons: a
+test bridge's MAC moved under a pinned neighbour entry; the runners now fix
+new bridges' MACs as udev does on a host (§5); the firewall throughput gate's
+tcp_native_protected_vs_noop margin (§5); the phase 3
 harnesses startup_existing_install.sh and api_core_netns.sh do not mount
 sysfs again in their namespace, so their daemons read the host's
 /sys/class/net (reads only, and both daemons alike; fix when 4g moves
@@ -142,8 +143,15 @@ driver process, as the CI gates run them):
 | PPPoE black box: plain, flow cache, IPv6, timer fence, auto redial | PASS 45.2, 31.6, 34.7, 21.0, 64.0 | PASS 43.6, 31.2, 33.9, 20.6, 58.6 |
 | TestDataplanePluginPipelineStability (120 s, release gate profile) | PASS 127.6 | PASS 127.4 |
 | verify-service-platform.sh (namespace lifecycle, worker launch in the unit) | passed (Go test binary) | passed (veer-app test binary, `VEER_PLATFORM_TEST_FORMAT=rust`) |
-| verify-vpn-cores.sh | not run | not run |
-| TestDataplanePerfMatrix, TestFirewallPluginThroughput, ...SYNFlood, ...EstablishedFlood | not run | not run |
+| verify-vpn-cores.sh (PVE test VM; the 4 daemon-driving VPN tests, TestPluginManagedProcess*/TestPluginBinary* in-process Go, the delegated-cgroup limits test) | PASS (TestVPNCoreLinuxIntegration 122.2, ...MultiExitLinuxIntegration 156.5, ...ChainedExitLinuxIntegration 19.3) | PASS (121.5, 156.9, 18.8) |
+| TestDataplanePerfMatrix (PVE test VM, the gate's 7 TC pairs, 3 rounds of 6 s; paired ratio medians, gate: enabled 0.95, noop/observer/firewall 0.90, noop2/4/8 0.80) | PASS 42 of 42 samples; about 240 MiB/s; enabled 0.969, noop 0.967, observer 0.904, firewall 0.928, noop2 0.932, noop4 0.894, noop8 0.918 | PASS 42 of 42; about 240 MiB/s; 1.011, 0.906, 0.916, 0.936, 0.897, 0.961, 0.899 |
+| TestFirewallPluginThroughput (PVE test VM, the gate's ratios; patched driver) | FAIL: tcp_native_protected_vs_noop 0.834 < 0.88 (every other case passes) | PASS (that case 0.893) |
+| ...the tcp_native_protected_vs_noop case alone, 5 rounds, alternating | 0.861 FAIL, 0.922 PASS | 0.821 FAIL, 0.916 PASS |
+| TestFirewallPluginSYNFlood, ...EstablishedFlood (PVE test VM) | PASS 314.3, 174.8 | PASS 313.2, 175.8 |
+| core group again on the PVE test VM | all pass but TestEgressNATTCSubsetOverridesIntegration (2 of 4 runs passed) and TestLoopbackAccessMatrix (3 of 4) | all pass but the same two (2 of 4, 1 of 4) |
+| the same two on the box, each new bridge's MAC fixed (bridge_mac_pin.sh), 5 runs | PASS 5 of 5, 5 of 5 | PASS 5 of 5, 5 of 5 |
+| the same two on the box without it (control), 3 runs | passed 3 of 3, 2 of 3 | passed 2 of 3, 0 of 3 |
+| black-box tests no gate runs (PVE test VM): TestEgressNATUserspaceForwardCoexists, ...KernelForwardCoexists, ...XDPLeavesLocalNetworksToKernel, the 4 TestIPv6AssignmentManagedAddressIntegration* (`FORWARD_RUN_IPV6_ASSIGNMENT_TEST=1`) | PASS 8.4, 7.8, 4.3, 5.2, 14.2, 10.8, 11.1 | PASS 7.9, 7.5, 4.4, 4.3, 14.3, 10.4, 11.4 |
 
 No test failed on Rust that passed on Go in the same conditions, so 4b has
 no Rust fix.
@@ -205,6 +213,8 @@ exposes a behaviour both share (planner or eBPF), not something the port
 changed. Follow-up for Go and Rust alike, on the PVE test VM and in CI
 (4g/4h); `BLACKBOX_OBSERVER="python3 blackbox_observe.py"` records the
 daemon logs, the API state and every TC attachment during such a run.
+**Resolved** (same day): the wrapper's moving bridge MAC (below, On a PVE
+test VM).
 
 **Test assumptions about Go internals.**
 - TestDaemonChurnSoak reads the daemon's goroutine count from
@@ -232,26 +242,63 @@ binary>` (for a test host without Go, cargo or node) and the daemon-driving
 VPN tests start `FORWARD_PERF_BINARY` when it is set; it still downloads
 the two cores unless `VEER_TEST_MIHOMO` and `VEER_TEST_SING_BOX` are given.
 
-**Not run.**
-- verify-vpn-cores.sh: Mihomo 1.19.33 and sing-box 1.14.4 are neither on
-  the box nor on this host, and downloading them (the GitHub releases the
-  script names, SHA-256 pinned) needs the user's OK. Its daemon-driving
-  tests are TestVPNCoreLinuxIntegration, TestVPNMultiExit* and
-  TestVPNChainedExitLinuxIntegration; TestPluginManagedProcess* and
-  TestPluginBinary* are in-process Go tests (their Rust ports are 4c's).
-  Run inside the namespace wrapper, once per daemon, from a tree with the
-  built vpn_core plugin: `env FORWARD_PERF_BINARY=<veer>
+**On a PVE test VM** (2026-11-30, with the user's OK: a throwaway clone
+of the Debian 13 cloud template, 4 cores like the GitHub runners, 8 GB,
+6.12.100 cloud kernel, clang-19, deleted afterwards; the same 4b inputs:
+the riir-go-baseline driver, both kfuncs release daemons, the 4a tree with
+the plugin objects built there):
+- verify-vpn-cores.sh with Mihomo 1.19.33 and sing-box 1.14.4 (the GitHub
+  releases the script names, SHA-256 checked) passes for both daemons, run
+  directly on the VM as CI runs it: `env FORWARD_PERF_BINARY=<veer>
   VEER_VPN_TEST_BINARY=<app.test> VEER_TEST_MIHOMO=<mihomo>
-  VEER_TEST_SING_BOX=<sing-box> sh scripts/verify-vpn-cores.sh` (its last
-  step, the delegated-cgroup limits test, is in-process Go under
-  systemd-run).
-- The perf group: TestDataplanePerfMatrix in the release gate's TC plugin
-  pairs (each profile against a no-plugin baseline), then
-  TestFirewallPluginThroughput, ...SYNFlood and ...EstablishedFlood with
-  the gate's ratios. It needs a test VM with 4+ cores, 4 GB, iperf3 and
-  nft: `blackbox_box.sh run <work> <bin> "go rust" "perf"`
-  (`BLACKBOX_PERF_SAMPLES` and `BLACKBOX_PERF_SECONDS`, default 3 and 6 as
-  in the gate); blackbox_compare.py prints the paired medians.
+  VEER_TEST_SING_BOX=<sing-box> sh scripts/verify-vpn-cores.sh` from the
+  tree with the script and scripts/rust-env.sh copied in. The script's
+  `cargo test -p veer-plugin-vpn-core generated_configurations_pass_the_real_core_check`
+  (skipped with VEER_VPN_TEST_BINARY) ran from a musl build of that test
+  binary with the two cores: passes. TestPluginManagedProcessHandOffReleasesDelegatedControllers
+  skips for both (it needs a delegated cgroup of its own).
+- The perf group (`blackbox_box.sh run <work> <bin> "go rust" "perf"`,
+  `BLACKBOX_PERF_SAMPLES` 3 and `BLACKBOX_PERF_SECONDS` 6 as in the gate):
+  TestDataplanePerfMatrix passes and meets every gate ratio for both
+  daemons (noop and observer near the 0.90 line for both). The firewall
+  perf tests first failed for both at setup: riir-go-baseline's harness
+  still required plugins/firewall/control.js, which the native plugins
+  (532c255) removed, so the baseline's own gate would fail the same way;
+  blackbox_driver.patch now drops that file from the check. With it the
+  SYN and established floods pass for both; TestFirewallPluginThroughput
+  failed for Go and passed for Rust on one case,
+  tcp_native_protected_vs_noop (gate 0.88): run alone 5 rounds at a time,
+  alternating Go, Rust, Go, Rust, it gave 0.861, 0.821, 0.922, 0.916, so
+  both daemons straddle the line on this VM (the packets go through the
+  same firewall object either way). `BLACKBOX_PERF_TC=0` runs the
+  firewall tests without the TC matrix. Whether the margin holds on the
+  GitHub runners is for 4h.
+- The core group again: the two shared failures reproduce on 4 cores as
+  well, for both daemons alike (subset overrides 2 of 4 runs passed for
+  each; the loopback matrix Go 3 of 4, Rust 1 of 4; the same messages as on
+  the box), so not the small box's timing. Their cause is the wrapper (4e
+  found it on its hairpin test, §8): udev never sees a private namespace's
+  links, so a bridge the test creates keeps `addr_assign_type` 1 and takes
+  its lowest port's MAC, which moves when a port with a lower random MAC
+  joins (the subset test adds a second downstream port; the matrix several
+  guests), after the test pinned the guest's neighbour entry for the
+  gateway to the old MAC. The guest's frames then reach the bridge's old
+  address, a port's local MAC, so the host's stack takes them instead of
+  the dataplane: un-NATed traffic (the backend saw the client's address)
+  or a refused hairpin connection. On a host (CI) udev gives every new
+  bridge a fixed MAC (MACAddressPolicy=persistent).
+  crates/veer-app/tests/gocompat/bridge_mac_pin.sh does that inside the
+  wrapper (it sets each new bridge's current MAC explicitly), and
+  blackbox_run.sh and core_dataplane_run.sh start it
+  (`VEER_TEST_PIN_BRIDGE_MAC=0` turns it off): on the box both tests then
+  pass 5 of 5 for Go and for Rust, against 5 of 12 failing runs in a
+  control without it. Not a Go or Rust behaviour, so no fix; a router whose
+  bridge MAC changes under pinned neighbour entries would see the same.
+- The black-box tests no gate runs (TestEgressNATUserspaceForwardCoexists,
+  ...KernelForwardCoexists, ...XDPLeavesLocalNetworksToKernel and the four
+  TestIPv6AssignmentManagedAddressIntegration*, gate
+  `FORWARD_RUN_IPV6_ASSIGNMENT_TEST=1`, through `BLACKBOX_RUN` in the core
+  group) pass for both.
 
 **Rerun.** On the development host, from the riir checkout:
 
@@ -697,11 +744,11 @@ permanent neighbour entry for the second guest instead it still failed 2
 of 4 runs, so it is not neighbour resolution. On a host udev normally gives a
 new bridge a fixed address (systemd's MACAddressPolicy=persistent), but it
 does not see the links of the wrapper's namespace. So this is the test
-environment, not a Go or Rust behaviour; it presumably also explains 4b's
-loopback matrix hairpin cells, which fail in the same wrapper and passed in
-the host namespace on 2026-11-19 (follow-up: check the matrix's bridge MAC,
-and in CI the tests run in the runner's host namespace). The Rust test stays
-as Go's.
+environment, not a Go or Rust behaviour. Confirmed by the coordinator:
+core_dataplane_run.sh now starts bridge_mac_pin.sh (each new bridge's MAC
+set explicitly, as udev would), and the test passes 5 of 5 for Go and for
+Rust (control without it: Go 2 of 3, Rust 0 of 3); it also explains 4b's two
+shared failures (§5). The Rust test stays as Go's.
 
 **Differences of harness** (every check of the Go tests is kept):
 - The socket helpers (backend, client, TCP stream, steady client) are
