@@ -5,6 +5,7 @@
 //! XDP_FLAGS_REPLACE request of kernel_plugin_xdp_linux.go
 //! (replaceXDPProgram), and the XDP attributes of LinkByIndex.
 
+use std::cell::Cell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::error::{Error, Result};
@@ -150,9 +151,26 @@ fn socket() -> Result<OwnedFd> {
     Ok(fd)
 }
 
+thread_local! {
+    /// [`execute`]'s receive buffer, one per thread: a fresh 64 KiB buffer
+    /// per request is an mmap, page faults and an munmap with musl's
+    /// allocator.
+    static RECEIVE_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 /// Sends a request and collects the reply messages (type, payload) until
 /// the acknowledgement or the end of a dump.
 fn execute(message: Vec<u8>) -> Result<Vec<(u16, Vec<u8>)>> {
+    let mut buf = RECEIVE_BUFFER.try_with(Cell::take).unwrap_or_default();
+    if buf.len() < 1 << 16 {
+        buf.resize(1 << 16, 0);
+    }
+    let result = execute_with(message, &mut buf);
+    let _ = RECEIVE_BUFFER.try_with(|cell| cell.set(buf));
+    result
+}
+
+fn execute_with(message: Vec<u8>, buf: &mut [u8]) -> Result<Vec<(u16, Vec<u8>)>> {
     let sock = socket()?;
     let fd: RawFd = sock.as_raw_fd();
     // SAFETY: sending our own buffer.
@@ -161,7 +179,6 @@ fn execute(message: Vec<u8>) -> Result<Vec<(u16, Vec<u8>)>> {
         return Err(Error::last_os_error());
     }
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 1 << 16];
     loop {
         // SAFETY: receiving into our own buffer.
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };

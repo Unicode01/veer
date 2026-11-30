@@ -6,6 +6,7 @@
 //! (`SocketTimeoutTv`); here they are blocking with SO_SNDTIMEO/SO_RCVTIMEO,
 //! which ends a wait the same way (EAGAIN).
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -18,6 +19,11 @@ use super::{DumpInterrupted, Errno};
 
 /// Go `SocketTimeoutTv`: 60 s.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// [`NetlinkSocket::receive`]'s buffer, one per thread.
+    static RECEIVE_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
 
 const SOL_NETLINK: libc::c_int = 270;
 pub const NETLINK_ADD_MEMBERSHIP: libc::c_int = 1;
@@ -171,7 +177,19 @@ impl NetlinkSocket {
 
     /// Go `Receive`: one datagram's messages and the sender's port id.
     pub fn receive(&self) -> Result<(Vec<NetlinkMessage>, u32)> {
-        let mut rb = vec![0u8; nl::RECEIVE_BUFFER_SIZE];
+        // The receive buffer is the thread's, reused: a fresh 64 KiB buffer
+        // per datagram is an mmap, 16 page faults and an munmap with musl's
+        // allocator (a dump of the links and addresses took five of each).
+        let mut rb = RECEIVE_BUFFER.try_with(Cell::take).unwrap_or_default();
+        if rb.len() < nl::RECEIVE_BUFFER_SIZE {
+            rb.resize(nl::RECEIVE_BUFFER_SIZE, 0);
+        }
+        let result = self.receive_into(&mut rb);
+        let _ = RECEIVE_BUFFER.try_with(|cell| cell.set(rb));
+        result
+    }
+
+    fn receive_into(&self, rb: &mut [u8]) -> Result<(Vec<NetlinkMessage>, u32)> {
         let (nr, from_pid) = loop {
             // SAFETY: an all-zero sockaddr_nl is valid; recvfrom fills it.
             let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -193,6 +211,9 @@ impl NetlinkSocket {
             return Err(anyhow!("Got short response from netlink"));
         }
         let msg_len = nl::nlm_align_of(nr).min(rb.len());
+        // The alignment padding past the datagram reads as zeros, as from a
+        // fresh buffer, not as the previous datagram's bytes.
+        rb[nr..msg_len].fill(0);
         let msgs = nl::parse_netlink_message(&rb[..msg_len]).map_err(|_| anyhow::Error::new(Errno(libc::EINVAL)))?;
         Ok((msgs, from_pid))
     }
