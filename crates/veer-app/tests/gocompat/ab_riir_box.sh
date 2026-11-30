@@ -1,27 +1,42 @@
 #!/bin/sh
-# Test-box side of the phase 5 Go/Rust A/B (docs/riir/phase5.md §5a; Linux,
-# root). Holds /root/.veer-fw.lock for the whole run, unpacks the two
+# Test-box side of the phase 5 Go/Rust A/B (docs/riir/phase5.md §6 and §7;
+# Linux, root). Holds /root/.veer-fw.lock for the whole run, unpacks the two
 # release packages, the plugin bundle and the optional sing-box core into
-# /var/tmp/veer-ab-<pid>, builds the shared install once (ab_riir.py
-# prepare), runs N rounds alternating the versions (each run in its own
-# netns_wrap.sh namespaces), prints the summary and cleans up.
+# /var/tmp/veer-ab-<pid> (5b modes: /var/tmp/veer-5b-<pid>), and then:
+#   rounds     builds the shared install once (ab_riir.py prepare), runs N
+#              rounds alternating the versions, prints the summary;
+#   handover   builds the shared install once, runs one hot restart per
+#              FROM:TO pair (ab_riir.py handover), prints handover-summary;
+#   rehearsal  the release upgrade rehearsal (ab_riir.py rehearsal):
+#              v0.4.2 -> the Rust candidate -> v0.4.2 with bootstrap.sh;
+# each wrapped run in its own netns_wrap.sh namespaces; then it cleans up.
 #
 # usage: ab_riir_box.sh <stage dir> <rounds> [versions]
+#        ab_riir_box.sh <stage dir> handover [pairs]
+#        ab_riir_box.sh <stage dir> rehearsal
 #   <stage dir>  veer-go.tar.gz and veer-rust.tar.gz (release packages:
 #                veer-linux-amd64/veer-linux-amd64 inside), plugins.tgz
 #                (plugins/<id>/... of firewall, wan_core, lan_core,
 #                vpn_core), optionally sing-box.tar.gz (the pinned
 #                sing-box 1.14.4 release of scripts/verify-vpn-cores.sh,
 #                SHA-256 checked); ab_riir.py, ab_state.py and
-#                netns_wrap.sh next to this script
+#                netns_wrap.sh next to this script. The rehearsal also
+#                needs veer-v042.tar.gz with sha256sums-v042.txt (the
+#                v0.4.2 GitHub release assets) and sha256sums-rust.txt
+#                (the candidate's, for veer-rust.tar.gz), bootstrap-v042.sh
+#                (git show v0.4.2:bootstrap.sh) and bootstrap.sh (the
+#                candidate's); veer-go.tar.gz is not used there
 #   <rounds>     rounds of each version
 #   [versions]   default "go rust" (the order within a round)
+#   [pairs]      default "go:go rust:rust go:rust rust:go"
 # environment: AB_IDLE, AB_SETTLE, AB_FLAPS, AB_EXITS, AB_API_N, AB_ACTION_N,
 #   AB_APPLY_N, AB_RECONCILE_N, AB_LOAD_RATE, AB_SELF_CONVERGE,
-#   AB_PREPARE_VERSION (see ab_riir.py); AB_NO_SINGBOX=1 leaves the sing-box
-#   exit (and with it the process keeper) out even when its archive is staged.
-# Results: <stage dir>/results-<date>.tgz (round JSONs, daemon logs, state
-# snapshots, summary.md, summary.json); the progress goes to stdout.
+#   AB_PREPARE_VERSION, AB_HO_SETTLE, AB_HO_AFTER, AB_HO_COUNT (see
+#   ab_riir.py); AB_NO_SINGBOX=1 leaves the sing-box exit (and with it the
+#   process keeper) out even when its archive is staged.
+# Results: <stage dir>/results-<date>.tgz (run JSONs, daemon logs, state
+# snapshots, summaries; the rehearsal's bootstrap/deploy output and shim
+# log); the progress goes to stdout.
 #
 # The host's links, default routes (gateway masked), rules and named
 # namespaces are compared before and after every wrapper run and at the
@@ -35,10 +50,15 @@ if [ "${AB_INNER:-}" != 1 ]; then
 	exec env AB_INNER=1 flock /root/.veer-fw.lock sh "$0" "$@"
 fi
 STAGE=$(cd "$1" && pwd)
+MODE=rounds
 ROUNDS=$2
 VERSIONS=${3:-go rust}
-HERE=$(cd "$(dirname "$0")" && pwd)
 W=/var/tmp/veer-ab-$$
+case "$2" in
+handover) MODE=handover; ROUNDS=0; PAIRS=${3:-go:go rust:rust go:rust rust:go}; VERSIONS="go rust"; W=/var/tmp/veer-5b-$$ ;;
+rehearsal) MODE=rehearsal; ROUNDS=0; VERSIONS=""; W=/var/tmp/veer-5b-$$ ;;
+esac
+HERE=$(cd "$(dirname "$0")" && pwd)
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT=$STAGE/results-$STAMP
 mkdir -p "$OUT"
@@ -46,16 +66,22 @@ mkdir -p "$OUT"
 host_state() {
 	echo "links=[$(ip -br link | awk '{print $1}' | tr '\n' ' ')] default=[$(ip route show default | sed 's/\(via\|src\) [^ ]*/\1 <addr>/g' | tr '\n' ' ')] rules=[$(ip rule | sed 's/[0-9a-f.:]*\/[0-9]*/<net>/g' | tr '\n' ';')] netns=[$(ip netns list | tr '\n' ' ')]"
 }
+# Stage directories (*-stage) are not run state: another runner may stage
+# its inputs while this one holds the lock, so they are never leftovers.
 leftover_entries() {
-	ls -d /tmp/veer-* /var/tmp/veer-* /dev/shm/bpffs-* 2>/dev/null | grep -v "^$STAGE\$" | sort
+	ls -d /tmp/veer-* /var/tmp/veer-* /dev/shm/bpffs-* 2>/dev/null | grep -v -e "^$STAGE\$" -e '-stage$' | sort
 }
 leftover_processes() {
-	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|[s]ing-box/sing-box run|^[i]perf3 ' | grep -v "ab_riir_box" || true
+	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 ' | grep -v "ab_riir_box" || true
 }
 
 HOST0=$(host_state)
 ENTRIES0=$(leftover_entries)
-echo "== $(date +%T) ab_riir_box: $ROUNDS round(s) of [$VERSIONS] in $W"
+case $MODE in
+rounds) echo "== $(date +%T) ab_riir_box: $ROUNDS round(s) of [$VERSIONS] in $W" ;;
+handover) echo "== $(date +%T) ab_riir_box: hand-overs [$PAIRS] in $W" ;;
+rehearsal) echo "== $(date +%T) ab_riir_box: release upgrade rehearsal in $W" ;;
+esac
 echo "host before: $HOST0"
 [ -z "$(leftover_processes)" ] || { echo "refusing to run: Veer A/B processes already running:"; leftover_processes; exit 1; }
 if systemctl list-units --all --no-legend 'veer-ab-*' | grep -q .; then
@@ -121,9 +147,28 @@ if [ -f "$STAGE/sing-box.tar.gz" ] && [ "${AB_NO_SINGBOX:-}" != 1 ]; then
 	SINGBOX=$W/sing-box/sing-box
 	echo "sing-box: $("$SINGBOX" version | head -1)"
 fi
+if [ "$MODE" = rehearsal ]; then
+	# The two release mirrors bootstrap.sh downloads from (file://), each
+	# checked against its sha256sums.txt here as bootstrap.sh does again.
+	for r in v042 rust; do
+		mkdir -p "$W/rel-$r"
+		[ -f "$STAGE/sha256sums-$r.txt" ] || fail "missing $STAGE/sha256sums-$r.txt"
+		[ -f "$STAGE/veer-$r.tar.gz" ] || fail "missing $STAGE/veer-$r.tar.gz"
+		cp "$STAGE/sha256sums-$r.txt" "$W/rel-$r/sha256sums.txt"
+		ln "$STAGE/veer-$r.tar.gz" "$W/rel-$r/veer-linux-amd64.tar.gz" 2>/dev/null \
+			|| cp "$STAGE/veer-$r.tar.gz" "$W/rel-$r/veer-linux-amd64.tar.gz"
+		(cd "$W/rel-$r" && grep ' veer-linux-amd64.tar.gz$' sha256sums.txt | sha256sum -c -) || fail "veer-$r.tar.gz: SHA-256 mismatch"
+		echo "$r: $(tar -xzOf "$W/rel-$r/veer-linux-amd64.tar.gz" veer-linux-amd64/VERSION)"
+	done
+	for f in bootstrap-v042.sh bootstrap.sh; do
+		[ -f "$STAGE/$f" ] || fail "missing $STAGE/$f"
+		cp "$STAGE/$f" "$W/$f"
+	done
+fi
 cp "$HERE/ab_riir.py" "$HERE/ab_state.py" "$W/"
 lsmod | grep -q '^veer_kfuncs' && echo "veer_kfuncs module: loaded" || echo "veer_kfuncs module: not loaded"
 df -h /var/tmp | tail -1 | sed 's/^/  /'
+free -m | sed 's/^/  /'
 
 export AB_DIR="$W" AB_SINGBOX="$SINGBOX"
 # One run inside the wrapper (the lock is already held), host state compared.
@@ -138,8 +183,24 @@ wrapped() { # tag args...
 	fi
 	return $code
 }
+if [ "$MODE" = rehearsal ]; then
+	echo "== $(date +%T) rehearsal"
+	wrapped ab-rel rehearsal || { echo "rehearsal failed"; FAILED=1; }
+	exit $FAILED
+fi
 echo "== $(date +%T) prepare (${AB_PREPARE_VERSION:-go})"
 wrapped ab-prep prepare || fail "prepare failed"
+if [ "$MODE" = handover ]; then
+	for pair in $PAIRS; do
+		from=${pair%%:*}; to=${pair#*:}
+		echo "== $(date +%T) hand-over $from -> $to"
+		wrapped "ab-ho-$from-$to" handover "$from" "$to" || { echo "hand-over $from -> $to failed"; FAILED=1; }
+		sleep 10
+	done
+	echo "== $(date +%T) hand-over summary"
+	python3 -I "$W/ab_riir.py" handover-summary || FAILED=1
+	exit $FAILED
+fi
 r=1
 while [ "$r" -le "$ROUNDS" ]; do
 	for v in $VERSIONS; do

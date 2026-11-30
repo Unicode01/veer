@@ -14,6 +14,8 @@ service cgroup.
                          processes); else --pid PID (the daemon and its
                          descendants)
       --pins DIR         the daemon's bpffs state directory (listed)
+      --resources LIST   plugin resource records to record, comma separated
+                         PLUGIN/KIND (key, enabled and data of each record)
   ab_state.py diff A.json B.json
       prints what differs, exit 1 if anything does
 
@@ -24,7 +26,9 @@ WireGuard interfaces and peers; the kernel runtime's map entry counts per
 engine (rules, flows, NAT); the rules, egress NATs and their counters; the
 plugins (version, status, enabled, error) and the firewall's status; the
 processes of the daemon's service by role (daemon, plugin workers, process
-keepers, managed processes, others) with PID and start time; the bpffs pins.
+keepers, managed processes, others) with PID and start time; the bpffs pins;
+optionally plugin resource records (configuration a hot restart or an
+upgrade must not lose).
 
 The diff ignores timestamps and program IDs (TIMESTAMP_KEYS, VOLATILE_KEYS),
 lets counters grow but reports a counter that went down (a reset), reports
@@ -301,7 +305,23 @@ def items(body, key):
     return []
 
 
-def snap(api, unit=None, pid=None, pins=None):
+def plugin_resources(api, kinds):
+    """{"plugin/kind": {key: {"enabled", "data"}}} of the given resource kinds
+    ({plugin: [kind, ...]}); revisions and timestamps of the records are left
+    out (a plugin may rewrite a record with the same content)."""
+    out = {}
+    for plugin in sorted(kinds):
+        for kind in kinds[plugin]:
+            body = api.get("/api/plugins/%s/resources/%s?limit=256" % (plugin, kind))
+            if isinstance(body, dict) and "_http" not in body:
+                out["%s/%s" % (plugin, kind)] = {str(r.get("key")): {"enabled": r.get("enabled"), "data": r.get("data")}
+                                                 for r in body.get("records") or [] if isinstance(r, dict)}
+            else:
+                out["%s/%s" % (plugin, kind)] = body
+    return out
+
+
+def snap(api, unit=None, pid=None, pins=None, resources=None):
     link_view, addr_view = links()
     out = {
         "taken_at": time.time(),
@@ -332,6 +352,8 @@ def snap(api, unit=None, pid=None, pins=None):
                       for p in (plugins.get("plugins") or [] if isinstance(plugins, dict) else [])}
     if "firewall" in out["plugins"]:
         out["firewall_status"] = api.action("firewall", "status")
+    if resources:
+        out["resources"] = plugin_resources(api, resources)
     out["processes"] = processes(unit, pid)
     if pins:
         listing = []
@@ -431,7 +453,7 @@ def main(argv_list):
         return 1 if lines else 0
     if len(argv_list) >= 2 and argv_list[0] == "snap":
         opts = {"--url": "http://127.0.0.1:18080", "--token": "", "--admin": "", "--netns": "", "--unit": "",
-                "--pid": "", "--pins": ""}
+                "--pid": "", "--pins": "", "--resources": ""}
         args = argv_list[1:]
         while len(args) > 1 and args[0] in opts:
             opts[args[0]] = args[1]
@@ -442,8 +464,12 @@ def main(argv_list):
         if opts["--netns"]:
             setns(opts["--netns"])
         api = Api(opts["--url"], opts["--token"], opts["--admin"])
+        kinds = {}
+        for item in filter(None, opts["--resources"].split(",")):
+            plugin, _, kind = item.partition("/")
+            kinds.setdefault(plugin, []).append(kind)
         state = snap(api, unit=opts["--unit"] or None, pid=int(opts["--pid"]) if opts["--pid"] else None,
-                     pins=opts["--pins"] or None)
+                     pins=opts["--pins"] or None, resources=kinds or None)
         with open(args[0], "w") as f:
             json.dump(state, f, indent=1, sort_keys=True)
         return 0
