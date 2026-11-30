@@ -1070,3 +1070,86 @@ fn root_orphan_fronts_are_deleted_on_the_second_pass() {
     assert_eq!(count_kernel_flow_map_entries(&flows).unwrap(), 0);
     assert_eq!(count_kernel_nat_map_entries(Some(&nat)).unwrap(), 0, "the orphan's exclusive port is released");
 }
+
+// kernel_flow_scan_time_linux_test.go TestKernelFlowPrunePreservesRefreshAfterScanStart:
+// a maintenance pass samples its clock before reading the maps. A packet
+// may refresh a flow after that sample, including before a later batch is
+// read. Real map deletions, so a fresh entry cannot silently be pruned. The
+// passes run with Go's fixed clock (the prune context's `now_ns`).
+#[test]
+#[ignore = "needs root"]
+fn root_kernel_flow_prune_preserves_refresh_after_scan_start() {
+    let now_ns = KERNEL_TCP_FLOW_IDLE_TIMEOUT + 1_000_000_000;
+    let entries = [("concurrent refresh", now_ns + 1_000_000, true), ("recent packet", now_ns - 1_000_000, true), ("idle timeout", 1, false), ("uninitialized timestamp", 0, false)];
+    for engine in ["tc4", "xdp4", "ipv6"] {
+        for mode in ["full", "batch", "incremental"] {
+            for proto in [IPPROTO_TCP, IPPROTO_UDP] {
+                let name = format!("{engine}/{mode}/proto{proto}");
+                let (key_size, value_size) = match engine {
+                    "tc4" => (size::<TcFlowKeyV4>(), size::<TcFlowValueV4>()),
+                    "xdp4" => (size::<TcFlowKeyV4>(), size::<XdpFlowValueV4>()),
+                    _ => (size::<TcFlowKeyV6>(), size::<TcFlowValueV6>()),
+                };
+                let flows = new_map("scan_time_test", MapType::HASH, key_size, value_size, 16);
+                let mut keys = Vec::new();
+                let mut original = Vec::new();
+                for (i, (_, seen, _)) in entries.iter().enumerate() {
+                    let port = 3389 + i as u16;
+                    let flags = KERNEL_FLOW_FLAG_COUNTED | KERNEL_FLOW_FLAG_REPLY_SEEN;
+                    let session_id = i as u64 + 1;
+                    let key = match engine {
+                        "tc4" | "xdp4" => {
+                            let key = TcFlowKeyV4 { if_index: 5, src_addr: 0xc000020a, dst_addr: 0xc6336402, src_port: port, dst_port: 53108, proto, pad: [0; 3] };
+                            if engine == "xdp4" {
+                                flows.put(&key, &XdpFlowValueV4 { rule_id: 7, flags, last_seen_ns: *seen, rule_revision: 11, session_id, ..Default::default() }).unwrap();
+                            } else {
+                                flows.put(&key, &TcFlowValueV4 { rule_id: 7, flags, last_seen_ns: *seen, rule_revision: 11, session_id, ..Default::default() }).unwrap();
+                            }
+                            pod::bytes_of(&key).to_vec()
+                        }
+                        _ => {
+                            let mut src_addr = [0u8; 16];
+                            src_addr[..6].copy_from_slice(&[0x20, 1, 0xdb, 8, 0, 1]);
+                            let mut dst_addr = src_addr;
+                            dst_addr[5] = 2;
+                            let key = TcFlowKeyV6 { if_index: 5, src_addr, dst_addr, src_port: port, dst_port: 53108, proto, pad: [0; 3] };
+                            flows.put(&key, &TcFlowValueV6 { rule_id: 7, flags, last_seen_ns: *seen, rule_revision: 11, session_id, ..Default::default() }).unwrap();
+                            pod::bytes_of(&key).to_vec()
+                        }
+                    };
+                    original.push(flows.lookup_bytes(&key).unwrap().expect("the entry just written"));
+                    keys.push(key);
+                }
+                let metrics = KernelFlowPruneMetrics { budget: 16, ..Default::default() };
+                let mut state = KernelFlowPruneState::default();
+                let ctx = PruneContext {
+                    rules_map: None,
+                    flows_map: &flows,
+                    nat: KernelNATBankMaps::default(),
+                    now_ns,
+                    have_now: true,
+                    tcp_idle_timeout_ns: KERNEL_TCP_FLOW_IDLE_TIMEOUT,
+                    xdp: engine == "xdp4",
+                };
+                let (_, metrics, result) = match (engine, mode) {
+                    ("ipv6", "full") => ctx.prune_full_v6(metrics),
+                    ("ipv6", "batch") => ctx.prune_batch_v6(&mut state, metrics),
+                    ("ipv6", _) => ctx.prune_incremental_v6(&mut state, metrics),
+                    (_, "full") => ctx.prune_full_v4(metrics),
+                    (_, "batch") => ctx.prune_batch_v4(&mut state, metrics),
+                    _ => ctx.prune_incremental_v4(&mut state, metrics),
+                };
+                result.unwrap_or_else(|err| panic!("{name}: {err:#}"));
+                for (i, (entry, _, keep)) in entries.iter().enumerate() {
+                    let got = flows.lookup_bytes(&keys[i]).unwrap();
+                    if *keep {
+                        assert_eq!(got.as_ref(), Some(&original[i]), "{name}: {entry}: live flow changed or disappeared during maintenance");
+                    } else {
+                        assert!(got.is_none(), "{name}: {entry}: stale flow survived maintenance");
+                    }
+                }
+                assert_eq!((metrics.scanned, metrics.deleted), (entries.len() as i64, 2), "{name}: prune scanned/deleted");
+            }
+        }
+    }
+}

@@ -227,6 +227,10 @@ pub(crate) mod plugin_integration_test_support;
 /// (group 4d).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod dataplane_perf_test_support;
+/// The egress NAT topology, helpers and rule mutation client of the core
+/// dataplane tests (group 4e).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod core_dataplane_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_map_handoff_linux;
 #[cfg(not(target_os = "linux"))]

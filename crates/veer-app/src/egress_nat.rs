@@ -786,3 +786,7 @@ pub mod pending {
 
 #[cfg(test)]
 mod tests;
+/// The in-process cases of egress_nat_integration_linux_test.go and
+/// kernel_egress_transparent_proxy_integration_linux_test.go (group 4e).
+#[cfg(all(test, target_os = "linux"))]
+mod integration_linux_tests;

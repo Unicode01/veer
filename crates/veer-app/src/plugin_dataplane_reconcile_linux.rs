@@ -434,3 +434,7 @@ impl Failures {
         log::printf!("plugin direct tc {id}: {err}");
     }
 }
+
+/// plugin_dataplane_reconcile_linux_test.go (group 4e).
+#[cfg(test)]
+mod tests;

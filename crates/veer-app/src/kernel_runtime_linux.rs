@@ -6573,6 +6573,50 @@ mod tests {
         }
     }
 
+    // kernel_embedded_load_smoke_linux_test.go TestLoadEmbeddedKernelCollectionsSmoke:
+    // the embedded tc and xdp objects, traffic stats off and on, pass their
+    // spec validation and load into the kernel with smoke-test map sizes;
+    // so does the XDP plugin dispatcher, which the daemon loads only on
+    // demand (a verifier rejection would otherwise surface first when a
+    // user attaches an XDP hook).
+    #[test]
+    #[ignore = "root: loads the embedded objects into the kernel"]
+    fn root_load_embedded_kernel_collections_smoke() {
+        use crate::kernel_capacity::{apply_kernel_map_capacities_with_occupancy, KernelMapCountSnapshot};
+        use crate::kernel_runtime_xdp_linux::{load_embedded_xdp_collection_spec, validate_xdp_collection_spec, EMBEDDED_FORWARD_XDP_OBJECT};
+
+        // Go requireEmbeddedEBPFObjects (the objects are embedded at build
+        // time here; a missing one embeds empty).
+        for (name, object) in [("forward-tc-bpf.o", EMBEDDED_FORWARD_TC_OBJECT), ("forward-xdp-bpf.o", EMBEDDED_FORWARD_XDP_OBJECT)] {
+            assert!(!object.is_empty(), "missing embedded eBPF object {name}; run `bash release.sh` first");
+        }
+        if let Some(err) = ensure_memlock() {
+            eprintln!("memlock auto-raise unavailable: {err} ({})", kernel_memlock_status());
+        }
+        type Load = fn(bool) -> Result<CollectionSpec>;
+        type Validate = fn(Option<&CollectionSpec>) -> Result<()>;
+        let cases: [(&str, bool, Load, Validate); 4] = [
+            ("tc", false, load_embedded_kernel_collection_spec, validate_kernel_collection_spec),
+            ("tc-stats", true, load_embedded_kernel_collection_spec, validate_kernel_collection_spec),
+            ("xdp", false, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
+            ("xdp-stats", true, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
+        ];
+        for (name, enable_traffic_stats, load, validate) in cases {
+            let spec = load(enable_traffic_stats).unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
+            validate(Some(&spec)).unwrap_or_else(|err| panic!("{name}: validate embedded collection spec: {err:#}"));
+            let mut smoke = spec.clone();
+            apply_kernel_map_capacities_with_occupancy(&mut smoke, 64, 128, 64, 64, KernelMapCountSnapshot::default(), true, false, false)
+                .unwrap_or_else(|err| panic!("{name}: shrink smoke-test map capacities: {err:#}"));
+            if let Err(err) = Collection::new_with_options(&smoke, &CollectionOptions::kernel(HashMap::new())) {
+                for line in kernel_verifier_log_lines(&err) {
+                    eprintln!("{line}");
+                }
+                panic!("load embedded {name} collection into kernel: {err}");
+            }
+        }
+        crate::kernel_plugin_xdp_linux::load_kernel_xdp_plugin_dispatcher().unwrap_or_else(|err| panic!("load embedded xdp plugin dispatcher into kernel: {err:#}"));
+    }
+
     // The runtime's view of the real object: pieces, attach programs per
     // mode, the dispatcher chains and the migration state.
     #[test]

@@ -11,9 +11,7 @@
 //! and include/ (default: this checkout's plugins/).
 
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veer_ebpf::netlink::HANDLE_MIN_EGRESS;
@@ -27,71 +25,12 @@ use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KernelRul
 use crate::kernel_runtime_linux::*;
 use crate::kernel_runtime_stats_linux::lookup_kernel_stats_value;
 use crate::model::{Config, PluginAttachmentState, PluginRuntimeState, Rule};
-use crate::plugin_control_runtime::test_support::plugins_enabled_test_config;
 use crate::plugin_dataplane_linux::LoadedPluginObjectRef;
 use crate::plugin_ebpf_maps_linux::find_plugin_loaded_map;
 use crate::plugin_integration_test_support::{bundled_plugins_source_dir, copy_dir_for_test};
 use crate::plugin_packet_metadata_linux::{KernelTCPluginMetadataBindingV1, KERNEL_PLUGIN_PACKET_METADATA_ACCESS_READ, KERNEL_PLUGIN_PACKET_METADATA_ACCESS_WRITE};
 use crate::plugin_runtime::{PLUGIN_OBJECT_MAP_PRESERVE, PLUGIN_OBJECT_MAP_RESET, PLUGIN_PIPELINE_CORE_PRIORITY, PLUGIN_RUNTIME_MODE_DATAPLANE};
 use crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime;
-
-/// Go `dataplanePerfPluginSourceEnv`.
-const DATAPLANE_PERF_PLUGIN_SOURCE_ENV: &str = "FORWARD_PERF_PLUGIN_SOURCE_DIR";
-
-/// A TC runtime closed when dropped (Go's `defer rt.Close()`).
-struct Tc(LinuxKernelRuleRuntime);
-
-impl Tc {
-    fn new(cfg: &Config) -> Tc {
-        Tc(new_tc_kernel_rule_runtime(Some(cfg)))
-    }
-
-    fn coll(&self) -> Arc<Collection> {
-        self.0.state.lock().coll.clone().expect("rt.coll = nil")
-    }
-
-    fn mode(&self) -> KernelTCAttachmentProgramMode {
-        self.0.state.lock().attachment_mode
-    }
-
-    fn loaded(&self) -> Vec<LoadedPluginObjectRef> {
-        self.0.state.lock().plugin_pipeline_loaded.clone()
-    }
-
-    fn attachment_count(&self) -> usize {
-        self.0.state.lock().attachments.len()
-    }
-
-    fn state_for(&self, id: &str) -> Option<PluginRuntimeState> {
-        self.0.plugin_snapshot().state_for(id)
-    }
-}
-
-impl Deref for Tc {
-    type Target = LinuxKernelRuleRuntime;
-    fn deref(&self) -> &LinuxKernelRuleRuntime {
-        &self.0
-    }
-}
-
-impl Drop for Tc {
-    fn drop(&mut self) {
-        if let Err(err) = KernelRuleRuntime::close(&self.0) {
-            eprintln!("close tc runtime: {err:#}");
-        }
-    }
-}
-
-/// Go `pluginsEnabledTestConfig(&Config{PluginsEnabledSetting: &enabled,
-/// PluginsDataplaneSetting: &enabled, PluginsDir: root})`.
-fn pipeline_cfg(plugins_root: &Path) -> Config {
-    plugins_enabled_test_config(Config {
-        plugins_enabled_setting: Some(Box::new(true)),
-        plugins_dataplane_setting: Some(Box::new(true)),
-        plugins_dir: plugins_root.to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-}
 
 /// The same config after Go's `enabled = false`.
 fn disabled(cfg: &Config) -> Config {
@@ -172,53 +111,8 @@ fn possible_cpus() -> usize {
     veer_ebpf::features::possible_cpu().expect("get possible CPUs")
 }
 
-/// Go `packetObserverPluginSourceDirForPipelineTest`.
-fn packet_observer_source_dir() -> PathBuf {
-    match std::env::var(DATAPLANE_PERF_PLUGIN_SOURCE_ENV) {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
-        _ => bundled_plugins_source_dir().join("packet_observer"),
-    }
-}
-
-/// Go `copyPacketObserverPluginForPipelineTest`.
-fn copy_packet_observer_plugin(plugins_root: &Path) -> PathBuf {
-    let source = packet_observer_source_dir();
-    let include = source.parent().map(|parent| parent.join("include")).unwrap_or_default();
-    if include.is_dir() {
-        copy_dir_for_test(&include, &plugins_root.join("include"));
-    }
-    let dir = plugins_root.join("packet_observer");
-    copy_dir_for_test(&source, &dir);
-    dir
-}
-
 fn plugins_include_dir() -> PathBuf {
     bundled_plugins_source_dir().join("include")
-}
-
-/// Go `editPipelineAttachForTest`: rewrites control.register.pipeline_attach
-/// in a plugin's manifest.
-fn edit_pipeline_attach(plugin_dir: &Path, edit: impl FnOnce(&mut Vec<serde_json::Value>) -> bool) {
-    let path = plugin_dir.join("plugin.json");
-    let data = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("ReadFile({}) error = {err}", path.display()));
-    let mut manifest: serde_json::Value = serde_json::from_str(&data).unwrap_or_else(|err| panic!("decode {}: {err}", path.display()));
-    let entries = manifest.pointer_mut("/control/register/pipeline_attach").and_then(|value| value.as_array_mut());
-    let mut empty = Vec::new();
-    let entries = entries.unwrap_or(&mut empty);
-    assert!(edit(entries), "{} declares no pipeline attachment to edit", path.display());
-    let encoded = serde_json::to_string_pretty(&manifest).unwrap();
-    write(&path, &format!("{encoded}\n"));
-}
-
-/// Go `setPipelineAttachInterfacesForTest`.
-fn set_pipeline_attach_interfaces(plugin_dir: &Path, names: &[&str]) {
-    edit_pipeline_attach(plugin_dir, |entries| match entries.first_mut().and_then(|entry| entry.as_object_mut()) {
-        Some(entry) => {
-            entry.insert("interfaces".into(), serde_json::json!(names));
-            true
-        }
-        None => false,
-    });
 }
 
 /// Go `setPipelineAttachModeForTest`.

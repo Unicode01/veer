@@ -8,7 +8,11 @@
 //! (`runXDPFullNATIntegrationProbe`, TCP, with egress_nat_integration_linux_test.go's
 //! backend and client helpers), kernel_tc_ipv6_integration_linux_test.go
 //! (`seedTCIPv6IntegrationNeighbors`, `runTCIPv6IntegrationProbePorts`)
-//! and plugin_runtime_test.go (`compileBPFObjectFromSource`).
+//! and plugin_runtime_test.go (`compileBPFObjectFromSource`), and the TC
+//! runtime wrapper and packet_observer helpers of
+//! kernel_runtime_plugin_pipeline_linux_test.go that group 4e's flow cache
+//! tests use too (`Tc`, `copyPacketObserverPluginForPipelineTest`,
+//! `setPipelineAttachInterfacesForTest`).
 //!
 //! The topology is Go's: two named network namespaces (client and
 //! backend), each joined to the test's namespace by a veth pair, the host
@@ -75,7 +79,7 @@ pub fn must_run_dataplane_perf_cmd(args: &[&str]) {
 }
 
 /// Go `truncateIfName`.
-fn truncate_if_name(name: String) -> String {
+pub fn truncate_if_name(name: String) -> String {
     let mut name = name;
     name.truncate(15);
     name
@@ -186,12 +190,19 @@ fn apply_dataplane_perf_topology_txqlen(t: &DataplanePerfTopology) {
 }
 
 /// Go `dataplanePerfDisableOffloads`.
-fn dataplane_perf_disable_offloads() -> bool {
+pub fn dataplane_perf_disable_offloads() -> bool {
     matches!(std::env::var(DATAPLANE_PERF_OFFLOADS_ENV).unwrap_or_default().trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Go `bestEffortDisableDataplanePerfOffloads`.
 fn best_effort_disable_dataplane_perf_offloads(t: &DataplanePerfTopology) {
+    best_effort_disable_dataplane_perf_offloads_on(&t.client_host_if, &t.backend_host_if, (&t.client_ns, &t.client_ns_if), (&t.backend_ns, &t.backend_ns_if));
+}
+
+/// Go `bestEffortDisableDataplanePerfOffloads` on the links of another
+/// topology (Go passed a `dataplanePerfTopology` made of its names): the
+/// two host-side links and the two (namespace, link) peers.
+pub fn best_effort_disable_dataplane_perf_offloads_on(client_host_if: &str, backend_host_if: &str, client: (&str, &str), backend: (&str, &str)) {
     let disable = |prefix: &[&str], ifname: &str| {
         for feature in ["rx", "tx", "sg", "tso", "ufo", "gso", "gro", "lro"] {
             let mut args: Vec<&str> = prefix.to_vec();
@@ -199,10 +210,10 @@ fn best_effort_disable_dataplane_perf_offloads(t: &DataplanePerfTopology) {
             run_dataplane_perf_cmd(&args);
         }
     };
-    disable(&["ethtool"], &t.client_host_if);
-    disable(&["ethtool"], &t.backend_host_if);
-    disable(&["ip", "netns", "exec", &t.client_ns, "ethtool"], &t.client_ns_if);
-    disable(&["ip", "netns", "exec", &t.backend_ns, "ethtool"], &t.backend_ns_if);
+    disable(&["ethtool"], client_host_if);
+    disable(&["ethtool"], backend_host_if);
+    disable(&["ip", "netns", "exec", client.0, "ethtool"], client.1);
+    disable(&["ip", "netns", "exec", backend.0, "ethtool"], backend.1);
 }
 
 /// Go `restoreDataplanePerfTopologyGRO`: veth XDP redirect needs GRO on the
@@ -743,4 +754,122 @@ pub fn test_bpf_target_arch() -> &'static str {
         "powerpc64" => "powerpc",
         _ => "x86",
     }
+}
+
+// ---- the TC runtime and packet_observer helpers of
+// kernel_runtime_plugin_pipeline_linux_test.go, shared with group 4e's
+// flow cache tests ----
+
+/// Go `dataplanePerfPluginSourceEnv`.
+pub const DATAPLANE_PERF_PLUGIN_SOURCE_ENV: &str = "FORWARD_PERF_PLUGIN_SOURCE_DIR";
+
+/// A TC runtime closed when dropped (Go's `defer rt.Close()`).
+pub struct Tc(pub crate::kernel_runtime_linux::LinuxKernelRuleRuntime);
+
+impl Tc {
+    /// Go `newTCKernelRuleRuntime(cfg)`.
+    pub fn new(cfg: &crate::model::Config) -> Tc {
+        Tc(crate::kernel_runtime_linux::new_tc_kernel_rule_runtime(Some(cfg)))
+    }
+
+    /// Go `rt.coll`.
+    pub fn coll(&self) -> Arc<veer_ebpf::Collection> {
+        self.0.state.lock().coll.clone().expect("rt.coll = nil")
+    }
+
+    /// Go `rt.attachmentMode`.
+    pub fn mode(&self) -> crate::kernel_runtime_linux::KernelTCAttachmentProgramMode {
+        self.0.state.lock().attachment_mode
+    }
+
+    /// Go `rt.pluginPipelineLoaded`.
+    pub fn loaded(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
+        self.0.state.lock().plugin_pipeline_loaded.clone()
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.0.state.lock().attachments.len()
+    }
+
+    /// Go `rt.attachments` (copies).
+    pub fn attachments(&self) -> Vec<crate::kernel_runtime_linux::KernelAttachment> {
+        self.0.state.lock().attachments.clone()
+    }
+
+    /// Go `rt.PluginSnapshot().stateFor(id)`.
+    pub fn state_for(&self, id: &str) -> Option<crate::model::PluginRuntimeState> {
+        self.0.plugin_snapshot().state_for(id)
+    }
+}
+
+impl std::ops::Deref for Tc {
+    type Target = crate::kernel_runtime_linux::LinuxKernelRuleRuntime;
+    fn deref(&self) -> &crate::kernel_runtime_linux::LinuxKernelRuleRuntime {
+        &self.0
+    }
+}
+
+impl Drop for Tc {
+    fn drop(&mut self) {
+        if let Err(err) = crate::kernel_runtime::KernelRuleRuntime::close(&self.0) {
+            eprintln!("close tc runtime: {err:#}");
+        }
+    }
+}
+
+/// Go `pluginsEnabledTestConfig(&Config{PluginsEnabledSetting: &enabled,
+/// PluginsDataplaneSetting: &enabled, PluginsDir: root})`.
+pub fn pipeline_cfg(plugins_root: &std::path::Path) -> crate::model::Config {
+    crate::plugin_control_runtime::test_support::plugins_enabled_test_config(crate::model::Config {
+        plugins_enabled_setting: Some(Box::new(true)),
+        plugins_dataplane_setting: Some(Box::new(true)),
+        plugins_dir: plugins_root.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+}
+
+/// Go `packetObserverPluginSourceDirForPipelineTest`.
+pub fn packet_observer_source_dir() -> std::path::PathBuf {
+    match std::env::var(DATAPLANE_PERF_PLUGIN_SOURCE_ENV) {
+        Ok(dir) if !dir.trim().is_empty() => std::path::PathBuf::from(dir.trim()),
+        _ => crate::plugin_integration_test_support::bundled_plugins_source_dir().join("packet_observer"),
+    }
+}
+
+/// Go `copyPacketObserverPluginForPipelineTest`.
+pub fn copy_packet_observer_plugin(plugins_root: &std::path::Path) -> std::path::PathBuf {
+    use crate::plugin_integration_test_support::copy_dir_for_test;
+    let source = packet_observer_source_dir();
+    let include = source.parent().map(|parent| parent.join("include")).unwrap_or_default();
+    if include.is_dir() {
+        copy_dir_for_test(&include, &plugins_root.join("include"));
+    }
+    let dir = plugins_root.join("packet_observer");
+    copy_dir_for_test(&source, &dir);
+    dir
+}
+
+/// Go `editPipelineAttachForTest`: rewrites control.register.pipeline_attach
+/// in a plugin's manifest.
+pub fn edit_pipeline_attach(plugin_dir: &std::path::Path, edit: impl FnOnce(&mut Vec<serde_json::Value>) -> bool) {
+    let path = plugin_dir.join("plugin.json");
+    let data = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("ReadFile({}) error = {err}", path.display()));
+    let mut manifest: serde_json::Value = serde_json::from_str(&data).unwrap_or_else(|err| panic!("decode {}: {err}", path.display()));
+    let entries = manifest.pointer_mut("/control/register/pipeline_attach").and_then(|value| value.as_array_mut());
+    let mut empty = Vec::new();
+    let entries = entries.unwrap_or(&mut empty);
+    assert!(edit(entries), "{} declares no pipeline attachment to edit", path.display());
+    let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+    std::fs::write(&path, format!("{encoded}\n")).unwrap_or_else(|err| panic!("WriteFile({}) error = {err}", path.display()));
+}
+
+/// Go `setPipelineAttachInterfacesForTest`.
+pub fn set_pipeline_attach_interfaces(plugin_dir: &std::path::Path, names: &[&str]) {
+    edit_pipeline_attach(plugin_dir, |entries| match entries.first_mut().and_then(|entry| entry.as_object_mut()) {
+        Some(entry) => {
+            entry.insert("interfaces".into(), serde_json::json!(names));
+            true
+        }
+        None => false,
+    });
 }

@@ -194,8 +194,10 @@ fn root_plugin_dataplane_runtime_attaches_tc_observe_plugin() {
     assert!(!tc_filter_present("lo", "packet_observer"), "plugin tc filter remains after close");
 }
 
-// TestPluginDirectTCCleanupRetainsFailures: a filter that cannot be removed
-// keeps its generation retired; the rest go.
+// A filter that cannot be removed keeps its generation retired; the rest
+// go, except the slots the next generation holds (Go's
+// TestPluginDirectTCCleanupRetainsFailures is
+// plugin_dataplane_reconcile_linux::tests::root_plugin_direct_tc_cleanup_retains_failures).
 #[test]
 fn plugin_direct_tc_retirement_keeps_what_could_not_be_removed() {
     let filter = |priority: u16| Arc::new(BpfFilter { link_index: 7, parent: tcnl::HANDLE_MIN_INGRESS, priority, handle: priority as u32, ..Default::default() });

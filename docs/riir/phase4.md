@@ -78,7 +78,7 @@ rewritten in Rust.
 | 4b black-box retarget | the 34 Go-driven tests, PPPoE black box (5 variants), churn soak, VPN cores, service platform against the Rust binary on the box (perf matrix and floods on the PVE test VM, ask first); fix the Rust bugs found; scripts take the binary to test | done (agent; the coordinator reran every group on the box), §5: the riir-go-baseline test binary drove the Go baseline daemon and the Rust release daemon (both kfuncs release builds, same tree, same kernel, alternating per group): core 16, firewall 9, LAN core 2, rule mutation 2, churn soak, PPPoE 5 variants, plugin pipeline stability, service platform. No Rust-only failure, so no Rust fix. Two core tests fail on the box for both daemons alike (subset overrides: 1 of 4 runs passed each; loopback matrix: Go 0 of 6, Rust 2 of 6, its hairpin cells; with its 4 uplink rules alone they pass), a shared behaviour for a follow-up. The churn soak's goroutine sample is a Go internal (Rust answers /debug/pprof with 501): a one-hunk driver patch (blackbox_driver.patch) skips it, fds are still checked. Not run: verify-vpn-cores.sh (needs the user's OK to download Mihomo 1.19.33 and sing-box 1.14.4), the perf matrix and the three firewall perf/flood tests (perf group, a test VM with several cores and 4 GB) |
 | 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | done (agent; the coordinator reran every run on the box), §6: the 15 tests of plugin_integration_linux_test.go (17 Rust tests and 2 helper processes), the IPv6 plan integration test, the host isolation service test, the four applier-fake API cases (and three more plugin_runtime_test.go cases with that fake), the three lan_core bundled-tree cases and the second half of TestBackgroundReconcilePassDefersToAPIMutation ported; owned-link MAC, interface fault recovery, local calls and relative modules were already ported (checked; one manifest aligned). On the box all 33 Go originals and all Rust ports pass (plain and kfuncs, root and the whole unit suite): no Rust bug, no fix. A small seam (`as_plugin_runtime_data_applier` on the kernel and dataplane runtime traits) and test-only cleanups (nothing left under TMPDIR); the box runner masks /run/udev for Go's udev trigger. Scripts: plugin_integration_{build,run}.sh |
 | 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | done (agent; the coordinator reran every run on the box), §7: the 15 privileged TC pipeline tests (kernel_plugin_pipeline_linux/tests/root.rs over a port of Go's dataplane perf topology and probes, dataplane_perf_test_support.rs), the 3 TC egress tests, the TC fallback and XDP hot-restart handoffs, the orphan recovery after SIGKILL and the ordered XDP->TC chain (the "named" ones the live differential test covered, now their own tests with helper processes), TestPluginXDPDetachOwnershipLinuxIntegration and BenchmarkKernelXDPPluginChain (a timing test) ported; the netfilter, map handoff, sync/pin and chain/fallback ports checked and finished (an nft chain, a missing counter wait, Go's map-controller reads, env vars put back). On the box all 34 Go originals (and the benchmark) and all 40 Rust root tests pass (plain and kfuncs, twice each), and the unit suite (plain 1826, kfuncs 1834): no Rust bug, no fix. Scripts: plugin_pipeline_{build,run}.sh |
-| 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | todo |
+| 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | done (agent; the coordinator reran every run on the box), §8: the 29 Go tests of the group's files that call Go internals: 18 ported (flow cache programs and established-flow cases, the hook added mid-stream, later fragments, the map layout copy, the egress NAT flow refresh, SYN retry, next-hop cache and transparent proxy cases, hairpin, the bridge neighbour keepalive, the flow prune scan time, the fdinfo map ID, the direct TC incremental reconcile, the PPPoE MSS clamp), 3 finished (embedded load smoke: tc-stats, validation and the XDP dispatcher; direct TC cleanup: the generations' maps; the layout copy plan), 8 checked complete, over a new test support module (core_dataplane_test_support.rs: Go's egress NAT topology and helpers, the rule mutation steady client) and 4d's (its TC runtime and packet_observer helpers moved there). On the box 28 of 29 Go originals and the same 28 Rust ports pass (plain and kfuncs); TestKernelTCHairpinReachesForwardFromGuest fails for both in the namespace wrapper, an environment effect (the bridge's MAC follows its ports there, udev does not see the namespace) that 4b's loopback matrix hairpin cells probably share. No Rust bug, no fix. Scripts: core_dataplane_{build,run}.sh |
 | 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | todo |
 | 4g gates and matrix | plugin-release.yml jobs on Rust (portable: cargo test/clippy/audit, WebUI e2e against the Rust daemon; the privileged, core-dataplane and flow-churn gates on the Rust test binaries and binary; kernel-load-matrix, platform-vm and optional-kernel-module scripts on libtest filters and the Rust binary) | todo |
 | 4h CI on GitHub | push `riir` (ask), run both workflows, fix until green | todo |
@@ -598,3 +598,179 @@ sh plugin_pipeline_run.sh <tree> rust-unit <veer-app> <out>   # the whole Rust u
 filters, `--exact <name>` for one). Go and the Rust root tests take about
 two minutes each (a topology case about 5 s), the unit suite about 400 s.
 Delete the binaries, tree and output afterwards.
+
+## 8. 4e: the core dataplane tests (2026-11-30)
+
+**Setup.** The Go originals ran from a `go test -c ./internal/app` binary of
+riir-go-baseline with their gates set (`FORWARD_RUN_EGRESS_NAT_TEST`,
+`FORWARD_RUN_TC_RULE_MUTATION_TEST`, `FORWARD_RUN_KERNEL_LOAD_SMOKE`,
+`FORWARD_RUN_PLUGIN_DATAPLANE_TEST`), the Rust ports from the veer-app library
+test binary (x86_64 musl, debug, plain and `--features veer_kfuncs`,
+`--ignored --test-threads=1`), on the test box (Debian 12, 6.12.117 cloud
+kernel) with the same inputs: the eBPF objects of riir-go-baseline (this
+checkout's, byte-identical), plugins/packet_observer with its x86_64
+libraries and the gnu plugin worker from the 4a release clone, the
+pppoe_client sources, plugins/include, and clang-18 and llvm-strip-19 as
+`clang` and `llvm-strip`. Every run is one private network and mount
+namespace (`core_dataplane_run.sh`, 4d's wrapper), with
+`VEER_TEST_REQUIRE_CLANG=1` and every `skipped:` line (Go: `--- SKIP`)
+listed; none was. The host's links, default route, rules and named
+namespaces were the same before and after every run.
+
+**Where the ports live.** The flow cache cases in
+kernel_tc_flow_cache_linux/root_tests.rs (with Go's `openIPv4TCPFlowCounter`,
+`flowFastTCPRecords` and `moveEgressNATUplinkIntoBridge`), the egress NAT
+cases (and the transparent proxy one) in egress_nat/integration_linux_tests.rs,
+the hairpin case in kernel_hairpin_linux/integration_tests.rs, the direct TC
+cases in plugin_dataplane_reconcile_linux/tests.rs, the PPPoE MSS clamp in
+plugin_control_l2_linux/pppoe_mss_tests.rs (it needs the module's L2 control
+socket), the others in the tests of the module that owns the code. Shared
+helpers: core_dataplane_test_support.rs (Go's egress NAT topology and
+neighbour seeding, its backend and client helpers for TCP, the TCP stream and
+UDP, the probe and the TCP stream of the flow cache tests, the rule mutation
+steady client and fdinfo parser) and dataplane_perf_test_support.rs (4d's
+topology and probes; 4d's TC runtime wrapper and packet_observer helpers
+moved there from its root tests so both groups use them). Go's socket helper
+processes are threads in the named namespaces, as in 4d; they keep Go's
+absolute 10 s deadlines.
+
+**Results** (Go: the first run, seconds as Go prints them; Rust: plain and
+kfuncs):
+
+| Go test | Rust test | Go | Rust before / after |
+|---|---|---|---|
+| TestTCFlowCacheServesOnlyMatchingPackets (23 cases) | kernel_tc_flow_cache_linux::root_tests::root_tc_flow_cache_serves_only_matching_packets | PASS 0.31 | PASS / PASS |
+| TestTCFlowCacheV6ServesOnlyMatchingPackets (8 cases) | ...::root_tests::root_tc_flow_cache_v6_serves_only_matching_packets | PASS 0.37 | PASS / PASS |
+| TestEgressNATTCFlowCacheServesEstablishedTCP (symmetric, full cone, each with a bridged uplink) | ...::root_tests::root_egress_nat_tc_flow_cache_serves_established_tcp | PASS 42.71 | PASS / PASS |
+| TestEgressNATTCFlowCacheSkipsPluginHookedInterface | ...::root_tests::root_egress_nat_tc_flow_cache_skips_plugin_hooked_interface | PASS 10.96 | PASS / PASS |
+| TestPortForwardTCFlowCacheServesEstablishedTCP (fullnat, transparent) | ...::root_tests::root_port_forward_tc_flow_cache_serves_established_tcp | PASS 15.18 | PASS / PASS |
+| TestEgressNATTCFlowCacheYieldsToHookAddedMidStream (scoped, global, scoped-cls_bpf) | ...::root_tests::root_egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream | PASS 42.24 | PASS / PASS |
+| TestTCReplyDispatchIgnoresFlowEntryOfAnotherFlow | kernel_tc_flow_cache_linux::tests::root_tc_reply_dispatch_ignores_flow_entry_of_another_flow (3b, complete) | PASS 0.20 | PASS / PASS |
+| TestTCLaterFragmentsFollowTheirFirstFragment | kernel_tc_fragment_linux::tests::root_tc_later_fragments_follow_their_first_fragment | PASS 0.20 | PASS / PASS |
+| TestKernelMapLayoutCopyCopiesThenCatchesUp | kernel_runtime_map_layout_copy_linux::tests::root_kernel_map_layout_copy_copies_then_catches_up | PASS 0.00 | PASS / PASS |
+| TestPlanLayoutCopiesMovesListedPrefixesOutOfReplacements | hot_restart_check::tests::root_plan_layout_copies_moves_listed_prefixes_out_of_replacements (3b, checked) | PASS 0.00 | PASS / PASS |
+| TestHotRestartEngineCheckLiveListedValueGrowthIsCopied | hot_restart_check::tests::root_hot_restart_engine_check_live_listed_value_growth_is_copied (3b, complete) | PASS 0.00 | PASS / PASS |
+| TestLoadEmbeddedKernelCollectionsSmoke (tc, tc-stats, xdp, xdp-stats, xdp-plugin-dispatcher) | kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke (the 3b smoke loads were tc and xdp only) | PASS 8.82 | PASS / PASS |
+| TestKernelTCHairpinReachesForwardFromGuest (transparent, fullnat) | kernel_hairpin_linux::integration_tests::root_kernel_tc_hairpin_reaches_forward_from_guest | FAIL, 0 of 4 runs (2 of 8 subtest runs passed) | FAIL the same way, plain and kfuncs: 1 of 7 runs (5 of 11 subtest runs passed); 4 of 4 with the bridge MAC pinned |
+| TestEgressNATTCLeavesTransparentProxyRepliesToTheHost | egress_nat::integration_linux_tests::root_egress_nat_tc_leaves_transparent_proxy_replies_to_the_host | PASS 4.63 | PASS / PASS |
+| TestEgressNATTCActiveTCPRefreshesBothFlowEntries | ...::root_egress_nat_tc_active_tcp_refreshes_both_flow_entries | PASS 10.51 | PASS / PASS |
+| TestEgressNATTCFullConeSYNRetryKeepsNATPort | ...::root_egress_nat_tc_full_cone_syn_retry_keeps_nat_port | PASS 6.83 | PASS / PASS |
+| TestEgressNATTCNextHopCacheFollowsNeighbourChange (symmetric, full cone) | ...::root_egress_nat_tc_next_hop_cache_follows_neighbour_change | PASS 21.30 | PASS / PASS |
+| TestBridgeNeighborKeepaliveKeepsGuestsLearned | kernel_bridge_neighbor_keepalive_linux::tests::root_bridge_neighbor_keepalive_keeps_guests_learned | PASS 27.32 | PASS / PASS |
+| TestXDPGenericOffloadTargetsFindPeerInItsNamespace | kernel_runtime_xdp_linux::tests::root_xdp_generic_offload_targets_find_the_peer_in_its_namespace (3b, complete) | PASS 0.06 | PASS / PASS |
+| TestKernelFlowPrunePreservesRefreshAfterScanStart (18 cases) | kernel_runtime_stats_linux::tests::root_kernel_flow_prune_preserves_refresh_after_scan_start | PASS 0.00 | PASS / PASS |
+| TestPurgeKernelFlowsForTargetsScopesTransparentBridgeMemberWithoutDeletingParent, ...ScopesInterfaceAcrossTCBanksAndFamilies, ...HandlesMixedScopedAndFullRevisionTargets, ...DoesNotPairZeroSessionFullNATEntries | kernel_runtime_stats_linux::tests::root_purge_{scopes_transparent_bridge_member_without_deleting_parent,scopes_interface_across_tc_banks_and_families,handles_mixed_scoped_and_full_revision_targets,does_not_pair_zero_session_full_nat_entries} (3b, complete) | PASS 0.00 each | PASS / PASS |
+| TestTCRuleMutationMapIDFromFDInfo (6 cases) | core_dataplane_test_support::tests::tc_rule_mutation_map_id_from_fd_info_follows_go (unit suite) | PASS 0.00 | PASS / PASS |
+| TestPluginDirectTCIncrementalReconcile (6 subtests) | plugin_dataplane_reconcile_linux::tests::root_plugin_direct_tc_incremental_reconcile | PASS 0.06 | PASS / PASS |
+| TestPluginDirectTCCleanupRetainsFailures | plugin_dataplane_reconcile_linux::tests::root_plugin_direct_tc_cleanup_retains_failures (3c's case kept as plugin_dataplane_linux::tests::plugin_direct_tc_retirement_keeps_what_could_not_be_removed) | PASS 0.00 | PASS / PASS |
+| TestPluginMapTransactionLinuxRejectsLRUBeforeMutation (LRUHash, LRUCPUHash) | plugin_ebpf_maps_linux::tests::root_plugin_map_transaction_rejects_lru_before_mutation (3c, complete) | PASS 0.00 | PASS / PASS |
+| TestBundledPPPoEMSSClampLinux (29 subtests) | plugin_control_l2_linux::pppoe_mss_tests::root_bundled_pppoe_mss_clamp_linux | PASS 0.79 | PASS / PASS |
+
+The Rust ports gave the same result on their first run as on every later
+one, and no Rust code changed, so 4e has no Rust behaviour fix (before =
+after). The root run also passed the other root tests of the touched
+modules (kernel_runtime_linux, kernel_runtime_xdp_linux,
+kernel_runtime_stats_linux, plugin_dataplane_linux and 4d's pipeline cases,
+whose helpers moved): 96 of 97 plain and kfuncs, the hairpin case the one
+failure. The whole unit suite on the box (4c's
+`plugin_integration_run.sh rust-unit` over 4c's tree) passed plain (1827)
+and kfuncs (1835),
+TMPDIR empty after every run; Windows `riir_test -p veer-app` green plain
+and kfuncs (library 1377 passed; the new tests are Linux-only).
+
+**The hairpin failure, Go and Rust alike.** Every failing run ends at the
+guest's first hairpin connection: `connect: connection refused` from the
+host, i.e. the SYN reached the host's stack instead of the second guest. In
+the four subtest runs that logged the bridge MAC it failed exactly when the
+bridge changed its MAC as the second guest's port
+joined: in the wrapper's private namespace the bridge has
+`addr_assign_type` 1 and takes its lowest port's MAC, so a port whose random
+MAC is lower moves it (about every other subtest), after the test gave the
+guest a permanent neighbour entry for its gateway with the old address. The
+guest's frames then go to the old bridge MAC, the dataplane (presumably) does not route
+them, the bridge delivers them to the host (the old MAC is still its port's
+local address), and the host resets the connection. With the bridge's
+current MAC set explicitly before the second port joins (`ip link set <br>
+address <its MAC>`, `addr_assign_type` 3, a run-only change of the Rust
+test, not kept) the Rust test passed 4 of 4 runs, both subtests each; with a
+permanent neighbour entry for the second guest instead it still failed 2
+of 4 runs, so it is not neighbour resolution. On a host udev normally gives a
+new bridge a fixed address (systemd's MACAddressPolicy=persistent), but it
+does not see the links of the wrapper's namespace. So this is the test
+environment, not a Go or Rust behaviour; it presumably also explains 4b's
+loopback matrix hairpin cells, which fail in the same wrapper and passed in
+the host namespace on 2026-11-19 (follow-up: check the matrix's bridge MAC,
+and in CI the tests run in the runner's host namespace). The Rust test stays
+as Go's.
+
+**Differences of harness** (every check of the Go tests is kept):
+- The socket helpers (backend, client, TCP stream, steady client) are
+  threads in the named namespaces, as in 4d, with Go's absolute 10 s
+  deadlines; the observed peer is returned instead of written to a file.
+  Dropped: the tcpdump captures Go's probe printed on failure, and the
+  helpers' ICMP and stream-echo modes (no 4e test uses them).
+- `openIPv4TCPFlowCounter`: Go read the socket's PACKET_STATISTICS; veer-app
+  cannot make that getsockopt without `unsafe`, so the counter reads every
+  frame on a thread (32 MiB receive buffer), checks the interface and the
+  filter itself, and marks the start and end of the count with a filter
+  that takes nothing (a first version stopped up to one poll interval
+  late and counted a few frames more than Go's).
+- TestPluginDirectTCIncrementalReconcile: Go built its collection from a
+  `CollectionSpec` literal; veer-ebpf builds specs from ELF only, so the
+  test compiles the same object (an array map `counts`, programs `observe`
+  and `alternate` returning 0) with clang. TestPluginDirectTCCleanupRetainsFailures:
+  Go checked the maps' descriptors; the Rust test checks that the failed
+  generation keeps its collection and the others release theirs (a `Weak`).
+- TestLoadEmbeddedKernelCollectionsSmoke: Go's `requireEmbeddedEBPFObjects`
+  compares the objects in a source tree with their sources; the Rust objects
+  are embedded at build time, so the test only fails on an empty embed.
+  TestPlanLayoutCopiesMovesListedPrefixesOutOfReplacements compares the copy's
+  source and the capacity sources by layout, not by identity (veer-ebpf's
+  `LayoutCopy` does not expose its source).
+- TestKernelFlowPrunePreservesRefreshAfterScanStart drives the prune passes
+  with Go's fixed clock through the module's prune context (the public
+  entry points read the monotonic clock).
+- Go's env gates are `#[ignore]`d `root_*` tests; the Go subtests run in
+  turn inside one Rust test.
+
+**Changes besides the tests.** None in production code. Test support:
+core_dataplane_test_support.rs (new), dataplane_perf_test_support.rs gained
+4d's `Tc`, `pipeline_cfg`, `copy_packet_observer_plugin`,
+`edit_pipeline_attach`, `set_pipeline_attach_interfaces` (moved from 4d's
+root tests, which use them from there) and a public offload helper and
+`truncate_if_name`; kernel_tc_flow_cache_linux's `prog_test_support` gained
+Go's `flowFastStampForTest`, `monotonicNowNSForTest`, `flowCacheHitsForTest`
+and `flowCacheTestFrameV6`.
+
+**Coordinator rerun** (same day, every input rebuilt from the tree with
+`core_dataplane_build.sh`; the Rust binaries the same size as the agent's):
+Go 28 of 29, the Rust root tests 96 of 97 plain and kfuncs, the one failure
+on both sides TestKernelTCHairpinReachesForwardFromGuest with the same
+message; the whole unit suite passes plain (1827) and kfuncs (1835) through
+4c's runner. TMPDIR empty after every run; the host's links, default route,
+rules and named namespaces the same before and after. Windows `riir_test -p
+veer-app` green plain and kfuncs (library 1377).
+
+**Rerun.** On the development host:
+
+```sh
+source scripts/riir/env.sh
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir
+CORE_DATAPLANE_ARTIFACTS=<release.sh clone> \
+  bash crates/veer-app/tests/gocompat/core_dataplane_build.sh <out>
+```
+
+Copy `<out>/tree.tgz`, the binary `.gz` files (`app.test`, `veer-app-plain`,
+`veer-app-kfuncs`; unpack one at a time on the root disk) and
+`core_dataplane_run.sh` to the test host, then as root:
+
+```sh
+sh core_dataplane_run.sh <tree> go <app.test> <out>          # the 29 Go originals
+sh core_dataplane_run.sh <tree> rust-root <veer-app> <out>   # the Rust root tests of 4e's modules
+sh plugin_integration_run.sh <4c tree> rust-unit <veer-app> <out>   # the whole unit suite (4c)
+```
+
+`CORE_DATAPLANE_FILTER` selects tests (a Go `-test.run` pattern or libtest
+filters), `CORE_DATAPLANE_COUNT` repeats Go tests. Go takes about 4 minutes,
+the Rust root run about 6 minutes, the unit suite about 400 s. Delete the binaries,
+tree and output afterwards.

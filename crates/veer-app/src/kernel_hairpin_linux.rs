@@ -338,3 +338,7 @@ mod tests {
         assert!(hints.0[&10] & KERNEL_TC_IFINDEX_HINT_HAIRPIN == 0);
     }
 }
+
+/// kernel_hairpin_integration_linux_test.go (group 4e).
+#[cfg(test)]
+mod integration_tests;

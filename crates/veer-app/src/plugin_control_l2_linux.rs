@@ -292,3 +292,8 @@ impl PluginControlL2Transport for LinuxPluginControlL2Transport {
         recv_many_frames(&fd, &iface, &req.recv)
     }
 }
+
+/// plugin_pppoe_mss_linux_test.go (group 4e): the bundled pppoe_client
+/// plugin's BPF helpers and its tunnel beside an L2 control socket.
+#[cfg(test)]
+mod pppoe_mss_tests;

@@ -272,6 +272,46 @@ pub(crate) mod prog_test_support {
         out.resize(frame.len(), 0);
         (result.retval, out)
     }
+
+    /// Go `flowFastStampForTest`: mirrors flow_fast_stamp_v4.
+    pub fn flow_fast_stamp_for_test(last_seen_ns: u64, generation: u32) -> u32 {
+        ((last_seen_ns as u32) ^ generation.wrapping_mul(0x9e37_79b9)) | 1
+    }
+
+    /// Go `monotonicNowNSForTest`.
+    pub fn monotonic_now_ns_for_test() -> u64 {
+        let (now, ok) = crate::kernel_runtime_linux::kernel_monotonic_now_ns();
+        assert!(ok, "read the monotonic clock");
+        now
+    }
+
+    /// Go `flowCacheHitsForTest`: the diag map's flow cache hits, summed
+    /// over the CPUs.
+    pub fn flow_cache_hits_for_test(diag: &veer_ebpf::Map) -> u64 {
+        use crate::kernel_runtime_diag_linux::{aggregate_kernel_per_cpu_diag, KernelDiagValueV4};
+        let values: Vec<KernelDiagValueV4> = diag.lookup_per_cpu(&0u32).unwrap_or_else(|err| panic!("read diag counters: {err}"));
+        aggregate_kernel_per_cpu_diag(&values).flow_cache_hit
+    }
+
+    /// Go `flowCacheTestFrameV6`: an untagged IPv6 UDP frame.
+    pub fn flow_cache_test_frame_v6(dst_mac: [u8; 6], src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let payload = b"veer flow cache test payload....";
+        let mut frame = vec![0u8; 14 + 40 + 8 + payload.len()];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
+        frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        frame[14..18].copy_from_slice(&(6u32 << 28).to_be_bytes());
+        frame[18..20].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        frame[20] = 17;
+        frame[21] = 64;
+        frame[22..38].copy_from_slice(&src.octets());
+        frame[38..54].copy_from_slice(&dst.octets());
+        frame[54..56].copy_from_slice(&src_port.to_be_bytes());
+        frame[56..58].copy_from_slice(&dst_port.to_be_bytes());
+        frame[58..60].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        frame[62..].copy_from_slice(payload);
+        frame
+    }
 }
 
 #[cfg(test)]
@@ -489,3 +529,9 @@ mod tests {
         configure_kernel_tc_flow_cache(None, true).unwrap();
     }
 }
+
+/// The root cases of kernel_tc_flow_cache_prog_linux_test.go,
+/// kernel_tc_flow_cache_linux_test.go and
+/// kernel_tc_flow_cache_plugin_reload_linux_test.go (group 4e).
+#[cfg(test)]
+mod root_tests;
