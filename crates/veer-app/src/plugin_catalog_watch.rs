@@ -4,7 +4,11 @@
 //! two seconds. Off Linux there is no watch (Go's no-op variant).
 //!
 //! On Linux a thread reads the inotify descriptor (Go's goroutine on the
-//! runtime poller); `close` wakes it through a pipe and joins it.
+//! runtime poller); `close` wakes it through a pipe and joins it. The pipe
+//! is close-on-exec and `close` writes to it: a wake that waited for the
+//! last write end to close would wait for every child forked meanwhile
+//! (5b: the process keeper outlives a hot restart, and its inherited copy
+//! kept the old daemon's monitor loop from ending).
 
 pub use imp::{open_plugin_catalog_watcher, PluginCatalogWatcher};
 
@@ -21,6 +25,7 @@ mod imp {
     use rustix::event::{poll, PollFd, PollFlags};
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use rustix::io::Errno;
+    use rustix::pipe::PipeFlags;
 
     use crate::gosync::Mutex;
 
@@ -77,7 +82,9 @@ mod imp {
         shared.add_tree(root)?;
         // Changes made before the watch existed were not seen: scan once.
         shared.dirty.store(true, Ordering::SeqCst);
-        let (stop_read, stop_write) = rustix::pipe::pipe().map_err(|err| anyhow!("pipe: {err}"))?;
+        // Close-on-exec like every descriptor Go creates: worker, keeper
+        // and managed processes must not inherit the daemon's end.
+        let (stop_read, stop_write) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC).map_err(|err| anyhow!("pipe: {err}"))?;
         let runner = shared.clone();
         let thread = std::thread::Builder::new()
             .name("plugin-catalog-watch".to_string())
@@ -202,9 +209,22 @@ mod imp {
             !self.shared.broken.load(Ordering::SeqCst)
         }
 
+        /// The inode of the wake pipe while the watch is open (tests look
+        /// for it among another process's descriptors).
+        #[cfg(test)]
+        pub(crate) fn wake_pipe_inode(&self) -> Option<u64> {
+            let stop = self.stop.lock();
+            let stat = rustix::fs::fstat(stop.as_ref()?).ok()?;
+            Some(stat.st_ino as u64)
+        }
+
         /// Go `Close`: stops the reader and waits for it.
         pub fn close(&self) {
-            drop(self.stop.lock().take());
+            if let Some(stop) = self.stop.lock().take() {
+                // A byte wakes the reader whoever else holds the write
+                // end; the pipe is empty, so the write does not block.
+                let _ = rustix::io::retry_on_intr(|| rustix::io::write(&stop, &[1]));
+            }
             let thread = self.thread.lock().take();
             if let Some(thread) = thread {
                 let _ = thread.join();
@@ -260,6 +280,7 @@ pub fn plugin_catalog_watch_healthy(watch: Option<&PluginCatalogWatcher>) -> boo
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -300,6 +321,49 @@ mod tests {
         assert!(!w.healthy(), "removing the root left the watch healthy");
         w.close();
         w.close();
+    }
+
+    /// 5b: a process forked while the watch is open (a plugin worker, or
+    /// the process keeper, which outlives a hot restart) gets
+    /// no copy of the wake pipe, and `close` returns while it still runs.
+    /// Before the fix the child held the write end, and `close` waited
+    /// until the child exited.
+    #[test]
+    fn close_returns_while_a_child_forked_meanwhile_runs() {
+        let dir = TempDir::new();
+        let w = Arc::new(open_plugin_catalog_watcher(&dir.0.to_string_lossy()).unwrap());
+        let inode = w.wake_pipe_inode().expect("an open watch has a wake pipe");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let wanted = format!("pipe:[{inode}]");
+        let inherited: Vec<String> = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target.to_string_lossy() == wanted))
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let closer = {
+            let w = w.clone();
+            std::thread::spawn(move || w.close())
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let closed = closer.is_finished();
+        let _ = child.kill();
+        let _ = child.wait();
+        closer.join().unwrap();
+        assert!(inherited.is_empty(), "the child inherited the wake pipe {wanted} as fd {inherited:?}");
+        assert!(closed, "close waited for a child process");
     }
 
     /// Go TestPluginPackageDirectoryPreparationLeavesTheCatalogWatchQuiet,

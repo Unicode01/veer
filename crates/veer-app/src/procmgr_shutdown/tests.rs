@@ -78,3 +78,50 @@ fn shutdown_step_helpers_follow_go() {
     });
     assert!(ran);
 }
+
+/// 5b: a hot restart hands the process keeper (and its sing-box) to the
+/// successor, so a process the daemon forked outlives `stop_all`. A process
+/// forked while the monitor's plugin catalog watch was open (here `sleep`,
+/// standing for the keeper; the marker only decides which processes
+/// survive) must not keep the monitor loop from ending: the background
+/// wait ends at once instead of after its 2 s limit. Before the fix the
+/// child held the watch's wake pipe and the loop never ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_all_ends_the_monitor_loop_while_a_forked_process_survives() {
+    use std::time::{Duration, Instant};
+
+    use crate::model::Config;
+    use crate::plugin_control_runtime::test_support::{plugins_enabled_test_config, TempDir};
+
+    let dir = TempDir::new();
+    let cfg = plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() });
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let pm = Arc::new(ProcessManager { cfg: Some(Arc::new(cfg)), ..ProcessManager::bare() });
+    for latch in [&pm.managed_runtime_reload_done, &pm.redistribute_done, &pm.plugin_repository_refresh_done] {
+        latch.close();
+    }
+    runtime.spawn(pm.clone().monitor_loop());
+    // The first pass (2 s in) opens the watch.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while pm.state.lock().plugin_catalog.plugin_catalog_watch.is_none() {
+        assert!(Instant::now() < deadline, "the monitor did not open the plugin catalog watch");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    pm.stop_all();
+    let took = start.elapsed();
+    let monitor_ended = pm.monitor_done.is_closed();
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(runtime);
+    assert!(monitor_ended, "the monitor loop had not ended when stop_all returned (after {took:?})");
+    assert!(took < Duration::from_secs(1), "stop_all took {took:?}");
+}
