@@ -231,6 +231,10 @@ pub(crate) mod dataplane_perf_test_support;
 /// dataplane tests (group 4e).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod core_dataplane_test_support;
+/// The firewall plugin program tests: BPF_PROG_TEST_RUN against
+/// plugins/firewall's firewall.o (group 4f).
+#[cfg(all(test, target_os = "linux"))]
+mod plugin_firewall_prog_linux_tests;
 #[cfg(target_os = "linux")]
 pub mod plugin_map_handoff_linux;
 #[cfg(not(target_os = "linux"))]

@@ -79,7 +79,7 @@ rewritten in Rust.
 | 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | done (agent; the coordinator reran every run on the box), §6: the 15 tests of plugin_integration_linux_test.go (17 Rust tests and 2 helper processes), the IPv6 plan integration test, the host isolation service test, the four applier-fake API cases (and three more plugin_runtime_test.go cases with that fake), the three lan_core bundled-tree cases and the second half of TestBackgroundReconcilePassDefersToAPIMutation ported; owned-link MAC, interface fault recovery, local calls and relative modules were already ported (checked; one manifest aligned). On the box all 33 Go originals and all Rust ports pass (plain and kfuncs, root and the whole unit suite): no Rust bug, no fix. A small seam (`as_plugin_runtime_data_applier` on the kernel and dataplane runtime traits) and test-only cleanups (nothing left under TMPDIR); the box runner masks /run/udev for Go's udev trigger. Scripts: plugin_integration_{build,run}.sh |
 | 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | done (agent; the coordinator reran every run on the box), §7: the 15 privileged TC pipeline tests (kernel_plugin_pipeline_linux/tests/root.rs over a port of Go's dataplane perf topology and probes, dataplane_perf_test_support.rs), the 3 TC egress tests, the TC fallback and XDP hot-restart handoffs, the orphan recovery after SIGKILL and the ordered XDP->TC chain (the "named" ones the live differential test covered, now their own tests with helper processes), TestPluginXDPDetachOwnershipLinuxIntegration and BenchmarkKernelXDPPluginChain (a timing test) ported; the netfilter, map handoff, sync/pin and chain/fallback ports checked and finished (an nft chain, a missing counter wait, Go's map-controller reads, env vars put back). On the box all 34 Go originals (and the benchmark) and all 40 Rust root tests pass (plain and kfuncs, twice each), and the unit suite (plain 1826, kfuncs 1834): no Rust bug, no fix. Scripts: plugin_pipeline_{build,run}.sh |
 | 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | done (agent; the coordinator reran every run on the box), §8: the 29 Go tests of the group's files that call Go internals: 18 ported (flow cache programs and established-flow cases, the hook added mid-stream, later fragments, the map layout copy, the egress NAT flow refresh, SYN retry, next-hop cache and transparent proxy cases, hairpin, the bridge neighbour keepalive, the flow prune scan time, the fdinfo map ID, the direct TC incremental reconcile, the PPPoE MSS clamp), 3 finished (embedded load smoke: tc-stats, validation and the XDP dispatcher; direct TC cleanup: the generations' maps; the layout copy plan), 8 checked complete, over a new test support module (core_dataplane_test_support.rs: Go's egress NAT topology and helpers, the rule mutation steady client) and 4d's (its TC runtime and packet_observer helpers moved there). On the box 28 of 29 Go originals and the same 28 Rust ports pass (plain and kfuncs); TestKernelTCHairpinReachesForwardFromGuest fails for both in the namespace wrapper, an environment effect (the bridge's MAC follows its ports there, udev does not see the namespace) that 4b's loopback matrix hairpin cells probably share. No Rust bug, no fix. Scripts: core_dataplane_{build,run}.sh |
-| 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | todo |
+| 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | done (agent; the coordinator reran every run on the box), §9: the 10 Go tests of plugin_firewall_prog_linux_test.go and plugin_firewall_prog_ext_linux_test.go (BPF_PROG_TEST_RUN against both entry points of plugins/firewall's firewall.o, and the tc_egress program) and the two benchmarks (timing tests) ported to plugin_firewall_prog_linux_tests/, with Go's key and frame builders checked against the literals of plugins/firewall/src/tests.rs; veer-ebpf's `RunOptions` gained cilium's `context` (Go's TC runs pass a struct __sk_buff, its XDP runs on an interface a struct xdp_md). On the box all 10 Go originals and both benchmarks pass, and all 10 Rust ports and both benchmark ports pass (plain and kfuncs) with the same firewall.o; the ports' first run failed one test on a frame builder of the port (an IPv6 frame with an IPv4 destination), fixed in the test: no Rust bug, no fix. The system, coexistence, integration and perf tests start a daemon (4b's black-box runner drives them). Scripts: firewall_prog_{build,run}.sh |
 | 4g gates and matrix | plugin-release.yml jobs on Rust (portable: cargo test/clippy/audit, WebUI e2e against the Rust daemon; the privileged, core-dataplane and flow-churn gates on the Rust test binaries and binary; kernel-load-matrix, platform-vm and optional-kernel-module scripts on libtest filters and the Rust binary) | todo |
 | 4h CI on GitHub | push `riir` (ask), run both workflows, fix until green | todo |
 
@@ -821,3 +821,175 @@ sh plugin_integration_run.sh <4c tree> rust-unit <veer-app> <out>   # the whole 
 filters), `CORE_DATAPLANE_COUNT` repeats Go tests. Go takes about 4 minutes,
 the Rust root run about 6 minutes, the unit suite about 400 s. Delete the binaries,
 tree and output afterwards.
+
+## 9. 4f: the firewall plugin program tests (2026-11-30)
+
+**Setup.** The Go originals ran from a `go test -c ./internal/app` binary of
+riir-go-baseline (no env gate: they need root and a built
+plugins/firewall/firewall.o; the benchmarks `VEER_RUN_XDP_PLUGIN_BENCH=1`
+and `-benchtime=1s`, as the release gate), the Rust ports from the veer-app
+library test binary (x86_64 musl, debug, plain and `--features
+veer_kfuncs`), on the test box (Debian 12, 6.12.117 cloud kernel), both
+loading the same object: firewall.o built there once with the plugin's
+build.sh (`-mcpu=v1`), clang-18 and llvm-strip-19, under the 720 MB cap,
+from this checkout's firewall.bpf.c and plugins/include (byte-identical to
+riir-go-baseline's). Every run is one private network and mount namespace
+(`firewall_prog_run.sh`, 4e's wrapper), with `VEER_TEST_REQUIRE_CLANG=1`
+and every skip listed (none). The benchmark runs add a dummy interface with
+a default route through it and IPv4 forwarding on, in the run's namespace,
+and name it in `VEER_FIREWALL_BENCH_IFINDEX` (as the release gate's scratch
+namespace), so the two reverse-path cases ran on both sides. The host's
+links, default route, rules and named namespaces were the same before and
+after every run.
+
+**Where the ports live.** crates/veer-app/src/plugin_firewall_prog_linux_tests/:
+mod.rs ports plugin_firewall_prog_linux_test.go (the rig over both entry
+points, xdp_firewall and tc_firewall, each with freshly loaded maps; Go's key
+and frame builders; the verdict, no-config and SYN limit tests, the drop
+log's ring buffer included), ext.rs plugin_firewall_prog_ext_linux_test.go
+(protocols and catch-all, baseline, sets, new-only, connection tracking
+with tc_firewall_egress), bench.rs the two benchmark files. As in Go, the
+key builders are the test's own, checked against the literals of
+plugins/firewall/src/tests.rs (the plugin crate is not a dependency). The
+object is `<VEER_TEST_PLUGINS_DIR, default plugins/>/firewall/firewall.o` as
+the plugin build leaves it (Go read it from the repository root); when it
+is not built, the tests compile firewall.bpf.c with build.sh's flags, once
+per process, through 4d's clang helper (`skipped:` without clang, a failure
+under `VEER_TEST_REQUIRE_CLANG=1`).
+
+**Results** (Go: seconds as Go prints them; Rust: plain and kfuncs, the
+same results; "before" is the ports' first run, plain):
+
+| Go test | Rust test (plugin_firewall_prog_linux_tests::) | Go | Rust before / after |
+|---|---|---|---|
+| TestFirewallMapKeysMatchCompiler | firewall_map_keys_match_compiler (unit suite) | PASS 0.00 | PASS / PASS |
+| TestFirewallProgramVerdicts (xdp, tc; 30 and 29 cases, 3 L3 cases each) | root_firewall_program_verdicts | PASS 1.20 | PASS / PASS |
+| TestFirewallProgramWithoutConfigPasses (xdp, tc) | root_firewall_program_without_config_passes | PASS 1.20 | PASS / PASS |
+| TestFirewallProgramSynLimit (xdp, tc) | root_firewall_program_syn_limit | PASS 1.60 | FAIL (the port's IPv6 frame builder, see below) / PASS |
+| TestFirewallExtMapKeysMatchCompiler | ext::firewall_ext_map_keys_match_compiler (unit suite) | PASS 0.00 | PASS / PASS |
+| TestFirewallProgramProtocolsAndCatchAll (xdp, tc; 14 cases each) | ext::root_firewall_program_protocols_and_catch_all | PASS 1.17 | PASS / PASS |
+| TestFirewallProgramBaseline (xdp, tc; 16 cases each) | ext::root_firewall_program_baseline | PASS 1.13 | PASS / PASS |
+| TestFirewallProgramSets (xdp, tc; 8 cases each) | ext::root_firewall_program_sets | PASS 1.18 | PASS / PASS |
+| TestFirewallProgramNewOnly (xdp, tc) | ext::root_firewall_program_new_only | PASS 1.16 | PASS / PASS |
+| TestFirewallProgramConnectionTracking (xdp, tc) | ext::root_firewall_program_connection_tracking | PASS 1.16 | PASS / PASS |
+| BenchmarkFirewallProgram (10 cases) | bench::root_benchmark_firewall_program (a timing test) | ns/op: not_loaded 51.2, unprotected_port_v4 50.7, allowed_source_v4 362.7, dropped_source_v4 410.0, trusted_source_v4 243.2, allowed_source_v6 330.2, dropped_source_v6 369.0, vlan_allowed_source_v4 376.1, limited_established_v4 330.0, limited_syn_v4 383.3 | PASS; kernel ns/op (plain run) 48, 48, 342, 396, 233, 313, 349, 351, 324, 400 |
+| BenchmarkFirewallProgramStages (20 cases) | bench::root_benchmark_firewall_program_stages (a timing test) | ns/op: base_unprotected_v4 51.8, ct_on_unprotected_v4 50.9, ct_established_v4/v6 172.4/177.2, ct_untracked_drop_v4 267.2, catchall_no_ct_drop_v4 217.5, blocklist_pass_v4/drop_v4/pass_v6 171.8/292.5/136.3, bogon_pass/drop_v4 112.2/241.6, bad_flags_pass_v4 59.7, urpf_strict/loose_pass_v4 211.6/213.1, icmp_allowed/dropped_v4 178.0/230.9, source_set_allowed_v4 299.8, egress_ct_off 38.1, egress_tracked_v4 151.3, egress_untracked_ack_v4 84.4 | PASS; kernel ns/op (plain run) 50, 48, 163/167, 264, 218, 160/291/108, 103/236, 58, 214/208, 172/235, 298, 37, 145, 82 |
+
+Go ran 157 subtests, none failed or skipped. The benchmark numbers are
+one run each on the box (Go: wall ns/op over its adaptive b.N; Rust: the
+kernel's average over 1000000 repeats), all far under the release gate's
+1000 ns limit. Most cases agree within the box's run-to-run spread; the
+generated prefixes of the Rust rule set differ from Go's (below), so the
+cases that walk those tries are not strictly comparable (the largest gap,
+blocklist_pass_v6, 136 / 108, looks up the 1000-prefix blocklist).
+
+The first run of the ports failed one test on both entry points, on the
+port's side: Go's `fwIPv6` copies `net.ParseIP(dst).To16()`, so a frame
+from an IPv6 source to the IPv4 destination 10.0.0.1 (the SYN limit's /64
+cases) carries ::ffff:10.0.0.1; the port's builder copied the 4-byte
+address and panicked (`copy_from_slice: source slice length (4) does not
+match destination slice length (16)`). The builders now follow Go's `To16`
+and `To4` (an IPv6 address in an IPv4 header copies nothing), and the
+connection tracking key builder Go's branches; every port passed from then
+on. No Rust code under test changed, so 4f has no Rust behaviour fix.
+
+The suites of the final tree, on the box: the 10 ports and the two
+benchmark ports pass plain and kfuncs (kernel ns/op of the kfuncs run
+within a few percent of the plain run's), the Go originals passed a second
+time, veer-ebpf's whole suite passes (36, its kernel tests included), the
+root tests of the other modules 4f touched (4d's XDP and pipeline tests,
+4e's flow cache and direct TC tests: 37, through core_dataplane_run.sh) pass
+plain and kfuncs, and the whole unit suite (4c's runner) passes plain (1829)
+and kfuncs (1837), the two key tests the only new ones there. TMPDIR empty
+after every run; the host's links, default route, rules and named
+namespaces the same before and after. Windows: `riir_test -p veer-app` green
+plain and kfuncs (library 1377; the new tests are Linux-only), `riir_test -p
+veer-ebpf` green (24).
+
+**Changes besides the tests.**
+- veer-ebpf: `RunOptions` gained `context` (cilium's `RunOptions.Context`,
+  passed as BPF_PROG_TEST_RUN's ctx_in; nothing is read back, as cilium
+  without `ContextOut`), which Go's TC runs use (a struct __sk_buff with
+  ingress_ifindex, so a TC run sees lo as its ingress like an XDP run) and
+  its XDP runs on a given interface (a struct xdp_md); `sys::prog_test_run`
+  takes it. The three struct literals that built `RunOptions` (veer-ebpf's
+  `Program::test`, 4d's XDP benchmark, 4e's flow cache test support) say
+  `context: None`. A veer-ebpf kernel test, `test_run_passes_the_context`,
+  runs a TC and an XDP program that return their context's ingress_ifindex
+  (and an unknown interface fails with ENODEV).
+- dataplane_perf_test_support: `compile_bpf_object_with_flags`, which
+  `compile_bpf_object_from_source` now calls with its flags.
+
+**Differences of harness** (every check of the Go tests is kept):
+- Go's subtests (the two entry points, the table cases) run in turn inside
+  one Rust test; as with Go's subtests a failed case or entry point does not
+  stop the others (the case failures are collected, each entry point runs
+  under `catch_unwind`), and the test fails at the end with all of them.
+- TestFirewallProgramNewOnly ranges over a Go map (random order); the port
+  runs the five cases in a fixed order (they share no state).
+- TestFirewallProgramConnectionTracking's two "seen that long ago" cases
+  skip on a machine up for less than a day; the port prints that skip as a
+  `skipped:` line (Go: `t.Logf`). The box has been up long enough: both ran.
+- The benchmarks are timing tests with a fixed repeat
+  (`VEER_XDP_PLUGIN_BENCH_REPEAT`, default 1000000, as 4d's) that check
+  every verdict and print the kernel's ns/op (and the wall clock's), not
+  Go's adaptive b.N. Their rule set is Go's (32 policies, 1534 IPv4 and 90
+  IPv6 source prefixes, the trusted sources, the SYN-limited policy, the
+  stages' catch-all, ICMP, source-set, blocklist and bogon entries and
+  tracked connections), but Go drew the generated prefixes from math/rand
+  (seeds 1 and 5), whose sequence is not reproduced: a SplitMix64 with the
+  same seeds draws as many of the same lengths at other addresses. The
+  blocklist's generated prefixes also skip the stages' probe sources (Go's
+  seed happened to miss them; another sequence need not).
+
+**Not ported.** Nothing in scope. Out of scope as planned: the firewall
+system, coexistence, integration and perf tests start a daemon (4b's
+black-box runner drives them; the perf ones on a test VM), and the plugin's
+own unit tests (plugins/firewall/src/tests.rs) are Rust already.
+
+**Coordinator rerun** (same day, every input rebuilt with
+`firewall_prog_build.sh`): the 10 Go originals and both Go benchmarks
+pass; the Rust ports pass plain and kfuncs (10 of 10, no skip), the two
+Rust benchmark ports pass; the other modules 4f touched pass through 4e's
+runner (37 of 37 plain and kfuncs); the whole unit suite passes plain
+(1829) and kfuncs (1837; 4e's counts plus the two key tests) through 4c's
+runner;
+veer-ebpf's tests pass with its kernel tests (36). TMPDIR empty after every
+run; the host's links, default route, rules and named namespaces the same
+before and after. Windows `riir_test -p veer-app` green plain and kfuncs
+(library 1377), `riir_test -p veer-ebpf` green (24).
+
+**Rerun.** On the development host:
+
+```sh
+source scripts/riir/env.sh
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir
+CORE_DATAPLANE_ARTIFACTS=<release.sh clone> \
+  bash crates/veer-app/tests/gocompat/firewall_prog_build.sh <out>
+```
+
+It builds app.test and veer-app-{plain,kfuncs} through 4e's
+core_dataplane_build.sh (its tree kept as core-tree.tgz), veer-ebpf-test
+(the veer-ebpf library tests) and fw-tree.tgz (go.mod, internal/app/,
+plugins/include, the firewall sources). Copy fw-tree.tgz, the binary `.gz`
+files (unpack one at a time on the root disk) and `firewall_prog_run.sh`
+with `bridge_mac_pin.sh` to the test host, then as root:
+
+```sh
+sh firewall_prog_run.sh <tree> setup                         # firewall.o with clang-18, capped
+sh firewall_prog_run.sh <tree> go <app.test> <out>           # the 10 Go originals
+sh firewall_prog_run.sh <tree> go-bench <app.test> <out>     # the two Go benchmarks
+sh firewall_prog_run.sh <tree> rust-root <veer-app> <out>    # the 10 Rust ports
+sh firewall_prog_run.sh <tree> rust-bench <veer-app> <out>   # the two benchmark ports
+sh firewall_prog_run.sh <tree> ebpf <veer-ebpf-test> <out>   # veer-ebpf's tests, kernel tests included
+```
+
+`FIREWALL_PROG_FILTER` selects tests, `FIREWALL_PROG_BENCH_COUNT` repeats
+the Go benchmarks. Each run takes under a minute (the Go benchmarks about
+one). The root tests of the other modules 4f touched run through 4e's
+runner over core-tree.tgz: `CORE_DATAPLANE_FILTER="kernel_tc_flow_cache_linux::
+plugin_dataplane_reconcile_linux:: kernel_plugin_pipeline_linux::tests::root
+kernel_plugin_xdp_linux::tests::root" sh core_dataplane_run.sh <core tree>
+rust-root <veer-app> <out>`, and the whole unit suite through 4c's
+`plugin_integration_run.sh <4c tree> rust-unit <veer-app> <out>`. Delete
+the binaries, trees and output afterwards.

@@ -224,6 +224,48 @@ fn programs_and_ring_buffer() {
     assert_eq!(again.info().unwrap().tag, info.tag);
 }
 
+/// RunOptions.context reaches the program: a TC program and an XDP program
+/// that return their context's ingress_ifindex.
+#[test]
+#[ignore = "needs root; XDP runs on the namespace's lo"]
+fn test_run_passes_the_context() {
+    use crate::asm::OP_LDX_MEM_W;
+    use crate::program::RunOptions;
+    let _ = features::remove_memlock();
+    let frame = [0u8; 64];
+    // struct __sk_buff: ingress_ifindex at 36 (192 bytes in all).
+    let tc = Program::new(&ProgramSpec::new(
+        "ctx_tc",
+        ProgramType::SCHED_CLS,
+        AttachType::NONE,
+        vec![Instruction::new(OP_LDX_MEM_W, 0, 1, 36, 0), Instruction::exit()],
+        "GPL",
+    ))
+    .unwrap();
+    let mut skb = [0u8; 192];
+    skb[36..40].copy_from_slice(&7u32.to_ne_bytes());
+    let run = |prog: &Program, context: Option<&[u8]>| prog.run(&RunOptions { data: &frame, context, ..Default::default() }).unwrap().retval;
+    assert_eq!(run(&tc, Some(&skb)), 7);
+    assert_eq!(run(&tc, None), 0);
+    // struct xdp_md: data_end at 4 (the frame's length), ingress_ifindex at
+    // 12; the kernel looks the interface up, so it is lo (1).
+    let xdp = Program::new(&ProgramSpec::new(
+        "ctx_xdp",
+        ProgramType::XDP,
+        AttachType::NONE,
+        vec![Instruction::new(OP_LDX_MEM_W, 0, 1, 12, 0), Instruction::exit()],
+        "GPL",
+    ))
+    .unwrap();
+    let mut md = [0u8; 24];
+    md[4..8].copy_from_slice(&(frame.len() as u32).to_ne_bytes());
+    md[12..16].copy_from_slice(&1u32.to_ne_bytes());
+    assert_eq!(run(&xdp, Some(&md)), 1);
+    md[12..16].copy_from_slice(&0x7fff_fff0u32.to_ne_bytes());
+    let err = xdp.run(&RunOptions { data: &frame, context: Some(&md), ..Default::default() }).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+}
+
 #[test]
 #[ignore = "needs root"]
 fn layout_copy_two_passes() {

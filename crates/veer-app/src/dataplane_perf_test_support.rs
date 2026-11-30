@@ -718,6 +718,13 @@ pub fn run_dataplane_perf_client_benchmark_raw(
 /// and panics instead when `VEER_TEST_REQUIRE_CLANG=1` so a run on a host
 /// that has clang cannot pass by skipping.
 pub fn compile_bpf_object_from_source(source_path: &std::path::Path, object_path: &std::path::Path) -> bool {
+    compile_bpf_object_with_flags(source_path, object_path, &["-O2", "-target", "bpf", &format!("-D__TARGET_ARCH_{}", test_bpf_target_arch())])
+}
+
+/// `clang <flags> -c <source> -o <object>` and `llvm-strip -g`, skipping
+/// like [`compile_bpf_object_from_source`] (group 4f compiles the firewall
+/// plugin with its build.sh flags).
+pub fn compile_bpf_object_with_flags(source_path: &std::path::Path, object_path: &std::path::Path, flags: &[&str]) -> bool {
     let skip = |message: String| {
         if std::env::var("VEER_TEST_REQUIRE_CLANG").as_deref() == Ok("1") {
             panic!("{message}");
@@ -726,7 +733,8 @@ pub fn compile_bpf_object_from_source(source_path: &std::path::Path, object_path
         false
     };
     let output = Command::new("clang")
-        .args(["-O2", "-target", "bpf", &format!("-D__TARGET_ARCH_{}", test_bpf_target_arch()), "-c"])
+        .args(flags)
+        .arg("-c")
         .arg(source_path)
         .arg("-o")
         .arg(object_path)

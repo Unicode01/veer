@@ -682,7 +682,7 @@ fn bench_run(name: &str, program: &Program, repeat: u32) {
     packet[12] = 0x08;
     packet[13] = 0x00;
     let started = Instant::now();
-    let result = program.run(&RunOptions { data: &packet, data_out_size: 0, repeat }).unwrap_or_else(|err| panic!("{name}: {err}"));
+    let result = program.run(&RunOptions { data: &packet, data_out_size: 0, repeat, context: None }).unwrap_or_else(|err| panic!("{name}: {err}"));
     let wall = started.elapsed();
     assert_eq!(result.retval, 2, "{name}: xdp benchmark result, want XDP_PASS");
     eprintln!("BenchmarkKernelXDPPluginChain/{name}\t{repeat}\t{} ns/op (kernel)\t{:.1} ns/op (wall)", result.duration_ns, wall.as_nanos() as f64 / repeat as f64);

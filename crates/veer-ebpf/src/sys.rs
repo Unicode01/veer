@@ -726,9 +726,12 @@ pub struct TestRunResult {
     pub duration_ns: u32,
 }
 
-/// BPF_PROG_TEST_RUN with `data` as the packet, repeated `repeat` times.
-pub fn prog_test_run(fd: RawFd, data: &[u8], data_out_size: usize, repeat: u32) -> Result<TestRunResult> {
+/// BPF_PROG_TEST_RUN with `data` as the packet, repeated `repeat` times;
+/// `ctx` is the context passed in (ctx_in; nothing comes back out, as
+/// cilium without ContextOut).
+pub fn prog_test_run(fd: RawFd, data: &[u8], data_out_size: usize, repeat: u32, ctx: Option<&[u8]>) -> Result<TestRunResult> {
     let mut out = vec![0u8; data_out_size];
+    let ctx = ctx.unwrap_or_default();
     let mut attr = TestRunAttr {
         prog_fd: fd as u32,
         data_size_in: data.len() as u32,
@@ -736,6 +739,8 @@ pub fn prog_test_run(fd: RawFd, data: &[u8], data_out_size: usize, repeat: u32) 
         data_in: data.as_ptr() as u64,
         data_out: if out.is_empty() { 0 } else { out.as_mut_ptr() as u64 },
         repeat,
+        ctx_size_in: ctx.len() as u32,
+        ctx_in: if ctx.is_empty() { 0 } else { ctx.as_ptr() as u64 },
         ..Default::default()
     };
     loop {

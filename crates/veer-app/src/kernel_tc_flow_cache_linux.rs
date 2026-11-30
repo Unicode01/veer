@@ -267,7 +267,7 @@ pub(crate) mod prog_test_support {
     /// Runs a program on a frame (Go `prog.Run` with a DataOut of
     /// len(frame)+64), returning the verdict and the frame's bytes after.
     pub fn run_program_for_test(prog: &Program, frame: &[u8]) -> (u32, Vec<u8>) {
-        let result = prog.run(&veer_ebpf::program::RunOptions { data: frame, data_out_size: frame.len() + 64, repeat: 1 }).expect("run");
+        let result = prog.run(&veer_ebpf::program::RunOptions { data: frame, data_out_size: frame.len() + 64, repeat: 1, context: None }).expect("run");
         let mut out = result.data_out;
         out.resize(frame.len(), 0);
         (result.retval, out)

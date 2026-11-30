@@ -236,6 +236,10 @@ pub struct RunOptions<'a> {
     /// Size of the output buffer; 0 means len(data) + 258 as Program.Test.
     pub data_out_size: usize,
     pub repeat: u32,
+    /// RunOptions.Context: the context the program sees, as the bytes of
+    /// its UAPI struct (struct __sk_buff, struct xdp_md); None lets the
+    /// kernel make one.
+    pub context: Option<&'a [u8]>,
 }
 
 /// An open program (ebpf.Program). Dropping it closes the fd.
@@ -364,14 +368,14 @@ impl Program {
     /// Program.Test(in): one run on `data`; returns the return value and
     /// the output packet.
     pub fn test(&self, data: &[u8]) -> Result<(u32, Vec<u8>)> {
-        let result = self.run(&RunOptions { data, data_out_size: data.len() + OUTPUT_PAD, repeat: 1 })?;
+        let result = self.run(&RunOptions { data, data_out_size: data.len() + OUTPUT_PAD, repeat: 1, context: None })?;
         Ok((result.retval, result.data_out))
     }
 
     /// Program.Run.
     pub fn run(&self, opts: &RunOptions<'_>) -> Result<sys::TestRunResult> {
         let out = if opts.data_out_size == 0 { opts.data.len() + OUTPUT_PAD } else { opts.data_out_size };
-        sys::prog_test_run(self.fd(), opts.data, out, opts.repeat.max(1)).map_err(|e| e.context("test program"))
+        sys::prog_test_run(self.fd(), opts.data, out, opts.repeat.max(1), opts.context).map_err(|e| e.context("test program"))
     }
 
     /// Program.Stats: run count and time (needs BPF_ENABLE_STATS or the
