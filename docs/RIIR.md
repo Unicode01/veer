@@ -227,4 +227,5 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 - 2026-11-25：第 1 阶段（eBPF 加载验证）通过，见 `docs/riir/spike-ebpf.md`。
 - 2026-11-26：第 2 阶段完成，底层 crate 齐全，接口汇总见 `docs/riir/lower-crates-api.md`。
 - 2026-11-30：第 3 阶段完成，`internal/app` 全部移植（各组见 `docs/riir/batches.md`）。退出检查：Go 版先建好一份安装（规则、站点、端口段、出向 NAT、托管网络和预留、IPv6 分配、带记录的原生插件），然后 Go 版、Rust 版、Go 版依次在这份安装上启动；45 个只读接口逐字段一致，经用户态规则转发正常，启动和退出日志一致，SIGTERM 后正常退出。
-- 2026-11-30：第 4 阶段 4a–4g 完成（`docs/riir/phase4.md`）：发布构建、CI 门禁与 QEMU/内核矩阵都改为针对 Rust 版，Go 的黑盒测试作为驱动对 Rust 版运行，测试机与 PVE 测试 VM 上全部通过，没有发现 Rust 版的缺陷。剩 4h：推送 `riir` 并在 GitHub 上跑 CI，等用户确认（推送前要从提交历史中去掉测试机和 PVE 的地址）。第 5 阶段方案见 `docs/riir/phase5.md`。
+- 2026-11-30：第 4 阶段 4a–4g 完成（`docs/riir/phase4.md`）：发布构建、CI 门禁与 QEMU/内核矩阵都改为针对 Rust 版，Go 的黑盒测试作为驱动对 Rust 版运行，测试机与 PVE 测试 VM 上全部通过，没有发现 Rust 版的缺陷。第 5 阶段方案见 `docs/riir/phase5.md`。
+- 2026-12-01：第 4 阶段完成。`riir` 改写历史去掉测试机和 PVE 地址后首次推送（用户同意），GitHub 上两个工作流在 471c3db 全部通过（plugin-release 17 个任务含 arm64，release 打包 amd64/arm64）；CI 暴露的都是测试依赖录制主机的问题，没有 Rust 版缺陷。
