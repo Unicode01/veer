@@ -333,14 +333,34 @@ async fn range_worker_speaks_the_daemon_protocol() {
     let mut d = FakeDaemon::accept(&daemon).await;
     assert_eq!(d.line().await, r#"{"type":"register_range","worker_index":1,"binary_hash":"h"}"#);
     let backend = echo_server().await as i64;
-    let (occupied, start, end) = crate::userspace_binding::tests::reserve_adjacent_tcp_ports();
-    drop(occupied);
-    let range = PortRange { id: 4, in_ip: "127.0.0.1".into(), start_port: start, end_port: end, out_ip: "127.0.0.1".into(), out_start_port: backend - (end - start), protocol: "tcp".into(), ..Default::default() };
     let bad = PortRange { id: 6, start_port: 10, end_port: 5, out_start_port: 1, protocol: "tcp".into(), ..Default::default() };
-    d.send(&IPCMessage { r#type: "range_config".into(), generation: 3, port_ranges: vec![range, bad].into(), ..Default::default() }).await;
+    // When a test running in parallel took a reserved port before the
+    // worker bound it, range 4 reports it: reserve another pair and send
+    // the config again under the next generation (the worker reconciles
+    // on every config).
+    let mut generation = 3;
+    let (end, status) = loop {
+        let (occupied, start, end) = crate::userspace_binding::tests::reserve_adjacent_tcp_ports();
+        drop(occupied);
+        let range = PortRange { id: 4, in_ip: "127.0.0.1".into(), start_port: start, end_port: end, out_ip: "127.0.0.1".into(), out_start_port: backend - (end - start), protocol: "tcp".into(), ..Default::default() };
+        d.send(&IPCMessage { r#type: "range_config".into(), generation, port_ranges: vec![range, bad.clone()].into(), ..Default::default() }).await;
+        let status = loop {
+            let status = d.expect_type("status").await;
+            if status.starts_with(&format!(r#"{{"type":"status","generation":{generation},"#)) {
+                break status;
+            }
+        };
+        let taken = serde_json::from_str::<serde_json::Value>(&status).unwrap()["range_errors"]["4"]
+            .as_str()
+            .is_some_and(|err| crate::userspace_binding::tests::adjacent_port_taken(err, start, end));
+        if !taken || generation == 12 {
+            break (end, status);
+        }
+        generation += 1;
+    };
     assert_eq!(
-        d.expect_type("status").await,
-        "{\"type\":\"status\",\"generation\":3,\"status\":\"running\",\"failed_range_ids\":[6],\"range_errors\":{\"6\":\"invalid port range: start_port must be \\u003c= end_port\"}}"
+        status,
+        format!("{{\"type\":\"status\",\"generation\":{generation},\"status\":\"running\",\"failed_range_ids\":[6],\"range_errors\":{{\"6\":\"invalid port range: start_port must be \\u003c= end_port\"}}}}")
     );
     assert!(d.expect_type("range_stats").await.starts_with(r#"{"type":"range_stats","range_stats":[{"range_id":4,"#));
     // The last port of the range maps to the backend.
@@ -354,8 +374,9 @@ async fn range_worker_speaks_the_daemon_protocol() {
         assert!(std::time::Instant::now() < deadline, "session did not end");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    d.send(&IPCMessage { r#type: "range_config".into(), generation: 4, port_ranges: vec![PortRange { id: 6, ..Default::default() }].into(), binary_hash: "other".into(), ..Default::default() }).await;
-    assert_eq!(d.expect_type("status").await, r#"{"type":"status","generation":4,"status":"draining"}"#);
+    let generation = generation + 1;
+    d.send(&IPCMessage { r#type: "range_config".into(), generation, port_ranges: vec![PortRange { id: 6, ..Default::default() }].into(), binary_hash: "other".into(), ..Default::default() }).await;
+    assert_eq!(d.expect_type("status").await, format!(r#"{{"type":"status","generation":{generation},"status":"draining"}}"#));
     tokio::time::timeout(Duration::from_secs(10), task).await.expect("drained").unwrap();
     let _ = ctx;
 }

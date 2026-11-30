@@ -85,6 +85,18 @@ pub(crate) fn reserve_adjacent_tcp_ports() -> (std::net::TcpListener, i64, i64) 
     panic!("could not reserve adjacent TCP ports for range test");
 }
 
+/// Whether `err`, a range binding's degradation, says it could not bind a
+/// port of the pair [`reserve_adjacent_tcp_ports`] returned. Both ports are
+/// free again before the range binds them, and a test running in parallel
+/// (port_guard serializes only the tests that take it) can take one as an
+/// ephemeral port in between; reserve another pair then.
+pub(crate) fn adjacent_port_taken(err: &str, start: i64, end: i64) -> bool {
+    let Some(first) = err.strip_prefix("1/2 listeners unavailable: ").or_else(|| err.strip_prefix("2/2 listeners unavailable: ")) else {
+        return false;
+    };
+    [start, end].iter().any(|p| first.starts_with(&format!("tcp listen 127.0.0.1:{p}: listen tcp4 127.0.0.1:{p}: bind: ")))
+}
+
 async fn echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = backend.local_addr().unwrap().port();
@@ -158,10 +170,22 @@ async fn repair_preserves_healthy_protocol_and_tcp_connection() {
 #[tokio::test]
 async fn range_repairs_only_dead_endpoint() {
     let _ports = port_guard().await;
-    let (occupied, start, end) = reserve_adjacent_tcp_ports();
-    drop(occupied);
-    let pr = PortRange { id: 1, in_ip: "127.0.0.1".into(), start_port: start, end_port: end, out_ip: "127.0.0.1".into(), out_start_port: 9, protocol: "tcp".into(), ..Default::default() };
-    let (binding, _) = start_range_binding_with_degraded_state(0, &pr, Some(Default::default())).await.unwrap();
+    let mut attempt = 0;
+    let (start, binding) = loop {
+        attempt += 1;
+        let (occupied, start, end) = reserve_adjacent_tcp_ports();
+        drop(occupied);
+        let pr = PortRange { id: 1, in_ip: "127.0.0.1".into(), start_port: start, end_port: end, out_ip: "127.0.0.1".into(), out_start_port: 9, protocol: "tcp".into(), ..Default::default() };
+        let degraded = match start_range_binding_with_degraded_state(0, &pr, Some(Default::default())).await {
+            Ok((binding, None)) => break (start, binding),
+            Ok((binding, Some(err))) => {
+                binding.stop().await;
+                err
+            }
+            Err(err) => err,
+        };
+        assert!(attempt < 20 && adjacent_port_taken(&format!("{degraded:#}"), start, end), "startRangeBindingWithDegradedState() = {degraded:#}");
+    };
     let group = binding.group.clone().unwrap();
     let (first, second) = (group.endpoint_listener_id(0), group.endpoint_listener_id(1));
     group.close_endpoint(0);
