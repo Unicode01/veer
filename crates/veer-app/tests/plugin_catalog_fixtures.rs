@@ -512,6 +512,18 @@ fn run_case(case: &Case) -> CaseResult {
     out
 }
 
+/// Whether this process runs as root (Linux: the effective UID in
+/// /proc/self/status; elsewhere modes do not stop reads, as for root).
+fn running_as_root() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| status.lines().find(|line| line.starts_with("Uid:")).and_then(|line| line.split_whitespace().nth(2).map(|euid| euid == "0")))
+        .unwrap_or(false)
+}
+
 /// Whether an expected line carries an OS error text (Windows words those
 /// differently).
 fn os_error_text(line: &str) -> bool {
@@ -526,6 +538,9 @@ fn plugin_catalog_matches_go() {
     assert_eq!(cases.len(), expected.len(), "cases.json and results.jsonl disagree; regenerate both with the Go side");
     let mut skipped: BTreeMap<&str, usize> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
+    // A kernel compatibility error names the host's kernel release (the
+    // corpus was recorded on the test box).
+    let host_kernel = regex::Regex::new(r"host is [^\x22\\]+").expect("regex");
     for (case, want) in cases.iter().zip(expected.iter()) {
         if case.linux_only && !cfg!(target_os = "linux") {
             *skipped.entry("linux_only").or_default() += 1;
@@ -535,7 +550,14 @@ fn plugin_catalog_matches_go() {
             *skipped.entry("os_error_text").or_default() += 1;
             continue;
         }
+        // Recorded as root, which reads a manifest whatever its mode.
+        if case.name == "manifest_unreadable_mode" && !running_as_root() {
+            *skipped.entry("needs_root").or_default() += 1;
+            continue;
+        }
         let got = String::from_utf8(json::marshal(&run_case(case)).unwrap()).unwrap();
+        let got = host_kernel.replace_all(&got, "host is $$KERNEL").into_owned();
+        let want = &host_kernel.replace_all(want, "host is $$KERNEL").into_owned();
         if got != *want {
             let at = got.bytes().zip(want.bytes()).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
             let from = at.saturating_sub(120);
