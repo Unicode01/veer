@@ -1340,6 +1340,82 @@ def run(version, round_no):
     return 1 if result["errors"] else 0
 
 
+# --- 5c: one API path, traced (the §3 profile step for an API latency) ----------
+
+PROBE_PATHS = tuple(p for p in os.environ.get("AB_PROBE_PATHS", "/api/egress-nats /api/rules").split() if p)
+PROBE_N = int(os.environ.get("AB_PROBE_N", "1000"))
+
+
+def probe_api(version):
+    """The daemon converged on the 5a workload without load; per path in
+    AB_PROBE_PATHS: latency over AB_PROBE_N calls, `perf stat` (context
+    switches, task clock) over AB_PROBE_N calls, `strace -c -f` over 300
+    calls and a full `strace -f -tt -T` of 10 calls, all on the daemon's
+    threads only (results/probe-VERSION*)."""
+    refuse_host_namespace()
+    os.makedirs(RESULTS, exist_ok=True)
+    with open(AB + "/keys.json") as f:
+        keys = json.load(f)
+    fresh_run_dir()
+    sh("tar", "-xzf", AB + "/install.tgz", "-C", INSTALL)
+    shutil.copy2(AB + "/bin/%s/veer" % version, INSTALL + "/veer")
+    name = "probe-%s" % version
+    log_path = RUN + "/veer.log"
+    result = {"version": version, "binary": version_line(INSTALL + "/veer"), "errors": [], "paths": {}}
+    topo = Topology(keys)
+    service = Service(version, "probe")
+    started = False
+    try:
+        topo.up()
+        t0 = time.time()
+        service.start(log_path)
+        started = True
+        wait_ready(t0, service, log_path)
+        wait_plugins(t0)
+        pid = service.main_pid()
+        if wait_converged(topo, SELF_CONVERGE)[0] is None:
+            reapply(topo)
+            wait_converged(topo, 150)
+        time.sleep(SETTLE)
+        for path in PROBE_PATHS:
+            call = get_ok(path)
+            tag = path.strip("/").replace("/", "_")
+            out = {"plain": timed(service, PROBE_N, call)}
+            stat_file = "%s/%s-%s-perfstat.txt" % (RESULTS, name, tag)
+            perf = subprocess.Popen(["perf", "stat", "-e", "task-clock,context-switches,cpu-migrations,page-faults",
+                                     "-p", str(pid), "-o", stat_file], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.5)
+            out["under_perf_stat"] = timed(service, PROBE_N, call, warm=0)
+            perf.send_signal(signal.SIGINT)
+            perf.wait(timeout=30)
+            for label, args, count in (("strace-c", ["-c", "-f"], 300), ("strace-tt", ["-f", "-tt", "-T", "-s", "96"], 10)):
+                trace_file = "%s/%s-%s-%s.txt" % (RESULTS, name, tag, label)
+                tracer = subprocess.Popen(["strace"] + args + ["-o", trace_file, "-p", str(pid)],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(1.0)
+                out[label] = timed(service, count, call, warm=0)
+                time.sleep(0.3)
+                tracer.send_signal(signal.SIGINT)
+                tracer.wait(timeout=30)
+            result["paths"][path] = out
+            log(name, path, {k: (v.get("p50_ms"), v.get("p95_ms"), v.get("cpu_ms_per_call")) for k, v in out.items()})
+        result["threads"] = sorted(open("/proc/%d/task/%s/comm" % (pid, t)).read().strip()
+                                   for t in os.listdir("/proc/%d/task" % pid))
+    except Exception as err:  # noqa: BLE001 - recorded, then the run fails
+        result["errors"].append("%s: %s" % (type(err).__name__, err))
+        log(name, "FAILED:", err)
+    finally:
+        API.close()
+        if started:
+            result["stop_s"], result["left_after_stop"] = service.stop()
+        topo.down()
+        save_log(log_path, "%s/%s-veer.log.gz" % (RESULTS, name))
+        with open("%s/%s.json" % (RESULTS, name), "w") as f:
+            json.dump(result, f, indent=1)
+        shutil.rmtree(RUN, ignore_errors=True)
+    return 1 if result["errors"] else 0
+
+
 # --- 5b: helpers ----------------------------------------------------------------
 
 TRAFFIC = ("stream-fwd", "stream-nat", "udp-nat")
@@ -2340,6 +2416,8 @@ def main(args):
         return run(args[1], args[2])
     if args == ["summary"]:
         return summary()
+    if len(args) == 2 and args[0] == "probe-api":
+        return probe_api(args[1])
     if len(args) == 3 and args[0] == "handover":
         return handover(args[1], args[2])
     if args == ["handover-summary"]:

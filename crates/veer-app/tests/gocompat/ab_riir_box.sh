@@ -14,6 +14,7 @@
 # usage: ab_riir_box.sh <stage dir> <rounds> [versions]
 #        ab_riir_box.sh <stage dir> handover [pairs]
 #        ab_riir_box.sh <stage dir> rehearsal
+#        ab_riir_box.sh <stage dir> probe [versions]   (ab_riir.py probe-api)
 #   <stage dir>  veer-go.tar.gz and veer-rust.tar.gz (release packages:
 #                veer-linux-amd64/veer-linux-amd64 inside), plugins.tgz
 #                (plugins/<id>/... of firewall, wan_core, lan_core,
@@ -56,6 +57,7 @@ VERSIONS=${3:-go rust}
 W=/var/tmp/veer-ab-$$
 case "$2" in
 handover) MODE=handover; ROUNDS=0; PAIRS=${3:-go:go rust:rust go:rust rust:go}; VERSIONS="go rust"; W=/var/tmp/veer-5b-$$ ;;
+probe) MODE=probe; ROUNDS=0; VERSIONS=${3:-go rust} ;;
 rehearsal) MODE=rehearsal; ROUNDS=0; VERSIONS=""; W=/var/tmp/veer-5b-$$ ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -79,6 +81,7 @@ HOST0=$(host_state)
 ENTRIES0=$(leftover_entries)
 case $MODE in
 rounds) echo "== $(date +%T) ab_riir_box: $ROUNDS round(s) of [$VERSIONS] in $W" ;;
+probe) echo "== $(date +%T) ab_riir_box: traced API probe of [$VERSIONS] in $W" ;;
 handover) echo "== $(date +%T) ab_riir_box: hand-overs [$PAIRS] in $W" ;;
 rehearsal) echo "== $(date +%T) ab_riir_box: release upgrade rehearsal in $W" ;;
 esac
@@ -190,6 +193,14 @@ if [ "$MODE" = rehearsal ]; then
 fi
 echo "== $(date +%T) prepare (${AB_PREPARE_VERSION:-go})"
 wrapped ab-prep prepare || fail "prepare failed"
+if [ "$MODE" = probe ]; then
+	command -v strace >/dev/null || apt-get install -y -q strace >/dev/null || fail "strace missing"
+	for v in $VERSIONS; do
+		echo "== $(date +%T) probe $v"
+		wrapped "ab-probe-$v" probe-api "$v" || { echo "probe $v failed"; FAILED=1; }
+	done
+	exit $FAILED
+fi
 if [ "$MODE" = handover ]; then
 	for pair in $PAIRS; do
 		from=${pair%%:*}; to=${pair#*:}
