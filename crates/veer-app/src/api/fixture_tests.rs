@@ -163,6 +163,14 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     Profile { addr, dir_json, pm, auth, now, logs, server, _db: db, _dir: dir }
 }
 
+impl Drop for Profile {
+    /// The plugins profile's reload leaves the applied catalog snapshot
+    /// under TMPDIR (the daemon removes it at shutdown): remove it too.
+    fn drop(&mut self) {
+        self.pm.cleanup_plugin_catalog_snapshot();
+    }
+}
+
 #[derive(Default, Clone)]
 struct Saved {
     cookie: String,

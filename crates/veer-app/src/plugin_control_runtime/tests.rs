@@ -484,10 +484,24 @@ exports.onAction = function () {
 #[test]
 fn host_isolation_loads_relative_control_modules_in_main_and_worker() {
     let dir = TempDir::new();
-    write_test_plugin(&dir.0, "control_plugin", &control_plugin_manifest(r#"["kv","worker"]"#));
+    // Go's manifest: a lab plugin named isolated_modules.
+    write_test_plugin(
+        &dir.0,
+        "isolated_modules",
+        r#"{
+  "api_version":"v1",
+  "id":"isolated_modules",
+  "name":"Isolated Modules",
+  "version":"1.0.0",
+  "kind":"control",
+  "stability":"lab",
+  "actions":[{"id":"apply","runtime_update":"runtime_apply"}],
+  "control":{"main":"control.js","permissions":["kv","worker"]}
+}"#,
+    );
     write_plugin_control_script(
         &dir.0,
-        "control_plugin",
+        "isolated_modules",
         r#"
 var counter = require('./lib/counter');
 exports.onAction = function () {
@@ -498,17 +512,17 @@ exports.onAction = function () {
 exports.onWork = function () { return {value: counter.next()}; };
 "#,
     );
-    let module_dir = dir.0.join("control_plugin").join("lib");
+    let module_dir = dir.0.join("isolated_modules").join("lib");
     std::fs::create_dir_all(&module_dir).unwrap();
     std::fs::write(module_dir.join("counter.js"), "\nvar value = 0;\nmodule.exports.next = function () { value++; return value; };\n").unwrap();
     let cfg = test_config(&dir.0);
-    let plugin = load_test_plugin_by_id(&cfg, "control_plugin");
+    let plugin = load_test_plugin_by_id(&cfg, "isolated_modules");
     let db = open_test_db();
     let rt = new_test_runtime(&db, &cfg);
     for _ in 0..2 {
         rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
     }
-    assert_contains_all(&kv_data(&db, "control_plugin", "state").unwrap(), &[r#""main":2"#, r#""worker":2"#]);
+    assert_contains_all(&kv_data(&db, "isolated_modules", "state").unwrap(), &[r#""main":2"#, r#""worker":2"#]);
     rt.close_runtime().unwrap();
 }
 

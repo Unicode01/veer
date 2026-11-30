@@ -208,10 +208,25 @@ async fn listener_budget_is_atomic_and_rejects_huge_fallback() {
 #[tokio::test]
 async fn rule_binding_reports_degraded_tcp_udp_listener() {
     let _ports = port_guard().await;
-    let udp = reserve_udp_with_free_tcp();
-    let port = udp.local_addr().unwrap().port() as i64;
-    let rule = Rule { id: 11, in_ip: "127.0.0.1".into(), in_port: port, out_ip: "127.0.0.1".into(), out_port: 9, protocol: "tcp+udp".into(), ..Default::default() };
-    let (binding, degraded) = start_rule_binding_with_degraded_state(0, &rule, Some(Default::default())).await.unwrap();
+    // The TCP port is free when reserved, but another test of this process
+    // can hold it a moment later: a child it forks keeps a copy of the
+    // reserving socket until it execs, or it takes the port as an
+    // ephemeral one (Go runs these tests one at a time). Then both
+    // listeners fail; reserve another port.
+    let mut attempt = 0;
+    let (_udp, port, binding, degraded) = loop {
+        attempt += 1;
+        let udp = reserve_udp_with_free_tcp();
+        let port = udp.local_addr().unwrap().port() as i64;
+        let rule = Rule { id: 11, in_ip: "127.0.0.1".into(), in_port: port, out_ip: "127.0.0.1".into(), out_port: 9, protocol: "tcp+udp".into(), ..Default::default() };
+        match start_rule_binding_with_degraded_state(0, &rule, Some(Default::default())).await {
+            Ok((binding, degraded)) => break (udp, port, binding, degraded),
+            Err(err) if attempt < 20 && format!("{err:#}").contains(&format!("tcp listen 127.0.0.1:{port}: listen tcp4 127.0.0.1:{port}: bind: ")) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("startRuleBindingWithDegradedState() error = {err:#}"),
+        }
+    };
     let text = format!("{:#}", degraded.expect("occupied UDP listener failure"));
     assert!(text.starts_with(&format!("1/2 listeners unavailable: udp listen 127.0.0.1:{port}: listen udp4 127.0.0.1:{port}: bind: ")), "{text}");
     if cfg!(target_os = "linux") {

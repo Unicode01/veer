@@ -586,3 +586,264 @@ fn root_live_admin_sequence_matches_go() {
     assert!(mismatches.is_empty(), "{} of {} steps differ:\n{}", mismatches.len(), lines.len(), mismatches.join("\n"));
     eprintln!("{} live steps match Go", lines.len());
 }
+
+// ---- plugin_integration_linux_test.go: the net admin against the kernel ----
+//
+// Go ran these in the host's network namespace behind
+// FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1; each runs here on a thread in a
+// network namespace of its own (the admin works in the calling thread's).
+
+use crate::model::{PluginControlNetRouteNexthop, PluginControlNetRouteRequest};
+use crate::plugin_integration_test_support as itest;
+use crate::plugin_resource_ownership::plugin_control_route_request_matches_state;
+
+/// Go TestPluginNetPolicyProviderLinuxIntegration: a VLAN on a dummy
+/// parent, a VRF with a stable owned address, the VLAN enslaved to it, a
+/// policy rule with a mark mask and a static neighbour.
+#[test]
+#[ignore = "root: creates links, a rule and a neighbour in a network namespace of its own"]
+fn root_plugin_net_policy_provider_linux_integration() {
+    itest::in_new_netns(|| {
+        let admin = LinuxPluginControlNetAdmin::default();
+        let parent = itest::integration_link_name("fwp");
+        let vlan_name = itest::integration_link_name("fwv");
+        let vrf_name = itest::integration_link_name("fwr");
+        let mut cleanup = itest::LinkCleanup::default();
+        cleanup.add(&vrf_name);
+        cleanup.add(&vlan_name);
+        cleanup.add(&parent);
+
+        itest::add_dummy(&parent, 1500);
+        admin.link_set_up(&parent, true).unwrap();
+        let vlan = admin
+            .link_ensure_vlan(&PluginControlNetVLANRequest {
+                name: vlan_name.clone(),
+                parent: parent.clone(),
+                vlan_id: 120,
+                protocol: "802.1q".into(),
+                mtu: 1500,
+                up: true,
+                ..Default::default()
+            })
+            .unwrap_or_else(|err| panic!("ensure vlan: {err:#}"));
+        assert!(vlan.created && vlan.link.vlan_id == 120 && vlan.link.parent == parent, "vlan result = {vlan:?}");
+        let vrf = admin
+            .link_ensure_vrf(&PluginControlNetVRFRequest { name: vrf_name.clone(), table: 12001, up: true, ..Default::default() })
+            .unwrap_or_else(|err| panic!("ensure vrf: {err:#}"));
+        assert!(vrf.created && vrf.link.vrf_table == 12001, "vrf result = {vrf:?}");
+        assert_plugin_owned_link_mac_stable(&admin, &vrf.link);
+        admin
+            .link_set_master(&PluginControlNetMasterRequest { link: vlan_name.clone(), master: vrf_name.clone(), up: true, ..Default::default() })
+            .unwrap_or_else(|err| panic!("attach vlan to vrf: {err:#}"));
+
+        let priority = 12000 + (std::process::id() % 1000) as i64;
+        let rule =
+            PluginControlNetRuleRequest { family: "ipv4".into(), priority, table: 12001, iif: parent.clone(), mark: 17, mask: 255, has_mask: true, ..Default::default() };
+        admin.rule_replace(&rule).unwrap_or_else(|err| panic!("replace policy rule: {err:#}"));
+        let rules = admin.rule_snapshot(&rule);
+        assert!(rules.as_ref().is_ok_and(|rules| rules.len() == 1), "policy rule snapshot = {rules:?}");
+
+        let neighbor =
+            PluginControlNetNeighRequest { interface: parent.clone(), ip: "192.0.2.1".into(), mac: "02:00:00:00:70:01".into(), state: "permanent".into(), ..Default::default() };
+        admin.neigh_replace(&neighbor).unwrap_or_else(|err| panic!("replace static neighbor: {err:#}"));
+        let neighbors = admin.neigh_snapshot(&neighbor);
+        assert!(
+            neighbors.as_ref().is_ok_and(|neighbors| neighbors.len() == 1 && neighbors[0].request.mac == neighbor.mac),
+            "neighbor snapshot = {neighbors:?}"
+        );
+        let _ = admin.neigh_delete(&neighbor);
+        let _ = admin.rule_delete(&rule);
+    });
+}
+
+fn multipath_hop(dev: &str, gateway: &str, weight: i64, onlink: bool) -> PluginControlNetRouteNexthop {
+    PluginControlNetRouteNexthop { dev: dev.into(), gateway: gateway.into(), weight, onlink }
+}
+
+/// Go TestPluginMultipathRouteLinuxIntegration: a weighted multipath route
+/// with an onlink hop, snapshotted with its interface identities, replaced,
+/// deleted and restored from the snapshot.
+#[test]
+#[ignore = "root: creates links and routes in a network namespace of its own"]
+fn root_plugin_multipath_route_linux_integration() {
+    itest::in_new_netns(|| {
+        let left = itest::integration_link_name("fwml");
+        let right = itest::integration_link_name("fwmr");
+        let mut cleanup = itest::LinkCleanup::default();
+        cleanup.add(&left);
+        cleanup.add(&right);
+        for (name, cidr) in [(&left, "192.0.2.1/24"), (&right, "192.0.3.1/24")] {
+            itest::add_dummy(name, 1500);
+            let link = itest::must_link(name);
+            netlink::link_set_up(&link).unwrap_or_else(|err| panic!("set multipath link {name} up: {err:#}"));
+            let mut addr = netlink::parse_addr(cidr).unwrap_or_else(|err| panic!("configure multipath link {name} address: {err:#}"));
+            netlink::addr_replace(Some(&link), &mut addr).unwrap_or_else(|err| panic!("configure multipath link {name} address: {err:#}"));
+        }
+
+        let admin = LinuxPluginControlNetAdmin::default();
+        let table = 15000 + (std::process::id() % 1000) as i64;
+        let original = PluginControlNetRouteRequest {
+            dst: "198.51.100.0/24".into(),
+            table,
+            metric: 10,
+            nexthops: vec![multipath_hop(&left, "192.0.2.2", 1, false), multipath_hop(&right, "192.0.3.2", 2, true)].into(),
+            ..Default::default()
+        };
+        let mut updated = original.clone();
+        updated.nexthops = vec![multipath_hop(&left, "192.0.2.2", 3, false), multipath_hop(&right, "192.0.3.2", 1, false)].into();
+
+        admin.route_replace(&original).unwrap_or_else(|err| panic!("replace multipath route: {err:#}"));
+        let states = admin.route_snapshot(&original).unwrap_or_else(|err| panic!("multipath snapshot: {err:#}"));
+        assert!(states.len() == 1 && states[0].nexthops.len() == 2, "multipath snapshot = {states:?}");
+        assert!(plugin_control_route_request_matches_state(&original, &states[0]), "multipath state does not match request: request={original:?} state={:?}", states[0]);
+        assert!(
+            states[0].nexthops[0].dev_if_index >= 1 && states[0].nexthops[1].dev_if_index >= 1,
+            "multipath snapshot is missing interface identity: {:?}",
+            states[0].nexthops
+        );
+
+        admin.route_replace(&updated).unwrap_or_else(|err| panic!("update multipath route: {err:#}"));
+        admin.route_delete(&updated).unwrap_or_else(|err| panic!("delete updated multipath route: {err:#}"));
+        admin.route_restore(&states).unwrap_or_else(|err| panic!("restore multipath route: {err:#}"));
+        let restored = admin.route_snapshot(&original);
+        assert!(
+            restored.as_ref().is_ok_and(|restored| restored.len() == 1 && plugin_control_route_request_matches_state(&original, &restored[0])),
+            "restored multipath route = {restored:?}"
+        );
+        let _ = admin.route_delete(&original);
+        let _ = admin.route_delete(&updated);
+    });
+}
+
+/// Go TestPluginControlNetEnsureVethRejectsMismatchedExistingPeersLinuxIntegration:
+/// LinkGet reports a veth's real peer, and ensuring a "pair" of two links
+/// that belong to other pairs fails without touching either pair.
+#[test]
+#[ignore = "root: creates veth pairs in a network namespace of its own"]
+fn root_plugin_control_net_ensure_veth_rejects_mismatched_existing_peers() {
+    itest::in_new_netns(|| {
+        let host = itest::integration_link_name("fva");
+        let peer = itest::integration_link_name("fvb");
+        let host_peer = itest::integration_link_name("fvc");
+        let peer_peer = itest::integration_link_name("fvd");
+        let mut cleanup = itest::LinkCleanup::default();
+        for name in [&peer_peer, &host_peer, &peer, &host] {
+            cleanup.add(name);
+        }
+        itest::create_veth(&host, &host_peer);
+        itest::create_veth(&peer, &peer_peer);
+
+        let admin = LinuxPluginControlNetAdmin::default();
+        let left = admin.link_get(&host).unwrap();
+        let right = admin.link_get(&host_peer).unwrap();
+        assert!(
+            left.peer_if_index == right.if_index && right.peer_if_index == left.if_index && left.peer_name == host_peer && right.peer_name == host,
+            "LinkGet must report actual veth peers: left={left:?} right={right:?}"
+        );
+        let result = admin.link_ensure_veth(&PluginControlNetVethRequest { host: host.clone(), peer: peer.clone(), mtu: 1400, up: true, ..Default::default() });
+        assert!(
+            result.as_ref().is_err_and(|err| format!("{err:#}").contains("are not a pair")),
+            "LinkEnsureVeth({host},{peer}) = {:?}, want not-a-pair rejection",
+            result.map(|r| r.created).map_err(|err| format!("{err:#}"))
+        );
+        itest::assert_veth_pair(&host, &host_peer, 0);
+        itest::assert_veth_pair(&peer, &peer_peer, 0);
+    });
+}
+
+/// Go TestPluginControlNetEnsureMacvlanLinuxIntegration: a bridge-mode
+/// macvlan with a fixed address is created once, reused, and a request
+/// with another address is refused.
+#[test]
+#[ignore = "root: creates a veth pair and a macvlan in a network namespace of its own"]
+fn root_plugin_control_net_ensure_macvlan() {
+    itest::in_new_netns(|| {
+        let parent = itest::integration_link_name("fmp");
+        let peer = itest::integration_link_name("fmq");
+        let child = itest::integration_link_name("fmm");
+        let mut cleanup = itest::LinkCleanup::default();
+        cleanup.add(&peer);
+        cleanup.add(&parent);
+        cleanup.add(&child);
+        itest::create_veth(&parent, &peer);
+
+        let admin = LinuxPluginControlNetAdmin::default();
+        let req = PluginControlNetMacvlanRequest {
+            name: child.clone(),
+            parent: parent.clone(),
+            mode: "bridge".into(),
+            mac: "02:11:22:33:44:55".into(),
+            mtu: 1400,
+            up: true,
+            ..Default::default()
+        };
+        let first = admin.link_ensure_macvlan(&req).unwrap_or_else(|err| panic!("LinkEnsureMacvlan(first) error = {err:#}"));
+        assert!(
+            first.created && first.link.kind == "macvlan" && first.link.parent == parent && first.link.mac == req.mac && first.link.mtu == req.mtu && first.link.up,
+            "LinkEnsureMacvlan(first) = {first:?}, want created bridge macvlan on {parent}"
+        );
+        let second = admin.link_ensure_macvlan(&req).unwrap_or_else(|err| panic!("LinkEnsureMacvlan(second) error = {err:#}"));
+        assert!(!second.created, "LinkEnsureMacvlan(second) Created = true, want reuse");
+        let bad = PluginControlNetMacvlanRequest { mac: "02:11:22:33:44:66".into(), ..req.clone() };
+        let result = admin.link_ensure_macvlan(&bad);
+        assert!(
+            result.as_ref().is_err_and(|err| format!("{err:#}").contains("mac is")),
+            "LinkEnsureMacvlan(mismatched MAC) = {:?}, want mismatch rejection",
+            result.map(|r| r.created).map_err(|err| format!("{err:#}"))
+        );
+    });
+}
+
+/// Go TestPluginControlNetSetGSOLinuxIntegration.
+#[test]
+#[ignore = "root: creates a dummy link in a network namespace of its own"]
+fn root_plugin_control_net_set_gso() {
+    itest::in_new_netns(|| {
+        let name = itest::integration_link_name("fgs");
+        let mut cleanup = itest::LinkCleanup::default();
+        cleanup.add(&name);
+        let admin = LinuxPluginControlNetAdmin::default();
+        admin
+            .link_ensure_dummy(&PluginControlNetDummyRequest { name: name.clone(), mtu: 1492, up: true, ..Default::default() })
+            .unwrap_or_else(|err| panic!("LinkEnsureDummy({name}) error = {err:#}"));
+        let info = admin
+            .link_set_gso(&PluginControlNetGSORequest { interface: name.clone(), max_size: 1492, max_segs: 1, ..Default::default() })
+            .unwrap_or_else(|err| panic!("LinkSetGSO({name}) error = {err:#}"));
+        assert!(info.gso_max_size == 1492 && info.gso_max_segs == 1, "LinkSetGSO({name}) info = {info:?}, want max_size=1492 max_segs=1");
+    });
+}
+
+/// Go TestPluginControlNetAddrReplaceIdempotentLinuxIntegration: replacing
+/// an address the link already has sends no netlink address update.
+#[test]
+#[ignore = "root: creates a dummy link in a network namespace of its own"]
+fn root_plugin_control_net_addr_replace_idempotent() {
+    itest::in_new_netns(|| {
+        let name = itest::integration_link_name("fwai");
+        let mut cleanup = itest::LinkCleanup::default();
+        cleanup.add(&name);
+        itest::add_dummy(&name, 1500);
+        let admin = LinuxPluginControlNetAdmin::default();
+        admin.link_set_up(&name, true).unwrap_or_else(|err| panic!("set address idempotency link up: {err:#}"));
+        let request = PluginControlNetAddrRequest { interface: name.clone(), cidr: "192.0.2.31/24".into(), ..Default::default() };
+        admin.addr_replace(&request).unwrap_or_else(|err| panic!("initial AddrReplace() error = {err:#}"));
+        let link = itest::must_link(&name);
+
+        let (tx, mut updates) = tokio::sync::mpsc::channel(16);
+        let subscription = netlink::subscribe::addr_subscribe_with_options(tx, netlink::subscribe::SubscribeOptions::default())
+            .unwrap_or_else(|err| panic!("subscribe address updates: {err:#}"));
+        admin.addr_replace(&request).unwrap_or_else(|err| panic!("unchanged AddrReplace() error = {err:#}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            match updates.try_recv() {
+                Ok(update) => assert!(
+                    !(update.link_index == link.attrs.index && update.link_address.to_string() == request.cidr),
+                    "unchanged AddrReplace emitted netlink update: {update:?}"
+                ),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        subscription.close();
+    });
+}

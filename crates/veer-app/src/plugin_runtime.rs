@@ -28,6 +28,8 @@ use crate::plugin_resource_limits::plugin_resource_limits_from_config;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod bundled_tests;
 
 pub const DEFAULT_PLUGINS_DIR: &str = "plugins";
 

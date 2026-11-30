@@ -162,6 +162,12 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         None
     }
+    /// `rt.(pluginRuntimeDataApplier)` (plugin_runtime_update.go): a kernel
+    /// runtime that applies plugin resource data and actions. None of the
+    /// daemon's does (none did in Go); tests give one.
+    fn as_plugin_runtime_data_applier(&self) -> Option<&dyn crate::plugin_control_runtime::PluginRuntimeDataApplier> {
+        None
+    }
     /// `rt.(kernelHandoffRetentionRuntime)`.
     fn as_handoff_retention(&self) -> Option<&dyn KernelHandoffRetentionRuntime> {
         None

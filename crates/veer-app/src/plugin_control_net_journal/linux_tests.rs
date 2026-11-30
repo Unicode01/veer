@@ -740,3 +740,235 @@ fn recovery_fault_case(base: &Arc<dyn PluginControlNetAdmin>, table: i64, kind: 
         let _ = netlink::link_del(&existing);
     }
 }
+
+// ---- plugin_integration_linux_test.go: TestPluginNetTransactionCrashRecoveryLinuxIntegration ----
+
+const NET_CRASH_PLUGIN: &str = "crash_recovery_linux";
+const NET_CRASH_HELPER: &str = "plugin_control_net_journal::linux_tests::helper_plugin_net_transaction_crash_recovery_process";
+
+fn crash_hop(dev: &str, gateway: &str, weight: i64) -> crate::model::PluginControlNetRouteNexthop {
+    crate::model::PluginControlNetRouteNexthop { dev: dev.into(), gateway: gateway.into(), weight, ..Default::default() }
+}
+
+fn crash_route(table: i64, nexthops: Vec<crate::model::PluginControlNetRouteNexthop>) -> PluginControlNetRouteRequest {
+    PluginControlNetRouteRequest { dst: "198.51.100.0/24".into(), table, nexthops: GoSlice::from_vec(nexthops), ..Default::default() }
+}
+
+/// Go TestPluginNetTransactionCrashRecoveryLinuxIntegration: a helper
+/// process journals a route, rule and neighbour transaction each, applies
+/// them and is killed (SIGKILL) before it commits. Recovery restores the
+/// originals (the rule with its original protocol) and drops the journals
+/// and the leases. Go ran it in an isolated namespace of its own; here the
+/// test's thread has one, and the helper is forked from that thread.
+#[test]
+#[ignore = "root: links, routes, rules and neighbours in a network namespace of its own, and a helper process"]
+fn root_plugin_net_transaction_crash_recovery_linux_integration() {
+    in_new_netns(net_transaction_crash_recovery);
+}
+
+fn net_transaction_crash_recovery() {
+    let interface_name = integration_link_name("fwcr");
+    let neighbor_interface = integration_link_name("fwcn");
+    for name in [&interface_name, &neighbor_interface] {
+        let mut link = netlink::Link::new(netlink::LinkAttrs { name: name.clone(), mtu: 1500, ..netlink::LinkAttrs::new() }, netlink::LinkKind::Dummy);
+        netlink::link_add(&mut link).unwrap_or_else(|err| panic!("create crash recovery link {name}: {err:#}"));
+    }
+    let admin: Arc<dyn PluginControlNetAdmin> = Arc::new(crate::plugin_control_net_linux::LinuxPluginControlNetAdmin::default());
+    admin.link_set_up(&interface_name, true).unwrap();
+    admin.link_set_up(&neighbor_interface, true).unwrap();
+    admin.addr_replace(&PluginControlNetAddrRequest { interface: interface_name.clone(), cidr: "192.0.2.1/24".into(), ..Default::default() }).unwrap();
+    admin.addr_replace(&PluginControlNetAddrRequest { interface: neighbor_interface.clone(), cidr: "192.0.3.1/24".into(), ..Default::default() }).unwrap();
+
+    let table = 14000 + (std::process::id() % 1000) as i64;
+    let priority = table;
+    let route_old = crash_route(table, vec![crash_hop(&interface_name, "192.0.2.2", 1), crash_hop(&neighbor_interface, "192.0.3.2", 2)]);
+    let route_new = crash_route(table, vec![crash_hop(&interface_name, "192.0.2.3", 3), crash_hop(&neighbor_interface, "192.0.3.3", 1)]);
+    let rule = PluginControlNetRuleRequest { family: "ipv4".into(), priority, table, iif: interface_name.clone(), ..Default::default() };
+    let neighbor_old = PluginControlNetNeighRequest {
+        interface: neighbor_interface.clone(),
+        ip: "192.0.3.9".into(),
+        mac: "02:00:00:00:72:01".into(),
+        state: "permanent".into(),
+        ..Default::default()
+    };
+    let neighbor_new = PluginControlNetNeighRequest { mac: "02:00:00:00:72:02".into(), ..neighbor_old.clone() };
+
+    admin.route_replace(&route_old).unwrap_or_else(|err| panic!("create original route: {err:#}"));
+    let mut netlink_rule = crate::plugin_control_net_linux::plugin_control_net_rule(&rule).unwrap();
+    netlink_rule.protocol = 99;
+    netlink::rule_add(&netlink_rule).unwrap_or_else(|err| panic!("create original policy rule: {err:#}"));
+    admin.neigh_replace(&neighbor_old).unwrap_or_else(|err| panic!("create original neighbor: {err:#}"));
+
+    let test_dir = TempDir::new();
+    let db_path = test_dir.join("crash.db");
+    init_db(&db_path).unwrap().close().unwrap();
+    let ready_path = test_dir.join("ready");
+    let output_path = test_dir.join("helper.log");
+    let output = std::fs::File::create(&output_path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NET_CRASH_HELPER, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("VEER_PLUGIN_NET_CRASH_HELPER", "1")
+        .env("VEER_PLUGIN_NET_CRASH_DB", &db_path)
+        .env("VEER_PLUGIN_NET_CRASH_LINK", &interface_name)
+        .env("VEER_PLUGIN_NET_CRASH_NEIGH_LINK", &neighbor_interface)
+        .env("VEER_PLUGIN_NET_CRASH_TABLE", table.to_string())
+        .env("VEER_PLUGIN_NET_CRASH_PRIORITY", priority.to_string())
+        .env("VEER_PLUGIN_NET_CRASH_READY", &ready_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&ready_path).is_err() {
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("crash helper did not become ready: {}", std::fs::read_to_string(&output_path).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let db = init_db(&db_path).unwrap_or_else(|err| panic!("reopen database after SIGKILL: {err:#}"));
+    let pending = veer_store::get_plugin_net_transactions(&db).unwrap();
+    assert_eq!(pending.len(), 3, "pending transactions after SIGKILL = {pending:?}, want 3");
+    assert_plugin_crash_journal_snapshots(&pending, &route_old, 99, &neighbor_old.mac);
+    assert_plugin_crash_route(admin.as_ref(), &route_new);
+    assert_plugin_crash_rule_protocol(admin.as_ref(), &rule, 0);
+    assert_plugin_crash_neighbor_mac(admin.as_ref(), &neighbor_new, &neighbor_new.mac);
+
+    recover_pending_plugin_net_transactions(Some(&db), Some(&admin)).unwrap_or_else(|err| panic!("recover transactions after SIGKILL: {err:#}"));
+    assert_plugin_crash_route(admin.as_ref(), &route_old);
+    assert_plugin_crash_rule_protocol(admin.as_ref(), &rule, 99);
+    assert_plugin_crash_neighbor_mac(admin.as_ref(), &neighbor_old, &neighbor_old.mac);
+    let left = veer_store::get_plugin_net_transactions(&db).unwrap();
+    assert!(left.is_empty(), "pending plugin network transactions = {left:?}, want none");
+    let owned = veer_store::get_plugin_owned_resources(&db, NET_CRASH_PLUGIN).unwrap();
+    assert!(owned.is_empty(), "owned resources after crash recovery = {owned:?}, want none");
+    let _ = admin.route_delete(&route_old);
+    let _ = admin.rule_delete(&rule);
+    let _ = admin.neigh_delete(&neighbor_old);
+    let _ = db.close();
+}
+
+/// Go `assertPluginCrashJournalSnapshots`.
+fn assert_plugin_crash_journal_snapshots(records: &[PluginNetTransaction], route_request: &PluginControlNetRouteRequest, rule_protocol: u8, neighbor_mac: &str) {
+    let mut seen = BTreeMap::new();
+    for record in records {
+        let state: PluginNetTransactionState = json::from_slice(record.state_json.as_bytes()).unwrap_or_else(|err| panic!("decode {} crash journal: {err:#}", record.kind));
+        assert_eq!(state.entries.len(), 1, "{} crash journal entries = {:?}, want one", record.kind, state.entries);
+        let entry = &state.entries[0];
+        match record.kind.as_str() {
+            PLUGIN_NET_TRANSACTION_KIND_ROUTE => assert!(
+                entry.route_original.len() == 1 && crate::plugin_resource_ownership::plugin_control_route_request_matches_state(route_request, &entry.route_original[0]),
+                "route crash snapshot = {:?}, want {route_request:?}",
+                entry.route_original
+            ),
+            PLUGIN_NET_TRANSACTION_KIND_RULE => assert!(
+                entry.rule_original.len() == 1 && entry.rule_original[0].protocol == rule_protocol,
+                "rule crash snapshot = {:?}, want protocol {rule_protocol}",
+                entry.rule_original
+            ),
+            PLUGIN_NET_TRANSACTION_KIND_NEIGHBOR => assert!(
+                entry.neigh_original.len() == 1 && entry.neigh_original[0].request.mac == neighbor_mac,
+                "neighbor crash snapshot = {:?}, want MAC {neighbor_mac}",
+                entry.neigh_original
+            ),
+            other => panic!("unexpected crash journal kind {other:?}"),
+        }
+        seen.insert(record.kind.clone(), true);
+    }
+    for kind in [PLUGIN_NET_TRANSACTION_KIND_ROUTE, PLUGIN_NET_TRANSACTION_KIND_RULE, PLUGIN_NET_TRANSACTION_KIND_NEIGHBOR] {
+        assert!(seen.contains_key(kind), "missing {kind} crash journal");
+    }
+}
+
+/// Go `assertPluginCrashRoute`.
+fn assert_plugin_crash_route(admin: &dyn PluginControlNetAdmin, request: &PluginControlNetRouteRequest) {
+    let states = admin.route_snapshot(request);
+    assert!(
+        states.as_ref().is_ok_and(|states| states.len() == 1 && crate::plugin_resource_ownership::plugin_control_route_request_matches_state(request, &states[0])),
+        "route state = {states:?}, want {request:?}"
+    );
+}
+
+/// Go `assertPluginCrashRuleProtocol`.
+fn assert_plugin_crash_rule_protocol(admin: &dyn PluginControlNetAdmin, request: &PluginControlNetRuleRequest, want: u8) {
+    let states = admin.rule_snapshot(request);
+    assert!(states.as_ref().is_ok_and(|states| states.len() == 1 && states[0].protocol == want), "policy rule state = {states:?}, want protocol {want}");
+}
+
+/// Go `assertPluginCrashNeighborMAC`.
+fn assert_plugin_crash_neighbor_mac(admin: &dyn PluginControlNetAdmin, request: &PluginControlNetNeighRequest, want: &str) {
+    let states = admin.neigh_snapshot(request);
+    assert!(states.as_ref().is_ok_and(|states| states.len() == 1 && states[0].request.mac == want), "neighbor state = {states:?}, want MAC {want}");
+}
+
+/// The helper process of [`root_plugin_net_transaction_crash_recovery_linux_integration`]
+/// (Go TestPluginNetTransactionCrashRecoveryHelperProcess): does nothing
+/// unless VEER_PLUGIN_NET_CRASH_HELPER=1; then journals and applies the
+/// three transactions, signals ready and waits to be killed.
+#[test]
+#[ignore = "helper process of root_plugin_net_transaction_crash_recovery_linux_integration"]
+fn helper_plugin_net_transaction_crash_recovery_process() {
+    if std::env::var("VEER_PLUGIN_NET_CRASH_HELPER").as_deref() != Ok("1") {
+        return;
+    }
+    let _held = run_plugin_net_transaction_crash_recovery_helper().unwrap_or_else(|err| panic!("{err:#}"));
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Go `runPluginNetTransactionCrashRecoveryHelper`.
+fn run_plugin_net_transaction_crash_recovery_helper() -> Result<Db> {
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let db = init_db(&env("VEER_PLUGIN_NET_CRASH_DB"))?;
+    let admin = crate::plugin_control_net_linux::LinuxPluginControlNetAdmin::default();
+    let interface_name = env("VEER_PLUGIN_NET_CRASH_LINK");
+    let neighbor_interface = env("VEER_PLUGIN_NET_CRASH_NEIGH_LINK");
+    let table: i64 = env("VEER_PLUGIN_NET_CRASH_TABLE").parse()?;
+    let priority: i64 = env("VEER_PLUGIN_NET_CRASH_PRIORITY").parse()?;
+    let lease = |resource_type: &str, resource_key: String| {
+        veer_store::add_plugin_owned_resource(
+            &db,
+            &PluginOwnedResource {
+                plugin_id: NET_CRASH_PLUGIN.into(),
+                resource_type: resource_type.into(),
+                resource_key,
+                metadata_json: r#"{"version":1}"#.into(),
+                ..Default::default()
+            },
+        )
+    };
+
+    let route = crash_route(table, vec![crash_hop(&interface_name, "192.0.2.3", 3), crash_hop(&neighbor_interface, "192.0.3.3", 1)]);
+    let route_item = PluginControlNetRouteBatchItem { original: admin.route_snapshot(&route)?, ..PluginControlNetRouteBatchItem::new(route.clone(), true) };
+    let mut route_transaction = begin_plugin_route_net_transaction(Some(&db), NET_CRASH_PLUGIN, std::slice::from_ref(&route_item))?;
+    mark_plugin_net_transaction_started(Some(&db), &mut route_transaction, 1)?;
+    admin.route_replace(&route)?;
+    lease(PLUGIN_OWNED_RESOURCE_TYPE_ROUTE, plugin_control_net_route_lease_key(&route))?;
+
+    let rule = PluginControlNetRuleRequest { family: "ipv4".into(), priority, table, iif: interface_name.clone(), ..Default::default() };
+    let rule_item = PluginControlNetRuleBatchItem { original: admin.rule_snapshot(&rule)?, ..PluginControlNetRuleBatchItem::new(rule.clone(), true) };
+    let mut rule_transaction = begin_plugin_rule_net_transaction(Some(&db), NET_CRASH_PLUGIN, std::slice::from_ref(&rule_item))?;
+    mark_plugin_net_transaction_started(Some(&db), &mut rule_transaction, 1)?;
+    // Exercise recovery of a genuinely changed rule. RuleReplace keeps an
+    // already matching selector installed, including its original protocol.
+    admin.rule_delete(&rule)?;
+    admin.rule_replace(&rule)?;
+    lease(PLUGIN_OWNED_RESOURCE_TYPE_RULE, plugin_control_net_rule_lease_key(&rule))?;
+
+    let neighbor =
+        PluginControlNetNeighRequest { interface: neighbor_interface.clone(), ip: "192.0.3.9".into(), mac: "02:00:00:00:72:02".into(), state: "permanent".into(), ..Default::default() };
+    let neighbor_item = PluginControlNetNeighBatchItem { original: admin.neigh_snapshot(&neighbor)?, ..PluginControlNetNeighBatchItem::new(neighbor.clone(), true) };
+    let mut neighbor_transaction = begin_plugin_neigh_net_transaction(Some(&db), NET_CRASH_PLUGIN, std::slice::from_ref(&neighbor_item))?;
+    mark_plugin_net_transaction_started(Some(&db), &mut neighbor_transaction, 1)?;
+    admin.neigh_replace(&neighbor)?;
+    lease(PLUGIN_OWNED_RESOURCE_TYPE_NEIGHBOR, plugin_control_net_neigh_lease_key(&neighbor))?;
+
+    std::fs::write(env("VEER_PLUGIN_NET_CRASH_READY"), "ready\n")?;
+    Ok(db)
+}

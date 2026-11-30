@@ -76,7 +76,7 @@ rewritten in Rust.
 |---|---|---|
 | 4a build and release | release.sh / package-release.sh / build-native-plugins.sh on cargo for amd64 and arm64 (static musl daemon embedding the glibc and musl workers, kfuncs feature, VEER_BUILD_NONCE, version stamping from the tag), release.yml, a release-mode size/startup check, the four plugin worker targets; platform-build retargeted (the static binary on each distro image instead of a distro toolchain build, or rustup in the image: decide and say why) | done: 64dcfb7 (agent, coordinator review): release.sh builds veer with `cargo zigbuild --locked --release --target <arch>-unknown-linux-musl -p veer` (static non-PIE ELF embedding the eBPF objects and the gnu and musl workers of its architecture; `--features veer_kfuncs` for VEER_KFUNCS_SUPPORT=1; a random VEER_BUILD_NONCE per binary; `--remap-path-prefix` for Go's -trimpath; `cargo fetch --locked` for `go mod download`; without cargo-zigbuild the host architecture only, linked against the host libc); its two `go test` checks are crates/veer/tests/release_checks.rs (`--ignored`, built for the Linux build host), verify-plugin-manifests.sh builds a host veer with cargo, build-native-plugins.sh and release.sh follow CARGO_TARGET_DIR; nothing in the release flow calls Go (bootstrap's source build still installs Go and treats Rust as optional: follow-up). release.yml: no setup-go, timeout 90 min, the arm64 binary checked with `file` and qemu (first `version` line equal to amd64's). platform-build: bootstrap's source build in each image (its own Rust installer, release.sh amd64), then the static binary it built started there (version, help, plugin preflight finding the worker of the image's libc), the BPF weak-inline header check and the Rust ports of the Go tests the job ran; checked in a Debian 11 chroot on the box with a prebuilt binary (VEER_PLATFORM_BINARY), the source build itself only on GitHub. Box, kfuncs release builds, Go -> Rust: size amd64 42.6 -> 30.2 MB, arm64 39.8 -> 27.9 MB; `veer version` median 12.6 -> 1.3 ms; readyz on an existing install (startup harness, release binaries, identical results) 8.4 -> 8.2 s; idle CPU over 120 s daemon 0.09-0.10 -> 0.19-0.20 % (children 0.03-0.05 -> 0.01-0.02 %), daemon PSS 50-68 -> 21.5-23.4 MB, children PSS 35-44 -> 6.9-7.0 MB. opt-level 3 instead of "s": idle CPU 0.15-0.16 %, +21 % size, +4.5 MB PSS, +50 % build time, so the profile stays; the idle gap is the native plugin VM thread and runtime wakeups, not codegen (phase 5). Local release.sh amd64 arm64: 33 min on 8 cores, about 14 min per daemon (one codegen unit). Left for 4g/4h: both jobs on GitHub, the five source builds, arm64 on the arm64 runner |
 | 4b black-box retarget | the 34 Go-driven tests, PPPoE black box (5 variants), churn soak, VPN cores, service platform against the Rust binary on the box (perf matrix and floods on the PVE test VM, ask first); fix the Rust bugs found; scripts take the binary to test | done (agent; the coordinator reran every group on the box), §5: the riir-go-baseline test binary drove the Go baseline daemon and the Rust release daemon (both kfuncs release builds, same tree, same kernel, alternating per group): core 16, firewall 9, LAN core 2, rule mutation 2, churn soak, PPPoE 5 variants, plugin pipeline stability, service platform. No Rust-only failure, so no Rust fix. Two core tests fail on the box for both daemons alike (subset overrides: 1 of 4 runs passed each; loopback matrix: Go 0 of 6, Rust 2 of 6, its hairpin cells; with its 4 uplink rules alone they pass), a shared behaviour for a follow-up. The churn soak's goroutine sample is a Go internal (Rust answers /debug/pprof with 501): a one-hunk driver patch (blackbox_driver.patch) skips it, fds are still checked. Not run: verify-vpn-cores.sh (needs the user's OK to download Mihomo 1.19.33 and sing-box 1.14.4), the perf matrix and the three firewall perf/flood tests (perf group, a test VM with several cores and 4 GB) |
-| 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | todo |
+| 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | done (agent; the coordinator reran every run on the box), §6: the 15 tests of plugin_integration_linux_test.go (17 Rust tests and 2 helper processes), the IPv6 plan integration test, the host isolation service test, the four applier-fake API cases (and three more plugin_runtime_test.go cases with that fake), the three lan_core bundled-tree cases and the second half of TestBackgroundReconcilePassDefersToAPIMutation ported; owned-link MAC, interface fault recovery, local calls and relative modules were already ported (checked; one manifest aligned). On the box all 33 Go originals and all Rust ports pass (plain and kfuncs, root and the whole unit suite): no Rust bug, no fix. A small seam (`as_plugin_runtime_data_applier` on the kernel and dataplane runtime traits) and test-only cleanups (nothing left under TMPDIR); the box runner masks /run/udev for Go's udev trigger. Scripts: plugin_integration_{build,run}.sh |
 | 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | todo |
 | 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | todo |
 | 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | todo |
@@ -89,6 +89,7 @@ tests (4c), the lan_core bundled-tree cases of plugin_runtime_test.go
 TestBackgroundReconcilePassDefersToAPIMutation without HTTP (4c), tests
 that leave directories under TMPDIR (userspace_hotrestart, procmgr_ipc,
 plugin_control_process), the one-off handoff_file_follows_go failure.
+The 4c items and the TMPDIR leftovers are done (§6).
 
 Leftovers from 4b: TestEgressNATTCSubsetOverridesIntegration and
 TestLoopbackAccessMatrix fail on the box for both daemons (§5), to be
@@ -285,3 +286,157 @@ scripts/verify-service-platform.sh`, then the same with
 (`cargo zigbuild --tests --target x86_64-unknown-linux-musl -p veer-app`,
 debug info stripped), under `flock /root/.veer-fw.lock`. Delete the work
 and binary directories afterwards.
+
+## 6. 4c: the in-process plugin integration tests (2026-11-30)
+
+**Setup.** The Go originals ran from a `go test -c ./internal/app` binary of
+riir-go-baseline, the Rust ports from the veer-app library test binary
+(x86_64 musl, debug, plain and `--features veer_kfuncs`), on the test box
+(Debian 12, 6.12.117 cloud kernel) with the same inputs: the bundled
+wan_core, lan_core and vtolocal plugins with their x86_64 libraries and the
+gnu plugin worker from the 4a release clone, and the echo example's
+library. Every run is one private network and mount namespace
+(`plugin_integration_run.sh`): /run/netns on a tmpfs, sysfs, cgroup2 and a
+bpffs mounted again, loopback up, /run/udev masked (the host's udevd never
+sees the namespace's devices, so Go's `udevadm trigger --settle` in
+assertPluginOwnedLinkMACStable waited forever; without
+/run/udev/control Go skips it, as the Rust port does), and TMPDIR a fresh
+directory whose leftovers are listed. The host's links, default route,
+rules and named namespaces were the same before and after every run.
+
+**Where the ports live.** The net admin cases in
+plugin_control_net_linux/tests.rs, namespaces and TUN/TAP in
+plugin_control_netns_linux/tests.rs, the journal's crash recovery in
+plugin_control_net_journal/linux_tests.rs, the control-runtime and bundled
+plugin cases in plugin_control_runtime/integration_linux_tests.rs, the IPv6
+plan in ipv6_assignment_runtime_linux/tests.rs, the lan_core bundled-tree
+cases of plugin_runtime_test.go in plugin_runtime/bundled_tests.rs, the
+applier-fake cases in api/plugin_tests.rs and plugin_runtime_update/tests.rs
+(the fake in plugin_runtime_update/test_support.rs). Shared helpers:
+plugin_integration_test_support.rs. Root tests are `#[ignore]`d `root_*`.
+The net admin works in the calling thread's namespace, so those tests run
+on a thread with a namespace of its own; the tests that run a control
+runtime (threads, worker processes) re-run the test binary for themselves
+under `unshare --net --mount` (Go's runPluginIntegrationInIsolatedNetNS,
+which Go used for two of them), one at a time; the two crash recovery
+tests start an `#[ignore]`d `helper_*` test of the same binary
+(`current_exe() --exact <name> --ignored`, with Go's environment variables)
+and SIGKILL it.
+
+**Results** (Go: the baseline's test binary; Rust: plain and kfuncs, the
+same results):
+
+| Go test | Rust test | Go | Rust |
+|---|---|---|---|
+| TestPluginNetPolicyProviderLinuxIntegration | plugin_control_net_linux::tests::root_plugin_net_policy_provider_linux_integration | PASS 0.09 | PASS |
+| TestPluginNetPolicyTransactionsLinuxIntegration | plugin_control_runtime::integration_linux_tests::root_plugin_net_policy_transactions_linux_integration | PASS 0.06 | PASS |
+| TestPluginMultipathRouteLinuxIntegration | plugin_control_net_linux::tests::root_plugin_multipath_route_linux_integration | PASS 0.05 | PASS |
+| TestPluginNamespaceTunTapLinuxIntegration | plugin_control_netns_linux::tests::root_plugin_namespace_tuntap_linux_integration | PASS 0.02 | PASS |
+| TestPluginNamespaceTunTapCrashRecoveryLinuxIntegration (+HelperProcess) | plugin_control_netns_linux::tests::root_plugin_namespace_tuntap_crash_recovery_linux_integration (+helper_plugin_namespace_tuntap_crash_recovery_process) | PASS 0.08 | PASS |
+| TestPluginNetTransactionCrashRecoveryLinuxIntegration (+HelperProcess) | plugin_control_net_journal::linux_tests::root_plugin_net_transaction_crash_recovery_linux_integration (+helper_plugin_net_transaction_crash_recovery_process) | PASS 0.13 | PASS |
+| TestPluginWANCoreLinuxIntegration (with shared_ipv4_peer) | plugin_control_runtime::integration_linux_tests::root_plugin_wan_core_linux_integration | PASS 0.52 | PASS |
+| TestPluginVToLocalLinuxIntegration | ...::root_plugin_vtolocal_linux_integration | PASS 0.14 | PASS |
+| TestPluginLANCoreLinuxIntegration | ...::root_plugin_lan_core_linux_integration | PASS 0.19 | PASS |
+| TestPluginActionApplyPersistsAndRepairsLinuxIntegration (3 subtests) | ...::root_plugin_action_apply_persists_and_repairs_{wan_core,vtolocal,lan_core} | PASS 0.44 | PASS |
+| TestPluginLANCoreResolvesWANCoreStatusLinuxIntegration | ...::root_plugin_lan_core_resolves_wan_core_status_linux_integration | PASS 0.17 | PASS |
+| TestPluginControlNetEnsureVethRejectsMismatchedExistingPeersLinuxIntegration | plugin_control_net_linux::tests::root_plugin_control_net_ensure_veth_rejects_mismatched_existing_peers | PASS 0.04 | PASS |
+| TestPluginControlNetEnsureMacvlanLinuxIntegration | ...::root_plugin_control_net_ensure_macvlan | PASS 0.03 | PASS |
+| TestPluginControlNetSetGSOLinuxIntegration | ...::root_plugin_control_net_set_gso | PASS 0.03 | PASS |
+| TestPluginControlNetAddrReplaceIdempotentLinuxIntegration | ...::root_plugin_control_net_addr_replace_idempotent | PASS 0.32 | PASS |
+| TestPluginControlNetOwnedLinkMACLinuxIntegration | plugin_control_net_linux::tests::root_owned_link_mac_is_stable (3c) | PASS 0.12 (with /run/udev visible: hangs in `udevadm trigger --settle`, killed after 749 s) | PASS |
+| TestPluginNetRecoveryInterfaceFaultsLinuxIntegration | plugin_control_net_journal::linux_tests::root_plugin_net_recovery_interface_faults (3c) | PASS 0.76 | PASS |
+| TestPluginIPv6AssignmentPlanLinuxIntegration | ipv6_assignment_runtime_linux::tests::root_plugin_ipv6_assignment_plan_linux_integration | PASS 0.09 | PASS |
+| TestNativePluginLocalCallsMatchHost | plugin_native_engine::tests::linux::native_plugin_local_{crypto,link,l2_udp}_calls_match_host (3c) | PASS 0.38 | PASS |
+| TestNativePluginLocalL2FramesMatchHost | ...::root_native_plugin_local_l2_frames_match_host (3c) | PASS 0.56 | PASS |
+| TestPluginHostIsolationBrokersTypedServiceDiscoveryAndCall | plugin_services::tests::host_isolation_brokers_typed_service_discovery_and_call | PASS 0.02 | PASS |
+| TestPluginHostIsolationLoadsRelativeControlModulesInMainAndWorker | plugin_control_runtime::tests::host_isolation_loads_relative_control_modules_in_main_and_worker (3c, now with Go's manifest) | PASS 0.04 | PASS |
+| TestPluginResourceAPIAllowsPrivilegedLabRuntimeApplyByDefault | api::plugin_tests::plugin_resource_api_allows_privileged_lab_runtime_apply_by_default | PASS 0.15 | PASS |
+| TestPluginActionAPIAllowsPrivilegedLabRuntimeApplyByDefault | api::plugin_tests::plugin_action_api_allows_privileged_lab_runtime_apply_by_default | PASS 0.02 | PASS |
+| TestPluginActionRuntimeApplyReportsError | api::plugin_tests::plugin_action_runtime_apply_reports_error | PASS 0.02 | PASS |
+| TestPluginRuntimeApplyStatusPreservesAppliedRevision | api::plugin_tests::plugin_runtime_apply_status_preserves_applied_revision | PASS 0.04 | PASS |
+| TestApplyPluginActionRuntimeUpdateRuntimeApplyMarksRuntimeError | plugin_runtime_update::tests::apply_plugin_action_runtime_update_runtime_apply_marks_runtime_error | PASS 0.03 | PASS |
+| TestPluginGojaControlResourceSetApplyUsesProcessApplierWhenHandlerMissing | plugin_runtime_update::tests::control_resource_set_apply_uses_process_applier_when_handler_missing | PASS 0.04 | PASS |
+| TestPluginGojaControlPluginResourceSetUsesProcessApplierChain | plugin_runtime_update::tests::control_plugin_resource_set_uses_process_applier_chain | PASS 0.04 | PASS |
+| TestPluginEgressNATPlanAppearsInEffectiveEgressNATItems | plugin_runtime::bundled_tests::plugin_egress_nat_plan_appears_in_effective_egress_nat_items | PASS 0.04 | PASS (also Windows) |
+| TestPluginEgressNATPlanRequiresActivePluginAndNoOverlap | plugin_runtime::bundled_tests::plugin_egress_nat_plan_requires_active_plugin_and_no_overlap | PASS 0.03 | PASS (also Windows) |
+| TestBundledLANCoreApplyNetworkCreatesBridgeAndEgressPlan | plugin_runtime::bundled_tests::bundled_lan_core_apply_network_creates_bridge_and_egress_plan | PASS 0.07 | PASS |
+| TestBackgroundReconcilePassDefersToAPIMutation | plugin_mutation_gate::tests::background_reconcile_pass_defers_to_api_mutation (now with the pass that runs) | PASS 0.05 | PASS |
+
+No Go test failed, no Rust port failed before or after (the first run of
+every port passed), so 4c has no Rust behaviour fix. The suites of the
+final tree: box root tests of the touched modules 28 of 28 (plain and
+kfuncs), box unit suite 1826 (plain) and 1834 (kfuncs) passed, Windows
+`riir_test -p veer-app` green plain and kfuncs (library 1377 passed). Go's
+first run hung in TestPluginControlNetOwnedLinkMACLinuxIntegration
+(`udevadm trigger --settle` on a device of the private namespace, killed
+after 749 s); with /run/udev masked it passes.
+
+The coordinator rebuilt every input from the tree and reran every run on
+the box: Go 33 of 33, Rust root 28 of 28 (plain and kfuncs), the same
+results. One plain unit run failed
+userspace_binding::tests::rule_binding_reports_degraded_tcp_udp_listener
+(3b-8, seen once before): the TCP port it had just found free was taken a
+moment later (`bind: address already in use` on both listeners) by a
+child another test forked, which holds a copy of the reserving socket
+until it execs, or as another test's ephemeral port. Go runs these tests
+one at a time. The test now reserves another port when the TCP listener
+fails; the rebuilt binaries passed the whole unit suite plain (1826) and
+kfuncs (1834).
+
+**Changes besides the tests.**
+- A seam for Go's `pm.kernelRuntime.(pluginRuntimeDataApplier)` and
+  `pm.pluginRuntime.(pluginRuntimeDataApplier)`:
+  `KernelRuleRuntime::as_plugin_runtime_data_applier` and
+  `PluginDataplaneRuntime::as_plugin_runtime_data_applier` (default None;
+  no production runtime is an applier, none was in Go), which
+  `kernel_and_dataplane_appliers` now consults. It unblocked the four API
+  cases 3c-3 left and three more plugin_runtime_test.go cases that used
+  the same fake (TestApplyPluginActionRuntimeUpdateRuntimeApplyMarksRuntimeError,
+  TestPluginGojaControlResourceSetApplyUsesProcessApplierWhenHandlerMissing,
+  TestPluginGojaControlPluginResourceSetUsesProcessApplierChain).
+- Tests no longer leave directories under TMPDIR: procmgr_ipc and
+  userspace_hotrestart use removed directories; the managed process tests'
+  lock guard removes the shared `veer-plugin-processes-<euid>` root when it
+  is empty; the test TempDir also removes the `<dir>.veer-state` its
+  plugins directory gets; the API corpus's plugins profile removes the
+  applied catalog snapshot. Box unit suite and Windows suite: TMPDIR empty
+  afterwards (before: 10 entries on the box, 3 on Windows).
+- TestPluginHostIsolationLoadsRelativeControlModulesInMainAndWorker's port
+  uses Go's manifest (a lab plugin `isolated_modules`).
+
+**Not ported, and what no longer applies.** Every check of the Go tests is
+kept, with these differences of harness: the Rust OwnedLinkMAC port reads
+`addr_assign_type` from a sysfs mounted in a child of the test's namespace
+and does not trigger udev (udev does not see a private namespace); Go's
+subtests of TestPluginActionApplyPersistsAndRepairsLinuxIntegration are
+three Rust tests; WAN core's `shared_ipv4_peer` subtest runs after the main
+part in the same test, as Go's ran. The two plugin_host_test.go tests no
+longer test a separate isolated host: production plugins are native and
+reach the host through its method dispatch, which the test JS engine uses
+too (Go's `isolatedPluginsTestConfig` is already the plain test config);
+both run through the test engine. Nothing else was dropped.
+
+**Rerun.** On the development host:
+
+```sh
+source scripts/riir/env.sh
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir
+PLUGIN_ITEST_ARTIFACTS=<release.sh clone> PLUGIN_ITEST_ECHO=<libnative_echo.so> \
+  bash crates/veer-app/tests/gocompat/plugin_integration_build.sh <out>
+```
+
+Copy `<out>/tree.tgz`, one binary `.gz` at a time (`app.test`,
+`veer-app-plain`, `veer-app-kfuncs`; about 60 and 190 MB unpacked) and
+`plugin_integration_run.sh` to /dev/shm on the test host, unpack, then as
+root:
+
+```sh
+sh plugin_integration_run.sh <tree> go <app.test> <out>          # the Go originals
+sh plugin_integration_run.sh <tree> rust-root <veer-app> <out>   # the Rust root tests of 4c's modules
+sh plugin_integration_run.sh <tree> rust-unit <veer-app> <out>   # the whole Rust unit suite
+```
+
+`PLUGIN_ITEST_FILTER` selects tests (a Go `-test.run` pattern or libtest
+filters, `--nocapture --exact <name>` for one). Go and the Rust root tests
+take under a minute each, the unit suite about 400 s. Delete the binaries,
+tree and output afterwards.

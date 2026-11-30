@@ -140,6 +140,31 @@ fn service_discovery_filters_authorized_endpoints_and_calls_provider() {
     let _ = runtime.close_runtime();
 }
 
+/// Go TestPluginHostIsolationBrokersTypedServiceDiscoveryAndCall
+/// (plugin_host_test.go): the typed service lookup and call between two
+/// plugins goes through the host broker, which is how every plugin reaches
+/// the host (script plugins through the test engine's dispatch, native
+/// ones through the worker).
+#[test]
+fn host_isolation_brokers_typed_service_discovery_and_call() {
+    let dir = TempDir::new();
+    write_provider(&dir.0, "wan_provider", "1.2.0");
+    write_consumer(&dir.0, "wan_provider", true);
+    let cfg = test_cfg(&dir.0);
+    let db = open_test_db();
+    let runtime = new_test_runtime(&db, &cfg);
+    let mut catalog = load_plugin_catalog_with_state(Some(&cfg), Some(&db.db as &dyn veer_store::RuleStore));
+    let snapshot = runtime.reconcile_catalog(&catalog);
+    apply_plugin_runtime_snapshot(&mut catalog, &snapshot);
+    let consumer = plugin_by_id(&catalog, "service_consumer");
+    let result = runtime.query_action(&consumer, &action_by_id(&consumer, "run"), b"{}").unwrap_or_else(|err| panic!("isolated typed service call: {err:#}"));
+    let raw = String::from_utf8(json::marshal(&result).unwrap()).unwrap();
+    for want in [r#""plugin_id":"wan_provider""#, r#""service":"wan.adapter""#, r#""value":"alpha""#] {
+        assert!(raw.contains(want), "isolated typed service result = {raw}, missing {want}");
+    }
+    let _ = runtime.close_runtime();
+}
+
 /// Go TestPluginServiceResolutionRejectsAmbiguousAndDisabledProviders.
 #[test]
 fn service_resolution_rejects_ambiguous_and_disabled_providers() {

@@ -1,7 +1,6 @@
 //! Ports of the runtime update cases of plugin_control_test.go and
-//! plugin_runtime_test.go that need no kernel runtime or reconcile pass
-//! (those with a kernel applier or `pm.reconcilePluginsForRuntime` wait for
-//! 3c-9/3c-10).
+//! plugin_runtime_test.go that need no kernel runtime or reconcile pass,
+//! and (4c, at the end) those with Go's kernel runtime data applier fake.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -178,4 +177,181 @@ fn reconcile_errors_come_from_status_rows_and_snapshots() {
     assert_eq!(runtime_status(&db.db, "p", "action", "x").status, "applied");
     assert_eq!(plugin_resource_mutation_status(&PluginResource { runtime_update: "runtime_apply".into(), ..Default::default() }), "pending");
     assert_eq!(plugin_resource_mutation_status(&PluginResource::default()), "stored");
+}
+
+// ---- the cases with Go's kernel runtime data applier fake (4c) ----
+
+use crate::plugin_runtime_update::test_support::PluginRuntimeApplyTestRuntime;
+
+/// Go TestApplyPluginActionRuntimeUpdateRuntimeApplyMarksRuntimeError: a
+/// runtime_apply action whose applier fails returns the error and marks
+/// the action's status as an error without counting it applied.
+#[test]
+fn apply_plugin_action_runtime_update_runtime_apply_marks_runtime_error() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "apply_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "apply_plugin",
+  "name": "Apply Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply",
+    "max_payload_bytes": 1024
+  }]
+}"#,
+    );
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::with_action_err("action apply failed"));
+    let pm = ProcessManager { kernel_runtime: Some(applier.clone()), ..ProcessManager::bare() };
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let plugin = load_test_plugin_by_id(&cfg, "apply_plugin");
+    let action = crate::plugin_control_runtime::test_support::plugin_action_by_id_for_test(&plugin, "apply");
+    let err = apply_plugin_action_runtime_update(&db.db, Some(&pm), &plugin, &action, br#"{"source":"direct"}"#).expect_err("the applier fails");
+    assert!(format!("{err:#}").contains("action apply failed"), "applyPluginActionRuntimeUpdate() error = {err:#}, want action apply failed");
+    let calls = applier.action_calls();
+    assert!(calls.len() == 1 && String::from_utf8_lossy(&calls[0].payload).contains("direct"), "action apply calls = {calls:?}, want one direct payload call");
+    let status = veer_store::plugin_runtime_status_or_nil(&db.db, "apply_plugin", "action", "apply").unwrap_or_else(|err| panic!("PluginRuntimeStatusOrNil(apply action) error = {err:#}"));
+    assert!(
+        status.as_ref().is_some_and(|status| status.status == "error" && status.applied_revision != status.revision && status.last_error.contains("action apply failed")),
+        "action runtime status after direct failed apply = {status:?}, want error without applied overwrite"
+    );
+}
+
+/// A manager with the fake as its kernel runtime and a control runtime
+/// (Go `pm := &ProcessManager{db, cfg, kernelRuntime: applier};
+/// pm.pluginControlRuntime = newPluginControlRuntime(db, cfg, pm)`).
+fn applier_manager(db: &veer_store::Db, cfg: &Arc<Config>, applier: &Arc<PluginRuntimeApplyTestRuntime>) -> Arc<ProcessManager> {
+    let pm = Arc::new(ProcessManager { db: Some(db.clone()), cfg: Some(Arc::clone(cfg)), kernel_runtime: Some(applier.clone()), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(db, cfg, Arc::downgrade(&pm)));
+    pm
+}
+
+/// Go TestPluginGojaControlResourceSetApplyUsesProcessApplierWhenHandlerMissing:
+/// a plugin without a resource handler that sets its own runtime_apply
+/// resource with apply has the process's applier chain apply it (here the
+/// kernel runtime's), and the resource's status is applied.
+#[test]
+fn control_resource_set_apply_uses_process_applier_when_handler_missing() {
+    use crate::plugin_control_runtime::test_support::write_plugin_control_script;
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "control_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "control_plugin",
+  "name": "Control Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "resources": [{
+    "id": "settings",
+    "methods": ["list", "create", "update", "get"],
+    "runtime_update": "runtime_apply",
+    "max_records": 4,
+    "max_record_bytes": 2048
+  }],
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply"
+  }],
+  "control": {
+    "main": "control.js",
+    "permissions": ["resource"]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "control_plugin", "\nexports.onAction = function () {\n  resources.set('settings', 'alpha', {name: 'alpha'}, true, true);\n};\n");
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let plugin = load_test_plugin_by_id(&cfg, "control_plugin");
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::default());
+    let pm = applier_manager(&db.db, &cfg, &applier);
+    let rt = pm.plugin_control_runtime().cloned().expect("control runtime");
+    rt.apply_plugin_action(&plugin, &plugin.actions[0], b"{}").unwrap_or_else(|err| panic!("ApplyPluginAction() error = {err:#}"));
+    let calls = applier.resource_calls();
+    assert_eq!(calls.len(), 1, "resource applier calls = {calls:?}, want one resource apply");
+    let call = &calls[0];
+    assert!(
+        call.plugin_id == "control_plugin" && call.resource_id == "settings" && call.records.len() == 1 && call.records[0].key == "alpha",
+        "resource applier call = {call:?}, want control_plugin/settings alpha"
+    );
+    let status = veer_store::plugin_runtime_status_or_nil(&db.db, "control_plugin", "resource", "settings").unwrap_or_else(|err| panic!("PluginRuntimeStatusOrNil(settings) error = {err:#}"));
+    assert!(status.as_ref().is_some_and(|status| status.status == "applied" && status.applied_revision == 1), "settings runtime status = {status:?}, want applied revision 1");
+    let _ = rt.close();
+}
+
+/// Go TestPluginGojaControlPluginResourceSetUsesProcessApplierChain: a
+/// plugin setting another plugin's runtime_apply resource (with access)
+/// has the process's applier chain apply it for the target plugin.
+#[test]
+fn control_plugin_resource_set_uses_process_applier_chain() {
+    use crate::plugin_control_runtime::test_support::write_plugin_control_script;
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "source_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "source_plugin",
+  "name": "Source Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply"
+  }],
+  "control": {
+    "main": "control.js",
+    "permissions": ["plugin.resource"],
+    "resource_access": [{
+      "plugin": "target_plugin",
+      "resource": "settings",
+      "methods": ["create", "update"]
+    }]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "source_plugin",
+        "\nexports.onAction = function () {\n  plugins.resources.set('target_plugin', 'settings', 'alpha', {name: 'alpha'}, true, true);\n};\n",
+    );
+    write_test_plugin(
+        &dir.0,
+        "target_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "target_plugin",
+  "name": "Target Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "resources": [{
+    "id": "settings",
+    "methods": ["list", "create", "update", "get"],
+    "runtime_update": "runtime_apply"
+  }]
+}"#,
+    );
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let plugin = load_test_plugin_by_id(&cfg, "source_plugin");
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::default());
+    let pm = applier_manager(&db.db, &cfg, &applier);
+    let rt = pm.plugin_control_runtime().cloned().expect("control runtime");
+    rt.apply_plugin_action(&plugin, &plugin.actions[0], b"{}").unwrap_or_else(|err| panic!("ApplyPluginAction() error = {err:#}"));
+    let calls = applier.resource_calls();
+    assert_eq!(calls.len(), 1, "resource applier calls = {calls:?}, want one target resource apply");
+    let call = &calls[0];
+    assert!(
+        call.plugin_id == "target_plugin" && call.resource_id == "settings" && call.records.len() == 1 && call.records[0].key == "alpha",
+        "resource applier call = {call:?}, want target_plugin/settings alpha"
+    );
+    let status = veer_store::plugin_runtime_status_or_nil(&db.db, "target_plugin", "resource", "settings").unwrap_or_else(|err| panic!("PluginRuntimeStatusOrNil(target settings) error = {err:#}"));
+    assert!(status.as_ref().is_some_and(|status| status.status == "applied" && status.applied_revision == 1), "target settings runtime status = {status:?}, want applied revision 1");
+    let _ = rt.close();
 }

@@ -652,6 +652,11 @@ pub(crate) mod test_support {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+            // A plugins directory's package and binary state lives next to
+            // it (`<dir>.veer-state`), outside the directory: it goes too.
+            let mut state = self.0.clone().into_os_string();
+            state.push(crate::plugin_package_types::PLUGIN_PACKAGE_STATE_SUFFIX);
+            let _ = std::fs::remove_dir_all(state);
         }
     }
 

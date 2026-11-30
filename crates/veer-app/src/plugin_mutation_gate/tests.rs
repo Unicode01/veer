@@ -1,7 +1,5 @@
 //! Port of plugin_mutation_gate_test.go. TestPluginActionWaitsForBackgroundReconcilePass
-//! (through the HTTP API) is in api/plugin_tests.rs; the second half of
-//! TestBackgroundReconcilePassDefersToAPIMutation runs a real reconcile
-//! pass (`reconcile_plugins_for_runtime_with_error`, 3c-10);
+//! (through the HTTP API) is in api/plugin_tests.rs;
 //! TestPluginPackageMigrationWaitsForReconcilePass came with 3c-12.
 
 use std::sync::mpsc;
@@ -10,8 +8,7 @@ use std::time::Duration;
 
 use super::*;
 
-/// Go TestBackgroundReconcilePassDefersToAPIMutation (the gate; a pass that
-/// runs is 3c-10's).
+/// Go TestBackgroundReconcilePassDefersToAPIMutation.
 #[test]
 fn background_reconcile_pass_defers_to_api_mutation() {
     let pm = Arc::new(ProcessManager::bare());
@@ -19,6 +16,8 @@ fn background_reconcile_pass_defers_to_api_mutation() {
     let (ran, err) = pm.reconcile_plugins_in_background();
     assert!(!ran && err.is_ok(), "pass during an API mutation ran={ran}");
     release.release();
+    let (ran, err) = pm.reconcile_plugins_in_background();
+    assert!(ran && err.is_ok(), "pass after the mutation ran={ran} err={:?}", err.err().map(|err| format!("{err:#}")));
 
     // And an API mutation waits for a pass that is running.
     assert!(pm.plugin_mutation_gate.try_enter_pass(), "idle gate refused a pass");

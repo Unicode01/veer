@@ -21,6 +21,8 @@ pub use crate::plugin_control_runtime::PluginRuntimeDataApplier;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 /// Go `errPluginRuntimeTargetNotLoaded`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -397,11 +399,47 @@ pub mod pending {
     }
 
     /// Go's `pm.kernelRuntime.(pluginRuntimeDataApplier)` and
-    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)`: none of the kernel and
-    /// plugin dataplane runtimes applies resource data (none implements the
-    /// interface in Go either).
-    pub fn kernel_and_dataplane_appliers(_pm: &ProcessManager) -> Vec<Arc<dyn PluginRuntimeDataApplier>> {
-        Vec::new()
+    /// `pm.pluginRuntime.(pluginRuntimeDataApplier)`, in that order: the
+    /// runtimes that say they apply plugin data. None of the daemon's
+    /// kernel and plugin dataplane runtimes does (none implements the
+    /// interface in Go either); the tests' fakes do.
+    pub fn kernel_and_dataplane_appliers(pm: &ProcessManager) -> Vec<Arc<dyn PluginRuntimeDataApplier>> {
+        struct Kernel(Arc<dyn crate::kernel_runtime::KernelRuleRuntime>);
+        impl Kernel {
+            fn applier(&self) -> &dyn PluginRuntimeDataApplier {
+                self.0.as_plugin_runtime_data_applier().expect("checked when the applier was made")
+            }
+        }
+        impl PluginRuntimeDataApplier for Kernel {
+            fn apply_plugin_resource_data(&self, plugin: &LoadedPlugin, resource: &PluginResource, records: &[PluginResourceRecord]) -> Result<()> {
+                self.applier().apply_plugin_resource_data(plugin, resource, records)
+            }
+            fn apply_plugin_action(&self, plugin: &LoadedPlugin, action: &PluginAction, payload: &[u8]) -> Result<()> {
+                self.applier().apply_plugin_action(plugin, action, payload)
+            }
+        }
+        struct Dataplane(Arc<dyn crate::plugin_dataplane::PluginDataplaneRuntime>);
+        impl Dataplane {
+            fn applier(&self) -> &dyn PluginRuntimeDataApplier {
+                self.0.as_plugin_runtime_data_applier().expect("checked when the applier was made")
+            }
+        }
+        impl PluginRuntimeDataApplier for Dataplane {
+            fn apply_plugin_resource_data(&self, plugin: &LoadedPlugin, resource: &PluginResource, records: &[PluginResourceRecord]) -> Result<()> {
+                self.applier().apply_plugin_resource_data(plugin, resource, records)
+            }
+            fn apply_plugin_action(&self, plugin: &LoadedPlugin, action: &PluginAction, payload: &[u8]) -> Result<()> {
+                self.applier().apply_plugin_action(plugin, action, payload)
+            }
+        }
+        let mut out: Vec<Arc<dyn PluginRuntimeDataApplier>> = Vec::new();
+        if let Some(kernel) = pm.kernel_runtime.as_ref().filter(|rt| rt.as_plugin_runtime_data_applier().is_some()) {
+            out.push(Arc::new(Kernel(kernel.clone())));
+        }
+        if let Some(dataplane) = pm.plugin_runtime.get().filter(|rt| rt.as_plugin_runtime_data_applier().is_some()) {
+            out.push(Arc::new(Dataplane(dataplane.clone())));
+        }
+        out
     }
 
     // procmgr.go's `redistributeWorkers` is in procmgr_redistribute.rs.

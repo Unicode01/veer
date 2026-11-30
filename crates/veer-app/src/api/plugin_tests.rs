@@ -11,15 +11,15 @@
 //! plugin_action_schema_test.go and plugin_mutation_gate_test.go
 //! (TestPluginActionWaitsForBackgroundReconcilePass).
 //!
-//! Not ported here: the cases whose fake is a kernel runtime that applies
-//! plugin data (Go `pluginRuntimeApplyTestRuntime`:
+//! The cases whose fake is a kernel runtime that applies plugin data (Go
+//! `pluginRuntimeApplyTestRuntime`:
 //! TestPluginResourceAPIAllowsPrivilegedLabRuntimeApplyByDefault,
 //! TestPluginActionAPIAllowsPrivilegedLabRuntimeApplyByDefault,
 //! TestPluginActionRuntimeApplyReportsError,
-//! TestPluginRuntimeApplyStatusPreservesAppliedRevision): 3c-3's
-//! `kernel_and_dataplane_appliers` has no seam for one (no production
-//! runtime is an applier); the same handler paths run here with the control
-//! runtime as the applier.
+//! TestPluginRuntimeApplyStatusPreservesAppliedRevision) are at the end
+//! (4c): the fake says so through
+//! `KernelRuleRuntime::as_plugin_runtime_data_applier`, as Go's did by
+//! implementing the interface.
 
 use std::sync::Arc;
 
@@ -1542,4 +1542,238 @@ exports.onReconcile = function () {
     let state = veer_store::plugin_resource_schema_state_or_nil(&db.db, "gate_a_writer", "items").unwrap();
     assert!(state.as_ref().is_some_and(|state| state.status == "active"), "schema state after both = {state:?}");
     let _ = control.close_runtime();
+}
+
+// ---- the cases with Go's kernel runtime data applier fake ----
+
+use crate::plugin_runtime_update::test_support::PluginRuntimeApplyTestRuntime;
+
+/// Go `writePrivilegedLabRuntimePluginForAPITest`.
+fn write_privileged_lab_runtime_plugin_for_api_test(dir: &TempDir) {
+    write_test_plugin(
+        &dir.0,
+        "priv_lab",
+        r#"{
+  "api_version": "v1",
+  "id": "priv_lab",
+  "name": "Privileged Lab",
+  "version": "0.1.0",
+  "kind": "control",
+  "stability": "lab",
+  "resources": [{
+    "id": "bindings",
+    "methods": ["list", "get", "create", "update", "delete"],
+    "runtime_update": "runtime_apply",
+    "max_records": 8
+  }],
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply"
+  }],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.l2"],
+    "net_access": [{
+      "interfaces": ["eth*"],
+      "operations": ["l2"]
+    }]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "priv_lab", "exports.onAction = function () {};");
+}
+
+/// A manager with the fake as its kernel runtime and nothing else (Go
+/// `&ProcessManager{cfg: cfg, kernelRuntime: applyRuntime}`).
+fn applier_pm(cfg: &Config, applier: &Arc<PluginRuntimeApplyTestRuntime>) -> Arc<ProcessManager> {
+    Arc::new(ProcessManager { cfg: Some(Arc::new(cfg.clone())), kernel_runtime: Some(applier.clone()), ..ProcessManager::bare() })
+}
+
+/// Go TestPluginResourceAPIAllowsPrivilegedLabRuntimeApplyByDefault
+/// (api_plugin_control_gate_test.go).
+#[test]
+fn plugin_resource_api_allows_privileged_lab_runtime_apply_by_default() {
+    let dir = TempDir::new();
+    write_privileged_lab_runtime_plugin_for_api_test(&dir);
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::default());
+    let cfg = plugin_cfg(&dir);
+    let handler = handler(cfg.clone(), Some(&db.db), Some(applier_pm(&cfg, &applier)));
+    let rec = serve(&handler, bearer_request("POST", "/api/plugins/priv_lab/resources/bindings", r#"{"key":"alpha","data":{"name":"alpha"}}"#));
+    assert_eq!(rec.code(), 201, "POST privileged lab resource: {}", rec.body_string());
+    let calls = applier.resource_calls();
+    assert_eq!(calls.len(), 1, "resource apply calls");
+    assert!(calls[0].records.iter().any(|record| record.key == "alpha"), "resource apply records = {:?}, want alpha record", calls[0].records);
+}
+
+/// Go TestPluginActionAPIAllowsPrivilegedLabRuntimeApplyByDefault
+/// (api_plugin_control_gate_test.go).
+#[test]
+fn plugin_action_api_allows_privileged_lab_runtime_apply_by_default() {
+    let dir = TempDir::new();
+    write_privileged_lab_runtime_plugin_for_api_test(&dir);
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::default());
+    let cfg = plugin_cfg(&dir);
+    let handler = handler(cfg.clone(), Some(&db.db), Some(applier_pm(&cfg, &applier)));
+    let rec = serve(&handler, bearer_request("POST", "/api/plugins/priv_lab/actions/apply", r#"{"payload":{"source":"test"}}"#));
+    assert_eq!(rec.code(), 200, "POST privileged lab action: {}", rec.body_string());
+    let calls = applier.action_calls();
+    assert!(calls.len() == 1 && String::from_utf8_lossy(&calls[0].payload).contains("test"), "action apply calls = {calls:?}, want one allowed payload");
+}
+
+/// A manager with a database, the fake as its kernel runtime and a control
+/// runtime (Go's `pm.pluginControlRuntime = newPluginControlRuntime(db, cfg, pm)`).
+fn applier_pm_with_control(db: &Db, cfg: &Arc<Config>, applier: &Arc<PluginRuntimeApplyTestRuntime>) -> Arc<ProcessManager> {
+    let pm = Arc::new(ProcessManager { db: Some(db.clone()), cfg: Some(Arc::clone(cfg)), kernel_runtime: Some(applier.clone()), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(db, cfg, Arc::downgrade(&pm)));
+    pm
+}
+
+/// Go TestPluginActionRuntimeApplyReportsError (plugin_runtime_test.go): a
+/// runtime_apply action whose applier fails answers 500 with the error,
+/// the runtime error and the error status, which the store keeps.
+#[test]
+fn plugin_action_runtime_apply_reports_error() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "apply_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "apply_plugin",
+  "name": "Apply Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply",
+    "max_payload_bytes": 1024
+  }]
+}"#,
+    );
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::with_action_err("action apply failed"));
+    let cfg = Arc::new(plugin_cfg(&dir));
+    let pm = applier_pm_with_control(&db.db, &cfg, &applier);
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
+    let rec = serve(&handler, bearer_request("POST", "/api/plugins/apply_plugin/actions/apply", r#"{"payload":{"source":"test"}}"#));
+    assert_eq!(rec.code(), 500, "POST runtime_apply action: {}", rec.body_string());
+    let failed: PluginActionResponse = decode(&rec);
+    assert!(
+        !failed.error.is_empty() && !failed.runtime_error.is_empty() && failed.runtime_error.contains("action apply failed"),
+        "failed action response = {}, want error/runtime_error",
+        rec.body_string()
+    );
+    assert!(
+        failed.runtime_status.as_ref().is_some_and(|status| status.status == "error" && status.last_error.contains("action apply failed")),
+        "failed action runtime status = {:?}, want error status",
+        failed.runtime_status
+    );
+    let calls = applier.action_calls();
+    assert!(calls.len() == 1 && String::from_utf8_lossy(&calls[0].payload).contains("test"), "action apply calls = {calls:?}, want one payload call");
+    let status = veer_store::plugin_runtime_status_or_nil(&db.db, "apply_plugin", "action", "apply").unwrap();
+    assert!(
+        status.as_ref().is_some_and(|status| status.status == "error" && status.revision == 1 && status.last_error.contains("action apply failed")),
+        "action runtime status = {status:?}, want error revision 1"
+    );
+    let _ = pm.plugin_control_runtime().map(|rt| rt.close());
+}
+
+/// Go TestPluginRuntimeApplyStatusPreservesAppliedRevision
+/// (plugin_runtime_test.go): the resource's runtime status keeps the last
+/// applied revision through a failed apply, an unchanged write applies
+/// nothing, and a write after the status row was lost applies again and
+/// starts the status over.
+#[test]
+fn plugin_runtime_apply_status_preserves_applied_revision() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "apply_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "apply_plugin",
+  "name": "Apply Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "resources": [{
+    "id": "bindings",
+    "methods": ["list", "create", "update"],
+    "runtime_update": "runtime_apply",
+    "max_records": 4,
+    "max_record_bytes": 2048
+  }],
+  "actions": [{
+    "id": "apply",
+    "runtime_update": "runtime_apply"
+  }]
+}"#,
+    );
+    let db = open_test_db();
+    let applier = Arc::new(PluginRuntimeApplyTestRuntime::default());
+    let cfg = Arc::new(plugin_cfg(&dir));
+    let pm = applier_pm_with_control(&db.db, &cfg, &applier);
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
+    const BINDINGS: &str = "/api/plugins/apply_plugin/resources/bindings";
+    let status_of = |listed: &PluginRecordsResponse| listed.runtime_status.as_deref().map(|s| (s.status.clone(), s.revision, s.applied_revision, s.last_error.clone()));
+
+    let rec = serve(&handler, bearer_request("POST", BINDINGS, r#"{"key":"alpha","data":{"name":"alpha"}}"#));
+    assert_eq!(rec.code(), 201, "POST runtime_apply resource: {}", rec.body_string());
+    let calls = applier.resource_calls();
+    assert_eq!(calls.len(), 1, "resource apply calls");
+    assert!(
+        calls[0].records.len() == 1 && calls[0].records[0].key == "alpha" && String::from_utf8_lossy(calls[0].records[0].data.as_bytes()).contains("alpha"),
+        "resource apply records = {:?}, want alpha payload",
+        calls[0].records
+    );
+    let listed = get_plugin_records(&handler, BINDINGS);
+    assert!(matches!(status_of(&listed), Some((ref s, 1, 1, _)) if s == "applied"), "runtime status after successful apply = {:?}, want applied revision 1", listed.runtime_status);
+
+    applier.set_resource_err(Some("runtime map update failed"));
+    let rec = serve(&handler, bearer_request("PUT", &format!("{BINDINGS}/alpha"), r#"{"data":{"name":"alpha2","z":2,"a":1}}"#));
+    assert_eq!(rec.code(), 500, "PUT runtime_apply resource: {}", rec.body_string());
+    let failed: PluginRecordResponse = decode(&rec);
+    assert!(failed.runtime_error.contains("runtime map update failed"), "failed runtime apply response = {}, want runtime_error", rec.body_string());
+    assert!(failed.runtime_status.as_ref().is_some_and(|status| status.status == "error"), "failed runtime apply status = {:?}, want error", failed.runtime_status);
+    let listed = get_plugin_records(&handler, BINDINGS);
+    assert!(
+        matches!(status_of(&listed), Some((ref s, 2, 1, _)) if s == "error"),
+        "runtime status after failed apply = {:?}, want error revision 2 with applied revision 1",
+        listed.runtime_status
+    );
+    let last_error = listed.runtime_status.as_ref().map(|status| status.last_error.clone()).unwrap_or_default();
+    assert!(last_error.contains("runtime map update failed"), "runtime status last_error = {last_error:?}, want apply failure");
+
+    applier.set_resource_err(None);
+    let rec = serve(&handler, bearer_request("PUT", &format!("{BINDINGS}/alpha"), r#"{"data":{"name":"alpha2","z":2,"a":1}}"#));
+    assert_eq!(rec.code(), 200, "PUT retry same runtime_apply resource: {}", rec.body_string());
+    assert_eq!(applier.resource_calls().len(), 3, "resource apply calls after retry");
+    let listed = get_plugin_records(&handler, BINDINGS);
+    assert!(matches!(status_of(&listed), Some((ref s, 3, 3, _)) if s == "applied"), "runtime status after retry = {:?}, want applied revision 3", listed.runtime_status);
+    assert!(listed.records.len() == 1 && listed.records[0].revision == 3, "records after retry = {:?}, want alpha revision 3", listed.records);
+
+    let rec = serve(&handler, bearer_request("PUT", &format!("{BINDINGS}/alpha"), r#"{"data":{"z":2,"a":1,"name":"alpha2"}}"#));
+    assert_eq!(rec.code(), 200, "PUT unchanged runtime_apply resource: {}", rec.body_string());
+    assert_eq!(applier.resource_calls().len(), 3, "resource apply calls after unchanged PUT, want still 3");
+    let listed = get_plugin_records(&handler, BINDINGS);
+    assert!(
+        matches!(status_of(&listed), Some((ref s, 3, 3, _)) if s == "applied"),
+        "runtime status after unchanged PUT = {:?}, want unchanged applied revision 3",
+        listed.runtime_status
+    );
+    assert!(listed.records.len() == 1 && listed.records[0].revision == 3, "records after unchanged PUT = {:?}, want alpha revision 3", listed.records);
+
+    veer_store::delete_plugin_runtime_status(&db.db, "apply_plugin", "resource", "bindings").unwrap_or_else(|err| panic!("DeletePluginRuntimeStatus(apply_plugin bindings) error = {err:#}"));
+    let rec = serve(&handler, bearer_request("PUT", &format!("{BINDINGS}/alpha"), r#"{"data":{"a":1,"name":"alpha2","z":2}}"#));
+    assert_eq!(rec.code(), 200, "PUT unchanged resource with missing runtime status: {}", rec.body_string());
+    assert_eq!(applier.resource_calls().len(), 4, "resource apply calls after missing status PUT");
+    let listed = get_plugin_records(&handler, BINDINGS);
+    assert!(
+        matches!(status_of(&listed), Some((ref s, 1, 1, _)) if s == "applied"),
+        "runtime status after missing status PUT = {:?}, want recreated applied status revision 1",
+        listed.runtime_status
+    );
+    assert!(listed.records.len() == 1 && listed.records[0].revision == 4, "records after missing status PUT = {:?}, want alpha revision 4", listed.records);
+    let _ = pm.plugin_control_runtime().map(|rt| rt.close());
 }

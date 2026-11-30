@@ -218,3 +218,149 @@ fn new_ipv6_assignment_runtime_is_managed() {
     let rt = new_ipv6_assignment_runtime().expect("a runtime");
     assert!(rt.as_stale_route_sweeper().is_some() && rt.as_dormant_target_reporter().is_some());
 }
+
+// ---- plugin_ipv6_assignment_plan_integration_linux_test.go ----
+
+const IFA_F_NODAD: i32 = 0x02;
+const IFA_F_NOPREFIXROUTE: i32 = 0x200;
+const RTN_UNICAST: i32 = 1;
+const RTN_UNREACHABLE: i32 = 7;
+
+fn plan_link_up(name: &str) -> Link {
+    let link = netlink::link_by_name(name).unwrap_or_else(|err| panic!("resolve link {name}: {err:#}"));
+    netlink::link_set_up(&link).unwrap_or_else(|err| panic!("set link {name} up: {err:#}"));
+    netlink::link_by_name(name).unwrap_or_else(|err| panic!("resolve created link {name}: {err:#}"))
+}
+
+fn plan_add_link(name: &str, kind: netlink::LinkKind) -> Link {
+    netlink::link_add(&mut Link::new(netlink::LinkAttrs { name: name.into(), ..netlink::LinkAttrs::new() }, kind)).unwrap_or_else(|err| panic!("add {name}: {err:#}"));
+    plan_link_up(name)
+}
+
+/// Go `assertPluginIPv6PlanIntegrationAddress`.
+fn assert_plan_address(link: &Link, address: &str, prefix_len: u8, no_prefix_route: bool) {
+    let addrs = netlink::addr_list(Some(link), netlink::FAMILY_V6).unwrap_or_else(|err| panic!("list IPv6 addresses on {}: {err:#}", link.attrs.name));
+    let want: std::net::IpAddr = address.parse().unwrap();
+    for addr in &addrs {
+        let Some(ipnet) = addr.ipnet.as_ref() else { continue };
+        if ipnet.ip != want {
+            continue;
+        }
+        assert_eq!(ipnet.prefix_len, prefix_len, "address {address} prefix length");
+        assert_eq!(addr.flags & IFA_F_NOPREFIXROUTE != 0, no_prefix_route, "address {address} noprefixroute");
+        return;
+    }
+    panic!("address {address}/{prefix_len} not found on {}: {addrs:?}", link.attrs.name);
+}
+
+/// Go `assertPluginIPv6PlanIntegrationAddressAbsent`.
+fn assert_plan_address_absent(link: &Link, address: &str) {
+    let addrs = netlink::addr_list(Some(link), netlink::FAMILY_V6).unwrap_or_else(|err| panic!("list IPv6 addresses on {}: {err:#}", link.attrs.name));
+    let want: std::net::IpAddr = address.parse().unwrap();
+    assert!(!addrs.iter().any(|addr| addr.ipnet.as_ref().is_some_and(|ipnet| ipnet.ip == want)), "address {address} remains on {}", link.attrs.name);
+}
+
+fn plan_routes_to(prefix: &str) -> (IpNet, Vec<Route>) {
+    let (_, want) = goip::parse_cidr(prefix).unwrap_or_else(|err| panic!("parse expected route {prefix}: {err}"));
+    let routes = netlink::route_list_filtered(netlink::FAMILY_V6, Some(&Route { dst: Some(want), ..Default::default() }), nlroute::RT_FILTER_DST)
+        .unwrap_or_else(|err| panic!("list route {prefix}: {err:#}"));
+    (want, routes)
+}
+
+/// Go `assertPluginIPv6PlanIntegrationRoute`.
+fn assert_plan_route(prefix: &str, link_index: i32, route_type: i32) {
+    let (want, routes) = plan_routes_to(prefix);
+    let found = routes.iter().any(|route| {
+        route.dst.as_ref().is_some_and(|dst| dst.to_string() == want.to_string()) && route.ty == route_type && (link_index == 0 || route.link_index == link_index)
+    });
+    assert!(found, "route {prefix} type={route_type} link={link_index} not found: {routes:?}");
+}
+
+/// Go `assertPluginIPv6PlanIntegrationRouteAbsent`.
+fn assert_plan_route_absent(prefix: &str) {
+    let (want, routes) = plan_routes_to(prefix);
+    if let Some(route) = routes.iter().find(|route| route.dst.as_ref().is_some_and(|dst| dst.to_string() == want.to_string())) {
+        panic!("route {prefix} remains: {route:?}");
+    }
+}
+
+/// Go `waitForPluginIPv6PlanIntegrationRAAfter`.
+fn wait_for_plan_ra_after(ops: &LinuxIpv6AssignmentNetOps, target: &str, previous: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let counter = ops.snapshot_ipv6_assignment_counters().get(target).cloned().unwrap_or_default();
+        assert!(counter.ra_status != "error", "router advertisement failed: {}", counter.ra_status_detail);
+        if counter.ra_advertisement_count > previous {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let counter = ops.snapshot_ipv6_assignment_counters().get(target).cloned().unwrap_or_default();
+    panic!(
+        "router advertisement did not advance past {previous}: count={} status={} detail={}",
+        counter.ra_advertisement_count, counter.ra_status, counter.ra_status_detail
+    );
+}
+
+/// Go TestPluginIPv6AssignmentPlanLinuxIntegration: a routed delegated
+/// prefix (a plugin's IPv6 plan) on a bridge: the gateway address without a
+/// prefix route, the assigned route, the reject route and router
+/// advertisements; a rotated delegation moves all of them; an empty plan
+/// removes them and the advertiser. Go re-ran itself in a new network
+/// namespace (FORWARD_PLUGIN_IPV6_PLAN_HELPER); so does this test.
+#[test]
+#[ignore = "root: links, routes and router advertisements in a network namespace of its own"]
+fn root_plugin_ipv6_assignment_plan_linux_integration() {
+    if crate::plugin_integration_test_support::run_in_isolated_netns(module_path!(), "root_plugin_ipv6_assignment_plan_linux_integration") {
+        return;
+    }
+    plan_link_up("lo");
+    let parent = plan_add_link("veerwan0", netlink::LinkKind::Dummy);
+    let bridge = plan_add_link("br-lan", netlink::LinkKind::Bridge(Default::default()));
+    let mut link_local = netlink::parse_addr("fe80::1/64").unwrap();
+    link_local.flags |= IFA_F_NODAD;
+    netlink::addr_replace(Some(&bridge), &mut link_local).unwrap_or_else(|err| panic!("add address fe80::1/64 to br-lan: {err:#}"));
+
+    let ops = Arc::new(new_linux_ipv6_assignment_net_ops());
+    let rt = new_managed_ipv6_assignment_runtime(ops.clone());
+    let mut assignment = crate::model::IPv6Assignment {
+        id: 1,
+        parent_interface: parent.attrs.name.clone(),
+        target_interface: bridge.attrs.name.clone(),
+        parent_prefix: "2001:db8:120::/60".into(),
+        assigned_prefix: "2001:db8:120:5::/64".into(),
+        enabled: true,
+        upstream_routed: true,
+        gateway_cidr: "2001:db8:120:5::1/60".into(),
+        reject_prefix: "2001:db8:120::/60".into(),
+        dns_servers: vec!["2001:4860:4860::8888".to_string(), "2400:3200::1".to_string()].into(),
+        ..Default::default()
+    };
+    rt.reconcile(std::slice::from_ref(&assignment)).unwrap_or_else(|err| panic!("Reconcile(routed PD) error = {err:#}"));
+
+    assert_plan_address(&bridge, "2001:db8:120:5::1", 60, true);
+    assert_plan_route("2001:db8:120:5::/64", bridge.attrs.index, RTN_UNICAST);
+    assert_plan_route("2001:db8:120::/60", 0, RTN_UNREACHABLE);
+    assert!(ops.snapshot_ipv6_assignment_counters().contains_key(&bridge.attrs.name), "router advertiser was not created for br-lan");
+    wait_for_plan_ra_after(&ops, &bridge.attrs.name, 0);
+    let advertisement_count = ops.snapshot_ipv6_assignment_counters()[&bridge.attrs.name].ra_advertisement_count;
+
+    assignment.parent_prefix = "2001:db8:130::/60".into();
+    assignment.assigned_prefix = "2001:db8:130:7::/64".into();
+    assignment.gateway_cidr = "2001:db8:130:7::1/60".into();
+    assignment.reject_prefix = "2001:db8:130::/60".into();
+    rt.reconcile(std::slice::from_ref(&assignment)).unwrap_or_else(|err| panic!("Reconcile(rotated PD) error = {err:#}"));
+    assert_plan_address(&bridge, "2001:db8:130:7::1", 60, true);
+    assert_plan_address_absent(&bridge, "2001:db8:120:5::1");
+    assert_plan_route("2001:db8:130:7::/64", bridge.attrs.index, RTN_UNICAST);
+    assert_plan_route("2001:db8:130::/60", 0, RTN_UNREACHABLE);
+    assert_plan_route_absent("2001:db8:120:5::/64");
+    assert_plan_route_absent("2001:db8:120::/60");
+    wait_for_plan_ra_after(&ops, &bridge.attrs.name, advertisement_count);
+
+    rt.reconcile(&[]).unwrap_or_else(|err| panic!("Reconcile(nil) error = {err:#}"));
+    assert_plan_address_absent(&bridge, "2001:db8:130:7::1");
+    assert_plan_route_absent("2001:db8:130:7::/64");
+    assert_plan_route_absent("2001:db8:130::/60");
+    assert!(!ops.snapshot_ipv6_assignment_counters().contains_key(&bridge.attrs.name), "router advertiser remains after plan removal");
+}

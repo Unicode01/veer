@@ -80,9 +80,13 @@ mod linux {
     use crate::kernel_runtime_hotrestart_linux::kernel_process_start_ticks;
     use crate::model::UserspaceWorkerHandoffState;
 
-    fn temp_sock() -> String {
-        let dir = veer_gocompat::os::mkdir_temp("", "veer-handoff-test-*").unwrap();
-        format!("{dir}/control.sock")
+    /// The control socket path in a directory removed when the guard drops
+    /// (Go's t.TempDir()).
+    fn temp_sock() -> (crate::db::test_support::TempDir, String) {
+        // A private (0700) directory as Go's, removed with the guard.
+        let dir = crate::db::test_support::TempDir(veer_gocompat::os::mkdir_temp("", "veer-handoff-test-*").unwrap().into());
+        let sock = format!("{}/control.sock", dir.0.display());
+        (dir, sock)
     }
 
     /// Go `writeUserspaceWorkerHandoffStateForTest`.
@@ -102,7 +106,7 @@ mod linux {
         let mut child = sleeper();
         let pid = child.id() as i64;
         let ticks = kernel_process_start_ticks(pid).unwrap();
-        let sock = temp_sock();
+        let (_dir, sock) = temp_sock();
         let mut state = UserspaceWorkerHandoffState {
             format_version: 1,
             owner_pid: std::process::id() as i64,
@@ -126,7 +130,7 @@ mod linux {
     // TestLoadUserspaceWorkerHandoffRejectsInsecurePermissions.
     #[test]
     fn load_rejects_insecure_permissions() {
-        let sock = temp_sock();
+        let (_dir, sock) = temp_sock();
         write_state(&sock, &UserspaceWorkerHandoffState { format_version: 1, ..Default::default() }, 0o644);
         assert_eq!(format!("{:#}", load_userspace_worker_handoff(&sock, true).unwrap_err()), "userspace worker handoff permissions are 0644, want no group or other access");
     }
@@ -138,7 +142,7 @@ mod linux {
         let pid = child.id() as i64;
         let ticks = kernel_process_start_ticks(pid).unwrap();
         let worker = WorkerInfo { worker_index: 4, kind: "range".into(), process: Some(WorkerProcess { pid }), process_start_ticks: ticks + 1, adopted_process: true, ..Default::default() };
-        let err = prepare_userspace_worker_handoff(&temp_sock(), &[&worker]).unwrap_err();
+        let err = prepare_userspace_worker_handoff(&temp_sock().1, &[&worker]).unwrap_err();
         assert_eq!(format!("{err:#}"), format!("range worker[4] pid {pid} was reused"));
         let _ = child.kill();
         let _ = child.wait();
@@ -148,7 +152,7 @@ mod linux {
     fn prepare_publishes_a_private_file_that_loads_back() {
         let mut child = sleeper();
         let pid = child.id() as i64;
-        let sock = temp_sock();
+        let (_dir, sock) = temp_sock();
         let rule = WorkerInfo { worker_index: 1, kind: "rule".into(), process: Some(WorkerProcess { pid }), binary_hash: "h".into(), ..Default::default() };
         let idle = WorkerInfo { worker_index: 2, kind: "rule".into(), ..Default::default() };
         let preserved = prepare_userspace_worker_handoff(&sock, &[&rule, &idle]).unwrap();

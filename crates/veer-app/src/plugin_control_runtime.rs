@@ -67,6 +67,8 @@ mod vm;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+mod integration_linux_tests;
 
 pub(crate) use host::{throwf, GO_NIL_DEREFERENCE};
 pub(crate) use timers::clear_plugin_timers_locked;

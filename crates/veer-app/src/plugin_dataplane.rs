@@ -48,6 +48,12 @@ pub trait PluginDataplaneRuntime: Send + Sync {
     fn as_health(&self) -> Option<&dyn PluginDataplaneHealthRuntime> {
         None
     }
+    /// `rt.(pluginRuntimeDataApplier)` (plugin_runtime_update.go): none of
+    /// the daemon's plugin dataplane runtimes applies plugin data (none did
+    /// in Go); tests give one.
+    fn as_plugin_runtime_data_applier(&self) -> Option<&dyn crate::plugin_control_runtime::PluginRuntimeDataApplier> {
+        None
+    }
     /// The plugin eBPF map controllers it implements (plugin_ebpf_maps.go).
     fn plugin_map_controllers(&self) -> crate::plugin_ebpf_maps::PluginEBPFMapControllers<'_> {
         Default::default()

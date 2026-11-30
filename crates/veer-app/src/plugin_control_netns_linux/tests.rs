@@ -263,3 +263,226 @@ fn root_linux_plugin_tuntap_ensure_creates_devices() {
         assert!(!admin.link_lookup(name).unwrap().1, "closing the descriptor did not remove {name}");
     }
 }
+
+// ---- plugin_integration_linux_test.go: namespaces and TUN/TAP ----
+
+use crate::plugin_integration_test_support as itest;
+
+/// Go TestPluginNamespaceTunTapLinuxIntegration: a named namespace, a TUN
+/// in it that reads a packet the namespace sends and writes it back; the
+/// namespace cannot be deleted while the TUN is open, and can once it is
+/// closed.
+#[test]
+#[ignore = "root: a named network namespace and a TUN device (run in the test box's namespace wrapper with a private /run/netns)"]
+fn root_plugin_namespace_tuntap_linux_integration() {
+    let admin = Arc::new(LinuxPluginControlNetAdmin::new());
+    let namespace = itest::integration_link_name("fwns");
+    struct Cleanup(Arc<LinuxPluginControlNetAdmin>, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.0.tuntap_close_all("integration");
+            let _ = self.0.namespace_delete(&self.1, &PluginControlNetNamespaceIdentity::default());
+        }
+    }
+    let _cleanup = Cleanup(admin.clone(), namespace.clone());
+
+    let ns_result = admin.namespace_ensure(&PluginControlNetNamespaceRequest { name: namespace.clone(), loopback_up: true });
+    let ns_result = match ns_result {
+        Ok(result) if result.created && result.info.identity.inode != 0 => result,
+        other => panic!("ensure namespace = {other:?}"),
+    };
+    let lookup = admin.namespace_lookup(&namespace);
+    assert!(
+        lookup.as_ref().is_ok_and(|(current, present)| *present && plugin_control_namespace_identity_equal(&current.identity, &ns_result.info.identity)),
+        "namespace lookup = {lookup:?}"
+    );
+
+    let device = admin.tuntap_ensure("integration", &PluginControlNetTunTapRequest { name: "fwtun0".into(), namespace: namespace.clone(), mode: "tun".into(), mtu: 1400, up: true });
+    let device = match device {
+        Ok(device) if device.created && device.info.if_index >= 1 && device.info.mtu == 1400 => device,
+        other => panic!("ensure TUN = {other:?}"),
+    };
+    linux_plugin_run_in_namespace(&namespace, &mut || {
+        let link = netlink::link_by_name("fwtun0")?;
+        let mut addr = netlink::parse_addr("198.18.0.1/24")?;
+        netlink::addr_replace(Some(&link), &mut addr)?;
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        socket.connect("198.18.0.2:19000")?;
+        socket.send(b"veer-tuntap-probe")?;
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("generate namespace packet: {err:#}"));
+    let mut packet = PluginControlNetTunTapPacket::default();
+    let mut result: Result<()> = Ok(());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attempts = 0;
+    while attempts < 16 && Instant::now() < deadline {
+        attempts += 1;
+        match admin.tuntap_read(
+            "integration",
+            &PluginControlNetTunTapReadRequest {
+                name: "fwtun0".into(),
+                namespace: namespace.clone(),
+                max_bytes: crate::plugin_control_netns::PLUGIN_CONTROL_TUNTAP_MAX_PACKET_BYTES,
+                timeout: Duration::from_millis(200),
+            },
+        ) {
+            Ok(read) => {
+                packet = read;
+                if packet.packet.len() >= 20 && packet.packet[0] >> 4 == 4 {
+                    break;
+                }
+            }
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
+        }
+    }
+    assert!(
+        result.is_ok() && packet.packet.len() >= 20 && packet.packet[0] >> 4 == 4,
+        "read IPv4 TUN packet: bytes={} timed_out={} err={:?}",
+        packet.packet.len(),
+        packet.timed_out,
+        result.err().map(|err| format!("{err:#}"))
+    );
+    let written = admin.tuntap_write("integration", &PluginControlNetTunTapWriteRequest { name: "fwtun0".into(), namespace: namespace.clone(), packet: packet.packet.clone() });
+    assert!(written.as_ref().is_ok_and(|n| *n == packet.packet.len() as i64), "write TUN packet: {written:?}");
+    let busy = admin.namespace_delete(&namespace, &ns_result.info.identity);
+    assert!(
+        busy.as_ref().is_err_and(|err| format!("{err:#}").contains("open managed TUN/TAP")),
+        "namespace deletion with open TUN error = {:?}",
+        busy.map_err(|err| format!("{err:#}"))
+    );
+    admin
+        .tuntap_close("integration", &PluginControlNetTunTapCloseRequest { name: "fwtun0".into(), namespace: namespace.clone(), if_index: device.info.if_index })
+        .unwrap_or_else(|err| panic!("close TUN: {err:#}"));
+    admin.namespace_delete(&namespace, &ns_result.info.identity).unwrap_or_else(|err| panic!("delete namespace: {err:#}"));
+    let gone = admin.namespace_lookup(&namespace);
+    assert!(gone.as_ref().is_ok_and(|(_, present)| !present), "namespace still present: {gone:?}");
+}
+
+const NETNS_CRASH_PLUGIN: &str = "netns_crash_linux";
+const NETNS_CRASH_HELPER: &str = "plugin_control_netns_linux::tests::helper_plugin_namespace_tuntap_crash_recovery_process";
+
+/// Go TestPluginNamespaceTunTapCrashRecoveryLinuxIntegration: a helper
+/// process creates a namespace and a TUN in it, records both as owned
+/// resources and is killed (SIGKILL). The TUN dies with its descriptor,
+/// the namespace and the two leases stay, and the ownership cleanup removes
+/// the namespace and the leases.
+#[test]
+#[ignore = "root: a named network namespace and a TUN device in a helper process (run in the test box's namespace wrapper)"]
+fn root_plugin_namespace_tuntap_crash_recovery_linux_integration() {
+    let namespace = itest::integration_link_name("fwnc");
+    let base: Arc<dyn crate::plugin_control_net::PluginControlNetAdmin> = Arc::new(LinuxPluginControlNetAdmin::new());
+    let provider = base.network_provider().expect("the Linux admin is a provider");
+    struct Cleanup(Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(provider) = self.0.network_provider() {
+                let _ = provider.namespace_delete(&self.1, &PluginControlNetNamespaceIdentity::default());
+            }
+        }
+    }
+    let _cleanup = Cleanup(base.clone(), namespace.clone());
+
+    let test_dir = crate::db::test_support::TempDir::new();
+    let db_path = test_dir.join("netns-crash.db");
+    crate::db::init_db(&db_path).unwrap().close().unwrap();
+    let ready_path = test_dir.join("ready");
+    let output_path = test_dir.join("helper.log");
+    let output = std::fs::File::create(&output_path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NETNS_CRASH_HELPER, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("VEER_PLUGIN_NETNS_CRASH_HELPER", "1")
+        .env("VEER_PLUGIN_NETNS_CRASH_DB", &db_path)
+        .env("VEER_PLUGIN_NETNS_CRASH_NAME", &namespace)
+        .env("VEER_PLUGIN_NETNS_CRASH_READY", &ready_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&ready_path).is_err() {
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("netns crash helper did not become ready: {}", std::fs::read_to_string(&output_path).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let lookup = provider.namespace_lookup(&namespace);
+    assert!(lookup.as_ref().is_ok_and(|(_, present)| *present), "namespace after SIGKILL: {lookup:?}");
+    linux_plugin_run_in_namespace(&namespace, &mut || match netlink::link_by_name("fwtun0") {
+        Ok(_) => Err(anyhow!("TUN survived owner process SIGKILL")),
+        Err(_) => Ok(()),
+    })
+    .unwrap_or_else(|err| panic!("{err:#}"));
+
+    let db = crate::db::init_db(&db_path).unwrap();
+    let owned = veer_store::get_plugin_owned_resources(&db, NETNS_CRASH_PLUGIN);
+    assert!(owned.as_ref().is_ok_and(|owned| owned.len() == 2), "owned resources after SIGKILL = {owned:?}");
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db), Some(&base), NETNS_CRASH_PLUGIN)
+        .unwrap_or_else(|err| panic!("recover namespace ownership: {err:#}"));
+    let lookup = provider.namespace_lookup(&namespace);
+    assert!(lookup.as_ref().is_ok_and(|(_, present)| !present), "namespace after recovery: {lookup:?}");
+    let owned = veer_store::get_plugin_owned_resources(&db, NETNS_CRASH_PLUGIN);
+    assert!(owned.as_ref().is_ok_and(|owned| owned.is_empty()), "owned resources after recovery = {owned:?}");
+    let _ = db.close();
+}
+
+/// The helper process of [`root_plugin_namespace_tuntap_crash_recovery_linux_integration`]
+/// (Go TestPluginNamespaceTunTapCrashRecoveryHelperProcess): does nothing
+/// unless VEER_PLUGIN_NETNS_CRASH_HELPER=1; then sets up, signals ready and
+/// waits to be killed.
+#[test]
+#[ignore = "helper process of root_plugin_namespace_tuntap_crash_recovery_linux_integration"]
+fn helper_plugin_namespace_tuntap_crash_recovery_process() {
+    if std::env::var("VEER_PLUGIN_NETNS_CRASH_HELPER").as_deref() != Ok("1") {
+        return;
+    }
+    // The admin holds the TUN's descriptor: it must outlive the setup.
+    let _held = run_plugin_namespace_tuntap_crash_recovery_helper().unwrap_or_else(|err| panic!("{err:#}"));
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Go `runPluginNamespaceTunTapCrashRecoveryHelper`.
+fn run_plugin_namespace_tuntap_crash_recovery_helper() -> Result<(Arc<LinuxPluginControlNetAdmin>, veer_store::Db)> {
+    let db = crate::db::init_db(&std::env::var("VEER_PLUGIN_NETNS_CRASH_DB").unwrap_or_default())?;
+    let admin = Arc::new(LinuxPluginControlNetAdmin::new());
+    let namespace = std::env::var("VEER_PLUGIN_NETNS_CRASH_NAME").unwrap_or_default();
+    let ns_result = admin.namespace_ensure(&PluginControlNetNamespaceRequest { name: namespace.clone(), loopback_up: true })?;
+    let boot_id = crate::plugin_resource_ownership::plugin_ownership_boot_id();
+    crate::plugin_control_netns::add_plugin_owned_network_resource(
+        &db,
+        NETNS_CRASH_PLUGIN,
+        crate::plugin_resource_ownership::PLUGIN_OWNED_RESOURCE_TYPE_NAMESPACE,
+        &namespace,
+        &crate::model::PluginOwnedNamespaceClaim { name: namespace.clone(), identity: ns_result.info.identity.clone(), boot_id: boot_id.clone(), ..Default::default() },
+    )?;
+    let device = admin.tuntap_ensure(NETNS_CRASH_PLUGIN, &PluginControlNetTunTapRequest { name: "fwtun0".into(), namespace: namespace.clone(), mode: "tun".into(), mtu: 0, up: true })?;
+    let key = plugin_control_tuntap_resource_key(&namespace, "fwtun0");
+    crate::plugin_control_netns::add_plugin_owned_network_resource(
+        &db,
+        NETNS_CRASH_PLUGIN,
+        crate::plugin_resource_ownership::PLUGIN_OWNED_RESOURCE_TYPE_TUN_TAP,
+        &key,
+        &crate::model::PluginOwnedTunTapClaim {
+            name: "fwtun0".into(),
+            namespace: namespace.clone(),
+            mode: "tun".into(),
+            if_index: device.info.if_index,
+            namespace_identity: ns_result.info.identity.clone(),
+            boot_id,
+            ..Default::default()
+        },
+    )?;
+    std::fs::write(std::env::var("VEER_PLUGIN_NETNS_CRASH_READY").unwrap_or_default(), "ready")?;
+    Ok((admin, db))
+}

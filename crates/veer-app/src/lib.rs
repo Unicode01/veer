@@ -220,6 +220,9 @@ pub mod plugin_host_capabilities;
 pub mod plugin_host_environment;
 pub mod plugin_host_preflight;
 pub mod plugin_ipv6_assignment_plan;
+/// Helpers of the plugin integration tests (group 4c).
+#[cfg(test)]
+pub(crate) mod plugin_integration_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_map_handoff_linux;
 #[cfg(not(target_os = "linux"))]

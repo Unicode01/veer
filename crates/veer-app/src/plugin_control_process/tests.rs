@@ -14,8 +14,34 @@ use crate::db::test_support::TempDir;
 /// they shorten).
 pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn process_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    PROCESS_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn process_test_lock() -> ProcessTestGuard {
+    ProcessTestGuard(Some(PROCESS_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())))
+}
+
+/// [`process_test_lock`]'s guard. Every test that starts managed processes
+/// holds it; on release the shared root of their private directories
+/// (`$TMPDIR/veer-plugin-processes-<euid>`, which the daemon keeps) goes if
+/// nothing is left in it, so the tests leave nothing under TMPDIR.
+pub(crate) struct ProcessTestGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for ProcessTestGuard {
+    fn drop(&mut self) {
+        // A supervisor removes its process's directory when the process has
+        // ended, which can be just after the test returns, and a hand-over
+        // test's old registry leaves the directories of the processes it
+        // handed over (a successor daemon removes them once their owner PID
+        // is gone, which this test process is not). With the lock held no
+        // other test uses them: this process's directories go now.
+        let root = std::env::temp_dir().join(format!("veer-plugin-processes-{}", rustix::process::geteuid().as_raw()));
+        let own = format!("{}-", std::process::id());
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&own) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&root);
+        self.0.take();
+    }
 }
 
 /// Go `requirePluginProcessKeeper`: false skips the test.

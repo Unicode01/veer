@@ -512,6 +512,12 @@ mod linux {
     use super::*;
     use crate::runtime_support::{cleanup_secure_ipc_listener, prepare_secure_ipc_listener};
 
+    /// A private directory with a short name (a socket path must fit
+    /// SUN_LEN with any TMPDIR), removed when the guard drops.
+    fn short_tempdir() -> crate::db::test_support::TempDir {
+        crate::db::test_support::TempDir(veer_gocompat::os::mkdir_temp("", "veer-ipc-*").unwrap().into())
+    }
+
     fn listener_in(dir: &std::path::Path) -> (crate::runtime_support::IpcListener, String) {
         prepare_secure_ipc_listener(&dir.join("forward").to_string_lossy()).expect("control socket")
     }
@@ -525,8 +531,8 @@ mod linux {
     // TestHandleWorkerConnRejectsUnexpectedPeerPID.
     #[test]
     fn handle_worker_conn_rejects_unexpected_peer_pid() {
-        let dir = tempdir();
-        let (ln, sock_path) = listener_in(&dir);
+        let dir = short_tempdir();
+        let (ln, sock_path) = listener_in(&dir.0);
         let mut sleeper = std::process::Command::new("sleep").arg("30").spawn().expect("sleep");
         let pm = Arc::new(ProcessManager { sock_path: sock_path.clone(), binary_hash: "manager-hash".into(), ..ProcessManager::bare() });
         pm.state.lock().workers.rule_workers.insert(7, WorkerInfo { worker_index: 7, process: Some(crate::procmgr::WorkerProcess { pid: sleeper.id() as i64 }), ..Default::default() });
@@ -552,8 +558,8 @@ mod linux {
     // TestHandleWorkerConnAcceptsExpectedPeerPID.
     #[test]
     fn handle_worker_conn_accepts_expected_peer_pid() {
-        let dir = tempdir();
-        let (ln, sock_path) = listener_in(&dir);
+        let dir = short_tempdir();
+        let (ln, sock_path) = listener_in(&dir.0);
         let pm = Arc::new(ProcessManager { sock_path: sock_path.clone(), binary_hash: "manager-hash".into(), ..ProcessManager::bare() });
         pm.state.lock().workers.rule_workers.insert(
             3,
@@ -580,11 +586,5 @@ mod linux {
         client.shutdown(std::net::Shutdown::Both).unwrap();
         join_within(server, "handle_worker_conn");
         cleanup_secure_ipc_listener(&sock_path);
-    }
-
-    pub(crate) fn tempdir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("veer-procmgr-ipc-{}-{}", std::process::id(), crate::procmgr::WorkerId::next().0));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 }
