@@ -29,3 +29,5 @@ kernel/veer_kfuncs/*.c text eol=lf
 # Raw fixture bytes (the package container tests compare them exactly).
 *.bin binary
 *.zip binary
+# Embedded in veer and served byte for byte (the API fixture corpus hashes it).
+internal/app/web/fonts/LICENSE.txt text eol=lf

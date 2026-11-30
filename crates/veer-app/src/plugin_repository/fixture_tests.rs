@@ -1131,6 +1131,10 @@ fn cli_cases_match_go() {
                 .collect();
             let (output, result) = cli(&args);
             let mut text = mask_paths(&String::from_utf8_lossy(&output), &root, true);
+            // `init` suggests a `plugin test` for this host's architecture
+            // (Go's runtime.GOARCH); the corpus was recorded on amd64.
+            let host_arch = crate::plugin_manifest::normalize_plugin_object_architecture(crate::host_summary::GOARCH);
+            text = text.replace(&format!("\"--architecture\",\n      \"{host_arch}\""), "\"--architecture\",\n      \"amd64\"");
             text = signer.replace_all(&text, r#""signer_id": "$$SIGNER""#).into_owned();
             text = public.replace_all(&text, r#""public_key": "$$PUBLIC""#).into_owned();
             if matches!(raw.first().map(String::as_str), Some("sign" | "verify")) {
