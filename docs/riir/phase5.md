@@ -75,3 +75,195 @@ Rust, verdict) with the commands to rerun them, as phase4.md does.
 - Downloads beyond what the scripts already pin (none planned).
 - Nothing in this phase touches PVE production; the cutover (phase 6) is
   separate and needs the user's confirmation.
+
+## 6. 5a: the A/B tooling and inputs (2026-12-01)
+
+**Inputs** (nothing rebuilt):
+
+| Input | What | Identity |
+|---|---|---|
+| Go | the baseline release package PVE runs (release.sh at d136a63, kfuncs support) | veer-linux-amd64.tar.gz sha256 54fefbc4...828f; `veer d136a63c8043`, binary 41.6 MB |
+| Rust | GitHub's Release workflow package of 471c3db (the riir tip; a761c11 after it changes docs only) | sha256 f7267faf...62c6, as its sha256sums.txt says; `veer 471c3db2cc3a`, binary 29.2 MB |
+| Plugins | one bundle for both: firewall 1.2.0, wan_core 1.8.1, lan_core 1.5.2, vpn_core 0.13.0 from the 4a release clone (native libraries and workers for x86_64 gnu and musl). The release packages' own bundle has no vpn_core | plugins.tgz, 7.1 MB |
+| sing-box 1.14.4 | the archive scripts/verify-vpn-cores.sh pins, one vpn_core exit, so a process keeper and a managed process exist (5b needs them) | SHA-256 checked by the runner; `AB_NO_SINGBOX=1` leaves it out |
+
+**Tools** (crates/veer-app/tests/gocompat/, new):
+
+- `ab_riir_box.sh <stage dir> <rounds> [versions]`: the runner on the box
+  (root, under `flock /root/.veer-fw.lock`). It unpacks the two packages,
+  the plugin bundle and sing-box into /var/tmp/veer-ab-<pid>, runs
+  `ab_riir.py prepare` once, then the rounds alternating Go and Rust, each
+  run in its own `netns_wrap.sh` namespaces, and `ab_riir.py summary`. It
+  compares the host's links, default routes (gateway masked), rules and
+  named namespaces before and after every wrapper run. An exit handler
+  always runs, on failure too: it stops leftover `veer-ab-*` units, kills
+  leftover processes, keeps the results in `<stage>/results-<date>.tgz`,
+  removes the work directory and any new /tmp/veer-*, /var/tmp/veer-* or
+  /dev/shm/bpffs-* entry, and fails the run if any of these were needed or
+  the host state changed.
+- `ab_riir.py` (box side; refuses to run in PID 1's network or mount
+  namespace). `prepare` builds the install once, with Go by default
+  (`AB_PREPARE_VERSION`), through the API. `run VERSION ROUND` is one
+  measured run on a fresh copy of that install. `summary` prints the
+  medians, Go's spread and the §3 verdict, marking n < 3. `kit` holds the
+  traffic helpers.
+  - The daemon runs as a transient unit (`systemd-run`, Delegate=yes,
+    KillMode=process, as the deployed unit) whose command is
+    `nsenter --target <harness> --net --mount --wdns=<install>`. So it has
+    its own cgroup, but the wrapper's network namespace, sysfs, cgroup2 and
+    private bpffs. Use `--wdns`, not `--wd`: `--wd` opens the directory
+    before entering the namespace, which leaves the daemon's cwd unreachable
+    and makes Go exit at once with `getwd: no such file or directory`.
+  - Topology: the wrapper's namespace is the router (`wan` 192.0.2.1/24 and
+    a lan_core port). Inside it, the namespace `abl` holds a LAN client and
+    `abx` holds the outside: the WAN peer, one WireGuard peer per exit, and
+    an HTTP server for the health checks.
+  - Workload: lan_core network `lan` (bridge on the port, auto egress NAT
+    out of wan); vpn_core with `AB_EXITS` (4) WireGuard exits and the
+    sing-box exit, each health-checked every 30 s; port forwards wan:7080,
+    7081, 5201 and a spare 7090 to the client; the firewall on wan dropping
+    TCP 7081.
+  - Traffic: one long TCP stream through the 7080 forward and one through
+    the egress NAT for the whole run, plus iperf3 through both
+    (2 x `AB_LOAD_RATE`) during the load phase.
+  - Phases of a run: cold start (systemd-run to /readyz 200 and to all
+    four plugins active); convergence (handshakes, health, forward,
+    firewall drop and NAT checked; the apply actions once if it does not
+    converge within `AB_SELF_CONVERGE` s); `AB_SETTLE` s, then the idle
+    window of `AB_IDLE` s; load; `AB_FLAPS` WAN link flaps; stop.
+  - What it measures: idle CPU of the service cgroup, per role (daemon,
+    worker, keeper, managed, from /proc ticks), per sub-cgroup, and the
+    daemon's busiest threads. Memory (Rss, Pss, Pss_Anon, Anonymous,
+    VmHWM) per role, idle and as the peak under load (sampled each second).
+    API p50/p95 of `/api/kernel/runtime`, `/api/plugins`, `/api/rules` and
+    `/api/egress-nats` (`AB_API_N` each, keep-alive). Action p50/p95 of
+    vpn_core inspect, health_status and apply, lan_core traffic_stats and
+    apply_network, and firewall status. Reconcile: `AB_RECONCILE_N` toggles
+    of the spare rule, timed until the tc engine's `last_reconcile_at`
+    moves, plus its `last_reconcile_ms`. CPU beyond the idle rate per flap,
+    overall and per role. Also stop time, processes left in the cgroup,
+    and the error and panic lines of the daemon log.
+  - Defaults: `AB_IDLE` 600, `AB_SETTLE` 60, `AB_FLAPS` 20, `AB_API_N`
+    200, `AB_ACTION_N` 50, `AB_APPLY_N` 20, `AB_RECONCILE_N` 20,
+    `AB_LOAD_RATE` 100M.
+  - Each run leaves in the results: one JSON per run, the daemon logs,
+    and state snapshots at the start and end of the measured part.
+- `ab_state.py` (for 5b):
+  - `snap` records links with ifindex, MAC and addresses; the routes of
+    every table; policy rules; permanent neighbours; the XDP, tc and tcx
+    attachments (bpftool net); WireGuard; the kernel runtime's map entry
+    counts per engine; rules, egress NATs and their counters; plugins and
+    the firewall status; the service's processes by role with PID and
+    start time; and the bpffs pins.
+  - `diff A B` ignores timestamps, program IDs and the daemon's PID. It
+    lets counters grow, including the firewall's hit counters, and reports
+    a counter only when it goes down and a gauge only when it falls to
+    zero; everything else must be equal. In the first round below, the
+    snapshots at the start and end of the same run differ in nothing, for
+    both versions. Compared in reverse order, the diff reports every
+    counter that was reset (25 lines).
+  - The pins list is empty while a daemon runs: Go and Rust pin only for a
+    hot restart.
+
+**How to run** (N rounds of each version):
+
+1. Stage these in /var/tmp/veer-ab-stage on the box, checking each file's
+   size after scp and copying again if it differs (scp can truncate):
+   - veer-go.tar.gz and veer-rust.tar.gz (the release packages);
+   - plugins.tgz, made with `tar --owner=0 --group=0 -czf plugins.tgz
+     plugins/firewall plugins/wan_core plugins/lan_core plugins/vpn_core`
+     in a release clone with the plugin libraries built, leaving out
+     `src/`, `target/` and `Cargo.toml`;
+   - sing-box.tar.gz, if wanted;
+   - ab_riir_box.sh, ab_riir.py, ab_state.py and netns_wrap.sh.
+2. Run it as root, detached:
+   `cd /var/tmp/veer-ab-stage && AB_IDLE=600 setsid nohup sh ab_riir_box.sh /var/tmp/veer-ab-stage N > runner.log 2>&1 < /dev/null &`.
+   Pass any other `AB_*` variable the same way.
+3. Watch runner.log. It ends with `done, failed=0|1`.
+4. Fetch `results-<date>.tgz`, then delete the stage dir and check the host:
+   - `ip -br link` shows lo and ens18 only;
+   - one default route, three rules, no named namespace;
+   - no veer-ab unit and no Veer process;
+   - nothing left in /tmp/veer-*, /var/tmp/veer-* or /dev/shm/bpffs-*.
+
+One version's round takes about 8.5 minutes with a 120 s idle window, or
+16.5 minutes at the default 600 s. Prepare takes about 30 s, so 3 rounds at
+the defaults take about 1 h 40 min.
+
+**First round** (`AB_IDLE=120`, everything else at the defaults; box:
+Debian 12, 6.12.117 cloud kernel, 4 vCPU, 967 MB; prepare by Go; 01:00
+local time; numbers only, not judged: one round each)
+
+| Measure | Go | Rust |
+|---|---|---|
+| cold start: to /readyz, to all plugins active (s) | 17.47, 17.48 | 17.41, 17.42 |
+| converged by itself after that (s); since the start | 10.94; 28.43 | 10.86; 28.29 |
+| idle CPU, service cgroup (% of a core, 120 s) | 1.529 | 1.432 |
+| idle CPU: daemon / workers / keeper / managed | 1.175 / 0.350 / 0 / 0.008 | 1.100 / 0.317 / 0 / 0.008 |
+| idle: the daemon's busiest threads (ticks in 120 s) | veer 30, 28, 23, 19, 15 | plugin-vm-vpn_c 45, plugin-vm-lan_c 10, plugin-vm-vpn_c 8, 8, 7 |
+| memory idle, Pss / Rss / Anonymous (MB): daemon | 62.7 / 63.0 / 27.6 | 43.3 / 43.5 / 20.3 |
+| ... workers | 6.87 / 8.49 / 3.38 | 6.95 / 8.71 / 3.43 |
+| ... keeper | 0.52 / 2.04 / 0.17 | 0.52 / 2.09 / 0.17 |
+| ... managed (sing-box) | 56.1 / 57.0 / 10.8 | 58.3 / 59.3 / 12.8 |
+| ... total | 126.3 / 130.6 / 41.9 | 109.0 / 113.6 / 36.7 |
+| daemon VmHWM (MB) | 88.1 | 45.0 |
+| memory peak under load, Pss / Rss / Anonymous (MB): daemon | 65.0 / 65.3 / 29.7 | 47.3 / 47.5 / 24.3 |
+| ... workers | 7.04 / 8.67 / 3.56 | 7.08 / 8.84 / 3.57 |
+| ... keeper | 0.52 / 2.04 / 0.17 | 0.52 / 2.09 / 0.17 |
+| ... managed (sing-box) | 59.1 / 60.0 / 13.7 | 60.9 / 61.8 / 15.3 |
+| ... total | 131.6 / 135.9 / 47.1 | 115.7 / 120.3 / 43.4 |
+| CPU over the load phase (% of a core, 54 s): cgroup / daemon / workers | 32.1 / 28.3 / 3.5 | 22.4 / 19.1 / 3.1 |
+| iperf3 through the forward / the NAT (Mbit/s, 200 offered) | 200 / 200 | 200 / 200 |
+| API p50 / p95 (ms): /api/kernel/runtime | 0.58 / 2.60 | 0.50 / 2.26 |
+| ... /api/plugins | 6.58 / 10.53 | 5.67 / 7.28 |
+| ... /api/rules | 0.69 / 1.44 | 0.43 / 0.67 |
+| ... /api/egress-nats | 0.88 / 2.01 | 0.96 / 1.39 |
+| service CPU per /api/plugins call (ms) | 8.19 | 4.79 |
+| action p50 / p95 (ms): vpn_core.inspect | 17.6 / 25.9 | 18.0 / 25.8 |
+| ... vpn_core.health_status | 22.0 / 27.9 | 15.1 / 25.8 |
+| ... lan_core.traffic_stats | 6.59 / 10.81 | 4.95 / 7.52 |
+| ... firewall.status | 10.6 / 28.6 | 8.59 / 17.5 |
+| ... vpn_core.apply (20) | 999 / 1017 | 1003 / 1015 |
+| ... lan_core.apply_network (20) | 34.2 / 39.0 | 33.0 / 51.2 |
+| reconcile: the rule toggle call p50 / p95 (ms) | 64.0 / 80.2 | 65.6 / 72.0 |
+| reconcile: toggle until last_reconcile_at moves p50 / p95 / max (ms) | 506 / 519 / 1006 | 507 / 521 / 1003 |
+| reconcile: reported last_reconcile_ms p50 / p95 | 45.5 / 55 | 46 / 50 |
+| WAN flap: CPU beyond idle per flap, all / daemon / workers / managed (ms) | 126.3 / 91.4 / 19.5 / 15.2 | 81.3 / 54.9 / 13.8 / 13.2 |
+| WAN flap: the exits checked healthy again after the last flap (s) | 2.28 | 2.29 |
+| long TCP streams, forward / NAT: largest gap before the load / over the whole run, flaps included (ms) | 26.8, 26.5 / 1253, 1708 | 32.5, 29.3 / 1056, 1710 |
+| stop (s); processes left in the cgroup | 1.21; none | 1.19; none |
+| daemon log: error lines; panics | 2; 0 | 2; 0 |
+
+Notes on this round:
+
+- The two error lines are the same in both logs, a second or so before
+  the API comes up: vpn_core's onReconcile fails with `plugin resource
+  migration is pending: wan_core/status` ("VPN suspension failed").
+  The plugin runtime's retry applies the desired state about 11 s later
+  (`plugin runtime retry: desired state applied`), and /readyz waits for
+  it. That is why readyz takes 17.4 s on this install: the API listens
+  after 6.3 s. On a fresh install (prepare) readyz takes 1.1 s.
+- The time from a rule toggle until `last_reconcile_at` moves comes in
+  steps of about 500 ms in both. It shows when the engine's reconcile runs
+  after the change, not how long it takes; `last_reconcile_ms` is how long
+  it takes.
+- The keeper's idle CPU is 0: under one /proc tick (10 ms) in 120 s.
+- The streams' largest gaps over the whole run (1.0-1.7 s) are the WAN link
+  flaps (each takes the link down for 1 s). Every probe and stream checked
+  out in both.
+- The other numbers of each run (per sub-cgroup CPU, threads, fds, the CPU
+  per API call and per action, the flap phase's busiest threads, the NAT's
+  peers) are in the round JSONs. The results of this round are
+  scratchpad g5a/out/results-20261201-004647.tgz (not in the repository).
+
+**Box state.** Before and after the round, and around every wrapper run
+the runner checked: links lo and ens18 only, one default route, the three
+default rules, no named namespace. Afterwards there was no veer-ab unit, no
+veer, worker, keeper, sing-box or iperf3 process, and no /tmp/veer-*,
+/var/tmp/veer-* or /dev/shm/bpffs-* entry. The stage directory was deleted.
+
+**Fixed on the way** (harness only, no Rust change):
+- The first launch used `nsenter --wd`, and Go exited at once (above).
+- A daemon that exits before /readyz now fails the run at once with its
+  log tail, instead of after 180 s.
+- The runner keeps the results and runs its checks when prepare fails.
