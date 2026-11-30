@@ -168,6 +168,9 @@ PLUGINS = ("firewall", "wan_core", "lan_core", "vpn_core")
 BPF_STATE = "/sys/fs/bpf/veer-ab"
 CLK = os.sysconf("SC_CLK_TCK")
 SELF = os.path.abspath(__file__)
+# Extra environment for the daemon's unit (KEY=VALUE, space separated):
+# experiments only, e.g. allocator options.
+DAEMON_ENV = os.environ.get("AB_DAEMON_ENV", "").split()
 LAN_PROFILE = {"lan_id": "lan", "bridge": "brlan", "ports": ["lanport"], "addresses": ["192.168.10.1/24"], "mtu": 1500,
                "wan_egress_interface": "wan", "protocol": "tcp+udp+icmp", "auto_egress_nat": True,
                "dhcpv4_enabled": False}
@@ -639,6 +642,7 @@ class Service:
            "-p", "StandardOutput=append:" + log_path, "-p", "StandardError=append:" + log_path,
            "--setenv=VEER_BPF_STATE_DIR=" + BPF_STATE, "--setenv=VEER_RUNTIME_STATE_DIR=%s/state" % RUN,
            "--setenv=VEER_HOT_RESTART_MARKER=%s/hot-restart.marker" % RUN, "--setenv=TMPDIR=%s/tmp" % RUN,
+           *["--setenv=" + kv for kv in DAEMON_ENV],
            "nsenter", "--target=%d" % os.getpid(), "--net", "--mount", "--wdns=" + INSTALL, "--",
            INSTALL + "/veer", "--config", INSTALL + "/config.json")
         group = sh("systemctl", "show", "-p", "ControlGroup", "--value", self.unit)
@@ -1344,6 +1348,7 @@ def run(version, round_no):
 
 PROBE_PATHS = tuple(p for p in os.environ.get("AB_PROBE_PATHS", "/api/egress-nats /api/rules").split() if p)
 PROBE_N = int(os.environ.get("AB_PROBE_N", "1000"))
+PROBE_TAG = os.environ.get("AB_PROBE_TAG", "")
 
 
 def probe_api(version):
@@ -1359,9 +1364,10 @@ def probe_api(version):
     fresh_run_dir()
     sh("tar", "-xzf", AB + "/install.tgz", "-C", INSTALL)
     shutil.copy2(AB + "/bin/%s/veer" % version, INSTALL + "/veer")
-    name = "probe-%s" % version
+    name = "probe-%s%s" % (version, PROBE_TAG)
     log_path = RUN + "/veer.log"
-    result = {"version": version, "binary": version_line(INSTALL + "/veer"), "errors": [], "paths": {}}
+    result = {"version": version, "binary": version_line(INSTALL + "/veer"), "errors": [], "paths": {},
+              "daemon_env": DAEMON_ENV}
     topo = Topology(keys)
     service = Service(version, "probe")
     started = False
@@ -1401,6 +1407,10 @@ def probe_api(version):
             log(name, path, {k: (v.get("p50_ms"), v.get("p95_ms"), v.get("cpu_ms_per_call")) for k, v in out.items()})
         result["threads"] = sorted(open("/proc/%d/task/%s/comm" % (pid, t)).read().strip()
                                    for t in os.listdir("/proc/%d/task" % pid))
+        with open("/proc/%d/smaps_rollup" % pid) as f:
+            result["smaps_rollup"] = f.read()
+        with open("/proc/%d/status" % pid) as f:
+            result["thp_disabled"] = [l.strip() for l in f if l.startswith("THP_enabled")]
     except Exception as err:  # noqa: BLE001 - recorded, then the run fails
         result["errors"].append("%s: %s" % (type(err).__name__, err))
         log(name, "FAILED:", err)

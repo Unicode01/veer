@@ -267,3 +267,415 @@ veer, worker, keeper, sing-box or iperf3 process, and no /tmp/veer-*,
 - A daemon that exits before /readyz now fails the run at once with its
   log tail, instead of after 180 s.
 - The runner keeps the results and runs its checks when prepare fails.
+
+## 7. 5b: upgrade and rollback (2026-12-01)
+
+**Inputs**: the 5a packages and plugin bundle (§6). The rehearsal also
+uses:
+- the v0.4.2 GitHub release assets (`gh release download v0.4.2 -R
+  Unicode01/veer -p veer-linux-amd64.tar.gz -p sha256sums.txt`; SHA-256
+  86372b61...858b, as its sha256sums.txt says; `veer v0.4.2`) and v0.4.2's
+  own bootstrap.sh (`git show v0.4.2:bootstrap.sh`);
+- the candidate's sha256sums.txt and bootstrap.sh (riir).
+
+The release bundles of v0.4.2, d136a63 and the Rust candidate carry the
+same plugin versions: firewall 1.2.0, lan_core 1.5.2, pppoe_client 1.10.2,
+vtolocal 1.3.0, wan_core 1.8.1. `plugins/` is unchanged between them.
+
+**Tools** (crates/veer-app/tests/gocompat/, 0eafdeb):
+
+- **`ab_riir.py handover FROM TO`** (one wrapper run per hand-over).
+  - Setup: a fresh copy of the prepared install; FROM is started and
+    converged as in a 5a run.
+  - Live traffic:
+    - the long TCP streams through the 7080 forward and through the
+      egress NAT;
+    - a UDP stream through the NAT: `kit udp` sends one datagram every
+      10 ms from one socket; `kit udpecho` records every source
+      address:port it sees, so a kept NAT mapping shows as one peer.
+    - Every gap of 150 ms or more is recorded with its time.
+  - After `AB_HO_SETTLE` (20) s, an ab_state.py snapshot. `--resources`
+    (new) adds the plugins' configuration records.
+  - Then the hot restart as deploy.sh does it:
+    1. TO's `veer hot-restart check --json`;
+    2. `install -m 755` of TO over the binary;
+    3. the marker set;
+    4. `systemctl restart` of the unit (Delegate=yes, KillMode=process);
+    5. /readyz, the marker removed, convergence.
+  - After the restart: a snapshot after `AB_HO_AFTER` (20) s, and another
+    after `AB_HO_COUNT` (15) s and one dropped probe to 7081.
+  - What it records:
+    - the restart, readyz and convergence times;
+    - the streams;
+    - the daemon log split into FROM's run, the hand-over, TO's run and
+      the stop, with error, panic, adopted and cold lines;
+    - the process fates per role;
+    - the counters that went down, and whether the 7080 rule, the NAT and
+      the firewall's 7081 drop keep counting;
+    - the diff, and the state and pins left.
+- **`ab_riir.py handover-summary`**: the table below, and every
+  difference of each hand-over from go -> go.
+- **`ab_riir.py rehearsal`**: the release upgrade method, inside the
+  wrapper.
+  - Isolation:
+    - private tmpfs over /opt, /etc/systemd/system, /etc/sysctl.d,
+      /usr/local/bin and /tmp, so nothing deploy.sh writes reaches the
+      host;
+    - a `systemctl` shim (`ab_riir.py shim-systemctl`) runs deploy.sh's
+      unit `veer` as the transient unit veer-ab-rel, with the unit file's
+      Environment, Delegate, KillMode, limits and ExecStart, the start
+      entering the wrapper's namespaces;
+    - VEER_HOST_MOUNT_NAMESPACE names the wrapper's mount namespace;
+    - enable, disable and daemon-reload are only logged;
+    - the unit's sandboxing (ProtectSystem, ReadWritePaths, capabilities)
+      is not reproduced.
+  - Steps:
+    1. v0.4.2's bootstrap.sh installs v0.4.2 in release mode from a
+       file:// mirror (`VEER_INSTALL_PLUGINS=1`, `VEER_SKIP_DEPS=1`, no
+       kernel module).
+    2. Setup: the 5a plugin and kernel settings, vpn_core 0.13.0 copied
+       in, one plain restart, every plugin enabled, the 5a workload, live
+       traffic.
+    3. The candidate's bootstrap.sh upgrades from a file:// mirror of the
+       candidate package.
+    4. The same bootstrap.sh with `VEER_VERSION=v0.4.2` rolls back.
+  - Each step records: bootstrap's exit code and pre-check verdict;
+    /readyz every 100 ms; the plugin directories replaced or kept; the
+    daemon log; snapshots and diff; process fates; counters; stream gaps.
+- **`ab_riir_box.sh <stage> handover [pairs]`** (default `go:go rust:rust
+  go:rust rust:go`) and **`ab_riir_box.sh <stage> rehearsal`**: the same
+  lock, host checks and cleanup as the rounds. Stage directories
+  (`*-stage`) are no longer treated as leftovers: the first attempt lost
+  its stage that way to the A/B runner's cleanup.
+
+**How to run**: stage in /var/tmp/veer-5b-stage what §6 lists, plus
+veer-v042.tar.gz, sha256sums-v042.txt, sha256sums-rust.txt,
+bootstrap-v042.sh and bootstrap.sh. Then, as root and detached:
+`cd /var/tmp/veer-5b-stage && setsid nohup sh -c 'sh ab_riir_box.sh /var/tmp/veer-5b-stage handover > runner-handover.log 2>&1; sh ab_riir_box.sh /var/tmp/veer-5b-stage rehearsal > runner-rehearsal.log 2>&1' > /dev/null 2>&1 < /dev/null &`.
+The hand-overs take about 8 min and the rehearsal about 3 min. Clean up as
+in §6. For a control run with Go as the candidate, stage the Go package as
+veer-rust.tar.gz with its sha256sums.txt and riir-go-baseline's
+bootstrap.sh.
+
+**Hand-overs** (box as in §6, 02:52 local time, one run each; Go is
+d136a63, Rust is 471c3db):
+
+| Hand-over | UDP gap ms (lost) | TCP gap ms: forward / NAT | restart returned / readyz / converged (s) | old daemon's background-loop wait | adopted / cold lines | keeper, sing-box, worker | counters reset / still counting | diff lines | error lines: FROM / hand-over / TO / stop |
+|---|---|---|---|---|---|---|---|---|---|
+| go -> go | 82.1 (0) | 3371 / 28 | 0.48 / 11.18 / 13.6 | 0 s | 4 / 0 | kept, kept, replaced | 0 / yes | 3 | 2 / 0 / 0 / 0 |
+| rust -> rust | 14.9 (0) | 1694 / 26 | 2.26 / 12.25 / 14.6 | **2 s** | 4 / 0 | kept, kept, replaced | 0 / yes | 3 | 2 / 0 / 0 / 0 |
+| go -> rust | 13.9 (0) | 1705 / 99 | 0.19 / 10.19 / 12.5 | 0 s | 4 / 0 | kept, kept, replaced | 0 / yes | 3 | 2 / 0 / 0 / 0 |
+| rust -> go | 43.2 (0) | 3370 / 70 | 2.14 / 12.51 / 14.8 | **2 s** | 4 / 0 | kept, kept, replaced | 0 / yes | 3 | 2 / 0 / 0 / 0 |
+
+- handover-summary finds no difference from go -> go in the other three:
+  process fates, normalized diff, error, panic, cold and adoption lines,
+  state left.
+- The three diff lines are the same in all four:
+  - the `hot-restart` pin left in bpffs;
+  - the worker's new PID and start time.
+- The two error lines are FROM's startup vpn_core line (§6).
+- The UDP stream kept one NAT peer and lost nothing.
+- Every check passed except "stream-fwd no stall over 1 s", which fails
+  in all four (finding 2).
+
+**Release rehearsal** (03:00; run twice with the Rust candidate, once with
+Go d136a63 as the candidate for control):
+
+| Step | Rust candidate (both runs) | Go d136a63 as candidate |
+|---|---|---|
+| 1. v0.4.2 install (bootstrap, release mode) | rc 0, 3.3 s | rc 0, 3.3 s |
+| 2. setup | all 7 plugins active, converged by itself in 11 s | same |
+| 3. upgrade: bootstrap | rc 0, 13.1-13.4 s, verdict hot | rc 0, 13.2 s, verdict hot |
+| ... unready / old daemon's background-loop wait | 10.25-10.64 s / 0 s | 10.65 s / 0 s |
+| ... plugins | 5 bundled plugins reinstalled (same version, different files); vpn_core kept | all kept (files identical) |
+| ... processes | keeper and sing-box kept, worker replaced, maps and processes adopted | same |
+| ... streams | no gap over 1 s, no UDP loss | same |
+| ... diff | brlan's reply_ingress programs detached (tc attachments 30 -> 28), the pin, the worker | same |
+| ... checks | 20/20 | 20/20 |
+| 4. rollback to v0.4.2: bootstrap | rc 0, 13.7-14.8 s, verdict hot | rc 0, 13.7 s, verdict hot |
+| ... unready | 10.65 s | 10.65 s |
+| ... diff; checks | the worker only; 20/20 | same |
+| error lines; panics; cold lines | 0; 0; 0 | same |
+
+**Findings**:
+
+1. **Rust: the hot-restart stop can stall 2 s in the monitor loop.**
+   - Rust is FROM in four hot restarts here. In both hand-overs, its
+     stop_all logs `background loop monitor did not exit within 2s`, so
+     `systemctl restart` returns after 2.1-2.3 s instead of Go's
+     0.19-0.48 s, and the API is unready that much longer.
+   - In both rehearsal rollbacks it logs 0 s. Go logs 0 s in every stop.
+   - **Cause.** The plugin catalog watch woke its reader thread by closing
+     a pipe's write end. That pipe had no O_CLOEXEC, so every worker and
+     the process keeper forked after the watch opened held a copy, and
+     POLLHUP never came while one of them lived.
+     - On a hot restart the keeper outlives the daemon. The monitor loop's
+       drop guard then blocks joining the reader, and stop_all waits its
+       2 s limit for the loop.
+     - On a cold stop the workers and the keeper are killed before the
+       wait, so it never shows.
+     - In the rehearsal the keeper had been started by Go v0.4.2, so no
+       surviving process held a Rust pipe.
+   - **Evidence**, taken from /proc during the 2 s:
+     - the watch thread sits in ppoll on the inotify fd and the pipe;
+     - a tokio worker waits in a futex on the join;
+     - the keeper holds both ends of the pipe, and the daemon no longer
+       holds any.
+   - **Fix** (6b6f626):
+     - the pipe is close-on-exec, as every descriptor Go creates;
+     - `close` writes a byte, so the wake no longer depends on who holds
+       the write end.
+     - Two Linux tests fail without it: a forked child gets no copy and
+       `close` returns at once; and `stop_all` ends the monitor loop while
+       a forked process survives.
+     - It was the daemon's only non-stdio descriptor without O_CLOEXEC.
+   - **Verified** with a candidate built from the fix (the §8 package):
+     - Windows `riir_test -p veer-app`, plain and kfuncs: 1405 passed.
+     - The box unit suite, plain 1832 passed and kfuncs 1840 passed,
+       none failed.
+     - The four hand-overs again (04:20):
+
+| Hand-over | restart returned / readyz / converged (s) | background-loop wait | UDP gap ms | TCP gap ms: forward / NAT |
+|---|---|---|---|---|
+| go -> go | 0.56 / 10.87 / 13.2 | 0 s | 14.9 | 1699 / 32.5 |
+| rust -> rust | 0.20 / 10.43 / 12.8 | 0 s | 13.6 | 1712 / 25.4 |
+| go -> rust | 0.15 / 10.26 / 12.6 | 0 s | 16.0 | 1699 / 24.2 |
+| rust -> go | 0.52 / 10.88 / 13.2 | 0 s | 16.8 | 3361 / 27.4 |
+
+     handover-summary finds no difference from go -> go in any pair:
+     - 4 adopted lines and no cold line;
+     - 3 diff lines, and no counter reset;
+     - only the known startup error lines;
+     - keeper and sing-box kept, the worker replaced.
+     Only "stream-fwd no stall over 1 s" fails, in every pair
+     (finding 2). **5b passes.**
+2. **Baseline (Go too): the port forward's TCP stream stalls across a hot
+   restart in the hand-over harness.**
+   - It fails in all four hand-overs, go -> go included: 3.4 s when TO is
+     Go, 1.7 s when TO is Rust. Those look like TCP retransmission
+     backoff steps, so Rust's packet drop window is shorter.
+   - The NAT's TCP and UDP streams stay under 100 ms. The rehearsal's
+     forward shows no stall.
+   - Not a Rust regression. It is recorded as a follow-up for after RIIR.
+3. **Baseline: a hot restart from v0.4.2 detaches reply_ingress from the
+   LAN bridge.**
+   - Both candidates do it, Go d136a63 as well as Rust. brlan loses its
+     tcx reply_ingress programs, and they stay detached after the
+     rollback.
+   - Every forwarding check passes. A follow-up for after RIIR: which
+     daemon should attach them, and whether a LAN-side backend needs
+     them.
+4. **Expected: deploy.sh reinstalls same-version plugins whose files
+   differ.**
+   - The Rust package's bundled plugins are separate builds of the same
+     sources. deploy.sh reports `[重装] ... 插件包中的同版本文件不同` and
+     installs them. Go d136a63's bundle is byte-identical to v0.4.2's and
+     is kept.
+   - The workers restart on every hot restart either way.
+
+**Box state**: every wrapper run left the host as it found it: links lo
+and ens18, one default route, three rules, no named namespace. No unit,
+process or /tmp/veer-*, /var/tmp/veer-*, /dev/shm/bpffs-* entry was left.
+The stage directories were deleted after fetching the results (scratchpad
+g5b/out, not in the repository).
+
+## 8. 5c (part): the A/B rounds on the 5a workload (2026-12-01)
+
+Three rounds of each version at the defaults (`AB_IDLE=600`), run 01:08 to
+02:47 local time on the box, alternating Go and Rust. Inputs as in §6.
+The table shows the medians of three rounds each.
+- **Go spread** is Go's max - min.
+- **Allowed** is how much worse Rust may be: the larger of 5 % and Go's
+  spread (§3).
+
+The judgement is lower-is-better for every row.
+
+| Measure | Go | Rust | Go spread | Allowed | Verdict |
+|---|---|---|---|---|---|
+| cold start to /readyz (s) | 17.59 | 17.31 | 0.39 | 0.88 | pass |
+| idle CPU, service cgroup (% of a core, 600 s) | 1.633 | 1.478 | 0.128 | 0.128 | pass |
+| ... daemon / worker / keeper / managed | 1.223 / 0.398 / 0 / 0.012 | 1.100 / 0.362 / 0 / 0.015 | 0.072 / 0.051 / 0 / 0.007 | same | pass (each) |
+| memory idle, Pss (MB): daemon / worker / keeper / managed / total | 61.5 / 7.12 / 0.56 / 58.1 / 127.3 | 44.1 / 7.07 / 0.54 / 55.4 / 107.1 | | | pass (each, Rss and Anonymous too) |
+| memory peak under load, Pss (MB): daemon / total | 64.2 / 133.3 | 50.2 / 116.9 | | | pass (each, Rss and Anonymous too) |
+| API p50 / p95 (ms): /api/kernel/runtime | 0.49 / 1.08 | 0.48 / 0.84 | 0.03 / 0.49 | | pass / pass |
+| ... /api/plugins | 6.51 / 9.99 | 5.92 / 8.53 | 0.52 / 2.21 | | pass / pass |
+| ... /api/rules | 0.60 / 0.95 | 0.48 / 0.80 | 0.04 / 0.15 | | pass / pass |
+| ... /api/egress-nats | 0.87 / 1.80 | **1.00** / 1.61 | 0.08 / 1.27 | 0.08 / 1.27 | **fail** / pass |
+| action p50 / p95 (ms): vpn_core.inspect | 18.1 / 27.4 | 17.9 / 23.6 | | | pass / pass |
+| ... vpn_core.health_status | 22.7 / 39.0 | 15.3 / 29.0 | | | pass / pass |
+| ... lan_core.traffic_stats | 6.48 / 10.9 | 5.29 / 7.03 | | | pass / pass |
+| ... firewall.status | 11.2 / 17.3 | 8.59 / 11.7 | | | pass / pass |
+| ... vpn_core.apply | 1001 / 1021 | 1003 / 1037 | 4.9 / 5.0 | 50 / 51 | pass / pass |
+| ... lan_core.apply_network | 35.8 / 44.8 | 33.9 / 44.9 | 4.9 / 7.4 | | pass / pass |
+| reconcile: toggle until reconciled p50 / p95 (ms) | 507 / 514 | 510 / 517 | 2.1 / 4.3 | 25 / 26 | pass / pass |
+| reconcile: reported last_reconcile_ms p50 | 50 | 46 | | | pass |
+| WAN flap: CPU beyond idle per flap (ms): all / daemon / worker | 124 / 90 / 19 | 74 / 53 / 6 | | | pass (each) |
+
+61 of 62 measures pass (the full table is the runner's summary in
+results-20261201-010850.tgz). Notes:
+
+- **/api/egress-nats p50 is the only failure.**
+  - Rust is 0.06-0.33 ms slower in every round: 1.16 / 1.00 / 0.97 ms
+    against Go's 0.83 / 0.87 / 0.91 ms.
+  - Its p95 is lower, and so is the service CPU per call: 1.06 / 1.03 /
+    0.85 ms against 1.11 / 1.08 / 1.50 ms.
+  - The handler is the same as Go's: one link dump and one address dump
+    (veer-sys netinfo, a port of Go's netlink calls), then the stored NATs
+    with the plan status.
+  - It was rerun as §3 says, then profiled. Both are below.
+- **Round 1's Rust cold start took 24.3 s** (the others 17.3 and 17.0;
+  Go's 17.3-17.7). Its startup plugin reconcile took 12.2 s instead of
+  5.2 s: vpn_core's onReconcile returned its startup error (§6) 7 s later
+  than in the other rounds. Its idle CPU was also the highest of all six
+  runs (1.84 %). Both still pass on the medians. The 5-round rerun below
+  measures the cold start again.
+- The runner reported `failed=1` only because its cleanup deleted the 5b
+  agent's stage directory, staged while this run held the lock. The host
+  state was unchanged. The cleanup no longer touches `*-stage`
+  directories (§7).
+
+**Rerun** (03:15-03:43; 5 rounds of each version, `AB_IDLE=30
+AB_SETTLE=20 AB_FLAPS=3 AB_ACTION_N=5 AB_APPLY_N=3 AB_RECONCILE_N=3
+AB_API_N=1000`, for the API latencies and the cold start; its idle and
+flap numbers use windows too short to judge):
+
+| Measure | Go (5) | Rust (5) | Go spread | Allowed | Verdict |
+|---|---|---|---|---|---|
+| /api/egress-nats p50 / p95 (ms) | 0.76 / 1.34 | **0.96** / 1.46 | 0.02 / 0.24 | 0.038 / 0.24 | **fail** / pass |
+| /api/kernel/runtime p50 / p95 | 0.43 / 0.65 | 0.46 / 0.71 | 0.03 / 0.30 | | pass / pass |
+| /api/plugins p50 / p95 | 5.63 / 9.10 | 5.52 / 7.45 | | | pass / pass |
+| /api/rules p50 / p95 | 0.57 / 0.79 | 0.45 / 0.67 | | | pass / pass |
+| cold start to /readyz (s) | 17.07 | 16.88 (16.83-16.91) | 0.24 | 0.85 | pass |
+
+- The failure holds: Rust was 0.19-0.21 ms slower in every round.
+- Round 1's long Rust cold start did not come back.
+- One idle row "failed": the managed process (the same sing-box binary
+  for both), 0 against 0.033 % of a core. Over a 30 s window that is one
+  10 ms tick, not a measurement.
+
+**Profile** (`ab_riir.py probe-api VERSION`, new; `ab_riir_box.sh <stage>
+probe`):
+- Setup: each daemon converged on the 5a workload, without load.
+- Per path: 1000 timed calls; 1000 under `perf stat -p <daemon>`;
+  300 under `strace -c -f`; 10 under `strace -f -tt -T`.
+- Results for /api/egress-nats:
+
+| | Go | Rust |
+|---|---|---|
+| p50 / p95 (ms), 1000 calls | 0.73 / 1.20 | 0.92 / 1.29 |
+| service CPU per call (ms) | 0.93 | 0.80 |
+| context switches / CPU migrations / page faults per call (perf stat) | 15.4 / 2.4 / 0.25 | 6.3 / 0.37 / **85** |
+| mmap + munmap per call (strace -c) | 0.07 | **10.6** |
+
+The request thread's trace shows the cause:
+- Each `recvfrom` of the link dump (three datagrams) and of the address
+  dump (two) is preceded by `mmap(NULL, 69632, ...)` and followed by
+  `munmap`.
+- `NetlinkSocket::receive` (veer-sys) allocated a fresh zeroed 64 KiB
+  buffer for every datagram. musl's malloc serves that size with a new
+  mapping, so every datagram cost:
+  - an mmap;
+  - 16 page faults while zeroing it;
+  - an munmap with its TLB shootdown, in a process with dozens of
+    threads.
+- Go's heap reuses the buffer.
+- Every netlink dump of the daemon paid this. /api/egress-nats is the
+  only API path measured here that dumps.
+
+**Fix** (working tree):
+- `NetlinkSocket::receive` and veer-ebpf's netlink `execute` keep one
+  receive buffer per thread and reuse it, in a `thread_local`, taken and
+  put back, so a nested call gets its own.
+- The alignment padding past a datagram is zeroed, as it was in a fresh
+  buffer.
+
+**With the fix** (probe at 04:31, both versions, candidate
+`v0.0.0-0eafdebffdf7`):
+- Built with release.sh, `VEER_KFUNCS_SUPPORT=1`.
+- It also carries the 5b fix (§7).
+- scratchpad p5/rust-fix, sha256 a623c800...2848.
+
+| /api/egress-nats | Go | Rust before | Rust with the fix |
+|---|---|---|---|
+| p50 / p95 (ms) | 0.72 / 1.17 | 0.92 / 1.29 | 0.73 / 0.90 |
+| service CPU per call (ms) | 0.90 | 0.80 | 0.59 |
+| page faults per call | 0.7 | 85 | 7 |
+| mmap + munmap per call | 0.07 | 10.6 | 2.2 |
+
+About one mmap/munmap pair per call is left: some other allocation large
+enough for musl to map it. That is a lead for 5c's idle CPU work
+(allocator churn), not a failing measure.
+
+**Rerun with the netlink fix** (04:33-05:01; 5 rounds, the same short
+settings, candidate p5/rust-fix): 62 of 63 measures pass.
+- /api/egress-nats p50 now passes: 0.77 ms against Go's 0.78; p95 1.19
+  against 1.53.
+- **/api/kernel/runtime p50 fails**: 0.49 ms against Go's 0.44, where
+  Go's spread allows 0.04.
+  - Rust was 0.04-0.07 ms slower in every round, at a lower CPU per call
+    (0.26-0.32 ms against 0.30-0.39).
+  - The two batches before passed, but only just: 0.48 against 0.49 at
+    the 600 s settings, and 0.46 against 0.43 in the first rerun
+    (allowed 0.03).
+
+**Profile of /api/kernel/runtime** (probe, 2000 calls each, no load):
+
+| | Go | Rust (netlink fix) |
+|---|---|---|
+| p50 / p95 (ms) | 0.42 / 0.68 | 0.51 / 0.72 |
+| service CPU per call (ms) | 0.32 | 0.30 |
+| page faults per call | 0.2 | 3.6 |
+| mmap + munmap per call | 0.04 | 2.6 |
+| futex calls per call | 5 | 11 |
+
+The trace of one request shows where the time goes:
+1. A tokio worker reads the request and wakes a blocking-pool thread
+   (spawn_blocking).
+2. That thread runs the handler and maps a fresh 28 KiB block for the
+   JSON body (musl gives it its own mapping).
+3. It wakes a tokio worker, which writes the response and unmaps the
+   block.
+
+So it is the same musl allocation churn as the netlink buffer, now for
+the response body, plus the two thread hand-offs of every request. Go
+does all of it on one goroutine with a heap that keeps its memory.
+/api/rules pays the same hand-offs, and Rust is still faster there,
+because its handler work is cheaper than Go's.
+
+**Allocator experiment** (not committed; patch in scratchpad
+g5bfix/mimalloc-experiment.patch): mimalloc 3.3.2 (crate mimalloc 0.1.52)
+as the global allocator on Linux. The binary grows by 126 KB.
+- **mimalloc's defaults** (5 short rounds, 05:41-06:08):
+  - every API latency passes and is lower than Go's: p50 kernel/runtime
+    0.46 against 0.44, plugins 4.47 against 5.67, rules 0.46 against
+    0.58, egress-nats 0.66 against 0.77;
+  - CPU per call is 25-50 % below Go's;
+  - but the daemon's idle memory fails: Pss 89.6 MB against Go's 61.3
+    and Rust-musl's 44; Anonymous 65.6 against 25.9. mimalloc keeps
+    freed memory for a second and keeps per-thread pages across the
+    daemon's 42 threads (Go: 13).
+- **Its options**, set through the environment (MIMALLOC_*), on the
+  daemon only, measured after the API probe:
+
+| mimalloc options | daemon Pss / Anonymous / AnonHugePages (MB) | kernel/runtime p50 | egress-nats p50 |
+|---|---|---|---|
+| defaults | 81.1 / 56.6 / 10.0 | 0.42 | 0.61 |
+| purge_delay=0 | 56.6 / 32.2 / 4.0 | 0.46 | 0.63 |
+| purge_delay=0, page_full_retain=0 | 57.0 / 32.5 / 4.0 | 0.43 | 0.62 |
+| the above, allow_thp=0, arena_eager_commit=0 | 50.1 / 25.7 / 0 | 0.44 | 0.61 |
+| (Go, same probe) | 68.1 / 32.1 / 4.0 | 0.42 | 0.74 |
+
+`allow_thp=0` turns transparent huge pages off for the process with
+`prctl(PR_SET_THP_DISABLE)`. Children inherit that across exec: the
+plugin workers, the keeper and the managed sing-box/mihomo. The box (like
+Debian hosts) runs THP in `always` mode.
+
+**Status: blocked on a decision** (§3: a failing measure is fixed or
+blocked). The options:
+1. Keep musl's malloc. Accept /api/kernel/runtime's p50 gap of about
+   0.03-0.07 ms (Rust's CPU per call is lower).
+2. Adopt mimalloc with purge_delay=0 and page_full_retain=0, set in
+   code, THP left alone. Every API latency at or below Go's; the
+   daemon's Pss below Go's, its Anonymous about 6 MB above.
+3. Option 2 plus THP off for the daemon and, through inheritance, its
+   children.
