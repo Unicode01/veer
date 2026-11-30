@@ -2,14 +2,21 @@
 """Load veer's embedded eBPF collections on pinned distribution kernels.
 
 Each kernel boots in a disposable QEMU guest whose initramfs holds busybox,
-the cross-built `internal/app` test binary, the repository's eBPF sources and
-objects, and the bundled plugins' objects listed in PLUGIN_OBJECTS. The guest
-runs TestLoadEmbeddedKernelCollectionsSmoke, which loads the TC, TC-stats, XDP
+a static Rust veer-app library test binary (x86_64 musl: cargo-zigbuild test
+--no-run --lib --target x86_64-unknown-linux-musl -p veer-app, after
+scripts/build-ebpf.sh, so it embeds the core objects) and the bundled
+plugins' objects listed in PLUGIN_OBJECTS. The guest runs the Rust ports of
+TestLoadEmbeddedKernelCollectionsSmoke, which loads the TC, TC-stats, XDP
 and XDP-stats collections and the XDP plugin dispatcher the way the runtime
-does, and TestLoadBundledPluginObjectsSmoke, which loads each plugin object
-behind that dispatcher the way the XDP plugin runtime does. A verifier that
-rejects any program, or a skipped test, fails the check. With --host the same
-tests also run on the kernel this script runs on, such as a CI runner's.
+does, and of TestLoadBundledPluginObjectsSmoke, which loads each plugin
+object behind that dispatcher the way the XDP plugin runtime does (TESTS, by
+exact libtest name). A verifier that rejects any program, a test that is
+missing from the binary or does not pass, or a skipped test (a `skip:` or
+`skipped:` line) fails the check. With --host the same tests also run on the
+kernel this script runs on, such as a CI runner's, inside the root test
+wrapper (crates/veer-app/tests/gocompat/netns_wrap.sh: a private network
+and mount namespace). --vmlinuz boots a kernel image already on this
+machine as one more guest, without a download.
 
 Older verifiers are the ones that break: on Ubuntu 22.04's first kernel
 (5.15.0-25) a single BPF-to-BPF call in the TC object once pushed
@@ -62,10 +69,18 @@ KERNELS = {
          "https://snapshot.debian.org/archive/debian/20260704T211317Z" + DEBIAN_SIGNED),
     ),
 }
-TESTS = ("TestLoadEmbeddedKernelCollectionsSmoke", "TestLoadBundledPluginObjectsSmoke")
-TEST_PATTERN = "^(" + "|".join(TESTS) + ")$"
-# Bundled plugin objects TestLoadBundledPluginObjectsSmoke loads, relative to
-# the repository root (scripts/build-plugin-ebpf.sh builds them).
+# The Rust ports (veer-app, `#[ignore]`d root tests) of
+# TestLoadEmbeddedKernelCollectionsSmoke and TestLoadBundledPluginObjectsSmoke.
+TESTS = (
+    "kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke",
+    "kernel_plugin_xdp_linux::tests::root_load_bundled_plugin_objects_smoke",
+)
+# libtest: root and unit tests alike, one at a time, their output shown (the
+# skip lines among it).
+TEST_ARGS = ("--include-ignored", "--exact", "--test-threads=1", "--show-output") + TESTS
+# Bundled plugin objects the plugin smoke test loads, relative to the
+# repository root (scripts/build-plugin-ebpf.sh builds them); the test reads
+# them from VEER_TEST_PLUGINS_DIR (the guest's /repo/plugins).
 PLUGIN_OBJECTS = ("plugins/firewall/firewall.o",)
 INIT = f"""#!/bin/sh
 export PATH=/bin
@@ -74,14 +89,17 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev 2>/dev/null
 mount -t tmpfs tmp /tmp
 echo "GUEST_KERNEL $(uname -r)"
-cd /repo/internal/app
-FORWARD_RUN_KERNEL_LOAD_SMOKE=1 ./veer.test -test.run '{TEST_PATTERN}' -test.count=1 -test.v > /tmp/out.txt 2>&1
+cd /repo
+export VEER_TEST_PLUGINS_DIR=/repo/plugins TMPDIR=/tmp
+./veer-app.test {" ".join(TEST_ARGS)} > /tmp/out.txt 2>&1
 echo "GUEST_RC $?"
 cat /tmp/out.txt
 echo "GUEST_END"
 poweroff -f
 """
 APPLETS = ("sh", "mount", "poweroff", "cat", "echo", "uname")
+WRAPPER = ROOT / "crates/veer-app/tests/gocompat/netns_wrap.sh"
+SKIP_LINE = re.compile(r"^skip(ped)?([: ]|$)", re.MULTILINE)
 
 
 def fetch_kernel(name, cache):
@@ -176,7 +194,7 @@ def busybox_libraries(busybox):
 def build_initramfs(path, busybox, test_binary):
     with gzip.open(path, "wb", compresslevel=1) as compressed:
         archive = NewcArchive(compressed)
-        for directory in ("bin", "proc", "sys", "dev", "tmp", "repo", "repo/internal", "repo/internal/app"):
+        for directory in ("bin", "proc", "sys", "dev", "tmp", "repo"):
             archive.directory(directory)
         archive.file("bin/busybox", busybox, 0o755)
         for applet in APPLETS:
@@ -191,18 +209,8 @@ def build_initramfs(path, busybox, test_binary):
                     made.add(directory)
             archive.file(str(library)[1:], library.resolve(), 0o755)
         archive.text("init", INIT, 0o755)
-        # The smoke test finds the repository by go.mod and checks that the
-        # objects are newer than their sources.
-        archive.file("repo/go.mod", ROOT / "go.mod")
-        ebpf = ROOT / "internal/app/ebpf"
-        archive.directory("repo/internal/app/ebpf")
-        # Sorted paths list every directory before what it holds.
-        for source in sorted(ebpf.rglob("*")):
-            name = "repo/internal/app/ebpf/" + source.relative_to(ebpf).as_posix()
-            if source.is_dir():
-                archive.directory(name)
-            elif source.is_file():
-                archive.file(name, source)
+        # The core objects are embedded in the test binary; the plugin
+        # objects are read from the plugins directory.
         for relative in PLUGIN_OBJECTS:
             parts = relative.split("/")
             for depth in range(1, len(parts)):
@@ -211,7 +219,7 @@ def build_initramfs(path, busybox, test_binary):
                     archive.directory(directory)
                     made.add(directory)
             archive.file("repo/" + relative, ROOT / relative)
-        archive.file("repo/internal/app/veer.test", test_binary, 0o755)
+        archive.file("repo/veer-app.test", test_binary, 0o755)
         archive.close()
 
 
@@ -240,30 +248,38 @@ def boot(name, kernel, initramfs, memory, output):
 
 
 def run_host(test_binary, output):
-    """Runs the tests on this machine's kernel, as root, from the checkout."""
+    """Runs the tests on this machine's kernel, as root, from the checkout,
+    in the root test wrapper (a private network and mount namespace)."""
     started = time.monotonic()
     print(f"run on the host kernel {os.uname().release}", flush=True)
-    env = dict(os.environ, FORWARD_RUN_KERNEL_LOAD_SMOKE="1")
-    try:
-        result = subprocess.run([str(test_binary), "-test.run", TEST_PATTERN, "-test.count=1", "-test.v"],
-                                cwd=ROOT / "internal/app", env=env, capture_output=True, text=True,
-                                errors="replace", timeout=900, check=False)
-        text, code = result.stdout + result.stderr, result.returncode
-    except subprocess.TimeoutExpired as expired:
-        partial = expired.stdout or b""
-        if isinstance(partial, bytes):
-            partial = partial.decode(errors="replace")
-        text, code = partial + "\nhost run timed out\n", "timeout"
+    with tempfile.TemporaryDirectory(prefix="veer-kernel-load-host-") as scratch:
+        command = ["sh", str(WRAPPER), "--tag", "kernel-load", "--scratch", str(Path(scratch) / "tmp"), "--",
+                   "env", f"VEER_TEST_PLUGINS_DIR={ROOT / 'plugins'}", str(test_binary), *TEST_ARGS]
+        try:
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                                    errors="replace", timeout=900, check=False)
+            text, code = result.stdout + result.stderr, result.returncode
+        except subprocess.TimeoutExpired as expired:
+            partial = expired.stdout or b""
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+            text, code = partial + "\nhost run timed out\n", "timeout"
     (output / "host-console.log").write_text(text, encoding="utf-8")
     report = f"GUEST_KERNEL {os.uname().release}\nGUEST_RC {code}\n{text}"
     return summarize("host", report, started)
 
 
 def summarize(name, report, started):
-    passed = ("GUEST_RC 0\n" in report and all(f"--- PASS: {test} " in report for test in TESTS)
-              and "--- SKIP" not in report and "--- FAIL" not in report)
+    # The last libtest summary must count every named test as passed (a
+    # test's own log lines can split its `test <name> ... ok` line), and no
+    # test may print a skip line.
+    summaries = re.findall(r"^test result: .*$", report, re.MULTILINE)
+    passed = ("GUEST_RC 0\n" in report and bool(summaries)
+              and summaries[-1].startswith(f"test result: ok. {len(TESTS)} passed; 0 failed;")
+              and not SKIP_LINE.search(report))
     if passed:
-        lines = [line for line in report.splitlines() if line.startswith(("GUEST_", "=== RUN", "--- "))]
+        lines = [line for line in report.splitlines()
+                 if line.startswith(("GUEST_", "running ", "test ", "host ", "TMPDIR "))]
     else:
         lines = report.splitlines()[-80:]
     print("\n".join(line[:300] for line in lines), flush=True)
@@ -271,10 +287,24 @@ def summarize(name, report, started):
     return passed
 
 
+def require_test_names(test_binary):
+    """Every name in TESTS must exist: libtest passes an --exact filter
+    that matches nothing."""
+    try:
+        listed = subprocess.run([str(test_binary), "--list", "--include-ignored", "--exact", *TESTS],
+                                capture_output=True, text=True, timeout=120, check=False).stdout
+    except OSError as error:
+        return f"cannot run {test_binary} here to list its tests: {error}"
+    found = [line[:-len(": test")] for line in listed.splitlines() if line.endswith(": test")]
+    missing = [test for test in TESTS if test not in found]
+    return f"{test_binary} lacks the tests {', '.join(missing)}" if missing else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--test-binary", required=True, type=Path,
-                        help="static test binary: CGO_ENABLED=0 go test -c ./internal/app")
+                        help="static veer-app library test binary (x86_64 musl): "
+                             "cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app")
     parser.add_argument("--kernels", default=",".join(KERNELS),
                         help="comma-separated subset of: " + ", ".join(KERNELS))
     parser.add_argument("--memory", type=int, default=1024)
@@ -282,18 +312,29 @@ def main():
     parser.add_argument("--cache", type=Path, help="keep downloaded kernel packages here")
     parser.add_argument("--host", action="store_true",
                         help="also run the tests on the kernel this script runs on (needs root)")
+    parser.add_argument("--vmlinuz", action="append", default=[], metavar="NAME=PATH",
+                        help="also boot this kernel image of this machine as guest NAME (no download)")
     args = parser.parse_args()
     names = [name.strip() for name in args.kernels.split(",") if name.strip()]
     unknown = [name for name in names if name not in KERNELS]
     if unknown:
         parser.error(f"unknown kernels: {', '.join(unknown)}")
-    if not names and not args.host:
-        parser.error("nothing to check: no --kernels and no --host")
+    local = {}
+    for item in args.vmlinuz:
+        name, _, path = item.partition("=")
+        if not name or not path or name in KERNELS or name == "host" or name in local:
+            parser.error(f"--vmlinuz wants a new NAME=PATH: {item}")
+        if not Path(path).is_file():
+            parser.error(f"missing kernel image: {path}")
+        local[name] = Path(path).resolve()
+    guests = names + list(local)
+    if not guests and not args.host:
+        parser.error("nothing to check: no --kernels, no --vmlinuz and no --host")
     if args.memory < 512:
         parser.error("the guest needs at least 512 MiB")
     busybox = None
-    if names:
-        for command in ("qemu-system-x86_64", "dpkg-deb", "curl", "ldd"):
+    if guests:
+        for command in ("qemu-system-x86_64", "ldd") + (("dpkg-deb", "curl") if names else ()):
             if shutil.which(command) is None:
                 parser.error(f"required command is unavailable: {command}")
         busybox = shutil.which("busybox")
@@ -303,9 +344,9 @@ def main():
         parser.error("--host loads eBPF programs and needs root")
     if not args.test_binary.is_file():
         parser.error(f"missing test binary: {args.test_binary}")
-    for name in ("forward-tc-bpf.o", "forward-xdp-bpf.o"):
-        if not (ROOT / "internal/app/ebpf" / name).is_file():
-            parser.error(f"missing eBPF object {name}; run sh scripts/build-ebpf.sh first")
+    problem = require_test_names(args.test_binary.resolve())
+    if problem:
+        parser.error(problem)
     for relative in PLUGIN_OBJECTS:
         if not (ROOT / relative).is_file():
             parser.error(f"missing plugin object {relative}; run sh scripts/build-plugin-ebpf.sh first")
@@ -316,11 +357,13 @@ def main():
         cache = args.cache.resolve() if args.cache else directory
         cache.mkdir(parents=True, exist_ok=True)
         initramfs = directory / "initramfs.gz"
-        if names:
+        if guests:
             build_initramfs(initramfs, Path(busybox).resolve(), args.test_binary.resolve())
-        for name in names:
-            if not boot(name, fetch_kernel(name, cache), initramfs, args.memory, args.output.resolve()):
+        for name in guests:
+            kernel = local[name] if name in local else fetch_kernel(name, cache)
+            if not boot(name, kernel, initramfs, args.memory, args.output.resolve()):
                 failed.append(name)
+    names = guests
     if args.host:
         names.append("host")
         if not run_host(args.test_binary.resolve(), args.output.resolve()):

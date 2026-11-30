@@ -14,6 +14,12 @@ path = "src/lib.rs"
 name = "veer-ebpf-spike"
 path = "src/bin/veer-ebpf-spike.rs"
 
+# The plugin loader of the optional kernel module's packet checks
+# (scripts/verify-kfuncs-packets.py; port of the Go scripts/kfuncs-test-loader).
+[[bin]]
+name = "veer-kfuncs-test-loader"
+path = "src/bin/veer-kfuncs-test-loader.rs"
+
 [dependencies]
 # ELF/BTF parsing and relocation only, vendored with small patches
 # (third_party/aya-obj/RIIR-PATCHES.md). Without its `std` feature, so the

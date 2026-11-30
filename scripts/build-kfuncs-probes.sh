@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Compiles the probes a `-tags veer_kfuncs` binary embeds. They call the module's
+# Compiles the probes a `--features veer_kfuncs` veer embeds. They call the module's
 # kfuncs through BTF resolved at load time, so they do not depend on the kernel
 # the module is later built for; releases build them without any module.
 set -eu

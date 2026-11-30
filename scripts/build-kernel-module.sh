@@ -10,4 +10,4 @@ case "$release" in ''|*[!a-zA-Z0-9._+-]*) echo "invalid kernel release" >&2; exi
 mkdir -p "$ROOT_DIR/kernel/$release"
 install -m 0644 "$module" "$ROOT_DIR/kernel/$release/veer_kfuncs.ko"
 sh "$ROOT_DIR/scripts/build-kfuncs-probes.sh"
-echo "optional kernel module: kernel/$release/veer_kfuncs.ko (build Go with -tags veer_kfuncs)"
+echo "optional kernel module: kernel/$release/veer_kfuncs.ko (build veer with --features veer_kfuncs)"

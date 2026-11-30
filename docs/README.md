@@ -579,18 +579,25 @@ CI 另外启动官方 Alpine 3.19.8 和 Rocky Linux 9.8 云镜像的 QEMU VM，�
 在装有 QEMU、genisoimage 和 OpenSSH 的 Linux 主机上可复现 VM 验收（可用时使用 KVM，否则使用 TCG）：
 
 ```bash
-sh scripts/build-all-ebpf.sh
-CGO_ENABLED=0 go build -o /tmp/veer-vm-binary .
-CGO_ENABLED=0 go test -c -o /tmp/veer-vm.test ./internal/app
-python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
-python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
+VEER_NATIVE_TRIPLES="x86_64-linux-gnu x86_64-linux-musl" sh scripts/build-all-ebpf.sh
+cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer
+cp target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
+# 静态 musl 的 veer-app 测试二进制：cargo 输出的 Executable 路径
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
+cp <上一步输出的 unittests 可执行文件> /tmp/veer-vm.test
+# 启动 daemon 的测试仍由 Go 原测试作黑盒驱动（docs/riir/phase4.md §10）
+sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
+python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
+python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
 ```
 
 旧内核的 eBPF verifier 比新内核更容易拒绝程序：Ubuntu 22.04 初版内核（5.15.0-25）上，TC 对象里的一次 BPF-to-BPF 调用曾使 `forward_ingress_v4_egress_nat` 超过 100 万条指令的处理上限，整个 TC 数据面因此退回用户态，而新内核照常加载。CI 因此还用 QEMU 依次启动 Debian 11（5.10.0-32）、Ubuntu 22.04 初版（5.15.0-25）、Ubuntu 22.04 更新（5.15.0-203）和 Debian 12（6.1.0-50）的发行版内核，在其中用运行时的加载方式载入嵌入的 TC、TC-stats、XDP、XDP-stats 对象和 XDP 插件 dispatcher，任一程序被拒绝或测试被跳过即失败。内核包固定版本并校验 SHA256，从会长期保留该文件的归档下载（Launchpad、archive.debian.org、snapshot.debian.org）。这项检查只证明能加载，不跑转发流量。本地需要 QEMU、busybox 和 dpkg-deb：
 
 ```bash
 sh scripts/build-ebpf.sh
-CGO_ENABLED=0 go test -c -o /tmp/veer-kernel-load.test ./internal/app
+sh scripts/build-plugin-ebpf.sh
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
+cp <上一步输出的 unittests 可执行文件> /tmp/veer-kernel-load.test
 python3 scripts/verify-kernel-load-matrix.py --test-binary /tmp/veer-kernel-load.test
 ```
 

@@ -1,8 +1,10 @@
-//! Port of kernel_module_linux_test.go and
-//! kernel_module_source_linux_test.go (Linux with the `veer_kfuncs`
-//! feature). TestOptionalKernelModuleWANRecovery drives wan_core through
-//! the plugin control runtime and moves with it (3c); like Go it needs
-//! VEER_RUN_KFUNCS_TESTS=1 and a loaded module.
+//! Port of kernel_module_linux_test.go, kernel_module_source_linux_test.go
+//! and kernel_module_wan_linux_test.go (Linux with the `veer_kfuncs`
+//! feature). TestOptionalKernelModuleActualAPI and
+//! TestOptionalKernelModuleWANRecovery need root, VEER_RUN_KFUNCS_TESTS=1
+//! and the matching module loaded, as in Go (scripts/verify-kernel-module.sh
+//! runs them in its `module` phase); without the variable they print a
+//! `skip:` line, which that gate rejects.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -189,7 +191,7 @@ fn lifecycle_lock_symlink_is_rejected() {
 #[ignore = "needs veer_kfuncs headers (root, the matching module loaded, VEER_RUN_KFUNCS_TESTS=1)"]
 fn kfuncs_optional_kernel_module_actual_api() {
     if std::env::var("VEER_RUN_KFUNCS_TESTS").as_deref() != Ok("1") {
-        eprintln!("set VEER_RUN_KFUNCS_TESTS=1 with the matching module loaded");
+        eprintln!("skip: set VEER_RUN_KFUNCS_TESTS=1 with the matching module loaded");
         return;
     }
     probe_optional_kernel_module().unwrap();
@@ -198,6 +200,95 @@ fn kfuncs_optional_kernel_module_actual_api() {
     assert!(optional_kernel_module_feature_status().available);
     assert!(optional_kernel_module_ingress_feature_status().available);
     assert!(optional_kernel_module_wan_feature_status().available);
+}
+
+// kernel_module_wan_linux_test.go TestOptionalKernelModuleWANRecovery:
+// two wan_core sessions on helper-owned veerwan boundaries (the module's
+// link kind); ten times over, wan0's link is deleted and a foreign dummy of
+// the same name put in its place, which the repair timer must leave alone
+// and never publish as usable; once that one is deleted too, the repair
+// makes a new veerwan link with the session's address, a prepared L2
+// redirect and a fresh ownership record, while wan1 stays untouched. The
+// teardowns remove both links. Like Go it runs in a network namespace of
+// its own (the test binary re-run under `unshare`).
+#[test]
+#[ignore = "root: the matching veer_kfuncs module loaded (VEER_RUN_KFUNCS_TESTS=1); wan_core in a network namespace of its own"]
+fn root_optional_kernel_module_wan_recovery() {
+    use veer_gocompat::json;
+
+    use crate::model::PluginOwnedLinkClaim;
+    use crate::plugin_control_net::PluginControlNetDummyRequest;
+    use crate::plugin_control_runtime::test_support::plugin_action_by_id_for_test;
+    use crate::plugin_integration_test_support as itest;
+    use crate::plugin_resource_ownership::{plugin_owned_link_identity_matches, PLUGIN_OWNED_RESOURCE_TYPE_LINK};
+
+    if std::env::var("VEER_RUN_KFUNCS_TESTS").as_deref() != Ok("1") {
+        eprintln!("skip: requires the matching optional module on an isolated test host (VEER_RUN_KFUNCS_TESTS=1)");
+        return;
+    }
+    if itest::run_in_isolated_netns(module_path!(), "root_optional_kernel_module_wan_recovery") {
+        return;
+    }
+    let h = itest::load_plugin_integration_control_runtime_for_test("wan_core");
+    let (plugin, db, rt) = (&h.plugin, &h.db.db, &h.rt);
+    let apply = plugin_action_by_id_for_test(plugin, "apply_session");
+    for i in 0..2 {
+        let payload = format!(
+            r#"{{"key":"wan{i}","driver":"pppoe","state":"up","usable":true,"handoff_mode":"direct_gro","local_interface":"veerwan{i}","ipv4":"169.254.241.{}","mtu":1492,"interface_preparation":{{"local_gso":{{"max_size":65536,"max_segs":65535}},"local_offloads":{{"gro":true,"sg":true,"gso":true,"tso":true}}}}}}"#,
+            i + 1
+        );
+        rt.apply_action(plugin, &apply, payload.as_bytes()).unwrap_or_else(|err| panic!("apply_session wan{i}: {err:#}"));
+    }
+    let net_admin = rt.ext.net_admin.lock().clone().expect("the runtime has a net admin");
+    let other = net_admin.link_get("veerwan1").unwrap_or_else(|err| panic!("veerwan1: {err:#}"));
+    for round in 0..10 {
+        let previous = net_admin.link_get("veerwan0").unwrap_or_else(|err| panic!("round {round}: veerwan0: {err:#}"));
+        net_admin.link_delete("veerwan0").unwrap_or_else(|err| panic!("round {round}: delete veerwan0: {err:#}"));
+        // A same-name foreign device must be preserved, never adopted as a
+        // usable WAN or deleted by this profile's failed reconciliation.
+        let foreign = net_admin
+            .link_ensure_dummy(&PluginControlNetDummyRequest { name: "veerwan0".into(), mtu: 1400, up: true, ..Default::default() })
+            .unwrap_or_else(|err| panic!("round {round}: foreign dummy: {err:#}"));
+        itest::fire_plugin_timer_for_test(rt, "wan_core", "wan_repair");
+        let current = net_admin.link_get("veerwan0");
+        assert!(
+            current.as_ref().is_ok_and(|current| current.kind == "dummy" && current.if_index == foreign.link.if_index && current.mtu == 1400),
+            "round {round}: foreign device changed: {current:?}"
+        );
+        let status = veer_store::get_plugin_record(db, "wan_core", "status", "wan0");
+        assert!(status.as_ref().is_ok_and(|status| !status.enabled), "round {round}: foreign boundary published usable: {status:?}");
+        net_admin.link_delete("veerwan0").unwrap_or_else(|err| panic!("round {round}: delete the foreign dummy: {err:#}"));
+        itest::fire_plugin_timer_for_test(rt, "wan_core", "wan_repair");
+        let current = match net_admin.link_get("veerwan0") {
+            Ok(current) if current.kind == "veerwan" && current.if_index != previous.if_index => current,
+            other => panic!("round {round}: repair failed: {other:?}"),
+        };
+        itest::assert_link_has_cidr("veerwan0", "169.254.241.1/32");
+        let link = veer_sys::netlink::link_by_name("veerwan0").unwrap_or_else(|err| panic!("round {round}: veerwan0: {err:#}"));
+        let prepared = crate::kernel_egress_nat_redirect_linux::resolve_kernel_egress_nat_prepared_l2_redirect(&link);
+        assert!(prepared.as_ref().is_ok_and(|(src, dst)| src == dst && *src != [0u8; 6]), "round {round}: prepared L2: {prepared:?}");
+        let owned = match veer_store::plugin_owned_resource_or_nil(db, PLUGIN_OWNED_RESOURCE_TYPE_LINK, "veerwan0") {
+            Ok(Some(owned)) => owned,
+            other => panic!("round {round}: ownership: {other:?}"),
+        };
+        let claim: PluginOwnedLinkClaim =
+            json::from_slice(owned.metadata_json.as_bytes()).unwrap_or_else(|err| panic!("round {round}: ownership claim: {err:#}"));
+        assert!(
+            plugin_owned_link_identity_matches(&current, claim.if_index, &claim.kind, &claim.mac),
+            "round {round}: stale ownership: {current:?} {claim:?}"
+        );
+        let stable = net_admin.link_get("veerwan1");
+        assert!(
+            stable.as_ref().is_ok_and(|stable| stable.if_index == other.if_index && stable.mac == other.mac),
+            "round {round}: unrelated WAN changed: {stable:?}"
+        );
+    }
+    let teardown = plugin_action_by_id_for_test(plugin, "teardown");
+    for i in 0..2 {
+        rt.apply_action(plugin, &teardown, format!(r#"{{"key":"wan{i}","forget":true}}"#).as_bytes())
+            .unwrap_or_else(|err| panic!("teardown wan{i}: {err:#}"));
+        itest::assert_link_absent(&format!("veerwan{i}"));
+    }
 }
 
 // End to end on a host with the running kernel's headers (not in Go, whose

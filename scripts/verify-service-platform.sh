@@ -121,9 +121,10 @@ journalctl -u "$SERVICE_NAME" --no-pager -o cat > "${INSTALL_DIR}/service.log"
 if [[ "$format" == go ]]; then
     skipped='--- SKIP:' passed='--- PASS: TestPluginNativeWorkerServiceLaunch'
 else
-    skipped='skip:' passed='test result: ok. 1 passed'
+    # The Rust tests print skip: or skipped: lines.
+    skipped='skip:|skipped:' passed='test result: ok. 1 passed'
 fi
-if grep -F -- "$skipped" "${INSTALL_DIR}/service.log"; then
+if grep -E -- "$skipped" "${INSTALL_DIR}/service.log"; then
     echo 'deployment service plugin worker test was skipped' >&2
     exit 1
 fi

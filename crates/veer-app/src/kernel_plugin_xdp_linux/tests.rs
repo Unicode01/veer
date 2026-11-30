@@ -357,4 +357,86 @@ fn root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd() {
     let _ = std::fs::remove_dir_all(&bpf_root);
 }
 
+// ---- plugin_object_load_smoke_linux_test.go ----
+
+/// Go `bundledXDPPluginObjects`: the bundled plugins' XDP objects, relative
+/// to the bundled plugins directory (Go: to the repository root), and the
+/// section of the program the plugin hooks into the dispatcher.
+/// scripts/verify-kernel-load-matrix.py copies these files into its guests.
+const BUNDLED_XDP_PLUGIN_OBJECTS: &[(&str, &str, &str)] = &[("firewall", "firewall/firewall.o", "xdp/veer/firewall")];
+
+/// Go `bundledPluginSmokeFrame`: an Ethernet/IPv4/TCP SYN to port 22.
+fn bundled_plugin_smoke_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; 14 + 20 + 20];
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut frame[14..34];
+    (ip[0], ip[8], ip[9]) = (0x45, 64, 6);
+    ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+    ip[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    ip[16..20].copy_from_slice(&[198, 51, 100, 1]);
+    let tcp = &mut frame[34..];
+    tcp[0..2].copy_from_slice(&40000u16.to_be_bytes());
+    tcp[2..4].copy_from_slice(&22u16.to_be_bytes());
+    (tcp[12], tcp[13]) = (5 << 4, 0x02);
+    frame
+}
+
+// TestLoadBundledPluginObjectsSmoke: each bundled XDP plugin object loaded
+// the way the XDP plugin runtime does (load_kernel_xdp_plugin_object): the
+// verified spec, the dispatcher's program chain in place of the object's
+// own, the runtime's collection options. Then one frame runs through the
+// program: with its maps still empty a plugin must hand the packet on, and
+// the dispatcher's continue slot passes it. A verifier rejection fails here
+// first, instead of when a user binds the plugin.
+// scripts/verify-kernel-load-matrix.py runs it on every pinned distribution
+// kernel. The objects come from the bundled plugins directory
+// (`VEER_TEST_PLUGINS_DIR`, default this checkout's plugins/), as built by
+// scripts/build-plugin-ebpf.sh.
+#[test]
+#[ignore = "root: loads the bundled plugin objects into the kernel"]
+fn root_load_bundled_plugin_objects_smoke() {
+    use veer_ebpf::program::RunOptions;
+
+    use crate::kernel_runtime_linux::{ensure_memlock, kernel_memlock_status};
+    use crate::plugin_object::load_verified_plugin_object_collection_spec;
+
+    if let Some(err) = ensure_memlock() {
+        eprintln!("memlock auto-raise unavailable: {err} ({})", kernel_memlock_status());
+    }
+    let dispatcher = load_kernel_xdp_plugin_dispatcher().unwrap_or_else(|err| panic!("load xdp plugin dispatcher: {err:#}"));
+    let pieces = kernel_xdp_plugin_collection_pieces(Some(&dispatcher)).unwrap_or_else(|err| panic!("{err:#}"));
+    let plugins = crate::plugin_integration_test_support::bundled_plugins_source_dir();
+    for (plugin, object, section) in BUNDLED_XDP_PLUGIN_OBJECTS {
+        let path = plugins.join(object);
+        let data = std::fs::read(&path).unwrap_or_else(|err| panic!("{plugin}: {} is not built (scripts/build-plugin-ebpf.sh): {err}", path.display()));
+        let spec = load_verified_plugin_object_collection_spec(&path.to_string_lossy(), &hash_plugin_runtime_source(&data))
+            .unwrap_or_else(|err| panic!("{plugin}: load spec: {err:#}"));
+        assert!(
+            spec.maps.get(KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAP_NAME).is_some_and(|chain| chain.map_type == MapType::PROGRAM_ARRAY
+                && chain.max_entries >= KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAX_ENTRIES),
+            "{plugin}: object does not declare {KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAP_NAME} as a program array of at least {KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAX_ENTRIES} entries"
+        );
+        let program_name = spec.programs.iter().filter(|(_, program)| program.section_name == *section).map(|(name, _)| name.clone()).last();
+        let program_name = match program_name {
+            Some(name) if spec.programs[&name].program_type == ProgramType::XDP => name,
+            _ => panic!("{plugin}: object has no XDP program in section {section}"),
+        };
+        let replacements = [(KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAP_NAME.to_string(), pieces.prog_chain)].into_iter().collect();
+        let coll = match Collection::new_with_options(&spec, &CollectionOptions::kernel(replacements)) {
+            Ok(coll) => coll,
+            Err(err) => {
+                crate::kernel_plugin_pipeline_linux::log_kernel_verifier_details(&err);
+                panic!("{plugin}: load {} into kernel {}: {err}", path.display(), crate::kernel_runtime_linux::kernel_release());
+            }
+        };
+        let frame = bundled_plugin_smoke_frame();
+        let ret = coll.programs[&program_name]
+            .run(&RunOptions { data: &frame, ..Default::default() })
+            .unwrap_or_else(|err| panic!("{plugin}: run {program_name}: {err}"))
+            .retval;
+        // XDP_PASS
+        assert_eq!(ret, 2, "{plugin}: {program_name} returned {ret} for a frame with empty maps, want XDP_PASS");
+    }
+}
+
 pub(crate) mod root;
