@@ -550,6 +550,12 @@ fn plugin_catalog_matches_go() {
             *skipped.entry("os_error_text").or_default() += 1;
             continue;
         }
+        // Recorded on amd64: a plugin limited to one architecture is
+        // accepted or rejected by the host's (x86_64 runs them).
+        if case.name.starts_with("compat_host_architectures_") && std::env::consts::ARCH != "x86_64" {
+            *skipped.entry("host_arch").or_default() += 1;
+            continue;
+        }
         // Recorded as root, which reads a manifest whatever its mode.
         if case.name == "manifest_unreadable_mode" && !running_as_root() {
             *skipped.entry("needs_root").or_default() += 1;
