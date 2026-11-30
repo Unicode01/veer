@@ -1147,7 +1147,9 @@ fn cli_cases_match_go() {
                 text = format!("sha256:{}", sha256_hex(text.as_bytes()));
             }
             assert_eq!(text, s(field(want_command, "output")), "cli {name} {raw:?}: output");
-            assert_eq!(err_text(&result, &root, ""), want_command.get("error").map(s).unwrap_or_default(), "cli {name} {raw:?}: error");
+            // A flag error carries the usage text, with the same default.
+            let err = err_text(&result, &root, "").replace(&format!("or all (default \"{host_arch}\")"), "or all (default \"amd64\")");
+            assert_eq!(err, want_command.get("error").map(s).unwrap_or_default(), "cli {name} {raw:?}: error");
         }
         if let Some(files) = want.get("files").and_then(GoValue::as_object) {
             let mut got = BTreeMap::new();
