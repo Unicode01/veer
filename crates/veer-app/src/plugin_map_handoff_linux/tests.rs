@@ -157,7 +157,11 @@ fn root_plugin_map_handoff_skips_maps_that_do_not_match_their_record() {
 #[ignore = "needs root and VEER_TEST_BPFFS"]
 fn root_plugin_map_handoff_needs_hot_restart() {
     let Some(_env) = handoff_env("handoff-needs") else { return };
-    let marker = format!("{}/hot-restart", temp_dir("handoff-marker"));
+    let marker_dir = temp_dir("handoff-marker");
+    let _remove_marker_dir = crate::kernel_plugin_xdp_linux::tests::root::Defer(|| {
+        let _ = std::fs::remove_dir_all(&marker_dir);
+    });
+    let marker = format!("{marker_dir}/hot-restart");
     std::env::set_var(VEER_HOT_RESTART_MARKER_ENV, &marker);
     let source = crate::kernel_plugin_xdp_linux::new_kernel_xdp_plugin_pipeline_runtime(None);
     source.state.lock().loaded = vec![test_ref(vec![contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1)])];

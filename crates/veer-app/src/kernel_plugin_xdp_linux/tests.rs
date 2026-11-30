@@ -357,4 +357,4 @@ fn root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd() {
     let _ = std::fs::remove_dir_all(&bpf_root);
 }
 
-mod root;
+pub(crate) mod root;

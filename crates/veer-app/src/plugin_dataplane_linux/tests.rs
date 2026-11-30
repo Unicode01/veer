@@ -415,6 +415,12 @@ fn namespace_ifindex(namespace: &str, name: &str) -> u32 {
 #[ignore = "needs root, clang, ping and a private network namespace"]
 fn root_kernel_netfilter_plugin_pipeline_integration() {
     let ns = TestNamespace::add(&format!("veer-nf-{}", std::process::id()));
+    // Go: an nftables output chain in the namespace beside the BPF hooks,
+    // when nft is installed.
+    if std::process::Command::new("nft").arg("--version").output().is_ok_and(|output| output.status.success()) {
+        run(&["ip", "netns", "exec", &ns.0, "nft", "add", "table", "inet", "veer_nf_test"]);
+        run(&["ip", "netns", "exec", &ns.0, "nft", "add", "chain", "inet", "veer_nf_test", "output", "{ type filter hook output priority 0; policy accept; }"]);
+    }
     let root = TempDir::new();
     let Some(object) = compile_netfilter_object(&root.0) else { return };
     let plugin = netfilter_plugin(&root.0, &object, &ns.0);

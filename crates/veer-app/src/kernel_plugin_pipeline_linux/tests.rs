@@ -4,8 +4,7 @@
 //! the test box inside the wrapper) the cases that need kernel maps or
 //! programs. The privileged end-to-end Go cases that build plugins from
 //! control scripts and C sources and forward traffic through a topology
-//! are covered by the live differential test (kernel_plugin_live_tests.rs)
-//! instead.
+//! are in tests/root.rs (group 4d).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1166,3 +1165,5 @@ fn normalize_plugin_hook_allows_physical_pipeline_stages() {
         assert_eq!(hook.stage, stage, "normalize_plugin_hook(stage={stage}) normalized stage");
     }
 }
+
+mod root;

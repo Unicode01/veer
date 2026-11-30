@@ -223,6 +223,10 @@ pub mod plugin_ipv6_assignment_plan;
 /// Helpers of the plugin integration tests (group 4c).
 #[cfg(test)]
 pub(crate) mod plugin_integration_test_support;
+/// The forwarding topology and probes of the kernel plugin pipeline tests
+/// (group 4d).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod dataplane_perf_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_map_handoff_linux;
 #[cfg(not(target_os = "linux"))]

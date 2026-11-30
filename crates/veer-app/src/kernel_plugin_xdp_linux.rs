@@ -833,7 +833,7 @@ impl XdpPluginState {
     /// Go `attachmentsHealthyLocked`: every desired interface is served by
     /// a live dispatcher attachment or its tc fallbacks, and every egress
     /// position is in place.
-    fn attachments_healthy_locked(&self, desired: &[KernelXDPPluginDesiredPlugin]) -> bool {
+    pub(crate) fn attachments_healthy_locked(&self, desired: &[KernelXDPPluginDesiredPlugin]) -> bool {
         let wanted: BTreeSet<i64> =
             desired.iter().flat_map(|plugin| plugin.hooks.iter()).flat_map(|hook| hook.interface_indexes.iter()).map(|ifindex| *ifindex as i64).collect();
         if self.program_id == 0 {

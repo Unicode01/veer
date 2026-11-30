@@ -77,7 +77,7 @@ rewritten in Rust.
 | 4a build and release | release.sh / package-release.sh / build-native-plugins.sh on cargo for amd64 and arm64 (static musl daemon embedding the glibc and musl workers, kfuncs feature, VEER_BUILD_NONCE, version stamping from the tag), release.yml, a release-mode size/startup check, the four plugin worker targets; platform-build retargeted (the static binary on each distro image instead of a distro toolchain build, or rustup in the image: decide and say why) | done: 64dcfb7 (agent, coordinator review): release.sh builds veer with `cargo zigbuild --locked --release --target <arch>-unknown-linux-musl -p veer` (static non-PIE ELF embedding the eBPF objects and the gnu and musl workers of its architecture; `--features veer_kfuncs` for VEER_KFUNCS_SUPPORT=1; a random VEER_BUILD_NONCE per binary; `--remap-path-prefix` for Go's -trimpath; `cargo fetch --locked` for `go mod download`; without cargo-zigbuild the host architecture only, linked against the host libc); its two `go test` checks are crates/veer/tests/release_checks.rs (`--ignored`, built for the Linux build host), verify-plugin-manifests.sh builds a host veer with cargo, build-native-plugins.sh and release.sh follow CARGO_TARGET_DIR; nothing in the release flow calls Go (bootstrap's source build still installs Go and treats Rust as optional: follow-up). release.yml: no setup-go, timeout 90 min, the arm64 binary checked with `file` and qemu (first `version` line equal to amd64's). platform-build: bootstrap's source build in each image (its own Rust installer, release.sh amd64), then the static binary it built started there (version, help, plugin preflight finding the worker of the image's libc), the BPF weak-inline header check and the Rust ports of the Go tests the job ran; checked in a Debian 11 chroot on the box with a prebuilt binary (VEER_PLATFORM_BINARY), the source build itself only on GitHub. Box, kfuncs release builds, Go -> Rust: size amd64 42.6 -> 30.2 MB, arm64 39.8 -> 27.9 MB; `veer version` median 12.6 -> 1.3 ms; readyz on an existing install (startup harness, release binaries, identical results) 8.4 -> 8.2 s; idle CPU over 120 s daemon 0.09-0.10 -> 0.19-0.20 % (children 0.03-0.05 -> 0.01-0.02 %), daemon PSS 50-68 -> 21.5-23.4 MB, children PSS 35-44 -> 6.9-7.0 MB. opt-level 3 instead of "s": idle CPU 0.15-0.16 %, +21 % size, +4.5 MB PSS, +50 % build time, so the profile stays; the idle gap is the native plugin VM thread and runtime wakeups, not codegen (phase 5). Local release.sh amd64 arm64: 33 min on 8 cores, about 14 min per daemon (one codegen unit). Left for 4g/4h: both jobs on GitHub, the five source builds, arm64 on the arm64 runner |
 | 4b black-box retarget | the 34 Go-driven tests, PPPoE black box (5 variants), churn soak, VPN cores, service platform against the Rust binary on the box (perf matrix and floods on the PVE test VM, ask first); fix the Rust bugs found; scripts take the binary to test | done (agent; the coordinator reran every group on the box), §5: the riir-go-baseline test binary drove the Go baseline daemon and the Rust release daemon (both kfuncs release builds, same tree, same kernel, alternating per group): core 16, firewall 9, LAN core 2, rule mutation 2, churn soak, PPPoE 5 variants, plugin pipeline stability, service platform. No Rust-only failure, so no Rust fix. Two core tests fail on the box for both daemons alike (subset overrides: 1 of 4 runs passed each; loopback matrix: Go 0 of 6, Rust 2 of 6, its hairpin cells; with its 4 uplink rules alone they pass), a shared behaviour for a follow-up. The churn soak's goroutine sample is a Go internal (Rust answers /debug/pprof with 501): a one-hunk driver patch (blackbox_driver.patch) skips it, fds are still checked. Not run: verify-vpn-cores.sh (needs the user's OK to download Mihomo 1.19.33 and sing-box 1.14.4), the perf matrix and the three firewall perf/flood tests (perf group, a test VM with several cores and 4 GB) |
 | 4c plugin integration (in-process) | plugin_integration_linux_test.go and the rest of the privileged pattern's plugin tests (native plugins, host isolation, control net, net policy, tun/tap, crash recovery, WAN/LAN core, action apply) | done (agent; the coordinator reran every run on the box), §6: the 15 tests of plugin_integration_linux_test.go (17 Rust tests and 2 helper processes), the IPv6 plan integration test, the host isolation service test, the four applier-fake API cases (and three more plugin_runtime_test.go cases with that fake), the three lan_core bundled-tree cases and the second half of TestBackgroundReconcilePassDefersToAPIMutation ported; owned-link MAC, interface fault recovery, local calls and relative modules were already ported (checked; one manifest aligned). On the box all 33 Go originals and all Rust ports pass (plain and kfuncs, root and the whole unit suite): no Rust bug, no fix. A small seam (`as_plugin_runtime_data_applier` on the kernel and dataplane runtime traits) and test-only cleanups (nothing left under TMPDIR); the box runner masks /run/udev for Go's udev trigger. Scripts: plugin_integration_{build,run}.sh |
-| 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | todo |
+| 4d kernel plugin pipeline | kernel_runtime_plugin_pipeline_linux_test.go (the TC pipeline traffic tests 3c-9 deferred), XDP chain/fallback/egress, map handoff, netfilter plugin integration, ordered XDP->TC chain | done (agent; the coordinator reran every run on the box), §7: the 15 privileged TC pipeline tests (kernel_plugin_pipeline_linux/tests/root.rs over a port of Go's dataplane perf topology and probes, dataplane_perf_test_support.rs), the 3 TC egress tests, the TC fallback and XDP hot-restart handoffs, the orphan recovery after SIGKILL and the ordered XDP->TC chain (the "named" ones the live differential test covered, now their own tests with helper processes), TestPluginXDPDetachOwnershipLinuxIntegration and BenchmarkKernelXDPPluginChain (a timing test) ported; the netfilter, map handoff, sync/pin and chain/fallback ports checked and finished (an nft chain, a missing counter wait, Go's map-controller reads, env vars put back). On the box all 34 Go originals (and the benchmark) and all 40 Rust root tests pass (plain and kfuncs, twice each), and the unit suite (plain 1826, kfuncs 1834): no Rust bug, no fix. Scripts: plugin_pipeline_{build,run}.sh |
 | 4e core dataplane (in-process) | egress NAT in-process tests, flow cache, fragments, hairpin, map layout copy, kernel_runtime_stats, the 18 flow purge/churn tests, the bundled plugin dataplane tests | todo |
 | 4f firewall plugin | the firewall program and ext-program tests (test_run on the plugin objects), benches and perf tests, the system tests' in-process parts | todo |
 | 4g gates and matrix | plugin-release.yml jobs on Rust (portable: cargo test/clippy/audit, WebUI e2e against the Rust daemon; the privileged, core-dataplane and flow-churn gates on the Rust test binaries and binary; kernel-load-matrix, platform-vm and optional-kernel-module scripts on libtest filters and the Rust binary) | todo |
@@ -440,3 +440,161 @@ sh plugin_integration_run.sh <tree> rust-unit <veer-app> <out>   # the whole Rus
 filters, `--nocapture --exact <name>` for one). Go and the Rust root tests
 take under a minute each, the unit suite about 400 s. Delete the binaries,
 tree and output afterwards.
+
+## 7. 4d: the kernel plugin pipeline tests (2026-11-30)
+
+**Setup.** The Go originals ran from a `go test -c ./internal/app` binary of
+riir-go-baseline with their gates set (`FORWARD_RUN_PLUGIN_PIPELINE_TEST`,
+`VEER_RUN_XDP_PLUGIN_TESTS`, `VEER_RUN_NETFILTER_PLUGIN_TEST`,
+`FORWARD_RUN_PLUGIN_INTEGRATION_TEST`, and `VEER_RUN_XDP_PLUGIN_BENCH` for
+the benchmark), the Rust ports from the veer-app library test binary (x86_64
+musl, debug, plain and `--features veer_kfuncs`, `--ignored --test-threads=1`),
+on the test box (Debian 12, 6.12.117 cloud kernel) with the same inputs:
+plugins/packet_observer with its x86_64 libraries and the gnu plugin worker
+from the 4a release clone, plugins/include, and clang-18 and llvm-strip-19
+as `clang` and `llvm-strip` on PATH (both sides compile their test objects
+at run time; the box's plain clang is 14). Every run is one private network
+and mount namespace (`plugin_pipeline_run.sh`, 4c's wrapper: /run/netns on a
+tmpfs for the topologies' named namespaces, sysfs, cgroup2 and bpffs mounted
+again, /run/udev masked, TMPDIR and the kernel metadata directory fresh and
+listed afterwards). `VEER_TEST_REQUIRE_CLANG=1` turns a test's clang skip
+into a failure and the root run prints every `skipped:` line, so neither
+side passes by skipping. The host's links, default route, rules and named
+namespaces were the same before and after every run.
+
+**Where the ports live.** The 15 TC pipeline tests in
+kernel_plugin_pipeline_linux/tests/root.rs, with Go's plugin writers (the
+control scripts run on the test JS engine, as Go's did; the C sources are
+Go's). The part of dataplane_perf_linux_test.go they use is
+dataplane_perf_test_support.rs (cfg(test), Linux): the topology (two named
+namespaces, veth pairs, IPv4 forwarding on and restored, Go's names, the
+cleanup on drop), the IPv4 and IPv6 neighbour seeding, the ping and
+forwarding helpers, and the socket helpers Go ran as processes under `ip
+netns exec` (the full-NAT probe's TCP backend and client, the IPv6 probe,
+the perf echo backend and steady client): here they are threads that
+entered the named namespace, where their sockets live. The XDP cases (chain
+hot update, orphan recovery after SIGKILL, hot-restart handoff, ordered
+XDP->TC chain, detach ownership, the benchmark) are in
+kernel_plugin_xdp_linux/tests/root.rs, the TC fallback and TC egress cases
+in kernel_plugin_xdp_tc_fallback_linux/tests/root.rs; the netfilter cases
+stay in plugin_dataplane_linux/tests.rs and the map handoff and sync/pin
+cases where 3c put them. Go's helper processes (`TestKernelXDPPluginCrashHelper`
+and the three handoff helpers) are `#[ignore]`d `helper_*` tests that the
+parent runs as `current_exe() --exact <name> --ignored` with Go's
+environment variables (the root run leaves them out with `--skip helper_`).
+
+**Results** (Go: the first of two runs, 34 of 34 both times, seconds as Go
+prints them; Rust: two root runs per variant, about 120 s
+for all 40 tests each; the first run of every port
+passed, and every run after it):
+
+| Go test | Rust test | Go | Rust plain / kfuncs |
+|---|---|---|---|
+| TestKernelPluginPipelineRuntimeChainsPreForwardPlugin | kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_chains_pre_forward_plugin | PASS 5.47 | PASS / PASS |
+| ...PreservesDeclaredMapAcrossObjectUpgrade | ...::root_kernel_plugin_pipeline_runtime_preserves_declared_map_across_object_upgrade | PASS 4.67 | PASS / PASS |
+| ...MigratesStateMapAndRollsBackToPreservedSource | ...::root_kernel_plugin_pipeline_runtime_migrates_state_map_and_rolls_back_to_preserved_source | PASS 5.81 | PASS / PASS |
+| ...IPv6PostApplyForwardsTraffic | ...::root_kernel_plugin_pipeline_runtime_ipv6_post_apply_forwards_traffic | PASS 4.99 | PASS / PASS |
+| ...PacketMetadataAcrossPluginsDualStack | ...::root_kernel_plugin_pipeline_runtime_packet_metadata_across_plugins_dual_stack | PASS 5.04 | PASS / PASS |
+| ...AttachesExplicitInterfaceWithoutRules | ...::root_kernel_plugin_pipeline_runtime_attaches_explicit_interface_without_rules | PASS 4.47 | PASS / PASS |
+| ...AttachesExplicitEgressInterfaceWithoutRules | ...::root_kernel_plugin_pipeline_runtime_attaches_explicit_egress_interface_without_rules | PASS 4.21 | PASS / PASS |
+| ...ReconcilePluginsBootstrapsExplicitInterfaceWithoutRules | ...::root_kernel_plugin_pipeline_runtime_reconcile_plugins_bootstraps_explicit_interface_without_rules | PASS 4.59 | PASS / PASS |
+| ...NoRulePostLookupPluginAttachesWithCoreDisabled | ...::root_kernel_plugin_pipeline_runtime_no_rule_post_lookup_plugin_attaches_with_core_disabled | PASS 4.41 | PASS / PASS |
+| ...NoRulePreCorePluginCanDropTraffic | ...::root_kernel_plugin_pipeline_runtime_no_rule_pre_core_plugin_can_drop_traffic | PASS 6.37 | PASS / PASS |
+| ...ScopesHooksPerInterface | ...::root_kernel_plugin_pipeline_runtime_scopes_hooks_per_interface | PASS 6.50 | PASS / PASS |
+| ...NoRulePreCorePluginCanRedirectBetweenInterfaces | ...::root_kernel_plugin_pipeline_runtime_no_rule_pre_core_plugin_can_redirect_between_interfaces | PASS 6.42 | PASS / PASS |
+| ...ChainsPostLookupPlugin | ...::root_kernel_plugin_pipeline_runtime_chains_post_lookup_plugin | PASS 4.54 | PASS / PASS |
+| ...ChainsPostReplyPlugin | ...::root_kernel_plugin_pipeline_runtime_chains_post_reply_plugin | PASS 4.44 | PASS / PASS |
+| ...PersistsReplyFlowSnapshotState (transparent, full-nat) | ...::root_kernel_plugin_pipeline_runtime_persists_reply_flow_snapshot_state (both cases in turn) | PASS 21.13 (10.59, 10.54) | PASS / PASS |
+| TestKernelXDPPluginTCEgressAttachesOnBoundInterfaces (tcx, cls_bpf) | kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_egress_attaches_on_bound_interfaces | PASS 1.37 | PASS / PASS |
+| TestKernelXDPPluginTCEgressBesideNativeXDP | ...::root_kernel_xdp_plugin_tc_egress_beside_native_xdp | PASS 0.29 | PASS / PASS |
+| TestKernelXDPPluginTCEgressHotRestartHandsOffInPlace (tcx, cls_bpf; +HandoffHelper) | ...::root_kernel_xdp_plugin_tc_egress_hot_restart_hands_off_in_place (+helper_kernel_xdp_plugin_tc_egress_handoff) | PASS 0.69 | PASS / PASS |
+| TestKernelXDPPluginTCFallbackRunsAheadOfCore (tcx, cls_bpf) | ...::root_kernel_xdp_plugin_tc_fallback_runs_ahead_of_core (3c-9, finished) | PASS 1.37 | PASS / PASS |
+| TestKernelXDPPluginTCFallbackHotRestartHandsOffInPlace (tcx, cls_bpf; +HandoffHelper) | ...::root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place (+helper_kernel_xdp_plugin_tc_fallback_handoff) | PASS 0.94 | PASS / PASS |
+| TestKernelXDPPluginPipelineChainHotUpdateAndConflict | kernel_plugin_xdp_linux::tests::root::root_kernel_xdp_plugin_pipeline_chain_hot_update_and_conflict (3c-9, finished) | PASS 0.48 | PASS / PASS |
+| TestKernelXDPPluginPipelineHotRestartHandsOffInPlace (+HandoffHelper) | ...::root_kernel_xdp_plugin_pipeline_hot_restart_hands_off_in_place (+helper_kernel_xdp_plugin_handoff) | PASS 1.50 | PASS / PASS |
+| TestKernelXDPPluginPipelineRecoversOrphanAfterSIGKILL (+CrashHelper) | ...::root_kernel_xdp_plugin_pipeline_recovers_orphan_after_sigkill (+helper_kernel_xdp_plugin_crash) | PASS 0.35 | PASS / PASS |
+| TestOrderedKernelRuntimeChainsXDPIntoTCPlugin | ...::root_ordered_kernel_runtime_chains_xdp_into_tc_plugin | PASS 4.52 | PASS / PASS |
+| TestPluginXDPDetachOwnershipLinuxIntegration | ...::root_plugin_xdp_detach_ownership_linux_integration | PASS 0.22 | PASS / PASS |
+| TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD | kernel_plugin_xdp_linux::tests::root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd (3c) | PASS 0.10 | PASS / PASS |
+| TestSyncKernelPluginConfigsWriteBankBeforeHeader | kernel_plugin_xdp_linux::tests::root_sync_kernel_plugin_configs_write_bank_before_header (3c) | PASS 0.00 | PASS / PASS |
+| TestKernelNetfilterPluginPipelineIntegration | plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_pipeline_integration (3c, finished) | PASS 5.97 | PASS / PASS |
+| TestKernelNetfilterPluginPriorityIntegration | ...::root_kernel_netfilter_plugin_priority_integration (3c) | PASS 3.29 | PASS / PASS |
+| TestKernelNetfilterPluginNamespaceRecreateIntegration | ...::root_kernel_netfilter_plugin_namespace_recreate_integration (3c) | PASS 0.16 | PASS / PASS |
+| TestKernelNetfilterPluginInitialMissingNamespaceRecoversIntegration | ...::root_kernel_netfilter_plugin_initial_missing_namespace_recovers_integration (3c) | PASS 0.14 | PASS / PASS |
+| TestPluginMapHandoffKeepsPreservedMaps, ...SkipsMapsThatDoNotMatchTheirRecord, ...NeedsHotRestart | plugin_map_handoff_linux::tests::root_plugin_map_handoff_{keeps_preserved_maps,skips_maps_that_do_not_match_their_record,needs_hot_restart} (3c) | PASS 0.00 each | PASS / PASS |
+| BenchmarkKernelXDPPluginChain | kernel_plugin_xdp_linux::tests::root::root_benchmark_kernel_xdp_plugin_chain (a timing test) | ns/op: plain 29.0; dispatcher with 0, 1, 2, 4, 8 hooks 33.3, 68.2, 94.1, 145.0, 249.4 | PASS / PASS; kernel ns/op plain 27 / 27, dispatcher with 0, 1, 2, 4, 8 hooks 33, 70, 97, 153, 274 / 32, 66, 91, 140, 241 (the same dispatcher object: the box's run-to-run spread) |
+
+The root run also passed the other root tests of the touched modules (the
+four 3c pipeline map and rebuild cases and
+root_plugin_dataplane_runtime_attaches_tc_observe_plugin): 40 tests. No Go
+test failed and no Rust port failed, so 4d has no Rust behaviour fix. The
+whole unit suite on the box passed plain (1826) and kfuncs (1834), TMPDIR
+empty afterwards (a first run lacked the bundled plugins in the tree and
+failed the two lan_core bundled-tree cases; the tree now has 4c's plugins
+too); Windows `riir_test -p veer-app`
+green plain and kfuncs (library 1377 passed).
+
+**Checked and finished** (the ports 3c-9 and 3c-10 had made): the netfilter
+pipeline case adds Go's nftables output chain in the namespace; the TC
+fallback case waits for the dispatcher's plain counter after the drop frame
+as Go does; the XDP chain case reads its counters through the runtime's map
+controller (Go's `GetPluginMapValue`) and waits as Go's
+`waitKernelXDPPluginCounterAdvance` does; the chain and fallback cases put
+`VEER_RUNTIME_STATE_DIR` back afterwards (they had left it pointing at a
+removed directory) and close their runtimes on failure; the map handoff
+case removes its marker directory (the one entry the root run left under
+TMPDIR). The XDP-to-TC chain needed no 3c-10 work after all: the ordered
+runtime's plugin snapshot and map controller are reached through the
+`KernelRuleRuntime` trait, as production code reaches them.
+
+**Changes besides the tests.** `XdpPluginState::attachments_healthy_locked`
+is `pub(crate)` (the TC egress case calls it, as Go's did); lib.rs declares
+the test-support module.
+
+**Not ported, and what differs.** Every check of the Go tests is kept, with
+these differences of harness: the socket helpers are threads in the named
+namespaces instead of processes under `ip netns exec`; Go's full-NAT probe
+started tcpdump captures it only printed on failure (dropped); Go's subtests
+(tcx and cls_bpf, transparent and full-nat) run one after the other in one
+Rust test; the probe helpers drive TCP only (all these tests probe TCP);
+BenchmarkKernelXDPPluginChain is a timing test with a fixed repeat count
+(`VEER_XDP_PLUGIN_BENCH_REPEAT`, default 1000000) that prints the kernel's
+ns/op per case instead of Go's adaptive b.N. TestKernelNetfilterPluginPerformance
+belongs to the perf group and is not ported.
+
+**Coordinator rerun** (same day, every input rebuilt from the tree with
+`plugin_pipeline_build.sh`; the Rust binaries byte-identical in size to the
+agent's): the 34 Go originals pass and the benchmark gives the same ns/op
+within 2 %; the 40 Rust root tests pass plain and kfuncs, no test skipped;
+the whole unit suite passes plain (1826) and kfuncs (1834), run through 4c's
+`plugin_integration_run.sh` over 4c's tree (`VEER_TEST_NATIVE_ECHO` and
+`VEER_REQUIRE_NATIVE_PLUGINS=1` set, so no native-plugin case skips).
+TMPDIR empty after every run; the host's links, default route, rules and
+named namespaces the same before and after. Windows `riir_test -p
+veer-app` green plain and kfuncs (library 1377).
+
+**Rerun.** On the development host:
+
+```sh
+source scripts/riir/env.sh
+export CARGO_TARGET_DIR=/d/DevCache/cargo-target/veer-riir
+PLUGIN_PIPELINE_ARTIFACTS=<release.sh clone> \
+  bash crates/veer-app/tests/gocompat/plugin_pipeline_build.sh <out>
+```
+
+Copy `<out>/tree.tgz`, one binary `.gz` at a time (`app.test`,
+`veer-app-plain`, `veer-app-kfuncs`; about 60 and 190 MB unpacked; the root
+disk has room for one, /dev/shm does not) and `plugin_pipeline_run.sh` to
+the test host, unpack, then as root:
+
+```sh
+sh plugin_pipeline_run.sh <tree> go <app.test> <out>          # the Go originals
+sh plugin_pipeline_run.sh <tree> go-bench <app.test> <out>    # BenchmarkKernelXDPPluginChain
+sh plugin_pipeline_run.sh <tree> rust-root <veer-app> <out>   # the Rust root tests of 4d's modules
+sh plugin_pipeline_run.sh <tree> rust-unit <veer-app> <out>   # the whole Rust unit suite
+```
+
+`PLUGIN_PIPELINE_FILTER` selects tests (a Go `-test.run` pattern or libtest
+filters, `--exact <name>` for one). Go and the Rust root tests take about
+two minutes each (a topology case about 5 s), the unit suite about 400 s.
+Delete the binaries, tree and output afterwards.
