@@ -4,8 +4,7 @@
 //! (`VEER_BUILD_NONCE=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n') cargo
 //! build ...`). The rest of `veer version` comes from build.rs.
 
-/// mimalloc instead of musl's malloc on Linux; veer_sys::alloc says why
-/// and how it is tuned.
+/// musl's malloc; a counting one in diagnostic builds (veer_sys::alloc).
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: veer_sys::alloc::Allocator = veer_sys::alloc::Allocator;
