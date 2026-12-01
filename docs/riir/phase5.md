@@ -1803,7 +1803,7 @@ the candidate's rounds pooled (run 2, diag4, diag5):
 | 5e soak | Pass. The one-hour soak's judged rows, and the latencies on the diagnosis soaks (the slow hour was the box's) |
 | gates | Pass on the second attempt; one intermittent mihomo TCP probe timeout in the first (above) |
 
-Left for phase 5: 5d (forwarding on a PVE test VM). Not explained and not
+Left for phase 5 then: 5d (forwarding), done in §12. Not explained and not
 blocking: sing-box's 0.004 % of a core.
 
 ## 12. 5d: forwarding (2026-12-02)
@@ -1867,12 +1867,70 @@ host state unchanged. **All 33 rows pass.**
   samples the judgement needs). xdp bulk on veth is slow for both alike
   (645 against 668 MiB/s), a property of the topology.
 
-### Left for a PVE test VM
+### The release gate's perf group on the test box (05:01-06:47)
 
-The release gate's perf group (`blackbox_box.sh run <work> <bin> "go rust"
-"perf"`: TestDataplanePerfMatrix's 7 TC plugin pairs with their absolute
-MiB/s in perf-tc.status, TestFirewallPluginThroughput and the SYN and
-established floods) needs more than the box's 1 GB, as in phase 4. On a
-throwaway clone of the Debian 13 template (4 cores, 8 GB, `--cpu host`,
-the generic kernel, clang, iperf3, nft, bpftool; deleted afterwards),
-after the user's OK; the forward rounds can be repeated there too.
+Phase 4 expected the perf group to need more than the box's 1 GB; it
+does not (the box as above). The group, `blackbox_box.sh run <work>
+<bin> "go rust" perf` (TestDataplanePerfMatrix's 7 TC plugin pairs, 3
+rounds each, values in perf-tc.status; TestFirewallPluginThroughput
+with the gate's minimum ratios; the SYN and established floods), ran
+from the riir-go-baseline driver and its tree (blackbox_build.sh, the
+plugins' native libraries built for x86_64 gnu and musl) against the
+two release daemons, Go's whole group first, then Rust's (scratchpad
+perfgrp/perfgrp.sh). The host state was unchanged after the run.
+
+First pass (05:01-06:07): Go passed everything. Rust passed the TC
+pairs' gate ratios and both floods, and failed one gate ratio:
+TestFirewallPluginThroughput's tcp_native_protected_vs_noop, median
+0.856 against the minimum 0.88 (rounds 0.856, 0.943, 0.840; Go 0.959,
+0.996, 0.972). Rust's absolute TC rates were 5.3 % lower pooled
+(216.4 against 228.6 MiB/s, 42 samples each), the no-plugin baseline
+included (221.4 against 235.2). Both measures were rerun alternating the
+daemons, since Go's group ran entirely before Rust's:
+
+- **Firewall (06:10-06:39):** tcp_native_protected_vs_noop and
+  tcp_native_unprotected_vs_noop alone (VEER_FIREWALL_PERF_CASES),
+  5 rounds per run, two runs per daemon in the order go, rust / rust,
+  go, with kernel.bpf_stats_enabled on and `bpftool prog show` sampled
+  every second and `bpftool map show` every 10 s.
+
+  | case | Go runs | Rust runs | Go median of 10 pairs | Rust median of 10 pairs |
+  |---|---|---|---|---|
+  | protected vs noop | 0.861, 0.868 | 0.938, 0.929 | 0.865 | 0.934 |
+  | unprotected vs noop | 0.905, 0.967 | 1.000, 0.954 | 0.911 | 0.977 |
+
+  The firewall's XDP program (veer_xdp_plugin_dispatch) costs the same
+  per run under both daemons: protected 448 and 449 ns under Go against
+  446 and 448 under Rust, unprotected 220 and 224 against 217 and 217;
+  the noop program 59-60 ns under both. The firewall's 24 maps are
+  created alike (type, flags, key and value size, max_entries). The
+  case swings with the box (single pairs 0.83-0.99 for both): the first
+  pass was a low draw, and Go falls under the 0.88 gate minimum on this
+  box too (both rerun runs). **Pass.**
+- **TC (06:39-06:47):** the perf group's TC sample (64 echo connections
+  of 1 MiB, 6 s steady) without plugins and with one noop plugin, 8
+  iterations alternating the daemons.
+
+  | sample | Go median (range) | Rust median (range) | delta | allowed |
+  |---|---|---|---|---|
+  | no plugins | 224.3 (211.1-235.4) | 225.3 (220.8-238.6) | +0.5 % | 24.4 |
+  | one noop plugin | 217.1 (211.4-224.0) | 209.6 (189.4-222.5) | -3.4 % | 12.7 |
+
+  The first pass's offset came from the order. **Pass.** (The rerun
+  also tried to sample the daemon's CPU by process name and found no
+  process: the test starts the daemon under another name. 5c measured
+  the daemon's CPU.)
+- **Floods (first pass):** the same or better under Rust. SYN flood, xdp
+  generator to the forwarded port: native XDP drops 1.80 M against 1.75 M
+  pps at 536 against 600 busy ns per packet; the tc fallback drops
+  1.01 M against 1.00 M at 994 against 1088 ns; packet generator native
+  XDP 352 k against 335 k pps. Established flood: fw_ct delivers 769 k
+  against 761 k pps (xdp generator) and 204.5 k against 203.6 k (packet
+  generator); fw_ct_new drops every packet under both.
+- The rest of TestFirewallPluginThroughput's first pass is within the
+  box's swing: tcp_tc_unprotected 1.034 against 0.975, tcp_tc_protected
+  1.125 against 1.074, tcp_generic_unprotected 0.635 against 0.529, the
+  UDP cases 0.98-1.01 against 0.97-1.03.
+
+**5d passes on 361304f.** Left from the gates' coverage for a PVE test
+VM: only the bootstrap from source (phase6.md step 1).

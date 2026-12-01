@@ -39,7 +39,8 @@
 #             then TestFirewallPluginThroughput, TestFirewallPluginSYNFlood
 #             and TestFirewallPluginEstablishedFlood with the gate's ratios
 #             (BLACKBOX_PERF_TC=0: the firewall tests alone).
-#             Needs more than a 1 GB host: several cores, 4 GB, iperf3, nft.
+#             Needs several cores, iperf3 and nft; the 4-core 1 GB test
+#             box runs it (phase5.md §12).
 #   forward   phase 5d (docs/riir/phase5.md): absolute forwarding numbers
 #             of the daemon, one pass of each scenario in
 #             $BLACKBOX_FWD_SCENARIOS (default all): port forward TCP bulk
