@@ -55,6 +55,29 @@ archive branch. Every step below needs the user's OK at the time.
    build the driver as decided in 1; the verify-*.sh scripts and the
    README and docs lose their Go build paths. Pass: both workflows green
    on riir, and a bootstrap from source on the test box.
+
+   Done on the local branch `riir-nogo` (2026-12-02, not merged, not
+   pushed): the Go files of internal/ (its eBPF, web, web_test, web_e2e
+   and pluginworker stay), main.go, go.mod, go.sum, kernel/source.go and
+   its test, scripts/riir/typegen and crates/veer-gocompat/tests/fixtures/gen
+   are gone. The generators were never in the Go baseline (riir added
+   them), so they live in this history before the removal, not in d136a63
+   or an archive of main; crates/veer-model/README.md says how to run them.
+   The driver follows 1(a) with the commit instead of the tag:
+   crates/veer-app/tests/gocompat/go_source.sh puts d136a63 (git archive,
+   `git fetch --depth 1 origin <hash>` in a shallow checkout; origin/dev
+   has it, so nothing needs pushing) or VEER_GO_SRC in a directory;
+   go_driver_build.sh and the A/B build scripts build from it.
+   blackbox_driver.patch also lets findRepoRoot take a Cargo.toml next to
+   internal/app/ebpf (the gates run the driver in this tree). CI pins Go
+   1.26.11 (the baseline's go.mod); the jobs that build the driver as root
+   fetch the baseline as the runner user first (git refuses a checkout
+   root does not own). The platform scripts' Go test binary option is
+   gone. Checked locally (driver build and vet, cargo check of the
+   workspace, the Windows tests of veer-app, veer-gocompat and
+   veer-model, the WebUI Node tests) and on the test box (the driver's
+   mutation group from a tree without go.mod against the 361304f Rust
+   binary: both tests pass); the workflows and the bootstrap are not run.
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
    dev, so its next update moves it from Go to Rust by hot restart (the
    path 5b verified).

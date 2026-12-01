@@ -1027,17 +1027,14 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 用途与约束：
 
-- Go 标准库 `net/http/pprof`，用于排查主进程的 CPU、内存和 goroutine 问题；首页列出可用的 profile
-- 需要 `Authorization: Bearer <web_token>`
-- 只覆盖主进程；规则/范围 worker、shared-proxy 和插件宿主是独立进程，不在采样范围内
-- API 写超时为 30 秒，`/debug/pprof/profile` 和 `/debug/pprof/trace` 的 `seconds` 必须小于 30，否则返回 `400`
+- 路径与认证沿用 Go 版：需要 `Authorization: Bearer <web_token>`，未认证返回 `401`
+- Rust 版没有 Go 运行时 profile：认证通过的请求一律返回 `501`，正文说明改用 perf 采样（docs/RIIR.md 5.1）
 
 示例：
 
 ```bash
-curl -fsS -H "Authorization: Bearer $TOKEN" -o cpu.pprof 'http://127.0.0.1:8080/debug/pprof/profile?seconds=25'
-go tool pprof -top cpu.pprof
-curl -fsS -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8080/debug/pprof/goroutine?debug=1'
+perf record -g -p "$(pgrep -o -x veer)" -- sleep 25
+perf report
 ```
 
 ### 1.1 获取简化接口列表

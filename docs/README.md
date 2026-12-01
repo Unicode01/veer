@@ -1,6 +1,6 @@
 # Veer 使用指南
 
-Veer 是一个面向虚拟机宿主机和二级路由场景的可编程 Linux 网络转发服务。它用 Go 编写，内置 Web UI、管理 API、SQLite 持久化和 Linux 内核 dataplane，可把端口转发、共享建站、端口范围、Egress NAT、托管网络、IPv6 分发和运行时诊断统一收敛到一个服务里管理；可选的沙箱插件在此之上提供 PPPoE 拨号、VPN 出口与 LAN/WAN 编排。
+Veer 是一个面向虚拟机宿主机和二级路由场景的可编程 Linux 网络转发服务。它用 Rust 编写，内置 Web UI、管理 API、SQLite 持久化和 Linux 内核 dataplane，可把端口转发、共享建站、端口范围、Egress NAT、托管网络、IPv6 分发和运行时诊断统一收敛到一个服务里管理；可选的沙箱插件在此之上提供 PPPoE 拨号、VPN 出口与 LAN/WAN 编排。
 
 开发者 API 见 [API.md](API.md)，安全边界见[安全建议](#安全建议)。下列源码构建、脚本与测试命令均在仓库根目录执行。
 
@@ -51,7 +51,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/ma
 - `VEER_VERSION`：要安装的 release tag，默认 `latest`。
 - `VEER_RELEASE_BASE_URL`：GitHub 访问受限时指定镜像目录。该目录需同时提供 `sha256sums.txt` 和 `veer-linux-<arch>.tar.gz`，会先于 GitHub 尝试。
 - 回退规则：`VEER_VERSION=latest` 时，若还没有 release 或下载失败，回退为从源码构建 `VEER_REF`（默认 `main`）。指定了版本却下载失败、或校验不通过时，直接报错，不会回退。
-- `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 Go 镜像和 Go module 代理。
+- `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 rustup、crates.io 与 zig 镜像。
 - `VEER_INSTALL_MODE`：固定为 `release` 或 `source`，可关闭上述自动选择。
 - `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，`0` 不安装；没有终端时 `ask` 按 `0` 处理。不安装时构建出的 veer 不能运行插件，本机已安装并启用插件或设置了 `VEER_INSTALL_PLUGINS=1` 时会在构建前停止。
 
@@ -205,10 +205,10 @@ Copy-Item config.example.json config.json
 - `web_token` 必须填写真实随机值
 - 不能继续使用 `change-me-to-a-secure-token`
 
-启动：
+启动（先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
 
 ```bash
-go run .
+cargo run --release -p veer
 ```
 
 访问：
@@ -299,7 +299,7 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
   - 只对客户端提供 HTTPS，自己终止 TLS。
 
   对外用明文 HTTP、又不发转发头的本机代理（例如 nginx 默认不加 `X-Forwarded-For`），会让远程客户端在 Veer 看来是本机回环连接，系统账户密码就会经明文网络传输。Veer 无法分辨这种情况，只能由部署者避免。
-- **校验方式：** 发布版是静态二进制，不链接 libpam。守护进程以 root 运行，直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group`，用纯 Go 校验 yescrypt（`$y$`，Debian 12 / PVE 8 / Ubuntu 22.04 起的默认）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`，OpenWrt 常见）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）。因此：
+- **校验方式：** 发布版是静态二进制，不链接 libpam。守护进程以 root 运行，直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group`，用纯 Rust 实现校验 yescrypt（`$y$`，Debian 12 / PVE 8 / Ubuntu 22.04 起的默认）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`，OpenWrt 常见）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）。因此：
   - 只有 `/etc/shadow` 里的本地账户能登录；LDAP、SSSD、NIS 等账户不能登录。
   - PAM 里配置的策略不生效，包括 pam_faillock、pam_access、二次验证模块和密码复杂度要求。
   - 锁定的账户（`passwd -l`，哈希以 `!` 或 `*` 开头）、没有密码的账户（OpenWrt 默认的 root 就是这样）、按 shadow 字段已过期的账户（`chage -E`）和已过期或必须先修改的密码（`passwd -e`）都会被拒绝。网页不提供改密码；需要时在主机上用 `passwd` 修改。
@@ -558,7 +558,8 @@ tag 只能使用 `v0.x.y` 或 `v1.x.y`：`crates/veer/build.rs` 按 Go 模块的
 
 ```bash
 sh scripts/build-all-ebpf.sh  # fresh clone 或清理过 .o 后先执行一次
-go test ./...
+cargo test --workspace
+node --test internal/app/web_test/*.test.js
 ```
 
 插件发布使用 `sh scripts/verify-plugin-release.sh portable`；root Linux 的完整验收与性能门槛见 [PLUGIN.md](PLUGIN.md#验收边界)。
@@ -567,7 +568,11 @@ go test ./...
 
 ```bash
 sh scripts/build-all-ebpf.sh
-sudo env "PATH=$PATH" VEER_RUN_FLOW_CHURN_AUDIT=1 go test ./internal/app -run '^TestKernelFlowTablesAcrossInterfaceChurn$' -count=1 -v -timeout=20m
+cargo build --release -p veer
+# 这项审计是 Go 基线（d136a63）的黑盒测试：由 Go 构建驱动，再对 Rust 的 veer 运行
+sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-driver.test
+cd internal/app && sudo env "FORWARD_PERF_BINARY=$PWD/../../target/release/veer" VEER_RUN_FLOW_CHURN_AUDIT=1 \
+  /tmp/veer-driver.test -test.run '^TestKernelFlowTablesAcrossInterfaceChurn$' -test.count=1 -test.v -test.timeout=20m
 ```
 
 它启动真实进程并保持 TCP/UDP 流量，对上联、网桥和子接口做 down/up、脱离与重新加入网桥、删除重建和地址变更，每一步之后读取内核 flow 与 NAT 端口表，要求没有条目指向已不存在的接口、已撤下的规则或旧的规则版本，并核对流量恢复；接口只是短暂失去载波或地址、或全 NAT 端口转发在网桥与成员口路径间变化时，还要求原有 TCP 连接不中断。`VEER_FLOW_CHURN_SCENARIO=<名称>` 只运行单个场景。
@@ -585,7 +590,7 @@ cp target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
 # 静态 musl 的 veer-app 测试二进制：cargo 输出的 Executable 路径
 cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
 cp <上一步输出的 unittests 可执行文件> /tmp/veer-vm.test
-# 启动 daemon 的测试仍由 Go 原测试作黑盒驱动（docs/riir/phase4.md §10）
+# 启动 daemon 的测试仍由 Go 原测试作黑盒驱动（docs/riir/phase4.md §10），从 Go 基线 d136a63 的源码构建，需要 Go 与 git
 sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
 python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
 python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
@@ -685,7 +690,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 ### 发布门禁
 
-GitHub CI 执行 module 完整性、Go 测试与 race、vet、staticcheck、govulncheck、fuzz、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
+GitHub CI 执行 Rust 测试、clippy、cargo audit、Go 黑盒驱动（Go 基线的测试）的 vet 与构建、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
 
 ## License
 

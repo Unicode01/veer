@@ -1244,9 +1244,9 @@ trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，�
 
 ## 验收边界
 
-`scripts/verify-plugin-release.sh` 是插件 v1 的权威发布门禁，分层执行，不能用普通 `go test ./...` 的环境性 skip 代替特权验收：
+`scripts/verify-plugin-release.sh` 是插件 v1 的权威发布门禁，分层执行，不能用普通 `cargo test` 的环境性 skip 代替特权验收：
 
-- `portable`：在 Linux CI 重建 core/插件 eBPF，并执行全部 Go、Race、WebUI 单元测试与 Chromium desktop/mobile 回归、SDK、TypeScript contract、manifest/package round-trip、`govulncheck` 和七个短时 fuzz target；非 Linux 本地运行只校验已有插件 object，不能替代 Linux CI。GitHub Actions 对 `main`、`dev` 和 PR 强制执行这一层。
+- `portable`：在 Linux CI 重建 core/插件 eBPF，并执行全部 Rust 测试、clippy、`cargo audit`、Go 黑盒驱动（Go 基线 d136a63 的测试）的 vet 与构建、WebUI 单元测试与 Chromium desktop/mobile 回归、SDK、TypeScript contract 和 manifest/package round-trip；非 Linux 本地运行只校验已有插件 object，不能替代 Linux CI。GitHub Actions 对 `main`、`dev` 和 PR 强制执行这一层。
 - `privileged`：在 root Linux 上执行真实 netns、TUN/TAP、netlink ownership/crash recovery、原生插件 worker 的崩溃/超时/降级、cgroup、WAN/LAN/vtolocal、IPv6 plan、Egress NAT、完整双向 TC chain、XDP dispatcher、XDP-to-TC、Netfilter IPv4/IPv6 accept/drop、nftables 共存、Hook 排序、热更新回退和 namespace 重建恢复，以及 PPPoE IPv4/IPv6、手动重拨、自动重拨和 timer fence 黑盒；指定测试出现任何 skip 即失败。
 - `stability`：至少 120 秒同时维持 64 条长连接中的 16 条活跃流，并持续创建 32 条一批的新连接；任一旧流中断、新流创建失败、TC runtime 失效或测试被 skip 都失败。目标运营商上的 PPPoE 仍需额外运行 24 至 48 小时，覆盖强制断线、重拨、IPv4、IPv6CP、DHCPv6-PD 和业务长流。
 - `performance`：每个 TC profile 都与紧邻执行的独立 disabled baseline 配对，逐轮交替先后顺序并取至少三组配对比值中位数，避免共享宿主的分钟级漂移污染全局 baseline。插件开启但无 Hook 相对关闭插件吞吐不得低于 95%；单个 no-op、observer 或 firewall Hook 不得低于 90%；2/4/8 个 no-op Hook 不得低于 80%。XDP Dispatcher 零 Hook 相对 plain pass 额外成本不得高于 30 ns，每个 no-op Hook 的增量不得高于 75 ns。Netfilter 使用前后 baseline 的中值验证 1/4/8 Hook，默认均不得低于 80%，可通过 `VEER_PLUGIN_RELEASE_NETFILTER_RATIO` 对目标硬件收紧。阈值可为明确记录的目标硬件基线收紧，不能在发布时临时放宽。

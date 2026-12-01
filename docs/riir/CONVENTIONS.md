@@ -57,7 +57,8 @@ Never edit the Go code, the eBPF C, the WebUI, the plugins or sdk/.
 into `crates/veer-app/src/model.rs` (so app code can give them inherent
 methods, as Go does); the other packages' into `crates/veer-model`. Use them,
 add `impl` blocks in your own modules, and never edit generated files —
-regenerate with `go run ./scripts/riir/typegen` (see crates/veer-model/README.md).
+regenerate with `scripts/riir/typegen` (since phase 6 only in the history:
+see crates/veer-model/README.md).
 
 ## 3. Go behaviour that must be reproduced exactly
 
@@ -159,10 +160,12 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl -p <crate>
 inputs (parsers, normalizers, planners, encoders), write the inputs once as
 a fixture (`tests/fixtures/<area>/cases.json`), add a Go test that runs the
 real Go function on each case and writes one JSON line per case (stored as
-`tests/gocompat/<area>_fixture_test.go.txt`, copied into a scratch
-`git archive riir-go-baseline` checkout, cross-built with `GOOS=linux go test -c`
-and run on the test box when the code is Linux-only). Build and run the Go side with `GOTOOLCHAIN=go1.26.11`, the go.mod toolchain
-that CI and releases use: a newer local Go (1.27) changes encoding/json error
+`tests/gocompat/<area>_fixture_test.go.txt`, copied into a scratch Go
+baseline tree (`crates/veer-app/tests/gocompat/go_source.sh <dir>`: d136a63,
+tag `riir-go-baseline`; this tree has no Go since phase 6), cross-built with
+`GOOS=linux go test -c` and run on the test box when the code is Linux-only).
+Build and run the Go side with `GOTOOLCHAIN=go1.26.11`, the baseline's go.mod
+toolchain: a newer local Go (1.27) changes encoding/json error
 texts (`jsontext.Value` for `json.RawMessage`). Then commit its output
 (`results.jsonl`), and have the Rust test produce the same lines with
 `go_json_struct!` and compare byte for byte. Examples:
