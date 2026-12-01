@@ -78,6 +78,13 @@ Rust, verdict) with the commands to rerun them, as phase4.md does.
 
 ## 6. 5a: the A/B tooling and inputs (2026-12-01)
 
+**Note (§11)**: the Rust packages of §6-§10 are GitHub Release builds
+made with zig 0.17.1 (CI installed the latest ziglang). From zig 0.16
+zig's C library supplies Zig's SmpAllocator as malloc, not musl's
+mallocng, so where these sections say "musl's malloc" of a CI package,
+the allocator was SmpAllocator. Only the local builds named in §10
+(veer-heap-musl, veer-musl-nothp) ran mallocng.
+
 **Inputs** (nothing rebuilt):
 
 | Input | What | Identity |
@@ -481,6 +488,13 @@ g5b/out, not in the repository).
 
 ## 8. 5c (part): the A/B rounds on the 5a workload (2026-12-01)
 
+**Note (§11)**: the Rust packages of §6-§10 are GitHub Release builds
+made with zig 0.17.1 (CI installed the latest ziglang). From zig 0.16
+zig's C library supplies Zig's SmpAllocator as malloc, not musl's
+mallocng, so where these sections say "musl's malloc" of a CI package,
+the allocator was SmpAllocator. Only the local builds named in §10
+(veer-heap-musl, veer-musl-nothp) ran mallocng.
+
 Three rounds of each version at the defaults (`AB_IDLE=600`), run 01:08 to
 02:47 local time on the box, alternating Go and Rust. Inputs as in §6.
 The table shows the medians of three rounds each.
@@ -679,6 +693,14 @@ blocked). The options:
    daemon's Pss below Go's, its Anonymous about 6 MB above.
 3. Option 2 plus THP off for the daemon and, through inheritance, its
    children.
+
+**Decision** (the user, 2026-12-01): first option 3, with THP off for the
+daemon only (4b67ed5: the worker and the keeper clear the inherited flag).
+§10's churn soak then showed mimalloc keeping about 110 KB for every
+thread that exits, and with THP off musl's growth under the same churn was
+small, so the question was asked again: the user chose **musl's malloc
+with THP off** (5e11326). The /api/kernel/runtime gap is addressed in the
+HTTP server instead (bbf0488, §11).
 
 ## 9. 5e (part 1): functional comparison (2026-12-01)
 
@@ -1000,6 +1022,13 @@ The final comparison:
 locally).
 
 ## 10. 5e (part 2): the soaks (2026-12-01)
+
+**Note (§11)**: the Rust packages of §6-§10 are GitHub Release builds
+made with zig 0.17.1 (CI installed the latest ziglang). From zig 0.16
+zig's C library supplies Zig's SmpAllocator as malloc, not musl's
+mallocng, so where these sections say "musl's malloc" of a CI package,
+the allocator was SmpAllocator. Only the local builds named in §10
+(veer-heap-musl, veer-musl-nothp) ran mallocng.
 
 Part 2 is the stability half of 5e: TestDaemonChurnSoak with 30 cycles and
 a one-hour soak on the 5a workload, both daemons, plus a recheck of part
@@ -1400,8 +1429,9 @@ scratchpad heapdiag/out):
     allocations, in total and per power-of-two size, and with
     `VEER_HEAP_STATS_DIR` set writes them every 5 s, with mimalloc's
     commit.
-  - A second feature, `system-alloc`, builds the same binary on musl's
-    malloc.
+  - A second feature, `system-alloc`, built the same binary on musl's
+    malloc (removed in 5e11326, where musl's malloc is the default
+    again).
   - `ab_riir_box.sh churn` with `AB_HEAP_STATS=1` points the daemons at
     the run's results.
   - churn_soak_sampler.py now also records thread turnover: every thread
@@ -1440,7 +1470,10 @@ scratchpad heapdiag/out):
     threads over, only more slowly.
 - **musl's growth in the runs above (f011c9f) was transparent huge
   pages**: f011c9f ran with THP on (the box: `always`). With THP off, the
-  same churn grows 2.4 MB in 60 cycles.
+  same churn grows 2.4 MB in 60 cycles. **Withdrawn (§11)**: f011c9f is a
+  CI build with SmpAllocator and the THP-off run a local build with
+  mallocng, so the comparison changed the allocator, not only THP. The
+  CI build with THP off (bbf0488) grew as much as f011c9f.
 - **musl with THP off on the 5a workload**: one A/B round
   (AB_IDLE=300) and the API probe, 14:49-15:16, results-20261201-144923
   and -151230, candidate heapdiag/veer-musl-nothp.tar.gz (4b67ed5 tree,
@@ -1471,6 +1504,9 @@ scratchpad heapdiag/out):
        threads move to reused threads; the blocking pool gets a long
        keep-alive.
      - Any per-event thread added later leaks again.
+  - **Decided** (the user, 2026-12-01): option 1 (5e11326), with the HTTP
+    path changed for the /api/kernel/runtime gap (bbf0488). The final
+    candidate's runs are in §11.
 
 **Verdict for part 2**:
 - Recheck: passes.
@@ -1528,3 +1564,244 @@ results-20261201-085733 (recheck), -090606 (churn, Go and musl), -092836
 -114254 (go-3), -115645 (churn, Rust), -120915 (soak, Rust); the combined
 soak summary: g5e2/tmp/final (`soak-summary` over soak-go-1, soak-rust-1
 and soak-rustmusl-1).
+
+## 11. The final candidate (2026-12-01)
+
+The allocator decision (§8, §10: musl's malloc, THP off for the daemon)
+and the HTTP change for /api/kernel/runtime, judged by the full set: the
+API probe, 5c's three rounds at `AB_IDLE=600`, TestDaemonChurnSoak 30/30
+(Go, Rust, Go, Rust) and the one-hour soak against §10's Go soak. The
+runner script (scratchpad heapdiag/final.sh) runs them one after another
+under the lock.
+
+**The HTTP change** (bbf0488): an API handler whose request has no body
+still to read (and every HTTP/2 stream) runs in place on the connection's
+tokio worker (`block_in_place`), which hands the worker's core to another
+thread for the duration; a request whose body still streams from an
+HTTP/1 connection keeps the blocking pool, since the connection task feeds
+that body and would wait on itself. This removes the two blocking-pool
+hand-offs per request that §8 found behind /api/kernel/runtime's gap.
+
+### Run 1: bbf0488 (16:19-19:26)
+
+Inputs: Go as in §6; Rust the Release workflow package of riir bbf0488
+(veer-linux-amd64.tar.gz sha256 f69c9a16...a2b, `veer bbf04880dc33`,
+binary 29.2 MB); plugins and sing-box as in §6.
+
+| Stage | Result |
+|---|---|
+| API probe (results-20261201-161943) | Rust at or below Go on all four paths; /api/kernel/runtime p50 0.41 against 0.46 ms, p95 0.69 against 1.47 |
+| 5c, 3 rounds (-162504) | 57 of 63 rows pass, among them /api/kernel/runtime p50 (0.45 against 0.52), every other API and action latency, CPU, the daemon's memory, WAN flaps (60 against 145 ms per flap). **Fail**: the managed process (sing-box) idle Pss 61.9 against 57.8 MB, Rss, Anonymous 16.4 against 11.1; at the load peak its Pss and Anonymous, and the total Anonymous (53.4 against 49.5) |
+| churn 30/30 (-180330) | All four runs PASS (descriptors, threads, 0 failed requests, the same 3.5-3.7 s shutdown at the 4th restart). **The daemon's RssAnon over the leak phase: Rust +15.5 and +13.0 MB, Go +2.2 and +0.8** |
+| soak, Rust (-182518), judged against §10's Go soak | 0 failed requests outside the hand-over windows, latencies at or below Go's, flaps, hot restarts, streams pass. **Fail: the daemon's Anonymous memory grows 7.7, 13.1, 9.1, 9.5 MB per segment** (Go 2.0, 1.6, 0.4, 4.0), as f011c9f's did in §10 |
+
+So the daemon's growth that §10 put down to transparent huge pages was
+still there with THP off (THPeligible 0 and AnonHugePages 0 in its smaps).
+
+### Diagnosis
+
+**The managed process.** sing-box is the same binary for both and runs
+with the system's THP setting under both (THP_enabled 1: the keeper
+clears the daemon's flag). Sampled during the Rust soak it had 8 MB of
+AnonHugePages, four 2 MiB pages, in its Go heap and data segment; the
+rounds' Anonymous gaps (6.7, 4.1, 4.1 MB) are about two to three such
+pages. In a sampled extra round of each (scratchpad heapdiag/sbsample.sh
+every 15 s, results-20261201-192728) neither sing-box got a huge page and
+every memory row passed: managed Anonymous 9.7 against 10.3 MB. Whether
+the kernel backs a fault with a huge page depends on the free memory at
+that moment, so this row moves with the box, not with Veer. The A/B now
+records AnonHugePages per role (`MEM_KEYS`), so the next rounds show it.
+
+**The daemon's growth.** TestDaemonChurnSoak 30/30 with the counting
+allocator (`--features heap-stats`, built locally), one run each, against
+the CI package's runs above:
+
+| build | the daemon's RssAnon over the leak phase | live heap |
+|---|---|---|
+| CI package bbf0488 (zig 0.17.1) | 13.2 -> 28.7 MB (+15.5); 13.5 -> 26.6 (+13.0) | (not counted) |
+| local bbf0488, heap-stats (zig 0.15.2) | 8.8 -> 11.6 (+2.8) | median 4.2 MB, 3.0 at the start, 3.8 at the end |
+| local bbf0488 without `block_in_place`, heap-stats | 7.4 -> 9.2 (+1.8) | median 3.9, end 3.4 |
+| local bbf0488 with `veer_kfuncs` (as release.sh builds), heap-stats | 7.8 -> 10.6 (+2.8) | median 4.0, end 3.5 |
+
+- The live heap does not grow in any run (bursts to about 17 MB while a
+  churn cycle runs, back to 3.5-4 MB), so the daemon keeps nothing; the
+  growth is the allocator's, and only the CI package grows.
+- `block_in_place` is not the cause: the thread turnover is the same
+  without it (281 new tokio worker threads against 262 locally, 287 and
+  293 in the CI runs), and so is the memory.
+- The difference between the builds is zig. cargo-zigbuild links zig's C
+  library into the static musl binary, and CI installed the latest
+  ziglang (0.17.1). From zig 0.16, zig's C library no longer carries
+  musl's src/malloc; lib/c/malloc.zig exports malloc and free over Zig's
+  `std.heap.SmpAllocator`. Local builds use zig 0.15.2, with musl's
+  mallocng. Every riir Release package from 471c3db on was built with
+  zig 0.17.1.
+- In the CI package's smaps the growth is anonymous mappings of 128 KB
+  to 1 MB (27 -> 59) and smaller ones (46 -> 92), none of them thread
+  stacks; mallocng's runs return them.
+- The same holds for idle memory: the local mallocng build of §10 had a
+  daemon Anonymous of 10.9 MB in its A/B round, the CI package 20-24.
+
+**Fix** (361304f): CI installs ziglang 0.15.2 and cargo-zigbuild 0.24.1
+(release, gates, the plugin CI template); bootstrap.sh already pinned zig
+0.15.2. release.sh refuses any zig but 0.15.x, read in cargo-zigbuild's
+own lookup order, so a release cannot change its allocator silently. THP
+stays off for the daemon, as decided; with mallocng it is not needed
+against growth, and costs nothing.
+
+### Run 2: 361304f (20:30-23:37)
+
+Inputs: Rust the Release workflow package of riir 361304f
+(veer-linux-amd64.tar.gz sha256 0f5cbd60...0042, `veer 361304f1154d`,
+built with zig 0.15.2: the gates' log shows `[OK] zig: 0.15.2`); Go,
+plugins and sing-box as in run 1. The harness now records AnonHugePages
+per role.
+
+| Stage | Result |
+|---|---|
+| API probe (results-20261201-203049) | /api/rules 0.44 against 0.61 ms, /api/egress-nats 0.79 against 0.77, /api/plugins 6.08 against 6.28 (CPU per call 5.3 against 8.2 ms); /api/kernel/runtime p50 0.51 against 0.43 (run 1's package: 0.41 against 0.46) |
+| 5c, 3 rounds (-203605) | 59 of 63 rows pass, among them /api/kernel/runtime p50 (0.50 against 0.49) and every daemon, worker, keeper and total memory row (daemon idle Anonymous 10.9 against 27.0 MB, total Pss 100.4 against 126.9). **Fail**: the managed process (sing-box) idle and load-peak Anonymous (12.65 against 9.94, 16.16 against 13.46 MB), its idle CPU (0.017 against 0.013 % of a core; run 1 had the same medians and passed on Go's spread of 0.004), and lan_core.traffic_stats p50 (6.59 against 5.93 ms; Rust's rounds 8.66, 6.59, 5.45) |
+| churn 30/30 (-221428) | All four runs PASS (descriptors, threads, 0 failed requests, the 4th restart's 3.4-3.8 s shutdown). The daemon's RssAnon, settled, over the leak phase: Rust 7.9 -> 10.4 (+2.5) and 8.5 -> 10.8 (+2.2) MB, Go 20.8 -> 21.6 (+0.8) and 20.9 -> 22.3 (+1.5) |
+| soak, Rust (-223626), judged against §10's Go soak | Every judged row passes: 0 failed requests outside the hand-over windows (32 inside, as Go's), rule churn, 12 flaps recovered, three hot restarts adopted 4/0/0/0, streams, the same two log error lines as Go's (vpn_core during a hand-over). The daemon's Anonymous memory grows 0.03, 1.1, 1.1, 0.8 MB per segment (Go 2.0, 1.6, 0.4, 4.0), its mean 10.5-11.0 MB (Go 26-28) |
+
+What run 2 shows next to run 1:
+
+- **The daemon's growth is gone.** In the soak it is within Go's, and in
+  the churn it is a single step: the 60-cycle mallocng run of §10
+  (results-20261201-142721) grew 2.4 MB, as much as the 30-cycle runs
+  (2.2-2.8 MB, five runs), and ends at 10-11 MB, half of Go's start.
+- **The managed process's rows are huge pages.** With AnonHugePages
+  recorded, sing-box's Anonymous minus its huge pages is 9.9, 9.9, 9.4 MB
+  under Go and 10.6, 4.7, 9.8 under Rust; the rounds in which neither got
+  a huge page give 9.89 and 9.94 (Go) against 9.76 (Rust). Rust's
+  sing-box got 6 and 8 MB of them in two rounds, Go's 2 MB in one. The
+  binary and its THP setting are the same for both (THP_enabled 1); the
+  idle CPU row is 2-3 clock ticks over 600 s.
+- **The soak's API latencies were the box's.** Run 2's soak served every
+  API path slower than every earlier soak: overall p50 7.8 ms against
+  4.4-5.7, /api/plugins 12.9 against 5.0-6.8, the plugin state paths
+  8-12 against 4.6-6.6, the whole hour through. A diagnosis an hour later
+  (results-20261201-234345: soaks of 1200 s, 361304f then Go, with a
+  read-only `perf stat` sampler, 20 s windows on the daemon and the worker
+  in turn,
+  scratchpad heapdiag/diag3.sh) gave the same package at or below Go on
+  every path: overall p50 5.68 against 5.75 ms, /api/plugins 6.42
+  against 6.89, the state paths 5.9-6.4 against 6.1-7.0, the daemon's CPU
+  2.9 against 4.0 % of a core.
+  - In the slow hour sing-box, the same binary idling in both, used
+    0.023-0.032 % of a core per segment, against 0.014-0.022 in every
+    other soak: the box ran slower then, for a process Veer does not
+    touch.
+  - mallocng gives memory back where Go keeps it: the Rust daemon took
+    774 page faults and 38 mmap and 40 munmap calls a second, Go's 444
+    faults and 42 madvise calls. That is well under a millisecond of CPU
+    a second, and the Rust daemon's CPU in total (24.9 ms/s) stayed under
+    Go's (37.1 ms/s).
+  - The diagnosis's soaks are too short to judge memory (three judged
+    segments of five minutes); their daemon Rss row reads +1.25 MB for
+    Rust in one segment against -0.28 for Go. The one-hour soak above is
+    the memory verdict.
+- **The gates on 361304f** (Plugin release gates run 46643459920) passed
+  on the second attempt. The first failed one test once:
+  optional-kernel-module (ubuntu-24.04), VPN cores on the kfuncs path,
+  TestVPNCoreLinuxIntegration/mihomo, where a TCP probe timed out (dial
+  and the backend's accept both at 30 s) right after the step "ordinary
+  NAT updates preserve adapter maps; injected map loss recovers". The
+  sing-box subtest of the same run, the ubuntu-26.04 job and every earlier
+  gate run on riir passed it. Not reproduced; recorded as intermittent,
+  not as a proven flake.
+
+### Follow-ups: 3 more rounds and a 90-cycle churn (2026-12-02 00:28-01:37)
+
+Run 2 left two rows failing by the letter: lan_core.traffic_stats p50 and
+the churn's RssAnon step. scratchpad heapdiag/diag4.sh ran 3 more rounds
+of "go rust" with `AB_IDLE=120` (results-20261202-002839: the idle rows
+are shorter than 5c's, the latencies the same) and TestDaemonChurnSoak
+with 30 restart and 90 leak cycles, Go then Rust
+(results-20261202-011857).
+
+- **lan_core.traffic_stats p50 passes.** The new rounds: Go 6.25, 5.99,
+  6.58 ms, Rust 6.28, 5.97, 5.29 (a pass on their own: 5.97 against
+  6.25). With run 2's, six rounds each: Go's median 5.96 (spread 0.71),
+  Rust's 6.13, inside the allowance. Run 2's first Rust round (p50 8.66,
+  p95 20.1) was the outlier. Every other latency, CPU, daemon, worker,
+  keeper and total memory row of the 3 rounds passes too; sing-box's
+  memory is below.
+- **The churn step stops.** Both runs PASS (descriptors, threads, 0
+  failed requests; the poller saw 4 requests of 3 s under Go, none
+  under Rust). The daemon's RssAnon, settled, over the 90-cycle leak phase:
+  Rust 8.35 -> 11.37 MB (+3.02), Go 20.32 -> 23.90 (+3.58). The lowest
+  RssAnon per 30 s window: Rust 8.8, 10.4, 11.0, then 11.1-11.4 MB for
+  the last 4.5 minutes (about 65 cycles); Go 19.2 rising to 21.7 at the
+  end. 30 cycles grew Rust 2.2-2.8 MB, 60 cycles 2.4, 90 cycles 3.0: the
+  step is the allocator filling to its working set in the first 25 or so
+  cycles, not a per-cycle cost. Threads end at 55 (63-64 at most), as in
+  the 30-cycle runs (53-55, at most 62): the tokio pools' size. The
+  forward.db descriptors end at 27 (30-cycle runs 19-26, Go 25-27).
+
+### sing-box's huge pages (2026-12-02 01:40-02:30)
+
+Across run 2 and the follow-ups, Rust's sing-box had 2 MiB pages in 4 of
+6 rounds and Go's in 1, and Rust always ran second in a round. To tell
+order from cause, scratchpad heapdiag/diag5.sh ran 3 rounds of "rust go"
+(`AB_IDLE=120`, results-20261202-014020) with two read-only samplers:
+every 2 s sing-box's Anonymous and AnonHugePages, MemFree and the free
+blocks of 2 MiB and up (/proc/buddyinfo); every 5 s khugepaged's
+counters and thp_fault_alloc / thp_collapse_alloc.
+
+- Order is not it: Rust's sing-box got 2, 6 and 8 MB of huge pages
+  running first, Go's none.
+- They come at fault time, within 2 s of sing-box starting (the first
+  sample already has them; thp_fault_alloc rises by 5 as one appears).
+  khugepaged collapsed one page in the 50 minutes. The box runs THP
+  `always` with defrag `madvise`, so a fault outside an madvised range
+  gets a huge page only if a free 2 MiB block is there at that moment
+  (one or two at any sample: the box has 1 GB).
+- Whoever faults first with THP on takes them. Go's daemon (THP on,
+  started before sing-box) had 2-4 MB of huge pages in 8 of its 9
+  rounds (run 2, diag4, diag5), and in 7 of those 8 its sing-box got
+  none. Rust's daemon runs with THP off (§10's decision), takes none, and
+  its sing-box got 0-8 MB in 9 rounds (7 with some). Huge pages per
+  service (daemon and sing-box): Go median 4 MB, Rust 6.
+- The binary, its THP setting (THP_enabled 1 under both: the keeper
+  clears the daemon's flag for what it starts, as Go's keeper leaves it)
+  and its memory without huge pages are the same: in the rounds where
+  neither sing-box got one, Go 9.73-10.20 MB (eight rounds, median 9.92,
+  spread 0.47), Rust 9.76 and 10.34.
+
+So the managed memory rows show where the system hands out its free
+huge pages, which the daemon's THP-off decision moves from the daemon to
+sing-box. Judged on sing-box's rounds without huge pages they pass; the
+service's totals pass in every set (diag5: total Pss 101.5 against
+129.4 MB, total Anonymous 27.9 against 42.7).
+
+Two more rows failed by the letter in diag5's three rounds and pass on
+the candidate's rounds pooled (run 2, diag4, diag5):
+
+- sing-box's idle CPU (Rust 0.017, 0.008, 0.017 against 0.008, 0, 0.008:
+  one or two clock ticks in 120 s). The six 120 s rounds each: Go median
+  0.008 % of a core (spread 0.017), Rust 0.017, a pass; with run 2's
+  600 s rounds, nine each, Go 0.012, Rust 0.017, a pass. Rust's sit at
+  the top of Go's range: on the 600 s rounds of run 1, run 2 and §8's
+  last set (same sing-box, three daemon packages) Go's median is 0.013,
+  Rust's 0.017, about two ticks (20 ms) more in 10 minutes, and the
+  1191 s diagnosis soaks give 26 ticks against 22. It does not follow
+  sing-box's huge pages (Rust rounds without them read 0.017 and 0.018).
+  Not explained; 0.004 % of a core.
+- The worker's CPU per WAN flap (Rust 5.5, 19.5, 17.8 against 9.5, 12.0,
+  8.6 ms). Over the nine rounds each: Go 12.0, Rust 13.3, spread 31.3, a
+  pass (with run 1's rounds, 12 each: Go 13.0, Rust 12.7). The flap in
+  total stays well under Go's (diag5 87.8 against 106.2 ms, the daemon
+  55.7 against 82.7).
+
+### Verdict on 361304f
+
+| Group | Verdict |
+|---|---|
+| 5c resources and control plane | Pass. Pooled over the candidate's nine rounds (run 2, diag4, diag5), 61 of 63 rows pass; the two that do not are sing-box's idle and load-peak Anonymous memory (9.94 against 13.01, 13.11 against 16.14 MB), judged on its rounds without huge pages (above). Pooled medians: the daemon's idle Anonymous memory 10.9 against 28.9 MB, the service's total idle Pss 101.0 against 128.8 MB, /api/kernel/runtime p50 0.50 against 0.49 ms, CPU per WAN flap 86 against 115 ms |
+| 5e churn | Pass. 30/30 four runs, 30/90 one run each: descriptors, threads and failed requests as Go's, the daemon's RssAnon a step that stops at about 11 MB (Go 21-24) |
+| 5e soak | Pass. The one-hour soak's judged rows, and the latencies on the diagnosis soaks (the slow hour was the box's) |
+| gates | Pass on the second attempt; one intermittent mihomo TCP probe timeout in the first (above) |
+
+Left for phase 5: 5d (forwarding on a PVE test VM). Not explained and not
+blocking: sing-box's 0.004 % of a core.

@@ -64,8 +64,8 @@ A run, per version (all times from this process):
   idle         $AB_SETTLE s settle, then $AB_IDLE s: CPU of the service
                cgroup, per role (daemon, worker, keeper, managed) from
                /proc ticks, per sub-cgroup, and the daemon's busiest threads
-  memory idle  Rss, Pss, Pss_Anon, Anonymous (smaps_rollup), VmHWM, threads
-               and fds, per role
+  memory idle  Rss, Pss, Pss_Anon, Anonymous, LazyFree, AnonHugePages
+               (smaps_rollup), VmHWM, threads and fds, per role
   load         iperf3 through the forward and the NAT while: API latency
                ($AB_API_N GETs each of /api/kernel/runtime, /api/plugins,
                /api/rules, /api/egress-nats on a keep-alive connection),
@@ -150,8 +150,9 @@ a hot restart to the same version as 5b's handover does it (hot-restart
 check, install, marker, systemctl restart, /readyz, convergence), the
 streams' gaps across it, the processes kept or replaced per role, the
 adopted and cold lines; every $AB_SOAK_SAMPLE_S (10) s, per process of the
-service: role, PID, CPU ticks, Rss, Pss, Pss_Anon, Anonymous, descriptors,
-threads, and the daemon's PID. At the end a run's convergence checks, the
+service: role, PID, CPU ticks, minor and major faults, the smaps_rollup
+memory (MEM_KEYS), VmHWM, THP_enabled, descriptors, threads, and the
+daemon's PID. At the end a run's convergence checks, the
 daemon log scanned (whole, and per daemon), stop. soak_analyze cuts the
 samples into one segment per daemon PID (between hot restarts) after
 $AB_SOAK_WARMUP_S (600) s from the start, per role: first and last sample,
@@ -708,7 +709,7 @@ def role_of(pid, main, args):
 
 
 ROLES = ("daemon", "worker", "keeper", "managed", "other")
-MEM_KEYS = ("Rss", "Pss", "Pss_Anon", "Anonymous", "LazyFree")
+MEM_KEYS = ("Rss", "Pss", "Pss_Anon", "Anonymous", "LazyFree", "AnonHugePages")
 
 
 class Service:
@@ -799,7 +800,8 @@ class Service:
                 args = argv_of(pid)
                 row = {"role": role_of(pid, main, args), "name": os.path.basename(args[0]) if args else "?",
                        "start": int(fields[19]), "ticks": int(fields[11]) + int(fields[12]),
-                       "child_ticks": int(fields[13]) + int(fields[14]), "threads": int(fields[17])}
+                       "child_ticks": int(fields[13]) + int(fields[14]), "threads": int(fields[17]),
+                       "minflt": int(fields[7]), "majflt": int(fields[9])}
                 if memory:
                     with open("/proc/%d/smaps_rollup" % pid) as f:
                         for line in f:
