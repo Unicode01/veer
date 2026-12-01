@@ -38,6 +38,10 @@ mkdir -p "$BPF_STATE_DIR"
 # prebuilt one; else it is built here (cargo test --no-run --lib -p
 # veer-app). It must embed the plugin worker (scripts/build-all-ebpf.sh or
 # build-native-plugins.sh before cargo).
+if [[ -n "${VEER_PLATFORM_TEST_FORMAT:-}" && "$VEER_PLATFORM_TEST_FORMAT" != rust ]]; then
+    echo "VEER_PLATFORM_TEST_FORMAT=$VEER_PLATFORM_TEST_FORMAT: only the Rust test binary is supported now (the Go daemon left the tree)" >&2
+    exit 1
+fi
 lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
 worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
 if [[ -n "${VEER_PLATFORM_TEST_BINARY:-}" ]]; then

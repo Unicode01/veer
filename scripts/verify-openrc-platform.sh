@@ -38,6 +38,10 @@ trap cleanup EXIT
 # The service runs a prebuilt test binary, as in verify-service-platform.sh:
 # the veer-app library test binary, the Rust ports of the two tests through
 # libtest filters. It must embed the plugin worker.
+if [[ -n "${VEER_PLATFORM_TEST_FORMAT:-}" && "$VEER_PLATFORM_TEST_FORMAT" != rust ]]; then
+    echo "VEER_PLATFORM_TEST_FORMAT=$VEER_PLATFORM_TEST_FORMAT: only the Rust test binary is supported now (the Go daemon left the tree)" >&2
+    exit 1
+fi
 lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
 worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
 install -m 755 "${VEER_PLATFORM_TEST_BINARY:?requires a prebuilt test binary}" "${INSTALL_DIR}/veer"
