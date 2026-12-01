@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 veer-app = { path = "../veer-app" }
+# The global allocator and its settings (veer_sys::alloc).
+veer-sys = { path = "../veer-sys" }
 
 [features]
 veer_kfuncs = ["veer-app/veer_kfuncs"]

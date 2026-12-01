@@ -22,6 +22,10 @@ libc = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The netlink subscriptions hand their updates to async receivers.
 tokio = { workspace = true }
+# The daemon's allocator and its options (alloc.rs). no_thp: mimalloc does
+# not madvise its arenas for huge pages.
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp", "extended"] }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 
 [dev-dependencies]
 # Reads the Go differential-test results (tests/netutil_fixtures.rs).
