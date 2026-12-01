@@ -198,9 +198,12 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 | 位置 | Go 版 | Rust 版 | 理由 |
 |---|---|---|---|
 | `/debug/pprof/*` | Go 运行时的各种 profile | 保留路径和认证；通过认证的请求一律返回 501，正文说明改用 perf 采样（`perf record -g -p <pid>`）。3d-2a 定下，原先打算用 pprof-rs 输出 CPU profile，没有做；第 5 阶段如果需要内置 CPU profile 再加 | Rust 没有 Go 运行时；这是调试接口，没有脚本依赖。唯一读它的是 TestDaemonChurnSoak 的 goroutine 计数，4b 的驱动补丁在 501 时跳过这一项 |
-| 静态文件服务 | `http.FileServer` 的行为：目录列表、任何 HTTP 方法都返回文件 | 只响应 GET 和 HEAD，其他方法返回 405；不列目录。路径、`index.html`、缓存头和 ETag 与 Go 版一致 | WebUI 只用 GET；这些行为没有调用方依赖 |
+| 插件的 `net.http.request` | Go transport 自动带 `Accept-Encoding: gzip`，收到后透明解压 | 不请求 gzip；请求头名与 Go 一样按规范大小写写出（5e 发现 hyper 原先写小写，已改） | 插件拿到的正文相同；只有服务端愿意压缩的大响应在线上多一些字节 |
 | `veer version` | 第二部分有 `go:` 行；`--json` 里有 `go_version` | 文本改成 `rust:` 行，第一行格式不变；JSON 保留 `go_version` 字段，值为 `rust1.x.y` 这样的 Rust 工具链版本 | deploy.sh 只读第一行；JSON 字段不缺，读取它的程序不会出错 |
 | `veer plugin contract` 的用法说明 | 提到一个并不存在的 `--types-output` | 照现状，不新增这个参数 | 这是 Go 版的已知小问题，等两边一起修 |
+| `veer tls fingerprint -h`、`veer tls regenerate -h` | 空指针 panic，退出码 2（d136a63 的 bug） | 打印用法，退出码 0 | 修掉的 Go bug，5e 发现 |
+
+静态文件服务原先也列在这里（打算不列目录、只响应 GET 和 HEAD），但实际移植照搬了 `http.FileServer` 的行为：目录列表和对其他方法的响应与 Go 版相同，5e 逐字节比对过，所以不算偏差。
 
 ## 6. 风险与停止条件
 

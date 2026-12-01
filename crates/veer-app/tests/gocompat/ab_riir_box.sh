@@ -9,12 +9,17 @@
 #              FROM:TO pair (ab_riir.py handover), prints handover-summary;
 #   rehearsal  the release upgrade rehearsal (ab_riir.py rehearsal):
 #              v0.4.2 -> the Rust candidate -> v0.4.2 with bootstrap.sh;
+#   apidump    5e: builds the shared install once, then one ab_riir.py
+#              apidump per version in [versions] (default "go rust go
+#              rust": tags go-1 rust-1 go-2 rust-2), and ab_apicompare.py
+#              over them (apicompare.md/.json in the results);
 # each wrapped run in its own netns_wrap.sh namespaces; then it cleans up.
 #
 # usage: ab_riir_box.sh <stage dir> <rounds> [versions]
 #        ab_riir_box.sh <stage dir> handover [pairs]
 #        ab_riir_box.sh <stage dir> rehearsal
 #        ab_riir_box.sh <stage dir> probe [versions]   (ab_riir.py probe-api)
+#        ab_riir_box.sh <stage dir> apidump [versions]
 #   <stage dir>  veer-go.tar.gz and veer-rust.tar.gz (release packages:
 #                veer-linux-amd64/veer-linux-amd64 inside), plugins.tgz
 #                (plugins/<id>/... of firewall, wan_core, lan_core,
@@ -32,9 +37,12 @@
 #   [pairs]      default "go:go rust:rust go:rust rust:go"
 # environment: AB_IDLE, AB_SETTLE, AB_FLAPS, AB_EXITS, AB_API_N, AB_ACTION_N,
 #   AB_APPLY_N, AB_RECONCILE_N, AB_LOAD_RATE, AB_SELF_CONVERGE,
-#   AB_PREPARE_VERSION, AB_HO_SETTLE, AB_HO_AFTER, AB_HO_COUNT (see
-#   ab_riir.py); AB_NO_SINGBOX=1 leaves the sing-box exit (and with it the
-#   process keeper) out even when its archive is staged.
+#   AB_PREPARE_VERSION, AB_HO_SETTLE, AB_HO_AFTER, AB_HO_COUNT,
+#   AB_DUMP_SETTLE, AB_UI_WAIT, AB_UI_TAGS (see ab_riir.py); AB_NO_SINGBOX=1
+#   leaves the sing-box exit (and with it the process keeper) out even when
+#   its archive is staged. apidump also needs ab_apicompare.py and
+#   startup_driver.py next to this script; with AB_UI_WAIT > 0 it offers the
+#   WebUI of the runs in AB_UI_TAGS through <stage dir>/ui-ready-<run>.
 # Results: <stage dir>/results-<date>.tgz (run JSONs, daemon logs, state
 # snapshots, summaries; the rehearsal's bootstrap/deploy output and shim
 # log); the progress goes to stdout.
@@ -58,6 +66,7 @@ W=/var/tmp/veer-ab-$$
 case "$2" in
 handover) MODE=handover; ROUNDS=0; PAIRS=${3:-go:go rust:rust go:rust rust:go}; VERSIONS="go rust"; W=/var/tmp/veer-5b-$$ ;;
 probe) MODE=probe; ROUNDS=0; VERSIONS=${3:-go rust} ;;
+apidump) MODE=apidump; ROUNDS=0; VERSIONS=${3:-go rust go rust} ;;
 rehearsal) MODE=rehearsal; ROUNDS=0; VERSIONS=""; W=/var/tmp/veer-5b-$$ ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -74,7 +83,7 @@ leftover_entries() {
 	ls -d /tmp/veer-* /var/tmp/veer-* /dev/shm/bpffs-* 2>/dev/null | grep -v -e "^$STAGE\$" -e '-stage$' | sort
 }
 leftover_processes() {
-	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 ' | grep -v "ab_riir_box" || true
+	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 |^[s]ocat UNIX-LISTEN:/var/tmp/veer-' | grep -v "ab_riir_box" || true
 }
 
 HOST0=$(host_state)
@@ -82,6 +91,7 @@ ENTRIES0=$(leftover_entries)
 case $MODE in
 rounds) echo "== $(date +%T) ab_riir_box: $ROUNDS round(s) of [$VERSIONS] in $W" ;;
 probe) echo "== $(date +%T) ab_riir_box: traced API probe of [$VERSIONS] in $W" ;;
+apidump) echo "== $(date +%T) ab_riir_box: API/CLI dumps of [$VERSIONS] in $W (WebUI wait ${AB_UI_WAIT:-0} s for ${AB_UI_TAGS:-go-1 rust-1})" ;;
 handover) echo "== $(date +%T) ab_riir_box: hand-overs [$PAIRS] in $W" ;;
 rehearsal) echo "== $(date +%T) ab_riir_box: release upgrade rehearsal in $W" ;;
 esac
@@ -108,6 +118,7 @@ finish() {
 	fi
 	[ -d "$W/results" ] && cp -a "$W/results/." "$OUT/"
 	rm -rf "$W"
+	rm -f "$STAGE"/ui-ready-* "$STAGE"/ui-done-*
 	for e in $(leftover_entries); do
 		case " $(echo $ENTRIES0) " in *" $e "*) ;; *) echo "removing leftover $e"; umount "$e" 2>/dev/null; rm -rf "$e"; FAILED=1 ;; esac
 	done
@@ -169,11 +180,16 @@ if [ "$MODE" = rehearsal ]; then
 	done
 fi
 cp "$HERE/ab_riir.py" "$HERE/ab_state.py" "$W/"
+if [ "$MODE" = apidump ]; then
+	cp "$HERE/ab_apicompare.py" "$HERE/startup_driver.py" "$W/" || fail "apidump needs ab_apicompare.py and startup_driver.py"
+	command -v tcpdump >/dev/null || apt-get install -y -q tcpdump >/dev/null || fail "tcpdump missing"
+	command -v socat >/dev/null || [ "${AB_UI_WAIT:-0}" = 0 ] || apt-get install -y -q socat >/dev/null || fail "socat missing"
+fi
 lsmod | grep -q '^veer_kfuncs' && echo "veer_kfuncs module: loaded" || echo "veer_kfuncs module: not loaded"
 df -h /var/tmp | tail -1 | sed 's/^/  /'
 free -m | sed 's/^/  /'
 
-export AB_DIR="$W" AB_SINGBOX="$SINGBOX"
+export AB_DIR="$W" AB_SINGBOX="$SINGBOX" AB_STAGE="$STAGE"
 # One run inside the wrapper (the lock is already held), host state compared.
 wrapped() { # tag args...
 	tag=$1; shift
@@ -199,6 +215,17 @@ if [ "$MODE" = probe ]; then
 		echo "== $(date +%T) probe $v"
 		wrapped "ab-probe-$v" probe-api "$v" || { echo "probe $v failed"; FAILED=1; }
 	done
+	exit $FAILED
+fi
+if [ "$MODE" = apidump ]; then
+	for v in $VERSIONS; do
+		eval "n=\$((\${count_$v:-0} + 1)); count_$v=\$n"
+		echo "== $(date +%T) dump $v-$n"
+		wrapped "ab-dump-$v-$n" apidump "$v" "$n" || { echo "dump $v-$n failed"; FAILED=1; }
+		sleep 5
+	done
+	echo "== $(date +%T) compare"
+	python3 -I "$W/ab_apicompare.py" "$W/results" || FAILED=1
 	exit $FAILED
 fi
 if [ "$MODE" = handover ]; then

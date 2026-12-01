@@ -12,6 +12,11 @@ to start in the host's. ab_riir_box.sh drives it; it grew out of
   ab_riir.py handover-summary   5b: the hand-overs against the go -> go one
   ab_riir.py rehearsal          5b: release upgrade v0.4.2 -> candidate ->
                                 v0.4.2 with bootstrap.sh/deploy.sh
+  ab_riir.py apidump VERSION TAG
+                                5e: the raw answers of every read-only API
+                                route and CLI command on the 5a workload
+                                (ab_apicompare.py compares them), and the
+                                WebUI hold for ab_webui_smoke.cjs
   ab_riir.py kit ...            traffic helpers (echo, stream, probe, udp,
                                 udpecho), run in the peer namespaces
   ab_riir.py shim-systemctl ... the rehearsal's systemctl (see below)
@@ -114,9 +119,23 @@ then the candidate's bootstrap.sh upgrades to the Rust release package and
 rolls back to v0.4.2 (VEER_VERSION=v0.4.2), each time in release mode
 from a file:// mirror. Each step is checked with snapshots, the daemon log,
 the bootstrap/deploy output and the streams.
+
+5e, `apidump VERSION TAG` (docs/riir/phase5.md §9), on a fresh copy of the
+prepared install: VERSION starts and converges as in a run, $AB_DUMP_SETTLE
+s later every read-only route the WebUI and the CLI use is requested once
+with the same authentication (the token and the plugin admin header; some
+also without), the plugin routes taken from the catalog: state, logs,
+package history, each resource list and record, the UI assets, and every
+runtime_query action with the payloads the plugin pages send. Raw status,
+headers and body go to results/apidump-VERSION-TAG.json. Then the CLI
+commands deploy.sh, bootstrap.sh and the docs use, with the daemon running,
+the WebUI hold (offer_webui), the same commands with the daemon stopped, and
+the static ones (version, help, every -h, usage errors, plugin lint/test on
+the installed plugins): results/clidump-VERSION-TAG.json.
 """
 import ctypes
 import gzip
+import hashlib
 import http.client
 import json
 import math
@@ -397,6 +416,38 @@ def kit_udpecho(host, port, peers):
                 f.write("%s %.3f\n" % (key, time.time()))
 
 
+def kit_http_one(conn, addr, out, lock):
+    try:
+        conn.settimeout(10)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head = data.split(b"\r\n\r\n")[0].decode(errors="replace")
+        conn.sendall(b"HTTP/1.0 200 OK\r\nServer: ab-httpd\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\nok\n")
+        with lock, open(out, "a") as f:
+            f.write(json.dumps({"t": round(time.time(), 3), "peer": addr[0], "head": head}) + "\n")
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+def kit_httpd(host, port, out):
+    """5e: the health checks' HTTP server (200 "ok"), logging each
+    request's head as it arrived (one JSON line per request)."""
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((host, int(port)))
+    server.listen(64)
+    lock = threading.Lock()
+    while True:
+        conn, addr = server.accept()
+        threading.Thread(target=kit_http_one, args=(conn, addr, out, lock), daemon=True).start()
+
+
 def kit_probe(host, port, timeout):
     start = time.time()
     try:
@@ -484,9 +535,10 @@ def quick(method, path, payload=None, timeout=5):
 # --- topology ---------------------------------------------------------------
 
 class Topology:
-    def __init__(self, keys):
+    def __init__(self, keys, http_log=None):
         self.keys = keys
         self.procs = []
+        self.http_log = http_log  # 5e: kit httpd (request heads logged) instead of http.server
 
     def up(self):
         self.down()
@@ -519,7 +571,10 @@ class Topology:
         os.makedirs(RUN + "/www", exist_ok=True)
         with open(RUN + "/www/index.html", "w") as f:
             f.write("ok\n")
-        self.spawn("abx", ["python3", "-I", "-m", "http.server", "8080", "--bind", "0.0.0.0", "--directory", RUN + "/www"])
+        if self.http_log:
+            self.spawn("abx", ["python3", "-I", SELF, "kit", "httpd", "0.0.0.0", "8080", self.http_log])
+        else:
+            self.spawn("abx", ["python3", "-I", "-m", "http.server", "8080", "--bind", "0.0.0.0", "--directory", RUN + "/www"])
         self.spawn("abx", ["python3", "-I", SELF, "kit", "echo", "0.0.0.0", "9001", RUN + "/peers-9001"])
         for port in (7080, 7081, 7090):
             self.spawn("abl", ["python3", "-I", SELF, "kit", "echo", "0.0.0.0", str(port), RUN + "/peers-%d" % port])
@@ -2321,6 +2376,412 @@ def rehearsal():
     return 1 if report["errors"] or any(report["checks_failed"].values()) else 0
 
 
+# --- 5e: functional comparison: raw API and CLI outputs, the WebUI hold -------------
+
+DUMP_SETTLE = int(os.environ.get("AB_DUMP_SETTLE", "20"))
+# The WebUI smoke (ab_webui_smoke.cjs) runs on the Windows host against the
+# daemon of the runs named in AB_UI_TAGS ("go-1 rust-1"): the run starts a
+# relay from a Unix socket to the daemon's 127.0.0.1:18080 inside the
+# wrapper's namespace, writes $AB_STAGE/ui-ready-<version>-<tag> (the
+# socket's path; ssh -L forwards a local port to it) and waits up to
+# AB_UI_WAIT s for $AB_STAGE/ui-done-<version>-<tag>.
+UI_WAIT = int(os.environ.get("AB_UI_WAIT", "0"))
+UI_TAGS = os.environ.get("AB_UI_TAGS", "go-1 rust-1").split()
+STAGE = os.environ.get("AB_STAGE", "")
+# The GETs the WebUI makes (core panel, plugin manager; the CLI reads no
+# route), with the token and the plugin admin header; the plugin routes come
+# from the catalog.
+DUMP_GET = (
+    "/healthz", "/readyz", "/api/auth/session", "/api/interfaces", "/api/host-network", "/api/tags",
+    "/api/rules", "/api/rules/stats", "/api/rules/stats?page=1&page_size=20", "/api/sites", "/api/sites/stats",
+    "/api/ranges", "/api/ranges/stats", "/api/ranges/stats?page=1&page_size=20", "/api/egress-nats",
+    "/api/egress-nats/stats", "/api/egress-nats/stats?page=1&page_size=20", "/api/stats/current-conns",
+    "/api/managed-networks", "/api/managed-networks/runtime-status", "/api/managed-network-reservations",
+    "/api/managed-network-reservation-candidates", "/api/ipv6-assignments", "/api/workers", "/api/kernel/runtime",
+    "/api/plugins", "/api/plugin-sdk-contract", "/api/plugin-admin/status", "/api/plugin-packages/provenance",
+    "/api/plugin-packages/probations", "/api/plugin-packages/probation-groups", "/api/plugin-trust",
+    "/api/plugin-repositories", "/api/plugin-repositories/catalog", "/api/plugin-repositories/updates",
+    "/api/plugin-repository-policies", "/api/plugin-audit", "/api/plugin-audit?limit=50",
+    "/api/plugin-event-dead-letters", "/api/plugin-event-dead-letters?limit=100", "/api/plugin-secrets", "/metrics",
+)
+# The same routes with less authentication: what a browser without a
+# session, or the panel without the plugin admin token, sees.
+DUMP_OTHER_AUTH = (("/healthz", "none"), ("/readyz", "none"), ("/api/auth/session", "none"),
+                   ("/api/auth/session", "token"), ("/api/plugin-admin/status", "token"), ("/api/rules", "none"),
+                   ("/metrics", "none"), ("/api/plugins/firewall/state", "none"))
+# Probes of the intended deviations (RIIR.md §5.1) and of the 404 paths.
+DUMP_PROBES = (("GET", "/debug/pprof/", "admin"), ("GET", "/debug/pprof/heap?debug=1", "admin"),
+               ("GET", "/debug/pprof/", "none"), ("GET", "/js/", "none"), ("GET", "/index.html", "none"),
+               ("POST", "/", "none"), ("GET", "/nonexistent.js", "none"), ("GET", "/api/nonexistent", "admin"),
+               ("GET", "/api/plugins/nonexistent/state", "admin"))
+# src/href, and a plugin page's host.assets.script('x.js') / .style('x.css').
+REF_RE = re.compile(r"""(?:(?:src|href)\s*=\s*|assets\.(?:script|style)\(\s*)["']([^"']+)["']""", re.I)
+CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+)["']?\s*\)""", re.I)
+
+
+def raw_call(method, path, auth="admin", payload=None, timeout=60):
+    """One request on its own connection, nothing interpreted: (status,
+    headers as [name, value] in order, body bytes, ms)."""
+    headers = {}
+    if auth in ("token", "admin"):
+        headers["Authorization"] = "Bearer " + TOKEN
+    if auth == "admin":
+        headers["X-Veer-Plugin-Admin"] = ADMIN
+    body = None
+    if payload is not None:
+        body = json.dumps(payload)
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    t0 = time.perf_counter()
+    try:
+        conn.request(method, path, body, headers)
+        response = conn.getresponse()
+        data = response.read()
+        return response.status, [[k.lower(), v] for k, v in response.getheaders()], data, \
+            round((time.perf_counter() - t0) * 1000, 2)
+    except (OSError, http.client.HTTPException) as err:
+        return 0, [], ("%s: %s" % (type(err).__name__, err)).encode(), round((time.perf_counter() - t0) * 1000, 2)
+    finally:
+        conn.close()
+
+
+def dump_call(method, path, auth="admin", payload=None, group=""):
+    status, headers, data, ms = raw_call(method, path, auth, payload)
+    entry_id = "%s %s" % (method, path)
+    if payload is not None:
+        entry_id += " " + json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if auth != "admin":
+        entry_id += " [%s]" % auth
+    item = {"id": entry_id, "group": group, "method": method, "path": path, "auth": auth, "payload": payload,
+            "status": status, "headers": headers, "bytes": len(data), "ms": ms,
+            "sha256": hashlib.sha256(data).hexdigest()}
+    try:
+        item["body"] = data.decode("utf-8")
+    except UnicodeDecodeError:
+        item["body"] = None  # binary (fonts): compared by sha256
+    return item
+
+
+def body_json(item):
+    try:
+        return json.loads(item.get("body") or "")
+    except (TypeError, ValueError):
+        return None
+
+
+def local_refs(page, text, css=False):
+    """The same-origin paths an HTML page (src/href) or a stylesheet (url())
+    loads, resolved against the page's path."""
+    import urllib.parse
+    out = []
+    for ref in (CSS_URL_RE if css else REF_RE).findall(text or ""):
+        ref = ref.strip()
+        if not ref or ref.startswith(("#", "data:", "http:", "https:", "mailto:", "javascript:", "//", "blob:")):
+            continue
+        url = urllib.parse.urlsplit(urllib.parse.urljoin("http://veer" + page, ref))
+        out.append(url.path + ("?" + url.query if url.query else ""))
+    return out
+
+
+def query_payloads(plugin, action, keys):
+    """The payloads of a plugin's read-only (runtime_query) actions, as the
+    plugin pages send them; keys: the record keys per (plugin, resource)."""
+    profiles = keys.get((plugin, "profiles"), [])
+    table = {
+        ("firewall", "bans"): [{"limit": 100}],
+        ("firewall", "events"): [{"limit": 100}],
+        ("firewall", "set_list"): [{"set": k, "limit": 256} for k in keys.get(("firewall", "sets"), [])],
+        ("lan_core", "traffic_stats"): [{"profile_key": k} for k in profiles] or [{"profile_key": "default"}],
+        ("vpn_core", "inspect"): [{"key": k} for k in profiles],
+        ("vpn_core", "core_form"): [{"key": k} for k in profiles],
+        ("vpn_core", "core_logs"): [{"key": k} for k in profiles],
+        ("vpn_core", "core_status"): [{"driver": "sing_box"}, {"driver": "mihomo"}],
+    }
+    return table.get((plugin, action), [{}])
+
+
+def api_dump():
+    """Every read-only route the WebUI and the CLI use, raw (dump_call)."""
+    entries = []
+    seen = set()
+
+    def add(method, path, auth="admin", payload=None, group=""):
+        key = (method, path, auth, json.dumps(payload, sort_keys=True))
+        if key in seen:
+            return None
+        seen.add(key)
+        item = dump_call(method, path, auth, payload, group)
+        entries.append(item)
+        location = dict(item["headers"]).get("location")
+        if method == "GET" and 300 <= item["status"] < 400 and location:
+            # As a browser follows it (a plugin page's entry/index.html -> ./).
+            import urllib.parse
+            target = urllib.parse.urlsplit(urllib.parse.urljoin("http://veer" + path, location))
+            followed = add("GET", target.path + ("?" + target.query if target.query else ""), auth, None, group)
+            return followed or item
+        return item
+
+    for path in DUMP_GET:
+        add("GET", path, group="core")
+    for path, auth in DUMP_OTHER_AUTH:
+        add("GET", path, auth, group="auth")
+    catalog = body_json(next(e for e in entries if e["id"] == "GET /api/plugins")) or {}
+    for plugin in sorted(catalog.get("plugins") or [], key=lambda p: p.get("id") or ""):
+        pid = plugin.get("id")
+        if not pid or plugin.get("builtin"):
+            continue
+        group = "plugin " + pid
+        add("GET", "/api/plugins/%s/state" % pid, group=group)
+        add("GET", "/api/plugins/%s/logs?limit=200" % pid, group=group)
+        add("GET", "/api/plugin-packages/history?plugin_id=" + pid, group=group)
+        add("GET", "/api/plugin-packages/probations?plugin_id=" + pid, group=group)
+        keys = {}
+        for resource in sorted(plugin.get("resources") or [], key=lambda r: r.get("id") or ""):
+            rid, methods = resource.get("id"), resource.get("methods") or []
+            if "list" not in methods:
+                continue
+            listed = add("GET", "/api/plugins/%s/resources/%s" % (pid, rid), group=group)
+            body = body_json(listed) if listed else None
+            records = body.get("records") if isinstance(body, dict) else body if isinstance(body, list) else []
+            keys[(pid, rid)] = [r.get("key") for r in records or [] if isinstance(r, dict) and r.get("key")]
+            if "get" in methods:
+                for key in keys[(pid, rid)]:
+                    add("GET", "/api/plugins/%s/resources/%s/%s" % (pid, rid, key), group=group)
+        base, entry = plugin.get("asset_base_path"), (plugin.get("ui") or {}).get("entry")
+        if base and entry:
+            page = add("GET", base + entry, group=group + " assets")
+            for ref in local_refs(base + entry, (page or {}).get("body")):
+                if ref.startswith(base):
+                    add("GET", ref, group=group + " assets")
+        for action in sorted(plugin.get("actions") or [], key=lambda a: a.get("id") or ""):
+            if action.get("runtime_update") != "runtime_query":
+                continue
+            for payload in query_payloads(pid, action.get("id"), keys):
+                add("POST", "/api/plugins/%s/actions/%s" % (pid, action["id"]), payload={"payload": payload},
+                    group=group + " actions")
+    # The panel's own files, as a browser without a session loads them.
+    index = add("GET", "/", "none", group="static")
+    for ref in local_refs("/", (index or {}).get("body")):
+        item = add("GET", ref, "none", group="static")
+        if item and ref.split("?")[0].endswith(".css"):
+            for sub in local_refs(ref.split("?")[0], item.get("body"), css=True):
+                add("GET", sub, "none", group="static")
+    for method, path, auth in DUMP_PROBES:
+        add(method, path, auth, group="probe")
+    return entries
+
+
+def cli_install_commands():
+    """The CLI commands deploy.sh, bootstrap.sh and the docs run against an
+    install (with the daemon running, then stopped)."""
+    cfg = INSTALL + "/config.json"
+    return [["hot-restart", "check", "--json", "--install-dir", INSTALL],
+            ["hot-restart", "check", "--install-dir", INSTALL],
+            ["plugin", "preflight", "--json", "--install-dir", INSTALL, "--config", cfg],
+            ["plugin", "preflight", "--install-dir", INSTALL, "--config", cfg],
+            ["kfuncs", "status", "--json", "--install-dir", INSTALL],
+            ["kfuncs", "status", "--install-dir", INSTALL],
+            ["tls", "fingerprint", "--json", "--install-dir", INSTALL],
+            ["tls", "fingerprint", "--install-dir", INSTALL],
+            ["plugin", "restore", "--status", "--database", INSTALL + "/forward.db", "--plugins-dir", INSTALL + "/plugins"]]
+
+
+def cli_static_commands():
+    """Version, help, every subcommand's -h, the usage errors, and the
+    read-only plugin developer commands on the installed plugins."""
+    out = [["version"], ["version", "--json"], ["version", "-h"], ["help"], ["-h"], ["bogus"],
+           ["plugin"], ["plugin", "help"], ["plugin", "bogus"], ["kfuncs"], ["kfuncs", "help"], ["kfuncs", "bogus"],
+           ["hot-restart"], ["hot-restart", "help"], ["hot-restart", "bogus"], ["tls"], ["tls", "help"],
+           ["tls", "bogus"], ["plugin", "repository"], ["plugin", "repository", "help"]]
+    for sub in ("init", "lint", "test", "contract", "build", "pack", "backup", "restore", "keygen", "sign", "verify",
+                "preflight"):
+        out.append(["plugin", sub, "-h"])
+    for sub in ("init", "add", "revoke", "publish", "rotate-key", "status"):
+        out.append(["plugin", "repository", sub, "-h"])
+    out += [["kfuncs", "status", "-h"], ["kfuncs", "build", "-h"], ["hot-restart", "check", "-h"],
+            ["tls", "fingerprint", "-h"], ["tls", "regenerate", "-h"], ["plugin", "contract"]]
+    for pid in PLUGINS:
+        source = INSTALL + "/plugins/" + pid
+        out += [["plugin", "lint", "--source", source], ["plugin", "lint", "--source", source, "--format", "text"],
+                ["plugin", "test", "--source", source]]
+    return out
+
+
+def cli_dump(phase, commands):
+    """Runs the install's binary (the version under test) per command, in an
+    empty working directory, with the daemon's state directories."""
+    cwd = RUN + "/cli-cwd"
+    os.makedirs(cwd, exist_ok=True)
+    env = dict(os.environ, VEER_BPF_STATE_DIR=BPF_STATE, VEER_RUNTIME_STATE_DIR=RUN + "/state",
+               VEER_HOT_RESTART_MARKER=RUN + "/hot-restart.marker", TMPDIR=RUN + "/tmp")
+    out = []
+    for args in commands:
+        t0 = time.perf_counter()
+        item = {"id": "%s: veer %s" % (phase, " ".join(args)), "phase": phase, "args": args}
+        try:
+            r = subprocess.run([INSTALL + "/veer"] + args, capture_output=True, timeout=60, cwd=cwd, env=env)
+            item.update({"rc": r.returncode, "stdout": r.stdout.decode(errors="replace"),
+                         "stderr": r.stderr.decode(errors="replace")})
+        except (OSError, subprocess.TimeoutExpired) as err:
+            item.update({"rc": None, "error": "%s: %s" % (type(err).__name__, err)})
+        item["ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        out.append(item)
+    return out
+
+
+def offer_webui(version, tag, service):
+    """The WebUI hold: a relay from a Unix socket to the daemon (socat, in
+    this namespace), announced in the stage directory; waits until the local
+    smoke writes its done file (its summary) or AB_UI_WAIT s pass."""
+    label = "%s-%s" % (version, tag)
+    if UI_WAIT <= 0 or label not in UI_TAGS or not STAGE:
+        return None
+    sock = RUN + "/ui.sock"
+    ready, done = "%s/ui-ready-%s" % (STAGE, label), "%s/ui-done-%s" % (STAGE, label)
+    for path in (sock, ready, done):
+        if os.path.exists(path):
+            os.remove(path)
+    relay = subprocess.Popen(["socat", "UNIX-LISTEN:%s,fork,mode=600" % sock, "TCP:127.0.0.1:%d" % PORT],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    out = {"label": label, "offered_at": round(time.time(), 3)}
+    try:
+        deadline = time.time() + 10
+        while not os.path.exists(sock) and time.time() < deadline:
+            time.sleep(0.1)
+        if not os.path.exists(sock):
+            raise RuntimeError("the WebUI relay did not create %s" % sock)
+        with open(ready + ".tmp", "w") as f:
+            json.dump({"socket": sock, "version": version, "tag": tag, "port": PORT}, f)
+        os.replace(ready + ".tmp", ready)
+        log("webui: %s offered on %s; waiting up to %d s for %s" % (label, sock, UI_WAIT, done))
+        deadline = time.time() + UI_WAIT
+        while time.time() < deadline and not os.path.exists(done):
+            if not service.active():
+                raise RuntimeError("the daemon stopped while the WebUI smoke ran")
+            time.sleep(2)
+        out["waited_s"] = round(time.time() - out["offered_at"], 1)
+        if os.path.exists(done):
+            with open(done, errors="replace") as f:
+                out["done"] = f.read()[:4000]
+        else:
+            out["timeout"] = True
+        log("webui: %s %s after %s s" % (label, "done" if "done" in out else "TIMED OUT", out["waited_s"]))
+    finally:
+        try:
+            os.killpg(relay.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            relay.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(relay.pid, signal.SIGKILL)
+        for path in (ready, done, sock):
+            if os.path.exists(path):
+                os.remove(path)
+    return out
+
+
+def health_evidence(name, http_log, capture):
+    """The health probes so far: each request's head as the server got it,
+    and the packet trace (tcpdump text, results/dump-NAME-health.txt)."""
+    out = {"requests": []}
+    try:
+        with open(http_log) as f:
+            out["requests"] = [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        pass
+    if capture is not None:
+        capture.terminate()
+        try:
+            capture.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            capture.kill()
+        trace = "%s/dump-%s-health.txt" % (RESULTS, name)
+        # Read in abx: a capture on "any" names interfaces by ifindex, which
+        # only abx resolves to its own links.
+        text = ns("abx", "tcpdump", "-nn", "-tt", "-r", RUN + "/abx.pcap", check=False)
+        with open(trace, "w") as f:
+            f.write(text + "\n")
+        out["trace"] = os.path.basename(trace)
+        out["trace_read_in"] = "abx"
+        out["trace_packets"] = len(text.splitlines())
+    return out
+
+
+def apidump(version, tag):
+    """5e: VERSION on a fresh copy of the prepared install, converged; then
+    the raw answers of every read-only API route (results/apidump-*.json),
+    the CLI with the daemon running, the WebUI hold, the CLI with the daemon
+    stopped and the static CLI (results/clidump-*.json). ab_apicompare.py
+    normalizes and compares them."""
+    refuse_host_namespace()
+    os.makedirs(RESULTS, exist_ok=True)
+    keys = load_keys()
+    fresh_run_dir()
+    sh("tar", "-xzf", AB + "/install.tgz", "-C", INSTALL)
+    shutil.copy2(AB + "/bin/%s/veer" % version, INSTALL + "/veer")
+    name = "%s-%s" % (version, tag)
+    log_path = RUN + "/veer.log"
+    meta = {"version": version, "tag": tag, "binary": version_line(INSTALL + "/veer"), "kernel": os.uname().release,
+            "errors": [], "params": {"exits": EXITS, "singbox": bool(SINGBOX), "settle_s": DUMP_SETTLE}}
+    http_log = RUN + "/http.jsonl"
+    topo = Topology(keys, http_log=http_log)
+    service = Service(version, "d" + tag)
+    started = False
+    entries, cli = [], []
+    capture = None
+    try:
+        topo.up()
+        # The health checks' traffic as the outside sees it (inner TCP on
+        # each WireGuard peer and through sing-box's direct outbound).
+        capture = topo.spawn("abx", ["tcpdump", "-i", "any", "-nn", "-U", "-s", "256", "-w", RUN + "/abx.pcap",
+                                     "tcp port 8080"])
+        t0 = time.time()
+        service.start(log_path)
+        started = True
+        meta["readyz_s"] = wait_ready(t0, service, log_path)
+        meta["plugins_active_s"], _ = wait_plugins(t0)
+        service.main_pid()
+        meta["converge"] = converge(topo, t0)
+        log(name, "ready after", meta["readyz_s"], "s; converged", meta["converge"].get("since_start_s"), "s")
+        time.sleep(DUMP_SETTLE)
+        meta["dump_started"] = round(time.time(), 3)
+        entries = api_dump()
+        meta["dump_s"] = round(time.time() - meta["dump_started"], 2)
+        log(name, "api dump:", len(entries), "requests in", meta["dump_s"], "s;",
+            sum(1 for e in entries if 200 <= e["status"] < 300), "answered 2xx")
+        cli += cli_dump("running", cli_install_commands())
+        meta["health"] = health_evidence(name, http_log, capture)
+        capture = None
+        meta["webui"] = offer_webui(version, tag, service)
+    except Exception as err:  # noqa: BLE001 - recorded, then the run fails
+        meta["errors"].append("%s: %s" % (type(err).__name__, err))
+        log(name, "FAILED:", err)
+    finally:
+        API.close()
+        if capture is not None and capture.poll() is None:
+            capture.terminate()
+        if started:
+            meta["stop_s"], meta["left_after_stop"] = service.stop()
+            cli += cli_dump("stopped", cli_install_commands())
+        try:
+            cli += cli_dump("static", cli_static_commands())
+        except Exception as err:  # noqa: BLE001
+            meta["errors"].append("static CLI: %s: %s" % (type(err).__name__, err))
+        topo.down()
+        save_log(log_path, "%s/dump-%s-veer.log.gz" % (RESULTS, name))
+        meta["log"] = scan_log(log_path)
+        with open("%s/apidump-%s.json" % (RESULTS, name), "w") as f:
+            json.dump(dict(meta, entries=entries), f, indent=1)
+        with open("%s/clidump-%s.json" % (RESULTS, name), "w") as f:
+            json.dump(dict(meta, entries=cli), f, indent=1)
+        log(name, "stop", meta.get("stop_s"), "left", meta.get("left_after_stop"), "cli", len(cli), "commands;",
+            "log errors", meta["log"]["error_count"], "panics", len(meta["log"]["panic"]))
+        shutil.rmtree(RUN, ignore_errors=True)
+    return 1 if meta["errors"] else 0
+
+
 # --- summary ------------------------------------------------------------------
 
 def dig(data, path):
@@ -2416,6 +2877,8 @@ def main(args):
             kit_udp(*args[2:7])
         elif mode == "udpecho":
             kit_udpecho(*args[2:5])
+        elif mode == "httpd":
+            kit_httpd(*args[2:5])
         return 0
     if args and args[0] == "shim-systemctl":
         return shim_systemctl(args[1:])
@@ -2434,6 +2897,8 @@ def main(args):
         return handover_summary()
     if args == ["rehearsal"]:
         return rehearsal()
+    if len(args) == 3 and args[0] == "apidump":
+        return apidump(args[1], args[2])
     print(__doc__, file=sys.stderr)
     return 2
 

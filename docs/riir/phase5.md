@@ -679,3 +679,322 @@ blocked). The options:
    daemon's Pss below Go's, its Anonymous about 6 MB above.
 3. Option 2 plus THP off for the daemon and, through inheritance, its
    children.
+
+## 9. 5e (part 1): functional comparison (2026-12-01)
+
+Part 1 is the allocator-independent half of 5e: the read-only API, the
+CLI and the WebUI of both daemons on the 5a workload. The soaks
+(TestDaemonChurnSoak with 30 cycles, the one-hour soak) wait for the
+allocator decision (§8).
+
+**Inputs**:
+- Go: the §6 package (`veer d136a63c8043`).
+- Rust: the §8 candidate with the netlink fix and the 5b fix, musl's malloc
+  (scratchpad p5/rust-fix, sha256 a623c800...2848; `veer
+  0eafdebffdf7-dirty`). The mimalloc experiment package that was staged
+  before was replaced.
+- Plugins and sing-box as in §6.
+
+**Tools** (crates/veer-app/tests/gocompat/):
+
+- **`ab_riir.py apidump VERSION TAG`** (one wrapper run).
+  - Setup: a fresh copy of the prepared install; VERSION starts and
+    converges as in a 5a run, then `AB_DUMP_SETTLE` (20) s.
+  - API: every read-only route the WebUI and the CLI use, once each, raw
+    (status, headers, body) into `apidump-VERSION-TAG.json`:
+    - the core panel's GETs and the plugin manager's, with the WebUI's
+      query strings (stats pages, audit and dead-letter limits), with the
+      web token and the plugin admin header;
+    - some again with less authentication (no credentials; the token
+      without the admin header);
+    - per plugin, from the catalog: state, logs, package history and
+      probations, every resource list and record, the UI entry with the
+      files it loads (redirects followed as a browser does), and every
+      `runtime_query` action with the payloads the plugin pages send
+      (firewall status, interfaces, check, bans, events; lan_core
+      traffic_stats; vpn_core health_status, upstream_interfaces, inspect,
+      core_form and core_logs per profile, core_status per driver);
+    - the panel's own files (index.html, the scripts, styles and fonts it
+      loads);
+    - probes of the §5.1 deviations and of the 404 paths.
+  - Health probes: the outside's HTTP server is `kit httpd`, which logs each
+    request head; tcpdump records the probes' TCP packets in `abx`.
+  - CLI (`clidump-VERSION-TAG.json`): with the daemon running, then stopped,
+    `hot-restart check` (text and `--json`), `plugin preflight` (both),
+    `kfuncs status` (both), `tls fingerprint` (both) and `plugin restore
+    --status`; then version, help, every subcommand's `-h`, the usage
+    errors, `plugin contract`, and `plugin lint`/`test` on the four
+    installed plugins.
+  - WebUI hold (`AB_UI_WAIT` > 0, runs in `AB_UI_TAGS`, default `go-1
+    rust-1`): a socat relay from a Unix socket in the run directory to the
+    daemon's 127.0.0.1:18080, inside the wrapper's namespace. It is
+    announced in `<stage>/ui-ready-<run>`, and the run waits for
+    `<stage>/ui-done-<run>`. The host's network is not touched: an `ssh -L
+    <port>:<socket>` reaches the socket.
+- **`ab_apicompare.py RESULTS_DIR [MORE...]`**: normalizes and compares
+  go-1 with rust-1; every other run (of every directory given) is a
+  control.
+  - Normalization: phase 3's own (`startup_driver.normalize`, imported):
+    the volatile keys, `*_ms`/`*_ns`, run times, durations, the retry
+    history, plugin logs as distinct lines, `/metrics` values. Plus the
+    response headers (Date, Content-Length and connection headers left
+    out), large text compared line by line, and in CLI text the run
+    directory, `pid N` and durations.
+  - Each remaining difference is a **deviation** (a §5.1 rule), or
+    **run-dependent** when it has a reason:
+    - two Go runs, or two Rust runs ("Rust only"), differ in the same
+      field;
+    - another Go/Rust pair agrees there;
+    - or a stated rule covers it: build identity, or a `*_ms` duration
+      that Go omits when it is 0.
+  - Anything else is a **finding**: all Go runs agree, all Rust runs agree,
+    and they differ.
+  - Writes `apicompare.md` and `apicompare.json`.
+- **`ab_webui_smoke.cjs`** (Windows host, the repository's Playwright with
+  `channel: chrome`). Playwright's own suite (internal/app/web_e2e) mocks
+  every API route, so it cannot target a live daemon; this is the scripted
+  smoke.
+  - `run`:
+    1. sign in with the token;
+    2. open every sidebar page: the six core pages, plugins, diagnostics
+       and the four plugin pages with their frames;
+    3. sign out (with the confirmation).
+  - It records every console error and warning, page error, failed request
+    and response >= 400, with the step it came in, and per page what
+    rendered (headings, rows, buttons, inputs, error notices, the frame's
+    content) and a screenshot.
+  - Two things are counted apart, not as failures:
+    - Chrome's own `/favicon.ico` request (the panel declares none; both
+      daemons answer 404);
+    - a 401 for a plugin frame's poll that left after the sign-out click.
+  - `compare A.json B.json`: the pages side by side.
+- **`ab_riir_box.sh <stage> apidump [versions]`** (default `go rust go
+  rust`: runs go-1, rust-1, go-2, rust-2): prepare once, one wrapper run
+  per version, then `ab_apicompare.py`. Same lock, host checks and cleanup
+  as the other modes, plus socat relays and the `ui-*` files.
+
+**How to run**:
+
+1. Stage what §6 lists in /var/tmp/veer-ab-stage, plus ab_apicompare.py
+   and startup_driver.py.
+2. Run as root, detached:
+   `cd /var/tmp/veer-ab-stage && AB_UI_WAIT=1200 setsid nohup sh ab_riir_box.sh /var/tmp/veer-ab-stage apidump > runner-5e.log 2>&1 < /dev/null &`.
+3. For the WebUI, on the Windows host, for each of go-1 and rust-1:
+   - wait for `ui-ready-<run>` in the stage (it names the socket);
+   - `ssh -N -L 127.0.0.1:18080:<socket> root@<box> &`;
+   - from the repository:
+     `AB_UI_TOKEN=<TOKEN of ab_riir.py> VEER_PLAYWRIGHT_CHANNEL=chrome node crates/veer-app/tests/gocompat/ab_webui_smoke.cjs run --url http://127.0.0.1:18080 --label <run> --out <dir>`;
+   - stop the forward and write the smoke's last line to `ui-done-<run>`.
+   Then `node .../ab_webui_smoke.cjs compare <dir>/go-1.json <dir>/rust-1.json`.
+   (scratchpad g5e/run.sh `ui` does these steps.)
+4. A run of four takes about 7 min, plus about 1.5 min per WebUI smoke.
+   Fetch `results-<date>.tgz`, then clean up as in §6.
+   `ab_apicompare.py` also runs locally on fetched results; several
+   result directories pool their runs as controls.
+
+**Runs** (07:01-07:43 local time; box as in §6):
+- Five runner runs of `go rust go rust`: 10 dumps of each version, every
+  one on a fresh copy of the same prepared install.
+- The tables come from the last run (go-1 against rust-1), with the other
+  nine runs of each version as controls.
+- The tool grew between the runs: the health evidence from the second, the
+  followed redirects and plugin asset scripts from the fourth and fifth.
+  An entry is compared only where both runs have it.
+- WebUI smokes in the second and third runs. The first run's Go smoke used
+  a script that did not confirm the sign-out and counted a hidden frame;
+  both are fixed.
+- Every dump converged by itself (readyz 16.4-17.6 s).
+- Each daemon log had the 2 known startup error lines (§6) and no panic.
+- Stop took 0.9-1.3 s with nothing left in the cgroup.
+
+**API** (191 requests per run, plus the 2 health-probe entries):
+
+| group | entries | equal | deviation | run-dependent | finding |
+|---|---|---|---|---|---|
+| auth (no credentials, token only) | 8 | 8 | 0 | 0 | 0 |
+| core (panel and plugin manager GETs) | 42 | 38 | 0 | 4 | 0 |
+| plugin firewall: state, logs, packages, resources | 14 | 13 | 0 | 1 | 0 |
+| ... actions (status, interfaces, check, bans, events) | 5 | 4 | 0 | 1 | 0 |
+| plugin lan_core | 14 | 11 | 0 | 3 | 0 |
+| ... actions (traffic_stats) | 1 | 0 | 0 | 1 | 0 |
+| plugin vpn_core | 19 | 8 | 0 | 11 | 0 |
+| ... actions (health_status, upstream_interfaces, inspect, core_form, core_logs, core_status) | 19 | 14 | 0 | 5 | 0 |
+| plugin wan_core | 22 | 7 | 0 | 15 | 0 |
+| plugin UI assets (all four) | 13 | 13 | 0 | 0 | 0 |
+| static (the panel's files) | 25 | 25 | 0 | 0 | 0 |
+| probes (§5.1, 404 paths) | 9 | 7 | 2 | 0 | 0 |
+| health probes (request heads, packet sizes) | 2 | 0 | 0 | 0 | 2 |
+| **total** | **193** | **148** | **2** | **41** | **2** |
+
+- **Deviations**: `/debug/pprof/` and `/debug/pprof/heap?debug=1` answer
+  501 with the perf text. Go answers 200 with its index and a 3.6 MB heap
+  profile. Without credentials both answer 401.
+- **Run-dependent** (260 fields; every one also differs between two Go
+  runs, except 5):
+  - **Times** a run writes: `updated_at` of status records, leases and
+    hook bindings (68), and `created_at` of the plugin audit entries (42).
+  - **Counters** that move with the probes, keepalives and timers up to
+    the dump:
+    - plugin control health (calls, successes, which circuits exist);
+    - the event bus (enqueued, delivered);
+    - worker queue peaks;
+    - WireGuard rx/tx bytes and packets and the handshake time;
+    - bridge statistics, firewall hook metrics and drop counts.
+  - **Randomly chosen values**: the source ports in the firewall's drop
+    log, and the MACs of the links the plugins create in each run.
+  - **vpn_core's last log line**: the startup error of §6, whose text
+    varies.
+  - **Rust only, Go stable (4)**: the circuits of lan_core's control
+    health. See finding 3.
+  - **Rule (1)**: `last_maintain_ms` of the tc engine, a duration (phase 3
+    masks `*_ms`). Go omits it when it is 0. Rust reports 1 ms in all 10
+    runs and Go under 1 ms in all 10: a timing, not an output, noted for
+    5c.
+
+**Findings**:
+
+1. **The plugin host's HTTP client sends other request headers**
+   (`net.http.request`, here vpn_core's health probes).
+   - The request head the health server got:
+     - Go: `Host`, `User-Agent: Go-http-client/1.1`, `Accept-Encoding:
+       gzip`, `Connection: close`;
+     - Rust: `host`, `user-agent: Go-http-client/1.1`, `connection: close`.
+     So Rust has lower-case names and no Accept-Encoding.
+   - The client's payload in the trace is 116 bytes in Go and 93 in Rust,
+     on all five probe paths (`outside` for sing-box, `wgp1`-`wgp4`), in
+     every run.
+   - The same bytes show in vpn_core inspect: WireGuard tx 804 against 788
+     bytes in runs with the same number of probes (the 16-byte padding
+     step of the 23-byte header).
+   - plugin_control_client.rs lists the missing gzip request as a Go
+     deviation ("bodies are the same"); the header case is not listed.
+     Neither is in §5.1.
+   - HTTP header names are case-insensitive, so a conforming server sees
+     the same request. A server that compresses only when asked sends
+     Rust an uncompressed body.
+   - **Resolved** (coordinator):
+     - Header names: fixed. The HTTP/1 client now writes them title-case
+       as Go canonicalizes them (`title_case_headers`,
+       plugin_control_client/http.rs). The test
+       `default_broker_http_writes_canonical_header_names` reads the head
+       on the wire; it fails without the fix.
+     - gzip: kept as a deviation, now in RIIR.md §5.1. The plugin gets the
+       same body either way.
+     - ab_apicompare.py classifies exactly that as the deviation: Go's
+       extra `Accept-Encoding: gzip` line and 116 against 93 payload
+       bytes. Any other difference in the probe request stays a finding.
+     - Not yet seen on the box: the next box run with the final candidate
+       (after the allocator decision) confirms it.
+2. **Go d136a63 crashes on `veer tls fingerprint -h` and `veer tls
+   regenerate -h`.**
+   - Go prints the usage, then `panic: runtime error: invalid memory
+     address or nil pointer dereference` and exits 2.
+   - Rust prints the same usage and exits 0, like every other `-h` (Go
+     included).
+   - This is a Go bug, not a Rust regression. It is now listed in RIIR.md
+     §5.1.
+3. **lan_core sees fewer `net.offload` events in Rust** (intermittent;
+   classified "Rust only" by the tool; the counts are from all 20 dumps).
+   - Runs whose lan_core had no `event:net.offload:lan_net` call by the
+     dump: Rust 5 of 10, Go 0 of 10.
+   - wan_core's `event:net.offload:wan_net` was missing in 2 of 10 Rust
+     runs and 1 of 10 Go runs.
+   - Events lan_core's `net` subscription got: 16 in 7 of 10 Go runs, but
+     in only 2 of 10 Rust runs; 15 otherwise.
+   - Every event enqueued was delivered: nothing dropped, rejected or in
+     error.
+   - In the Rust runs without an offload event, lan_core's `net.link`
+     calls are 6 against 4-5.
+   - Everything converged, and the WebUI renders the same.
+   - **Explained** (coordinator, from the same 20 dumps): **not a Rust
+     difference**.
+     - A circuit counts handler calls, not events. The worker hands a
+       plugin its queued events in batches. An offload event that arrives
+       together with link events is handled in a `net.link` call, so no
+       offload circuit appears. That is why its absence goes with 6
+       `net.link` calls.
+     - The missing event is a neighbour event, not an offload event. In
+       all 20 runs, 16 events go with two `net.neigh` calls and 15 with
+       one.
+     - **Timing**: the 15th event comes 31 s before the dump in every run.
+       The 16th, when there is one, comes 3-11 s before it, 20-28 s after
+       the 15th. That fits a neighbour going from REACHABLE to STALE: the
+       kernel draws that time at random between 15 and 45 s.
+     - Whether the dump comes before or after that transition is the
+       kernel's random draw against a fixed dump time. It happens in both
+       versions: Go had 15 events in 3 of 10 runs. 7 of 10 against 2 of 10
+       is within chance for 10 runs (Fisher's exact test, p ≈ 0.07).
+     - Startup order is the same in both: the rule and offload monitors
+       start in `start_kernel_netlink_monitor` at the end of the process
+       manager's setup, as in Go's `startKernelNetlinkMonitor`, before
+       any plugin starts.
+     - No change.
+4. **§5.1 is out of date on static files.** The candidate's file server
+   is a full port of Go's: `GET /js/` lists the directory and `POST /`
+   returns the page, the same as Go. No difference was found. RIIR.md
+   §5.1 no longer lists it as a deviation, and ab_apicompare.py has no
+   rule for it.
+
+**CLI** (74 commands per run):
+
+| phase | commands | equal | deviation | finding |
+|---|---|---|---|---|
+| daemon running: hot-restart check (text, --json), plugin preflight (both), kfuncs status (both), tls fingerprint (both), plugin restore --status | 9 | 9 | 0 | 0 |
+| daemon stopped: the same 9 | 9 | 9 | 0 | 0 |
+| static: version (text, --json, -h), help, -h, usage errors (`bogus`, `plugin`, `plugin bogus`, `kfuncs`, `hot-restart`, `tls`, `plugin repository` and their `bogus`), every subcommand's -h (24), plugin contract, plugin lint (json, text) and test on 4 plugins | 56 | 52 | 2 | 2 |
+
+- Equal after normalization: the run directory, PIDs and durations in text.
+  - `hot-restart check`: verdict `hot` (tc running daemon, every map ok)
+    while running, `nothing` after the stop.
+  - `plugin preflight`: ok for the four plugins with the worker.
+  - `kfuncs status`: support yes, module not installed.
+  - `tls fingerprint`: the same "does not exist yet" error, exit 1.
+  - Also equal: every exit code and usage text but the two of finding 2,
+    and `plugin contract`, lint and test output byte for byte.
+- Deviations:
+  - `version`: the `rust:` line;
+  - `version --json`: `go_version` is `rust1.100.0`. The version line,
+    revision, commit time, build id, module version and `modified` differ
+    by build identity.
+- Findings: `tls fingerprint -h` and `tls regenerate -h` (finding 2).
+
+**WebUI** (scripted smoke, Chrome through Playwright, 1440x1000, en-US):
+
+| | Go | Rust |
+|---|---|---|
+| sign-in (token), sign-out (confirmed) | ok, ok | ok, ok |
+| pages rendered (6 core, plugins, diagnostics, 4 plugin pages with frames) | 12 of 12 | 12 of 12 |
+| same structure per page (headings, rows, buttons, inputs, frame content) | - | 12 of 12 same as Go |
+| console errors / page errors / failed requests / responses >= 400 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| counted apart: Chrome's `/favicon.ico` 404 | 1 | 1 |
+| counted apart: 401 for a frame poll after sign-out (health_status, traffic_stats) | 1-2 | 2 |
+| requests | 133-135 | 132-133 |
+
+Both versions are the same in both passes (second and third runner runs).
+
+**Verdict for part 1**:
+- The WebUI passes.
+- The API and the CLI are equal but for the §5.1 deviations and
+  run-dependent values, except findings 1-3:
+  - Finding 1: header case fixed; gzip documented in §5.1.
+  - Finding 2: Go's bug, documented in §5.1.
+  - Finding 3: kernel timing, the same in Go.
+- **Part 1 passes.** The header fix is still to be seen on the box: the
+  next apidump with the final candidate checks it.
+
+**Box state**:
+- Around every wrapper run and at the end of each runner run, the host was
+  unchanged: links lo and ens18, one default route, three rules, no named
+  namespace.
+- Afterwards there was:
+  - no veer-ab unit;
+  - no Veer, worker, keeper, sing-box, iperf3, socat or tcpdump process;
+  - no /tmp/veer-*, /dev/shm/bpffs-* or new /var/tmp/veer-* entry.
+- /var/tmp/veer-ab-stage keeps the inputs, with veer-rust.tar.gz now the
+  p5/rust-fix candidate. 5e's results and logs were removed from it.
+
+The results are in scratchpad g5e/out (`results-*.tgz`, r1-r5) and
+g5e/ui-r1..r3 (the smoke JSON and screenshots), not in the repository.
+The final comparison:
+`python3 ab_apicompare.py r5/... r4/... r3/... r2/... r1/...` (12 s
+locally).
