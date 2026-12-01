@@ -56,8 +56,8 @@ archive branch. Every step below needs the user's OK at the time.
    README and docs lose their Go build paths. Pass: both workflows green
    on riir, and a bootstrap from source on the test box.
 
-   Done on the local branch `riir-nogo` (2026-12-02, not merged, not
-   pushed): the Go files of internal/ (its eBPF, web, web_test, web_e2e
+   Done on riir (2026-12-02, 5233b71..d5691ac, pushed; riir is not dev,
+   so nothing deployed changes): the Go files of internal/ (its eBPF, web, web_test, web_e2e
    and pluginworker stay), main.go, go.mod, go.sum, kernel/source.go and
    its test, scripts/riir/typegen and crates/veer-gocompat/tests/fixtures/gen
    are gone. The generators were never in the Go baseline (riir added
@@ -77,7 +77,11 @@ archive branch. Every step below needs the user's OK at the time.
    workspace, the Windows tests of veer-app, veer-gocompat and
    veer-model, the WebUI Node tests) and on the test box (the driver's
    mutation group from a tree without go.mod against the 361304f Rust
-   binary: both tests pass); the workflows and the bootstrap are not run.
+   binary: both tests pass). Both workflows pass on d5691ac: Plugin
+   release gates run 46737779048 (17 of 17 jobs; each fetched d136a63 by
+   hash and built the driver from it) and Release run 46737786809. Left:
+   the bootstrap from source, which needs more than the test box (a PVE
+   test VM, with the gate perf group of phase5.md §12).
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
    dev, so its next update moves it from Go to Rust by hot restart (the
    path 5b verified).
