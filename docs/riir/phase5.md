@@ -1805,3 +1805,36 @@ the candidate's rounds pooled (run 2, diag4, diag5):
 
 Left for phase 5: 5d (forwarding on a PVE test VM). Not explained and not
 blocking: sing-box's 0.004 % of a core.
+
+## 12. 5d: forwarding (prepared 2026-12-02, waiting for a PVE test VM)
+
+Inputs: the two release daemons of §11 (Go d136a63's package as in §6,
+Rust 361304f's), the riir-go-baseline driver (`app.test`, go_driver_build.sh
+with blackbox_driver.patch) and its tree with the plugins' eBPF objects
+built there (blackbox_box.sh setup), as 4b ran them on its VM.
+
+The VM: a throwaway clone of the Debian 13 template as in phase 4 (4 cores
+like the GitHub runners, 8 GB, `--cpu host`, the generic kernel), with
+clang, iperf3, nft and bpftool; deleted afterwards.
+
+Runs, everything inside netns_wrap.sh's namespaces (blackbox_run.sh):
+
+- `blackbox_box.sh run <work> <bin> "go rust" "forward forward forward perf"`:
+  three rounds of the new `forward` group, alternating the daemons, then
+  the release gate's perf group for each.
+- `forward`: port forward TCP bulk, 1 KiB connections (transparent and
+  full NAT) and UDP 64 B, each in userspace, tc and xdp; egress NAT bulk,
+  connections and UDP in tc (the perf-vs-netfilter topology, ip_forward
+  on); kernel.bpf_stats_enabled on, `bpftool prog show` every second.
+- `perf`: TestDataplanePerfMatrix's 7 TC plugin pairs (absolute MiB/s per
+  sample in perf-tc.status, besides the gate's ratios), the firewall
+  throughput cases and the two floods.
+- `ab_forward.py <results>/go <results>/rust` judges every rate, the
+  userspace daemon's payload per CPU second and each BPF program's ns per
+  run by §3; perf-tc.status and the firewall logs are judged the same way
+  by hand.
+
+Pass: every row by §3. The eBPF objects are the same for both, so a
+difference in BPF time or in tc/xdp rates means a setup or attach
+difference (map sizes, flags, attach mode); userspace mode is the daemon's
+own code.

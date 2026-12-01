@@ -38,6 +38,19 @@
 #             and TestFirewallPluginEstablishedFlood with the gate's ratios
 #             (BLACKBOX_PERF_TC=0: the firewall tests alone).
 #             Needs more than a 1 GB host: several cores, 4 GB, iperf3, nft.
+#   forward   phase 5d (docs/riir/phase5.md): absolute forwarding numbers
+#             of the daemon, one pass of each scenario in
+#             $BLACKBOX_FWD_SCENARIOS (default all): port forward TCP bulk
+#             upload (pf-bulk), 1 KiB TCP echo connections (pf-conns),
+#             the same through a full-NAT rule (pf-fullnat), UDP 64 B
+#             (pf-udp), each in modes userspace, tc and xdp; egress NAT
+#             in mode tc, bulk, connections and UDP (nat-bulk, nat-conns,
+#             nat-udp). kernel.bpf_stats_enabled is on for the pass (and
+#             put back), and `bpftool prog show` is sampled every second
+#             into forward-<pass>-<scenario>-bpf.txt. <pass> is the pass's
+#             start time, so a group named again adds a round; ab_forward.py
+#             summarizes the rounds of two output directories. Same host
+#             needs as perf, and bpftool.
 # BLACKBOX_RUN=<regexp> replaces a Go group's test pattern (one group);
 # BLACKBOX_COUNT=<n> runs each test n times (-test.count).
 # BLACKBOX_OBSERVER=<program> starts a debugging observer inside the
@@ -190,6 +203,45 @@ perf)
 		VEER_FIREWALL_PERF_ROUNDS="$samples" || status=1
 	run_go perf-ctflood 30m TestFirewallPluginEstablishedFlood VEER_RUN_FIREWALL_PERF=1 VEER_FIREWALL_PERF_PLUGIN_DIR="$fw" \
 		VEER_FIREWALL_PERF_ROUNDS="$samples" || status=1
+	exit $status
+	;;
+forward)
+	pass=$(date +%Y%m%d-%H%M%S)
+	old_stats=$(sysctl -n kernel.bpf_stats_enabled)
+	sysctl -qw kernel.bpf_stats_enabled=1 || echo "warning: kernel.bpf_stats_enabled not set, no BPF times"
+	stop=/dev/shm/blackbox-fwd-stop-$$
+	status=0
+	for sc in ${BLACKBOX_FWD_SCENARIOS:-pf-bulk pf-conns pf-fullnat pf-udp nat-bulk nat-conns nat-udp}; do
+		pf="TestDataplanePerfMatrix FORWARD_RUN_PERF_TEST=1 FORWARD_PERF_MODES=userspace,tc,xdp"
+		nat="TestEgressNATPerfMatrix FORWARD_RUN_EGRESS_NAT_PERF_TEST=1 FORWARD_EGRESS_NAT_PERF_MODES=tc"
+		conns="FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=echo FORWARD_PERF_BYTES_PER_CONN=1024 FORWARD_PERF_CONNECTIONS=20000"
+		case $sc in
+		pf-bulk) set -- $pf FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload ;;
+		pf-conns) set -- $pf $conns ;;
+		pf-fullnat) set -- $pf $conns FORWARD_PERF_FULLNAT=1 ;;
+		pf-udp) set -- $pf FORWARD_PERF_PROTOCOL=udp ;;
+		nat-bulk) set -- $nat FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload ;;
+		nat-conns) set -- $nat $conns ;;
+		nat-udp) set -- $nat FORWARD_PERF_PROTOCOL=udp ;;
+		*) echo "unknown forward scenario $sc" >&2; status=1; continue ;;
+		esac
+		tests=$1
+		shift
+		rm -f "$stop"
+		(
+			while [ ! -f "$stop" ]; do
+				echo "t $(date +%s.%N)"
+				bpftool prog show 2>/dev/null | grep run_cnt
+				sleep 1
+			done
+		) > "$OUT/forward-$pass-$sc-bpf.txt" &
+		sampler=$!
+		run_go "forward-$pass-$sc" 30m "$tests" "$@" || status=1
+		touch "$stop"
+		wait "$sampler"
+		rm -f "$stop"
+	done
+	sysctl -qw kernel.bpf_stats_enabled="$old_stats"
 	exit $status
 	;;
 pppoe)
