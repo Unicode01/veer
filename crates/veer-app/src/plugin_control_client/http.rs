@@ -200,7 +200,10 @@ where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let headers_phase = async {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io).await?;
+        // Header names go out in Go's canonical case (Host, User-Agent,
+        // X-Custom), not hyper's lowercase: some embedded servers match
+        // them case-sensitively.
+        let (mut sender, conn) = hyper::client::conn::http1::Builder::new().title_case_headers(true).handshake::<_, Full<Bytes>>(io).await?;
         tokio::spawn(async move {
             let _ = conn.await;
         });

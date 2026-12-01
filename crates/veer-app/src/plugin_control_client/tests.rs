@@ -386,6 +386,50 @@ fn default_broker_http_and_tls() {
     assert!(dials.iter().all(|dial| dial.interface == "test0"), "{dials:?}");
 }
 
+/// The request head on the wire: header names in Go's canonical case
+/// (phase 5e found hyper's lowercase), the default User-Agent and
+/// Connection: close; gzip is not asked for (the module's deviation).
+#[test]
+fn default_broker_http_writes_canonical_header_names() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut head = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            head.push(line.trim_end().to_string());
+        }
+        let mut stream = stream;
+        stream.write_all(ok_response("ok", "").as_bytes()).unwrap();
+        head
+    });
+    let broker = new_plugin_control_network_broker(Some(Arc::new(DirectTransport::default())));
+    let response = broker
+        .http_request(PluginControlHTTPRequest {
+            url: format!("http://127.0.0.1:{port}/health"),
+            interface: "test0".into(),
+            headers: [("x-probe-id".to_string(), "7".to_string())].into_iter().collect(),
+            timeout: Duration::from_secs(2),
+            endpoint_policy: policy(&["127.0.0.1/32"]),
+            ..Default::default()
+        })
+        .unwrap_or_else(|err| panic!("HTTPRequest() error = {err:#}"));
+    assert_eq!(response.body, b"ok");
+    let head = server.join().unwrap();
+    assert_eq!(head[0], "GET /health HTTP/1.1");
+    let names: Vec<&str> = head[1..].iter().map(|line| line.split(':').next().unwrap()).collect();
+    assert_eq!(names, ["Host", "X-Probe-Id", "User-Agent", "Connection"], "{head:?}");
+    assert!(head.contains(&format!("Host: 127.0.0.1:{port}")), "{head:?}");
+    assert!(head.contains(&"User-Agent: Go-http-client/1.1".to_string()), "{head:?}");
+    assert!(head.contains(&"Connection: close".to_string()), "{head:?}");
+}
+
 /// Go TestDefaultPluginControlNetworkBrokerDNSLookup.
 #[test]
 fn default_broker_dns_lookup() {
