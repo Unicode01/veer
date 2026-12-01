@@ -22,6 +22,12 @@
 #              go rust"), AB_CHURN_RESTART_CYCLES and AB_CHURN_LEAK_CYCLES
 #              (default 30 and 30), with churn_soak_sampler.py as the
 #              group's observer; then the sampler's summary table;
+#   forward    5d on this host: AB_FWD_ROUNDS (default 3) rounds of
+#              blackbox_run.sh's forward group, the versions alternating
+#              within a round ([versions], default "go rust"), scenarios
+#              AB_FWD_SCENARIOS (blackbox_run.sh's default: all), then
+#              ab_forward.py of the first version against the second
+#              (forward-summary.md); the same driver and tree as churn;
 # each wrapped run in its own netns_wrap.sh namespaces; then it cleans up.
 #
 # usage: ab_riir_box.sh <stage dir> <rounds> [versions]
@@ -31,6 +37,7 @@
 #        ab_riir_box.sh <stage dir> apidump [versions]
 #        ab_riir_box.sh <stage dir> soak [versions]
 #        ab_riir_box.sh <stage dir> churn [versions]
+#        ab_riir_box.sh <stage dir> forward [versions]
 #   <stage dir>  veer-go.tar.gz and veer-rust.tar.gz (release packages:
 #                veer-linux-amd64/veer-linux-amd64 inside), plugins.tgz
 #                (plugins/<id>/... of firewall, wan_core, lan_core,
@@ -47,7 +54,10 @@
 #                (go.mod and internal/app/ebpf with the built objects: the
 #                test checks them) and, next to this script,
 #                blackbox_run.sh, bridge_mac_pin.sh and
-#                churn_soak_sampler.py; it does not use the plugins
+#                churn_soak_sampler.py; it does not use the plugins.
+#                forward needs the same driver and tree, and
+#                blackbox_run.sh, bridge_mac_pin.sh, netns_wrap.sh and
+#                ab_forward.py next to this script, and bpftool
 #   <rounds>     rounds of each version
 #   [versions]   default "go rust" (the order within a round)
 #   [pairs]      default "go:go rust:rust go:rust rust:go"
@@ -86,6 +96,7 @@ probe) MODE=probe; ROUNDS=0; VERSIONS=${3:-go rust} ;;
 apidump) MODE=apidump; ROUNDS=0; VERSIONS=${3:-go rust go rust} ;;
 soak) MODE=soak; ROUNDS=0; VERSIONS=${3:-go rust} ;;
 churn) MODE=churn; ROUNDS=0; VERSIONS=${3:-go rust go rust} ;;
+forward) MODE=forward; ROUNDS=0; VERSIONS=${3:-go rust} ;;
 rehearsal) MODE=rehearsal; ROUNDS=0; VERSIONS=""; W=/var/tmp/veer-5b-$$ ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -102,7 +113,7 @@ leftover_entries() {
 	ls -d /tmp/veer-* /var/tmp/veer-* /dev/shm/bpffs-* 2>/dev/null | grep -v -e "^$STAGE\$" -e '-stage$' | sort
 }
 leftover_processes() {
-	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 |^[s]ocat UNIX-LISTEN:/var/tmp/veer-|/[f]wenat-[^ ]*/forward --config|[d]river\.test -test\.' | grep -v "ab_riir_box" || true
+	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 |^[s]ocat UNIX-LISTEN:/var/tmp/veer-|/[f]wenat-[^ ]*/forward --config|[d]river\.test -test\.|/[f]orward-perf --config' | grep -v "ab_riir_box" || true
 }
 
 HOST0=$(host_state)
@@ -113,6 +124,7 @@ probe) echo "== $(date +%T) ab_riir_box: traced API probe of [$VERSIONS] in $W" 
 apidump) echo "== $(date +%T) ab_riir_box: API/CLI dumps of [$VERSIONS] in $W (WebUI wait ${AB_UI_WAIT:-0} s for ${AB_UI_TAGS:-go-1 rust-1})" ;;
 soak) echo "== $(date +%T) ab_riir_box: soaks of [$VERSIONS], ${AB_SOAK_S:-3600} s each, in $W" ;;
 churn) echo "== $(date +%T) ab_riir_box: TestDaemonChurnSoak ${AB_CHURN_RESTART_CYCLES:-30}/${AB_CHURN_LEAK_CYCLES:-30} cycles of [$VERSIONS] in $W" ;;
+forward) echo "== $(date +%T) ab_riir_box: ${AB_FWD_ROUNDS:-3} forward round(s) of [$VERSIONS] in $W" ;;
 handover) echo "== $(date +%T) ab_riir_box: hand-overs [$PAIRS] in $W" ;;
 rehearsal) echo "== $(date +%T) ab_riir_box: release upgrade rehearsal in $W" ;;
 esac
@@ -157,7 +169,7 @@ fail() { echo "ab_riir_box: $*"; exit 1; }
 mkdir -p "$W/bin" "$W/results"
 df -h / /var/tmp /dev/shm | sed 's/^/  /'
 NEEDED=
-case $MODE in rehearsal|churn) ;; *) NEEDED=${AB_PREPARE_VERSION:-go} ;; esac
+case $MODE in rehearsal|churn|forward) ;; *) NEEDED=${AB_PREPARE_VERSION:-go} ;; esac
 for v in go rust; do
 	# The versions run, and the one prepare builds the install with.
 	case " $VERSIONS $NEEDED " in *" $v "*) ;; *) continue ;; esac
@@ -169,7 +181,7 @@ for v in go rust; do
 	chmod 755 "$W/bin/$v/veer"
 	echo "$v: $("$W/bin/$v/veer" version | head -1) ($(stat -c %s "$W/bin/$v/veer") bytes)"
 done
-if [ "$MODE" != churn ]; then
+if [ "$MODE" != churn ] && [ "$MODE" != forward ]; then
 	tar --no-same-owner -xzf "$STAGE/plugins.tgz" -C "$W" || fail "unpack plugins.tgz"
 	chmod -R go-w "$W/plugins"
 	for p in firewall wan_core lan_core vpn_core; do
@@ -178,7 +190,7 @@ if [ "$MODE" != churn ]; then
 	done
 fi
 SINGBOX=
-if [ -f "$STAGE/sing-box.tar.gz" ] && [ "${AB_NO_SINGBOX:-}" != 1 ] && [ "$MODE" != churn ]; then
+if [ -f "$STAGE/sing-box.tar.gz" ] && [ "${AB_NO_SINGBOX:-}" != 1 ] && [ "$MODE" != churn ] && [ "$MODE" != forward ]; then
 	echo "$SINGBOX_TGZ_SHA256  $STAGE/sing-box.tar.gz" | sha256sum -c - >/dev/null || fail "sing-box.tar.gz: SHA-256 mismatch"
 	mkdir -p "$W/sing-box"
 	tar --no-same-owner -xzf "$STAGE/sing-box.tar.gz" -C "$W/sing-box" --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box \
@@ -266,6 +278,40 @@ if [ "$MODE" = churn ]; then
 	done
 	echo "== $(date +%T) churn summary"
 	python3 -I "$HERE/churn_soak_sampler.py" summary "$W/results" || FAILED=1
+	exit $FAILED
+fi
+if [ "$MODE" = forward ]; then
+	# Rounds of blackbox_run.sh's forward group, the versions alternating;
+	# each version's passes go to one output directory (a pass per round).
+	for f in blackbox_run.sh bridge_mac_pin.sh netns_wrap.sh ab_forward.py; do
+		[ -f "$HERE/$f" ] || fail "forward needs $f next to this script"
+	done
+	command -v bpftool > /dev/null || fail "forward needs bpftool"
+	gunzip -c "$STAGE/driver.test.gz" > "$W/driver.test" && chmod 755 "$W/driver.test" || fail "unpack driver.test.gz"
+	mkdir -p "$W/tree" && tar --no-same-owner -xzf "$STAGE/churn-tree.tgz" -C "$W/tree" || fail "unpack churn-tree.tgz"
+	echo "driver: sha256 $(sha256sum "$W/driver.test" | cut -c1-16) ($(stat -c %s "$W/driver.test") bytes)"
+	r=1
+	while [ "$r" -le "${AB_FWD_ROUNDS:-3}" ]; do
+		for v in $VERSIONS; do
+			echo "== $(date +%T) forward round $r $v"
+			before=$(host_state)
+			VEER_TEST_LOCK= BLACKBOX_FWD_SCENARIOS="${AB_FWD_SCENARIOS:-}" \
+				sh "$HERE/blackbox_run.sh" "$W/tree" "$W/driver.test" "$W/bin/$v/veer" "$W/results/forward-$v" forward \
+				|| { echo "forward round $r $v failed"; FAILED=1; }
+			after=$(host_state)
+			if [ "$before" != "$after" ]; then
+				echo "HOST STATE CHANGED by forward round $r $v:"; echo "  before: $before"; echo "  after:  $after"; HOST_CHANGED=1
+			fi
+			grep -h -E '^\s*\S+\.go:[0-9]+: \S+ payload=|^(--- |ok|FAIL)' "$W/results/forward-$v"/forward-*.log 2>/dev/null \
+				| tail -n 30 | sed 's/^ */  /' > "$W/last-forward.txt"
+			sed -n '1,30p' "$W/last-forward.txt"
+			sleep 10
+		done
+		r=$((r + 1))
+	done
+	set -- $VERSIONS
+	echo "== $(date +%T) forward summary"
+	python3 -I "$HERE/ab_forward.py" "$W/results/forward-$1" "$W/results/forward-$2" "$1 $2" | tee "$W/results/forward-summary.md" || FAILED=1
 	exit $FAILED
 fi
 if [ "$MODE" = rehearsal ]; then

@@ -1806,35 +1806,73 @@ the candidate's rounds pooled (run 2, diag4, diag5):
 Left for phase 5: 5d (forwarding on a PVE test VM). Not explained and not
 blocking: sing-box's 0.004 % of a core.
 
-## 12. 5d: forwarding (prepared 2026-12-02, waiting for a PVE test VM)
+## 12. 5d: forwarding (2026-12-02)
 
 Inputs: the two release daemons of §11 (Go d136a63's package as in §6,
-Rust 361304f's), the riir-go-baseline driver (`app.test`, go_driver_build.sh
-with blackbox_driver.patch) and its tree with the plugins' eBPF objects
-built there (blackbox_box.sh setup), as 4b ran them on its VM.
+Rust 361304f's) and the riir-go-baseline driver (`app.test`,
+go_driver_build.sh with blackbox_driver.patch) with its tree, the same
+driver.test.gz and churn-tree.tgz as the churn runs.
 
-The VM: a throwaway clone of the Debian 13 template as in phase 4 (4 cores
-like the GitHub runners, 8 GB, `--cpu host`, the generic kernel), with
-clang, iperf3, nft and bpftool; deleted afterwards.
+Tooling: blackbox_run.sh's new `forward` group runs, inside netns_wrap.sh's
+namespaces, port forward TCP bulk (16 x 1 GiB uploads), 1 KiB TCP echo
+connections (100000; transparent and full NAT) and UDP 64 B (8 s), each
+in userspace, tc and xdp, and egress NAT bulk (64 x 128 MiB),
+connections and UDP in tc: the perf-vs-netfilter topology with ip_forward
+on. kernel.bpf_stats_enabled is on for the pass and `bpftool prog show`
+is sampled every second. `ab_riir_box.sh <stage> forward` runs
+AB_FWD_ROUNDS of it alternating the daemons, and ab_forward.py judges
+every rate, the userspace daemon's payload per CPU second and each BPF
+program's ns per run (over the middle 60 % of its active samples) by §3.
 
-Runs, everything inside netns_wrap.sh's namespaces (blackbox_run.sh):
+### On the test box (02:54-03:39, results-20261202-025438)
 
-- `blackbox_box.sh run <work> <bin> "go rust" "forward forward forward perf"`:
-  three rounds of the new `forward` group, alternating the daemons, then
-  the release gate's perf group for each.
-- `forward`: port forward TCP bulk, 1 KiB connections (transparent and
-  full NAT) and UDP 64 B, each in userspace, tc and xdp; egress NAT bulk,
-  connections and UDP in tc (the perf-vs-netfilter topology, ip_forward
-  on); kernel.bpf_stats_enabled on, `bpftool prog show` every second.
-- `perf`: TestDataplanePerfMatrix's 7 TC plugin pairs (absolute MiB/s per
-  sample in perf-tc.status, besides the gate's ratios), the firewall
-  throughput cases and the two floods.
-- `ab_forward.py <results>/go <results>/rust` judges every rate, the
-  userspace daemon's payload per CPU second and each BPF program's ns per
-  run by §3; perf-tc.status and the firewall logs are judged the same way
-  by hand.
+5 rounds, Go then Rust in each, on the test box (4 cores, 967 MB, Debian
+6.12.117 cloud kernel; scratchpad heapdiag/fwd.sh). Every run passed, the
+host state unchanged. **All 33 rows pass.**
 
-Pass: every row by §3. The eBPF objects are the same for both, so a
-difference in BPF time or in tc/xdp rates means a setup or attach
-difference (map sizes, flags, attach mode); userspace mode is the daemon's
-own code.
+| scenario | mode | Go median | Rust median | Go spread |
+|---|---|---|---|---|
+| port forward bulk (MiB/s) | userspace | 3018 | 3060 | 303 |
+| | tc | 4241 | 4355 | 702 |
+| | xdp | 645 | 668 | 104 |
+| port forward 1 KiB conns (/s) | userspace | 5259 | 5226 | 378 |
+| | tc | 11200 | 10810 | 911 |
+| | xdp | 10820 | 11020 | 1400 |
+| full NAT 1 KiB conns (/s) | userspace | 5421 | 5811 | 177 |
+| | tc | 10840 | 10570 | 395 |
+| | xdp | 10620 | 10610 | 747 |
+| port forward UDP (pps) | userspace | 29590 | 33730 | 3090 |
+| | tc | 83410 | 83290 | 11600 |
+| | xdp | 79170 | 81120 | 9840 |
+| egress NAT bulk (MiB/s) | tc | 2278 | 2276 | 260 |
+| egress NAT 1 KiB conns (/s) | tc | 10640 | 10530 | 654 |
+| egress NAT UDP (pps) | tc | 81360 | 82150 | 6790 |
+
+- The userspace forwarder, the daemon's own code: the same rate or higher
+  (UDP +14 %, full-NAT connections +7 %) for less CPU: payload per CPU
+  second bulk 4323 against 3715 MiB, UDP 1.77 against 1.36, full-NAT
+  connections 4.12 against 3.45, connections 3.43 against 3.34.
+- tc and xdp: the rates within 4 % of Go's (the box swings 8-17 %
+  between rounds), and the BPF time per run within 4 % on every program
+  sampled: port forward connections forward_ingress 1833 against 1813 ns,
+  reply_ingress 1422 against 1390, forward_xdp 1219 against 1260; full NAT
+  forward_ingress_dispatch 2676 against 2661, reply 1848 against 1924,
+  forward_xdp 1862 against 1815; UDP forward_ingress 1230 against 1188,
+  reply 501 against 490, forward_xdp 714 against 705; egress NAT
+  connections 2680 against 2687 and 1870 against 1835, UDP 607 against 601
+  and 497 against 515; bulk forward_xdp 681 against 683. The objects are
+  the same, so this is the attach and map setup matching.
+- Not sampled: the TC programs in the two bulk scenarios (GRO makes their
+  runs few and the tc bulk runs last about 4 s, under the 5 active
+  samples the judgement needs). xdp bulk on veth is slow for both alike
+  (645 against 668 MiB/s), a property of the topology.
+
+### Left for a PVE test VM
+
+The release gate's perf group (`blackbox_box.sh run <work> <bin> "go rust"
+"perf"`: TestDataplanePerfMatrix's 7 TC plugin pairs with their absolute
+MiB/s in perf-tc.status, TestFirewallPluginThroughput and the SYN and
+established floods) needs more than the box's 1 GB, as in phase 4. On a
+throwaway clone of the Debian 13 template (4 cores, 8 GB, `--cpu host`,
+the generic kernel, clang, iperf3, nft, bpftool; deleted afterwards),
+after the user's OK; the forward rounds can be repeated there too.

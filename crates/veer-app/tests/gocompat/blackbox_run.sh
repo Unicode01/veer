@@ -214,13 +214,17 @@ forward)
 	for sc in ${BLACKBOX_FWD_SCENARIOS:-pf-bulk pf-conns pf-fullnat pf-udp nat-bulk nat-conns nat-udp}; do
 		pf="TestDataplanePerfMatrix FORWARD_RUN_PERF_TEST=1 FORWARD_PERF_MODES=userspace,tc,xdp"
 		nat="TestEgressNATPerfMatrix FORWARD_RUN_EGRESS_NAT_PERF_TEST=1 FORWARD_EGRESS_NAT_PERF_MODES=tc"
-		conns="FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=echo FORWARD_PERF_BYTES_PER_CONN=1024 FORWARD_PERF_CONNECTIONS=20000"
+		# 100000 connections: about 10 s at the TC rate, long enough for
+		# the BPF samples.
+		conns="FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=echo FORWARD_PERF_BYTES_PER_CONN=1024 FORWARD_PERF_CONNECTIONS=100000"
 		case $sc in
-		pf-bulk) set -- $pf FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload ;;
+		# Bulk: 16 GiB (port forward) and 8 GiB (egress NAT) a mode, so a
+		# rate is several seconds long; the test's defaults are 4 and 2.
+		pf-bulk) set -- $pf FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload FORWARD_PERF_BYTES_PER_CONN=1073741824 ;;
 		pf-conns) set -- $pf $conns ;;
 		pf-fullnat) set -- $pf $conns FORWARD_PERF_FULLNAT=1 ;;
 		pf-udp) set -- $pf FORWARD_PERF_PROTOCOL=udp ;;
-		nat-bulk) set -- $nat FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload ;;
+		nat-bulk) set -- $nat FORWARD_PERF_PROTOCOL=tcp FORWARD_PERF_TCP_MODE=upload FORWARD_PERF_BYTES_PER_CONN=134217728 ;;
 		nat-conns) set -- $nat $conns ;;
 		nat-udp) set -- $nat FORWARD_PERF_PROTOCOL=udp ;;
 		*) echo "unknown forward scenario $sc" >&2; status=1; continue ;;
