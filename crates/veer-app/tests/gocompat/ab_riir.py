@@ -17,6 +17,8 @@ to start in the host's. ab_riir_box.sh drives it; it grew out of
                                 route and CLI command on the 5a workload
                                 (ab_apicompare.py compares them), and the
                                 WebUI hold for ab_webui_smoke.cjs
+  ab_riir.py soak VERSION TAG   5e part 2: the one-hour soak on the 5a workload
+  ab_riir.py soak-summary       5e part 2: the soaks side by side, §3 verdicts
   ab_riir.py kit ...            traffic helpers (echo, stream, probe, udp,
                                 udpecho), run in the peer namespaces
   ab_riir.py shim-systemctl ... the rehearsal's systemctl (see below)
@@ -132,6 +134,34 @@ commands deploy.sh, bootstrap.sh and the docs use, with the daemon running,
 the WebUI hold (offer_webui), the same commands with the daemon stopped, and
 the static ones (version, help, every -h, usage errors, plugin lint/test on
 the installed plugins): results/clidump-VERSION-TAG.json.
+
+5e part 2, `soak VERSION TAG` (docs/riir/phase5.md §10), on a fresh copy of
+the prepared install: VERSION starts and converges as in a run, the long TCP
+streams through the 7080 forward and the egress NAT start, and for
+$AB_SOAK_S (3600) s: API polling, about one request every $AB_SOAK_POLL_S
+(1) s on its own connection, round robin over what the panel's pages poll
+(/api/kernel/runtime, /api/plugins, /api/rules, /api/egress-nats,
+/api/interfaces, /api/stats/current-conns, each plugin's state), every
+answer recorded (status, latency); every $AB_SOAK_CHURN_S (60) s a rule
+churn (create a forward, disable, enable, delete it, the calls prepare and
+the reconcile measure use); every $AB_SOAK_FLAP_S (300) s a WAN link flap
+(as a run's, then the convergence checks); every $AB_SOAK_RESTART_S (900) s
+a hot restart to the same version as 5b's handover does it (hot-restart
+check, install, marker, systemctl restart, /readyz, convergence), the
+streams' gaps across it, the processes kept or replaced per role, the
+adopted and cold lines; every $AB_SOAK_SAMPLE_S (10) s, per process of the
+service: role, PID, CPU ticks, Rss, Pss, Pss_Anon, Anonymous, descriptors,
+threads, and the daemon's PID. At the end a run's convergence checks, the
+daemon log scanned (whole, and per daemon), stop. soak_analyze cuts the
+samples into one segment per daemon PID (between hot restarts) after
+$AB_SOAK_WARMUP_S (600) s from the start, per role: first and last sample,
+end - start, the least-squares slope per hour, the mean and the CPU.
+results/soak-VERSION-TAG.json, and -api, -samples and -calls .jsonl.gz.
+`soak-summary` puts the versions side by side: failed requests outside and
+inside the hand-over windows (systemctl restart until /readyz 200), the
+latencies, the churn, the flaps, the hot restarts, and per role and metric
+the segments' end - start and slope judged by the §3 rule (the segments as
+rounds).
 """
 import ctypes
 import gzip
@@ -279,12 +309,12 @@ def kit_write(path, status):
 def note_gap(status, gap_ms, now):
     """A gap between two echoes: the longest (max_gap_at: when it ended),
     those over 1 s, and every one from 150 ms as [end time, ms] (at most
-    100), so a hand-over's gap can be found by its time."""
+    500), so a hand-over's gap can be found by its time."""
     if gap_ms > status["max_gap_ms"]:
         status["max_gap_ms"], status["max_gap_at"] = gap_ms, round(now, 3)
     if gap_ms > 1000:
         status["gaps_over_1s"] += 1
-    if gap_ms >= 150 and len(status["long_gaps"]) < 100:
+    if gap_ms >= 150 and len(status["long_gaps"]) < 500:
         status["long_gaps"].append([round(now, 3), gap_ms])
 
 
@@ -678,7 +708,7 @@ def role_of(pid, main, args):
 
 
 ROLES = ("daemon", "worker", "keeper", "managed", "other")
-MEM_KEYS = ("Rss", "Pss", "Pss_Anon", "Anonymous")
+MEM_KEYS = ("Rss", "Pss", "Pss_Anon", "Anonymous", "LazyFree")
 
 
 class Service:
@@ -780,6 +810,8 @@ class Service:
                         for line in f:
                             if line.startswith("VmHWM:"):
                                 row["VmHWM"] = int(line.split()[1])
+                            elif line.startswith("THP_enabled:"):
+                                row["THP_enabled"] = int(line.split()[1])
                     row["fds"] = len(os.listdir("/proc/%d/fd" % pid))
                 rows[pid] = row
                 self.known[pid] = row["start"]
@@ -2782,6 +2814,601 @@ def apidump(version, tag):
     return 1 if meta["errors"] else 0
 
 
+# --- 5e part 2: the one-hour soak ---------------------------------------------------
+
+SOAK_S = int(os.environ.get("AB_SOAK_S", "3600"))
+SOAK_POLL_S = float(os.environ.get("AB_SOAK_POLL_S", "1"))
+SOAK_CHURN_S = int(os.environ.get("AB_SOAK_CHURN_S", "60"))
+SOAK_FLAP_S = int(os.environ.get("AB_SOAK_FLAP_S", "300"))
+SOAK_RESTART_S = int(os.environ.get("AB_SOAK_RESTART_S", "900"))
+SOAK_SAMPLE_S = int(os.environ.get("AB_SOAK_SAMPLE_S", "10"))
+SOAK_WARMUP_S = int(os.environ.get("AB_SOAK_WARMUP_S", "600"))
+# After each hot restart the new daemon and worker start up (the worker's
+# descriptors and threads double in its first seconds): its segment starts
+# this long after the hand-over window (/readyz 200).
+SOAK_SEGMENT_SETTLE_S = int(os.environ.get("AB_SOAK_SEGMENT_SETTLE_S", "60"))
+# What the panel's pages poll: the kernel, plugins, rules, NAT, interfaces and
+# connections pages, and each plugin page's state.
+SOAK_POLL_PATHS = ("/api/kernel/runtime", "/api/plugins", "/api/rules", "/api/egress-nats", "/api/interfaces",
+                   "/api/stats/current-conns") + tuple("/api/plugins/%s/state" % p for p in PLUGINS)
+SOAK_CHURN_PORT = 7100  # 7100-7149: the rule churn's forwards (nothing listens there)
+SOAK_SLOW_MS = 1000
+SOAK_METRICS = ("Rss", "Pss", "Anonymous", "Pss_Anon", "LazyFree", "fds", "threads")
+
+
+def soak_request(method, path, payload=None, timeout=30):
+    """One request on its own connection, as a browser tab's poll: (status,
+    ms, error). No retry: a refused or reset request is a failure."""
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    t0 = time.perf_counter()
+    try:
+        headers = {"Authorization": "Bearer " + TOKEN, "X-Veer-Plugin-Admin": ADMIN}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload)
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body, headers)
+        response = conn.getresponse()
+        data = response.read()
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        error = None if 200 <= response.status < 300 else data.decode(errors="replace")[:200]
+        parsed = None
+        if response.status < 300:
+            try:
+                parsed = json.loads(data) if data else None
+            except ValueError:
+                pass
+        return response.status, ms, error, parsed
+    except (OSError, http.client.HTTPException) as err:
+        return 0, round((time.perf_counter() - t0) * 1000, 2), "%s: %s" % (type(err).__name__, err), None
+    finally:
+        conn.close()
+
+
+class SoakPoller(threading.Thread):
+    """About one request per second, round robin over SOAK_POLL_PATHS;
+    every answer recorded (start time, path, status, latency, error)."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.stop_flag = threading.Event()
+        self.records = []
+
+    def run(self):
+        i = 0
+        next_at = time.time()
+        while not self.stop_flag.is_set():
+            path = SOAK_POLL_PATHS[i % len(SOAK_POLL_PATHS)]
+            i += 1
+            t = time.time()
+            status, ms, error, _ = soak_request("GET", path)
+            record = {"t": round(t, 3), "path": path, "status": status, "ms": ms}
+            if error:
+                record["error"] = error
+            self.records.append(record)
+            next_at += SOAK_POLL_S
+            if next_at < time.time():
+                next_at = time.time() + SOAK_POLL_S  # a slow answer: skip the missed ticks
+            self.stop_flag.wait(max(0.0, next_at - time.time()))
+
+
+class SoakSampler(threading.Thread):
+    """Every SOAK_SAMPLE_S s: per process of the service (role, PID, start
+    time, CPU ticks, Rss, Pss, Pss_Anon, Anonymous, descriptors, threads)
+    and the daemon's PID; samples taken while a hot restart runs are
+    marked."""
+
+    def __init__(self, service, ctx):
+        super().__init__(daemon=True)
+        self.service = service
+        self.ctx = ctx
+        self.stop_flag = threading.Event()
+        self.samples = []
+
+    def run(self):
+        while not self.stop_flag.is_set():
+            t = time.time()
+            restarting = self.ctx["restarting"]
+            try:
+                rows = self.service.processes(memory=True)
+            except Exception as err:  # noqa: BLE001 - a process came or went
+                rows, restarting = {}, True
+                log("soak sampler:", err)
+            self.samples.append({"t": round(t, 3), "daemon_pid": self.service.main,
+                                 "restarting": restarting or self.ctx["restarting"],
+                                 "rows": [dict(row, pid=pid) for pid, row in rows.items()]})
+            self.stop_flag.wait(SOAK_SAMPLE_S)
+
+
+def soak_rule_churn(n, calls):
+    """Create a forward, disable it, enable it, delete it (the calls prepare
+    and the reconcile measure use); every call recorded in `calls`."""
+    port = SOAK_CHURN_PORT + n % 50
+    out = {"n": n, "port": port, "failed": []}
+
+    def call(label, method, path, payload=None):
+        t = time.time()
+        status, ms, error, body = soak_request(method, path, payload)
+        calls.append({"t": round(t, 3), "call": label, "status": status, "ms": ms, **({"error": error} if error else {})})
+        if error or not 200 <= status < 300:
+            out["failed"].append("%s: %s %s" % (label, status, error))
+        return status, body
+
+    status, body = call("create", "POST", "/api/rules", {
+        "in_interface": "wan", "in_ip": "192.0.2.1", "in_port": port, "out_interface": "brlan",
+        "out_ip": "192.168.10.20", "out_port": port, "protocol": "tcp", "enabled": True, "remark": "soak %d" % n})
+    rule = body.get("id") if isinstance(body, dict) else None
+    if not rule:
+        out["failed"].append("create: no rule id")
+        return out
+    time.sleep(2)
+    call("disable", "POST", "/api/rules/enabled?id=%s&enabled=false" % rule)
+    time.sleep(2)
+    call("enable", "POST", "/api/rules/enabled?id=%s&enabled=true" % rule)
+    time.sleep(2)
+    call("delete", "DELETE", "/api/rules?id=%s" % rule)
+    return out
+
+
+def soak_schedule():
+    """(due s after the soak's start, kind, n): rule churn every
+    SOAK_CHURN_S s from 20 s, a WAN flap every SOAK_FLAP_S s from half of it,
+    a hot restart every SOAK_RESTART_S s; with the defaults no two fall on
+    the same second (churn 20+60k, flaps 150+300k, restarts 900k)."""
+    events = []
+    k = 0
+    while 20 + k * SOAK_CHURN_S < SOAK_S:
+        events.append((20 + k * SOAK_CHURN_S, "churn", k))
+        k += 1
+    k = 0
+    while SOAK_FLAP_S // 2 + k * SOAK_FLAP_S < SOAK_S:
+        events.append((SOAK_FLAP_S // 2 + k * SOAK_FLAP_S, "flap", k))
+        k += 1
+    k = 1
+    while k * SOAK_RESTART_S < SOAK_S:
+        events.append((k * SOAK_RESTART_S, "restart", k))
+        k += 1
+    return sorted(events)
+
+
+def soak(version, tag):
+    """5e part 2: VERSION on a fresh copy of the prepared install, converged
+    as in a run, for SOAK_S s under the long TCP streams, API polling, rule
+    churn, WAN flaps and hot restarts to the same version (5b's method),
+    sampled per role; then a run's convergence checks, the log scan and the
+    stop. results/soak-VERSION-TAG.json (+ -api.jsonl.gz, -samples.jsonl.gz,
+    -veer.log.gz); soak-summary compares the versions."""
+    refuse_host_namespace()
+    os.makedirs(RESULTS, exist_ok=True)
+    keys = load_keys()
+    fresh_run_dir()
+    sh("tar", "-xzf", AB + "/install.tgz", "-C", INSTALL)
+    binary = AB + "/bin/%s/veer" % version
+    shutil.copy2(binary, INSTALL + "/veer")
+    name = "soak-%s-%s" % (version, tag)
+    log_path = RUN + "/veer.log"
+    marker = RUN + "/hot-restart.marker"
+    stop = RUN + "/stop-streams"
+    result = {"version": version, "tag": tag, "binary": version_line(INSTALL + "/veer"), "kernel": os.uname().release,
+              "cpus": os.cpu_count(), "errors": [],
+              "params": {"exits": EXITS, "singbox": bool(SINGBOX), "soak_s": SOAK_S, "poll_s": SOAK_POLL_S,
+                         "churn_s": SOAK_CHURN_S, "flap_s": SOAK_FLAP_S, "restart_s": SOAK_RESTART_S,
+                         "sample_s": SOAK_SAMPLE_S, "warmup_s": SOAK_WARMUP_S, "poll_paths": list(SOAK_POLL_PATHS)},
+              "restarts": [], "flaps": [], "churn": [], "late_events": []}
+    topo = Topology(keys)
+    service = Service(version, "s" + tag)
+    ctx = {"restarting": False}
+    poller = sampler = None
+    calls = []
+    started = False
+    offsets = [0]
+    try:
+        topo.up()
+        t0 = time.time()
+        service.start(log_path)
+        started = True
+        readyz = wait_ready(t0, service, log_path)
+        plugins_s, _ = wait_plugins(t0)
+        service.main_pid()
+        result["cold_start"] = {"readyz_s": readyz, "plugins_active_s": plugins_s}
+        result["converge"] = converge(topo, t0)
+        log(name, "ready after", readyz, "s; converged", result["converge"].get("since_start_s"), "s")
+        topo.spawn("abx", ["python3", "-I", SELF, "kit", "stream", "192.0.2.1", "7080", RUN + "/stream-fwd.json", stop])
+        topo.spawn("abl", ["python3", "-I", SELF, "kit", "stream", "192.0.2.2", "9001", RUN + "/stream-nat.json", stop])
+        time.sleep(2)
+        snapshot(service, "%s/snap-%s-start.json" % (RESULTS, name))
+        poller = SoakPoller()
+        sampler = SoakSampler(service, ctx)
+        ts = time.time()
+        result["t_start"] = round(ts, 3)
+        poller.start()
+        sampler.start()
+        log(name, "soak for", SOAK_S, "s:", len(soak_schedule()), "events")
+        env = {"VEER_BPF_STATE_DIR": BPF_STATE, "VEER_RUNTIME_STATE_DIR": RUN + "/state",
+               "VEER_HOT_RESTART_MARKER": marker, "TMPDIR": RUN + "/tmp"}
+        for due, kind, n in soak_schedule():
+            wait = ts + due - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -1:
+                result["late_events"].append([kind, n, round(-wait, 1)])
+            at = round(time.time() - ts, 1)
+            if not service.active():
+                raise RuntimeError("the daemon's unit is not active at %s s" % at)
+            if kind == "churn":
+                item = soak_rule_churn(n, calls)
+                item["at"] = at
+                result["churn"].append(item)
+                if item["failed"]:
+                    log(name, "churn", n, "failed:", item["failed"])
+            elif kind == "flap":
+                tf = time.time()
+                topo.flap()
+                time.sleep(15)
+                recovered, checks = wait_converged(topo, 60)
+                item = {"n": n, "at": at, "recovered_s": None if recovered is None else round(time.time() - tf, 1),
+                        "traffic": traffic_check(window=(tf, time.time()))}
+                if recovered is None:
+                    item["checks"] = checks
+                result["flaps"].append(item)
+                log(name, "flap", n, "at", at, "s: recovered", item["recovered_s"])
+            elif kind == "restart":
+                item = {"n": n, "at": at, "check": hot_restart_check(binary, INSTALL, env)}
+                item["check"] = {k: item["check"].get(k) for k in ("rc", "verdict", "error", "stderr")}
+                before = service.processes()
+                old_pid = service.main
+                off = log_size(log_path)
+                sh("install", "-m", "755", binary, INSTALL + "/veer")
+                open(marker, "w").close()
+                ctx["restarting"] = True
+                t1 = time.time()
+                try:
+                    service.restart()
+                    item["restart_returned_s"] = round(time.time() - t1, 3)
+                    item["readyz_s"] = wait_ready(t1, service, log_path)
+                    item["window"] = [round(t1, 3), round(time.time(), 3)]
+                    os.remove(marker)
+                    new_pid = service.main_pid()
+                    item["plugins_active_s"], _ = wait_plugins(t1)
+                    conv, checks = wait_converged(topo, 150)
+                    item["converged_s"] = None if conv is None else round(time.time() - t1, 2)
+                    if conv is None:
+                        item["checks"] = checks
+                finally:
+                    ctx["restarting"] = False
+                    if os.path.exists(marker):
+                        os.remove(marker)
+                offsets.append(off)
+                item["pids"] = [old_pid, new_pid]
+                after = service.processes()
+                fates = {}
+                for role in ("worker", "keeper", "managed"):
+                    a = {(p, r["start"]) for p, r in before.items() if r["role"] == role}
+                    b = {(p, r["start"]) for p, r in after.items() if r["role"] == role}
+                    fates[role] = "kept" if a and a == b else "replaced" if a and b and not a & b else \
+                        "none" if not a and not b else "mixed: %d kept, %d gone, %d new" % (len(a & b), len(a - b), len(b - a))
+                item["fates"] = fates
+                item["traffic"] = traffic_check(window=(t1, time.time()))
+                item["log"] = {k: v for k, v in scan_segment(log_path, off, log_size(log_path)).items()
+                               if k in ("errors", "panic", "adopted", "cold", "errors_count", "panic_count",
+                                        "adopted_count", "cold_count")}
+                result["restarts"].append(item)
+                log(name, "hot restart", n, "at", at, "s: returned", item.get("restart_returned_s"), "readyz",
+                    item.get("readyz_s"), "converged", item.get("converged_s"), "fates", fates, "gaps fwd/nat",
+                    item["traffic"]["stream-fwd"].get("window_gap_ms"), item["traffic"]["stream-nat"].get("window_gap_ms"))
+        wait = ts + SOAK_S - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        result["t_end"] = round(time.time(), 3)
+        poller.stop_flag.set()
+        sampler.stop_flag.set()
+        poller.join(timeout=40)
+        sampler.join(timeout=40)
+        # The end: a run's convergence checks.
+        final_s, checks = wait_converged(topo, 120)
+        result["final"] = {"converged_s": final_s, "checks": checks}
+        snapshot(service, "%s/snap-%s-end.json" % (RESULTS, name))
+        log(name, "end: converged", final_s, checks)
+    except Exception as err:  # noqa: BLE001 - recorded, then the run fails
+        result["errors"].append("%s: %s" % (type(err).__name__, err))
+        log(name, "FAILED:", err)
+    finally:
+        for thread in (poller, sampler):
+            if thread is not None:
+                thread.stop_flag.set()
+                thread.join(timeout=40)
+        open(stop, "w").close()
+        time.sleep(2)
+        result["streams"] = {s: stream_status(s) for s in ("stream-fwd", "stream-nat")}
+        for s in result["streams"].values():
+            s.pop("long_gaps", None)
+        result["nat_peers"] = read_words(RUN + "/peers-9001")
+        API.close()
+        if os.path.exists(marker):
+            os.remove(marker)
+        if started:
+            result["stop_s"], result["left_after_stop"] = service.stop()
+        topo.down()
+        save_log(log_path, "%s/%s-veer.log.gz" % (RESULTS, name))
+        result["log"] = {"whole": scan_log(log_path),
+                         "segments": [scan_segment(log_path, a, b) for a, b in zip(offsets, offsets[1:] + [None])]}
+        for seg in result["log"]["segments"]:
+            for key in ("handover", "adopted", "cold"):
+                seg.pop(key, None)
+        records = poller.records if poller else []
+        samples = sampler.samples if sampler else []
+        for path, items in (("api", records), ("samples", samples), ("calls", calls)):
+            with gzip.open("%s/%s-%s.jsonl.gz" % (RESULTS, name, path), "wt") as f:
+                for item in items:
+                    f.write(json.dumps(item) + "\n")
+        try:
+            result["analysis"] = soak_analyze(result, records, samples, calls)
+        except Exception as err:  # noqa: BLE001
+            result["errors"].append("analysis: %s: %s" % (type(err).__name__, err))
+        with open("%s/%s.json" % (RESULTS, name), "w") as f:
+            json.dump(result, f, indent=1)
+        log(name, "stop", result.get("stop_s"), "left", result.get("left_after_stop"), "log errors",
+            result["log"]["whole"]["error_count"], "panics", len(result["log"]["whole"]["panic"]))
+        shutil.rmtree(RUN, ignore_errors=True)
+    return 1 if result["errors"] else 0
+
+
+def least_squares(points):
+    """Slope of (t, value) points per hour (None for fewer than 3)."""
+    if len(points) < 3:
+        return None
+    n = len(points)
+    mt = sum(p[0] for p in points) / n
+    mv = sum(p[1] for p in points) / n
+    den = sum((p[0] - mt) ** 2 for p in points)
+    return None if den == 0 else sum((p[0] - mt) * (p[1] - mv) for p in points) / den * 3600
+
+
+def soak_analyze(result, records, samples, calls):
+    """Requests (failed inside or outside a hot restart's hand-over window:
+    systemctl restart until /readyz 200), latencies, the rule churn, and per
+    daemon PID segment (between hot restarts) after the warm-up, per role:
+    the first and last sample, end - start and the least-squares slope per
+    hour of Rss, Pss, Anonymous, Pss_Anon (MB), descriptors and threads, the
+    CPU and the mean."""
+    ts = result.get("t_start") or 0
+    windows = [r["window"] for r in result.get("restarts") or [] if r.get("window")]
+    inside = lambda t0, t1: any(t1 >= a - 0.5 and t0 <= b + 0.5 for a, b in windows)  # noqa: E731
+    out = {"api": {"total": len(records), "failed_outside": [], "failed_inside": [], "slow": [], "paths": {}}}
+    for r in records:
+        t1 = r["t"] + r["ms"] / 1000
+        if r["status"] != 200:
+            entry = "%.1f s %s: %s %s" % (r["t"] - ts, r["path"], r["status"], (r.get("error") or "")[:120])
+            out["api"]["failed_inside" if inside(r["t"], t1) else "failed_outside"].append(entry)
+        elif r["ms"] >= SOAK_SLOW_MS:
+            out["api"]["slow"].append("%.1f s %s: %.0f ms%s" % (r["t"] - ts, r["path"], r["ms"],
+                                                               " (hand-over)" if inside(r["t"], t1) else ""))
+        out["api"]["paths"].setdefault(r["path"], []).append(r["ms"] / 1000 if r["status"] == 200 else None)
+    out["api"]["paths"] = {p: dict(percentiles([x for x in v if x is not None]), failed=sum(1 for x in v if x is None))
+                           for p, v in out["api"]["paths"].items()}
+    all_ok = [r["ms"] / 1000 for r in records if r["status"] == 200 and not inside(r["t"], r["t"] + r["ms"] / 1000)]
+    out["api"]["outside_windows"] = percentiles(all_ok)
+    for key in ("failed_outside", "failed_inside", "slow"):
+        out["api"][key + "_count"] = len(out["api"][key])
+        out["api"][key] = out["api"][key][:60]
+    out["churn"] = {"cycles": len(result.get("churn") or []), "failed": [f for c in result.get("churn") or [] for f in c["failed"]],
+                    "calls": {}}
+    by_call = {}
+    for c in calls:
+        by_call.setdefault(c["call"], []).append(c)
+    for label, items in by_call.items():
+        out["churn"]["calls"][label] = dict(percentiles([c["ms"] / 1000 for c in items if 200 <= c["status"] < 300]),
+                                            failed=sum(1 for c in items if not 200 <= c["status"] < 300),
+                                            in_window=sum(1 for c in items if inside(c["t"], c["t"] + c["ms"] / 1000)))
+    # Segments: one per daemon PID, samples after the warm-up, not during a restart.
+    segments = []
+    for s in samples:
+        if s.get("restarting") or not s.get("daemon_pid") or s["t"] - ts < SOAK_WARMUP_S or                 any(0 <= s["t"] - w[1] < SOAK_SEGMENT_SETTLE_S for w in windows):
+            continue
+        if not segments or segments[-1]["pid"] != s["daemon_pid"]:
+            segments.append({"pid": s["daemon_pid"], "samples": []})
+        segments[-1]["samples"].append(s)
+    # THP_enabled (/proc/<pid>/status) per role: the values seen over the
+    # soak and the processes that had them.
+    thp = {}
+    for s in samples:
+        for r in s["rows"]:
+            if "THP_enabled" in r:
+                item = thp.setdefault(r["role"], {})
+                item.setdefault(str(r["THP_enabled"]), set()).add("%d %s" % (r["pid"], r.get("name", "")))
+    out["thp_enabled"] = {role: {value: sorted(pids) for value, pids in values.items()} for role, values in thp.items()}
+    out["segments"] = []
+    for seg in segments:
+        item = {"pid": seg["pid"], "from_s": round(seg["samples"][0]["t"] - ts, 1),
+                "to_s": round(seg["samples"][-1]["t"] - ts, 1), "samples": len(seg["samples"]), "roles": {}}
+        for role in ("daemon", "worker", "keeper", "managed", "other"):
+            series = []
+            for s in seg["samples"]:
+                rows = [r for r in s["rows"] if r["role"] == role]
+                if not rows:
+                    continue
+                point = {"t": s["t"], "processes": len(rows), "ticks": {(r["pid"], r["start"]): r["ticks"] for r in rows}}
+                for key in SOAK_METRICS:
+                    total = sum(r.get(key, 0) for r in rows)
+                    point[key] = round(total / 1024, 3) if key not in ("fds", "threads") else total
+                series.append(point)
+            if not series:
+                continue
+            stats = {"samples": len(series), "processes": [min(p["processes"] for p in series),
+                                                           max(p["processes"] for p in series)]}
+            for key in SOAK_METRICS:
+                if not any(key in r for s in seg["samples"] for r in s["rows"] if r["role"] == role):
+                    continue  # not sampled (LazyFree before it was added)
+                first, last = series[0][key], series[-1][key]
+                slope = least_squares([(p["t"], p[key]) for p in series])
+                stats[key] = {"start": first, "end": last, "delta": round(last - first, 3),
+                              "slope_per_h": None if slope is None else round(slope, 3),
+                              "mean": round(sum(p[key] for p in series) / len(series), 3),
+                              "max": max(p[key] for p in series)}
+            ticks = 0
+            for a, b in zip(series, series[1:]):
+                ticks += sum(v - a["ticks"][k] for k, v in b["ticks"].items() if k in a["ticks"])
+            span = series[-1]["t"] - series[0]["t"]
+            stats["cpu_pct"] = round(ticks / CLK / span * 100, 3) if span > 0 else None
+            item["roles"][role] = stats
+        out["segments"].append(item)
+    return out
+
+
+def soak_summary():
+    """The soaks of RESULTS side by side; the verdicts judge
+    $AB_SOAK_CANDIDATE (default rust) against go."""
+    cand = os.environ.get("AB_SOAK_CANDIDATE", "rust")
+    runs = {}
+    for entry in sorted(os.listdir(RESULTS)):
+        m = re.match(r"soak-([a-z0-9]+)-([a-z0-9]+)\.json$", entry)
+        if m:
+            with open(os.path.join(RESULTS, entry)) as f:
+                run_result = json.load(f)
+            # The analysis again from the saved samples (the current code's).
+            saved = {}
+            for part in ("api", "samples", "calls"):
+                path = os.path.join(RESULTS, entry[:-5] + "-%s.jsonl.gz" % part)
+                if os.path.exists(path):
+                    with gzip.open(path, "rt") as f:
+                        saved[part] = [json.loads(line) for line in f if line.strip()]
+            if len(saved) == 3:
+                run_result["analysis"] = soak_analyze(run_result, saved["api"], saved["samples"], saved["calls"])
+            runs.setdefault(m.group(1), []).append(run_result)
+    versions = sorted(runs, key=lambda v: (v != "go", v))
+    first = {v: runs[v][0] for v in versions}
+    get = lambda r, *path: dig(r, path)  # noqa: E731
+    lines = ["| measure | " + " | ".join(versions) + " | verdict |", "|---|" + "---|" * len(versions) + "---|"]
+    table = {"versions": versions, "rows": []}
+
+    def row(label, cells, verdict_text=""):
+        lines.append("| %s | %s | %s |" % (label, " | ".join(str(c) for c in cells), verdict_text))
+        table["rows"].append({"measure": label, "values": dict(zip(versions, cells)), "verdict": verdict_text})
+
+    an = {v: first[v].get("analysis") or {} for v in versions}
+    row("binary", [first[v].get("binary") for v in versions])
+    row("errors of the run", [first[v].get("errors") or "none" for v in versions],
+        "pass" if not any(first[v].get("errors") for v in versions) else "FAIL")
+    row("soak (s); events late > 1 s", ["%s; %d" % (round((first[v].get("t_end") or 0) - (first[v].get("t_start") or 0)),
+                                                     len(first[v].get("late_events") or [])) for v in versions])
+    api = {v: an[v].get("api") or {} for v in versions}
+    row("API requests", [api[v].get("total") for v in versions])
+    out_fail = [api[v].get("failed_outside_count", 0) for v in versions]
+    row("... failed outside hand-over windows", out_fail,
+        "pass" if all(x == 0 for x in out_fail) else "FAIL")
+    in_fail = {v: api[v].get("failed_inside_count", 0) for v in versions}
+    row("... failed inside hand-over windows", [in_fail[v] for v in versions],
+        "" if cand not in in_fail or "go" not in in_fail else
+        "pass" if in_fail[cand] == 0 else "shared baseline" if in_fail["go"] > 0 and in_fail[cand] <= in_fail["go"] * 1.05 + 1
+        else "FAIL")
+    row("... slow (>= %d ms) outside / inside windows" % SOAK_SLOW_MS,
+        ["%d / %d" % (sum(1 for s in api[v].get("slow", []) if "hand-over" not in s),
+                      sum(1 for s in api[v].get("slow", []) if "hand-over" in s)) for v in versions])
+    ow = {v: api[v].get("outside_windows") or {} for v in versions}
+    row("... latency outside windows p50 / p95 / max (ms)",
+        ["%s / %s / %s" % (ow[v].get("p50_ms"), ow[v].get("p95_ms"), ow[v].get("max_ms")) for v in versions])
+    for path in SOAK_POLL_PATHS:
+        row("... %s p50 / p95 / max (ms)" % path,
+            ["%s / %s / %s" % tuple(((api[v].get("paths") or {}).get(path) or {}).get(k) for k in ("p50_ms", "p95_ms", "max_ms"))
+             for v in versions])
+    churn = {v: an[v].get("churn") or {} for v in versions}
+    row("rule churn cycles; failed calls", ["%s; %d" % (churn[v].get("cycles"), len(churn[v].get("failed") or []))
+                                             for v in versions],
+        "pass" if all(not churn[v].get("failed") for v in versions) else "FAIL")
+    for label in ("create", "disable", "enable", "delete"):
+        row("... %s p50 / p95 (ms)" % label, ["%s / %s" % tuple(((churn[v].get("calls") or {}).get(label) or {}).get(k)
+                                                                 for k in ("p50_ms", "p95_ms")) for v in versions])
+    flaps = {v: first[v].get("flaps") or [] for v in versions}
+    row("WAN flaps; recovered; recovery max (s)",
+        ["%d; %d; %s" % (len(flaps[v]), sum(1 for f in flaps[v] if f.get("recovered_s") is not None),
+                         max([f["recovered_s"] for f in flaps[v] if f.get("recovered_s") is not None] or [None]))
+         for v in versions], "pass" if all(f.get("recovered_s") is not None for v in versions for f in flaps[v]) else "FAIL")
+    row("... stream gaps per flap, max fwd / NAT (ms)",
+        ["%s / %s" % (max([(f["traffic"]["stream-fwd"].get("window_gap_ms") or 0) for f in flaps[v]] or [None]),
+                      max([(f["traffic"]["stream-nat"].get("window_gap_ms") or 0) for f in flaps[v]] or [None]))
+         for v in versions])
+    rs = {v: first[v].get("restarts") or [] for v in versions}
+    row("hot restarts: check verdicts", [", ".join(str((r.get("check") or {}).get("verdict")) for r in rs[v]) for v in versions])
+    for key, label in (("restart_returned_s", "restart returned (s)"), ("readyz_s", "readyz (s)"),
+                       ("converged_s", "converged (s)")):
+        row("... %s" % label, [", ".join(str(r.get(key)) for r in rs[v]) for v in versions])
+    row("... adopted / cold / error / panic lines",
+        [", ".join("%s/%s/%s/%s" % tuple((r.get("log") or {}).get(k, "-") for k in
+                                         ("adopted_count", "cold_count", "errors_count", "panic_count")) for r in rs[v])
+         for v in versions],
+        "pass" if all((r.get("log") or {}).get("cold_count", 1) == 0 and (r.get("log") or {}).get("panic_count", 1) == 0
+                      for v in versions for r in rs[v]) else "FAIL")
+    row("... worker, keeper, managed", ["; ".join("%s %s %s" % tuple((r.get("fates") or {}).get(k) for k in
+                                                                     ("worker", "keeper", "managed")) for r in rs[v])
+                                        for v in versions])
+    gaps = {v: [((r.get("traffic") or {}).get("stream-fwd") or {}).get("window_gap_ms") for r in rs[v]] for v in versions}
+    row("... stream-fwd gap across the restart (ms)", [", ".join(str(g) for g in gaps[v]) for v in versions],
+        "shared baseline (5b finding 2)" if cand in gaps and "go" in gaps and gaps[cand] and gaps["go"]
+        and max(x or 0 for x in gaps[cand]) <= max(x or 0 for x in gaps["go"]) else
+        "" if cand not in gaps or "go" not in gaps else "FAIL (worse than Go)")
+    row("... stream-nat gap across the restart (ms)",
+        [", ".join(str(((r.get("traffic") or {}).get("stream-nat") or {}).get("window_gap_ms")) for r in rs[v]) for v in versions])
+    streams = {v: first[v].get("streams") or {} for v in versions}
+    row("streams at the end: fwd / NAT ok, max gap (ms), gaps over 1 s",
+        ["%s %s %s / %s %s %s" % tuple(x for s in ("stream-fwd", "stream-nat") for x in
+                                       (streams[v].get(s, {}).get("ok"), streams[v].get(s, {}).get("max_gap_ms"),
+                                        streams[v].get(s, {}).get("gaps_over_1s"))) for v in versions],
+        "pass" if all(streams[v].get(s, {}).get("ok") for v in versions for s in ("stream-fwd", "stream-nat")) else "FAIL")
+    row("converged at the end", [get(first[v], "final", "converged_s") for v in versions],
+        "pass" if all(get(first[v], "final", "converged_s") is not None for v in versions) else "FAIL")
+    logs = {v: (first[v].get("log") or {}).get("whole") or {} for v in versions}
+    row("THP_enabled per role (values seen: processes)",
+        ["; ".join("%s %s" % (role, ", ".join("%s: %d" % (value, len(pids)) for value, pids in sorted(values.items())))
+                   for role, values in sorted((an[v].get("thp_enabled") or {}).items())) or "not sampled" for v in versions])
+    row("daemon log: error lines; panics", ["%s; %s" % (logs[v].get("error_count"), len(logs[v].get("panic") or []))
+                                            for v in versions],
+        "pass" if all(not logs[v].get("panic") for v in versions) else "FAIL")
+    err_sets = {v: sorted({norm_line(x) for x in logs[v].get("errors") or []}) for v in versions}
+    row("... distinct error lines (normalized)", [len(err_sets[v]) for v in versions])
+    row("stop (s); left in the cgroup", ["%s; %s" % (first[v].get("stop_s"), len(first[v].get("left_after_stop") or []))
+                                         for v in versions])
+    # Resources: per role and metric, the segments' end - start and slope; §3 rule over the segments.
+    segs = {v: an[v].get("segments") or [] for v in versions}
+    row("segments after the %d s warm-up, %d s after each hand-over (PID: from-to s)" % (SOAK_WARMUP_S,
+                                                                                            SOAK_SEGMENT_SETTLE_S),
+        ["; ".join("%s: %s-%s" % (s["pid"], s["from_s"], s["to_s"]) for s in segs[v]) for v in versions])
+    for role in ("daemon", "worker", "keeper", "managed"):
+        for key in SOAK_METRICS:
+            unit = "" if key in ("fds", "threads") else " MB"
+            for stat, label in (("delta", "end - start"), ("slope_per_h", "slope per h")):
+                values = {v: [get(s, "roles", role, key, stat) for s in segs[v]] for v in versions}
+                values = {v: [x for x in vals if x is not None] for v, vals in values.items()}
+                if not any(values.values()):
+                    continue
+                verdict_text = ""
+                if values.get("go") and values.get(cand):
+                    verdict_text, allowed = verdict(values["go"], values[cand])
+                    verdict_text = "%s (allowed +%s)" % (verdict_text.replace(" (n<3)", ""), allowed)
+                row("%s %s%s, %s per segment" % (role, key, unit, label),
+                    [", ".join(str(x) for x in values[v]) for v in versions], verdict_text)
+            levels = {v: [get(s, "roles", role, key, "mean") for s in segs[v]] for v in versions}
+            row("%s %s%s, mean per segment (context)" % (role, key, unit),
+                [", ".join(str(x) for x in levels[v] if x is not None) for v in versions])
+        row("%s CPU %% of a core per segment (context)" % role,
+            [", ".join(str(get(s, "roles", role, "cpu_pct")) for s in segs[v]) for v in versions])
+    lines.append("")
+    for v in versions:
+        for key, label in (("failed_outside", "failed outside windows"), ("failed_inside", "failed inside windows"),
+                           ("slow", "slow")):
+            for item in (api[v].get(key) or [])[:15]:
+                lines.append("%s %s: %s" % (v, label, item))
+        for item in err_sets[v][:30]:
+            lines.append("%s log error: %s" % (v, item))
+    text = "\n".join(lines)
+    with open(RESULTS + "/soak-summary.md", "w") as f:
+        f.write(text + "\n")
+    with open(RESULTS + "/soak-summary.json", "w") as f:
+        json.dump(table, f, indent=1)
+    print(text)
+    failed = any("FAIL" in r["verdict"] for r in table["rows"])
+    return 1 if failed or not runs else 0
+
+
 # --- summary ------------------------------------------------------------------
 
 def dig(data, path):
@@ -2899,6 +3526,10 @@ def main(args):
         return rehearsal()
     if len(args) == 3 and args[0] == "apidump":
         return apidump(args[1], args[2])
+    if len(args) == 3 and args[0] == "soak":
+        return soak(args[1], args[2])
+    if args == ["soak-summary"]:
+        return soak_summary()
     print(__doc__, file=sys.stderr)
     return 2
 

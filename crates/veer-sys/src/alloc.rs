@@ -25,8 +25,14 @@
 //! not matter for them.
 
 /// The global allocator of the veer binary.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "system-alloc"), not(feature = "heap-stats")))]
 pub use mimalloc::MiMalloc as Allocator;
+/// Diagnostic build: the system allocator.
+#[cfg(all(target_os = "linux", feature = "system-alloc", not(feature = "heap-stats")))]
+pub use std::alloc::System as Allocator;
+/// Diagnostic build: the counting allocator (see [`heap_stats`]).
+#[cfg(all(target_os = "linux", feature = "heap-stats"))]
+pub use heap_stats::Counting as Allocator;
 
 /// The mimalloc release whose `mi_option_t` numbers are used below
 /// (`MI_MALLOC_VERSION`, major + 2 digits minor + 2 digits patch).
@@ -72,11 +78,169 @@ pub fn configure() -> Configured {
         // SAFETY: PR_SET_THP_DISABLE takes integer arguments only and
         // changes no memory of this process.
         out.thp_disabled = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) } == 0;
+        #[cfg(feature = "heap-stats")]
+        heap_stats::start();
         out
     }
     #[cfg(not(target_os = "linux"))]
     {
         Configured::default()
+    }
+}
+
+/// Diagnostic builds only (`--features heap-stats`): the global allocator
+/// counts what is live, in total and per power-of-two size, and with
+/// `VEER_HEAP_STATS_DIR` set a thread writes those counts every
+/// `VEER_HEAP_STATS_INTERVAL` s (default 5) as one JSON line to
+/// `<dir>/heap-<pid>.jsonl`, with mimalloc's committed and resident
+/// bytes. Live bytes that keep growing are objects the program keeps; a
+/// resident set that grows over flat live bytes is the allocator's.
+#[cfg(all(target_os = "linux", feature = "heap-stats"))]
+pub mod heap_stats {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[cfg(not(feature = "system-alloc"))]
+    const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    #[cfg(feature = "system-alloc")]
+    const INNER: std::alloc::System = std::alloc::System;
+
+    /// Bucket k holds sizes in [2^(k-1), 2^k); the last one everything
+    /// from 2 GiB up.
+    const BUCKETS: usize = 33;
+    static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+    static LIVE: AtomicI64 = AtomicI64::new(0);
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_BY: [AtomicI64; BUCKETS] = [const { AtomicI64::new(0) }; BUCKETS];
+    static BYTES_BY: [AtomicI64; BUCKETS] = [const { AtomicI64::new(0) }; BUCKETS];
+
+    fn bucket(size: usize) -> usize {
+        ((usize::BITS - size.leading_zeros()) as usize).min(BUCKETS - 1)
+    }
+
+    fn add(size: usize) {
+        let b = bucket(size);
+        LIVE_BYTES.fetch_add(size as i64, Relaxed);
+        LIVE.fetch_add(1, Relaxed);
+        ALLOCS.fetch_add(1, Relaxed);
+        COUNT_BY[b].fetch_add(1, Relaxed);
+        BYTES_BY[b].fetch_add(size as i64, Relaxed);
+    }
+
+    fn sub(size: usize) {
+        let b = bucket(size);
+        LIVE_BYTES.fetch_sub(size as i64, Relaxed);
+        LIVE.fetch_sub(1, Relaxed);
+        COUNT_BY[b].fetch_sub(1, Relaxed);
+        BYTES_BY[b].fetch_sub(size as i64, Relaxed);
+    }
+
+    /// The counting global allocator.
+    pub struct Counting;
+
+    // SAFETY: every call goes to the inner allocator with the caller's
+    // arguments unchanged; the counters are plain atomics.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { INNER.alloc(layout) };
+            if !p.is_null() {
+                add(layout.size());
+            }
+            p
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { INNER.alloc_zeroed(layout) };
+            if !p.is_null() {
+                add(layout.size());
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: forwarded as received.
+            unsafe { INNER.dealloc(ptr, layout) };
+            sub(layout.size());
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { INNER.realloc(ptr, layout, new_size) };
+            if !p.is_null() {
+                sub(layout.size());
+                add(new_size);
+            }
+            p
+        }
+    }
+
+    /// mimalloc's (current committed, current resident) bytes; 0 with the
+    /// system allocator.
+    fn inner_memory() -> (usize, usize) {
+        #[cfg(not(feature = "system-alloc"))]
+        {
+            let (mut elapsed, mut user, mut system, mut rss, mut peak_rss, mut commit, mut peak_commit, mut faults) = (0, 0, 0, 0, 0, 0, 0, 0);
+            // SAFETY: mi_process_info writes the eight values through
+            // pointers to locals that outlive the call.
+            unsafe { libmimalloc_sys::mi_process_info(&mut elapsed, &mut user, &mut system, &mut rss, &mut peak_rss, &mut commit, &mut peak_commit, &mut faults) };
+            (commit, rss)
+        }
+        #[cfg(feature = "system-alloc")]
+        {
+            (0, 0)
+        }
+    }
+
+    /// One JSON line of the counts.
+    pub fn snapshot_line() -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let (commit, rss) = inner_memory();
+        let mut buckets = String::new();
+        for b in 0..BUCKETS {
+            let (count, bytes) = (COUNT_BY[b].load(Relaxed), BYTES_BY[b].load(Relaxed));
+            if count != 0 || bytes != 0 {
+                if !buckets.is_empty() {
+                    buckets.push(',');
+                }
+                let floor: u64 = if b == 0 { 0 } else { 1 << (b - 1) };
+                buckets.push_str(&format!("\"{floor}\":[{count},{bytes}]"));
+            }
+        }
+        format!(
+            "{{\"t_ms\":{now},\"live_bytes\":{},\"live\":{},\"allocs\":{},\"inner_commit\":{commit},\"inner_rss\":{rss},\"buckets\":{{{buckets}}}}}",
+            LIVE_BYTES.load(Relaxed),
+            LIVE.load(Relaxed),
+            ALLOCS.load(Relaxed)
+        )
+    }
+
+    /// Starts the writer thread when `VEER_HEAP_STATS_DIR` is set.
+    pub fn start() {
+        let Some(dir) = std::env::var_os("VEER_HEAP_STATS_DIR").filter(|dir| !dir.is_empty()) else { return };
+        let interval = std::env::var("VEER_HEAP_STATS_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(5);
+        let path = std::path::Path::new(&dir).join(format!("heap-{}.jsonl", std::process::id()));
+        // VEER_HEAP_COLLECT=1: mi_collect(true) before each line, which
+        // purges every arena's freed memory (an experiment: what the
+        // allocator holds beyond the live bytes).
+        let collect = std::env::var("VEER_HEAP_COLLECT").is_ok_and(|v| v == "1");
+        let _ = std::thread::Builder::new().name("heap-stats".into()).spawn(move || loop {
+            #[cfg(not(feature = "system-alloc"))]
+            if collect {
+                // SAFETY: mi_collect takes a flag and works on mimalloc's
+                // own state.
+                unsafe { libmimalloc_sys::mi_collect(true) };
+            }
+            #[cfg(feature = "system-alloc")]
+            let _ = collect;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(file, "{}", snapshot_line());
+            }
+            std::thread::sleep(Duration::from_secs(interval));
+        });
     }
 }
 

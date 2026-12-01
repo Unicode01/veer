@@ -998,3 +998,533 @@ g5e/ui-r1..r3 (the smoke JSON and screenshots), not in the repository.
 The final comparison:
 `python3 ab_apicompare.py r5/... r4/... r3/... r2/... r1/...` (12 s
 locally).
+
+## 10. 5e (part 2): the soaks (2026-12-01)
+
+Part 2 is the stability half of 5e: TestDaemonChurnSoak with 30 cycles and
+a one-hour soak on the 5a workload, both daemons, plus a recheck of part
+1's finding 1 (the plugin HTTP client's request head) with the final
+candidate.
+
+**Inputs**:
+- Go: the §6 package (`veer d136a63c8043`).
+- Rust for the recheck (step 1): GitHub's Release workflow package of
+  riir f011c9f (the netlink fix of §8, the 5b fix of §7, the plugin HTTP
+  header fix of §9; musl's malloc): veer-linux-amd64.tar.gz sha256
+  598750f8...fda34, as its sha256sums.txt says, the same on the box after
+  the copy; `veer f011c9fad323`, binary 29.2 MB.
+- Rust for the soaks (steps 2 and 3): the Release workflow package of riir
+  4b67ed5 ("perf(riir): mimalloc for the daemon, tuned, with THP off"):
+  mimalloc is the global allocator with purge_delay 0 and
+  page_full_retain 0 set in main; the daemon turns transparent huge pages
+  off for itself (PR_SET_THP_DISABLE), and the embedded plugin worker and
+  the process keeper clear that flag at start. veer-linux-amd64.tar.gz
+  sha256 7196fc80...deb2, 19,581,109 bytes, the same on the box; `veer
+  4b67ed5f3b2a`, binary 29.3 MB.
+- Plugins and sing-box as in §6.
+- The Go black-box driver: go_driver_build.sh on this tree (f011c9f; its Go
+  sources are riir-go-baseline's) with blackbox_driver.patch, GOOS=linux,
+  GOTOOLCHAIN=go1.26.11; driver.test sha256 9cde5f71...6f7e, 82.0 MB.
+- Box as in §6 (Debian 12, 6.12.117 cloud kernel, 4 vCPU, 967 MB).
+
+**The input change.** The allocator was decided while the soaks ran
+(mimalloc, §8 option 2 with THP off for the daemon only), so the
+Rust runs of steps 2 and 3 were done again with 4b67ed5, after every Go
+run: the alternation became Go, Go, Rust, Rust (and the Go soak, then the
+Rust soak, in two runner runs with a prepare each). **The Rust memory
+figures of the judged runs are for mimalloc** (purge_delay 0,
+page_full_retain 0, THP disabled for the daemon, re-enabled for its
+workers and keeper). The f011c9f churn and soak runs made before the
+change are kept as musl context at the end of this section. Descriptors,
+threads and failed requests do not depend on the allocator.
+
+**Tools** (crates/veer-app/tests/gocompat/):
+
+- **`churn_soak_sampler.py`**, new: a resource sampler for
+  TestDaemonChurnSoak, which checks descriptors itself, only logs threads
+  and does not look at memory.
+  - It is blackbox_run.sh's observer for the churn group
+    (`BLACKBOX_OBSERVER="python3 -I churn_soak_sampler.py"`), so it starts
+    with the test inside the group's namespace and ends when blackbox_run.sh
+    writes its stop file (or after `CHURN_SAMPLER_MAX_S`, 3600 s).
+  - Every second, for each daemon the test runs (its copy of
+    FORWARD_PERF_BINARY, `.../forward --config ...`): PID, VmRSS, RssAnon,
+    RssFile, VmHWM, Pss, Pss_Anon, LazyFree, THP_enabled, the descriptor
+    and thread counts and the CPU ticks.
+  - Every 0.25 s the new lines of the test's `-test.v` log, timed as they
+    appear: the hot-restart shutdowns, the leak phase's `baseline:` and
+    `after N cycles:` samples, the poller's results and the verdict.
+  - At the test's two leak-phase samples (the daemon settled): the
+    daemon's descriptors by kind (socket, pipe, anon_inode:[...], paths)
+    and its mappings by kind (anonymous, [heap], [stack], files: count,
+    Rss, Anonymous, LazyFree), with the raw fd list and smaps. The test
+    stops its daemon within a fraction of a second of its "after" sample,
+    so a snapshot is also taken every 2 s and the latest one (at most 6 s
+    old, from the settle) stands in when the daemon is gone.
+  - Its summary per run: the daemon PIDs, the test's own numbers, the
+    sampler's nearest samples at the start and end of the leak phase and
+    its settled values there (the medians of the 8 s before each of the
+    test's samples: the churn swings the memory widely in between, Go's
+    heap by 40 MB within a cycle), the minimum, maximum and least-squares
+    slope over the leak phase, the descriptor and mapping kinds that
+    changed, the shutdown times and the poller's failed and slow
+    requests. `churn_soak_sampler.py summary <results>` puts the runs
+    side by side.
+- **`ab_riir_box.sh <stage> churn [versions]`** (default `go rust go rust`):
+  for each version, blackbox_run.sh's churn group with the Go driver and
+  FORWARD_PERF_BINARY = that version's veer, `AB_CHURN_RESTART_CYCLES` and
+  `AB_CHURN_LEAK_CYCLES` (default 30 and 30), the sampler as observer;
+  the host state around each run, /tmp/fwenat-* leftovers checked; then
+  the summary. Same lock, checks and cleanup as the other modes (the run's
+  netns_wrap.sh takes no second lock). The stage also needs driver.test.gz
+  and churn-tree.tgz (go.mod and internal/app/ebpf with the two built
+  objects: the test checks that they exist and are newer than their
+  sources), and blackbox_run.sh, bridge_mac_pin.sh and
+  churn_soak_sampler.py next to the runner.
+- **`ab_riir.py soak VERSION TAG`**, new (one wrapper run), on a fresh copy
+  of the prepared install, VERSION started and converged as in a run:
+  - for `AB_SOAK_S` (3600) s:
+    - the long TCP streams through the 7080 forward and the egress NAT;
+    - API polling: about one request a second (`AB_SOAK_POLL_S`), each on
+      its own connection with no retry, round robin over
+      /api/kernel/runtime, /api/plugins, /api/rules, /api/egress-nats,
+      /api/interfaces, /api/stats/current-conns and the four plugins'
+      state; every answer recorded (time, status, latency);
+    - every 60 s (`AB_SOAK_CHURN_S`) a rule churn: create a forward
+      (wan:7100-7149), disable it, enable it, delete it, 2 s apart, with
+      the calls prepare and the reconcile measure use;
+    - every 300 s (`AB_SOAK_FLAP_S`, from 150 s) a WAN link flap as a run's,
+      then the convergence checks;
+    - every 900 s (`AB_SOAK_RESTART_S`) a hot restart to the same version
+      as 5b's hand-over does it (`hot-restart check`, `install -m 755`, the
+      marker, `systemctl restart`, /readyz, convergence), with the
+      streams' gaps across it, the processes kept or replaced per role,
+      and the adopted, cold, error and panic lines of its log segment;
+    - with the defaults no two events fall on the same second (churn at
+      20 + 60k s, flaps at 150 + 300k, hot restarts at 900k);
+    - every 10 s (`AB_SOAK_SAMPLE_S`), per process of the service: role,
+      PID, start time, CPU ticks, Rss, Pss, Pss_Anon, Anonymous, LazyFree
+      and THP_enabled (both added for the Rust 4b67ed5 soak), descriptors,
+      threads; and the daemon's PID.
+  - At the end: a run's convergence checks, a state snapshot, the daemon
+    log scanned (whole and per daemon PID), stop and cleanup.
+  - Results: soak-VERSION-TAG.json, and the requests, samples and churn
+    calls as .jsonl.gz.
+  - The analysis cuts the samples into one segment per daemon PID (between
+    hot restarts), from `AB_SOAK_WARMUP_S` (600) s after the start and
+    `AB_SOAK_SEGMENT_SETTLE_S` (60) s after each hand-over window (the new
+    worker doubles its descriptors and threads in its first seconds);
+    samples taken during a hot restart are left out. Per segment and
+    role: the first and last sample, end - start, the least-squares slope
+    per hour, the mean and the CPU. A request is inside a hand-over
+    window when it overlaps the time from `systemctl restart` to /readyz
+    200.
+- **`ab_riir.py soak-summary`**: the versions side by side (the analysis
+  is computed again from the saved samples), with verdicts for
+  `AB_SOAK_CANDIDATE` (default rust) against go: failed requests outside
+  and inside the hand-over windows; latencies;
+  the churn; the flaps; per hot restart the check verdict, times, log
+  lines, process fates and stream gaps; THP_enabled per role; and per
+  role and metric the segments' end - start and slope, judged by the §3
+  rule with the segments as rounds (Rust's median no more than the larger
+  of 5 % and Go's spread above Go's median).
+- **`ab_riir_box.sh <stage> soak [versions]`** (default `go rust`): prepare
+  once, one soak per version, then soak-summary. The runner now also
+  unpacks the version prepare uses (`AB_PREPARE_VERSION`, go) when it is
+  not among the versions run (a `soak rust` run failed at prepare without
+  it).
+
+**How to run**:
+
+1. Stage what §6 lists in /var/tmp/veer-ab-stage (the candidate as
+   veer-rust.tar.gz, size and sha256 checked on the box), plus
+   ab_apicompare.py and startup_driver.py (§9), blackbox_run.sh,
+   bridge_mac_pin.sh, churn_soak_sampler.py, driver.test.gz and
+   churn-tree.tgz:
+   - `GOOS=linux GOARCH=amd64 GOTOOLCHAIN=go1.26.11 sh
+     crates/veer-app/tests/gocompat/go_driver_build.sh <dir>/driver.test`,
+     then `gzip`;
+   - churn-tree.tgz: `git archive HEAD go.mod internal/app/ebpf`, plus
+     internal/app/ebpf/forward-tc-bpf.o and forward-xdp-bpf.o, touched
+     after the sources.
+2. As root, detached, one runner at a time (each holds the lock), e.g.
+   `cd /var/tmp/veer-ab-stage && AB_UI_WAIT=0 setsid nohup sh ab_riir_box.sh /var/tmp/veer-ab-stage apidump > runner-apidump.log 2>&1 < /dev/null &`
+   (about 5 min), then the same with `churn` (about 5.5 min per run;
+   `AB_CHURN_RESTART_CYCLES=5 AB_CHURN_LEAK_CYCLES=120` about 9 min) and
+   `soak` (about 62 min per version, plus prepare). A version list as the
+   third argument (`churn "go go"`, `soak rust`) runs only those.
+   scratchpad g5e2/run.sh (`upload`, `start MODE [versions]`, `poll`,
+   `fetch`, `clean`, `state`) does these steps from the Windows host.
+3. Fetch each `results-<date>.tgz`, then clean up as in §6. Locally:
+   - the recheck against part 1's runs:
+     `python3 ab_apicompare.py <new results> <the five §9 result dirs>`;
+   - soaks of separate runner runs side by side: copy their
+     `soak-<version>-<n>.json` and `-api/-samples/-calls.jsonl.gz` into
+     one `<dir>/results` (rename a version to compare it as another, e.g.
+     soak-rustmusl-1) and run `AB_DIR=<dir> AB_SOAK_CANDIDATE=<version>
+     python3 ab_riir.py soak-summary` (on Windows through a wrapper that
+     stubs ctypes.CDLL; scratchpad g5e2/selftest/run_summary.py);
+   - churn runs side by side: `python3 churn_soak_sampler.py summary
+     <dir with churn-<version>-<n>/>`.
+
+**1. Recheck of part 1's finding 1** (08:57-09:02 local time; `apidump`,
+`go rust go rust`, `AB_UI_WAIT=0`; box as in §6):
+- `veer version`: `veer f011c9fad323` (29,185,440 bytes); every dump
+  converged by itself (readyz 16.7-17.5 s), 2 known startup error lines
+  (§6) in each log, no panic, stop 1.0-1.5 s with nothing left.
+- The health servers' request heads, all 5 probe paths, all 4 runs:
+  - Go: `Host`, `User-Agent: Go-http-client/1.1`, `Accept-Encoding: gzip`,
+    `Connection: close`;
+  - Rust: `Host`, `User-Agent: Go-http-client/1.1`, `Connection: close`.
+  The names are title-case now, as Go writes them; the only difference is
+  Go's gzip line, and the payload is 116 against 93 bytes. ab_apicompare.py
+  classifies both as the §5.1 deviation.
+- `ab_apicompare.py <new> <the five §9 result dirs>` (go-1 against
+  rust-1; the other 11 runs of each version as controls, 10 of the Rust
+  ones with part 1's candidate):
+
+| | entries | equal | deviation | run-dependent | finding |
+|---|---|---|---|---|---|
+| API | 193 | 148 | 4 (pprof 2, health probes 2) | 41 | **0** |
+| CLI | 74 | 70 | 4 (`version`, `version --json`, `tls fingerprint -h`, `tls regenerate -h`) | 0 | **0** |
+
+- The runner's own comparison (the four new dumps only, no controls)
+  reported 4 findings and `failed=1`; with the controls all four are
+  run-dependent:
+  - lan_core's event bus 16 against 15 events (part 1's finding 3: a
+    neighbour's REACHABLE -> STALE timer, both versions);
+  - vpn_core `inspect` WireGuard bytes, rx 652/684 against 588 and tx
+    804/900 against 852. These come from a race at the end of each health
+    probe's TCP connection: who sends the first FIN, the health server
+    (which writes its log line between the response and the close) or the
+    plugin host's client. When the client closes first it sends one more
+    empty segment and receives one fewer: 64 bytes (one padded WireGuard
+    payload) move from rx to tx. In the 20 dumps with packet traces the
+    client closed first in 23 of 44 Rust probes and 6 of 44 Go probes
+    (Go's 588/868 values), part 1's Rust candidate included. Rust's
+    client closes sooner after a complete `Connection: close` body; that
+    is timing, not a different request or answer.
+- **The recheck passes**: finding 1 is resolved as the coordinator
+  described (header case fixed, gzip a §5.1 deviation), 0 findings.
+
+**2. TestDaemonChurnSoak, 30 restart and 30 leak cycles.** Go at
+09:06-09:22 (results-20261201-090606, Go's two runs of that runner) and
+Rust 4b67ed5 at 11:56-12:07 (results-20261201-115645), so Go, Go, Rust,
+Rust (the input change). A third Go run (11:42, results-20261201-114254,
+"go-3") has the descriptor and mapping snapshots the first two lack; it
+is shown, and the judgement is given with and without it.
+
+| Measure | go-1 | go-2 | go-3 | rust-1 | rust-2 |
+|---|---|---|---|---|---|
+| result, test time (s) | PASS 321.4 | PASS 318.7 | PASS 321.2 | PASS 303.9 | PASS 307.4 |
+| hot-restart shutdowns (ms, 6 each) | 41, 41, 41, 3518, 62, 41 | 327, 41, 42, 3408, 41, 41 | 41, 42, 41, 3457, 42, 41 | 41, 62, 63, 3201, 41, 41 | 61, 63, 41, 3577, 41, 62 |
+| leak phase (s) | 126 | 125 | 126 | 119 | 122 |
+| descriptors, the test's samples: start -> end | 177 -> 181 (+4) | 178 -> 183 (+5) | 171 -> 182 (+11) | 155 -> 157 (+2) | 154 -> 159 (+5) |
+| threads, the test's: start -> end (sampler's max) | 15 -> 36 (36) | 23 -> 31 (31) | 26 -> 31 (31) | 51 -> 55 (64) | 52 -> 55 (64) |
+| VmRSS = Pss, settled, start -> end (MB) | 52.8 -> 55.4 (+2.6) | 54.5 -> 56.6 (+2.1) | 52.8 -> 55.2 (+2.4) | 58.8 -> 109.5 (**+50.7**) | 59.5 -> 111.6 (**+52.1**) |
+| RssAnon, settled, start -> end (MB) | 20.5 -> 22.2 (+1.7) | 22.1 -> 23.6 (+1.5) | 20.5 -> 22.1 (+1.6) | 38.6 -> 89.2 (**+50.6**) | 39.3 -> 91.3 (**+52.1**) |
+| VmRSS min / max in the leak phase (MB) | 51.8 / 93.8 | 53.3 / 96.1 | 52.4 / 92.3 | 64.8 / 132.8 | 65.6 / 126.3 |
+| RssAnon slope over the leak phase (KB/min) | -1075 | -1104 | -1158 | +11403 | +12127 |
+| LazyFree | - | - | 0 | 0 | 0 |
+| daemon THP_enabled | - | - | - | 0 | 0 |
+| daemon CPU over the leak phase (% of a core) | 42.6 | 42.4 | 43.2 | 37.7 | 39.8 |
+| poller: requests, failed outside hot restarts | 9500, 0 | 9462, 0 | 9576, 0 | 8968, 0 | 8968, 0 |
+| poller: slowest (s); requests of 3 s or more | 2.72; 0 | 2.64; 0 | 2.93; 0 | 2.54; 0 | 2.54; 0 |
+
+"Settled" is the median of the sampler's values over the 8 s before each
+of the test's two samples (the test settles for the drift check interval
+plus 3 s first); in between, the churn swings the memory (Go's heap by 40
+MB within a cycle).
+
+- The test's own checks pass in all five runs: descriptor growth under
+  12, no failed poll, no degraded engine, no log fault, no cold restart.
+  The sampler saw one daemon at a time, 7 PIDs per run.
+- **Shutdown**: the fourth hot restart of every run takes 3.2-3.6 s, the
+  others 41-63 ms (one Go 327 ms). That restart follows cycle 19, which
+  also turned the managed network off and on half a second before. Go
+  and Rust alike, under the test's 5 s limit: a shared baseline.
+- **Descriptors**: Rust +2 and +5, Go +4, +5 and +11. The snapshots show
+  what moves: SQLite connections to forward.db (Go 16 -> 27, Rust 23 ->
+  25 and 22 -> 27) and sockets (the poller's connections; their count at
+  a sample depends on its timing), one bpf link replaced. No kind grows
+  in Rust that does not in Go.
+- **Threads**: Rust +3 and +4 (its blocking pool's threads come and go: up
+  to 64), Go +5 to +21 (the runtime keeps the threads it started).
+- **Memory** (mimalloc, purge_delay 0, page_full_retain 0, THP off for the
+  daemon): see finding 1. Each Rust daemon of phase A goes from 13-20 MB
+  of anonymous memory to 66-79 MB within its five cycles; the leak
+  phase's daemon from 39 to about 90 MB within its first 45 s, then more
+  slowly (RssAnon per 15 s, minimum / maximum, rust-1: 41/71, 72/90,
+  91/106, 97/113, 88/113, 90/106, 82/102, 86/93 MB; the 120-cycle run of
+  finding 1 shows it still rising after 8 minutes). Go's settled heap
+  stays at 21-24 MB (VmRSS 55 MB, peaks 92-96 MB with its GC). LazyFree
+  is 0: the memory is resident, not pages released lazily. The daemon's
+  anonymous mappings grow from 224 to 242-245, their Rss from 42 to 89-93
+  MB.
+
+| §3 judgement | Go (go-1, go-2; go-3) | Rust | allowed (n = 2; with go-3) | verdict |
+|---|---|---|---|---|
+| descriptor growth | 4, 5; 11 | 2, 5 | 1; 7 | pass |
+| thread growth | 21, 8; 5 | 4, 3 | 13; 16 | pass |
+| RssAnon growth, settled (MB) | 1.67, 1.51; 1.55 | 50.6, 52.1 | 0.16; 0.16 | **fail** (finding 1) |
+| VmRSS / Pss growth, settled (MB) | 2.61, 2.07; 2.43 | 50.7, 52.1 | 0.54; 0.54 | **fail** (finding 1) |
+| VmRSS at the end of the leak phase (MB) | 55.4, 56.6; 55.2 | 109.5, 111.6 | 2.8 | **fail** (finding 1) |
+| failed poll requests | 0, 0; 0 | 0, 0 | | pass |
+| slowest poll request (s) | 2.72, 2.64; 2.93 | 2.54, 2.54 | | pass |
+| slowest hot-restart shutdown (s) | 3.52, 3.41; 3.46 | 3.20, 3.58 | 0.17 | pass |
+
+**3. The one-hour soak.** Go at 09:29-10:30 (results-20261201-092836),
+Rust 4b67ed5 at 12:09-13:10 (results-20261201-120915), each after its
+runner's prepare (by Go, the same workload; the WireGuard keys differ).
+Both converged by themselves at the start (readyz 17.7 / 17.1 s,
+converged 29.0 / 28.4 s). The table is `soak-summary` over the two
+(segments: after the 600 s warm-up and 60 s after each hand-over; the
+segment values are listed in order, and the §3 rule takes the four
+segments as rounds).
+
+| Measure | Go | Rust 4b67ed5 | Verdict |
+|---|---|---|---|
+| soak; events late by more than 1 s | 3600 s; 0 | 3600 s; 0 | |
+| API requests; failed outside the hand-over windows | 3600; 0 | 3600; 0 | pass |
+| ... failed inside the hand-over windows (per hot restart) | 32 (11, 11, 10) | 30 (10, 10, 10) | shared baseline |
+| ... requests of 1 s or more | 0 | 0 | pass |
+| ... latency outside the windows p50 / p95 / max (ms) | 5.62 / 69.3 / 164.8 | 4.38 / 53.4 / 92.9 | pass |
+| ... /api/kernel/runtime p50 / p95 (ms) | 2.34 / 7.00 | 2.61 / 8.79 | **worse** (finding 3) |
+| ... /api/plugins, /api/rules, /api/egress-nats p50 (ms) | 6.79, 1.43, 1.72 | 5.04, 1.25, 1.56 | pass |
+| ... /api/interfaces, /api/stats/current-conns p50 (ms) | 3.79, 69.3 | 2.66, 53.4 | pass |
+| ... plugin state (4 plugins) p50 (ms) | 6.2-6.6 | 4.6-5.0 | pass |
+| rule churn: cycles; failed calls | 60; 0 | 60; 0 | pass |
+| ... create / disable / enable / delete p50 (ms) | 67.3 / 64.4 / 63.0 / 62.6 | 54.4 / 51.9 / 53.1 / 51.9 | pass |
+| WAN flaps: recovered (of 12); recovery (s) | 12; 18.4-18.5 | 12; 18.4 | pass |
+| ... stream gaps per flap, max forward / NAT (ms) | 1054 / 1708 | 1051 / 1705 | pass |
+| hot restarts: `hot-restart check` | hot, hot, hot | hot, hot, hot | pass |
+| ... restart returned / readyz / converged (s) | 0.57, 0.25, 0.14 / 11.7, 11.4, 10.6 / 14.1, 13.8, 13.0 | 0.51, 0.19, 0.54 / 10.6, 10.3, 10.6 / 13.0, 12.7, 13.0 | pass |
+| ... adopted / cold / error / panic lines (each) | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | pass |
+| ... worker, keeper, sing-box | replaced, kept, kept (each) | replaced, kept, kept (each) | pass |
+| ... the forward stream's gap across it (ms) | 3351, 3371, 3380 | 1693, 1686, 3351 | shared baseline (5b finding 2), not worse |
+| ... the NAT stream's gap (ms) | under 150 | under 150 | pass |
+| streams at the end: alive; longest gap (ms) | yes; 3380 / 1708 | yes; 3351 / 1705 | pass |
+| converged at the end (s) | 2.42 | 2.40 | pass |
+| THP_enabled (/proc status) | - | daemon 0 (4 PIDs); workers 1 (4), keeper 1, sing-box 1 | as expected |
+| daemon log: error lines; panics | 2; 0 | 2; 0 | pass (the §6 startup lines) |
+| stop (s); left in the cgroup | 1.18; none | 1.15; none | pass |
+| daemon Rss = Pss, end - start per segment (MB) | 1.97, 2.08, 0.64, 4.40 | 0.20, 0.34, 2.73, 0.02 | pass (allowed +3.77) |
+| ... slope per segment (MB/h) | 4.6, 11.9, 0.2, 4.9 | -0.2, 5.7, 22.8, 10.6 | pass (allowed +11.6) |
+| ... mean per segment (MB) | 61.8, 63.9, 63.8, 63.7 | 54.7, 52.6, 52.6, 53.5 | |
+| daemon Anonymous, end - start (MB); slope (MB/h) | 1.97, 1.65, 0.45, 3.96; 4.6, 9.6, -0.7, 3.5 | 0.20, 0.34, 2.73, 0.02; -0.2, 5.7, 22.8, 10.6 | pass; pass |
+| ... mean per segment (MB) | 26.0, 28.3, 28.0, 28.0 | 31.2, 29.2, 29.1, 30.0 | |
+| daemon descriptors, end - start; mean | 0, -1, -1, -1; 241-242 | 0, -1, -1, -1; 244-247 | pass |
+| daemon threads, end - start; mean | 0, 0, 1, 1; 12-14 | 0, 1, 1, 1; 40-43 | pass |
+| daemon CPU (% of a core, per segment) | 3.5-3.8 | 2.2-2.4 | |
+| workers: Rss end - start (MB); descriptors, threads | 0.06-0.48; 0, 0 | 0.06-0.50; 0, 0 | pass |
+| keeper: Rss, descriptors, threads | no growth | no growth | pass |
+| sing-box: Rss end - start (MB) | 0.16, -4.38, -2.50, -0.37 | -0.34, 0.29, -0.07, 0.34 | pass |
+
+- Every request that failed was refused while no daemon listened: a
+  hot restart's new daemon opens its API about 10 s after `systemctl
+  restart` (the last refusal 9.6-10.9 s after it, the first answer 10.6-
+  11.9 s, /readyz 10.3-11.7 s), in Go and Rust alike. Outside those
+  windows no request failed in either.
+- The forward stream's stall across a hot restart is 5b's finding 2 (TCP
+  retransmission steps: 1.7 or 3.4 s); Go stalled 3.4 s in all three,
+  Rust 1.7, 1.7 and 3.4 s.
+- The Rust soak's segments show no growth beyond Go's for any role or
+  measure; the daemon stays at 52-55 MB (Go 62-64 MB) under the soak's
+  light churn (one rule a minute, polling, flaps).
+- Latencies: 360 requests per path, each on a new connection, one run per
+  version (the §3 rule needs rounds; 5c measures API latency properly).
+  Rust is faster on every path but /api/kernel/runtime (finding 3).
+
+**Findings**:
+
+1. **Rust 4b67ed5 (mimalloc): the daemon's memory grows under the churn
+   soak's churn; Go's does not.** The test does not check memory, so it
+   passes; the §3 comparison fails.
+   - 30 leak cycles: anonymous memory, settled, 38.6 -> 89.2 and 39.3 ->
+     91.3 MB (+50.6, +52.1) against Go's +1.5 to +1.7 (VmRSS at the end
+     110-112 against 55-57 MB). Each phase-A daemon goes from 13-20 to
+     66-79 MB within its five cycles.
+   - 120 leak cycles (`AB_CHURN_RESTART_CYCLES=5 AB_CHURN_LEAK_CYCLES=120`,
+     one run each, 11:31 Go and 13:11 Rust; results-20261201-113153 and
+     -131113): Rust 35.3 -> 116.1 MB anonymous (VmRSS 55.5 -> 136.4,
+     peak 154), Go 21.3 -> 24.3 (VmRSS 53.6 -> 57.7, peaks 97 with its
+     GC). The minimum per 30 s keeps rising after the first jump: Rust
+     39, 84, 81, 80, 97, 96, 96, 109, 103, 105, 96, 104, 93, 110, 115 MB;
+     Go 20-24 throughout. So it is not only a high-water mark reached in
+     the first cycles.
+   - The memory is resident (LazyFree 0) and lives in the daemon's
+     existing anonymous mappings: 224-225 of them at the baseline and
+     240-245 at the end, their Rss 40-42 -> 89-117 MB. THP is off for the
+     daemon (THP_enabled 0), so it is not huge pages either.
+   - The one-hour soak, with lighter churn (one rule a minute, one
+     request a second, a flap every 5 min), shows no growth: its segments
+     pass against Go's. The churn soak adds what the soak lacks: guest
+     taps deleted and created, extra bridge ports, the managed network
+     toggled, kernel and user-space rules, and the panel poller's 19
+     paths from 2 tabs every second (about 9000 requests in 5 min), with
+     the blocking pool's threads coming and going (51-64).
+   - musl's malloc (f011c9f, context below) grew under the same churn too,
+     a quarter as fast in the churn test (+12 to +14 MB over 30 cycles)
+     but also in the soak (10-13 MB per 15-minute segment, where mimalloc
+     grows 0-3 MB).
+   - Not done (no Rust change here, box time): which part of the churn
+     drives it (the poller alone, or the link and rule churn alone),
+     mimalloc's own statistics (`MIMALLOC_SHOW_STATS=1` at exit, or
+     `mi_stats_print`), and a longer run to see whether it levels off.
+2. **Shared baselines** (Go the same, not findings):
+   - a hot restart's new daemon opens its API about 10 s after `systemctl
+     restart`: the soak's poller had 10-11 refused requests per hot
+     restart in both (Go 32, Rust 30 in all);
+   - the port forward's TCP stream stalls 1.7 or 3.4 s across a hot
+     restart (5b finding 2): Go 3.4 s three times, Rust 1.7, 1.7, 3.4 s;
+   - the churn soak's fourth hot restart (right after the managed network
+     was toggled) shuts down in 3.2-3.6 s, the others in about 41-63 ms.
+3. **Rust 4b67ed5: /api/kernel/runtime p50 under the soak 2.61 against
+   Go's 2.34 ms** (p95 8.79 against 7.00), one run each, 360 requests,
+   every other path faster than Go's. This is the path §8 found 0.03-0.07
+   ms slower in Rust (the blocking-pool hand-offs); here, with a new
+   connection per request under the soak's load, the gap is 0.27 ms
+   (musl's f011c9f had 1.92 ms in its soak). Not judged by §3 (n = 1); a
+   case for 5c's method on the final candidate.
+4. **The recheck passes** (finding 1 of part 1 resolved): only Go's
+   `Accept-Encoding: gzip` line differs in the health probes' request
+   heads. The WireGuard byte counters move with a TCP close race in both
+   versions (above).
+
+**Finding 1 investigated** (coordinator, 13:57-15:25, results in
+scratchpad heapdiag/out):
+
+- **Tools**:
+  - A diagnostic build feature, `heap-stats` (veer_sys::alloc::heap_stats,
+    never in a release): the global allocator counts live bytes and
+    allocations, in total and per power-of-two size, and with
+    `VEER_HEAP_STATS_DIR` set writes them every 5 s, with mimalloc's
+    commit.
+  - A second feature, `system-alloc`, builds the same binary on musl's
+    malloc.
+  - `ab_riir_box.sh churn` with `AB_HEAP_STATS=1` points the daemons at
+    the run's results.
+  - churn_soak_sampler.py now also records thread turnover: every thread
+    ID seen, and new threads by name.
+- **Runs**: TestDaemonChurnSoak with 5 restart cycles and 60 leak cycles,
+  on the 4b67ed5 tree built with `heap-stats`, one run each:
+
+| build | live Rust heap over the leak phase | daemon RssAnon, settled, leak phase |
+|---|---|---|
+| mimalloc (as 4b67ed5) | 3.6-4.2 MB, about 2,700 allocations, flat (16.8 MB during start-up) | 34.7 -> 93.7 MB (+59) |
+| mimalloc, `MIMALLOC_PAGE_RECLAIM_ON_FREE=1` | the same | 33.2 -> 84.7 MB (+51) |
+| mimalloc, `mi_collect(true)` every 5 s | the same | 34.4 -> 104.0 MB (+70) |
+| musl's malloc, THP off | the same (3.4-4.1 MB) | 7.5 -> 9.9 MB (+2.4) |
+
+- **So nothing in the daemon is kept**: its live heap is flat and the
+  same with either allocator. The growth is mimalloc's.
+  - The growth lies inside mimalloc's 1 GiB arena mapping, whose
+    resident part went from 34.6 to 113 MB, under a few thousand live
+    allocations.
+  - Neither reclaiming abandoned pages on free nor a forced collect gives
+    it back.
+- **Thread turnover drives it**:
+  - 612 thread IDs were seen in 250 s, with 57-66 threads alive at a time.
+  - By name:
+    - `veer-ra`, `veer-ra-rs` and `veer-dhcpv6`, 137 each: the managed
+      network's IPv6 services, one set per bridge port, which start and
+      stop with each guest port;
+    - `veer-worker-reaper` and `veer-worker-conn`, 61 each: two per
+      user-space worker;
+    - the tokio blocking pool, 40;
+    - `veer-dhcpv4`, 15.
+  - That is about 110 KB resident for every thread that exited.
+    mimalloc keeps per-thread heaps, and the pages of an exited thread's
+    heap are not handed back. musl has none.
+  - On a PVE host, guests that start and stop turn the same IPv6 service
+    threads over, only more slowly.
+- **musl's growth in the runs above (f011c9f) was transparent huge
+  pages**: f011c9f ran with THP on (the box: `always`). With THP off, the
+  same churn grows 2.4 MB in 60 cycles.
+- **musl with THP off on the 5a workload**: one A/B round
+  (AB_IDLE=300) and the API probe, 14:49-15:16, results-20261201-144923
+  and -151230, candidate heapdiag/veer-musl-nothp.tar.gz (4b67ed5 tree,
+  `--features system-alloc`):
+  - daemon idle Pss 34.9 MB against Go's 64.1; Anonymous 10.9 against
+    28.7;
+  - total idle Pss 98.9 against 129.3;
+  - every API and action latency at or below Go's, but **/api/kernel/runtime
+    p50 0.54 against 0.46 ms** (p95 1.62 against 1.27): §8's musl gap;
+  - n = 1, so it is not a §3 verdict.
+- **The test's descriptor check** failed twice at 60 cycles (+15 and +32)
+  and passed in the other runs. This is not a leak:
+  - the baseline is sampled at a low (138-145) and the end at a high;
+  - 120 cycles: 152 -> 159;
+  - Go's baselines vary as much (171-178).
+  - The gate runs 10 cycles.
+- **Status: blocked on the allocator decision again.** The choice made
+  for 4b67ed5 (mimalloc, THP off) rested on §8's data, which had neither
+  a musl run with THP off nor the churn. The options:
+  1. **musl's malloc with THP off for the daemon.** mimalloc is no longer
+     the default; the THP prctl and the worker's reset stay.
+     - Lowest memory, flat under churn.
+     - /api/kernel/runtime p50 0.05-0.08 ms above Go's. Either accept
+       that as a deviation, or fix the HTTP path: the two blocking-pool
+       hand-offs and the per-response block musl maps.
+  2. **Keep mimalloc and remove the thread turnover.**
+     - The IPv6 port services and the worker connection and reaper
+       threads move to reused threads; the blocking pool gets a long
+       keep-alive.
+     - Any per-event thread added later leaks again.
+
+**Verdict for part 2**:
+- Recheck: passes.
+- TestDaemonChurnSoak: passes for both (descriptors, threads, failed
+  requests, shutdowns), except the daemon's memory growth with mimalloc
+  (finding 1): **blocked on the allocator decision** (finding 1
+  investigated above).
+- One-hour soak: **passes** (no failed request outside the hand-over
+  windows; the refusals inside them as Go's; no growth beyond Go's for any
+  role). Its /api/kernel/runtime latency is finding 3 (one run, not
+  judged).
+
+**Context: the same runs with musl's malloc** (f011c9f, before the
+allocator decision; not judged, kept as evidence for the allocator
+question). The churn ran Go, Rust f011c9f, Go, Rust f011c9f at 09:06-09:27
+(results-20261201-090606: go-1 and go-2 above are its Go runs), and the
+one-hour soak Go, then Rust f011c9f at 09:28-11:30
+(results-20261201-092836: its Go soak is the one in the table below).
+
+| Measure | Go (the judged runs) | Rust f011c9f, musl |
+|---|---|---|
+| churn: result; descriptors; threads | PASS; +4, +5; +21, +8 | PASS 303.6 s, 305.3 s; +8, +6; +4, +3 |
+| churn: RssAnon settled over the leak phase (MB) | 20.5 -> 22.2, 22.1 -> 23.6 | 14.2 -> 28.1 (+13.9), 15.1 -> 27.3 (+12.2) |
+| churn: VmRSS settled at the end; maximum (MB) | 55.4, 56.6; 94-96 | 48.2, 47.5; 56-57 |
+| churn: shutdowns, poller | as above | the same pattern (3.18-3.27 s at the 4th restart), 0 failed |
+| soak: failed requests outside / inside the hand-over windows | 0 / 32 | 0 / 31 |
+| soak: daemon Anonymous, end - start per segment (MB) | 1.97, 1.65, 0.45, 3.96 | 2.41, 9.88, 10.43, 12.65 |
+| soak: daemon Anonymous, slope per segment (MB/h) | 4.6, 9.6, -0.7, 3.5 | 34.2, 36.6, 36.9, 54.4 |
+| soak: daemon Rss, mean per segment (MB) | 61.8-63.9 | 45.8-56.5 |
+| soak: everything else (latencies, churn, flaps, hot restarts, streams, workers, keeper, sing-box, descriptors, threads) | | as Go's, passes |
+
+With musl the daemon's anonymous memory also climbs under churn, about a
+quarter as fast as with mimalloc, from a lower floor: its RSS stays below
+Go's through the whole soak, but grows within each daemon (10-13 MB per 15
+min under the soak's light churn, so the §3 comparison of those segments
+fails, where mimalloc's passes; per 15 s minima in the churn: 14.5, 19.2,
+22.1, 23.5, 25.1, 26.1, 26.9, 27.7 MB, slowing down).
+
+**Box state**:
+- Around every wrapper run and at the end of each runner run, the host was
+  unchanged: links lo and ens18, one default route, three rules, no named
+  namespace; no /tmp/fwenat-* left by a churn run.
+- Afterwards: no veer-ab unit; no Veer, worker, keeper, sing-box, iperf3,
+  driver or test daemon process; no /tmp/veer-*, /dev/shm/bpffs-* or new
+  /var/tmp/veer-* entry; /dev/shm empty.
+- /var/tmp/veer-ab-stage keeps the inputs and the four harness files,
+  with veer-rust.tar.gz now the 4b67ed5 candidate; part 2's results, logs,
+  the driver and the churn tree were removed from it.
+- Box time 08:43-13:20 (with two short tooling smoke runs at the start and
+  the Rust reruns after the input change).
+
+The results are in scratchpad g5e2/out, not in the repository:
+results-20261201-085733 (recheck), -090606 (churn, Go and musl), -092836
+(soak, Go and musl), -113153 and -131113 (120-cycle churn, Go and Rust),
+-114254 (go-3), -115645 (churn, Rust), -120915 (soak, Rust); the combined
+soak summary: g5e2/tmp/final (`soak-summary` over soak-go-1, soak-rust-1
+and soak-rustmusl-1).

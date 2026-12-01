@@ -13,6 +13,15 @@
 #              apidump per version in [versions] (default "go rust go
 #              rust": tags go-1 rust-1 go-2 rust-2), and ab_apicompare.py
 #              over them (apicompare.md/.json in the results);
+#   soak       5e part 2: builds the shared install once, then one
+#              ab_riir.py soak per version in [versions] (default "go
+#              rust"; AB_SOAK_S, default 3600 s, each), and soak-summary;
+#   churn      5e part 2: TestDaemonChurnSoak through blackbox_run.sh's
+#              churn group (the Go driver, FORWARD_PERF_BINARY = each
+#              version's veer) per version in [versions] (default "go rust
+#              go rust"), AB_CHURN_RESTART_CYCLES and AB_CHURN_LEAK_CYCLES
+#              (default 30 and 30), with churn_soak_sampler.py as the
+#              group's observer; then the sampler's summary table;
 # each wrapped run in its own netns_wrap.sh namespaces; then it cleans up.
 #
 # usage: ab_riir_box.sh <stage dir> <rounds> [versions]
@@ -20,6 +29,8 @@
 #        ab_riir_box.sh <stage dir> rehearsal
 #        ab_riir_box.sh <stage dir> probe [versions]   (ab_riir.py probe-api)
 #        ab_riir_box.sh <stage dir> apidump [versions]
+#        ab_riir_box.sh <stage dir> soak [versions]
+#        ab_riir_box.sh <stage dir> churn [versions]
 #   <stage dir>  veer-go.tar.gz and veer-rust.tar.gz (release packages:
 #                veer-linux-amd64/veer-linux-amd64 inside), plugins.tgz
 #                (plugins/<id>/... of firewall, wan_core, lan_core,
@@ -31,14 +42,20 @@
 #                v0.4.2 GitHub release assets) and sha256sums-rust.txt
 #                (the candidate's, for veer-rust.tar.gz), bootstrap-v042.sh
 #                (git show v0.4.2:bootstrap.sh) and bootstrap.sh (the
-#                candidate's); veer-go.tar.gz is not used there
+#                candidate's); veer-go.tar.gz is not used there. churn
+#                needs driver.test.gz (go_driver_build.sh), churn-tree.tgz
+#                (go.mod and internal/app/ebpf with the built objects: the
+#                test checks them) and, next to this script,
+#                blackbox_run.sh, bridge_mac_pin.sh and
+#                churn_soak_sampler.py; it does not use the plugins
 #   <rounds>     rounds of each version
 #   [versions]   default "go rust" (the order within a round)
 #   [pairs]      default "go:go rust:rust go:rust rust:go"
 # environment: AB_IDLE, AB_SETTLE, AB_FLAPS, AB_EXITS, AB_API_N, AB_ACTION_N,
 #   AB_APPLY_N, AB_RECONCILE_N, AB_LOAD_RATE, AB_SELF_CONVERGE,
 #   AB_PREPARE_VERSION, AB_HO_SETTLE, AB_HO_AFTER, AB_HO_COUNT,
-#   AB_DUMP_SETTLE, AB_UI_WAIT, AB_UI_TAGS (see ab_riir.py); AB_NO_SINGBOX=1
+#   AB_DUMP_SETTLE, AB_UI_WAIT, AB_UI_TAGS, AB_SOAK_* (see ab_riir.py),
+#   AB_CHURN_RESTART_CYCLES, AB_CHURN_LEAK_CYCLES; AB_NO_SINGBOX=1
 #   leaves the sing-box exit (and with it the process keeper) out even when
 #   its archive is staged. apidump also needs ab_apicompare.py and
 #   startup_driver.py next to this script; with AB_UI_WAIT > 0 it offers the
@@ -67,6 +84,8 @@ case "$2" in
 handover) MODE=handover; ROUNDS=0; PAIRS=${3:-go:go rust:rust go:rust rust:go}; VERSIONS="go rust"; W=/var/tmp/veer-5b-$$ ;;
 probe) MODE=probe; ROUNDS=0; VERSIONS=${3:-go rust} ;;
 apidump) MODE=apidump; ROUNDS=0; VERSIONS=${3:-go rust go rust} ;;
+soak) MODE=soak; ROUNDS=0; VERSIONS=${3:-go rust} ;;
+churn) MODE=churn; ROUNDS=0; VERSIONS=${3:-go rust go rust} ;;
 rehearsal) MODE=rehearsal; ROUNDS=0; VERSIONS=""; W=/var/tmp/veer-5b-$$ ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -83,7 +102,7 @@ leftover_entries() {
 	ls -d /tmp/veer-* /var/tmp/veer-* /dev/shm/bpffs-* 2>/dev/null | grep -v -e "^$STAGE\$" -e '-stage$' | sort
 }
 leftover_processes() {
-	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 |^[s]ocat UNIX-LISTEN:/var/tmp/veer-' | grep -v "ab_riir_box" || true
+	pgrep -fa '[v]eer-plugin-worker|[v]eer-process-keeper|/[i]nstall/veer --config|/[o]pt/veer/veer|[s]ing-box/sing-box run|^[i]perf3 |^[s]ocat UNIX-LISTEN:/var/tmp/veer-|/[f]wenat-[^ ]*/forward --config|[d]river\.test -test\.' | grep -v "ab_riir_box" || true
 }
 
 HOST0=$(host_state)
@@ -92,6 +111,8 @@ case $MODE in
 rounds) echo "== $(date +%T) ab_riir_box: $ROUNDS round(s) of [$VERSIONS] in $W" ;;
 probe) echo "== $(date +%T) ab_riir_box: traced API probe of [$VERSIONS] in $W" ;;
 apidump) echo "== $(date +%T) ab_riir_box: API/CLI dumps of [$VERSIONS] in $W (WebUI wait ${AB_UI_WAIT:-0} s for ${AB_UI_TAGS:-go-1 rust-1})" ;;
+soak) echo "== $(date +%T) ab_riir_box: soaks of [$VERSIONS], ${AB_SOAK_S:-3600} s each, in $W" ;;
+churn) echo "== $(date +%T) ab_riir_box: TestDaemonChurnSoak ${AB_CHURN_RESTART_CYCLES:-30}/${AB_CHURN_LEAK_CYCLES:-30} cycles of [$VERSIONS] in $W" ;;
 handover) echo "== $(date +%T) ab_riir_box: hand-overs [$PAIRS] in $W" ;;
 rehearsal) echo "== $(date +%T) ab_riir_box: release upgrade rehearsal in $W" ;;
 esac
@@ -135,8 +156,11 @@ trap 'exit 130' INT TERM
 fail() { echo "ab_riir_box: $*"; exit 1; }
 mkdir -p "$W/bin" "$W/results"
 df -h / /var/tmp /dev/shm | sed 's/^/  /'
+NEEDED=
+case $MODE in rehearsal|churn) ;; *) NEEDED=${AB_PREPARE_VERSION:-go} ;; esac
 for v in go rust; do
-	case " $VERSIONS " in *" $v "*) ;; *) continue ;; esac
+	# The versions run, and the one prepare builds the install with.
+	case " $VERSIONS $NEEDED " in *" $v "*) ;; *) continue ;; esac
 	[ -f "$STAGE/veer-$v.tar.gz" ] || fail "missing $STAGE/veer-$v.tar.gz"
 	mkdir -p "$W/pkg-$v" "$W/bin/$v"
 	tar --no-same-owner -xzf "$STAGE/veer-$v.tar.gz" -C "$W/pkg-$v" || fail "unpack veer-$v.tar.gz"
@@ -145,14 +169,16 @@ for v in go rust; do
 	chmod 755 "$W/bin/$v/veer"
 	echo "$v: $("$W/bin/$v/veer" version | head -1) ($(stat -c %s "$W/bin/$v/veer") bytes)"
 done
-tar --no-same-owner -xzf "$STAGE/plugins.tgz" -C "$W" || fail "unpack plugins.tgz"
-chmod -R go-w "$W/plugins"
-for p in firewall wan_core lan_core vpn_core; do
-	[ -f "$W/plugins/$p/plugin.json" ] || fail "plugin bundle has no $p"
-	echo "plugin $p $(sed -n 's/^  "version": "\(.*\)",/\1/p' "$W/plugins/$p/plugin.json")"
-done
+if [ "$MODE" != churn ]; then
+	tar --no-same-owner -xzf "$STAGE/plugins.tgz" -C "$W" || fail "unpack plugins.tgz"
+	chmod -R go-w "$W/plugins"
+	for p in firewall wan_core lan_core vpn_core; do
+		[ -f "$W/plugins/$p/plugin.json" ] || fail "plugin bundle has no $p"
+		echo "plugin $p $(sed -n 's/^  "version": "\(.*\)",/\1/p' "$W/plugins/$p/plugin.json")"
+	done
+fi
 SINGBOX=
-if [ -f "$STAGE/sing-box.tar.gz" ] && [ "${AB_NO_SINGBOX:-}" != 1 ]; then
+if [ -f "$STAGE/sing-box.tar.gz" ] && [ "${AB_NO_SINGBOX:-}" != 1 ] && [ "$MODE" != churn ]; then
 	echo "$SINGBOX_TGZ_SHA256  $STAGE/sing-box.tar.gz" | sha256sum -c - >/dev/null || fail "sing-box.tar.gz: SHA-256 mismatch"
 	mkdir -p "$W/sing-box"
 	tar --no-same-owner -xzf "$STAGE/sing-box.tar.gz" -C "$W/sing-box" --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box \
@@ -202,6 +228,46 @@ wrapped() { # tag args...
 	fi
 	return $code
 }
+if [ "$MODE" = churn ]; then
+	# The Go driver runs TestDaemonChurnSoak against each version's veer in
+	# blackbox_run.sh's namespace wrapper (no second lock: this runner holds
+	# it), the sampler as the group's observer.
+	for f in blackbox_run.sh bridge_mac_pin.sh churn_soak_sampler.py; do
+		[ -f "$HERE/$f" ] || fail "churn needs $f next to this script"
+	done
+	gunzip -c "$STAGE/driver.test.gz" > "$W/driver.test" && chmod 755 "$W/driver.test" || fail "unpack driver.test.gz"
+	mkdir -p "$W/tree" && tar --no-same-owner -xzf "$STAGE/churn-tree.tgz" -C "$W/tree" || fail "unpack churn-tree.tgz"
+	echo "driver: sha256 $(sha256sum "$W/driver.test" | cut -c1-16) ($(stat -c %s "$W/driver.test") bytes)"
+	for v in $VERSIONS; do
+		eval "n=\$((\${count_$v:-0} + 1)); count_$v=\$n"
+		echo "== $(date +%T) churn $v-$n"
+		before=$(host_state)
+		tmp0=$(ls -d /tmp/fwenat-* 2>/dev/null | tr '\n' ' ')
+		# AB_HEAP_STATS=1: a veer built with --features heap-stats writes its
+		# live heap counts there (veer_sys::alloc::heap_stats).
+		if [ "${AB_HEAP_STATS:-}" = 1 ]; then
+			export VEER_HEAP_STATS_DIR="$W/results/churn-$v-$n/heap"
+			mkdir -p "$VEER_HEAP_STATS_DIR"
+		fi
+		VEER_TEST_LOCK= BLACKBOX_OBSERVER="python3 -I $HERE/churn_soak_sampler.py" \
+			BLACKBOX_CHURN_RESTART_CYCLES="${AB_CHURN_RESTART_CYCLES:-30}" BLACKBOX_CHURN_LEAK_CYCLES="${AB_CHURN_LEAK_CYCLES:-30}" \
+			sh "$HERE/blackbox_run.sh" "$W/tree" "$W/driver.test" "$W/bin/$v/veer" "$W/results/churn-$v-$n" churn \
+			|| { echo "churn $v-$n failed"; FAILED=1; }
+		unset VEER_HEAP_STATS_DIR
+		after=$(host_state)
+		if [ "$before" != "$after" ]; then
+			echo "HOST STATE CHANGED by churn $v-$n:"; echo "  before: $before"; echo "  after:  $after"; HOST_CHANGED=1
+		fi
+		tmp1=$(ls -d /tmp/fwenat-* 2>/dev/null | tr '\n' ' ')
+		[ "$tmp0" = "$tmp1" ] || { echo "churn $v-$n left in /tmp: $tmp1"; FAILED=1; }
+		grep -E '^(=== RUN|--- |ok|FAIL|PASS)|baseline:|after [0-9]+ cycles:|poller:|shut down for a hot restart' \
+			"$W/results/churn-$v-$n/churn.log" | sed 's/^/  /'
+		sleep 10
+	done
+	echo "== $(date +%T) churn summary"
+	python3 -I "$HERE/churn_soak_sampler.py" summary "$W/results" || FAILED=1
+	exit $FAILED
+fi
 if [ "$MODE" = rehearsal ]; then
 	echo "== $(date +%T) rehearsal"
 	wrapped ab-rel rehearsal || { echo "rehearsal failed"; FAILED=1; }
@@ -226,6 +292,17 @@ if [ "$MODE" = apidump ]; then
 	done
 	echo "== $(date +%T) compare"
 	python3 -I "$W/ab_apicompare.py" "$W/results" || FAILED=1
+	exit $FAILED
+fi
+if [ "$MODE" = soak ]; then
+	for v in $VERSIONS; do
+		eval "n=\$((\${count_$v:-0} + 1)); count_$v=\$n"
+		echo "== $(date +%T) soak $v-$n"
+		wrapped "ab-soak-$v-$n" soak "$v" "$n" || { echo "soak $v-$n failed"; FAILED=1; }
+		sleep 10
+	done
+	echo "== $(date +%T) soak summary"
+	python3 -I "$W/ab_riir.py" soak-summary || FAILED=1
 	exit $FAILED
 fi
 if [ "$MODE" = handover ]; then

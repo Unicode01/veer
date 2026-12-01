@@ -19,6 +19,10 @@ veer-sys = { path = "../veer-sys" }
 
 [features]
 veer_kfuncs = ["veer-app/veer_kfuncs"]
+# Diagnostic builds only (veer_sys::alloc): count live heap bytes; use the
+# system allocator instead of mimalloc.
+heap-stats = ["veer-sys/heap-stats"]
+system-alloc = ["veer-sys/system-alloc"]
 
 [dev-dependencies]
 # tests/release_checks.rs reads the bundled plugin manifests (release.sh's

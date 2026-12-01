@@ -16,6 +16,14 @@ veer-model = { path = "../veer-model" }
 # builds on the same crate.
 socket2 = { version = "0.6", features = ["all"] }
 
+[features]
+# Diagnostic builds only (alloc.rs): the allocator counts live bytes per
+# size and writes them to $VEER_HEAP_STATS_DIR.
+heap-stats = []
+# Diagnostic builds only: the system allocator (musl's in the release
+# build) instead of mimalloc.
+system-alloc = []
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
