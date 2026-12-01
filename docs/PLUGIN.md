@@ -18,7 +18,7 @@ veer plugin test --source ./my_plugin --format text
 veer plugin pack --source ./my_plugin
 ```
 
-`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在仓库根目录运行时可省略 `--sdk-crate`。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
+`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在仓库根目录运行时可省略 `--sdk-crate`。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang==0.15.2 cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
 
 UI 插件与数据面插件：
 

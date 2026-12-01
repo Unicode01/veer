@@ -262,7 +262,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-unknown-linux-musl
-          python3 -m pip install --user ziglang cargo-zigbuild
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build guest binaries
         # veer: release.sh's build without LTO (the same code, built faster,
@@ -309,7 +309,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-unknown-linux-musl
-          python3 -m pip install --user ziglang cargo-zigbuild
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build eBPF objects, plugin objects and the test binary
         # The test binary embeds the core objects; the guests get the

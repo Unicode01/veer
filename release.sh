@@ -180,8 +180,27 @@ case "$(uname -m)" in
     aarch64|arm64) HOST_ARCH=arm64 ;;
     *) HOST_ARCH= ;;
 esac
+# The zig cargo-zigbuild runs, in its order: CARGO_ZIGBUILD_ZIG_COMMAND,
+# the ziglang Python package, zig on PATH.
+zigbuild_zig_version() {
+    if [[ -n "${CARGO_ZIGBUILD_ZIG_COMMAND:-}" ]]; then
+        # shellcheck disable=SC2086 # cargo-zigbuild splits the arguments too
+        "${CARGO_ZIGBUILD_ZIG_COMMAND}" ${CARGO_ZIGBUILD_ZIG_COMMAND_ARGS:-} version 2>/dev/null && return
+    fi
+    "${CARGO_ZIGBUILD_PYTHON_PATH:-python3}" -m ziglang version 2>/dev/null && return
+    "${CARGO_ZIGBUILD_ZIG_PATH:-zig}" version 2>/dev/null
+}
 if [[ "$HAVE_ZIGBUILD" == "1" ]]; then
     ok "cargo-zigbuild: $(command -v cargo-zigbuild)"
+    # The static veer gets its C library, malloc included, from zig. From
+    # zig 0.16 that malloc is Zig's SmpAllocator instead of musl's, and the
+    # daemon's memory grows under churn with it (docs/riir/phase5.md §11):
+    # veer is built with zig 0.15, as bootstrap.sh pins.
+    ZIG_VERSION="$(zigbuild_zig_version || true)"
+    case "${ZIG_VERSION}" in
+        0.15.*) ok "zig: ${ZIG_VERSION}" ;;
+        *) fail "zig ${ZIG_VERSION:-未找到}: veer 需要 zig 0.15.x (pip install ziglang==0.15.2)；zig 0.16 起它的 libc 不再用 musl 的 malloc (docs/riir/phase5.md §11)" ;;
+    esac
     RUST_SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
     for ARCH in "${TARGETS[@]}"; do
         target="$(daemon_rust_target "$ARCH")"
@@ -192,10 +211,10 @@ if [[ "$HAVE_ZIGBUILD" == "1" ]]; then
 else
     for ARCH in "${TARGETS[@]}"; do
         if [[ "$ARCH" != "$HOST_ARCH" ]]; then
-            fail "未找到 cargo-zigbuild，无法交叉编译 linux/${ARCH} (pip install ziglang cargo-zigbuild)"
+            fail "未找到 cargo-zigbuild，无法交叉编译 linux/${ARCH} (pip install ziglang==0.15.2 cargo-zigbuild)"
         fi
     done
-    info "未找到 cargo-zigbuild: veer 按本机工具链编译，链接本机 libc，不是静态二进制 (pip install ziglang cargo-zigbuild)"
+    info "未找到 cargo-zigbuild: veer 按本机工具链编译，链接本机 libc，不是静态二进制 (pip install ziglang==0.15.2 cargo-zigbuild)"
 fi
 
 info "下载依赖..."
@@ -297,7 +316,7 @@ else
         fi
     done
     if [[ "${BUILD_PLUGIN_BUNDLE}" == "1" ]]; then
-        fail "未找到 cargo-zigbuild，无法为 ${TARGETS[*]} 编译 glibc/musl 原生插件 (pip install ziglang cargo-zigbuild)；只构建核心可设 VEER_BUILD_PLUGIN_BUNDLE=0"
+        fail "未找到 cargo-zigbuild，无法为 ${TARGETS[*]} 编译 glibc/musl 原生插件 (pip install ziglang==0.15.2 cargo-zigbuild)；只构建核心可设 VEER_BUILD_PLUGIN_BUNDLE=0"
     fi
 fi
 rm -rf "${PROJECT_DIR}"/internal/app/pluginworker/*/

@@ -1,13 +1,18 @@
 //! The daemon's memory allocator settings on Linux.
 //!
-//! The release daemon is static musl and keeps musl's malloc
-//! ([`Allocator`] is the system allocator). [`configure`] runs first thing
-//! in `main` and turns transparent huge pages off for the process
-//! (`PR_SET_THP_DISABLE`): with the kernel's THP mode `always` (Debian's
-//! default), musl's heap expansions were backed by 2 MiB pages and the
-//! daemon's resident set grew under churn by 12-14 MB per 30 cycles of
-//! TestDaemonChurnSoak; with THP off it stays flat
-//! (docs/riir/phase5.md §10).
+//! The release daemon is static musl and keeps musl's malloc, mallocng
+//! ([`Allocator`] is the system allocator). cargo-zigbuild links zig's C
+//! library, and from zig 0.16 that library's malloc is Zig's SmpAllocator
+//! instead of musl's: release builds use zig 0.15 (release.sh checks).
+//! With SmpAllocator the daemon's resident set grew under churn by 12-15
+//! MB per 30 cycles of TestDaemonChurnSoak and by about 10 MB per 15
+//! minutes of the A/B soak; with mallocng it stays flat
+//! (docs/riir/phase5.md §11).
+//!
+//! [`configure`] runs first thing in `main` and turns transparent huge
+//! pages off for the process (`PR_SET_THP_DISABLE`), so that the kernel's
+//! THP mode `always` (Debian's default) does not back the daemon's heap
+//! with 2 MiB pages.
 //!
 //! mimalloc was tried and dropped (§8, §10): it keeps about 110 KB of
 //! every exited thread's heap, and the daemon turns threads over (the

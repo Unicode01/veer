@@ -29,7 +29,7 @@ if [ "${#TRIPLES[@]}" -eq 0 ]; then
 fi
 
 # cargo-zigbuild finds zig on PATH, in $ZIG or as the ziglang Python
-# package (pip install ziglang cargo-zigbuild).
+# package (pip install ziglang==0.15.2 cargo-zigbuild).
 have_zigbuild=0
 if command -v cargo-zigbuild >/dev/null 2>&1; then
     have_zigbuild=1

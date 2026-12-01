@@ -478,7 +478,7 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 构建要求：
 
 - Rust（stable）与 cargo；veer、插件 worker 和 bundled 原生插件都由 Rust 编译，不再需要 Go
-- 交叉构建与发布：rustup 目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（veer）与 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（插件 worker 与插件），以及 `cargo-zigbuild` 和 zig（`pip install ziglang cargo-zigbuild`）
+- 交叉构建与发布：rustup 目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（veer）与 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（插件 worker 与插件），以及 `cargo-zigbuild` 和 zig（`pip install ziglang==0.15.2 cargo-zigbuild`）
 - `clang`
 - Debian/Ubuntu 通常需要 `linux-libc-dev`
 - RHEL-compatible/Fedora 通常需要 `kernel-headers`
