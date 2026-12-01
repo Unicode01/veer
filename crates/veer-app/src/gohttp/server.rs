@@ -682,37 +682,66 @@ async fn handle(
     let method = r.method.clone();
     let proto11 = r.proto_at_least(1, 1);
     let remote = r.remote_addr.clone();
-    let job = tokio::task::spawn_blocking(move || {
+    // HTTP/1 feeds a request body from the connection task, which is the
+    // task this handler would block in place (HTTP/2 streams are tasks of
+    // their own): such a request goes to the blocking pool.
+    let in_place = (info.h2 || !r.body.streams_from_connection())
+        && tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
+    let run = move || {
         let mut w = ResponseWriter::for_request(&r);
         handler.serve_http(&mut w, &mut r);
         let finished = w.finish(&method, proto11);
         drop(r);
         finished
-    });
-    let joined = match write_deadline {
-        Some(d) => match tokio::time::timeout_at(d, job).await {
-            Ok(j) => j,
-            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
-        },
-        None => job.await,
     };
-    let f = match joined {
-        Ok(f) => f,
-        Err(err) => {
-            let msg = if err.is_panic() {
-                let payload = err.into_panic();
-                if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else if let Some(s) = payload.downcast_ref::<&str>() {
-                    s.to_string()
-                } else {
-                    "panic".into()
+    let panicked = |payload: Box<dyn std::any::Any + Send>| {
+        let msg = if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            s.to_string()
+        } else {
+            "panic".into()
+        };
+        veer_gocompat::log::printf!("http: panic serving {remote}: {msg}");
+        io::Error::other(msg)
+    };
+    let f = if in_place {
+        // The handler blocks (store, netlink, locks), so it must not hold
+        // a worker's core; block_in_place hands the core on and runs the
+        // handler on this thread, as Go runs it on the connection's
+        // goroutine. spawn_blocking cost two thread hand-offs per request,
+        // a wake-up each way, which made /api/kernel/runtime slower than
+        // Go's (docs/riir/phase5.md §8, §11). Handlers do not watch the
+        // request context, so a client that goes away meanwhile changes
+        // nothing; the write timeout is checked once the handler returns
+        // (Go's handler runs on past it too, its writes then fail).
+        match tokio::task::block_in_place(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))) {
+            Ok(f) => {
+                if write_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
                 }
-            } else {
-                "handler cancelled".into()
-            };
-            veer_gocompat::log::printf!("http: panic serving {remote}: {msg}");
-            return Err(io::Error::other(msg));
+                f
+            }
+            Err(payload) => return Err(panicked(payload)),
+        }
+    } else {
+        // A body still on the HTTP/1 connection, or a current-thread
+        // runtime (tests), which cannot block in place.
+        let job = tokio::task::spawn_blocking(run);
+        let joined = match write_deadline {
+            Some(d) => match tokio::time::timeout_at(d, job).await {
+                Ok(j) => j,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
+            },
+            None => job.await,
+        };
+        match joined {
+            Ok(f) => f,
+            Err(err) if err.is_panic() => return Err(panicked(err.into_panic())),
+            Err(_) => {
+                veer_gocompat::log::printf!("http: panic serving {remote}: handler cancelled");
+                return Err(io::Error::other("handler cancelled"));
+            }
         }
     };
     let exact = match f.framing {

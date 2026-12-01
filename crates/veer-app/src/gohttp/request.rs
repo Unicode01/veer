@@ -130,6 +130,14 @@ impl Body {
         Body::new(BodySource::Memory { data, pos: 0 }, Arc::default())
     }
 
+    /// Whether reading this body may wait for data that HTTP/1's
+    /// connection task still has to read off the socket (a streamed body
+    /// not at its end). Such a handler must not run on that task's own
+    /// thread (server.rs `handle`).
+    pub(crate) fn streams_from_connection(&self) -> bool {
+        matches!(&self.src, BodySource::Stream(s) if s.incoming.as_ref().is_some_and(|i| !hyper::body::Body::is_end_stream(i)))
+    }
+
     /// Go `http.MaxBytesReader(w, r.Body, n)`: reads past `n` bytes fail
     /// with "http: request body too large" and the connection closes after
     /// the response.

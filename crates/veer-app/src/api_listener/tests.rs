@@ -301,3 +301,49 @@ fn server_timeouts_follow_go() {
     assert!(crate::gohttp::testclient::read_response(&mut BufReader::new(late), false).is_err(), "a late reply was sent");
     server.close();
 }
+
+/// A handler of a request without a body runs on the connection's own
+/// thread (block_in_place); one whose body is still arriving goes to the
+/// blocking pool, since HTTP/1's connection task feeds that body. Slow
+/// handlers on more connections than worker threads all run at once, and
+/// a body sent in two parts reaches the handler whole.
+#[test]
+fn handlers_neither_starve_the_runtime_nor_wait_on_their_own_body() {
+    use std::io::{BufReader, Write};
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| {
+        if r.url.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let body = r.body.read_all().unwrap_or_default();
+        w.write_str(&format!("{} {}", r.url.path, String::from_utf8_lossy(&body)));
+    });
+    let params = ServerParams { read_timeout: Some(Duration::from_secs(5)), ..Default::default() };
+    let server = serve_api_listener(listener, handler, None, None, params).unwrap();
+
+    // Six slow GETs against two worker threads: together, not one by one.
+    let begin = Instant::now();
+    let slow: Vec<_> = (0..6)
+        .map(|_| {
+            std::thread::spawn(move || raw_exchange(addr, &get_req("/slow", addr, ""), false).unwrap())
+        })
+        .collect();
+    for t in slow {
+        let reply = t.join().unwrap();
+        assert_eq!((reply.status, reply.body_string().as_str()), (200, "/slow "));
+    }
+    assert!(begin.elapsed() < Duration::from_millis(1500), "six 400 ms handlers took {:?}", begin.elapsed());
+
+    // A POST whose body comes 300 ms after its head.
+    let conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (&conn).write_all(b"POST /post HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    (&conn).write_all(b"world").unwrap();
+    let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
+    assert_eq!((resp.status, resp.body_string().as_str()), (200, "/post helloworld"), "{resp:?}");
+    server.close();
+}
