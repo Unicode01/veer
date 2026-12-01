@@ -14,6 +14,23 @@
  	body := c.mustAPI(http.MethodGet, "/debug/pprof/goroutine?debug=1", nil)
  	line, _, _ := bufio.NewReader(bytes.NewReader(body)).ReadLine()
  	total := strings.TrimPrefix(string(line), "goroutine profile: total ")
+--- a/internal/app/dataplane_perf_linux_test.go
++++ b/internal/app/dataplane_perf_linux_test.go
+@@ -1897,6 +1897,14 @@
+ 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+ 			return dir
+ 		}
++		// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++		// the Rust tree the driver runs in has no go.mod; its root holds the
++		// workspace's Cargo.toml next to internal/app/ebpf.
++		if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
++			if info, err := os.Stat(filepath.Join(dir, "internal", "app", "ebpf")); err == nil && info.IsDir() {
++				return dir
++			}
++		}
+ 		next := filepath.Dir(dir)
+ 		if next == dir {
+ 			t.Fatal("repo root not found")
 --- a/internal/app/plugin_firewall_perf_linux_test.go
 +++ b/internal/app/plugin_firewall_perf_linux_test.go
 @@ -279,7 +279,11 @@

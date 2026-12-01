@@ -20,7 +20,7 @@
 #       binary built with -tags veer_kfuncs.
 #
 # The Go binary: GOOS=linux CGO_ENABLED=0 GOTOOLCHAIN=go1.26.11 go test -c
-# in a scratch riir-go-baseline checkout holding
+# in a scratch Go baseline tree (go_source.sh) holding
 # zz_riir_api_fixture_test.go (api_server_fixture_test.go.txt). Pass
 # absolute paths.
 set -eu

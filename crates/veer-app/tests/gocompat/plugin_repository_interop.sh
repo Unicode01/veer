@@ -7,8 +7,8 @@
 #
 # usage: plugin_repository_interop.sh <go test binary> <rust lib test binary> <work dir>
 #
-#   <go test binary>  built with `go test -c` in a scratch riir-go-baseline
-#                     checkout holding zz_riir_plugin_repository_fixture_test.go
+#   <go test binary>  built with `go test -c` in a scratch Go baseline tree
+#                     (go_source.sh) holding zz_riir_plugin_repository_fixture_test.go
 #                     (plugin_repository_fixture_test.go.txt)
 #   <rust lib test binary> the veer-app lib test executable (cargo test --no-run)
 #   <work dir>        a new, empty directory

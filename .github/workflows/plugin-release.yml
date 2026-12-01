@@ -23,8 +23,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -69,8 +74,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - name: Install the Rust toolchain
         # The gates build the veer-app test binary, the daemon, the native
         # plugins and the plugin worker for this runner with cargo; Go only
@@ -81,7 +98,7 @@ jobs:
       - name: Install core dataplane dependencies
         run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool python3 patch
       - name: Run privileged core dataplane matrix
-        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" sh scripts/verify-plugin-release.sh core-dataplane
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" sh scripts/verify-plugin-release.sh core-dataplane
 
   privileged:
     runs-on: ubuntu-latest
@@ -91,8 +108,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - name: Install the Rust toolchain
         # The gates build the veer-app test binary, the daemon, the native
         # plugins and the plugin worker for this runner with cargo; Go only
@@ -117,6 +146,7 @@ jobs:
             "PATH=$PATH" \
             "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "VEER_GO_SRC=$VEER_GO_SRC" \
             GOPATH=/tmp/veer-privileged-gopath \
             GOMODCACHE=/tmp/veer-privileged-gomodcache \
             GOCACHE=/tmp/veer-privileged-gocache \
@@ -130,8 +160,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - name: Install the Rust toolchain
         # The gates build the veer-app test binary, the daemon, the native
         # plugins and the plugin worker for this runner with cargo; Go only
@@ -147,6 +189,7 @@ jobs:
             "PATH=$PATH" \
             "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "VEER_GO_SRC=$VEER_GO_SRC" \
             GOPATH=/tmp/veer-flow-churn-gopath \
             GOMODCACHE=/tmp/veer-flow-churn-gomodcache \
             GOCACHE=/tmp/veer-flow-churn-gocache \
@@ -185,8 +228,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - name: Install the Rust toolchain
         # The gates build the veer-app test binary, the daemon, the native
         # plugins and the plugin worker for this runner with cargo; Go only
@@ -203,11 +258,11 @@ jobs:
           sh scripts/build-all-ebpf.sh
           cargo test --locked -p veer-app -p veer-sys
       - name: Verify opt-in WireGuard WAN and core NAT
-        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh wireguard
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh wireguard
       - name: Verify real deployment unit and namespace persistence
         run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" bash scripts/verify-service-platform.sh
       - name: Verify native core dataplane
-        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh core-dataplane
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh core-dataplane
 
   vpn-cores:
     runs-on: ubuntu-latest
@@ -216,8 +271,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -233,7 +300,7 @@ jobs:
       - name: Build packet adapters
         run: sh scripts/build-all-ebpf.sh
       - name: Verify real Mihomo and sing-box WANs and managed process lifecycle
-        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" sh scripts/verify-vpn-cores.sh
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" sh scripts/verify-vpn-cores.sh
 
   platform-vm:
     runs-on: ubuntu-latest
@@ -249,8 +316,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - name: Install VM and eBPF build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage clang llvm linux-libc-dev python3 patch
       - name: Install the Rust toolchain and the musl toolchain
@@ -358,8 +430,20 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - name: Install the Rust toolchain
         # The daemon, the loader and the tests are Rust; Go only builds the
         # black-box driver (TestVPNWireGuardLinuxIntegration and the VPN
@@ -374,7 +458,7 @@ jobs:
       # kernel crash, scripts/verify-kfuncs-guest.sh runs a packet check in a
       # QEMU guest on the runner's own kernel and keeps its console.
       - name: Build the module, eBPF objects, native plugins and the Rust and driver binaries
-        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh build
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh build
       - name: PPPoE packets through the plugin loader, plain BPF, module not loaded
         run: sudo env "PATH=$PATH" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh packets-bpf
       - name: Load the module

@@ -2,11 +2,12 @@
 # Builds the inputs of the phase 4b black-box runs (blackbox_run.sh) on the
 # development host (Linux, or Windows Git Bash with cargo-zigbuild):
 #   <out>/app.test     the Go test driver: GOOS=linux CGO_ENABLED=0
-#                      GOTOOLCHAIN=go1.26.11 go test -c ./internal/app of a
-#                      `git archive riir-go-baseline` copy, with
-#                      blackbox_driver.patch applied (the churn soak's
+#                      GOTOOLCHAIN=go1.26.11 go test -c ./internal/app of the
+#                      Go baseline (go_source.sh: d136a63, or VEER_GO_SRC),
+#                      with blackbox_driver.patch applied (the churn soak's
 #                      goroutine sample, the firewall perf harness's stale
-#                      control.js check; BLACKBOX_DRIVER_UNPATCHED=1 skips it)
+#                      control.js check, the repo root of a Rust tree;
+#                      BLACKBOX_DRIVER_UNPATCHED=1 skips it)
 #   <out>/veer-go      the Go baseline daemon from the same copy (-tags
 #                      veer_kfuncs, like release.sh with VEER_KFUNCS_SUPPORT=1)
 #   <out>/veer-rust    cargo zigbuild --release --target
@@ -34,9 +35,8 @@ ART=${BLACKBOX_ARTIFACTS:-$REPO}
 GOCOPY=$OUT/go
 mkdir -p "$OUT"
 rm -rf "$GOCOPY"
-mkdir -p "$GOCOPY"
-(cd "$REPO" && git archive riir-go-baseline) | tar -x -C "$GOCOPY"
-cp "$REPO"/internal/app/ebpf/*.o "$GOCOPY/internal/app/ebpf/"
+# The Go baseline with this checkout's eBPF objects.
+sh "$REPO/crates/veer-app/tests/gocompat/go_source.sh" "$GOCOPY"
 for t in x86_64-linux-gnu x86_64-linux-musl; do
 	mkdir -p "$GOCOPY/internal/app/pluginworker/$t"
 	cp "$ART/internal/app/pluginworker/$t/veer-plugin-worker" "$GOCOPY/internal/app/pluginworker/$t/"

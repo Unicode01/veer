@@ -133,8 +133,7 @@ if [ "$manager" = systemd ]; then pid=$(systemctl show veer --property=MainPID -
 kill -KILL "$pid"
 sleep 4
 ready
-# The service checks run the Rust ports from the veer-app test binary
-# (VEER_PLATFORM_TEST_FORMAT defaults to rust).
+# The service checks run the Rust ports from the veer-app test binary.
 if [ "$manager" = systemd ]; then
     [ "$(getenforce)" = Enforcing ]
     systemctl stop veer

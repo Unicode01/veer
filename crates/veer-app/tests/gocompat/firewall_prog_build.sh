@@ -3,7 +3,7 @@
 # (firewall_prog_run.sh) on the development host (Linux, or Windows Git
 # Bash with cargo-zigbuild):
 #   <out>/app.test, <out>/veer-app-plain, <out>/veer-app-kfuncs
-#                       the Go test binary of riir-go-baseline and the Rust
+#                       the Go test binary of the Go baseline and the Rust
 #                       veer-app library test binaries, built by 4e's
 #                       core_dataplane_build.sh (its CORE_DATAPLANE_*
 #                       variables apply; its tree.tgz is left as
@@ -43,7 +43,9 @@ fi
 stage=$OUT/fw-stage
 rm -rf "$stage"
 mkdir -p "$stage/tree/internal/app" "$stage/tree/plugins/firewall"
-cp "$REPO/go.mod" "$stage/tree/"
+# The Go tests find the tree by a go.mod (findRepoRoot only looks for the
+# file); this checkout has none since the Go sources left it.
+echo 'module github.com/Unicode01/veer' >"$stage/tree/go.mod"
 cp -r "$REPO/plugins/include" "$stage/tree/plugins/"
 cp "$REPO/plugins/firewall/build.sh" "$REPO/plugins/firewall/firewall.bpf.c" "$REPO/plugins/firewall/plugin.json" "$stage/tree/plugins/firewall/"
 (cd "$stage" && tar -czf "$OUT/fw-tree.tgz" tree)

@@ -35,31 +35,17 @@ cleanup() {
     rm -rf -- "$INSTALL_DIR"
 }
 trap cleanup EXIT
-# The service runs a prebuilt test binary: VEER_PLATFORM_TEST_FORMAT says
-# which, as in verify-service-platform.sh: rust (the default: the veer-app
-# library test binary, the Rust ports of the two tests through libtest
-# filters) or go (go test -c ./internal/app of the Go sources, the
-# riir-go-baseline A/B). The Rust binary must embed the plugin worker.
-format=${VEER_PLATFORM_TEST_FORMAT:-rust}
-case "$format" in
-go)
-    lifecycle_args='-test.v -test.run=^TestPluginHostMountNamespaceServiceLifecycle$ -test.count=1 -test.timeout=2m'
-    worker_args='-test.v -test.run=^TestPluginNativeWorkerServiceLaunch$ -test.count=1 -test.timeout=2m'
-    ;;
-rust)
-    lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
-    worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
-    ;;
-*) echo "VEER_PLATFORM_TEST_FORMAT must be go or rust" >&2; exit 1 ;;
-esac
+# The service runs a prebuilt test binary, as in verify-service-platform.sh:
+# the veer-app library test binary, the Rust ports of the two tests through
+# libtest filters. It must embed the plugin worker.
+lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
+worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
 install -m 755 "${VEER_PLATFORM_TEST_BINARY:?requires a prebuilt test binary}" "${INSTALL_DIR}/veer"
-if [[ "$format" == rust ]]; then
-    # An --exact filter that matches nothing passes with "0 passed".
-    for args in "$lifecycle_args" "$worker_args"; do
-        # shellcheck disable=SC2086
-        [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
-    done
-fi
+# An --exact filter that matches nothing passes with "0 passed".
+for args in "$lifecycle_args" "$worker_args"; do
+    # shellcheck disable=SC2086
+    [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
+done
 python3 "$ROOT_DIR/scripts/verify-platform-behavior.py" --library deploy > "${INSTALL_DIR}/service-functions.sh"
 # shellcheck source=/dev/null
 source "${INSTALL_DIR}/service-functions.sh"
@@ -102,19 +88,11 @@ EOF
     [[ -f "$result" ]] || { cat "$test_log"; return 1; }
     cat "$test_log"
     [[ $(< "$result") == 0 ]]
-    if [[ "$format" == go ]]; then
-        if grep -F -- '--- SKIP:' "$test_log"; then
-            echo 'OpenRC deployment service test was skipped' >&2
-            return 1
-        fi
-        grep -F -- '--- PASS:' "$test_log"
-    else
-        if grep -E '^skip(ped)?([: ]|$)' "$test_log"; then
-            echo 'OpenRC deployment service test was skipped' >&2
-            return 1
-        fi
-        grep -F -- 'test result: ok. 1 passed' "$test_log"
+    if grep -E '^skip(ped)?([: ]|$)' "$test_log"; then
+        echo 'OpenRC deployment service test was skipped' >&2
+        return 1
     fi
+    grep -F -- 'test result: ok. 1 passed' "$test_log"
     if [[ "$phase" == create ]]; then
         local group
         for group in "/sys/fs/cgroup/${SERVICE_NAME}" "/sys/fs/cgroup/openrc.${SERVICE_NAME}"; do

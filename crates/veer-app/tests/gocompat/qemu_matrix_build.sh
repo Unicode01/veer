@@ -16,7 +16,8 @@
 #                       stripped): kernel-load-matrix and platform-vm
 #   veer-app-kfuncs.gz  the same with --features veer_kfuncs: optional-kernel-module
 #   loader.gz           veer-ebpf's veer-kfuncs-test-loader (release)
-#   driver.test.gz      the Go black-box driver (go_driver_build.sh, linux/amd64)
+#   driver.test.gz      the Go black-box driver (go_driver_build.sh, linux/amd64,
+#                       built from the Go baseline: go_source.sh)
 #   tree.tgz            this checkout's files the jobs read (working tree, so
 #                       uncommitted changes count), the core eBPF objects, and
 #                       the x86_64 gnu and musl plugin libraries and workers
@@ -27,7 +28,7 @@
 # QEMU_KIT_ARTIFACTS=<release.sh clone> takes the plugin libraries and the
 # workers of the tree from there instead of this checkout.
 # Needs cargo with cargo-zigbuild and the x86_64-unknown-linux-musl target,
-# go (GOTOOLCHAIN, default go1.26.11), patch, python3, tar and gzip; on
+# go (GOTOOLCHAIN, default go1.26.11), git, patch, python3, tar and gzip; on
 # Windows source scripts/riir/env.sh first.
 set -eu
 OUT=$1
@@ -90,7 +91,8 @@ stage=$OUT/stage
 rm -rf "$stage"
 mkdir -p "$stage/tree"
 # Tracked and new files as they are in the working tree (deleted ones left out).
-git ls-files --cached --others --exclude-standard -- go.mod go.sum main.go bootstrap.sh deploy.sh config.example.json \
+# Cargo.toml: the driver finds the tree's root by it (blackbox_driver.patch).
+git ls-files --cached --others --exclude-standard -- Cargo.toml bootstrap.sh deploy.sh config.example.json \
 	package.json scripts plugins sdk internal/app kernel crates/veer-app/tests/gocompat |
 	while IFS= read -r file; do [ -f "$file" ] && printf '%s\n' "$file"; done |
 	tar -T - -cf - | tar -xf - -C "$stage/tree"

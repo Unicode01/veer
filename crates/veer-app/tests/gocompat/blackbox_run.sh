@@ -8,11 +8,13 @@
 # usage (Linux, root, absolute paths):
 #   blackbox_run.sh <tree> <go test binary> <veer> <out dir> <group>...
 #
-# <tree>: a riir-go-baseline source tree (go.mod, internal/app with the
-#   built eBPF objects newer than their sources, plugins/ with the bundled
-#   plugins' eBPF objects and native libraries); see blackbox_build.sh.
+# <tree>: the tree the tests read: its root (a go.mod, or for the patched
+#   driver a Cargo.toml), internal/app with the built eBPF objects newer
+#   than their sources, plugins/ with the bundled plugins' eBPF objects and
+#   native libraries; blackbox_build.sh packs the Go baseline's, a Rust
+#   checkout serves as well.
 # <go test binary>: GOOS=linux CGO_ENABLED=0 go test -c ./internal/app of
-#   that tree.
+#   the Go baseline (blackbox_build.sh, go_driver_build.sh).
 # groups (the FORWARD_RUN_* gates are the ones verify-plugin-release.sh sets):
 #   core      the 16 core TC/XDP/IPv6/NAT/session guard/loopback tests of
 #             the core-dataplane gate that start a daemon

@@ -3,9 +3,9 @@
 # (plugin_integration_run.sh) on the development host (Linux, or Windows
 # Git Bash with cargo-zigbuild):
 #   <out>/app.test        the Go originals: GOOS=linux CGO_ENABLED=0
-#                         GOTOOLCHAIN=go1.26.11 go test -c ./internal/app of a
-#                         `git archive riir-go-baseline` copy (its plugin
-#                         workers from the artifacts)
+#                         GOTOOLCHAIN=go1.26.11 go test -c ./internal/app of
+#                         the Go baseline (go_source.sh: d136a63, or
+#                         VEER_GO_SRC; its plugin workers from the artifacts)
 #   <out>/veer-app-plain  the Rust veer-app library test binary, x86_64 musl,
 #   <out>/veer-app-kfuncs debug info stripped; the second with
 #                         --features veer_kfuncs
@@ -32,9 +32,7 @@ mkdir -p "$OUT"
 if [ "${PLUGIN_ITEST_SKIP_GO:-}" != 1 ]; then
 	GOCOPY=$OUT/go
 	rm -rf "$GOCOPY"
-	mkdir -p "$GOCOPY"
-	(cd "$REPO" && git archive riir-go-baseline) | tar -x -C "$GOCOPY"
-	cp "$REPO"/internal/app/ebpf/*.o "$GOCOPY/internal/app/ebpf/"
+	sh "$REPO/crates/veer-app/tests/gocompat/go_source.sh" "$GOCOPY"
 	for t in x86_64-linux-gnu x86_64-linux-musl; do
 		mkdir -p "$GOCOPY/internal/app/pluginworker/$t"
 		cp "$ART/internal/app/pluginworker/$t/veer-plugin-worker" "$GOCOPY/internal/app/pluginworker/$t/"
@@ -63,7 +61,9 @@ fi
 stage=$OUT/stage
 rm -rf "$stage"
 mkdir -p "$stage/tree/internal/app" "$stage/tree/plugins"
-cp "$REPO/go.mod" "$stage/tree/"
+# The Go tests find the tree by a go.mod (findRepoRoot only looks for the
+# file); this checkout has none since the Go sources left it.
+echo 'module github.com/Unicode01/veer' >"$stage/tree/go.mod"
 for id in wan_core lan_core vtolocal; do
 	cp -r "$REPO/plugins/$id" "$stage/tree/plugins/"
 	rm -rf "$stage/tree/plugins/$id/lib"

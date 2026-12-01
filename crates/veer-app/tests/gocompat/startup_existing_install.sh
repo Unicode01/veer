@@ -23,7 +23,7 @@
 # usage (Linux, root, absolute paths):
 #   startup_existing_install.sh <go veer> <rust veer> <work dir> <veer-plugin-worker> <libnative_echo.so>
 # The Go binary: GOOS=linux CGO_ENABLED=0 GOTOOLCHAIN=go1.26.11 go build
-# in a `git archive riir-go-baseline` copy (with internal/app/ebpf/*.o);
+# in a Go baseline tree (go_source.sh, with internal/app/ebpf/*.o);
 # the Rust one: cargo zigbuild --target x86_64-unknown-linux-musl -p veer.
 # The plugin worker and the echo library: cargo zigbuild --target
 # x86_64-unknown-linux-gnu.2.17 -p veer-plugin-worker -p

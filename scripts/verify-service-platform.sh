@@ -33,29 +33,15 @@ if ! mountpoint -q /sys/fs/bpf; then
     mounted_bpffs=1
 fi
 mkdir -p "$BPF_STATE_DIR"
-# The service runs a test binary: VEER_PLATFORM_TEST_FORMAT says which,
-# rust (the default: the veer-app library test binary, the Rust ports of
-# the two tests through libtest filters) or go (go test -c ./internal/app
-# of the Go sources, the riir-go-baseline A/B). VEER_PLATFORM_TEST_BINARY
-# is a prebuilt one; else it is built here (cargo test --no-run --lib -p
-# veer-app, or go test -c). The Rust binary must embed the plugin worker
-# (scripts/build-all-ebpf.sh or build-native-plugins.sh before cargo).
-format=${VEER_PLATFORM_TEST_FORMAT:-rust}
-case "$format" in
-go)
-    lifecycle_args='-test.v -test.run=^TestPluginHostMountNamespaceServiceLifecycle$ -test.count=1 -test.timeout=2m'
-    worker_args='-test.v -test.run=^TestPluginNativeWorkerServiceLaunch$ -test.count=1 -test.timeout=2m'
-    ;;
-rust)
-    lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
-    worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
-    ;;
-*) echo "VEER_PLATFORM_TEST_FORMAT must be go or rust" >&2; exit 1 ;;
-esac
+# The service runs the veer-app library test binary: the Rust ports of the
+# two tests through libtest filters. VEER_PLATFORM_TEST_BINARY is a
+# prebuilt one; else it is built here (cargo test --no-run --lib -p
+# veer-app). It must embed the plugin worker (scripts/build-all-ebpf.sh or
+# build-native-plugins.sh before cargo).
+lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
+worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
 if [[ -n "${VEER_PLATFORM_TEST_BINARY:-}" ]]; then
     install -m 755 "$VEER_PLATFORM_TEST_BINARY" "${INSTALL_DIR}/veer"
-elif [[ "$format" == go ]]; then
-    (cd "$ROOT_DIR" && CGO_ENABLED=0 go test -c -o "${INSTALL_DIR}/veer" ./internal/app)
 else
     # shellcheck source=/dev/null
     . "$ROOT_DIR/scripts/rust-env.sh"
@@ -67,13 +53,11 @@ print(found[-1] if found else "")')
     [[ -n "$rust_test_binary" ]] || { echo 'cargo did not report the veer-app test binary' >&2; exit 1; }
     install -m 755 "$rust_test_binary" "${INSTALL_DIR}/veer"
 fi
-if [[ "$format" == rust ]]; then
-    # An --exact filter that matches nothing passes with "0 passed".
-    for args in "$lifecycle_args" "$worker_args"; do
-        # shellcheck disable=SC2086
-        [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
-    done
-fi
+# An --exact filter that matches nothing passes with "0 passed".
+for args in "$lifecycle_args" "$worker_args"; do
+    # shellcheck disable=SC2086
+    [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
+done
 python3 "$ROOT_DIR/scripts/verify-platform-behavior.py" --library deploy > "${INSTALL_DIR}/service-functions.sh"
 # shellcheck source=/dev/null
 source "${INSTALL_DIR}/service-functions.sh"
@@ -118,12 +102,8 @@ systemd-analyze verify "$SERVICE_FILE"
 systemctl daemon-reload
 systemctl start "$SERVICE_NAME"
 journalctl -u "$SERVICE_NAME" --no-pager -o cat > "${INSTALL_DIR}/service.log"
-if [[ "$format" == go ]]; then
-    skipped='--- SKIP:' passed='--- PASS: TestPluginNativeWorkerServiceLaunch'
-else
-    # The Rust tests print skip: or skipped: lines.
-    skipped='skip:|skipped:' passed='test result: ok. 1 passed'
-fi
+# The Rust tests print skip: or skipped: lines.
+skipped='skip:|skipped:' passed='test result: ok. 1 passed'
 if grep -E -- "$skipped" "${INSTALL_DIR}/service.log"; then
     echo 'deployment service plugin worker test was skipped' >&2
     exit 1

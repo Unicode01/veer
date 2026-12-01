@@ -51,8 +51,10 @@
 #                (git show v0.4.2:bootstrap.sh) and bootstrap.sh (the
 #                candidate's); veer-go.tar.gz is not used there. churn
 #                needs driver.test.gz (go_driver_build.sh), churn-tree.tgz
-#                (go.mod and internal/app/ebpf with the built objects: the
-#                test checks them) and, next to this script,
+#                (a go.mod, or Cargo.toml for the patched driver, and
+#                internal/app/ebpf with the sources and built objects: the
+#                test finds the tree by them and checks the objects) and,
+#                next to this script,
 #                blackbox_run.sh, bridge_mac_pin.sh and
 #                churn_soak_sampler.py; it does not use the plugins.
 #                forward needs the same driver and tree, and

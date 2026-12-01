@@ -3,9 +3,10 @@
 # against the Rust build. The product tests are the Rust ports of the Go
 # tests (the veer-app library test binary, by exact libtest name); the
 # tests that drive a daemon from outside keep their Go originals as a
-# black-box driver (this tree's Go sources with
-# crates/veer-app/tests/gocompat/blackbox_driver.patch) and start the Rust
-# veer (FORWARD_PERF_BINARY, the PPPoE black box's VEER_BINARY).
+# black-box driver (the Go baseline's sources, d136a63, with
+# crates/veer-app/tests/gocompat/blackbox_driver.patch; this tree has no Go)
+# and start the Rust veer (FORWARD_PERF_BINARY, the PPPoE black box's
+# VEER_BINARY).
 #
 # usage: verify-plugin-release.sh
 #   [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]
@@ -20,8 +21,10 @@
 # libtest's summary counting every named test as passed (Rust).
 #
 # Inputs. The gate builds what it needs with cargo (and go for the
-# driver); a host without them (the test box: no cargo, an old Go) passes
-# prebuilt Linux builds of this tree instead:
+# driver, from the Go baseline go_source.sh materializes: git archive of
+# d136a63, fetched when missing, or VEER_GO_SRC); a host without them (the
+# test box: no cargo, an old Go) passes prebuilt Linux builds of this tree
+# instead:
 #   VEER_GATE_APP_TEST         veer-app library test binary
 #                              (cargo test --no-run --lib -p veer-app)
 #   VEER_GATE_NETSERVICE_TEST  veer-netservice library test binary
@@ -32,8 +35,8 @@
 #                              codegen units, the same code built faster)
 #   VEER_GATE_GO_DRIVER        the black-box driver (crates/veer-app/tests/
 #                              gocompat/go_driver_build.sh: go test -c
-#                              ./internal/app with the patch, applied through
-#                              go's -overlay so the checkout is not touched)
+#                              ./internal/app of the Go baseline with the
+#                              patch, applied through go's -overlay)
 #   VEER_GATE_NATIVE_ECHO      the echo example plugin's library (cargo build
 #                              --release -p veer-plugin-example-echo)
 #   VEER_GATE_PLUGIN_WORKER    the plugin worker of this host (default:
@@ -203,6 +206,7 @@ need_go_driver() {
 	prepare_ebpf
 	require_command go
 	require_command patch
+	[ -n "${VEER_GO_SRC:-}" ] || require_command git
 	new_temp_dir
 	log "build the Go black-box driver (the Go tests that start a daemon)"
 	GO_DRIVER="$TMP_DIR/veer-go-driver.test"
@@ -376,15 +380,11 @@ assert_minimum() {
 }
 
 run_portable() {
-	for command_name in go node npm npx python3 sh tar cmp cargo patch; do
+	for command_name in go git node npm npx python3 sh tar cmp cargo patch; do
 		require_command "$command_name"
 	done
 	cargo audit --version >/dev/null 2>&1 || fail "required command is unavailable: cargo audit (cargo install --locked cargo-audit)"
 	new_temp_dir
-
-	# Go builds only the black-box driver now; keep its module honest.
-	log "Go module integrity"
-	(cd "$ROOT_DIR" && go mod verify)
 
 	# Plugins are native: on Linux build-all-ebpf.sh also builds the worker
 	# veer embeds and the bundled plugins' libraries (plugins/<id>/lib/),

@@ -11,8 +11,9 @@
 # genl reserved field, Rust zeros (2 of 70 requests, 2026-11-25, 6.12).
 #
 # Setup in /dev/shm/riir-nl: nlparity-go (copy nlparity.go.txt to main.go
-# and go.mod.txt to go.mod with the repo's go.sum, then GOOS=linux
-# CGO_ENABLED=0 go build -o nlparity-go) and veer_sys_test (the veer-sys
+# and go.mod.txt to go.mod with the Go baseline's go.sum, `git show
+# d136a63:go.sum` (see crates/veer-app/tests/gocompat/go_source.sh), then
+# GOOS=linux CGO_ENABLED=0 go build -o nlparity-go) and veer_sys_test (the veer-sys
 # unit test binary for x86_64-unknown-linux-gnu). Hold the test box flock.
 set -e
 cd /dev/shm/riir-nl

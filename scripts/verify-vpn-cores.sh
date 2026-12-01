@@ -2,16 +2,17 @@
 # Real Mihomo and sing-box WANs and the managed process lifecycle, against
 # the Rust build (docs/riir/phase4.md §10): the in-process tests are the
 # Rust ports in the veer-app library test binary; the tests that drive a
-# daemon are the Go originals as a black-box driver (this tree's Go
-# sources with crates/veer-app/tests/gocompat/blackbox_driver.patch)
-# starting the Rust veer (FORWARD_PERF_BINARY).
+# daemon are the Go originals as a black-box driver (the Go baseline's
+# sources with crates/veer-app/tests/gocompat/blackbox_driver.patch; this
+# tree has no Go) starting the Rust veer (FORWARD_PERF_BINARY).
 #
 # Inputs (built here with cargo, go and node when not given; a test host
 # without them passes prebuilt Linux builds of this tree, the bundled
 # plugins already built in the tree):
 #   VEER_VPN_APP_TEST     veer-app library test binary
 #                         (cargo test --no-run --lib -p veer-app)
-#   VEER_VPN_TEST_BINARY  the Go driver (gocompat/go_driver_build.sh)
+#   VEER_VPN_TEST_BINARY  the Go driver (gocompat/go_driver_build.sh, from
+#                         the Go baseline: git or VEER_GO_SRC)
 #   FORWARD_PERF_BINARY   the Rust veer (cargo build --release -p veer)
 #   VEER_TEST_MIHOMO, VEER_TEST_SING_BOX  the cores (else downloaded from
 #                         their GitHub releases, SHA-256 checked)

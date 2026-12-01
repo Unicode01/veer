@@ -5,8 +5,8 @@
 #
 # usage: plugin_package_interop.sh <go test binary> <rust lib test binary> <archives json> <work dir>
 #
-#   <go test binary>    built with `go test -c` in a scratch riir-go-baseline
-#                       checkout holding zz_riir_plugin_package_fixture_test.go
+#   <go test binary>    built with `go test -c` in a scratch Go baseline tree
+#                       (go_source.sh) holding zz_riir_plugin_package_fixture_test.go
 #                       and zz_riir_plugin_package_interop_test.go (the .go.txt files)
 #   <rust lib test binary> the veer-app lib test executable (cargo test --no-run)
 #   <archives json>     crates/veer-app/tests/fixtures/plugin_package/stage-archives.json

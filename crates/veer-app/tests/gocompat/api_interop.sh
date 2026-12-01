@@ -14,8 +14,8 @@
 #
 # usage: api_interop.sh <go test binary> <rust lib test binary> <work dir>
 #
-#   <go test binary>  built with `go test -c` in a scratch riir-go-baseline
-#                     checkout holding zz_riir_api_fixture_test.go
+#   <go test binary>  built with `go test -c` in a scratch Go baseline tree
+#                     (go_source.sh) holding zz_riir_api_fixture_test.go
 #                     (api_server_fixture_test.go.txt), GOTOOLCHAIN=go1.26.11
 #   <rust lib test binary> the veer-app lib test executable (cargo test --no-run)
 #   <work dir>        a new, empty directory

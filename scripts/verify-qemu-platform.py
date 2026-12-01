@@ -82,9 +82,10 @@ def image_for(profile, directory, cache=None):
 def payload_for(directory, binary, test_binary, driver):
     payload = directory / "payload.tar.gz"
     with tarfile.open(payload, "w:gz") as archive:
-        # go.mod and internal/app/ebpf: the driver finds the tree by go.mod
-        # and checks the objects there against their sources.
-        for entry in ("bootstrap.sh", "deploy.sh", "config.example.json", "go.mod",
+        # Cargo.toml and internal/app/ebpf: the driver finds the tree by
+        # them (blackbox_driver.patch) and checks the objects there against
+        # their sources.
+        for entry in ("bootstrap.sh", "deploy.sh", "config.example.json", "Cargo.toml",
                       "internal/app/ebpf", "plugins", "sdk", "scripts"):
             archive.add(ROOT / entry, arcname=entry)
         archive.add(binary, arcname="veer-linux-amd64")

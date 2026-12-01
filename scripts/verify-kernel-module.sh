@@ -26,7 +26,8 @@
 # The test runs go through the root test wrapper
 # (crates/veer-app/tests/gocompat/netns_wrap.sh); a skip fails the step.
 #
-# Inputs. The build phase builds them with cargo and go. A host without them
+# Inputs. The build phase builds them with cargo and go (the driver from the
+# Go baseline's sources: git, or VEER_GO_SRC). A host without them
 # passes prebuilt Linux builds of this tree, copied into the work directory:
 #   VEER_KMOD_VEER        the daemon with the veer_kfuncs feature
 #   VEER_KMOD_LOADER      veer-kfuncs-test-loader (cargo build --release -p

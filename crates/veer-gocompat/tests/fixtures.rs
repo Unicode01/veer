@@ -1,5 +1,8 @@
 //! Byte-for-byte comparison with Go 1.26.11 output, from the fixtures that
-//! tests/fixtures/gen writes (see its main.go for how to regenerate them).
+//! tests/fixtures/gen writes. The generator (a Go program) left the tree
+//! with the Go sources in phase 6; its main.go, in the history before that
+//! (`git log --diff-filter=D -- crates/veer-gocompat/tests/fixtures/gen`),
+//! says how to regenerate them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
