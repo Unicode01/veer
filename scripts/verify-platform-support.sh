@@ -76,6 +76,7 @@ do
 done
 
 require_text "$ROOT_DIR/deploy.sh" 'Delegate=yes'
+require_text "$ROOT_DIR/deploy.sh" 'veer-runtime-prepare --release-cgroup'
 require_text "$ROOT_DIR/deploy.sh" 'ReadWritePaths=-/etc/network'
 require_text "$ROOT_DIR/deploy.sh" 'ReadWritePaths=/sys/fs/cgroup'
 require_text "$ROOT_DIR/deploy.sh" 'ReadWritePaths=/run/netns'

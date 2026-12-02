@@ -245,13 +245,24 @@ created from main right before dev -> main.
    - rust -> rust without sing-box, twice: restarts, limits applied, proxy
      and streams kept (the two failing checks are "keeper kept" and
      "managed kept", which do not apply).
-   Not covered: a daemon that dies without its shutdown (crash, kill -9)
-   leaves the controllers enabled, and with a left-over userspace worker the
-   unit cannot restart (reproduced with a transient unit: 219/CGROUP on
-   every try); an upgrade from a daemon without this fix under the same
-   three conditions hits the same. ExecStopPost= in the unit could give the
-   controllers back (it ran in the unit's .control leaf on systemd 252, but
-   once lost a race); open.
+   A daemon that dies without its shutdown (crash, kill -9) leaves the
+   controllers enabled, and so does one without this fix: with a left-over
+   userspace worker the unit then cannot restart (219/CGROUP on every try).
+   deploy.sh's unit now has `ExecStopPost=-+.../veer-runtime-prepare
+   --release-cgroup`, which turns them off; systemd runs it in the unit's
+   `.control` leaf (systemd 252), and elsewhere it does nothing. Test box,
+   local build, no sing-box unless noted:
+   - kill -9 without it: 219/CGROUP, as before. With it the unit starts
+     again, with and without sing-box, and go -> go alike.
+   - go -> fixed hot restart with limits, a userspace worker and no managed
+     process: restarts, limits applied, streams kept (failing checks:
+     "keeper kept" and "managed kept", which do not apply).
+   Open, and the same on Go (go -> go gives the same log lines): after a
+   kill -9 the dead daemon's shared proxy lives on. It keeps port 80 and
+   asks the new daemon to register every 2 s, which rejects it
+   ("unexpected peer pid"); the new daemon's own proxy cannot listen, and
+   /readyz stays 503 (180 s). Kernel rules are back. Ending the old proxy
+   by hand should clear it (not run).
 
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes

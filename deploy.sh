@@ -438,6 +438,20 @@ write_service_definition() {
     cat > "${INSTALL_DIR}/veer-runtime-prepare" <<EOF
 #!/bin/sh
 set -eu
+# ExecStopPost: a daemon that died, or an older one, leaves the controllers of
+# the unit's cgroup enabled. Processes that stay in it (KillMode=process) would
+# then keep systemd from placing the next main process (219/CGROUP).
+if [ "\${1:-}" = --release-cgroup ]; then
+    group="\$(sed -n 's/^0:://p' /proc/self/cgroup)"
+    case "\$group" in */.control) ;; *) exit 0 ;; esac
+    group="/sys/fs/cgroup\${group%/.control}"
+    for control in "\$group"/veer-plugins-*/cgroup.subtree_control "\$group/cgroup.subtree_control"; do
+        [ -f "\$control" ] || continue
+        disable="\$(sed 's/[^ ][^ ]*/-&/g' "\$control")" || continue
+        [ -z "\$disable" ] || printf '%s' "\$disable" > "\$control" || true
+    done
+    exit 0
+fi
 # /run and bpffs are ephemeral and must exist before systemd builds its mount namespace.
 if [ -L /run/netns ] || { [ -e /run/netns ] && [ ! -d /run/netns ]; }; then
     echo '/run/netns must be a directory, not a symbolic link' >&2
@@ -488,6 +502,7 @@ Environment=FORWARD_BPF_STATE_DIR=${BPF_STATE_DIR}
 Environment=FORWARD_RUNTIME_STATE_DIR=${RUNTIME_STATE_DIR}
 ExecStartPre=+${INSTALL_DIR}/veer-runtime-prepare
 ExecStart=${INSTALL_DIR}/veer --config ${INSTALL_DIR}/config.json
+ExecStopPost=-+${INSTALL_DIR}/veer-runtime-prepare --release-cgroup
 Restart=always
 RestartSec=3
 KillMode=process
