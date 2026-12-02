@@ -81,8 +81,35 @@ archive branch. Every step below needs the user's OK at the time.
    release gates run 46737779048 (17 of 17 jobs; each fetched d136a63 by
    hash and built the driver from it) and Release run 46737786809. The
    gate perf group ran on the test box after all and passes (phase5.md
-   §12). Left: the bootstrap from source, which needs more than the test
-   box (a PVE test VM).
+   §12).
+
+   Bootstrap from source (2026-12-02, a throwaway PVE VM: Debian 13
+   template, 4 cores, 8 GB, generic kernel 6.12.118 with headers; deleted
+   afterwards), `bootstrap.sh` with VEER_REF=riir from a bundle of riir,
+   VEER_DOWNLOAD_REGION=cn, VEER_INSTALL_RUST=1:
+   - The default run failed after 650 s with "No space left on device":
+     /tmp is a 3.9 GB tmpfs and the build peaked at 6.3 GB (Rust
+     toolchain 1.7 GB, repository 4.5 GB, most of it the dev-profile
+     build of release.sh's release checks with debug info and
+     incremental state). With the work directory on disk the same run
+     passed (869 s; service, readyz, WebUI, API, no journal errors).
+   - Fixed in 1316fde (the VM ran it as 0f5ded7, whose space figures
+     were then set from these measurements): release.sh builds the checks without debug info
+     and incremental state; without VEER_WORKDIR a source build takes the
+     first of /tmp and /var/tmp that has the room and is not a tmpfs; a
+     source build stops before installing anything when the work
+     directory is too small (scripts/verify-platform-behavior.py tests
+     both; on the VM a 1 GB work directory stopped in 3 s, saying how
+     much it needs).
+   - Then the default path again, over the running install with five
+     bundled plugins enabled and VEER_BUILD_KERNEL_MODULE=1
+     VEER_INSTALL_KERNEL_MODULE=1 (PVE's deploy): /var/tmp chosen, peak
+     3.35 GB (toolchain 1.69, repository 1.72), the plugin bundle built
+     for the installed plugins, veer_kfuncs built and loaded, hot restart
+     through readyz, the five plugins active, no journal errors (757 s).
+     The first attempt stopped at `make: not found`: make is a stated
+     requirement of the module build that bootstrap does not install, as
+     in the Go baseline.
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
    dev, so its next update moves it from Go to Rust by hot restart (the
    path 5b verified).
