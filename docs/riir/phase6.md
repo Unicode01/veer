@@ -47,6 +47,11 @@ archive branch. Every step below needs the user's OK at the time.
 2. **The archive branch's name** (for example `go-archive`), and whether
    `riir-go-baseline` is pushed.
 
+Decided 2026-12-02 (by the coordinator, under the user's delegation of the
+steps that leave main alone): 1 is (a), with the commit hash d136a63
+instead of a tag, so `riir-go-baseline` stays local; 2 is `go-archive`,
+created from main right before dev -> main.
+
 ## Steps
 
 1. **On riir, no merge yet:** remove internal/, main.go, go.mod, go.sum,
@@ -126,6 +131,13 @@ archive branch. Every step below needs the user's OK at the time.
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
    dev, so its next update moves it from Go to Rust by hot restart (the
    path 5b verified).
+
+   Done 2026-12-02 (the user delegated the steps that leave main alone):
+   the OVH session was told, then dev was fast-forwarded d136a63 ->
+   598761e and pushed; main is unchanged. CI on dev 598761e: Release run
+   46816325464 passes; Plugin release gates run 46816325524 passes on
+   attempt 2 (attempt 1 lost only platform-runtime on arm64, to a
+   half-synced ports.ubuntu.com index in apt-get update).
 3. **Test on dev** (OVH runs it; how long is the user's call).
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
