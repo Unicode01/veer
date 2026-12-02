@@ -125,7 +125,14 @@ created from main right before dev -> main.
    put back, so a test that took the lock next could have its state roots
    reset under it. Fixed in f0aa93e (the env field first); the other
    guards that hold ENV_LOCK restore the environment in a Drop impl,
-   which runs before any field is dropped. Both workflows pass on
+   which runs before any field is dropped. Reproduced on the test box
+   (2026-12-02) only with a delay added at the start of
+   HotRestartTestEnv's drop, 30 runs of the module each: at 300 us the
+   old order failed 8 times, every time this test at the same line with
+   the same NotFound, and the new order never; at 0, 2000 and 8000 us
+   neither failed (new order 0 of 120 in all). Without the delay neither
+   order failed in 150 runs, nor in 200 pinned to one busy CPU. Both
+   workflows pass on
    f0aa93e: Plugin release gates run 46813735867 (17 of 17 jobs) and
    Release run 46813741252.
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
@@ -138,7 +145,29 @@ created from main right before dev -> main.
    46816325464 passes; Plugin release gates run 46816325524 passes on
    attempt 2 (attempt 1 lost only platform-runtime on arm64, to a
    half-synced ports.ubuntu.com index in apt-get update).
-3. **Test on dev** (OVH runs it; how long is the user's call).
+3. **Test on dev** (OVH runs it; how long is the user's call). Started
+   2026-12-02; the user chose one week, to 2026-12-09. OVH updated the
+   same day by deploy.sh hot restarts, 0745351 -> Go d136a63 -> Rust
+   7f400f1 (reported by the OVH session; both pre-checks "hot", the probe
+   through the server answered 139/139 and 152/152, the held idle TCP
+   stream was not cut; the port-forward TCP stall of 5b was not measured,
+   the stream sent no data). Two findings it reported, both seen on Go
+   versions too, not fixed:
+   - After each hot restart "plugin worker resource limits unavailable:
+     delegated cgroup contains a process outside the Veer process tree".
+     The check runs once per daemon and its error is kept for the rest of
+     the run (plugin_host_sandbox_linux.rs, as in Go). OVH thinks the
+     detached shared-proxy of the old daemon was still in the cgroup for
+     about 2 s; not reproduced here.
+   - The TC attachments went from 12 to 11 after a hot restart on
+     2026-11-29: enp5s0f0 (a port of vmbr0) has no forward hook any more,
+     only reply. Forward hooks follow the rules' resolved in-interfaces,
+     and OVH's backups from 11-19 to 12-02 name only vmbr0 there, so no
+     rule asks for a forward hook on enp5s0f0 today. That restart kept
+     version 0745351 and turned plugins on; the 12 was logged by the old
+     process, whose config had them off. What the extra one was stays
+     open: the log gives only a count. Go d136a63 and Rust 7f400f1 both
+     hold 11, so it is not a Rust difference.
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
    (release-process), then the PVE deploy (OK each).
