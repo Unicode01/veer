@@ -8,10 +8,12 @@ use super::*;
 use crate::plugin_control_process::tests::{managed_test_request, process_test_lock, require_keeper, wait_managed_output, wait_managed_process_gone, managed_process_alive};
 use crate::plugin_process_keeper::tests::require_worker_keeper;
 
-/// The metadata root of one test (restored on drop).
+/// The metadata root of one test (restored on drop). Fields drop in
+/// declaration order: the environment is put back before the lock is
+/// released, or the next test's roots would be reset under it.
 struct StateDir {
-    _guard: std::sync::MutexGuard<'static, ()>,
     _env: crate::kernel_runtime_hotrestart_linux::tests::HotRestartTestEnv,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 fn state_dir(test: &str) -> StateDir {
