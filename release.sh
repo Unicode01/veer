@@ -333,6 +333,11 @@ fi
 # TestBundledStablePluginCatalogIsValid), built for this host with veer-app
 # as a library: the build scripts/verify-plugin-manifests.sh shares. They
 # run after the workers are built, which veer-app embeds as well.
+# That build is the dev profile; without debug info and incremental state a
+# source bootstrap's repository peaks at 1.7 GB instead of about 4.5 (its
+# work directory may be a small tmpfs). The release build above uses the
+# release profile, which these settings do not touch.
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 run_release_check() {
     local name="$1"
     local passed="$2"

@@ -60,7 +60,8 @@ usage() {
   VEER_DOWNLOAD_REGION
                       源码构建的下载区域: auto/cn/global，默认 auto；cn 时源码、rustup、
                       crates.io 与 zig 优先使用国内镜像（旧名 VEER_GO_REGION 仍可用）
-  VEER_WORKDIR         临时工作目录，默认 /tmp/veer-bootstrap
+  VEER_WORKDIR         临时工作目录；默认 /tmp/veer-bootstrap，源码构建时 /tmp 空间不足
+                      或为内存文件系统 (tmpfs) 则用 /var/tmp/veer-bootstrap
   VEER_KEEP_WORKDIR_ON_ERROR
                         失败时保留临时目录，默认 1
   VEER_SKIP_DEPS       设为 1 时跳过系统依赖安装
@@ -135,7 +136,8 @@ FORWARD_BUILD_KERNEL_MODULE="${VEER_BUILD_KERNEL_MODULE:-0}"
 # detected for is gone (veer is Rust); VEER_GO_REGION is still read.
 FORWARD_GO_REGION="${VEER_DOWNLOAD_REGION:-${VEER_GO_REGION:-${FORWARD_GO_REGION:-auto}}}"
 FORWARD_GO_EFFECTIVE_REGION=""
-FORWARD_WORKDIR="${VEER_WORKDIR:-${FORWARD_WORKDIR:-/tmp/veer-bootstrap}}"
+# Empty: default_bootstrap_workdir picks /tmp or /var/tmp below.
+FORWARD_WORKDIR="${VEER_WORKDIR:-${FORWARD_WORKDIR:-}}"
 FORWARD_KEEP_WORKDIR_ON_ERROR="${VEER_KEEP_WORKDIR_ON_ERROR:-${FORWARD_KEEP_WORKDIR_ON_ERROR:-1}}"
 FORWARD_SKIP_DEPS="${VEER_SKIP_DEPS:-${FORWARD_SKIP_DEPS:-}}"
 if [[ -z "${FORWARD_SKIP_DEPS}" ]]; then
@@ -149,6 +151,12 @@ FORWARD_CARGO_ZIGBUILD_VERSION="0.24.1"
 FORWARD_ZIG_VERSION="${VEER_ZIG_VERSION:-0.15.2}"
 FORWARD_ZIG_SHA256="${VEER_ZIG_SHA256:-}"
 FORWARD_ZIG_BASE_URL="${VEER_ZIG_BASE_URL:-}"
+# Disk a source build takes in the work directory at its peak, in MB, with
+# a margin: the repository with its cargo output (1.7 GB measured with the
+# plugin bundle and the kernel module, x86_64 Debian 13, 2026-12-02), and
+# the temporary Rust toolchain with the crates it downloads (1.7 GB).
+FORWARD_SOURCE_BUILD_MB=2200
+FORWARD_RUST_TOOLCHAIN_MB=2000
 FORWARD_RUST_ROOT="${FORWARD_WORKDIR}/rust"
 # Set by check_source_build_plugins: the Rust tools a source build lacks and
 # whether to install them.
@@ -277,6 +285,47 @@ safe_remove_bootstrap_path() {
     esac
 }
 
+# The work directory when VEER_WORKDIR is not set. A source build needs a
+# few GB (FORWARD_SOURCE_BUILD_MB and FORWARD_RUST_TOOLCHAIN_MB), and /tmp
+# is often a tmpfs of half the memory (Debian 13), which would also take
+# that memory from the compiler. Of /tmp and /var/tmp it takes the first
+# that has the room and is not a tmpfs, else the first that has the room,
+# else the one with the most free space (check_source_build_space then
+# stops before the build). A release install stays in /tmp.
+default_bootstrap_workdir() {
+    local need=$((FORWARD_SOURCE_BUILD_MB + FORWARD_RUST_TOOLCHAIN_MB))
+    local dir=""
+    local free=""
+    local roomy=""
+    local largest=""
+    local largest_free=-1
+
+    if [[ "${FORWARD_INSTALL_MODE}" == release ]]; then
+        printf '/tmp/veer-bootstrap'
+        return 0
+    fi
+    for dir in /tmp /var/tmp; do
+        [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+        free="$(df -Pm "${dir}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+        [[ "${free}" =~ ^[0-9]+$ ]] || continue
+        if (( free >= need )); then
+            if [[ "$(stat -f -c %T "${dir}" 2>/dev/null || true)" != tmpfs ]]; then
+                printf '%s/veer-bootstrap' "${dir}"
+                return 0
+            fi
+            [[ -n "${roomy}" ]] || roomy="${dir}"
+        fi
+        if (( free > largest_free )); then
+            largest="${dir}"
+            largest_free="${free}"
+        fi
+    done
+    printf '%s/veer-bootstrap' "${roomy:-${largest:-/tmp}}"
+}
+
+if [[ -z "${FORWARD_WORKDIR}" ]]; then
+    FORWARD_WORKDIR="$(default_bootstrap_workdir)"
+fi
 initialize_bootstrap_workdir "${FORWARD_WORKDIR}"
 FORWARD_RUST_ROOT="${FORWARD_WORKDIR}/rust"
 FORWARD_REPO_DIR="${FORWARD_WORKDIR}/repo"
@@ -1264,6 +1313,29 @@ describe_rust_tools() {
     done
 }
 
+format_mb_as_gb() {
+    awk -v mb="$1" 'BEGIN { printf "%.1f GB", mb / 1024 }'
+}
+
+# Stops a source build before anything is installed or downloaded when the
+# work directory cannot hold it; cargo would otherwise fail with "No space
+# left on device" many minutes in.
+check_source_build_space() {
+    local need="${FORWARD_SOURCE_BUILD_MB}"
+    local free=""
+
+    (( FORWARD_RUST_INSTALL == 1 )) && need=$((need + FORWARD_RUST_TOOLCHAIN_MB))
+    free="$(df -Pm "${FORWARD_WORKDIR}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    if ! [[ "${free}" =~ ^[0-9]+$ ]]; then
+        warn "无法检测工作目录可用空间: ${FORWARD_WORKDIR}，继续执行"
+        return 0
+    fi
+    if (( free < need )); then
+        fail "源码构建约需 $(format_mb_as_gb "${need}") 磁盘空间，工作目录 ${FORWARD_WORKDIR} 可用 $(bootstrap_workdir_space)\n       设置 VEER_WORKDIR 指向空间足够的磁盘目录，或改用 release 安装 (VEER_INSTALL_MODE=release)"
+    fi
+    ok "工作目录 ${FORWARD_WORKDIR} 可用 $(bootstrap_workdir_space)，源码构建约需 $(format_mb_as_gb "${need}")"
+}
+
 bootstrap_workdir_space() {
     local free=""
     local type=""
@@ -1292,7 +1364,7 @@ ask_rust_install() {
         printf '\n%b  源码构建需要 Rust 工具链来编译 veer、插件 worker 与插件：%s\n' "${YELLOW}[?]${NC}" "${reason}"
         printf '        缺少: %s\n' "$(describe_rust_tools "${FORWARD_RUST_MISSING}")"
         printf '        将临时安装到 %s，部署结束后随工作目录删除，不改动系统中已有的 Rust\n' "${FORWARD_RUST_ROOT}"
-        printf '        下载约 200 MB，安装与编译约占 1.5 GB 磁盘（工作目录可用 %s），需要数分钟\n' "$(bootstrap_workdir_space)"
+        printf '        工具链与编译约占 %s 磁盘（工作目录可用 %s），需要十几分钟\n' "$(format_mb_as_gb $((FORWARD_SOURCE_BUILD_MB + FORWARD_RUST_TOOLCHAIN_MB)))" "$(bootstrap_workdir_space)"
         printf '        安装并继续？%s ' "${choices}"
     } >&"${tty_fd}"
     if ! IFS= read -r answer <&"${tty_fd}"; then
@@ -1542,6 +1614,8 @@ prepare_rust_build_env() {
 build_from_source() {
     set_step "检查 Rust 工具链"
     check_source_build_plugins
+    set_step "检查磁盘空间"
+    check_source_build_space
     set_step "检查内存"
     warn_low_memory
     set_step "安装构建依赖"
