@@ -191,13 +191,50 @@ created from main right before dev -> main.
      58.12 against 57.79, 59.10 against 58.70, 12.05 against 12.18. It is
      the same binary with the same THP setting under both; phase5.md §11
      shows why Rust's gets the pages (the Rust daemon runs with THP off and
-     takes none). The same cause as phase 5's finding, not a new
-     difference; by the letter of §3 the rows still fail.
+     takes none). The same cause as phase 5's finding. By §3 these rows
+     have to be rerun; see the rerun below.
    - Forwarding (17:10-17:39, results-20261202-171045): 3 rounds of "go
      rust". 33 of 33 judged rows pass; the other two (the TC programs of
      the bulk port forward) were not sampled, as in phase5.md §12. The
      userspace forwarder's payload per daemon CPU second is higher for
      Rust (bulk 3641 against 2844 MiB, UDP 1.63 against 1.19).
+   - **Rerun by §3** (2026-12-02 20:49 to 2026-12-03 02:26; Rust is the CI
+     package of dev 4ec7025, after 598761e only the cgroup fixes and
+     deploy.sh). Every row that failed has passed in fresh rounds; the rows
+     that failed on the way and passed on their rerun are listed too.
+     - Control plane, first rerun (results-20261202-204933): 61 of 63. All
+       six sing-box rows pass, but with a wider Go spread than before (idle
+       Pss 2.68 MB). New: keeper Pss, idle and load peak, 0.52 against 0.55
+       MB (allowed 0.026).
+     - Control plane, second rerun (results-20261203-004737): 63 of 63, the
+       sing-box rows 56.90 against 56.96 MB idle Pss, 9.74 against 9.88
+       Anonymous, the keeper rows 0.54 against 0.54.
+     - Forwarding, all scenarios (results-20261202-231755): 32 of 33. New:
+       egress NAT bulk under tc, 2225 against 1996 MiB/s (Go's spread 52).
+       Fresh rounds of that scenario (results-20261203-000405): 1949 against
+       1941, pass.
+     - The two TC rows of the bulk port forward, sampled with 4 GiB a
+       connection: reply_ingress passes; forward_ingress 1532 against 1696
+       ns (allowed 77) and the tc rate 4141 against 3619 MiB/s (allowed 307)
+       failed (results-20261202-234454). Fresh rounds
+       (results-20261203-000623): 1976 against 1780 ns, 3107 against 3397
+       MiB/s, pass. In those and in the order control the xdp subtest
+       failed in 4 of 6 rounds of each version: 64 GiB took longer than the
+       harness's 120 s per connection (the box was slower then). It is the
+       enlarged test's limit, not a result; the xdp row passes at 1 GiB.
+     - The program tags are the same in both versions and no source of the
+       data path changed since 598761e. The failed bulk rows did not
+       repeat, and neither did the faster Go: over 12 rounds each of NAT
+       bulk the medians are 2019 (Go) and 1972 MiB/s (Rust), over 9 of the
+       4 GiB port forward 3745 and 3572, over 6 of the 1 GiB one 3679 and
+       3933. One order control ("rust go", 3 rounds) gives no sign of an
+       order effect; its last round was far slower for both (NAT bulk 1156
+       Go, 1820 Rust), so the box itself was moving.
+     - Not settled: a diagnostic with sing-box's THP off for both
+       (AB_SB_NOTHP, results-20261202-222741) has sing-box's idle Anonymous
+       at 10.1 against 11.19 MB (allowed 0.5). The regular runs show it
+       equal, and the load peak is equal there too; it is one run of a
+       non-§3 setup and was not repeated.
    **Plugin cgroups and hot restarts** (2026-12-02; Go has the same code).
    A hot restart leaves the userspace workers (shared proxy, rule and range
    workers) running in the unit's cgroup. Reproduced on the test box with
@@ -263,6 +300,18 @@ created from main right before dev -> main.
    ("unexpected peer pid"); the new daemon's own proxy cannot listen, and
    /readyz stays 503 (180 s). Kernel rules are back. Ending the old proxy
    by hand should clear it (not run).
+
+   **OVH on 4ec7025** (2026-12-02, reported by the OVH session; not
+   checked here): hot restart by deploy.sh, limits applied, the
+   ExecStopPost in the unit, no 219. /readyz unavailable for about 16 s
+   (the initial dataplane reconcile took 15.2 s), kernel forwarding 180 of
+   180, new connections 1 of 181 refused on 80 and 0 of 105 on 443. Not
+   tested there: VM egress, RDP, QUIC, a new managed process, kill -9.
+   The kept 80/443 connections ended about 2 s after the old proxy began
+   to drain: the daemon's 2 s check stops a draining shared proxy that does
+   not count as running (crates/veer-app/src/procmgr_monitor.rs:268-295),
+   so drain_timeout_hours has no effect across a version change. Go has the
+   same code. A restart of the same binary keeps the proxy.
 
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
