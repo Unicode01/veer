@@ -110,6 +110,19 @@ archive branch. Every step below needs the user's OK at the time.
      The first attempt stopped at `make: not found`: make is a stated
      requirement of the module build that bootstrap does not install, as
      in the Go baseline.
+
+   CI on 26d900e: Release passed; the gates' portable job failed
+   `plugin_process_handoff_linux::tests::handoff_file_follows_go`
+   (NotFound reading the handoff file it had just written; the same test
+   failed once on 2026-11-30). The test's StateDir declared the ENV_LOCK
+   guard before its HotRestartTestEnv, and struct fields drop in
+   declaration order: the lock was released before the environment was
+   put back, so a test that took the lock next could have its state roots
+   reset under it. Fixed in f0aa93e (the env field first); the other
+   guards that hold ENV_LOCK restore the environment in a Drop impl,
+   which runs before any field is dropped. Both workflows pass on
+   f0aa93e: Plugin release gates run 46813735867 (17 of 17 jobs) and
+   Release run 46813741252.
 2. **riir -> dev** (OK). Tell the OVH session first: the OVH server deploys
    dev, so its next update moves it from Go to Rust by hot restart (the
    path 5b verified).
