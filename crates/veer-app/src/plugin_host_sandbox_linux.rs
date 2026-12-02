@@ -173,8 +173,37 @@ pub fn attach_plugin_host_resource_limits(
     Ok((cleanup, warnings.join("; ")))
 }
 
+/// The processes a hot restart hands to this daemon (userspace workers and
+/// process keepers), as pid and start time: they are not its descendants
+/// but belong to it, with what they started.
+static PLUGIN_HOST_ADOPTED_PROCESSES: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
+
+/// Names a process of the previous daemon as this daemon's own.
+pub fn add_plugin_host_adopted_process(pid: i64, start_ticks: u64) {
+    if pid > 0 && start_ticks != 0 {
+        PLUGIN_HOST_ADOPTED_PROCESSES.lock().push((pid, start_ticks));
+    }
+}
+
+/// Whether the process is in this daemon's tree or in that of a process it
+/// was handed.
+fn plugin_host_process_is_own(pid: i64) -> Result<bool> {
+    if plugin_host_process_descends_from(pid, self_pid() as i64)? {
+        return Ok(true);
+    }
+    for &(adopted, start_ticks) in PLUGIN_HOST_ADOPTED_PROCESSES.lock().iter() {
+        let current = crate::kernel_runtime_hotrestart_linux::kernel_process_start_ticks(adopted);
+        if current.is_ok_and(|current| current == start_ticks) && plugin_host_process_descends_from(pid, adopted)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Go `preparePluginHostResourceLimitRoot`: once per process, makes the
-/// delegated root able to enable the controllers for Veer's leaves.
+/// delegated root able to enable the controllers for Veer's leaves. Go took
+/// the processes a hot restart handed over for foreign ones, and then left
+/// the plugins without limits.
 pub fn prepare_plugin_host_resource_limit_root() -> Result<()> {
     let mut prep = plugin_host_cgroup_preparation();
     if prep.ready {
@@ -206,7 +235,7 @@ fn prepare_locked(prep: &mut PluginHostCgroupPreparation) -> Result<()> {
             Ok(pid) if pid > 0 => pid,
             _ => return Err(outside()),
         };
-        match plugin_host_process_descends_from(pid, self_pid() as i64) {
+        match plugin_host_process_is_own(pid) {
             Ok(true) => {}
             Ok(false) => return Err(outside()),
             Err(err) if plugin_host_process_unavailable(&err) => continue,
@@ -331,7 +360,9 @@ fn pid_is_gone(pid_text: &str) -> bool {
 }
 
 /// Go `cleanupOrphanPluginHostMainCgroupsAt`: `veer-main-<pid>` leaves of
-/// daemons that are gone.
+/// daemons that are gone. One that still holds processes (userspace workers
+/// a hot restart handed over) stays until a later daemon finds it empty; Go
+/// failed on it.
 pub fn cleanup_orphan_plugin_host_main_cgroups_at(cgroup_root: &str) -> Result<()> {
     const PREFIX: &str = "veer-main-";
     for (name, is_dir) in go_read_dir(cgroup_root)? {
@@ -344,7 +375,7 @@ pub fn cleanup_orphan_plugin_host_main_cgroups_at(cgroup_root: &str) -> Result<(
             continue;
         }
         if let Err(err) = go_remove(&join(&[cgroup_root, &name])) {
-            if !err.is_not_exist() {
+            if !err.is_not_exist() && err.err.raw_os_error() != Some(rustix::io::Errno::BUSY.raw_os_error()) {
                 return Err(anyhow!("cleanup orphan Veer main cgroup {name}: {err}"));
             }
         }

@@ -73,6 +73,11 @@ impl PluginProcessHandoff {
     }
 }
 
+/// No cgroups off Linux.
+pub fn release_plugin_host_cgroup_controllers() -> Result<()> {
+    Ok(())
+}
+
 /// Go `handOffPluginProcesses`.
 pub fn hand_off_plugin_processes(_rt: &dyn crate::plugin_control_runtime::PluginControlRuntime) -> Option<PluginProcessHandoff> {
     None

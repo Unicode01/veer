@@ -17,13 +17,13 @@ use crate::runtime_support::cleanup_secure_ipc_listener;
 use crate::userspace_hotrestart::{prepare_userspace_worker_handoff, remove_userspace_worker_handoff};
 
 #[cfg(not(target_os = "linux"))]
-use crate::plugin_control_process_other::hand_off_plugin_processes;
+use crate::plugin_control_process_other::{hand_off_plugin_processes, release_plugin_host_cgroup_controllers};
 #[cfg(not(target_os = "linux"))]
 use crate::plugin_map_handoff_other::hand_off_plugin_state_maps_for_hot_restart;
 #[cfg(target_os = "linux")]
 use crate::plugin_map_handoff_linux::hand_off_plugin_state_maps_for_hot_restart;
 #[cfg(target_os = "linux")]
-use crate::plugin_process_handoff_linux::hand_off_plugin_processes;
+use crate::plugin_process_handoff_linux::{hand_off_plugin_processes, release_plugin_host_cgroup_controllers};
 
 /// Go `time.Duration.Round(m)`.
 pub fn round_duration(d: GoDuration, m: GoDuration) -> GoDuration {
@@ -94,13 +94,20 @@ impl ProcessManager {
         if let Some(rt) = self.plugin_runtime() {
             log_shutdown_step("stop plugin runtime", || rt.close());
         }
+        let mut preserve_userspace_workers = userspace_worker_preserve_on_close();
         if let Some(control) = self.plugin_control_runtime() {
             // Closing the control runtime stops managed processes; a hot
             // restart hands them to the successor first.
-            let handoff = if userspace_worker_preserve_on_close() { hand_off_plugin_processes(control.as_ref()) } else { None };
+            let handoff = if preserve_userspace_workers { hand_off_plugin_processes(control.as_ref()) } else { None };
             log_shutdown_step("stop plugin control runtime", || control.close());
             if let Some(handoff) = handoff {
                 log_shutdown_step("release cgroups for handed-off plugin processes", || handoff.finalize());
+            }
+            if preserve_userspace_workers {
+                if let Err(err) = release_plugin_host_cgroup_controllers() {
+                    log::printf!("shutdown: plugin cgroup controllers stay enabled, stopping userspace workers: {err:#}");
+                    preserve_userspace_workers = false;
+                }
             }
         }
         if let Some(rt) = &self.kernel_runtime {
@@ -117,7 +124,6 @@ impl ProcessManager {
         }
         cleanup_secure_ipc_listener(&self.sock_path);
 
-        let preserve_userspace_workers = userspace_worker_preserve_on_close();
         let (active_workers, draining_workers) = {
             let mut st = self.state.lock();
             let workers = &mut st.workers;

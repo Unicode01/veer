@@ -107,3 +107,71 @@ fn root_cleanup_orphan_plugin_host_cgroups() {
     result.unwrap();
     assert!(!left, "orphan cgroup still exists");
 }
+
+/// A hot restart leaves userspace workers in the delegated cgroup: in the
+/// previous daemon's main leaf, or in the root if it had no limits. The
+/// limits apply next to both, and the root gives its controllers back for
+/// the next restart. Moves the test process into a leaf of its cgroup, so
+/// only in a delegated cgroup of its own (`systemd-run --scope -p
+/// Delegate=yes`).
+#[test]
+#[ignore = "root: needs a delegated cgroup that holds only this test process (VEER_RUN_PLUGIN_CGROUP_HANDOVER_TEST=1)"]
+fn root_delegated_cgroup_with_handed_over_workers() {
+    if std::env::var("VEER_RUN_PLUGIN_CGROUP_HANDOVER_TEST").as_deref() != Ok("1") {
+        eprintln!("skip: VEER_RUN_PLUGIN_CGROUP_HANDOVER_TEST (moves the test process between cgroups)");
+        return;
+    }
+    let root = current_plugin_host_cgroup_root_path().unwrap();
+    // Orphans: in this process's cgroup, not in its tree.
+    let orphan = || -> i64 {
+        let out = std::process::Command::new("sh").args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let procs = |leaf: &str| std::fs::read_to_string(format!("{root}/{leaf}/cgroup.procs")).unwrap();
+    let in_leaf = orphan();
+    let gone = 2_000_000_000 + std::process::id() % 1_000_000;
+    let old_leaf = format!("veer-main-{gone}");
+    std::fs::create_dir(format!("{root}/{old_leaf}")).unwrap();
+    std::fs::write(format!("{root}/{old_leaf}/cgroup.procs"), in_leaf.to_string()).unwrap();
+    let in_root = orphan();
+
+    // Foreign until it is handed over.
+    let err = prepare_plugin_host_resource_limit_root().unwrap_err();
+    assert_eq!(format!("{err:#}"), "delegated cgroup contains a process outside the Veer process tree; cannot enable plugin controllers");
+    *plugin_host_cgroup_preparation() = PluginHostCgroupPreparation::default();
+    let ticks = crate::kernel_runtime_hotrestart_linux::kernel_process_start_ticks(in_root).unwrap();
+    add_plugin_host_adopted_process(in_root, ticks + 1);
+    assert!(prepare_plugin_host_resource_limit_root().is_err(), "a reused pid was taken for the handed-over process");
+    *plugin_host_cgroup_preparation() = PluginHostCgroupPreparation::default();
+    add_plugin_host_adopted_process(in_root, ticks);
+    prepare_plugin_host_resource_limit_root().unwrap();
+
+    let held = procs(&format!("veer-main-{}", std::process::id()));
+    assert!(held.lines().any(|pid| pid == in_root.to_string()), "{held}");
+    assert_eq!(procs(&old_leaf).trim(), in_leaf.to_string());
+    let mut worker = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let limits = crate::plugin_host_sandbox::plugin_host_resource_limits_from_config(None);
+    let (cleanup, _) = attach_plugin_host_resource_limits(i64::from(worker.id()), "worker-test", &limits).unwrap();
+    let group = format!("{root}/veer-plugins-{}/worker-test", std::process::id());
+    assert_eq!(std::fs::read_to_string(format!("{group}/cgroup.procs")).unwrap().trim(), worker.id().to_string());
+    assert_eq!(std::fs::read_to_string(format!("{group}/memory.max")).unwrap().trim(), limits.memory_bytes.to_string());
+
+    // What the shutdown of a hot restart does: without controllers, the
+    // root takes processes again. The worker's leaf is still there.
+    crate::plugin_process_handoff_linux::release_plugin_host_cgroup_controllers().unwrap();
+    assert_eq!(std::fs::read_to_string(format!("{root}/cgroup.subtree_control")).unwrap().trim(), "");
+    std::fs::write(format!("{root}/cgroup.procs"), std::process::id().to_string()).unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    cleanup.run();
+    for pid in [in_leaf, in_root] {
+        rustix::process::kill_process(rustix::process::Pid::from_raw(pid as i32).unwrap(), rustix::process::Signal::KILL).unwrap();
+    }
+    for leaf in [old_leaf, format!("veer-main-{}", std::process::id())] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::remove_dir(format!("{root}/{leaf}")).is_err() {
+            assert!(std::time::Instant::now() < deadline, "{leaf} still has processes");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}

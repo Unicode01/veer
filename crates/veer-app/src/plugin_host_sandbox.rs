@@ -12,8 +12,8 @@
 
 #[cfg(target_os = "linux")]
 pub use crate::plugin_host_sandbox_linux::{
-    attach_plugin_host_resource_limits, cleanup_orphan_plugin_host_cgroups, plugin_host_cgroup_root_path, plugin_host_process_rss,
-    prepare_plugin_host_resource_limit_root, PluginHostCgroupCleanup, PLUGIN_HOST_PROCESS_RSS_MAX,
+    add_plugin_host_adopted_process, attach_plugin_host_resource_limits, cleanup_orphan_plugin_host_cgroups, plugin_host_cgroup_root_path,
+    plugin_host_process_rss, prepare_plugin_host_resource_limit_root, PluginHostCgroupCleanup, PLUGIN_HOST_PROCESS_RSS_MAX,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -40,6 +40,9 @@ mod other {
     pub fn prepare_plugin_host_resource_limit_root() -> Result<()> {
         Ok(())
     }
+
+    /// Nothing is handed over off Linux.
+    pub fn add_plugin_host_adopted_process(_pid: i64, _start_ticks: u64) {}
 
     /// Go `attachPluginHostResourceLimits`: no limits.
     pub fn attach_plugin_host_resource_limits(_pid: i64, _plugin_id: &str, _limits: &PluginHostResourceLimits) -> Result<(PluginHostCgroupCleanup, String)> {

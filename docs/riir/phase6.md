@@ -152,13 +152,14 @@ created from main right before dev -> main.
    through the server answered 139/139 and 152/152, the held idle TCP
    stream was not cut; the port-forward TCP stall of 5b was not measured,
    the stream sent no data). Two findings it reported, both seen on Go
-   versions too, not fixed:
+   versions too:
    - After each hot restart "plugin worker resource limits unavailable:
      delegated cgroup contains a process outside the Veer process tree".
      The check runs once per daemon and its error is kept for the rest of
-     the run (plugin_host_sandbox_linux.rs, as in Go). OVH thinks the
-     detached shared-proxy of the old daemon was still in the cgroup for
-     about 2 s; not reproduced here.
+     the run (plugin_host_sandbox_linux.rs, as in Go): the worker and its
+     managed processes run without limits, and with the default
+     plugins_min_sandbox_level a new managed process is refused. Fixed
+     below.
    - The TC attachments went from 12 to 11 after a hot restart on
      2026-11-29: enp5s0f0 (a port of vmbr0) has no forward hook any more,
      only reply. Forward hooks follow the rules' resolved in-interfaces,
@@ -168,6 +169,90 @@ created from main right before dev -> main.
      process, whose config had them off. What the extra one was stays
      open: the log gives only a count. Go d136a63 and Rust 7f400f1 both
      hold 11, so it is not a Rust difference.
+
+   **A/B of the Rust on dev against the Go baseline** (2026-12-02, test box
+   as in phase5.md §12). The CI package of dev 598761e (`veer
+   598761ec0d63`) against the d136a63 package (`veer d136a63c8043`), with
+   phase5.md's harness, inputs and judgement (§3). Between 361304f, the
+   candidate phase 5 passed, and 598761e no product source changed; this
+   is the check of the package dev actually ships.
+   - Control plane (15:32-17:10, results-20261202-153229): 3 rounds of
+     "go rust", `AB_IDLE=600`. 57 of 63 rows pass. The daemon's idle Pss is
+     33.9 MB against 64.6, its Anonymous 10.8 against 29.2, the service's
+     total Pss 102.3 against 129.9; a WAN flap costs the service 81 ms of
+     CPU against 112 and the daemon 54 against 86; idle CPU is 1.64 % of a
+     core against 1.62 (Go's spread 0.25). No panic in any round, two log
+     error lines in every round of both, the host state unchanged.
+   - The six rows that do not pass are sing-box's memory (managed: idle and
+     load peak, Pss, Rss and Anonymous), 60.8 against 56.8 MB idle Pss.
+     The process had 6 MB of huge pages in each Rust round and 2 MB in each
+     Go round. Without the huge pages the rows pass: idle Pss 54.76 against
+     54.77, Rss 55.74 against 55.68, Anonymous 9.02 against 9.21; load peak
+     58.12 against 57.79, 59.10 against 58.70, 12.05 against 12.18. It is
+     the same binary with the same THP setting under both; phase5.md §11
+     shows why Rust's gets the pages (the Rust daemon runs with THP off and
+     takes none). The same cause as phase 5's finding, not a new
+     difference; by the letter of §3 the rows still fail.
+   - Forwarding (17:10-17:39, results-20261202-171045): 3 rounds of "go
+     rust". 33 of 33 judged rows pass; the other two (the TC programs of
+     the bulk port forward) were not sampled, as in phase5.md §12. The
+     userspace forwarder's payload per daemon CPU second is higher for
+     Rust (bulk 3641 against 2844 MiB, UDP 1.63 against 1.19).
+   **Plugin cgroups and hot restarts** (2026-12-02; Go has the same code).
+   A hot restart leaves the userspace workers (shared proxy, rule and range
+   workers) running in the unit's cgroup. Reproduced on the test box with
+   the hand-over harness, plus a site so that a shared proxy runs, and the
+   CI package of dev:
+   - rust -> rust with a managed process: the successor's preparation fails
+     on "cleanup orphan Veer main cgroup veer-main-<old>: ... device or
+     resource busy" (the proxy is in there) and the limits never apply. The
+     text OVH reports is the other form, for a process in the root cgroup;
+     there it would be the proxy of a daemon that had no limits itself
+     (go -> dev leaves the proxy in the root; the next restart was not run
+     on the unfixed package).
+   - The first design of the fix, retrying the "outside" failure, did not
+     help: this failure is another one, and rust -> rust keeps the proxy for
+     good.
+   - Worse, with limits applied, a userspace worker and **no** managed
+     process (no sing-box), the hot restart fails: systemd cannot place the
+     successor in a root whose controllers are enabled ("Failed to attach to
+     cgroup ...: Device or resource busy", 219/CGROUP), on go -> go and rust
+     -> rust alike. The shutdown gave the controllers back only when it
+     handed off managed processes.
+   Fixed:
+   1. Busy `veer-main-<pid>` leaves stay instead of failing the
+      preparation; a later daemon removes them once empty.
+   2. The handed-over processes (userspace-workers.json and the keepers of
+      handoff.json, by pid and start time) count as the daemon's own, with
+      what they started. userspace-workers.json is now read before the
+      control runtime starts.
+   3. Every hot-restart shutdown gives the controllers back
+      (plugin_process_handoff_linux.rs); if it cannot, it stops the
+      userspace workers so that the successor can start. It turns off the
+      plugin tree's own controllers first instead of removing the leaves of
+      workers that are still exiting (the second try failed on that: without
+      a managed process the close takes 60 ms and the worker's leaf was
+      busy, so the proxy was stopped; the managed-process path ran the same
+      code and kills the handed-off processes on that error).
+   Verified on the test box with a local build (zig 0.15.2; its eBPF
+   objects are not the CI's) and the CI dev package as the old side:
+   - root_delegated_cgroup_with_handed_over_workers (new, in a delegated
+     scope of its own) passes.
+   - go -> dev -> fixed: the dev daemon has the limits unavailable, the
+     fixed one applies them to the worker and the managed process (17/17).
+   - rust -> rust and go -> rust with sing-box: limits kept, the proxy kept
+     on rust -> rust, 17/17 checks each.
+   - rust -> rust without sing-box, twice: restarts, limits applied, proxy
+     and streams kept (the two failing checks are "keeper kept" and
+     "managed kept", which do not apply).
+   Not covered: a daemon that dies without its shutdown (crash, kill -9)
+   leaves the controllers enabled, and with a left-over userspace worker the
+   unit cannot restart (reproduced with a transient unit: 219/CGROUP on
+   every try); an upgrade from a daemon without this fix under the same
+   three conditions hits the same. ExecStopPost= in the unit could give the
+   controllers back (it ran in the unit's .control leaf on systemd 252, but
+   once lost a race); open.
+
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
    (release-process), then the PVE deploy (OK each).

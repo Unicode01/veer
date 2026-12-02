@@ -789,6 +789,13 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     });
     pm.state.lock().kernel_stats.kernel_stats_snapshot = empty_kernel_rule_stats_snapshot();
 
+    // Before the control runtime, which prepares the plugin cgroups: the
+    // handed-over workers are in there.
+    let preserved_workers = load_userspace_worker_handoff(&sock_path, userspace_worker_preserve_on_close());
+    for record in preserved_workers.iter().flat_map(|preserved| preserved.values()) {
+        crate::plugin_host_sandbox::add_plugin_host_adopted_process(record.pid, record.start_ticks);
+    }
+
     pm.initialize_plugin_catalog_snapshot();
     let control = new_plugin_control_runtime(&db, &cfg, Arc::downgrade(&pm));
     let _ = pm.plugin_control_runtime.set(control.clone());
@@ -812,7 +819,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         }
     }
     let _ = pm.plugin_runtime.set(new_plugin_dataplane_runtime(Some(cfg.clone())));
-    match load_userspace_worker_handoff(&sock_path, userspace_worker_preserve_on_close()) {
+    match preserved_workers {
         Err(err) => log::printf!("userspace worker handoff unavailable: {err:#}"),
         Ok(preserved) if !preserved.is_empty() => {
             let count = preserved.len();

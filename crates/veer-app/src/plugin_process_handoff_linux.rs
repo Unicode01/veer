@@ -144,6 +144,11 @@ impl PluginProcessRegistry {
             Ok(None) => return,
             Ok(Some(state)) => state,
         };
+        // All of them first: a keeper is in the delegated root if the
+        // previous daemon had no limits.
+        for record in state.processes.iter() {
+            crate::plugin_host_sandbox_linux::add_plugin_host_adopted_process(record.keeper_pid, record.keeper_start_ticks);
+        }
         let mut adopted = 0;
         for record in state.processes.iter() {
             if let Err(err) = self.adopt_handed_off_process(record) {
@@ -289,13 +294,20 @@ pub fn prepared_plugin_host_cgroup_root() -> Option<String> {
     (prep.ready && prep.err.is_none() && !prep.root.is_empty()).then(|| prep.root.clone())
 }
 
+/// Handed-over userspace workers need the same of the delegated root as
+/// [`PluginProcessHandoff::finalize`]: they stay in the cgroup, and systemd
+/// places no successor in a root with controllers (the unit fails with
+/// 219/CGROUP). Go only did it for handed-off plugin processes.
+pub fn release_plugin_host_cgroup_controllers() -> Result<()> {
+    release_plugin_process_handoff_cgroups(&[])
+}
+
 /// Go `releasePluginProcessHandoffCgroups`.
 pub fn release_plugin_process_handoff_cgroups(records: &[PluginProcessHandoffRecord]) -> Result<()> {
     let Some(root) = prepared_plugin_host_cgroup_root() else { return Ok(()) };
-    let Ok(enabled) = std::fs::read_to_string(format!("{root}/cgroup.subtree_control")) else { return Ok(()) };
-    let controllers: Vec<&str> = enabled.split_whitespace().collect();
-    if controllers.is_empty() {
-        return Ok(());
+    match std::fs::read_to_string(format!("{root}/cgroup.subtree_control")) {
+        Ok(enabled) if !enabled.trim().is_empty() => {}
+        _ => return Ok(()),
     }
     for record in records {
         let Ok(source) = plugin_process_cgroup_path(record.keeper_pid) else { continue };
@@ -315,22 +327,34 @@ pub fn release_plugin_process_handoff_cgroups(records: &[PluginProcessHandoffRec
     }
     let base = format!("{root}/veer-plugins-{}", std::process::id());
     if let Ok(children) = std::fs::read_dir(&base) {
+        // A worker that is still exiting keeps its leaf (Go failed on it):
+        // the leaf needs no removal, the tree must only hold no controller.
         for child in children.flatten() {
             if child.file_type().is_ok_and(|kind| kind.is_dir()) {
-                match std::fs::remove_dir(child.path()) {
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-                    _ => {}
-                }
+                let _ = std::fs::remove_dir(child.path());
             }
         }
-        match std::fs::remove_dir(&base) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
+        if std::fs::remove_dir(&base).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) {
+            disable_cgroup_controllers(&base).map_err(|err| anyhow!("{base}: {err:#}"))?;
         }
     }
-    let disable: Vec<String> = controllers.iter().map(|controller| format!("-{controller}")).collect();
-    std::fs::write(format!("{root}/cgroup.subtree_control"), disable.join(" ")).map_err(|err| anyhow!("disable delegated controllers: {err}"))?;
-    match std::fs::read_to_string(format!("{root}/cgroup.subtree_control")) {
+    disable_cgroup_controllers(&root)
+}
+
+/// Disables every controller the cgroup enables for its children.
+fn disable_cgroup_controllers(path: &str) -> Result<()> {
+    let control = format!("{path}/cgroup.subtree_control");
+    let enabled = match std::fs::read_to_string(&control) {
+        Ok(enabled) => enabled,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(anyhow!("read {control}: {err}")),
+    };
+    let disable: Vec<String> = enabled.split_whitespace().map(|controller| format!("-{controller}")).collect();
+    if disable.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(&control, disable.join(" ")).map_err(|err| anyhow!("disable delegated controllers: {err}"))?;
+    match std::fs::read_to_string(&control) {
         Ok(remaining) if remaining.trim().is_empty() => Ok(()),
         Ok(remaining) => Err(anyhow!("delegated controllers remain enabled: {}", veer_gocompat::fmt::quote(remaining.trim()))),
         Err(_) => Err(anyhow!("delegated controllers remain enabled: \"\"")),
@@ -399,6 +423,10 @@ pub fn read_plugin_process_handoff(path: &str) -> Result<Option<PluginProcessHan
 /// stay where the previous daemon left them, and that leaf goes once they
 /// have exited.
 pub fn adopt_plugin_managed_process_limits(keeper_pid: i64, owner: &str, cfg: Option<&Config>) -> RunCleanup {
+    // Preparing the root may move the process: read its cgroup after that.
+    if cfg.is_some() {
+        let _ = crate::plugin_host_sandbox_linux::prepare_plugin_host_resource_limit_root();
+    }
     let source = plugin_process_cgroup_path(keeper_pid).ok();
     let remove_handoff_leaf = {
         let source = source.clone();
