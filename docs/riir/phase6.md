@@ -346,6 +346,24 @@ created from main right before dev -> main.
    CI on riir b768abe: Release run 47046987604 and Plugin release gates
    run 47046994464 (17 of 17 jobs) pass.
 
+   **The churn soak's descriptor check on dev 894537f.** Plugin release
+   gates run 47049625787 failed flow-churn twice: TestDaemonChurnSoak's
+   descriptors grew by 13 over the 10 leak cycles (140 -> 153, 144 ->
+   157; the limit is 12). The same code passed on riir b768abe (+5), and
+   before the fixes the gate saw +12 (361304f), +10 (598761e), +8
+   (d5691ac), 0 and +4. The end counts are steady (153-159); the
+   baselines are not (140-154), and a low baseline is a failure. Test
+   box, the gate's 10/10 cycles, the CI packages of 598761e and 894537f
+   alternating, three runs each, descriptors by kind (sockets by
+   protocol and state): all pass, 598761e +4, 0, +3, 894537f 0, 0, +5.
+   What grows is the same in both: SQLite connections to forward.db (+3
+   to +5) and 2 packet sockets. The baseline daemon was started by the
+   phase's second hot restart and has run one cycle. The managed network
+   goes off and on only in cycles 11, 15 and 19, so it has not done that
+   yet, and the poller's keep-alive connections are 2 at both samples.
+   Not a leak and not the fixes: the failed job was rerun, and passed
+   (144 -> 150), so run 47049625787 is green.
+
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
    (release-process), then the PVE deploy (OK each).
