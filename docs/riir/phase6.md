@@ -294,8 +294,8 @@ created from main right before dev -> main.
    - go -> fixed hot restart with limits, a userspace worker and no managed
      process: restarts, limits applied, streams kept (failing checks:
      "keeper kept" and "managed kept", which do not apply).
-   Open, and the same on Go (go -> go gives the same log lines): after a
-   kill -9 the dead daemon's shared proxy lives on. It keeps port 80 and
+   Then open, and the same on Go (go -> go gives the same log lines; fixed
+   below): after a kill -9 the dead daemon's shared proxy lives on. It keeps port 80 and
    asks the new daemon to register every 2 s, which rejects it
    ("unexpected peer pid"); the new daemon's own proxy cannot listen, and
    /readyz stays 503 (180 s). Kernel rules are back. Ending the old proxy
@@ -312,6 +312,39 @@ created from main right before dev -> main.
    not count as running (crates/veer-app/src/procmgr_monitor.rs:268-295),
    so drain_timeout_hours has no effect across a version change. Go has the
    same code. A restart of the same binary keeps the proxy.
+
+   **Both proxy faults fixed** (2026-12-03, be44b83; the user chose to fix
+   them on dev). Go had both.
+   - Crash: a worker that registers although it started before this
+     daemon and is in none of its slots, draining entries or hand-over
+     records was left by a daemon that died; it is stopped (SIGTERM, then
+     SIGKILL after 3 s) instead of rejected every 2 s, and its
+     registration does not count as a failure (which kept the daemon
+     unready).
+   - Upgrade: a draining shared proxy is no longer stopped by the
+     monitor; it exits by itself after its last connection (its drain
+     check, every 2 s), and the drain timeout (default 24 h) stops one
+     that does not. A later hot restart still stops a proxy that is
+     draining, as before.
+   Test box, the hand-over harness with no sing-box and two shared-proxy
+   sites, a 45 s download through one of them across the restart (harness
+   b768abe: AB_HO_STOP_POST, AB_HO_KILL, AB_HO_MID). Old side Go d136a63;
+   "dev" is the CI package of 4ec7025, "fixed" a local build of be44b83:
+   | run | restart | /readyz after | site answers after | download |
+   |---|---|---|---|---|
+   | dev, kill -9 | crash, unit restart | none in 180 s ("unexpected peer pid" every 2 s) | - | - |
+   | fixed, kill -9 | crash, unit restart | 15.3 s, the old proxy stopped as "left by a previous daemon" | 17.8 s | cut by the crash |
+   | go -> dev | hot restart | 9.4 s | 12.1 s | cut 2 s after draining began ("stopping stale draining shared worker") |
+   | go -> fixed | hot restart | 9.8 s | 12.3 s | complete; the old Go proxy exited 1 s after it |
+   | go -> dev -> fixed | hot restarts | 10.2 s | 12.8 s | complete; the old dev proxy exited when it ended |
+   The upgrade runs need the unit's ExecStopPost: without it go -> dev and
+   go -> fixed fail alike (the Go daemon leaves the controllers enabled
+   with a userspace worker and no managed process, 219/CGROUP, as above).
+   In every run the checks that do not apply without sing-box ("keeper
+   kept", "managed kept") fail, and after a kill -9 those of a hot restart
+   (kept streams and maps). Windows: veer-app and veer-sys tests pass.
+   CI on riir b768abe: Release run 47046987604 and Plugin release gates
+   run 47046994464 (17 of 17 jobs) pass.
 
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
