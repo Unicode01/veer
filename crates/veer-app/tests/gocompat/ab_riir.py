@@ -319,6 +319,90 @@ def note_gap(status, gap_ms, now):
         status["long_gaps"].append([round(now, 3), gap_ms])
 
 
+def kit_slowhttpd(host, port, chunks):
+    """A backend that answers every request slowly: 1 KiB every 100 ms."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, int(port)))
+    srv.listen(64)
+
+    def serve(conn):
+        try:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                buf += data
+            n = int(chunks)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (n * 1024))
+            for _ in range(n):
+                conn.sendall(b"x" * 1024)
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+
+def kit_slowget(host, port, name, out):
+    """One GET through the shared proxy, read to the end (or the cut)."""
+    status = {"started": round(time.time(), 3), "bytes": 0, "expected": None, "complete": False}
+    try:
+        conn = socket.create_connection((host, int(port)), timeout=5)
+        conn.settimeout(30)
+        conn.sendall(b"GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % name.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            data = conn.recv(4096)
+            if not data:
+                raise ConnectionError("closed before the headers")
+            buf += data
+        head, body = buf.split(b"\r\n\r\n", 1)
+        status["status_line"] = head.split(b"\r\n")[0].decode(errors="replace")
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                status["expected"] = int(line.split(b":", 1)[1])
+        status["bytes"] = len(body)
+        written = time.time()
+        while status["expected"] is None or status["bytes"] < status["expected"]:
+            data = conn.recv(65536)
+            if not data:
+                break
+            status["bytes"] += len(data)
+            status["last_data"] = round(time.time(), 3)
+            if time.time() - written >= 1:
+                kit_write(out, status)
+                written = time.time()
+        status["complete"] = status["expected"] is not None and status["bytes"] >= status["expected"]
+        conn.close()
+    except Exception as err:  # noqa: BLE001 - reported
+        status["error"] = "%s: %s" % (type(err).__name__, err)
+    status["ended"] = round(time.time(), 3)
+    status["done"] = True
+    kit_write(out, status)
+
+
+def kit_httpget(host, port, name, timeout):
+    """One short GET through the shared proxy: its status line."""
+    out = {"ok": False}
+    try:
+        conn = socket.create_connection((host, int(port)), timeout=float(timeout))
+        conn.settimeout(float(timeout))
+        conn.sendall(b"GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % name.encode())
+        data = conn.recv(4096)
+        out["status_line"] = data.split(b"\r\n")[0].decode(errors="replace")
+        out["ok"] = b" 200 " in data.split(b"\r\n")[0]
+        conn.close()
+    except Exception as err:  # noqa: BLE001 - reported
+        out["error"] = "%s: %s" % (type(err).__name__, err)
+    print(json.dumps(out))
+
+
 def kit_stream(host, port, out, stop):
     """One connection, an 8-byte sequence number every 20 ms, echoed back
     (gaps: note_gap)."""
@@ -729,6 +813,11 @@ class Service:
            "--setenv=VEER_BPF_STATE_DIR=" + BPF_STATE, "--setenv=VEER_RUNTIME_STATE_DIR=%s/state" % RUN,
            "--setenv=VEER_HOT_RESTART_MARKER=%s/hot-restart.marker" % RUN, "--setenv=TMPDIR=%s/tmp" % RUN,
            *["--setenv=" + kv for kv in DAEMON_ENV],
+           # AB_HO_STOP_POST=<veer-runtime-prepare>: restart and stop as
+           # deploy.sh's unit does (without it a daemon that leaves the
+           # cgroup controllers enabled stops the next start, 219/CGROUP).
+           *(["-p", "Restart=always", "-p", "RestartSec=1", "-p", "ExecStopPost=-+" + os.environ["AB_HO_STOP_POST"] + " --release-cgroup"]
+             if os.environ.get("AB_HO_STOP_POST") else []),
            "nsenter", "--target=%d" % os.getpid(), "--net", "--mount", "--wdns=" + INSTALL, "--",
            INSTALL + "/veer", "--config", INSTALL + "/config.json")
         group = sh("systemctl", "show", "-p", "ControlGroup", "--value", self.unit)
@@ -1718,6 +1807,28 @@ def state_diff(a, b):
 
 # --- 5b: hot restart with live traffic --------------------------------------------
 
+def cg_dump(service, label):
+    """What the unit's cgroup holds, and the daemon's lines on limits."""
+    root = service.cgroup
+    try:
+        log(label, "subtree_control:", open(root + "/cgroup.subtree_control").read().strip())
+        for here, dirs, files in os.walk(root):
+            procs = open(here + "/cgroup.procs").read().split()
+            names = []
+            for pid in procs:
+                try:
+                    names.append("%s:%s" % (pid, open("/proc/%s/comm" % pid).read().strip()))
+                except OSError:
+                    names.append(pid + ":?")
+            mem = open(here + "/memory.max").read().strip() if os.path.exists(here + "/memory.max") else "-"
+            log(label, here[len(root):] or "/", "memory.max=" + mem, names)
+        for line in open(RUN + "/veer.log", errors="replace").read().splitlines():
+            if "resource limits" in line:
+                log(label, "LOG", line[:200])
+    except OSError as err:
+        log(label, "cg_dump:", err)
+
+
 def handover(from_v, to_v):
     refuse_host_namespace()
     os.makedirs(RESULTS, exist_ok=True)
@@ -1749,13 +1860,38 @@ def handover(from_v, to_v):
         result["cold_start"] = {"readyz_s": readyz, "plugins_active_s": plugins_s}
         result["converge_from"] = converge(topo, t0)
         log(name, from_v, "ready after", readyz, "s; converged", result["converge_from"])
+        create("/api/sites", {"domain": "lim.test", "listen_ip": "192.0.2.1", "backend_ip": "192.0.2.2", "backend_http_port": 8080, "enabled": True})
+        create("/api/sites", {"domain": "slow.test", "listen_ip": "192.0.2.1", "backend_ip": "192.0.2.2", "backend_http_port": 8082, "enabled": True})
+        topo.spawn("abx", ["python3", "-I", SELF, "kit", "slowhttpd", "0.0.0.0", "8082", "450"])
+        time.sleep(6)
+        cg_dump(service, name + " before")
 
+        # AB_HO_MID=<binary>: one hot restart to it first, so the measured
+        # one goes from it to TO (an upgrade between two Rust builds).
+        mid = os.environ.get("AB_HO_MID")
+        if mid:
+            sh("install", "-m", "755", mid, INSTALL + "/veer")
+            open(marker, "w").close()
+            tm = time.time()
+            service.restart()
+            wait_ready(tm, service, log_path)
+            os.remove(marker)
+            service.main_pid()
+            wait_plugins(tm)
+            log(name, "mid converged", wait_converged(topo, 150)[0])
+            time.sleep(6)
+            cg_dump(service, name + " mid")
         start_traffic(topo, stop)
         time.sleep(HO_SETTLE)
         snaps["before"] = snapshot(service, "%s/snap-%s-before.json" % (RESULTS, name), resources=RESOURCE_KINDS)
         result["traffic_before"] = traffic_check()
         result["state_before"] = {"runtime_state": listing(RUN + "/state"), "pins": listing(BPF_STATE)}
         log(name, "traffic before", result["traffic_before"])
+        result["site_before"] = site_get(topo)
+        log(name, "site before", result["site_before"])
+        slow_out = RUN + "/slowget.json"
+        topo.spawn("abx", ["python3", "-I", SELF, "kit", "slowget", "192.0.2.1", "80", "slow.test", slow_out])
+        time.sleep(2)
 
         # The hot restart as deploy.sh does it (bootstrap.sh's check first).
         env = {"VEER_BPF_STATE_DIR": BPF_STATE, "VEER_RUNTIME_STATE_DIR": RUN + "/state",
@@ -1763,14 +1899,24 @@ def handover(from_v, to_v):
         result["hot_restart_check"] = hot_restart_check(AB + "/bin/%s/veer" % to_v, INSTALL, env)
         log(name, "hot-restart check verdict", result["hot_restart_check"].get("verdict"))
         offsets["restart"] = log_size(log_path)
-        sh("install", "-m", "755", AB + "/bin/%s/veer" % to_v, INSTALL + "/veer")
-        open(marker, "w").close()
+        # AB_HO_KILL=1: kill -9 the daemon instead of the hot restart (the
+        # unit restarts it with the same binary; needs AB_HO_STOP_POST).
+        kill = os.environ.get("AB_HO_KILL")
+        if not kill:
+            sh("install", "-m", "755", AB + "/bin/%s/veer" % to_v, INSTALL + "/veer")
+            open(marker, "w").close()
         t1 = time.time()
-        service.restart()
+        if kill:
+            os.kill(service.main_pid(), 9)
+            time.sleep(3)
+            log(name, "killed; unit", sh("systemctl", "show", "-p", "SubState", "-p", "NRestarts", "-p", "Result", service.unit, check=False).replace(chr(10), " "))
+        else:
+            service.restart()
         returned = round(time.time() - t1, 3)
         offsets["started"] = log_size(log_path)
         readyz = wait_ready(t1, service, log_path)
-        os.remove(marker)
+        if os.path.exists(marker):
+            os.remove(marker)
         service.main_pid()
         plugins_s, plugins = wait_plugins(t1)
         conv_s, checks = wait_converged(topo, 150)
@@ -1780,7 +1926,28 @@ def handover(from_v, to_v):
                                  "checks": checks}
         log(name, "restart returned after", returned, "s, ready after", readyz, "s, converged",
             result["hot_restart"]["converged_s"], checks)
+        cg_dump(service, name + " restart+0")
+        result["site_after"] = site_wait(topo, t1, 90)
+        log(name, "site after", result["site_after"])
+        deadline = time.time() + 90
+        slow = {}
+        while time.time() < deadline:
+            try:
+                slow = json.load(open(slow_out))
+            except (OSError, ValueError):
+                slow = {}
+            if slow.get("done"):
+                break
+            time.sleep(1)
+        if slow.get("ended") and not slow.get("complete"):
+            slow["cut_after_restart_s"] = round(slow.get("last_data", slow["ended"]) - t1, 2)
+        result["slowget"] = slow
+        log(name, "slow download", slow)
+        for line in open(log_path, errors="replace").read().splitlines():
+            if any(k in line for k in ("shared proxy", "previous daemon", "draining", "rejected")):
+                log(name, "LOG", line[:220])
         time.sleep(HO_AFTER)
+        cg_dump(service, name + " after")
         snaps["after"] = snapshot(service, "%s/snap-%s-after.json" % (RESULTS, name), resources=RESOURCE_KINDS)
         result["state_after"] = {"runtime_state": listing(RUN + "/state"), "pins": listing(BPF_STATE)}
         time.sleep(HO_COUNT)
@@ -1828,6 +1995,24 @@ def handover(from_v, to_v):
     return 1 if result["errors"] else 0
 
 
+def site_get(topo, name="lim.test"):
+    try:
+        return json.loads(ns("abx", "python3", "-I", SELF, "kit", "httpget", "192.0.2.1", "80", name, "3", timeout=30))
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as err:
+        return {"ok": False, "error": str(err)[:200]}
+
+
+def site_wait(topo, t0, limit):
+    """Seconds from t0 until the site answers 200 through the proxy."""
+    last = {}
+    while time.time() - t0 < limit:
+        last = site_get(topo)
+        if last.get("ok"):
+            return {"ok": True, "after_s": round(time.time() - t0, 2)}
+        time.sleep(1)
+    return {"ok": False, "last": last}
+
+
 def handover_checks(r):
     """The 5b pass conditions that one hand-over can show by itself (the
     comparison with go -> go is handover-summary's)."""
@@ -1850,6 +2035,8 @@ def handover_checks(r):
                                                                     for k in ("handover", "to", "stop"))
     checks["counters not reset"] = bool(r.get("counters_handover")) and not r["counters_handover"].get("went_down")
     checks["counters keep counting"] = bool((r.get("counters_after") or {}).get("keep_counting"))
+    checks["site answers after the restart"] = bool((r.get("site_after") or {}).get("ok"))
+    checks["slow site download complete"] = bool((r.get("slowget") or {}).get("complete"))
     procs = r.get("processes") or {}
     for role in ("keeper", "managed"):
         checks["%s kept" % role] = (procs.get(role) or {}).get("fate") == "kept"
@@ -3508,6 +3695,12 @@ def main(args):
             kit_udpecho(*args[2:5])
         elif mode == "httpd":
             kit_httpd(*args[2:5])
+        elif mode == "slowhttpd":
+            kit_slowhttpd(*args[2:5])
+        elif mode == "slowget":
+            kit_slowget(*args[2:6])
+        elif mode == "httpget":
+            kit_httpget(*args[2:6])
         return 0
     if args and args[0] == "shim-systemctl":
         return shim_systemctl(args[1:])
