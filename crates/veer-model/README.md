@@ -4,8 +4,10 @@ JSON data types of the Go daemon's small `internal/` packages, generated from
 the Go source by `scripts/riir/typegen`. `internal/app`'s own types are
 generated into `crates/veer-app/src/model.rs` (with their round-trip test in
 `crates/veer-app/tests/model_roundtrip.rs` and fixtures in
-`crates/veer-app/tests/fixtures/model`). Do not edit generated files by hand;
-regenerate instead.
+`crates/veer-app/tests/fixtures/model`). The Go types are frozen since phase 6
+(the Go sources left the tree): change these Rust types by hand, and their
+fixtures with them. The steps below reproduce the Go baseline's output, for
+example to check a hand edit against what Go encoded.
 
 ## Regenerate
 
@@ -32,7 +34,7 @@ filled (`*.full.json`). `tests/roundtrip.rs` decodes each fixture into the
 Rust type, encodes it again and requires the same bytes; for the zero
 fixture it also requires `Default` to encode to the same bytes.
 
-To rewrite the fixtures after the Go types change:
+To regenerate the fixtures from the Go baseline:
 
 1. Make a Go baseline tree with this checkout's eBPF objects
    (`sh crates/veer-app/tests/gocompat/go_source.sh <dir>`), copy

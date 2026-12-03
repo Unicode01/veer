@@ -537,7 +537,7 @@ failregex = auth: (?:login failed|bearer token rejected) client=<HOST>\b
 插件包和运维接口：
 
 - `GET /api/plugin-admin/status`：返回 `configured` 和当前请求的 `authorized`，用于 WebUI 校验当前标签页提供的 `X-Veer-Plugin-Admin`。该接口本身只要求普通 Bearer Token
-- 以下固定运维路由由 `pluginAdminMiddleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
+- 以下固定运维路由由 `plugin_admin_middleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
 - 其余混合读写路由按方法校验：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state` 要求插件管理员权限；这些路由的 `GET` 只要求普通 Bearer Token
 - 包 history/provenance/probation、仓库 catalog/updates、audit、dead-letter 列表和插件 logs 也只要求普通 Bearer Token
 

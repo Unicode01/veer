@@ -528,7 +528,7 @@ async function saveProfile() {
 
 插件 UI 使用 TypeScript 或 `// @ts-check` 时可引用 `sdk/plugin/webui.d.ts`，其中包含 `window.VeerPluginHost`、RPC 错误、record picker 和 collection editor 类型。
 
-宿主注入的基础样式（`plugins.js` 的 `pluginHostComponentCSS()`，规范见 [docs/ui/DESIGN.md](ui/DESIGN.md) 第 6 节）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
+宿主注入的基础样式（`internal/app/web/js/plugins.js` 的 `pluginHostComponentCSS()`）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
 
 可用 helper：
 
@@ -1030,7 +1030,7 @@ for record in &records {
 Ok(Outcome::Value(json!({"records": records.len(), "pending": batch["remaining"]})))
 ```
 
-宿主每次 pull 读取都会克隆当前 map FD；数据面热替换时，当前批次最多停留到本次 timeout，下一批会自动读取新 object。pull 接口不创建后台 goroutine，push 和 pull 都不会把 eBPF map FD 暴露给插件 worker。需要这些接口的插件可在 `compatibility.features` 分别声明 `ebpf.ring_push.v1` 或 `ebpf.bounded_reads.v1`。
+宿主每次 pull 读取都会克隆当前 map FD；数据面热替换时，当前批次最多停留到本次 timeout，下一批会自动读取新 object。pull 接口不创建后台线程，push 和 pull 都不会把 eBPF map FD 暴露给插件 worker。需要这些接口的插件可在 `compatibility.features` 分别声明 `ebpf.ring_push.v1` 或 `ebpf.bounded_reads.v1`。
 
 控制面需要一次更新多项 eBPF 配置时使用 `ebpf.mapTransaction()`。每次最多 256 个 `put/delete`、总 key/value 不超过 1 MiB；宿主先解析并快照全部槽位，在同一 runtime 锁内应用，失败时逆序恢复。可选的 `commit` 必须是 `put`，始终最后执行：插件应先把配置写入非活动 generation，再用 `commit` 更新 selector，包路径只读取 selector 指向的 generation，才能获得原子可见性。直接批量修改正在读取的活动 map 只有错误回滚，不具备包级原子可见性。
 

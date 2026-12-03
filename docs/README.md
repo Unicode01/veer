@@ -433,7 +433,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
 
-主进程 CPU、内存或 goroutine 异常时，可用 `/debug/pprof/` 采样（需要 Bearer Token，用法见 [API](API.md) 中的 `GET /debug/pprof/`）。
+主进程 CPU 异常时用 `perf` 采样：`perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`，再 `perf report`。内存看 `/proc/<pid>/status` 的 `VmRSS`、`RssAnon` 和 `/proc/<pid>/smaps_rollup`。`/debug/pprof/` 只是为兼容保留的路径，认证通过后返回 `501`（见 [API](API.md) 中的 `GET /debug/pprof/`）。
 
 热更新与异常退出：
 
