@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::test_pipe::{pipe, PipeEnd};
 use super::*;
-use crate::model::{PortRange, Rule, RuleStatsReport, Site};
+use crate::model::{PortRange, Rule, RuleStatsReport, Site, UserspaceWorkerHandoffRecord};
 use crate::procmgr_workers::{detach_worker_info, kill_worker_info};
 
 /// Go `shortWriteConn`.
@@ -502,6 +502,47 @@ fn registration_needs_an_expected_process() {
     let err = pm.authorize_ipc_registration(&conn, &msg("register_proxy", 0)).unwrap_err();
     assert_eq!(format!("{err:#}"), "shared proxy peer validation failed: unexpected connection type");
     assert!(!pm.state.lock().workers.last_worker_registration_failure_at.is_zero());
+}
+
+#[test]
+fn orphan_workers_are_older_than_the_daemon_and_unknown() {
+    let pm = ProcessManager::bare();
+    let msg = |kind: &str, idx: i64| IPCMessage { r#type: kind.into(), worker_index: idx, binary_hash: "old".into(), ..Default::default() };
+    let process = |pid: i64| Some(crate::procmgr::WorkerProcess { pid });
+    {
+        let mut st = pm.state.lock();
+        st.workers.rule_workers.insert(1, WorkerInfo { worker_index: 1, process: process(101), ..Default::default() });
+        st.workers.range_workers.insert(0, WorkerInfo { kind: WORKER_KIND_RANGE.into(), process: process(102), ..Default::default() });
+        st.workers.shared_proxy = Some(WorkerInfo { kind: WORKER_KIND_SHARED.into(), process: process(103), ..Default::default() });
+        st.workers.draining_workers.push(WorkerInfo { kind: WORKER_KIND_SHARED.into(), draining: true, process: process(104), ..Default::default() });
+        st.workers.preserved_workers.insert(
+            crate::userspace_hotrestart::userspace_worker_key(WORKER_KIND_RULE, 5).unwrap(),
+            UserspaceWorkerHandoffRecord { kind: WORKER_KIND_RULE.into(), index: 5, pid: 105, start_ticks: 50, ..Default::default() },
+        );
+    }
+    let orphan = |m: IPCMessage, pid: i64, started: u64| pm.orphan_worker_peer_at(&m, pid, started, 1000);
+    // Started before the daemon and known nowhere: left by a dead daemon.
+    let record = orphan(msg("register_proxy", 0), 200, 999).expect("orphan proxy");
+    assert_eq!((record.kind.as_str(), record.index, record.pid, record.start_ticks, record.binary_hash.as_str()), (WORKER_KIND_SHARED, 0, 200, 999, "old"));
+    let record = orphan(msg("register", 3), 201, 10).expect("orphan rule worker");
+    assert_eq!((record.kind.as_str(), record.index), (WORKER_KIND_RULE, 3));
+    assert_eq!(orphan(msg("register_range", 2), 202, 10).expect("orphan range worker").kind, WORKER_KIND_RANGE);
+    // The daemon's own processes, handed over or not.
+    for pid in [101, 102, 103, 104, 105] {
+        assert!(orphan(msg("register", 1), pid, 10).is_none(), "pid {pid} is known");
+    }
+    // A worker that started with or after the daemon is its own, even
+    // before the daemon recorded its pid.
+    assert!(orphan(msg("register_proxy", 0), 200, 1000).is_none());
+    assert!(orphan(msg("register_proxy", 0), 200, 1001).is_none());
+    // Not a worker registration, no identity, or the daemon itself.
+    assert!(orphan(msg("bogus", 0), 200, 10).is_none());
+    assert!(orphan(msg("register", 0), 0, 10).is_none());
+    assert!(orphan(msg("register", 0), 200, 0).is_none());
+    assert!(orphan(msg("register", 0), std::process::id() as i64, 10).is_none());
+    // A pipe has no peer, so no check on it stops anything.
+    assert!(pm.orphan_worker_peer(&WorkerConn::default(), &msg("register_proxy", 0)).is_none());
+    assert!(pm.state.lock().workers.last_worker_registration_failure_at.is_zero());
 }
 
 #[cfg(target_os = "linux")]

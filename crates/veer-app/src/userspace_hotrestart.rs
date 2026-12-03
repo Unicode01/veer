@@ -328,6 +328,11 @@ mod linux {
         validate_userspace_worker_process_identity(pid, start_ticks).is_ok()
     }
 
+    /// When the process started (clock ticks since boot), if it runs.
+    pub fn userspace_worker_process_start_ticks(pid: i64) -> Option<u64> {
+        kernel_process_start_ticks(pid).ok()
+    }
+
     fn signal(pid: i64, sig: rustix::process::Signal) {
         if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
             let _ = rustix::process::kill_process(pid, sig);
@@ -389,6 +394,11 @@ mod other {
     /// Go `userspaceWorkerProcessIdentityAlive` on other systems: never.
     pub fn userspace_worker_process_identity_alive(_pid: i64, _start_ticks: u64) -> bool {
         false
+    }
+
+    /// No start times off Linux.
+    pub fn userspace_worker_process_start_ticks(_pid: i64) -> Option<u64> {
+        None
     }
 
     /// Go `stopUserspaceHandoffProcess` on other systems (Go sends

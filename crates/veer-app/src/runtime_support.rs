@@ -98,6 +98,12 @@ pub fn validate_ipc_peer_process<S>(conn: &S, expected_pid: i64) -> Result<()> {
     veer_sys::ipcsec::validate_ipc_peer_process(conn, expected_pid)
 }
 
+/// The process at the other end of a control connection.
+#[cfg(target_os = "linux")]
+pub fn ipc_peer_pid<S: std::os::fd::AsFd>(conn: &S) -> Result<i64> {
+    veer_sys::ipcsec::ipc_peer_pid(conn)
+}
+
 pub fn udp_reply_key(src: Option<&SocketAddr>, reply: &UdpReplyInfo) -> String {
     socketio::reply_key(src, reply)
 }

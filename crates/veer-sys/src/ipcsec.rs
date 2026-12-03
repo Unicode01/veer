@@ -97,14 +97,10 @@ pub fn cleanup_secure_ipc_listener(sock_path: &str) {
     }
 }
 
-/// Go `ValidateIPCPeerProcess(conn, expectedPID)`: the connected peer must
-/// be the process `expected_pid` (SO_PEERCRED).
+/// The process at the other end of a connected Unix socket (SO_PEERCRED).
 #[cfg(target_os = "linux")]
-pub fn validate_ipc_peer_process<S: std::os::fd::AsFd>(conn: &S, expected_pid: i64) -> Result<()> {
+pub fn ipc_peer_pid<S: std::os::fd::AsFd>(conn: &S) -> Result<i64> {
     use std::os::fd::AsRawFd;
-    if expected_pid <= 0 {
-        return Err(anyhow!("invalid expected pid {expected_pid}"));
-    }
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: SO_PEERCRED fills a ucred of the given length.
@@ -115,8 +111,19 @@ pub fn validate_ipc_peer_process<S: std::os::fd::AsFd>(conn: &S, expected_pid: i
         let err = std::io::Error::last_os_error();
         return Err(anyhow!("read peer credentials: {}", crate::cmdexec::io_text(&err)));
     }
-    if cred.pid as i64 != expected_pid {
-        return Err(anyhow!("unexpected peer pid {}, want {expected_pid}", cred.pid));
+    Ok(cred.pid as i64)
+}
+
+/// Go `ValidateIPCPeerProcess(conn, expectedPID)`: the connected peer must
+/// be the process `expected_pid` (SO_PEERCRED).
+#[cfg(target_os = "linux")]
+pub fn validate_ipc_peer_process<S: std::os::fd::AsFd>(conn: &S, expected_pid: i64) -> Result<()> {
+    if expected_pid <= 0 {
+        return Err(anyhow!("invalid expected pid {expected_pid}"));
+    }
+    let pid = ipc_peer_pid(conn)?;
+    if pid != expected_pid {
+        return Err(anyhow!("unexpected peer pid {pid}, want {expected_pid}"));
     }
     Ok(())
 }

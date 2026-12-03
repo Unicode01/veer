@@ -66,13 +66,17 @@ fn monitor_pass_retries_drops_stale_controls_and_stops_drained_workers() {
             last_start: GoTime::now(),
             ..Default::default()
         });
+        // A draining shared proxy never reports running; it ends by itself
+        // once its connections did, and is kept until then.
+        st.workers.draining_workers.push(WorkerInfo { kind: WORKER_KIND_SHARED.into(), draining: true, last_start: GoTime::now(), ..Default::default() });
     }
     assert!(pm.monitor_pass());
     let line = reader.join().unwrap().unwrap_or_default();
     assert!(line.contains(r#""type":"config""#), "retried config = {line:?}");
     let st = pm.state.lock();
     assert!(stale.is_closed() && st.workers.rule_workers[&1].conn.is_none());
-    assert_eq!(st.workers.draining_workers.len(), 1);
+    let kept: Vec<&str> = st.workers.draining_workers.iter().map(|dw| dw.kind.as_str()).collect();
+    assert_eq!(kept, [WORKER_KIND_RULE, WORKER_KIND_SHARED]);
     assert!(!st.workers.rule_workers[&0].next_retry.is_zero());
     drop(st);
     pm.begin_shutdown();

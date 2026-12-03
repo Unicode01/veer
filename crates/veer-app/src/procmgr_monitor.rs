@@ -272,7 +272,12 @@ impl ProcessManager {
                     let mut stop_now = match dw.kind.as_str() {
                         WORKER_KIND_RULE => dw.draining && !dw.running && dw.active_rule_ids.is_empty(),
                         WORKER_KIND_RANGE => dw.draining && !dw.running && dw.active_range_ids.is_empty(),
-                        WORKER_KIND_SHARED => dw.draining && !dw.running,
+                        // The shared proxy ends by itself once its last
+                        // connection did (its drain checker, every 2 s); only
+                        // the drain timeout stops it. Go stopped it here as
+                        // it never reports running while draining, which cut
+                        // its connections about 2 s after a binary upgrade.
+                        WORKER_KIND_SHARED => false,
                         _ => false,
                     };
                     if !stop_now && !dw.draining && !dw.running {

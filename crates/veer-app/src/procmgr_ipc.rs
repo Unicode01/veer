@@ -34,14 +34,20 @@ use veer_gocompat::time::{GoDuration, GoTime};
 use crate::config::go_trim_space;
 use crate::controlplane_reconcile::note_worker_generation_status_locked;
 use crate::gosync::{Condvar, Mutex};
-use crate::model::IPCMessage;
+use crate::model::{IPCMessage, UserspaceWorkerHandoffRecord};
 use crate::procmgr::{
     ProcessManager, WorkerId, WorkerInfo, WORKER_CONFIG_ACK_TIMEOUT, WORKER_CONTROL_STOP_WRITE_TIMEOUT, WORKER_CONTROL_WRITE_TIMEOUT, WORKER_KIND_RANGE,
     WORKER_KIND_RULE, WORKER_KIND_SHARED,
 };
 use crate::procmgr_assign::{merge_range_snapshots_by_id, merge_rule_snapshots_by_id};
 use crate::procmgr_workers::{clone_int64_string_map, note_worker_message, record_worker_status_error, reset_worker_retry_state, schedule_worker_retry, should_log_worker_issue};
-use crate::userspace_hotrestart::validate_userspace_worker_process_identity;
+use crate::userspace_hotrestart::{stop_userspace_handoff_process, userspace_worker_process_start_ticks, validate_userspace_worker_process_identity};
+
+/// When this daemon started (clock ticks since boot; read once).
+fn daemon_start_ticks() -> Option<u64> {
+    static TICKS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| userspace_worker_process_start_ticks(std::process::id() as i64))
+}
 
 /// Go's scanner buffer and maximum token size.
 pub const IPC_MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -63,6 +69,10 @@ pub trait IpcStream: Send + Sync {
     fn shutdown(&self);
     /// Go `ValidateIPCPeerProcess(conn, pid)`: the peer is that process.
     fn validate_peer_process(&self, expected_pid: i64) -> Result<()>;
+    /// The peer's process (SO_PEERCRED), where the stream has one.
+    fn peer_pid(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// The error text of a write that ran past its deadline (Go
@@ -139,6 +149,11 @@ impl IpcStream for UnixIpcStream {
 
     fn validate_peer_process(&self, expected_pid: i64) -> Result<()> {
         crate::runtime_support::validate_ipc_peer_process(&self.stream, expected_pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_pid(&self) -> Option<i64> {
+        crate::runtime_support::ipc_peer_pid(&self.stream).ok()
     }
 }
 
@@ -523,6 +538,13 @@ impl ProcessManager {
             conn.close();
             return;
         }
+        if let Some(orphan) = self.orphan_worker_peer(&conn, &msg) {
+            let what = if orphan.kind == WORKER_KIND_SHARED { "shared proxy".to_string() } else { format!("{} worker[{}]", orphan.kind, orphan.index) };
+            log::printf!("control socket: stopping {what} process {} left by a previous daemon", orphan.pid);
+            conn.close();
+            stop_userspace_handoff_process(&orphan, Duration::from_secs(3));
+            return;
+        }
         if let Err(err) = self.authorize_ipc_registration(&conn, &msg) {
             log::printf!("control socket: rejected {} registration: {err:#}", go_trim_space(&msg.r#type));
             conn.close();
@@ -564,6 +586,46 @@ impl ProcessManager {
             return;
         }
         self.state.lock().workers.last_worker_registration_failure_at = GoTime::now();
+    }
+
+    /// A worker that registers although no daemon handed it to this one: it
+    /// started before this daemon and is in none of its slots, draining
+    /// entries or hand-over records. A daemon that ended without its
+    /// shutdown (a crash, kill -9; the unit keeps its other processes) left
+    /// it, with its listeners. Go rejected it on every retry (every 2 s),
+    /// which kept the daemon unready and the shared proxy's ports taken; it
+    /// is stopped instead, and its registration is no failure.
+    pub fn orphan_worker_peer(&self, conn: &WorkerConn, msg: &IPCMessage) -> Option<UserspaceWorkerHandoffRecord> {
+        if !matches!(msg.r#type.as_str(), "register" | "register_range" | "register_proxy") {
+            return None;
+        }
+        let pid = conn.stream().peer_pid()?;
+        let started = userspace_worker_process_start_ticks(pid)?;
+        self.orphan_worker_peer_at(msg, pid, started, daemon_start_ticks()?)
+    }
+
+    /// [`Self::orphan_worker_peer`] for a peer `pid` that started at
+    /// `started`, in a daemon that started at `daemon_started` (clock ticks
+    /// since boot). A worker started after the daemon is its own, even
+    /// before its pid is recorded.
+    pub fn orphan_worker_peer_at(&self, msg: &IPCMessage, pid: i64, started: u64, daemon_started: u64) -> Option<UserspaceWorkerHandoffRecord> {
+        if pid <= 0 || pid == std::process::id() as i64 || started == 0 || started >= daemon_started {
+            return None;
+        }
+        let kind = match msg.r#type.as_str() {
+            "register" => WORKER_KIND_RULE,
+            "register_range" => WORKER_KIND_RANGE,
+            "register_proxy" => WORKER_KIND_SHARED,
+            _ => return None,
+        };
+        let st = self.state.lock();
+        let workers = &st.workers;
+        let mut all = workers.rule_workers.values().chain(workers.range_workers.values()).chain(workers.shared_proxy.iter()).chain(workers.draining_workers.iter());
+        if all.any(|wi| wi.process.map(|p| p.pid) == Some(pid)) || workers.preserved_workers.values().any(|record| record.pid == pid) {
+            return None;
+        }
+        let index = if kind == WORKER_KIND_SHARED { 0 } else { msg.worker_index };
+        Some(UserspaceWorkerHandoffRecord { kind: kind.into(), index, pid, start_ticks: started, binary_hash: msg.binary_hash.clone() })
     }
 
     /// Go `expectedIPCProcess`: the process the registering slot runs.
