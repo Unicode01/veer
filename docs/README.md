@@ -44,7 +44,7 @@ VEER_INSTALL_PLUGINS=1 bash <(curl -fsSL https://raw.githubusercontent.com/Unico
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh) -- --no-inherit-stats
 ```
 
-`WEB_BIND=0.0.0.0` 会让管理面接受远程连接。新安装的管理面默认使用 HTTPS（`web_tls: true`，自签证书）；升级已有安装时保持原样，`config.json` 里没有 `web_tls` 的会写成 `false`，继续用明文 HTTP，需要时用 `WEB_TLS=true` 重新部署或改配置后重启开启，`WEB_TLS=false` 则关闭。明文 HTTP 的管理面仅应在受信管理网或 VPN 内使用。详见下文“管理面 HTTPS”。`WEB_AUTH_REALMS` 选择网页登录方式：新安装默认 `system,token`（宿主机管理员账户或访问令牌），升级已有安装时保持原样，没有设置过的写成 `token`，详见下文“网页登录”。对新建非回环配置、首次从回环地址改为远程监听，或在远程监听下显式更换令牌，`deploy.sh` 要求 `web_token`（以及非空的 `plugin_admin_token`）至少包含 24 个字符，一键部署生成的 32 字符随机令牌已满足要求。Veer 运行时为兼容既有及手工管理的配置，只会对远程监听下的短令牌输出安全警告而不会拒绝启动；应安排轮换，但不要在未同步更新 WHMCS/API 客户端时直接更换。
+`WEB_BIND=0.0.0.0` 会让管理面接受远程连接。新安装的管理面默认使用 HTTPS（`web_tls: true`，自签证书）；升级已有安装时保持原样，`config.json` 里没有 `web_tls` 的会写成 `false`，继续用明文 HTTP，需要时用 `WEB_TLS=true` 重新部署或改配置后重启开启，`WEB_TLS=false` 则关闭。明文 HTTP 的管理面仅应在受信管理网或 VPN 内使用。详见下文“管理面 HTTPS”。新安装的 `config.json` 只保存两个令牌的 SHA-256（`web_token_sha256`、`plugin_admin_token_sha256`），令牌本身只在首次安装结束时于终端显示一次，请当场保存；没有终端（如自动化部署）时不显示，可用 `veer token reset --web` 重新生成。升级已有安装时令牌保持原来的写法，见下文“令牌只保存 SHA-256”。`WEB_AUTH_REALMS` 选择网页登录方式：新安装默认 `system,token`（宿主机管理员账户或访问令牌），升级已有安装时保持原样，没有设置过的写成 `token`，详见下文“网页登录”。对新建非回环配置、首次从回环地址改为远程监听，或在远程监听下显式更换令牌，`deploy.sh` 要求 `web_token`（以及非空的 `plugin_admin_token`）至少包含 24 个字符，一键部署生成的 32 字符随机令牌已满足要求。Veer 运行时为兼容既有及手工管理的配置，只会对远程监听下的短令牌输出安全警告而不会拒绝启动；应安排轮换，但不要在未同步更新 WHMCS/API 客户端时直接更换。
 
 `bootstrap.sh` 默认下载最新 [GitHub Release](https://github.com/Unicode01/veer/releases) 中对应架构的 `veer-linux-<arch>.tar.gz`，按同一 release 的 `sha256sums.txt` 校验后，用包内的 `deploy.sh` 安装或热更新；目标机只需运行依赖，不安装 Go、clang 或 Git。安装方式由以下变量控制：
 
@@ -204,6 +204,7 @@ Copy-Item config.example.json config.json
 
 - `web_token` 必须填写真实随机值
 - 不能继续使用 `change-me-to-a-secure-token`
+- 不想在配置里留明文时，改用 `web_token_sha256`（见下文“令牌只保存 SHA-256”）
 
 启动（先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
 
@@ -235,6 +236,7 @@ Authorization: Bearer <web_token>
 - `web_ui_enabled`：是否启用静态 Web UI；关闭后仍保留 `/api/*`、`/metrics`、`/debug/pprof/`、`/healthz`、`/readyz`
 - `web_port`：监听端口
 - `web_token`：API 的 Bearer Token，也是网页登录的访问令牌
+- `web_token_sha256`：代替 `web_token`，只保存令牌的 SHA-256（64 位十六进制）；与 `web_token` 二选一，见下文“令牌只保存 SHA-256”
 - `web_auth_realms`：网页登录方式，`system`（宿主机账户）和 / 或 `token`（访问令牌）；没有这一项时只有 `token`。`deploy.sh` 新安装写为 `["system", "token"]`，见下文“网页登录”
 - `web_session_idle_minutes` / `web_session_max_hours`：网页会话的空闲超时（默认 30 分钟，1–1440）和最长有效期（默认 12 小时，1–720）
 - `web_admin_groups`：除 uid 0 外允许用系统账户登录的组，默认 `["sudo", "wheel"]`；`[]` 表示只允许 uid 0
@@ -249,6 +251,7 @@ Authorization: Bearer <web_token>
 - `plugins_remote_install_enabled`：是否开放远程插件安装、更新、回滚、卸载、仓库/信任管理和代码重载；默认关闭，WebUI 同步隐藏入口。关闭时可向本地受信任插件授予 `exec` 权限；开启后禁止 exec。只能在本机修改配置并重启生效，插件页面和资源/动作访问不受该开关影响
 - `plugins_require_signed_packages`：是否要求插件包带可独立验证的 Ed25519 签名；默认开启。首次出现的发布者可直接在安装审核中确认，无需预先维护信任列表；开发环境可显式关闭后审批未签名包
 - `plugin_admin_token`：插件安装、信任、启停和热加载使用的独立高权限令牌；留空时相关写 API 禁用，非空时必须不同于 `web_token`
+- `plugin_admin_token_sha256`：代替 `plugin_admin_token`，只保存它的 SHA-256；与 `plugin_admin_token` 二选一
 - `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`：插件安装数、暂存数和插件持久状态总量上限；`plugins_repository_refresh_minutes` 控制同时启用插件和远程安装后 TUF 元数据的后台刷新周期
 - `plugins_enabled=true` 时，`lab` / `preview` / `stable` 插件可执行控制脚本；进入外部数据面（TC/XDP/Netfilter）仍需同时开启 `plugins_dataplane_enabled`；`deprecated` 插件始终禁用
 - `plugins_dir`：运行时插件目录，默认 `plugins`
@@ -286,7 +289,7 @@ Authorization: Bearer <web_token>
 WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 
 - **系统账户**（`system`）：用宿主机的账户和密码登录，类似 PVE 的 `root@pam`，登录后身份显示为 `root@system`、`alice@system`。
-- **访问令牌**（`token`）：输入 `config.json` 的 `web_token`，身份显示为 `token`。
+- **访问令牌**（`token`）：输入访问令牌（`web_token`，或 `web_token_sha256` 对应的那个令牌），身份显示为 `token`。
 
 `deploy.sh` 新安装写入 `["system", "token"]`；升级已有安装时，没有这一项的配置写成 `["token"]`，行为和以前一样。用 `WEB_AUTH_REALMS=system,token` 重新部署，或改配置后重启，即可开启系统账户登录。脚本和集成用 `Authorization: Bearer <web_token>` 调 API，不受登录方式影响。
 
@@ -314,6 +317,17 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 - **重启：** 会话用安装目录下 `auth/session.key` 签名，重启和热重启后仍然有效。删除这个文件再重启，所有会话立即失效。
 - **失效条件：** 登出会撤销会话；系统账户改了密码、被锁定、过期或移出管理组，访问令牌会话在 `web_token` 轮换后，都会立即失效。
 - **写操作：** 带 Cookie 的写请求要带登录时下发的 CSRF 令牌，并校验 `Origin`，详见 [API.md](API.md#网页登录与会话)。
+
+**令牌只保存 SHA-256**
+
+`config.json` 可以不存令牌本身，只存它的 SHA-256（64 位十六进制）：`web_token_sha256` 代替 `web_token`，`plugin_admin_token_sha256` 代替 `plugin_admin_token`，每个令牌二选一。客户端、WHMCS 和网页登录照样使用令牌本身，服务端对收到的令牌算 SHA-256 后比较；配置里的哈希值不能当令牌用。部署脚本生成的令牌是 32 位随机字母数字，SHA-256 足以防止从哈希反推；自己指定的令牌要足够长且随机，否则配置泄露后可以被离线穷举。
+
+- **新安装：** `deploy.sh` 只写 SHA-256，令牌在部署结束时于终端显示一次。
+- **已有安装：** 升级保持原来的写法，不会自动转换。需要时在主机上执行 `veer token hash`：把配置里的明文令牌换成 SHA-256，令牌本身不变，客户端不用改；执行前确认令牌已在别处保存，之后本机不再保留它。
+- **忘记令牌或需要轮换：** `veer token reset --web`（或 `--plugin-admin`，可同时给）生成新的随机令牌，只保存它的 SHA-256，并只打印这一次；用旧令牌的客户端要换成新的。
+- 两个命令默认修改 `veer` 所在目录的 `config.json`（`--install-dir`、`--config` 可改），只改令牌那一项，其余内容和顺序不变，都在 `systemctl restart veer` 后生效。改写法或换令牌后，用令牌登录的网页会话需要重新登录。
+- 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露令牌。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
+- v0.4.2 及以前的版本不认识这两项，会因 `web_token` 为空拒绝启动。降级前先把 `web_token_sha256`、`plugin_admin_token_sha256` 改回 `web_token`、`plugin_admin_token`，填入令牌本身。
 
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.md#日志)。
 
@@ -673,7 +687,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 ### 部署要求
 
-- 使用部署脚本生成的随机令牌，分别保存 `web_token` 与 `plugin_admin_token`，不要复用。
+- 使用部署脚本生成的随机令牌，分别保存 `web_token` 与 `plugin_admin_token`，不要复用。新安装的配置只保存它们的 SHA-256；已有安装可用 `veer token hash` 转换（见“令牌只保存 SHA-256”）。
 - 不要把 `config.json`、`forward.db*`、`*.veer-secrets.key` 或部署输出上传到工单、日志平台和制品仓库。
 - 非回环管理监听不得直接暴露在公网明文链路上。反向代理应自行限制来源并校验证书。
 - 只安装来源可信的插件。签名证明发布来源与完整性，不等同于代码安全审计；外部 dataplane 插件会执行受信 eBPF 对象。

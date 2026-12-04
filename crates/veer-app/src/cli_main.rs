@@ -34,11 +34,12 @@ pub const VEER_USAGE: &str = r#"Usage:
   veer kfuncs <command>    optional kernel helper module status and rebuild
   veer hot-restart check   tell whether the next hot restart keeps kernel NAT state
   veer tls <command>       panel certificate fingerprint and renewal
+  veer token <command>     keep panel tokens as SHA-256 only, or issue new ones
   veer version [--json]    show build information
   veer help                show this help
 
-Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
-"veer tls help" for command details.
+Run "veer plugin help", "veer kfuncs help", "veer hot-restart help",
+"veer tls help" or "veer token help" for command details.
 "#;
 
 /// Go `writeVeerUsage`.

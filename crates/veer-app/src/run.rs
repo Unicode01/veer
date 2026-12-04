@@ -264,11 +264,12 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
-    let clis: [(&str, Cli); 4] = [
+    let clis: [(&str, Cli); 5] = [
         ("plugin", crate::plugin_package_cli::run_plugin_package_cli),
         ("kfuncs", crate::kernel_module_cli::run_kernel_helper_cli),
         ("hot-restart", crate::hot_restart_cli::run_hot_restart_cli),
         ("tls", crate::tls_cli::run_tls_cli),
+        ("token", crate::token_cli::run_token_cli),
     ];
     for (command, cli) in clis {
         let (handled, result) = cli(rest, &mut stdout, &mut stderr);

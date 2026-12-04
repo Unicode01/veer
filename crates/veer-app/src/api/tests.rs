@@ -403,6 +403,38 @@ fn route_table_auth_and_method_order() {
     assert_eq!(rec.body_string(), "{\"error\":\"plugin administration API is disabled; configure plugin_admin_token\"}\n");
 }
 
+// A config that keeps only the SHA-256 of its tokens authorizes the same
+// requests; the stored hashes are not tokens.
+#[test]
+fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
+    use crate::management_token::management_token_sha256_hex;
+    let db = open_test_db();
+    let cfg = Arc::new(Config {
+        web_token_sha256: management_token_sha256_hex("tok"),
+        plugin_admin_token_sha256: management_token_sha256_hex("admin-tok"),
+        ..Default::default()
+    });
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
+    let call = |path: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::new("GET", path, Vec::new());
+        r.remote_addr = "127.0.0.1:1".into();
+        for (k, v) in headers {
+            r.header.set(k, v);
+        }
+        serve(&handler, r)
+    };
+    assert_eq!(call("/api/rules", &[("Authorization", "Bearer tok")]).code(), 200);
+    assert_eq!(call("/api/rules", &[("Authorization", &format!("Bearer {}", cfg.web_token_sha256))]).code(), 401);
+    assert_eq!(call("/api/rules", &[]).code(), 401);
+    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", "admin-tok")]);
+    assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
+");
+    let hash = cfg.plugin_admin_token_sha256.clone();
+    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", &hash)]);
+    assert_eq!(rec.body_string(), "{\"authorized\":false,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
+");
+}
+
 #[test]
 fn embedded_web_ui_is_served_like_go() {
     let db = open_test_db();

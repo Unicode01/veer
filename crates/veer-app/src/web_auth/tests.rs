@@ -326,6 +326,42 @@ fn web_login_token_realm() {
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
 }
 
+// A config that keeps only web_token_sha256: the token still signs in,
+// works as Bearer, and the hash itself is no token. Moving the same token
+// from plaintext to the hash (`veer token hash`) ends token sessions once.
+#[test]
+fn web_login_token_realm_with_hashed_token() {
+    let token = "hashed-web-token-0123456789abcd".to_string();
+    let mut f = WebAuthFixture::new(|cfg| cfg.web_token = token.clone());
+    let plain = f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[from_addr("198.51.100.7:5000")]);
+    let plain_fingerprint = f.auth.token_fingerprint();
+    f.cfg.web_token = String::new();
+    f.cfg.web_token_sha256 = crate::management_token::management_token_sha256_hex(&token);
+    f.build();
+    assert_ne!(f.auth.token_fingerprint(), plain_fingerprint);
+    let rec = f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&plain.cookie)]);
+    assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
+
+    let hash = f.cfg.web_token_sha256.clone();
+    assert_eq!(
+        f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &hash)), &[from_addr("198.51.100.7:5000")]).code(),
+        401,
+        "the stored hash is not a token"
+    );
+    let login = f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[from_addr("198.51.100.7:5000")]);
+    assert_eq!(login.view.identity.clone().unwrap().name, "token");
+    assert_eq!(f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&login.cookie)]).code(), 200);
+    let bearer = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_header("Authorization", &format!("Bearer {token}"))]));
+    assert!(bearer.authenticated && bearer.identity.unwrap().via == "bearer");
+    let rejected = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_header("Authorization", &format!("Bearer {hash}"))]));
+    assert!(!rejected.authenticated);
+    // A new token (`veer token reset`) ends the sessions of the old one.
+    f.cfg.web_token_sha256 = crate::management_token::management_token_sha256_hex("another-web-token-0123456789ab");
+    f.build();
+    let rec = f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&login.cookie)]);
+    assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
+}
+
 // TestWebSessionIdleAndAbsoluteExpiry.
 #[test]
 fn web_session_idle_and_absolute_expiry() {

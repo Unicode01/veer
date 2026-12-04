@@ -57,10 +57,11 @@ use crate::gohttp::mux::ServeMux;
 use crate::gohttp::server::ServerParams;
 use crate::gohttp::{self, BoxHandler, Handler, Request, ResponseWriter};
 use crate::gosync::Mutex;
+use crate::management_token::management_token_matches;
 use crate::model::Config;
 use crate::procmgr::ProcessManager;
 use crate::web_auth::{
-    constant_time_eq, go_fields, load_or_create_web_session_key, log_web_auth_startup, new_web_auth, web_auth_state_from_request, WebAuth,
+    go_fields, load_or_create_web_session_key, log_web_auth_startup, new_web_auth, web_auth_state_from_request, WebAuth,
     WebAuthOptions, WEB_AUTH_REASON_HEADER,
 };
 
@@ -786,9 +787,8 @@ pub fn require_plugin_admin_request(w: &mut ResponseWriter, r: &Request, cfg: Op
 /// Go `authorizedPluginAdminRequest`.
 pub fn authorized_plugin_admin_request(cfg: Option<&Config>, r: Option<&Request>) -> bool {
     let (Some(cfg), Some(r)) = (cfg, r) else { return false };
-    let expected = go_trim_space(&cfg.plugin_admin_token);
     let provided = go_trim_space(r.header.get(PLUGIN_ADMIN_TOKEN_HEADER));
-    !expected.is_empty() && !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    management_token_matches(cfg.plugin_admin_token_digest().as_ref(), provided)
 }
 
 /// Go `authStaticMiddleware`.
@@ -810,11 +810,10 @@ pub fn authorized_api_request(cfg: Option<&Config>, r: Option<&Request>) -> bool
     if let Some(state) = web_auth_state_from_request(r) {
         return state.identity.is_some();
     }
-    let expected = go_trim_space(&cfg.web_token);
     let header = go_trim_space(r.header.get("Authorization"));
     let fields = go_fields(header);
     let token = if fields.len() == 2 && veer_gocompat::strings::equal_fold(fields[0], "Bearer") { fields[1] } else { "" };
-    !expected.is_empty() && !token.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes())
+    management_token_matches(cfg.web_token_digest().as_ref(), token)
 }
 
 /// Go `writeJSON`: Content-Type application/json, the status, then

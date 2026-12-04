@@ -38,6 +38,7 @@ use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM, WEB_AUT
 use crate::gohttp::cookie::{set_cookie, Cookie, SameSite};
 use crate::gohttp::{self, BoxHandler, Request, ResponseWriter};
 use crate::gosync::Mutex;
+use crate::management_token::management_token_matches;
 use crate::model::{Config, WebSessionTicket};
 use crate::system_accounts::{default_system_account_files, new_system_account_store, SystemAccountFiles, SystemAccountStore, SystemLoginPolicy};
 use crate::web_auth_api::WEB_AUTH_LOGIN_PATH;
@@ -508,8 +509,14 @@ impl WebAuth {
         raw_url_encode(&self.mac(&["csrf", &ticket.id])[..18])
     }
 
-    /// Go `tokenFingerprint`.
+    /// Go `tokenFingerprint`. With web_token_sha256 the MAC covers the
+    /// hash (under its own label); a plaintext web_token keeps Go's value,
+    /// so its sessions survive an upgrade.
     pub fn token_fingerprint(&self) -> String {
+        let hashed = go_trim_space(&self.cfg.web_token_sha256).to_ascii_lowercase();
+        if !hashed.is_empty() {
+            return raw_url_encode(&self.mac(&["token-sha256", &hashed])[..16]);
+        }
         raw_url_encode(&self.mac(&["token", go_trim_space(&self.cfg.web_token)])[..16])
     }
 
@@ -525,8 +532,7 @@ impl WebAuth {
 
     /// Go `bearerMatches`.
     pub fn bearer_matches(&self, token: &str) -> bool {
-        let expected = go_trim_space(&self.cfg.web_token);
-        !expected.is_empty() && !token.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes())
+        management_token_matches(self.cfg.web_token_digest().as_ref(), token)
     }
 
     /// Go `newSession`: issues a session and sets its cookie.

@@ -141,6 +141,7 @@ pub mod managed_network_runtime;
 #[cfg(target_os = "linux")]
 pub mod managed_network_runtime_linux;
 pub mod managed_network_support;
+pub mod management_token;
 pub mod network_inventory_stability;
 pub mod panel_relay;
 pub mod plugin_action_schema;
@@ -350,6 +351,7 @@ pub mod shared_proxy_tls;
 pub mod shared_site_domain;
 pub mod system_accounts;
 pub mod tls_cli;
+pub mod token_cli;
 pub mod userspace_accept;
 pub mod userspace_binding;
 pub mod userspace_hotrestart;

@@ -28,6 +28,7 @@
 //! cases are a Go bug Rust fixes (`tls fingerprint -h`, `tls regenerate
 //! -h`: Go prints the usage, then panics with exit 2): Go's trace is
 //! recorded as `<go panic>`, and Rust must print the same usage and exit 0.
+//! The top-level usage lists `veer token`, which Go did not have.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -134,7 +135,25 @@ fn normalize_text(text: &str, work: &str, case: &Value) -> String {
 
 /// Go's recorded expectation for the build under test: the platform and
 /// the kernel helper are build inputs.
+/// The top-level usage Go printed. `veer token` came after the Go daemon,
+/// so wherever Go printed this, Rust prints crate::cli_main::VEER_USAGE.
+const GO_VEER_USAGE: &str = r#"Usage:
+  veer [--config FILE]     run the Veer daemon (the installed service does this)
+  veer plugin <command>    plugin development, packaging, state backup and repositories
+  veer kfuncs <command>    optional kernel helper module status and rebuild
+  veer hot-restart check   tell whether the next hot restart keeps kernel NAT state
+  veer tls <command>       panel certificate fingerprint and renewal
+  veer version [--json]    show build information
+  veer help                show this help
+
+Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
+"veer tls help" for command details.
+"#;
+
 fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
+    for text in [&mut want.stdout, &mut want.stderr] {
+        *text = text.replace(GO_VEER_USAGE, crate::cli_main::VEER_USAGE);
+    }
     if case["go_panics"].as_bool() == Some(true) {
         // A Go bug fixed on purpose: `veer tls fingerprint -h` and `tls
         // regenerate -h` print the usage, then Go dereferences the nil

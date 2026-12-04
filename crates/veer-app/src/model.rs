@@ -232,10 +232,16 @@ veer_gocompat::go_json_struct! {
         pub web_bind: String => "web_bind",
         pub web_ui_enabled_setting: Option<Box<bool>> => "web_ui_enabled" [omitempty],
         pub web_token: String => "web_token",
+        /// The lowercase hex SHA-256 of the web token, in place of web_token
+        /// (crate::management_token). Not in Go.
+        pub web_token_sha256: String => "web_token_sha256" [omitempty],
         pub web_tls_setting: Option<Box<bool>> => "web_tls" [omitempty],
         pub web_tls_cert_file: String => "web_tls_cert_file" [omitempty],
         pub web_tls_key_file: String => "web_tls_key_file" [omitempty],
         pub plugin_admin_token: String => "plugin_admin_token" [omitempty],
+        /// The lowercase hex SHA-256 of the plugin admin token, in place of
+        /// plugin_admin_token. Not in Go.
+        pub plugin_admin_token_sha256: String => "plugin_admin_token_sha256" [omitempty],
         pub web_auth_realms_setting: GoSlice<String> => "web_auth_realms" [omitempty],
         pub web_session_idle_minutes: i64 => "web_session_idle_minutes" [omitempty] as "int",
         pub web_session_max_hours: i64 => "web_session_max_hours" [omitempty] as "int",

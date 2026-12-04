@@ -64,10 +64,12 @@ startup with the exact message shown.
 | `web_bind` | `WebBind string` | `127.0.0.1` | trim; strip one pair of `[...]`; empty -> `127.0.0.1` (`config.go:237-246`). Remote exposure = not `localhost`/`localhost.` and not a loopback IP literal (`api.go:615-628`) | api.go, api_tls.go:230, panel_relay.go |
 | `web_ui_enabled` | `*bool` | true | `WebUIEnabled()` nil -> true (`config.go:300-305`); off -> `/` returns 404 (`api.go:222-233`) | api.go |
 | `web_token` | `WebToken string` | — (required) | checked for whitespace/control chars **before** trim: `web_token must not contain whitespace or control characters` (`config.go:106-108,194-201`); then trimmed; empty -> `web_token must not be empty`; `change-me-to-a-secure-token` -> `web_token must not use the example placeholder value` (`config.go:114-121`) | api.go, web_auth.go |
+| `web_token_sha256` | Rust only (after Go) | "" | trimmed, lowercased; must be 64 hex digits: `web_token_sha256 must be 64 hexadecimal digits (the SHA-256 of the token)`; with a non-empty `web_token`: `set either web_token or web_token_sha256, not both`; neither set -> `web_token must not be empty`; the hash of the placeholder is rejected. The daemon compares SHA-256 digests for both forms (`management_token.rs`) | api.rs, web_auth.rs |
 | `web_tls` | `WebTLSSetting *bool` | **false** (absent = plain HTTP) | `WebTLSEnabled()` = set and true (`config.go:282-284`) | api.go:132, panel_relay.go, web_auth.go, tls_cli.go |
 | `web_tls_cert_file` | `string` | "" | trimmed; must be set together with key: `web_tls_cert_file and web_tls_key_file must be set together` (`config.go:128-132`). Relative paths resolve against the working dir `.` (`api.go:134`, `api_tls.go:110-115`) | api_tls.go |
 | `web_tls_key_file` | `string` | "" | as above | api_tls.go |
 | `plugin_admin_token` | `string` | "" (admin API off) | if non-empty: same whitespace check (`config.go:109-113`); trimmed; placeholder `change-me-to-a-separate-plugin-admin-token` rejected; must differ from web_token: `plugin_admin_token must differ from web_token` (`config.go:122-127`). `PluginAdminAPIEnabled()` = non-empty (`config.go:361-363`) | api.go |
+| `plugin_admin_token_sha256` | Rust only (after Go) | "" | as `web_token_sha256`; must differ from the web token in either form; enables the admin API like a non-empty `plugin_admin_token` | api.rs |
 | `web_auth_realms` | `[]string` | `["token"]` when absent/null | if non-nil: empty -> `web_auth_realms must list at least one of "system", "token"`; each lower+trim, must be `system`/`token` else `web_auth_realms: unknown realm %q (use "system" or "token")`; dedup keeps order (`config_web_auth.go:27-44`); getter `config_web_auth.go:77-82` | web_auth.go |
 | `web_session_idle_minutes` | `int` | 30 | negative -> error `web_session_idle_minutes and web_session_max_hours must not be negative`; 0 -> 30; clamp [1, 1440] (`config_web_auth.go:45-48`) | web_auth.go |
 | `web_session_max_hours` | `int` | 12 | same check; 0 -> 12; clamp [1, 720] (`config_web_auth.go:45-49`) | web_auth.go |
@@ -224,7 +226,15 @@ hardcoded defaults equal `config.example.json` except the two tokens,
    written with `json.dump(indent=2, ensure_ascii=False)` + `\n` (`:1671-1673`).
 8. `load_config_runtime_values` reads back `web_bind`, `web_ui_enabled`,
    `web_tls`, `web_auth_realms`, `web_port`, `web_token`, `plugins_dir`
-   (`:1677-1701`). bootstrap.sh reads `plugins_enabled` and `plugins_dir`
+   (`:1677-1701`).
+9. After Go (Rust daemon): a new file keeps each token as `*_sha256` in the
+   place of the plaintext member (an empty `plugin_admin_token` stays as is);
+   an existing file keeps the form it has, and `WEB_TOKEN=`/`PLUGIN_ADMIN_TOKEN=`
+   replace a stored hash with the hash of the new token. Length and
+   placeholder checks apply to plaintext only; `plugin_admin_token != web_token`
+   compares digests. The token is printed once at the end of a new install
+   on a terminal; `load_config_runtime_values` reports `*_HASHED` instead of
+   a token it cannot read. bootstrap.sh reads `plugins_enabled` and `plugins_dir`
    (`bootstrap.sh:1382-1411`).
 
 Consequence: deployed configs normally contain every key with explicit
@@ -278,7 +288,10 @@ Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
 "veer tls help" for command details.
 ```
 
-`veer help <anything>` ignores the rest.
+`veer help <anything>` ignores the rest. The Rust daemon adds the line
+`  veer token <command>     keep panel tokens as SHA-256 only, or issue new ones`
+after `veer tls` and names `"veer token help"` in the last sentence (2.9);
+the CLI corpus test expects that text wherever Go printed the usage.
 
 ### 2.3 Daemon flags (`run.go:72-78`)
 
@@ -461,6 +474,24 @@ install dir) and print to **stderr**
   -> deploy fails (or warns with `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1`) printing the
   last output line. Fields read: `plugins_dir`, `plugins[].{status,problem,dir,id,version,reason}`.
   argv asserted by `scripts/verify-platform-behavior.py:358-361`.
+
+### 2.9 `veer token` (Rust only, `token_cli.rs`)
+
+- Subcommands `hash`, `reset`, `help|-h|--help`; errors `token subcommand is required`,
+  `unknown token subcommand %q`. Both take `--install-dir DIR` (default: the
+  binary's directory) and `--config FILE` (default `<install-dir>/config.json`).
+- Both edit the file in place: only the token members change (replaced, or
+  inserted after the web token, indented like it), the result must pass the
+  daemon's validation before it replaces the file (temporary file, rename,
+  mode 0600). Neither signals the daemon: stderr says to restart the service.
+- `veer token hash`: the config must load first; each non-empty `web_token` /
+  `plugin_admin_token` becomes `web_token_sha256` / `plugin_admin_token_sha256`;
+  stdout one line `<plain key> -> <hash key>` per token; none left: stderr
+  `<path> keeps no plaintext token; nothing to do`, exit 0.
+- `veer token reset [--web] [--plugin-admin]`: at least one flag
+  (`choose the token to reset: --web, --plugin-admin or both`); a config with
+  both forms of a token is refused; a new 32-character [A-Za-z0-9] token per
+  flag, stored as its hash; stdout `<plain key>: <token>` per token.
 
 ---
 
