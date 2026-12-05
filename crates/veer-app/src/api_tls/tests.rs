@@ -132,3 +132,181 @@ fn missing_and_mismatched_files_are_reported_like_go() {
     let err = setup_panel_tls(Some(&cfg), &base(&dir)).unwrap_err();
     assert!(format!("{err:#}").starts_with("web TLS file: stat "), "{err:#}");
 }
+
+/// One in-memory handshake of `client` with the panel: the group both
+/// sides agreed on and whether it took a HelloRetryRequest, or the error.
+fn panel_handshake(panel: &PanelTls, client: Arc<rustls::ClientConfig>) -> Result<(rustls::NamedGroup, bool), rustls::Error> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::clone(&panel.config)).unwrap();
+    let mut client = rustls::ClientConnection::new(client, name).unwrap();
+    for _ in 0..16 {
+        let mut flight = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut flight).unwrap();
+        }
+        if !flight.is_empty() {
+            server.read_tls(&mut flight.as_slice()).unwrap();
+            server.process_new_packets()?;
+        }
+        let mut flight = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut flight).unwrap();
+        }
+        if !flight.is_empty() {
+            client.read_tls(&mut flight.as_slice()).unwrap();
+            client.process_new_packets()?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            let group = server.negotiated_key_exchange_group().unwrap().name();
+            assert_eq!(client.negotiated_key_exchange_group().map(|g| g.name()), Some(group));
+            let retried = client.handshake_kind() == Some(rustls::HandshakeKind::FullWithHelloRetryRequest);
+            return Ok((group, retried));
+        }
+    }
+    panic!("handshake did not finish");
+}
+
+fn client_with(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, versions: &[&'static rustls::SupportedProtocolVersion]) -> Arc<rustls::ClientConfig> {
+    let provider = rustls::crypto::CryptoProvider { kx_groups: groups, ..rustls::crypto::ring::default_provider() };
+    crate::gohttp::testclient::insecure_client_config_with(provider, versions, &[b"http/1.1"])
+}
+
+#[test]
+fn panel_key_exchange_is_hybrid_or_p384() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    use rustls::NamedGroup;
+    let dir = TempDir::new();
+    let panel = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
+    let tls13: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let tls12: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    // A browser's list: the hybrid first, its X25519 half shared.
+    let got = panel_handshake(&panel, client_with(vec![kx::X25519MLKEM768, X25519, SECP256R1, SECP384R1], rustls::DEFAULT_VERSIONS)).unwrap();
+    assert_eq!(got, (NamedGroup::X25519MLKEM768, false));
+    assert_eq!(panel_handshake(&panel, client_with(vec![kx::X25519MLKEM768], tls13)).unwrap(), (NamedGroup::X25519MLKEM768, false));
+    // Without the hybrid: P-384, after a retry when the client guessed X25519.
+    assert_eq!(panel_handshake(&panel, client_with(vec![X25519, SECP256R1, SECP384R1], tls13)).unwrap(), (NamedGroup::secp384r1, true));
+    assert_eq!(panel_handshake(&panel, client_with(vec![SECP384R1], tls13)).unwrap(), (NamedGroup::secp384r1, false));
+    assert_eq!(panel_handshake(&panel, client_with(vec![kx::X25519MLKEM768, X25519, SECP384R1], tls12)).unwrap(), (NamedGroup::secp384r1, false));
+    // X25519 or P-256 alone is no longer enough.
+    for groups in [vec![X25519], vec![SECP256R1], vec![X25519, SECP256R1]] {
+        assert!(panel_handshake(&panel, client_with(groups, rustls::DEFAULT_VERSIONS)).is_err());
+    }
+    // The test clients of the other suites (ring's default groups) still connect.
+    let got = panel_handshake(&panel, crate::gohttp::testclient::insecure_client_config(&[b"h2"])).unwrap();
+    assert_eq!(got.0, NamedGroup::secp384r1);
+}
+
+#[test]
+fn old_p256_self_signed_certificate_is_kept_until_regenerated() {
+    let dir = TempDir::new();
+    let (cert_path, key_path) = panel_tls_paths(&base(&dir));
+    let names = panel_certificate_names(None);
+    let now = GoTime::now();
+    let (cert_pem, key_pem) = x509::generate_self_signed_on(
+        &x509::P256,
+        "Veer panel",
+        &names,
+        now.add(-PANEL_TLS_BACKDATE).unix_sec(),
+        now.add(PANEL_TLS_VALIDITY).unix_sec(),
+    )
+    .unwrap();
+    veer_gocompat::os::mkdir_all(&path_dir(&cert_path), 0o700).unwrap();
+    write_panel_tls_file(&key_path, &key_pem, 0o600).unwrap();
+    write_panel_tls_file(&cert_path, &cert_pem, 0o644).unwrap();
+    let old = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
+    let (fingerprint, leaf) = panel_certificate_file_fingerprint(&cert_path).unwrap();
+    assert!(leaf.has_p256_key() && old.fingerprint == fingerprint, "an existing P-256 certificate must be kept");
+    // It is served with the new key exchange.
+    assert_eq!(panel_handshake(&old, crate::gohttp::testclient::insecure_client_config(&[b"h2"])).unwrap().0, rustls::NamedGroup::secp384r1);
+    // As a configured certificate it is noted; a P-384 one is not.
+    let old_pair = load_x509_key_pair(&cert_path, &key_path).unwrap();
+    assert!(p256_chain_note(&old_pair).is_some_and(|note| note.starts_with("its own key is ECDSA P-256")));
+    let mut chained = old_pair.clone();
+    chained.chain = vec![old_pair.chain[0].clone(), old_pair.chain[0].clone()];
+    assert!(p256_chain_note(&chained).is_some_and(|note| note.starts_with("an issuing CA certificate") && note.contains("; its own key")));
+    // `veer tls regenerate` writes a P-384 one.
+    let renewed = write_self_signed_panel_certificate(&cert_path, &key_path, &names, &GoTime::now()).unwrap();
+    assert_eq!(p256_chain_note(&renewed), None);
+    assert_eq!(renewed.leaf.public_key_name(), "ECDSA P-384");
+    let new = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
+    assert!(new.fingerprint != old.fingerprint && new.fingerprint == panel_certificate_fingerprint(&renewed.chain[0]));
+}
+
+/// Go's crypto/tls (1.24 or later) against the panel: the Go program of
+/// tests/gocompat/tls_kx_interop.go.txt, built and named by
+/// VEER_TEST_TLS_KX_GO, connects as a client with several curve lists,
+/// then serves this panel's own certificate files (Go reading Rust's P-384
+/// key is what a rollback to v0.4.2 does) to a Rust client that offers
+/// only X25519MLKEM768. Run with --ignored on Windows or Linux:
+///   go build -o $TMP/tls-kx-interop tls_kx_interop.go   (the .txt copied to .go)
+///   VEER_TEST_TLS_KX_GO=$TMP/tls-kx-interop cargo test ... riir_panel_tls_kx_interop -- --ignored
+#[test]
+#[ignore = "needs VEER_TEST_TLS_KX_GO (tests/gocompat/tls_kx_interop.go.txt)"]
+fn riir_panel_tls_kx_interop() {
+    use std::io::{BufRead, BufReader, Write};
+    let go = std::env::var("VEER_TEST_TLS_KX_GO").unwrap_or_default();
+    if go.is_empty() {
+        eprintln!("set VEER_TEST_TLS_KX_GO to a build of tests/gocompat/tls_kx_interop.go.txt");
+        return;
+    }
+    let dir = TempDir::new();
+    let panel = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = Arc::clone(&panel.config);
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(tcp) = tcp else { continue };
+            let config = Arc::clone(&config);
+            std::thread::spawn(move || {
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), tcp);
+                if tls.conn.complete_io(&mut tls.sock).is_err() {
+                    return;
+                }
+                let group = tls.conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name())).unwrap_or_default();
+                let _ = writeln!(tls, "{group}");
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.conn.complete_io(&mut tls.sock);
+            });
+        }
+    });
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new(&go).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for (curves, version, want) in [
+        ("default", "tls13", "ok TLS1.3 X25519MLKEM768 panel X25519MLKEM768"),
+        ("X25519MLKEM768", "tls13", "ok TLS1.3 X25519MLKEM768 panel X25519MLKEM768"),
+        ("X25519,P256,P384", "tls13", "ok TLS1.3 CurveP384 panel secp384r1"),
+        ("default", "tls12", "ok TLS1.2 CurveP384 panel secp384r1"),
+    ] {
+        assert_eq!(run(&["client", &addr, curves, version]), want, "Go client {curves} {version}");
+    }
+    let refused = run(&["client", &addr, "X25519,P256", "tls13"]);
+    assert!(refused.starts_with("error "), "Go client without P-384 or the hybrid: {refused}");
+
+    // Go serves the panel's files; a Rust client offering only the hybrid.
+    let (cert_path, key_path) = panel_tls_paths(&base(&dir));
+    let mut server = std::process::Command::new(&go)
+        .args(["server", &cert_path, &key_path])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let go_addr: std::net::SocketAddr = lines.next().unwrap().unwrap().parse().expect("Go server address");
+    let tcp = std::net::TcpStream::connect(go_addr).unwrap();
+    let client = client_with(vec![kx::X25519MLKEM768], &[&rustls::version::TLS13]);
+    let conn = rustls::ClientConnection::new(client, rustls::pki_types::ServerName::try_from("localhost").unwrap()).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut seen = String::new();
+    BufReader::new(&mut tls).read_line(&mut seen).unwrap();
+    assert_eq!(seen.trim(), "X25519MLKEM768", "the group the Go server saw");
+    assert_eq!(tls.conn.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
+    let served = tls.conn.peer_certificates().unwrap()[0].to_vec();
+    assert_eq!(panel_certificate_fingerprint(&served), panel.fingerprint, "Go did not serve the panel's P-384 certificate");
+    writeln!(tls, "rust client ok").unwrap();
+    tls.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "server got rust client ok");
+    let _ = server.wait();
+}

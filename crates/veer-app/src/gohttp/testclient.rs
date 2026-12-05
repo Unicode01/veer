@@ -143,8 +143,17 @@ impl ServerCertVerifier for NoVerify {
 /// A client config that accepts any certificate (Go's InsecureSkipVerify)
 /// and offers `alpn`.
 pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
+    insecure_client_config_with(rustls::crypto::ring::default_provider(), rustls::DEFAULT_VERSIONS, alpn)
+}
+
+/// [`insecure_client_config`] on `provider` with `versions`.
+pub fn insecure_client_config_with(
+    provider: rustls::crypto::CryptoProvider,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    alpn: &[&[u8]],
+) -> Arc<rustls::ClientConfig> {
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
         .expect("versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))

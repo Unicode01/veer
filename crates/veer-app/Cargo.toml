@@ -114,6 +114,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# api_tls/kx.rs: ML-KEM-768 (FIPS 203) for the panel's X25519MLKEM768 key
+# exchange, which ring lacks. Cryspen's formally verified implementation
+# (the code OpenSSH and NSS ship), pure Rust, portable backend only: no C
+# toolchain for cargo-zigbuild and nothing per-CPU to dispatch.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768", "alloc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # umask(2) without unsafe code (process_security.rs); cap-std depends on it

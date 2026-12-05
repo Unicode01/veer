@@ -1,0 +1,96 @@
+// The Go side of api_tls/tests.rs riir_panel_tls_kx_interop: Go's
+// crypto/tls (Go 1.24 or later: X25519MLKEM768, ConnectionState.CurveID)
+// against the panel's key exchange. Kept as .txt so the tree has no Go;
+// copy it to tls_kx_interop.go and `go build` it.
+//
+//	tls-kx-interop client <addr> <curves|default> <tls13|tls12>
+//	    one handshake; prints "ok <version> <curve> panel <the group the
+//	    panel reported>" or "error <reason>"
+//	tls-kx-interop server <cert file> <key file>
+//	    serves the files (tls.LoadX509KeyPair, as Go's panel does) with
+//	    only X25519MLKEM768; prints its address, then "server got <line>"
+package main
+
+import (
+	"bufio"
+	"crypto/tls"
+	"fmt"
+	"os"
+	"strings"
+)
+
+var curveNames = map[string]tls.CurveID{
+	"X25519MLKEM768": tls.X25519MLKEM768,
+	"X25519":         tls.X25519,
+	"P256":           tls.CurveP256,
+	"P384":           tls.CurveP384,
+}
+
+func client(addr, curves, version string) {
+	cfg := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", MinVersion: tls.VersionTLS12}
+	if curves != "default" {
+		for _, name := range strings.Split(curves, ",") {
+			cfg.CurvePreferences = append(cfg.CurvePreferences, curveNames[name])
+		}
+	}
+	cfg.MaxVersion = tls.VersionTLS13
+	if version == "tls12" {
+		cfg.MaxVersion = tls.VersionTLS12
+	}
+	conn, err := tls.Dial("tcp", addr, cfg)
+	if err != nil {
+		fmt.Println("error", err)
+		return
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		fmt.Println("error", err)
+		return
+	}
+	name := map[uint16]string{tls.VersionTLS13: "TLS1.3", tls.VersionTLS12: "TLS1.2"}[state.Version]
+	fmt.Printf("ok %s %s panel %s\n", name, state.CurveID, strings.TrimSpace(line))
+}
+
+func server(certFile, keyFile string) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		fmt.Println("error", err)
+		os.Exit(1)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		fmt.Println("error", err)
+		os.Exit(1)
+	}
+	fmt.Println(ln.Addr())
+	conn, err := ln.Accept()
+	if err != nil {
+		fmt.Println("error", err)
+		os.Exit(1)
+	}
+	tlsConn := conn.(*tls.Conn)
+	if err := tlsConn.Handshake(); err != nil {
+		fmt.Println("error", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(tlsConn, "%s\n", tlsConn.ConnectionState().CurveID)
+	line, _ := bufio.NewReader(tlsConn).ReadString('\n')
+	fmt.Println("server got", strings.TrimSpace(line))
+	tlsConn.Close()
+}
+
+func main() {
+	if len(os.Args) == 5 && os.Args[1] == "client" {
+		client(os.Args[2], os.Args[3], os.Args[4])
+		return
+	}
+	if len(os.Args) == 4 && os.Args[1] == "server" {
+		server(os.Args[2], os.Args[3])
+		return
+	}
+	fmt.Fprintln(os.Stderr, "usage: tls-kx-interop client <addr> <curves|default> <tls13|tls12> | server <cert> <key>")
+	os.Exit(2)
+}

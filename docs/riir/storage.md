@@ -704,7 +704,8 @@ Operation payloads are normalized before encryption (decode with
   `./tls/panel.key` (`:32-34,77-80`).
 - Kept across restarts; regenerated only if unreadable, outside validity, or
   via `veer tls regenerate` (`:119-138`, `internal/app/tls_cli.go:138-160`).
-- Generation (`internal/app/api_tls.go:247-282`): ECDSA P-256; serial random
+- Generation (`internal/app/api_tls.go:247-282`): ECDSA P-256 (Rust since
+  2026-12: P-384 with SHA-384; existing P-256 pairs are kept); serial random
   < 2^128; subject `CN="Veer panel"` (+ `" " + second DNS name`), `O=Veer`;
   NotBefore = now−1h, NotAfter = now+10y; KeyUsage DigitalSignature,
   ExtKeyUsage ServerAuth; SANs: `localhost`, hostname, 127.0.0.1, ::1, the

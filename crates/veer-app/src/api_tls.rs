@@ -1,18 +1,23 @@
 //! Port of internal/app/api_tls.go: the panel's TLS certificate.
 //!
 //! With web_tls on and no web_tls_cert_file/web_tls_key_file, the panel
-//! uses a self-signed ECDSA P-256 certificate it creates once under tls/
-//! in its working directory (tls/panel.crt 0644, tls/panel.key 0600, PEM
+//! uses a self-signed certificate it creates once under tls/ in its
+//! working directory (tls/panel.crt 0644, tls/panel.key 0600, PEM
 //! `CERTIFICATE` and SEC1 `EC PRIVATE KEY`, written key first through a
 //! temporary file and a rename) and keeps while it is valid, so Go and
 //! Rust read each other's files and the fingerprint survives upgrades and
-//! rollbacks. A configured certificate is re-read on a handshake at least
-//! 30 s after the last check when its files changed (size or mtime).
+//! rollbacks. New certificates have an ECDSA P-384 key (Go and Rust
+//! before December 2026 made P-256, which is kept and logged; `veer tls
+//! regenerate` replaces it; x509::generate_self_signed says why). A
+//! configured certificate is re-read on a handshake at least 30 s after
+//! the last check when its files changed (size or mtime).
 //!
 //! TLS is rustls with the ring provider: TLS 1.2 and 1.3, ALPN h2 and
-//! http/1.1 like Go's `ServeTLS`. Go's defaults that ring lacks: the
-//! X25519MLKEM768 and P-521 key exchanges and P-521 keys (deviation).
+//! http/1.1 like Go's `ServeTLS`. Key exchange is X25519MLKEM768 or P-384
+//! only (kx.rs; deviation: Go also offers X25519, P-256 and P-521). P-521
+//! keys, which ring lacks, are refused (deviation).
 
+pub mod kx;
 pub mod x509;
 
 use std::sync::Arc;
@@ -112,9 +117,10 @@ impl ResolvesServerCert for ReloadingResolver {
     }
 }
 
-/// Go's `tls.Config{MinVersion: tls.VersionTLS12}` served by `ServeTLS`.
+/// Go's `tls.Config{MinVersion: tls.VersionTLS12}` served by `ServeTLS`,
+/// with the key exchanges of kx.rs.
 fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<Arc<rustls::ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(kx::panel_crypto_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .context("tls config")?
@@ -131,6 +137,7 @@ pub fn setup_panel_tls(cfg: Option<&Config>, base_dir: &str) -> Result<PanelTls>
         let key_file = resolve_panel_tls_path(base_dir, &cfg.web_tls_key_file);
         let source = Arc::new(ReloadingPanelCertificate::new(&cert_file, &key_file, Arc::new(GoTime::now)));
         let pair = source.load()?;
+        log_p256_chain(&cert_file, &pair);
         let config = server_config(Arc::new(ReloadingResolver(Arc::clone(&source))))?;
         return Ok(PanelTls {
             config,
@@ -146,9 +153,36 @@ pub fn setup_panel_tls(cfg: Option<&Config>, base_dir: &str) -> Result<PanelTls>
     let fingerprint = panel_certificate_fingerprint(&pair.chain[0]);
     if created {
         veer_gocompat::log::printf!("web TLS: created a self-signed certificate {cert_path} (sha256 {fingerprint})");
+    } else if pair.leaf.has_p256_key() {
+        veer_gocompat::log::printf!(
+            "web TLS: the self-signed certificate {cert_path} has an ECDSA P-256 key; new ones are P-384. `veer tls regenerate` and a restart replace it (the fingerprint changes)"
+        );
     }
     let config = server_config(Arc::new(FixedResolver(Arc::clone(&pair.certified))))?;
     Ok(PanelTls { config, fingerprint, self_signed: true, cert_path, source: None, self_cert: Some(pair) })
+}
+
+/// Logs a configured certificate whose chain has an ECDSA P-256 key
+/// ([`p256_chain_note`]).
+fn log_p256_chain(cert_file: &str, pair: &KeyPair) {
+    if let Some(note) = p256_chain_note(pair) {
+        veer_gocompat::log::printf!("web TLS: {cert_file}: {note}");
+    }
+}
+
+/// What to say about ECDSA P-256 keys in a configured chain: Chrome stops
+/// trusting P-256 CA keys on 2027-03-15 and asks servers to move their own
+/// keys off P-256. None without one.
+fn p256_chain_note(pair: &KeyPair) -> Option<String> {
+    let p256 = |der: &Vec<u8>| x509::parse_certificate(der).is_ok_and(|leaf| leaf.has_p256_key());
+    let mut notes = Vec::new();
+    if pair.chain.iter().skip(1).any(p256) {
+        notes.push("an issuing CA certificate in it has an ECDSA P-256 key, which Chrome stops trusting on 2027-03-15: get the certificate from a CA with a P-384 or RSA key");
+    }
+    if pair.chain.first().is_some_and(p256) {
+        notes.push("its own key is ECDSA P-256, which Chrome asks servers to move off: prefer a P-384 or RSA-3072 key");
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// Go `resolvePanelTLSPath`.
@@ -421,6 +455,7 @@ impl ReloadingPanelCertificate {
             }
             Ok(pair) => {
                 veer_gocompat::log::printf!("web TLS: reloaded {} (sha256 {})", self.cert_file, panel_certificate_fingerprint(&pair.chain[0]));
+                log_p256_chain(&self.cert_file, &pair);
                 Some(pair)
             }
         }

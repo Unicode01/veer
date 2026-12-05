@@ -1,5 +1,5 @@
 //! The parts of Go's `crypto/x509` and `crypto/tls` the panel certificate
-//! needs: a self-signed ECDSA P-256 certificate laid out like
+//! needs: a self-signed ECDSA certificate laid out like
 //! `x509.CreateCertificate` lays out the panel's template, the SEC1 key of
 //! `x509.MarshalECPrivateKey`, a reader for the certificate fields the
 //! daemon looks at (validity, names), `Certificate.VerifyHostname`, and
@@ -13,15 +13,22 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use ring::rand::SecureRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
+use ring::signature::{EcdsaKeyPair, EcdsaSigningAlgorithm, KeyPair as _, ECDSA_P384_SHA384_ASN1_SIGNING};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 use rustls::sign::CertifiedKey;
 
 use crate::plugin_package_cli::keys::{pem_decode, pem_encode};
 
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// The namedCurve of an ECDSA P-256 key (secp256r1, prime256v1).
+pub const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// The namedCurve of an ECDSA P-384 key (secp384r1).
+pub const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_SECP521R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const OID_O: &[u8] = &[0x55, 0x04, 0x0a];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
@@ -121,21 +128,54 @@ pub struct CertificateNames {
     pub ips: Vec<IpAddr>,
 }
 
+/// An ECDSA curve a self-signed certificate is made on.
+pub struct EcCurve {
+    signing: &'static EcdsaSigningAlgorithm,
+    curve_oid: &'static [u8],
+    signature_oid: &'static [u8],
+}
+
+/// P-384 signed with SHA-384: what the panel makes.
+pub const P384: EcCurve = EcCurve { signing: &ECDSA_P384_SHA384_ASN1_SIGNING, curve_oid: OID_SECP384R1, signature_oid: OID_ECDSA_SHA384 };
+
+/// P-256 signed with SHA-256: what Go and Rust made before December 2026
+/// (the tests make old certificates with it).
+pub const P256: EcCurve =
+    EcCurve { signing: &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, curve_oid: OID_PRIME256V1, signature_oid: OID_ECDSA_SHA256 };
+
 /// Go `generateSelfSignedPanelCertificate`: the certificate and key PEM.
+///
+/// The key is ECDSA P-384 signed with SHA-384 (deviation: Go makes P-256
+/// with SHA-256). After the December 2026 advisories (NSA's CNSA list
+/// keeps only P-384 and P-521 among the curves; Chrome distrusts P-256 CA
+/// keys from 2027-03-15 and asks servers to move their keys off P-256) a
+/// new certificate should not start a ten-year P-256 key. Go reads the
+/// P-384 files (`tls.X509KeyPair`), so a rollback keeps the certificate.
 pub fn generate_self_signed(common_name: &str, names: &CertificateNames, not_before: i64, not_after: i64) -> Result<(Vec<u8>, Vec<u8>)> {
+    generate_self_signed_on(&P384, common_name, names, not_before, not_after)
+}
+
+/// [`generate_self_signed`] on `curve`.
+pub fn generate_self_signed_on(
+    curve: &EcCurve,
+    common_name: &str,
+    names: &CertificateNames,
+    not_before: i64,
+    not_after: i64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_| anyhow!("ecdsa: key generation failed"))?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).map_err(|_| anyhow!("ecdsa: bad generated key"))?;
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(curve.signing, &rng).map_err(|_| anyhow!("ecdsa: key generation failed"))?;
+    let key = EcdsaKeyPair::from_pkcs8(curve.signing, pkcs8.as_ref(), &rng).map_err(|_| anyhow!("ecdsa: bad generated key"))?;
     let public = key.public_key().as_ref().to_vec();
     let private_scalar = pkcs8_ec_private_scalar(pkcs8.as_ref()).ok_or_else(|| anyhow!("ecdsa: bad generated key"))?;
     let mut serial = [0u8; 16];
     rng.fill(&mut serial).map_err(|_| anyhow!("crypto/rand: read failed"))?;
-    let alg = seq(&[oid(OID_ECDSA_SHA256)]);
+    let alg = seq(&[oid(curve.signature_oid)]);
     let name = seq(&[
         set(&[seq(&[oid(OID_O), directory_string("Veer")])]),
         set(&[seq(&[oid(OID_CN), directory_string(common_name)])]),
     ]);
-    let spki = seq(&[seq(&[oid(OID_EC_PUBLIC_KEY), oid(OID_PRIME256V1)]), bit_string(0, &public)]);
+    let spki = seq(&[seq(&[oid(OID_EC_PUBLIC_KEY), oid(curve.curve_oid)]), bit_string(0, &public)]);
     let mut sans: Vec<Vec<u8>> = names.dns.iter().map(|d| tlv(0x82, d.as_bytes())).collect();
     for ip in &names.ips {
         let bytes = match veer_sys::goip::to4(ip) {
@@ -167,7 +207,7 @@ pub fn generate_self_signed(common_name: &str, names: &CertificateNames, not_bef
     let sec1 = seq(&[
         tlv(0x02, &[1]),
         tlv(0x04, &private_scalar),
-        tlv(0xa0, &oid(OID_PRIME256V1)),
+        tlv(0xa0, &oid(curve.curve_oid)),
         tlv(0xa1, &bit_string(0, &public)),
     ]);
     Ok((pem_encode("CERTIFICATE", &cert), pem_encode("EC PRIVATE KEY", &sec1)))
@@ -234,7 +274,7 @@ impl<'a> Der<'a> {
     }
 }
 
-/// ring's PKCS#8 v1 P-256 document: the private scalar inside.
+/// ring's PKCS#8 v1 ECDSA document: the private scalar inside.
 fn pkcs8_ec_private_scalar(pkcs8: &[u8]) -> Option<Vec<u8>> {
     let mut outer = Der::new(pkcs8);
     let info = outer.expect(0x30).ok()?;
@@ -287,6 +327,8 @@ pub struct Leaf {
     pub ip_addresses: Vec<IpAddr>,
     /// The SubjectPublicKeyInfo algorithm OID.
     pub public_key_algorithm: Vec<u8>,
+    /// The namedCurve OID of an EC public key; empty for other keys.
+    pub public_key_curve: Vec<u8>,
 }
 
 /// Go `x509.ParseCertificate`, reading what [`Leaf`] holds. The structure
@@ -338,7 +380,13 @@ pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
     let spki = step(t.expect(0x30), "spki")?;
     let mut s = Der::new(spki.body);
     let alg = step(s.expect(0x30), "public key algorithm identifier")?;
-    leaf.public_key_algorithm = Der::new(alg.body).expect(0x06).map_err(|_| anyhow!("x509: malformed OID"))?.body.to_vec();
+    let mut alg_fields = Der::new(alg.body);
+    leaf.public_key_algorithm = alg_fields.expect(0x06).map_err(|_| anyhow!("x509: malformed OID"))?.body.to_vec();
+    if leaf.public_key_algorithm == OID_EC_PUBLIC_KEY {
+        if let Ok(curve) = alg_fields.expect(0x06) {
+            leaf.public_key_curve = curve.body.to_vec();
+        }
+    }
     while !t.is_empty() {
         let item = t.next()?;
         if item.tag != 0xa3 {
@@ -453,6 +501,26 @@ fn match_hostnames(pattern: &str, host: &str) -> bool {
 }
 
 impl Leaf {
+    /// The key type for log lines: `ECDSA P-384`, `RSA`, `Ed25519`.
+    pub fn public_key_name(&self) -> String {
+        match self.public_key_algorithm.as_slice() {
+            OID_EC_PUBLIC_KEY => match self.public_key_curve.as_slice() {
+                OID_PRIME256V1 => "ECDSA P-256".into(),
+                OID_SECP384R1 => "ECDSA P-384".into(),
+                OID_SECP521R1 => "ECDSA P-521".into(),
+                _ => "ECDSA".into(),
+            },
+            OID_RSA_ENCRYPTION => "RSA".into(),
+            OID_ED25519 => "Ed25519".into(),
+            _ => "unknown".into(),
+        }
+    }
+
+    /// Whether the key is ECDSA P-256, which the panel no longer makes.
+    pub fn has_p256_key(&self) -> bool {
+        self.public_key_algorithm == OID_EC_PUBLIC_KEY && self.public_key_curve == OID_PRIME256V1
+    }
+
     /// Go `Certificate.VerifyHostname(h) == nil`.
     pub fn verify_hostname(&self, h: &str) -> bool {
         let candidate_ip = if h.len() >= 3 && h.starts_with('[') && h.ends_with(']') { &h[1..h.len() - 1] } else { h };
@@ -546,8 +614,8 @@ pub fn x509_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<KeyPair> {
     .ok_or_else(|| anyhow!("tls: failed to parse private key"))?;
     let key_alg = match provider_key.algorithm() {
         rustls::SignatureAlgorithm::ECDSA => OID_EC_PUBLIC_KEY.to_vec(),
-        rustls::SignatureAlgorithm::RSA => vec![0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
-        rustls::SignatureAlgorithm::ED25519 => vec![0x2b, 0x65, 0x70],
+        rustls::SignatureAlgorithm::RSA => OID_RSA_ENCRYPTION.to_vec(),
+        rustls::SignatureAlgorithm::ED25519 => OID_ED25519.to_vec(),
         _ => Vec::new(),
     };
     if key_alg != leaf.public_key_algorithm {
@@ -573,6 +641,9 @@ mod tests {
         };
         let (cert, key) = generate_self_signed("Veer panel panel.example", &names, 1_700_000_000, 2_015_360_000).unwrap();
         let pair = x509_key_pair(&cert, &key).unwrap();
+        assert_eq!(pair.leaf.public_key_name(), "ECDSA P-384");
+        assert!(!pair.leaf.has_p256_key());
+        assert!(String::from_utf8_lossy(&key).starts_with("-----BEGIN EC PRIVATE KEY-----"));
         assert_eq!(pair.leaf.not_before, 1_700_000_000);
         assert_eq!(pair.leaf.not_after, 2_015_360_000);
         assert_eq!(pair.leaf.common_name, "Veer panel panel.example");
@@ -584,5 +655,10 @@ mod tests {
         let (_, other_key) = generate_self_signed("x", &names, 0, 1).unwrap();
         assert_eq!(x509_key_pair(&cert, &other_key).unwrap_err().to_string(), "tls: private key does not match public key");
         assert_eq!(x509_key_pair(b"junk", &key).unwrap_err().to_string(), "tls: failed to find any PEM data in certificate input");
+        // Certificates made before P-384 still load.
+        let (old_cert, old_key) = generate_self_signed_on(&P256, "old", &names, 0, 1).unwrap();
+        let old = x509_key_pair(&old_cert, &old_key).unwrap();
+        assert!(old.leaf.has_p256_key() && old.leaf.public_key_name() == "ECDSA P-256");
+        assert_eq!(x509_key_pair(&cert, &old_key).unwrap_err().to_string(), "tls: private key does not match public key");
     }
 }
