@@ -1,0 +1,242 @@
+[
+ {
+  "name": "minimal",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\"}"
+ },
+ {
+  "name": "empty_object",
+  "config": "{}"
+ },
+ {
+  "name": "token_placeholder",
+  "config": "{\"web_token\": \"change-me-to-a-secure-token\"}"
+ },
+ {
+  "name": "token_whitespace_inside",
+  "config": "{\"web_token\": \"abc def\"}"
+ },
+ {
+  "name": "token_trimmed",
+  "config": "{\"web_token\": \"  0123456789abcdef0123456789abcdef\\t\"}"
+ },
+ {
+  "name": "token_control_char",
+  "config": "{\"web_token\": \"abc\\u0007def\"}"
+ },
+ {
+  "name": "admin_token_same",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugin_admin_token\": \"0123456789abcdef0123456789abcdef\"}"
+ },
+ {
+  "name": "admin_token_placeholder",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugin_admin_token\": \"change-me-to-a-separate-plugin-admin-token\"}"
+ },
+ {
+  "name": "admin_token_ok",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugin_admin_token\": \"fedcba9876543210fedcba9876543210\"}"
+ },
+ {
+  "name": "remote_short_tokens",
+  "config": "{\"web_token\": \"short\", \"plugin_admin_token\": \"short2\", \"web_bind\": \"0.0.0.0\"}"
+ },
+ {
+  "name": "remote_strong_tokens",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_bind\": \"::\"}"
+ },
+ {
+  "name": "bind_localhost",
+  "config": "{\"web_token\": \"short\", \"web_bind\": \"localhost\"}"
+ },
+ {
+  "name": "bind_bracketed_v6",
+  "config": "{\"web_token\": \"short\", \"web_bind\": \" [::1] \"}"
+ },
+ {
+  "name": "bind_hostname",
+  "config": "{\"web_token\": \"short\", \"web_bind\": \"panel.example\"}"
+ },
+ {
+  "name": "tls_cert_without_key",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_tls_cert_file\": \"/x/cert.pem\"}"
+ },
+ {
+  "name": "tls_both",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_tls\": true, \"web_tls_cert_file\": \" /x/c.pem \", \"web_tls_key_file\": \"/x/k.pem\"}"
+ },
+ {
+  "name": "realms_empty_list",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_auth_realms\": []}"
+ },
+ {
+  "name": "realms_null",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_auth_realms\": null}"
+ },
+ {
+  "name": "realms_dedupe",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_auth_realms\": [\" System\", \"token\", \"system\"]}"
+ },
+ {
+  "name": "realms_unknown",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_auth_realms\": [\"ldap\"]}"
+ },
+ {
+  "name": "session_negative",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_session_idle_minutes\": -1}"
+ },
+ {
+  "name": "session_clamped",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_session_idle_minutes\": 99999, \"web_session_max_hours\": 99999}"
+ },
+ {
+  "name": "admin_groups_empty",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_admin_groups\": []}"
+ },
+ {
+  "name": "admin_groups_dedupe",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_admin_groups\": [\" adm\", \"adm\", \"wheel\"]}"
+ },
+ {
+  "name": "admin_groups_invalid",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_admin_groups\": [\"-bad\"]}"
+ },
+ {
+  "name": "root_login_off",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_root_login\": false}"
+ },
+ {
+  "name": "trusted_proxies_ok",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_trusted_proxies\": [\" 10.0.0.1\", \"192.168.0.0/16\", \"::ffff:1.2.3.4\", \"2001:db8::/32\"]}"
+ },
+ {
+  "name": "trusted_proxy_bad_prefix",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_trusted_proxies\": [\"10.0.0.0/33\"]}"
+ },
+ {
+  "name": "trusted_proxy_bad_addr",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_trusted_proxies\": [\"10.0.0.256\"]}"
+ },
+ {
+  "name": "trusted_proxy_empty",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_trusted_proxies\": [\"\"]}"
+ },
+ {
+  "name": "max_workers_negative",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"max_workers\": -3, \"drain_timeout_hours\": 0}"
+ },
+ {
+  "name": "plugins_settings",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_enabled\": true, \"plugins_dataplane_enabled\": true, \"plugins_min_sandbox_level\": \" Partial \", \"plugins_require_signed_packages\": false, \"plugins_remote_install_enabled\": true, \"plugins_dir\": \"  /opt/p \"}"
+ },
+ {
+  "name": "plugins_bad_sandbox",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_min_sandbox_level\": \"max\"}"
+ },
+ {
+  "name": "plugins_bounds",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_max_installed\": 5000, \"plugins_max_staged\": -1, \"plugins_storage_limit_mb\": 10, \"plugins_repository_refresh_minutes\": 1}"
+ },
+ {
+  "name": "resource_limits_ok",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_resource_limits\": {\"control_pids\": 100, \"map_memory_mb\": 32}}"
+ },
+ {
+  "name": "resource_limits_conflict",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_resource_limits\": {\"instructions_per_program\": 900000, \"instructions_per_plugin\": 5000}}"
+ },
+ {
+  "name": "resource_limits_conflict_pids",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"plugins_resource_limits\": {\"control_pids\": 4000, \"global_control_pids\": 10}}"
+ },
+ {
+  "name": "kernel_limits_negative",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_rules_map_limit\": -1, \"kernel_flows_map_limit\": -2, \"kernel_nat_ports_map_limit\": -3}"
+ },
+ {
+  "name": "idle_timeout_negative",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_tcp_established_idle_timeout_seconds\": -1}"
+ },
+ {
+  "name": "idle_timeout_max",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_tcp_established_idle_timeout_seconds\": 9223372036}"
+ },
+ {
+  "name": "idle_timeout_over",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_tcp_established_idle_timeout_seconds\": 9223372037}"
+ },
+ {
+  "name": "nat_range_bad",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_nat_port_min\": 100}"
+ },
+ {
+  "name": "nat_range_inverted",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_nat_port_min\": 40000, \"kernel_nat_port_max\": 30000}"
+ },
+ {
+  "name": "nat_range_ok",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_nat_port_min\": 30000, \"kernel_nat_port_max\": 40000}"
+ },
+ {
+  "name": "engine_unknown",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"default_engine\": \"turbo\"}"
+ },
+ {
+  "name": "engine_kernel",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"default_engine\": \" Kernel \"}"
+ },
+ {
+  "name": "engine_order",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_engine_order\": [\" XDP\", \"tc\", \"xdp\", \"bogus\"]}"
+ },
+ {
+  "name": "engine_order_bogus",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_engine_order\": [\"bogus\"]}"
+ },
+ {
+  "name": "experimental",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"experimental_features\": {\"Kernel-TC Diag\": true, \"kernel_tc_flow_cache\": false, \"  \": true, \"bridge_xdp\": false}}"
+ },
+ {
+  "name": "experimental_empty",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"experimental_features\": {\"__\": true}}"
+ },
+ {
+  "name": "flow_cache_setting_wins",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"kernel_tc_flow_cache\": true, \"experimental_features\": {\"kernel_tc_flow_cache\": false}}"
+ },
+ {
+  "name": "xdp_generic_off",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"xdp_generic\": false, \"managed_network_auto_repair\": false, \"web_ui_enabled\": false}"
+ },
+ {
+  "name": "case_insensitive_keys",
+  "config": "{\"WEB_TOKEN\": \"0123456789abcdef0123456789abcdef\", \"Web_Port\": 9090}"
+ },
+ {
+  "name": "unknown_keys_ignored",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"no_such_key\": 1, \"plugins_isolation\": \"full\"}"
+ },
+ {
+  "name": "tags",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"tags\": [\"a\", \"b\"]}"
+ },
+ {
+  "name": "syntax_error",
+  "config": "{\"web_token\": \"x\",}"
+ },
+ {
+  "name": "wrong_type",
+  "config": "{\"web_token\": 5}"
+ },
+ {
+  "name": "port_float",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_port\": 80.5}"
+ },
+ {
+  "name": "duplicate_key_last_wins",
+  "config": "{\"web_token\": \"first-token-value-1234567890\", \"web_token\": \"0123456789abcdef0123456789abcdef\"}"
+ },
+ {
+  "name": "null_keeps_default",
+  "config": "{\"web_token\": \"0123456789abcdef0123456789abcdef\", \"web_port\": null}"
+ }
+]

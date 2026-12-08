@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/veer",
+    "crates/veer-app",
+    "crates/veer-ebpf",
+    "crates/veer-gocompat",
+    "crates/veer-managednet",
+    "crates/veer-model",
+    "crates/veer-netservice",
+    "crates/veer-store",
+    "crates/veer-sys",
+    "crates/veer-unixcrypt",
     "sdk/native/rust/veer-plugin",
     "sdk/native/worker",
     "sdk/native/examples/echo",
@@ -13,6 +23,14 @@ members = [
     "plugins/vpn_core",
     "plugins/wan_core",
 ]
+# Vendored with small patches (third_party/*/RIIR-PATCHES.md), not workspace
+# members: aya-obj is a path dependency of crates/veer-ebpf, boon replaces
+# the crates.io release through [patch.crates-io] below.
+exclude = ["third_party/aya-obj", "third_party/boon"]
+
+# boon 0.6.1 with an exact JSON Schema multipleOf (third_party/boon/RIIR-PATCHES.md).
+[patch.crates-io]
+boon = { path = "third_party/boon" }
 
 [workspace.package]
 edition = "2021"
@@ -21,6 +39,22 @@ publish = false
 
 [workspace.dependencies]
 serde_json = "1"
+# Shared by the Rust rewrite of the daemon (crates/veer*); see docs/riir/CONVENTIONS.md.
+anyhow = "1"
+libc = "0.2"
+parking_lot = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
+
+# The lint baseline the release gate starts from (docs/riir/phase4.md §10;
+# crates opt in with `[lints] workspace = true`). veer-app's generated model
+# keeps Go's field names where two Go fields map to one snake-case name
+# (`plugin_manifest__control`): 107 warnings, part of the Go contract.
+# clippy's groups follow once their counts are known.
+[workspace.lints.rust]
+non_snake_case = "allow"
 
 [profile.release]
 opt-level = "s"

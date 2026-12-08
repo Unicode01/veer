@@ -1,0 +1,262 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_hotrestart_fixture_test.go in a scratch
+// checkout of riir-go-baseline (with the built internal/app/ebpf/*.o copied
+// in for the go:embed lines), cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux next to the two case files:
+//   RIIR_HOTRESTART_DIR=. ./app.test -test.run '^TestRIIRHotRestartFixtures$'
+// It reads crates/veer-app/tests/fixtures/hotrestart/{meta_cases.json,
+// report_cases.json} and writes meta_results.jsonl and report_results.jsonl
+// next to them.
+//
+// meta: the hot-restart and runtime metadata a TC or XDP runtime writes
+// (kernelHotRestart*MetadataForHotRestart / runtimeMetadata, then
+// kernelHotRestartMetadataWithRuleState, then the owner fields
+// populateKernelMetadataOwner would set), as json.Marshal writes meta.json,
+// and what a successor reads back from those bytes: the candidate rules and
+// the pending flow purge targets.
+// report: writeHotRestartCheckReport and the --json output of
+// `veer hot-restart check` for a report.
+
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+type riirHotRestartTCAttachment struct {
+	LinkIndex int    `json:"link_index"`
+	Parent    uint32 `json:"parent"`
+	Priority  uint16 `json:"priority"`
+	Handle    uint32 `json:"handle"`
+	TCX       bool   `json:"tcx"`
+}
+
+type riirHotRestartXDPAttachment struct {
+	Ifindex int `json:"ifindex"`
+	Flags   int `json:"flags"`
+}
+
+type riirHotRestartRule struct {
+	ID                 int64  `json:"id"`
+	InInterface        string `json:"in_interface"`
+	InIP               string `json:"in_ip"`
+	InPort             int    `json:"in_port"`
+	OutInterface       string `json:"out_interface"`
+	OutIP              string `json:"out_ip"`
+	OutSourceIP        string `json:"out_source_ip"`
+	OutPort            int    `json:"out_port"`
+	Protocol           string `json:"protocol"`
+	Transparent        bool   `json:"transparent"`
+	KernelLogKind      string `json:"kernel_log_kind"`
+	KernelLogOwnerID   int64  `json:"kernel_log_owner_id"`
+	KernelOwnerKey     string `json:"kernel_owner_key"`
+	KernelMode         string `json:"kernel_mode"`
+	KernelNATType      string `json:"kernel_nat_type"`
+	KernelRedirectMode string `json:"kernel_redirect_mode"`
+}
+
+type riirHotRestartMetaCase struct {
+	Engine          string                        `json:"engine"`
+	Runtime         bool                          `json:"runtime"`
+	ObjectHash      string                        `json:"object_hash"`
+	TrafficStats    bool                          `json:"traffic_stats"`
+	TCAttachments   []riirHotRestartTCAttachment  `json:"tc_attachments"`
+	XDPAttachments  []riirHotRestartXDPAttachment `json:"xdp_attachments"`
+	WithRuleState   bool                          `json:"with_rule_state"`
+	Rules           []riirHotRestartRule          `json:"rules"`
+	Pending         [][3]uint64                   `json:"pending"`
+	OwnerPID        int                           `json:"owner_pid"`
+	OwnerStartTicks uint64                        `json:"owner_start_ticks"`
+}
+
+type riirHotRestartMetaResult struct {
+	Meta       string               `json:"meta"`
+	Candidates []riirHotRestartRule `json:"candidates"`
+	Targets    [][3]uint64          `json:"targets"`
+}
+
+func (item riirHotRestartRule) rule() Rule {
+	return Rule{
+		ID:                 item.ID,
+		InInterface:        item.InInterface,
+		InIP:               item.InIP,
+		InPort:             item.InPort,
+		OutInterface:       item.OutInterface,
+		OutIP:              item.OutIP,
+		OutSourceIP:        item.OutSourceIP,
+		OutPort:            item.OutPort,
+		Protocol:           item.Protocol,
+		Transparent:        item.Transparent,
+		kernelLogKind:      item.KernelLogKind,
+		kernelLogOwnerID:   item.KernelLogOwnerID,
+		kernelOwnerKey:     item.KernelOwnerKey,
+		kernelMode:         item.KernelMode,
+		kernelNATType:      item.KernelNATType,
+		kernelRedirectMode: item.KernelRedirectMode,
+	}
+}
+
+func riirHotRestartRuleOf(rule Rule) riirHotRestartRule {
+	return riirHotRestartRule{
+		ID:                 rule.ID,
+		InInterface:        rule.InInterface,
+		InIP:               rule.InIP,
+		InPort:             rule.InPort,
+		OutInterface:       rule.OutInterface,
+		OutIP:              rule.OutIP,
+		OutSourceIP:        rule.OutSourceIP,
+		OutPort:            rule.OutPort,
+		Protocol:           rule.Protocol,
+		Transparent:        rule.Transparent,
+		KernelLogKind:      rule.kernelLogKind,
+		KernelLogOwnerID:   rule.kernelLogOwnerID,
+		KernelOwnerKey:     rule.kernelOwnerKey,
+		KernelMode:         rule.kernelMode,
+		KernelNATType:      rule.kernelNATType,
+		KernelRedirectMode: rule.kernelRedirectMode,
+	}
+}
+
+func riirHotRestartMeta(c riirHotRestartMetaCase) kernelHotRestartMetadata {
+	var meta kernelHotRestartMetadata
+	switch c.Engine {
+	case kernelEngineXDP:
+		attachments := make([]xdpAttachment, 0, len(c.XDPAttachments))
+		for _, att := range c.XDPAttachments {
+			attachments = append(attachments, xdpAttachment{ifindex: att.Ifindex, flags: att.Flags})
+		}
+		if c.Runtime {
+			meta = (&xdpKernelRuleRuntime{attachments: attachments, prepareOptions: xdpPrepareOptions{enableTrafficStats: c.TrafficStats}}).runtimeMetadata()
+		} else {
+			meta = kernelHotRestartXDPMetadataForHotRestart(attachments, c.ObjectHash, c.TrafficStats)
+		}
+	default:
+		attachments := make([]kernelAttachment, 0, len(c.TCAttachments))
+		for _, att := range c.TCAttachments {
+			if att.TCX {
+				attachments = append(attachments, kernelAttachment{tcx: &kernelTCXAttachment{key: kernelAttachmentKey{
+					linkIndex: att.LinkIndex, parent: att.Parent, priority: att.Priority, handle: att.Handle, tcx: true,
+				}}})
+				continue
+			}
+			attachments = append(attachments, kernelAttachment{filter: &netlink.BpfFilter{FilterAttrs: netlink.FilterAttrs{
+				LinkIndex: att.LinkIndex, Parent: att.Parent, Priority: att.Priority, Handle: att.Handle, Protocol: unix.ETH_P_ALL,
+			}}})
+		}
+		// A position without a key is skipped.
+		attachments = append(attachments, kernelAttachment{})
+		if c.Runtime {
+			meta = (&linuxKernelRuleRuntime{attachments: attachments, enableTrafficStats: c.TrafficStats}).runtimeMetadata()
+		} else {
+			meta = kernelHotRestartTCMetadataForHotRestart(attachments, c.ObjectHash, c.TrafficStats)
+		}
+	}
+	if c.WithRuleState {
+		rules := make([]Rule, 0, len(c.Rules))
+		for _, item := range c.Rules {
+			rules = append(rules, item.rule())
+		}
+		pending := make(map[kernelFlowPurgeTarget]struct{}, len(c.Pending))
+		for _, item := range c.Pending {
+			pending[kernelFlowPurgeTarget{RuleID: uint32(item[0]), RuleRevision: item[1], IfIndex: uint32(item[2])}] = struct{}{}
+		}
+		meta = kernelHotRestartMetadataWithRuleState(meta, rules, pending)
+	}
+	meta.OwnerPID = c.OwnerPID
+	meta.OwnerStartTicks = c.OwnerStartTicks
+	return meta
+}
+
+func TestRIIRHotRestartFixtures(t *testing.T) {
+	dir := os.Getenv("RIIR_HOTRESTART_DIR")
+	if dir == "" {
+		t.Skip("RIIR_HOTRESTART_DIR is not set")
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "meta_cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaCases []riirHotRestartMetaCase
+	if err := json.Unmarshal(data, &metaCases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range metaCases {
+		written, err := json.Marshal(riirHotRestartMeta(c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// What a successor reads back (readKernelHotRestartMetadata).
+		var read kernelHotRestartMetadata
+		if err := json.Unmarshal(written, &read); err != nil {
+			t.Fatal(err)
+		}
+		result := riirHotRestartMetaResult{Meta: string(written), Candidates: []riirHotRestartRule{}, Targets: [][3]uint64{}}
+		for _, rule := range kernelCandidateRulesFromHotRestartMetadata(read) {
+			result.Candidates = append(result.Candidates, riirHotRestartRuleOf(rule))
+		}
+		for target := range kernelFlowPurgeTargetsFromHotRestartMetadata(read) {
+			result.Targets = append(result.Targets, [3]uint64{uint64(target.RuleID), target.RuleRevision, uint64(target.IfIndex)})
+		}
+		sort.Slice(result.Targets, func(i, j int) bool {
+			a, b := result.Targets[i], result.Targets[j]
+			for k := range a {
+				if a[k] != b[k] {
+					return a[k] < b[k]
+				}
+			}
+			return false
+		})
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta_results.jsonl"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err = os.ReadFile(filepath.Join(dir, "report_cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reports []hotRestartCheckReport
+	if err := json.Unmarshal(data, &reports); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	for _, report := range reports {
+		var text, encoded bytes.Buffer
+		writeHotRestartCheckReport(&text, report)
+		encoder := json.NewEncoder(&encoded)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(report); err != nil {
+			t.Fatal(err)
+		}
+		line, err := json.Marshal(struct {
+			Text string `json:"text"`
+			JSON string `json:"json"`
+		}{text.String(), encoded.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "report_results.jsonl"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

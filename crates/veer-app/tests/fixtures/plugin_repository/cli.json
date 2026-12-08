@@ -1,0 +1,921 @@
+{
+  "cases": [
+    {
+      "name": "dispatcher",
+      "commands": [
+        {
+          "args": [],
+          "output": "",
+          "error": "plugin subcommand is required: Veer plugin tools:\n  veer plugin init --id ID [--name NAME] [--kind control|pipeline|ui] [--directory DIR]\n  veer plugin lint --source DIR [--format json|text]\n  veer plugin test --source DIR [--format json|text]\n  veer plugin contract [--check FILE | --output FILE | --types-output FILE] [--force]\n  veer plugin build --source DIR [--architectures amd64,arm64,arm] [--output-dir build]\n  veer plugin pack --source DIR [--output FILE]\n  veer plugin backup --output FILE [--database FILE] [--plugins-dir DIR]\n  veer plugin restore (--archive FILE | --status | --retry | --cancel) [--database FILE] [--plugins-dir DIR]\n  veer plugin keygen --private-key FILE --public-key FILE\n  veer plugin sign --archive FILE --private-key FILE [--output FILE]\n  veer plugin verify --package FILE --public-key FILE\n  veer plugin repository init|add|revoke|publish|rotate-key|status [options]\n  veer plugin preflight [--json] [--install-dir DIR] [--config FILE]\n\nbackup and restore default to ./forward.db and ./plugins; when the current\ndirectory has no forward.db they use the Veer install beside this binary and its plugins_dir.\npreflight tells, before an upgrade, which installed plugins this binary cannot run\n(old JavaScript plugins, no library for this host, no plugin worker); it changes nothing."
+        },
+        {
+          "args": [
+            "help"
+          ],
+          "output": "Veer plugin tools:\n  veer plugin init --id ID [--name NAME] [--kind control|pipeline|ui] [--directory DIR]\n  veer plugin lint --source DIR [--format json|text]\n  veer plugin test --source DIR [--format json|text]\n  veer plugin contract [--check FILE | --output FILE | --types-output FILE] [--force]\n  veer plugin build --source DIR [--architectures amd64,arm64,arm] [--output-dir build]\n  veer plugin pack --source DIR [--output FILE]\n  veer plugin backup --output FILE [--database FILE] [--plugins-dir DIR]\n  veer plugin restore (--archive FILE | --status | --retry | --cancel) [--database FILE] [--plugins-dir DIR]\n  veer plugin keygen --private-key FILE --public-key FILE\n  veer plugin sign --archive FILE --private-key FILE [--output FILE]\n  veer plugin verify --package FILE --public-key FILE\n  veer plugin repository init|add|revoke|publish|rotate-key|status [options]\n  veer plugin preflight [--json] [--install-dir DIR] [--config FILE]\n\nbackup and restore default to ./forward.db and ./plugins; when the current\ndirectory has no forward.db they use the Veer install beside this binary and its plugins_dir.\npreflight tells, before an upgrade, which installed plugins this binary cannot run\n(old JavaScript plugins, no library for this host, no plugin worker); it changes nothing.\n"
+        },
+        {
+          "args": [
+            "frobnicate"
+          ],
+          "output": "",
+          "error": "unknown plugin subcommand \"frobnicate\": Veer plugin tools:\n  veer plugin init --id ID [--name NAME] [--kind control|pipeline|ui] [--directory DIR]\n  veer plugin lint --source DIR [--format json|text]\n  veer plugin test --source DIR [--format json|text]\n  veer plugin contract [--check FILE | --output FILE | --types-output FILE] [--force]\n  veer plugin build --source DIR [--architectures amd64,arm64,arm] [--output-dir build]\n  veer plugin pack --source DIR [--output FILE]\n  veer plugin backup --output FILE [--database FILE] [--plugins-dir DIR]\n  veer plugin restore (--archive FILE | --status | --retry | --cancel) [--database FILE] [--plugins-dir DIR]\n  veer plugin keygen --private-key FILE --public-key FILE\n  veer plugin sign --archive FILE --private-key FILE [--output FILE]\n  veer plugin verify --package FILE --public-key FILE\n  veer plugin repository init|add|revoke|publish|rotate-key|status [options]\n  veer plugin preflight [--json] [--install-dir DIR] [--config FILE]\n\nbackup and restore default to ./forward.db and ./plugins; when the current\ndirectory has no forward.db they use the Veer install beside this binary and its plugins_dir.\npreflight tells, before an upgrade, which installed plugins this binary cannot run\n(old JavaScript plugins, no library for this host, no plugin worker); it changes nothing."
+        },
+        {
+          "args": [
+            "repository"
+          ],
+          "output": "",
+          "error": "plugin repository subcommand is required: Veer TUF plugin repository tools:\n  veer plugin repository init --directory DIR\n  veer plugin repository add --directory DIR --archive FILE --channel stable|preview\n  veer plugin repository revoke --directory DIR --plugin ID --version VERSION --channel CHANNEL --reason TEXT\n  veer plugin repository publish --directory DIR\n  veer plugin repository rotate-key --directory DIR --role root|targets|snapshot|timestamp\n  veer plugin repository status --directory DIR"
+        },
+        {
+          "args": [
+            "repository",
+            "help"
+          ],
+          "output": "Veer TUF plugin repository tools:\n  veer plugin repository init --directory DIR\n  veer plugin repository add --directory DIR --archive FILE --channel stable|preview\n  veer plugin repository revoke --directory DIR --plugin ID --version VERSION --channel CHANNEL --reason TEXT\n  veer plugin repository publish --directory DIR\n  veer plugin repository rotate-key --directory DIR --role root|targets|snapshot|timestamp\n  veer plugin repository status --directory DIR\n"
+        }
+      ]
+    },
+    {
+      "name": "pack",
+      "commands": [
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_pack",
+            "--output",
+            "$ROOT/cli_pack/inside.tar.gz"
+          ],
+          "output": "",
+          "error": "plugin package output must be outside the source directory"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_pack",
+            "--output",
+            "$ROOT/out/a.tar.gz"
+          ],
+          "output": "{\n  \"plugin_id\": \"cli_pack\",\n  \"version\": \"1.0.0\",\n  \"archive\": \"$ROOT/out/a.tar.gz\",\n  \"archive_sha256\": \"78f0666ae37711344d54af2cebb55774df708136cb064546c9b2adc1a62f0fb6\",\n  \"bytes\": 276\n}\n"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_pack",
+            "--output",
+            "$ROOT/out/a.tar.gz"
+          ],
+          "output": "",
+          "error": "plugin package output already exists"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_pack",
+            "--output",
+            "$ROOT/out/a.tar.gz",
+            "--force"
+          ],
+          "output": "{\n  \"plugin_id\": \"cli_pack\",\n  \"version\": \"1.0.0\",\n  \"archive\": \"$ROOT/out/a.tar.gz\",\n  \"archive_sha256\": \"78f0666ae37711344d54af2cebb55774df708136cb064546c9b2adc1a62f0fb6\",\n  \"bytes\": 276\n}\n"
+        },
+        {
+          "args": [
+            "pack"
+          ],
+          "output": "",
+          "error": "plugin pack requires --source and no positional arguments"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/note.txt"
+          ],
+          "output": "",
+          "error": "plugin source must be a regular directory"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_pack",
+            "extra"
+          ],
+          "output": "",
+          "error": "plugin pack requires --source and no positional arguments"
+        },
+        {
+          "args": [
+            "pack",
+            "--bogus"
+          ],
+          "output": "",
+          "error": "flag provided but not defined: -bogus: flag provided but not defined: -bogus\nUsage of plugin pack:\n  -force\n    \treplace an existing regular output file\n  -output string\n    \toutput .tar.gz path\n  -source string\n    \tplugin source directory"
+        },
+        {
+          "args": [
+            "pack",
+            "-h"
+          ],
+          "output": ""
+        }
+      ]
+    },
+    {
+      "name": "invalid_source",
+      "commands": [
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/broken"
+          ],
+          "output": "",
+          "error": "name is required"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/broken"
+          ],
+          "output": "",
+          "error": "name is required"
+        },
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/mismatch_dir",
+            "--output",
+            "$ROOT/m.tar.gz"
+          ],
+          "output": "{\n  \"plugin_id\": \"other_id\",\n  \"version\": \"1.0.0\",\n  \"archive\": \"$ROOT/m.tar.gz\",\n  \"archive_sha256\": \"f9002afefe26efc01066cd3fe87102fbcafa48f3e8e8a7c797eecbf5e10c85bc\",\n  \"bytes\": 268\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "keygen",
+      "commands": [
+        {
+          "args": [
+            "keygen",
+            "--private-key",
+            "$ROOT/keys/a.key",
+            "--public-key",
+            "$ROOT/keys/a.pub"
+          ],
+          "output": "{\n  \"private_key_file\": \"$ROOT/keys/a.key\",\n  \"public_key\": \"$PUBLIC\",\n  \"public_key_file\": \"$ROOT/keys/a.pub\",\n  \"signer_id\": \"$SIGNER\"\n}\n"
+        },
+        {
+          "args": [
+            "keygen",
+            "--private-key",
+            "$ROOT/b.key"
+          ],
+          "output": "",
+          "error": "plugin keygen requires --private-key and --public-key"
+        },
+        {
+          "args": [
+            "keygen",
+            "extra",
+            "--private-key",
+            "x"
+          ],
+          "output": "",
+          "error": "plugin keygen requires --private-key and --public-key"
+        }
+      ]
+    },
+    {
+      "name": "sign_verify",
+      "commands": [
+        {
+          "args": [
+            "pack",
+            "--source",
+            "$ROOT/cli_signed",
+            "--output",
+            "$ROOT/cli_signed-2.1.0.tar.gz"
+          ],
+          "output": "{\n  \"plugin_id\": \"cli_signed\",\n  \"version\": \"2.1.0\",\n  \"archive\": \"$ROOT/cli_signed-2.1.0.tar.gz\",\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": 275\n}\n"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/k.pem"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/cli_signed-2.1.0.veerpkg\",\n  \"plugin_id\": \"cli_signed\",\n  \"public_key\": \"$PUBLIC\",\n  \"signer_id\": \"$SIGNER\",\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.veerpkg",
+            "--public-key",
+            "$ROOT/k.pub"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/cli_signed-2.1.0.veerpkg\",\n  \"plugin_id\": \"cli_signed\",\n  \"signer_id\": \"$SIGNER\",\n  \"verified\": true,\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.veerpkg",
+            "--public-key",
+            "$ROOT/k.pkix"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/cli_signed-2.1.0.veerpkg\",\n  \"plugin_id\": \"cli_signed\",\n  \"signer_id\": \"$SIGNER\",\n  \"verified\": true,\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.veerpkg",
+            "--public-key",
+            "$ROOT/other.pub"
+          ],
+          "output": "",
+          "error": "plugin package signer id does not match the trusted public key"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.veerpkg",
+            "--public-key",
+            "$ROOT/x25519.pub"
+          ],
+          "output": "",
+          "error": "public key is not Ed25519"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--public-key",
+            "$ROOT/k.pub"
+          ],
+          "output": "",
+          "error": "plugin verify requires a signed .veerpkg package"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/k.pem"
+          ],
+          "output": "",
+          "error": "signed plugin package output already exists"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/hex.key",
+            "--output",
+            "$ROOT/hex.veerpkg"
+          ],
+          "output": "",
+          "error": "Ed25519 private key must be a 32-byte seed or 64-byte private key"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/b64.key",
+            "--output",
+            "$ROOT/b64.VEERPKG"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/b64.VEERPKG\",\n  \"plugin_id\": \"cli_signed\",\n  \"public_key\": \"$PUBLIC\",\n  \"signer_id\": \"$SIGNER\",\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/raw.key",
+            "--output",
+            "$ROOT/raw.veerpkg"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/raw.veerpkg\",\n  \"plugin_id\": \"cli_signed\",\n  \"public_key\": \"$PUBLIC\",\n  \"signer_id\": \"$SIGNER\",\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/full.key",
+            "--output",
+            "$ROOT/full.veerpkg",
+            "--force"
+          ],
+          "output": "{\n  \"archive_sha256\": \"f88616e0b6460ce7ccb3680749a7fbd53d3618f4e0f6dc7a21869bb7a26f2463\",\n  \"bytes\": $BYTES,\n  \"package\": \"$ROOT/full.veerpkg\",\n  \"plugin_id\": \"cli_signed\",\n  \"public_key\": \"$PUBLIC\",\n  \"signer_id\": \"$SIGNER\",\n  \"version\": \"2.1.0\"\n}\n"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/bad.key",
+            "--output",
+            "$ROOT/bad.veerpkg"
+          ],
+          "output": "",
+          "error": "Ed25519 private key failed integrity validation"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/x25519.pem",
+            "--output",
+            "$ROOT/x.veerpkg"
+          ],
+          "output": "",
+          "error": "private key is not Ed25519"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/garbage.key",
+            "--output",
+            "$ROOT/g.veerpkg"
+          ],
+          "output": "",
+          "error": "decode Ed25519 private key: key must be PKCS#8 PEM, base64, or hexadecimal"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/bad_der.pem",
+            "--output",
+            "$ROOT/d.veerpkg"
+          ],
+          "output": "",
+          "error": "parse Ed25519 private key: asn1: syntax error: data truncated"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/short.key",
+            "--output",
+            "$ROOT/s.veerpkg"
+          ],
+          "output": "",
+          "error": "Ed25519 private key must be a 32-byte seed or 64-byte private key"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/cli_signed-2.1.0.tar.gz",
+            "--private-key",
+            "$ROOT/k.pem",
+            "--output",
+            "$ROOT/legacy.sig"
+          ],
+          "output": "",
+          "error": "signed plugin package output must use the .veerpkg extension"
+        },
+        {
+          "args": [
+            "sign",
+            "--archive",
+            "$ROOT/k.pub",
+            "--private-key",
+            "$ROOT/k.pem"
+          ],
+          "output": "",
+          "error": "open gzip stream: gzip: invalid header"
+        },
+        {
+          "args": [
+            "sign",
+            "--private-key",
+            "$ROOT/k.pem"
+          ],
+          "output": "",
+          "error": "plugin sign requires --archive and --private-key"
+        },
+        {
+          "args": [
+            "verify",
+            "--package",
+            "$ROOT/cli_signed-2.1.0.veerpkg"
+          ],
+          "output": "",
+          "error": "plugin verify requires --package and --public-key"
+        }
+      ]
+    },
+    {
+      "name": "lint_test",
+      "commands": [
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/cli_lint",
+            "--os",
+            "linux",
+            "--architecture",
+            "x86_64"
+          ],
+          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/cli_lint",
+            "--os",
+            "linux",
+            "--architecture",
+            "arm64",
+            "--format",
+            "text"
+          ],
+          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/arm64\nRuntime surface: not evaluated (run plugin test)\nControl API ABI: 1\nContract SHA-256: d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\n"
+        },
+        {
+          "args": [
+            "test",
+            "--source",
+            "$ROOT/cli_lint",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64"
+          ],
+          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
+        },
+        {
+          "args": [
+            "test",
+            "--source",
+            "$ROOT/cli_lint",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64",
+            "--format",
+            "TEXT"
+          ],
+          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\n"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/cli_lint",
+            "--format",
+            "yaml"
+          ],
+          "output": "",
+          "error": "output format must be json or text"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/cli_lint",
+            "--os",
+            "bad os"
+          ],
+          "output": "",
+          "error": "target operating system or architecture is invalid"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/cli_windows",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64"
+          ],
+          "output": "",
+          "error": "plugin compatibility: requires operating system windows, host is linux"
+        },
+        {
+          "args": [
+            "test",
+            "--source",
+            "$ROOT/cli_stable",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64"
+          ],
+          "output": "",
+          "error": "stable plugin cli_stable must declare compatibility.runtime"
+        },
+        {
+          "args": [
+            "lint"
+          ],
+          "output": "",
+          "error": "plugin lint requires --source and no positional arguments"
+        }
+      ]
+    },
+    {
+      "name": "contract",
+      "commands": [
+        {
+          "args": [
+            "contract"
+          ],
+          "output": "sha256:4d11df21340f18b6cefbe5cc63922ef5d7453fa284e153d81c3cc77f65dfe782"
+        },
+        {
+          "args": [
+            "contract",
+            "--output",
+            "$ROOT/api-contract.json"
+          ],
+          "output": "{\n  \"status\": \"written\",\n  \"version\": 20,\n  \"control_api_abi\": 1,\n  \"sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"control_methods\": 176,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+        },
+        {
+          "args": [
+            "contract",
+            "--check",
+            "$ROOT/api-contract.json"
+          ],
+          "output": "{\n  \"status\": \"compatible\",\n  \"version\": 20,\n  \"control_api_abi\": 1,\n  \"sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"control_methods\": 176,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+        },
+        {
+          "args": [
+            "contract",
+            "--output",
+            "$ROOT/api-contract.json"
+          ],
+          "output": "",
+          "error": "generated file already exists: $ROOT/api-contract.json"
+        },
+        {
+          "args": [
+            "contract",
+            "--output",
+            "$ROOT/api-contract.json",
+            "--force"
+          ],
+          "output": "{\n  \"status\": \"written\",\n  \"version\": 20,\n  \"control_api_abi\": 1,\n  \"sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"control_methods\": 176,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+        },
+        {
+          "args": [
+            "contract",
+            "--check",
+            "$ROOT/a",
+            "--output",
+            "$ROOT/b"
+          ],
+          "output": "",
+          "error": "plugin contract accepts no positional arguments and only one of --check or --output"
+        },
+        {
+          "args": [
+            "contract",
+            "--check",
+            "$ROOT/bad-contract.json"
+          ],
+          "output": "",
+          "error": "decode contract $ROOT/bad-contract.json: json: unknown field \"extra\""
+        },
+        {
+          "args": [
+            "contract",
+            "extra"
+          ],
+          "output": "",
+          "error": "plugin contract accepts no positional arguments and only one of --check or --output"
+        }
+      ]
+    },
+    {
+      "name": "init",
+      "commands": [
+        {
+          "args": [
+            "init",
+            "--id",
+            "Sample_Control",
+            "--directory",
+            "$ROOT/sample_control",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin"
+          ],
+          "output": "{\n  \"directory\": \"$ROOT/sample_control\",\n  \"files\": [\n    \"Cargo.toml\",\n    \"plugin.json\",\n    \"src/lib.rs\"\n  ],\n  \"kind\": \"control\",\n  \"next_commands\": [\n    [\n      \"cargo\",\n      \"test\",\n      \"--manifest-path\",\n      \"$ROOT/sample_control/Cargo.toml\"\n    ],\n    [\n      \"bash\",\n      \"$ROOT/sdk/native/build-plugin.sh\",\n      \"$ROOT/sample_control\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"test\",\n      \"--source\",\n      \"$ROOT/sample_control\",\n      \"--format\",\n      \"text\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"pack\",\n      \"--source\",\n      \"$ROOT/sample_control\"\n    ]\n  ],\n  \"plugin_id\": \"sample_control\"\n}\n"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "sample_ui",
+            "--name",
+            "Sample \u003cUI\u003e \u0026 \"Co\"",
+            "--kind",
+            "UI",
+            "--directory",
+            "$ROOT/sample_ui",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin"
+          ],
+          "output": "{\n  \"directory\": \"$ROOT/sample_ui\",\n  \"files\": [\n    \"Cargo.toml\",\n    \"plugin.json\",\n    \"src/lib.rs\",\n    \"ui/index.html\"\n  ],\n  \"kind\": \"ui\",\n  \"next_commands\": [\n    [\n      \"cargo\",\n      \"test\",\n      \"--manifest-path\",\n      \"$ROOT/sample_ui/Cargo.toml\"\n    ],\n    [\n      \"bash\",\n      \"$ROOT/sdk/native/build-plugin.sh\",\n      \"$ROOT/sample_ui\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"test\",\n      \"--source\",\n      \"$ROOT/sample_ui\",\n      \"--format\",\n      \"text\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"pack\",\n      \"--source\",\n      \"$ROOT/sample_ui\"\n    ]\n  ],\n  \"plugin_id\": \"sample_ui\"\n}\n"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "sample_pipeline",
+            "--kind",
+            "pipeline",
+            "--directory",
+            "$ROOT/sample_pipeline",
+            "--sdk-include",
+            "$ROOT/include",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin"
+          ],
+          "output": "{\n  \"directory\": \"$ROOT/sample_pipeline\",\n  \"files\": [\n    \"Cargo.toml\",\n    \"include/veer_plugin_helpers.h\",\n    \"main.bpf.c\",\n    \"plugin.json\",\n    \"src/lib.rs\"\n  ],\n  \"kind\": \"pipeline\",\n  \"next_commands\": [\n    [\n      \"cargo\",\n      \"test\",\n      \"--manifest-path\",\n      \"$ROOT/sample_pipeline/Cargo.toml\"\n    ],\n    [\n      \"bash\",\n      \"$ROOT/sdk/native/build-plugin.sh\",\n      \"$ROOT/sample_pipeline\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"build\",\n      \"--source\",\n      \"$ROOT/sample_pipeline\",\n      \"--architectures\",\n      \"all\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"test\",\n      \"--source\",\n      \"$ROOT/sample_pipeline\",\n      \"--os\",\n      \"linux\",\n      \"--architecture\",\n      \"amd64\",\n      \"--kernel\",\n      \"6.6.0\",\n      \"--format\",\n      \"text\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"pack\",\n      \"--source\",\n      \"$ROOT/sample_pipeline\"\n    ]\n  ],\n  \"plugin_id\": \"sample_pipeline\"\n}\n"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "sample_control",
+            "--directory",
+            "$ROOT/sample_control",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin"
+          ],
+          "output": "",
+          "error": "generated file already exists: $ROOT/sample_control/Cargo.toml"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "sample_control",
+            "--directory",
+            "$ROOT/sample_control",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin",
+            "--force"
+          ],
+          "output": "{\n  \"directory\": \"$ROOT/sample_control\",\n  \"files\": [\n    \"Cargo.toml\",\n    \"plugin.json\",\n    \"src/lib.rs\"\n  ],\n  \"kind\": \"control\",\n  \"next_commands\": [\n    [\n      \"cargo\",\n      \"test\",\n      \"--manifest-path\",\n      \"$ROOT/sample_control/Cargo.toml\"\n    ],\n    [\n      \"bash\",\n      \"$ROOT/sdk/native/build-plugin.sh\",\n      \"$ROOT/sample_control\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"test\",\n      \"--source\",\n      \"$ROOT/sample_control\",\n      \"--format\",\n      \"text\"\n    ],\n    [\n      \"veer\",\n      \"plugin\",\n      \"pack\",\n      \"--source\",\n      \"$ROOT/sample_control\"\n    ]\n  ],\n  \"plugin_id\": \"sample_control\"\n}\n"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "bad id",
+            "--sdk-crate",
+            "$ROOT/sdk/native/rust/veer-plugin"
+          ],
+          "output": "",
+          "error": "plugin init requires --id matching ^[a-z0-9][a-z0-9_-]{0,63}$ and no positional arguments"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "x1",
+            "--kind",
+            "daemon"
+          ],
+          "output": "",
+          "error": "plugin init --kind must be control, pipeline or ui"
+        },
+        {
+          "args": [
+            "init",
+            "--id",
+            "nocrate",
+            "--directory",
+            "$ROOT/nocrate",
+            "--sdk-crate",
+            "$ROOT/nowhere"
+          ],
+          "output": "",
+          "error": "--sdk-crate $ROOT/nowhere has no Cargo.toml"
+        },
+        {
+          "args": [
+            "lint",
+            "--source",
+            "$ROOT/sample_pipeline",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64"
+          ],
+          "output": "{\n  \"plugin_id\": \"sample_pipeline\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"pipeline\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
+        },
+        {
+          "args": [
+            "test",
+            "--source",
+            "$ROOT/sample_control",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64",
+            "--format",
+            "text"
+          ],
+          "output": "Plugin: sample_control 0.1.0 (control, lab)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\n"
+        },
+        {
+          "args": [
+            "test",
+            "--source",
+            "$ROOT/sample_ui",
+            "--os",
+            "linux",
+            "--architecture",
+            "amd64"
+          ],
+          "output": "{\n  \"plugin_id\": \"sample_ui\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"d53a17614788544212580b9fb3df67b9da3f9febc942e974cb34ea50b44d0a72\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
+        }
+      ],
+      "files": {
+        "sample_control/Cargo.toml": "[package]\nname = \"veer-plugin-sample-control\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"sample_control\"\ncrate-type = [\"cdylib\", \"rlib\"]\n\n[dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\" }\n\n[dev-dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\", features = [\"testing\"] }\n\n# A plugin is its own workspace, also when it lives inside another one.\n[workspace]\n\n[profile.release]\nopt-level = \"s\"\nlto = true\ncodegen-units = 1\nstrip = true\n# The SDK turns a panic into an error at the ABI boundary; abort would take\n# down every plugin in a shared worker.\npanic = \"unwind\"\n",
+        "sample_control/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"sample_control\",\n  \"name\": \"Sample Control\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Veer plugin.\",\n  \"kind\": \"control\",\n  \"stability\": \"lab\",\n  \"compatibility\": {\n    \"runtime\": \"/u003e=1.0.0 /u003c2.0.0\",\n    \"control_api_abi\": 1,\n    \"features\": [\n      \"control.native.v1\"\n    ]\n  },\n  \"control\": {\n    \"permissions\": [\n      \"metrics\"\n    ],\n    \"library\": {\n      \"aarch64-linux-gnu\": {\n        \"path\": \"lib/aarch64-linux-gnu/libsample_control.so\"\n      },\n      \"aarch64-linux-musl\": {\n        \"path\": \"lib/aarch64-linux-musl/libsample_control.so\"\n      },\n      \"x86_64-linux-gnu\": {\n        \"path\": \"lib/x86_64-linux-gnu/libsample_control.so\"\n      },\n      \"x86_64-linux-musl\": {\n        \"path\": \"lib/x86_64-linux-musl/libsample_control.so\"\n      }\n    },\n    \"worker\": \"shared\",\n    \"register\": {}\n  }\n}\n",
+        "sample_control/src/lib.rs": "//! Sample Control: a Veer native plugin. The host sends each handler a message\n//! (onReconcile, onAction, onTimer, ...) and serves its host API calls.\n\nuse veer_plugin::{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};\n\npub struct Control;\n\nimpl Plugin for Control {\n    fn create(_host: \u0026Host, _config: \u0026Value) -\u003e Result\u003cSelf\u003e {\n        Ok(Control)\n    }\n\n    fn handle(\u0026mut self, host: \u0026Host, msg: \u0026Message) -\u003e Result\u003cOutcome\u003e {\n        match msg.handler.as_str() {\n            \"onReconcile\" =\u003e {\n                host.call(\"metrics.counter\", json!([\"reconciles_total\"]))?;\n                Ok(Outcome::Done)\n            }\n            _ =\u003e Ok(Outcome::Unhandled),\n        }\n    }\n}\n\nexport_plugin!(Control, \"sample_control\");\n\n#[cfg(test)]\nmod tests {\n    use veer_plugin::testing::{FakeHost, Harness};\n\n    use super::Control;\n\n    #[test]\n    fn reconcile_counts() {\n        let fake = FakeHost::new();\n        fake.adapter(\"metrics.counter\", |_| Ok(veer_plugin::Value::Null));\n        let mut harness = Harness::\u003cControl\u003e::load(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/plugin.json\"), fake.clone());\n        harness.reconcile().unwrap();\n        assert_eq!(fake.call_names(), [\"metrics.counter\"]);\n    }\n}\n",
+        "sample_pipeline/Cargo.toml": "[package]\nname = \"veer-plugin-sample-pipeline\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"sample_pipeline\"\ncrate-type = [\"cdylib\", \"rlib\"]\n\n[dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\" }\n\n[dev-dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\", features = [\"testing\"] }\n\n# A plugin is its own workspace, also when it lives inside another one.\n[workspace]\n\n[profile.release]\nopt-level = \"s\"\nlto = true\ncodegen-units = 1\nstrip = true\n# The SDK turns a panic into an error at the ABI boundary; abort would take\n# down every plugin in a shared worker.\npanic = \"unwind\"\n",
+        "sample_pipeline/include/veer_plugin_helpers.h": "/* veer plugin helpers */\n",
+        "sample_pipeline/main.bpf.c": "#include \"include/veer_plugin_helpers.h\"\n\nVEER_DECLARE_PROG_CHAIN_V4();\n\nSEC(\"tc/veer/pre_forward\")\nint pre_forward(struct __sk_buff *skb)\n{\n\t(void)veer_packet_family(skb);\n\tveer_continue_pre_forward(skb);\n\treturn TC_ACT_UNSPEC;\n}\n\nchar __license[] SEC(\"license\") = \"GPL\";\n",
+        "sample_pipeline/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"sample_pipeline\",\n  \"name\": \"Sample Pipeline\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Veer plugin.\",\n  \"kind\": \"pipeline\",\n  \"stability\": \"lab\",\n  \"compatibility\": {\n    \"runtime\": \"/u003e=1.0.0 /u003c2.0.0\",\n    \"control_api_abi\": 1,\n    \"tc_pipeline_abi\": 2,\n    \"os\": [\n      \"linux\"\n    ],\n    \"architectures\": [\n      \"amd64\",\n      \"arm64\",\n      \"arm\"\n    ],\n    \"features\": [\n      \"control.native.v1\",\n      \"dataplane.tc_pipeline.v2\",\n      \"ebpf.object_variants.v1\"\n    ]\n  },\n  \"control\": {\n    \"permissions\": [\n      \"ebpf.load\",\n      \"hook.attach\",\n      \"metrics\",\n      \"plugin.register\"\n    ],\n    \"library\": {\n      \"aarch64-linux-gnu\": {\n        \"path\": \"lib/aarch64-linux-gnu/libsample_pipeline.so\"\n      },\n      \"aarch64-linux-musl\": {\n        \"path\": \"lib/aarch64-linux-musl/libsample_pipeline.so\"\n      },\n      \"x86_64-linux-gnu\": {\n        \"path\": \"lib/x86_64-linux-gnu/libsample_pipeline.so\"\n      },\n      \"x86_64-linux-musl\": {\n        \"path\": \"lib/x86_64-linux-musl/libsample_pipeline.so\"\n      }\n    },\n    \"worker\": \"shared\",\n    \"register\": {\n      \"capabilities\": [\n        \"tc\"\n      ],\n      \"ebpf_objects\": [\n        {\n          \"id\": \"main\",\n          \"variants\": [\n            {\n              \"architecture\": \"amd64\",\n              \"path\": \"build/amd64/main.o\"\n            },\n            {\n              \"architecture\": \"arm64\",\n              \"path\": \"build/arm64/main.o\"\n            },\n            {\n              \"architecture\": \"arm\",\n              \"path\": \"build/arm/main.o\"\n            }\n          ],\n          \"programs\": [\n            {\n              \"id\": \"pre_forward\",\n              \"section\": \"tc/veer/pre_forward\",\n              \"type\": \"tc\"\n            }\n          ]\n        }\n      ],\n      \"pipeline_attach\": [\n        {\n          \"id\": \"pre-forward\",\n          \"direction\": \"forward\",\n          \"priority\": 10,\n          \"program\": \"main:pre_forward\",\n          \"mode\": \"observe\"\n        }\n      ]\n    }\n  }\n}\n",
+        "sample_pipeline/src/lib.rs": "//! Sample Pipeline: a Veer native plugin. The host sends each handler a message\n//! (onReconcile, onAction, onTimer, ...) and serves its host API calls.\n\nuse veer_plugin::{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};\n\npub struct Control;\n\nimpl Plugin for Control {\n    fn create(_host: \u0026Host, _config: \u0026Value) -\u003e Result\u003cSelf\u003e {\n        Ok(Control)\n    }\n\n    fn handle(\u0026mut self, host: \u0026Host, msg: \u0026Message) -\u003e Result\u003cOutcome\u003e {\n        match msg.handler.as_str() {\n            \"onReconcile\" =\u003e {\n                host.call(\"metrics.counter\", json!([\"reconciles_total\"]))?;\n                Ok(Outcome::Done)\n            }\n            _ =\u003e Ok(Outcome::Unhandled),\n        }\n    }\n}\n\nexport_plugin!(Control, \"sample_pipeline\");\n\n#[cfg(test)]\nmod tests {\n    use veer_plugin::testing::{FakeHost, Harness};\n\n    use super::Control;\n\n    #[test]\n    fn reconcile_counts() {\n        let fake = FakeHost::new();\n        fake.adapter(\"metrics.counter\", |_| Ok(veer_plugin::Value::Null));\n        let mut harness = Harness::\u003cControl\u003e::load(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/plugin.json\"), fake.clone());\n        harness.reconcile().unwrap();\n        assert_eq!(fake.call_names(), [\"metrics.counter\"]);\n    }\n}\n",
+        "sample_ui/Cargo.toml": "[package]\nname = \"veer-plugin-sample-ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"sample_ui\"\ncrate-type = [\"cdylib\", \"rlib\"]\n\n[dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\" }\n\n[dev-dependencies]\nveer-plugin = { path = \"$ROOT/sdk/native/rust/veer-plugin\", features = [\"testing\"] }\n\n# A plugin is its own workspace, also when it lives inside another one.\n[workspace]\n\n[profile.release]\nopt-level = \"s\"\nlto = true\ncodegen-units = 1\nstrip = true\n# The SDK turns a panic into an error at the ABI boundary; abort would take\n# down every plugin in a shared worker.\npanic = \"unwind\"\n",
+        "sample_ui/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"sample_ui\",\n  \"name\": \"Sample /u003cUI/u003e /u0026 /\"Co/\"\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Veer plugin.\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\",\n  \"compatibility\": {\n    \"runtime\": \"/u003e=1.0.0 /u003c2.0.0\",\n    \"control_api_abi\": 1,\n    \"features\": [\n      \"control.native.v1\"\n    ]\n  },\n  \"control\": {\n    \"permissions\": [\n      \"metrics\",\n      \"ui\"\n    ],\n    \"library\": {\n      \"aarch64-linux-gnu\": {\n        \"path\": \"lib/aarch64-linux-gnu/libsample_ui.so\"\n      },\n      \"aarch64-linux-musl\": {\n        \"path\": \"lib/aarch64-linux-musl/libsample_ui.so\"\n      },\n      \"x86_64-linux-gnu\": {\n        \"path\": \"lib/x86_64-linux-gnu/libsample_ui.so\"\n      },\n      \"x86_64-linux-musl\": {\n        \"path\": \"lib/x86_64-linux-musl/libsample_ui.so\"\n      }\n    },\n    \"worker\": \"shared\",\n    \"register\": {\n      \"ui\": {\n        \"entry\": \"index.html\",\n        \"page\": \"sample_ui\",\n        \"page_title\": \"Sample /u003cUI/u003e /u0026 /\"Co/\"\",\n        \"static_dir\": \"ui\"\n      }\n    }\n  }\n}\n",
+        "sample_ui/src/lib.rs": "//! Sample \u003cUI\u003e \u0026 \"Co\": a Veer native plugin. The host sends each handler a message\n//! (onReconcile, onAction, onTimer, ...) and serves its host API calls.\n\nuse veer_plugin::{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};\n\npub struct Control;\n\nimpl Plugin for Control {\n    fn create(_host: \u0026Host, _config: \u0026Value) -\u003e Result\u003cSelf\u003e {\n        Ok(Control)\n    }\n\n    fn handle(\u0026mut self, host: \u0026Host, msg: \u0026Message) -\u003e Result\u003cOutcome\u003e {\n        match msg.handler.as_str() {\n            \"onReconcile\" =\u003e {\n                host.call(\"metrics.counter\", json!([\"reconciles_total\"]))?;\n                Ok(Outcome::Done)\n            }\n            _ =\u003e Ok(Outcome::Unhandled),\n        }\n    }\n}\n\nexport_plugin!(Control, \"sample_ui\");\n\n#[cfg(test)]\nmod tests {\n    use veer_plugin::testing::{FakeHost, Harness};\n\n    use super::Control;\n\n    #[test]\n    fn reconcile_counts() {\n        let fake = FakeHost::new();\n        fake.adapter(\"metrics.counter\", |_| Ok(veer_plugin::Value::Null));\n        let mut harness = Harness::\u003cControl\u003e::load(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/plugin.json\"), fake.clone());\n        harness.reconcile().unwrap();\n        assert_eq!(fake.call_names(), [\"metrics.counter\"]);\n    }\n}\n",
+        "sample_ui/ui/index.html": "\u003c!doctype html\u003e\n\u003chtml lang=\"en\"\u003e\n\u003chead\u003e\n  \u003cmeta charset=\"utf-8\"\u003e\n  \u003cmeta name=\"viewport\" content=\"width=device-width, initial-scale=1\"\u003e\n  \u003ctitle\u003eSample \u0026lt;UI\u0026gt; \u0026amp; \u0026#34;Co\u0026#34;\u003c/title\u003e\n  \u003cstyle\u003e\n    body { margin: 0; }\n    .plugin-page { padding: 8px; }\n  \u003c/style\u003e\n\u003c/head\u003e\n\u003cbody\u003e\n  \u003cmain class=\"plugin-page\" id=\"app\"\u003e\u003c/main\u003e\n  \u003cscript\u003e\n    (function () {\n      var host = window.VeerPluginHost;\n      if (!host) {\n        document.getElementById('app').textContent = 'VeerPluginHost is not available.';\n        return;\n      }\n      document.getElementById('app').appendChild(host.status('Ready'));\n      host.requestResize();\n    }());\n  \u003c/script\u003e\n\u003c/body\u003e\n\u003c/html\u003e\n"
+      }
+    },
+    {
+      "name": "build",
+      "commands": [
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_build"
+          ],
+          "output": "",
+          "error": "no *.bpf.c sources found"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--architectures",
+            "mips"
+          ],
+          "output": "",
+          "error": "unsupported BPF target architecture \"mips\""
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--architectures",
+            " , "
+          ],
+          "output": "",
+          "error": "unsupported BPF target architecture \"\""
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--cflag",
+            "-o"
+          ],
+          "output": "",
+          "error": "cflag \"-o\" may override a managed compiler argument"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--cflag",
+            "--target=bpf"
+          ],
+          "output": "",
+          "error": "cflag \"--target=bpf\" may override a managed compiler argument"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--cflag",
+            "  "
+          ],
+          "output": "",
+          "error": "invalid value \"  \" for flag -cflag: value must not be empty: invalid value \"  \" for flag -cflag: value must not be empty\nUsage of plugin build:\n  -architectures string\n    \tcomma-separated amd64,arm64,arm or all (default \"amd64\")\n  -cflag value\n    \tadditional clang argument; repeatable\n  -clang string\n    \tclang executable (default \"clang\")\n  -force\n    \treplace existing object files\n  -include value\n    \tadditional include directory; repeatable\n  -output-dir string\n    \toutput directory relative to the plugin (default \"build\")\n  -source string\n    \tplugin source directory\n  -source-file value\n    \trelative .bpf.c source; repeatable"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--source-file",
+            "../escape.bpf.c"
+          ],
+          "output": "",
+          "error": "source file escapes the plugin source"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--source-file",
+            "ui/index.html"
+          ],
+          "output": "",
+          "error": "source file must end with .bpf.c: ui/index.html"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--output-dir",
+            "$ROOT/abs"
+          ],
+          "output": "",
+          "error": "output directory must be a relative path"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--output-dir",
+            "../out"
+          ],
+          "output": "",
+          "error": "output directory escapes the plugin source"
+        },
+        {
+          "args": [
+            "build",
+            "--source",
+            "$ROOT/cli_bpf",
+            "--clang",
+            " "
+          ],
+          "output": "",
+          "error": "clang executable is invalid"
+        },
+        {
+          "args": [
+            "build"
+          ],
+          "output": "",
+          "error": "plugin build requires --source and no positional arguments"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,548 @@
+// Copy to internal/app/zz_riir_plugin_control_net_journal_fixture_test.go in
+// a scratch checkout of riir-go-baseline (with the built eBPF objects copied
+// into internal/app/ebpf) and run from internal/app with the go.mod
+// toolchain on a host without /proc/sys/kernel/random/boot_id (Windows:
+// the boot identity is empty on both sides, as the Rust test expects):
+//
+//	GOTOOLCHAIN=go1.26.11 RIIR_JOURNAL_CASES=cases.json go test -run '^TestRIIRNetJournalGenerateCases$' .
+//	GOTOOLCHAIN=go1.26.11 RIIR_JOURNAL_CASES=cases.json RIIR_JOURNAL_RESULTS=results.jsonl go test -run '^TestRIIRNetJournalFixtures$' .
+//
+// The first writes crates/veer-app/tests/fixtures/plugin_control_net_journal/cases.json,
+// the second results.jsonl. A case seeds a fresh test DB with journal rows
+// and lease rows, sets up Go's recording pluginControlNetAdminTest (links,
+// failure hooks; with namespaces, the pluginControlNetworkProviderTest
+// around it) and runs one journal operation: "recover"
+// (recoverPluginNetTransactionsForResources with the case's refs and plugin
+// filter), "decode" (decodePluginNetTransactionState of every row),
+// "check" (checkPendingPluginNetResources) or "begin"
+// (beginPluginNetTransaction with the case's entries). The result has the
+// error, the admin's and the provider's calls, and the rows left behind.
+
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+type riirJournalRow struct {
+	TransactionID string `json:"transaction_id"`
+	PluginID      string `json:"plugin_id"`
+	Kind          string `json:"kind"`
+	StateJSON     string `json:"state_json"`
+	StartedCount  int    `json:"started_count"`
+}
+
+type riirJournalLease struct {
+	PluginID     string `json:"plugin_id"`
+	ResourceType string `json:"resource_type"`
+	ResourceKey  string `json:"resource_key"`
+	MetadataJSON string `json:"metadata_json"`
+}
+
+type riirJournalLink struct {
+	Name    string `json:"name"`
+	IfIndex int    `json:"ifindex"`
+	Kind    string `json:"kind,omitempty"`
+	MAC     string `json:"mac,omitempty"`
+}
+
+type riirJournalNamespace struct {
+	Name   string `json:"name"`
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
+type riirJournalRef struct {
+	ResourceType string `json:"resource_type"`
+	ResourceKey  string `json:"resource_key"`
+}
+
+type riirJournalCase struct {
+	Name            string                      `json:"name"`
+	Op              string                      `json:"op"`
+	Rows            []riirJournalRow            `json:"rows,omitempty"`
+	Leases          []riirJournalLease          `json:"leases,omitempty"`
+	Links           []riirJournalLink           `json:"links,omitempty"`
+	Namespaces      []riirJournalNamespace      `json:"namespaces,omitempty"`
+	Provider        bool                        `json:"provider,omitempty"`
+	FailedRouteDst  string                      `json:"failed_route_dst,omitempty"`
+	RouteRestoreErr string                      `json:"route_restore_err,omitempty"`
+	NoAdmin         bool                        `json:"no_admin,omitempty"`
+	Refs            []riirJournalRef            `json:"refs,omitempty"`
+	PluginID        string                      `json:"plugin_id,omitempty"`
+	Kind            string                      `json:"kind,omitempty"`
+	Entries         []pluginNetTransactionEntry `json:"entries,omitempty"`
+}
+
+type riirJournalResult struct {
+	Name          string             `json:"name"`
+	Error         string             `json:"error,omitempty"`
+	Calls         []string           `json:"calls"`
+	ProviderCalls []string           `json:"provider_calls"`
+	Decoded       []string           `json:"decoded,omitempty"`
+	State         string             `json:"state,omitempty"`
+	Rows          []riirJournalRow   `json:"rows"`
+	Leases        []riirJournalLease `json:"leases"`
+}
+
+// riirJournalSelectiveAdmin carries the failure hooks of the recovery tests
+// (failingPluginNetRecoveryAdmin and pluginNetSelectiveRecoveryAdmin).
+type riirJournalSelectiveAdmin struct {
+	*pluginControlNetAdminTest
+	failedRouteDst  string
+	routeRestoreErr string
+}
+
+func (a *riirJournalSelectiveAdmin) RouteDelete(req pluginControlNetRouteRequest) error {
+	if a.failedRouteDst != "" && req.Dst == a.failedRouteDst {
+		return fmt.Errorf("injected failure for %s", req.Dst)
+	}
+	return a.pluginControlNetAdminTest.RouteDelete(req)
+}
+
+func (a *riirJournalSelectiveAdmin) RouteRestore(states []pluginControlNetRouteState) error {
+	if a.routeRestoreErr != "" {
+		a.calls = append(a.calls, fmt.Sprintf("routeRestore:%d", len(states)))
+		return errors.New(a.routeRestoreErr)
+	}
+	return a.pluginControlNetAdminTest.RouteRestore(states)
+}
+
+// riirJournalProvider is the provider fake with the same hooks.
+type riirJournalProvider struct {
+	*pluginControlNetworkProviderTest
+	hooks *riirJournalSelectiveAdmin
+}
+
+func (p *riirJournalProvider) RouteDelete(req pluginControlNetRouteRequest) error {
+	return p.hooks.RouteDelete(req)
+}
+
+func (p *riirJournalProvider) RouteRestore(states []pluginControlNetRouteState) error {
+	return p.hooks.RouteRestore(states)
+}
+
+func riirJournalRunCase(t *testing.T, c riirJournalCase) riirJournalResult {
+	db := openTestDB(t)
+	for _, row := range c.Rows {
+		if err := store.AddPluginNetTransaction(db, store.PluginNetTransaction{TransactionID: row.TransactionID, PluginID: row.PluginID, Kind: row.Kind, StateJSON: row.StateJSON, StartedCount: row.StartedCount}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, lease := range c.Leases {
+		if err := store.AddPluginOwnedResource(db, store.PluginOwnedResource{PluginID: lease.PluginID, ResourceType: lease.ResourceType, ResourceKey: lease.ResourceKey, MetadataJSON: lease.MetadataJSON}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inner := &pluginControlNetAdminTest{links: map[string]pluginControlNetLinkInfo{}}
+	for _, link := range c.Links {
+		inner.links[link.Name] = pluginControlNetLinkInfo{Name: link.Name, IfIndex: link.IfIndex, Kind: link.Kind, MAC: link.MAC}
+	}
+	hooks := &riirJournalSelectiveAdmin{pluginControlNetAdminTest: inner, failedRouteDst: c.FailedRouteDst, routeRestoreErr: c.RouteRestoreErr}
+	var admin pluginControlNetAdmin = hooks
+	var provider *pluginControlNetworkProviderTest
+	if c.Provider {
+		provider = newPluginControlNetworkProviderTest()
+		provider.pluginControlNetAdminTest = inner
+		for _, ns := range c.Namespaces {
+			provider.namespaces[ns.Name] = pluginControlNetNamespaceInfo{Name: ns.Name, Identity: pluginControlNetNamespaceIdentity{Device: ns.Device, Inode: ns.Inode}}
+		}
+		admin = &riirJournalProvider{pluginControlNetworkProviderTest: provider, hooks: hooks}
+	}
+	if c.NoAdmin {
+		admin = nil
+	}
+	refs := make([]pluginOwnedResourceRef, 0, len(c.Refs))
+	for _, ref := range c.Refs {
+		refs = append(refs, pluginOwnedResourceRef{ResourceType: ref.ResourceType, ResourceKey: ref.ResourceKey})
+	}
+	result := riirJournalResult{Name: c.Name}
+	var err error
+	switch c.Op {
+	case "recover":
+		err = recoverPluginNetTransactionsForResources(db, admin, refs, c.PluginID)
+	case "check":
+		err = checkPendingPluginNetResources(db, c.PluginID, refs)
+	case "decode":
+		records, listErr := store.GetPluginNetTransactions(db)
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		for _, record := range records {
+			state, decodeErr := decodePluginNetTransactionState(&record)
+			if decodeErr != nil {
+				result.Decoded = append(result.Decoded, "error: "+decodeErr.Error())
+				continue
+			}
+			raw, _ := json.Marshal(state)
+			result.Decoded = append(result.Decoded, string(raw))
+		}
+	case "begin":
+		record, beginErr := beginPluginNetTransaction(db, c.PluginID, c.Kind, c.Entries)
+		err = beginErr
+		if record != nil {
+			result.State = record.StateJSON
+			if err := store.DeletePluginNetTransaction(db, record.TransactionID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	default:
+		t.Fatalf("unknown op %q", c.Op)
+	}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	result.Calls = append([]string{}, inner.calls...)
+	result.ProviderCalls = []string{}
+	if provider != nil {
+		result.ProviderCalls = append(result.ProviderCalls, provider.calls...)
+	}
+	records, listErr := store.GetPluginNetTransactions(db)
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	result.Rows = []riirJournalRow{}
+	for _, record := range records {
+		result.Rows = append(result.Rows, riirJournalRow{TransactionID: record.TransactionID, PluginID: record.PluginID, Kind: record.Kind, StateJSON: record.StateJSON, StartedCount: record.StartedCount})
+	}
+	owned, listErr := store.GetPluginOwnedResources(db, "")
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	result.Leases = []riirJournalLease{}
+	for _, item := range owned {
+		result.Leases = append(result.Leases, riirJournalLease{PluginID: item.PluginID, ResourceType: item.ResourceType, ResourceKey: item.ResourceKey, MetadataJSON: item.MetadataJSON})
+	}
+	sort.Slice(result.Leases, func(i, j int) bool {
+		if result.Leases[i].ResourceType != result.Leases[j].ResourceType {
+			return result.Leases[i].ResourceType < result.Leases[j].ResourceType
+		}
+		return result.Leases[i].ResourceKey < result.Leases[j].ResourceKey
+	})
+	return result
+}
+
+func riirJournalEntry(kind, namespace, dev string) pluginNetTransactionEntry {
+	switch kind {
+	case "route":
+		req := pluginControlNetRouteRequest{Namespace: namespace, Dst: "198.51.100.0/24", Gateway: "192.0.2.2", Dev: dev, Table: 100}
+		return pluginNetTransactionEntry{Present: true, ResourceType: pluginOwnedResourceTypeRoute, ResourceKey: pluginControlNetRouteLeaseKey(req), RouteRequest: &req,
+			RouteOriginal: []pluginControlNetRouteState{{Namespace: namespace, Dst: "198.51.100.0/24", Gateway: "192.0.2.1", Dev: dev, DevIfIndex: 50, Table: 100}}}
+	case "rule":
+		req := pluginControlNetRuleRequest{Namespace: namespace, Family: "ipv4", Priority: 1000, Table: 100, Src: "192.0.2.0/24", IIF: dev}
+		return pluginNetTransactionEntry{Present: true, ResourceType: pluginOwnedResourceTypeRule, ResourceKey: pluginControlNetRuleLeaseKey(req), RuleRequest: &req,
+			RuleOriginal: []pluginControlNetRuleState{{Request: req}}}
+	default:
+		req := pluginControlNetNeighRequest{Namespace: namespace, Interface: dev, IP: "192.0.2.1", MAC: "02:00:00:00:00:02", State: "permanent"}
+		return pluginNetTransactionEntry{Present: true, ResourceType: pluginOwnedResourceTypeNeighbor, ResourceKey: pluginControlNetNeighLeaseKey(req), NeighRequest: &req,
+			NeighOriginal: []pluginControlNetNeighState{{Request: pluginControlNetNeighRequest{Namespace: namespace, Interface: dev, IP: "192.0.2.1", MAC: "02:00:00:00:00:01", State: "permanent"}, LinkIfIndex: 50}}}
+	}
+}
+
+func riirJournalStateJSON(version int, bootID string, entries ...pluginNetTransactionEntry) string {
+	raw, err := json.Marshal(pluginNetTransactionState{Version: version, BootID: bootID, Entries: entries})
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func riirJournalCases() []riirJournalCase {
+	var cases []riirJournalCase
+	kinds := []string{"route", "rule", "neighbor"}
+	identity := pluginNetTransactionLinkIdentity{Name: "host0", IfIndex: 50, Kind: "dummy", MAC: "02:00:00:00:00:50"}
+	links := map[string][]riirJournalLink{
+		"same":        {{Name: "host0", IfIndex: 50, Kind: "dummy", MAC: "02:00:00:00:00:50"}},
+		"recreated":   {{Name: "host0", IfIndex: 51, Kind: "dummy", MAC: "02:00:00:00:00:50"}},
+		"kind":        {{Name: "host0", IfIndex: 50, Kind: "veth", MAC: "02:00:00:00:00:50"}},
+		"mac":         {{Name: "host0", IfIndex: 50, Kind: "dummy", MAC: "02:00:00:00:00:51"}},
+		"unspecified": nil,
+	}
+	linkNames := []string{"same", "recreated", "kind", "mac", "unspecified"}
+	leaseStates := []string{"none", "same_plugin_before", "same_plugin_other", "other_plugin", "same_plugin_newer_current", "dev_ifindex_changed"}
+	for _, kind := range kinds {
+		for _, before := range []bool{false, true} {
+			for _, lease := range leaseStates {
+				for _, started := range []int{0, 1} {
+					for _, linkName := range linkNames {
+						entry := riirJournalEntry(kind, "", "host0")
+						entry.LinkIdentities = []pluginNetTransactionLinkIdentity{identity}
+						if linkName == "unspecified" {
+							entry.LinkIdentities = nil
+						}
+						if before {
+							entry.LeaseBefore = pluginNetLeaseSnapshot{Exists: true, PluginID: "journal_plugin", MetadataJSON: `{"version":1,"state":"before"}`}
+						}
+						c := riirJournalCase{
+							Name: fmt.Sprintf("recover/%s/before=%t/lease=%s/started=%d/links=%s", kind, before, lease, started, linkName),
+							Op:   "recover",
+							Rows: []riirJournalRow{{TransactionID: "tx-1", PluginID: "journal_plugin", Kind: kind, StateJSON: riirJournalStateJSON(2, "", entry), StartedCount: started}},
+						}
+						c.Links = links[linkName]
+						switch lease {
+						case "same_plugin_before":
+							c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1,"state":"before"}`}}
+						case "same_plugin_other":
+							c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1,"state":"during"}`}}
+						case "other_plugin":
+							c.Leases = []riirJournalLease{{PluginID: "other_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1}`}}
+						case "same_plugin_newer_current":
+							var current any
+							switch {
+							case entry.RouteRequest != nil:
+								newer := *entry.RouteRequest
+								newer.Gateway = "192.0.2.9"
+								current = newer
+							case entry.RuleRequest != nil:
+								newer := *entry.RuleRequest
+								newer.Table = 200
+								current = newer
+							default:
+								newer := *entry.NeighRequest
+								newer.MAC = "02:00:00:00:00:09"
+								current = newer
+							}
+							raw, _ := json.Marshal(map[string]any{"version": 1, "current": current, "current_present": true})
+							c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: string(raw)}}
+						case "dev_ifindex_changed":
+							c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1,"dev_ifindex":77,"link_identities":[{"dev":"host0","ifindex":77}]}`}}
+						}
+						cases = append(cases, c)
+					}
+				}
+			}
+		}
+	}
+	// Legacy (version 1) journals: identities from the lease, the owned
+	// link, or none.
+	for _, kind := range kinds {
+		for _, source := range []string{"lease_dev_ifindex", "lease_link_identities", "owned_link", "none"} {
+			entry := riirJournalEntry(kind, "", "host0")
+			c := riirJournalCase{
+				Name:  fmt.Sprintf("recover/legacy/%s/%s", kind, source),
+				Op:    "recover",
+				Rows:  []riirJournalRow{{TransactionID: "legacy", PluginID: "journal_plugin", Kind: kind, StateJSON: riirJournalStateJSON(1, "", entry), StartedCount: 1}},
+				Links: []riirJournalLink{{Name: "host0", IfIndex: 50, Kind: "dummy"}},
+			}
+			switch source {
+			case "lease_dev_ifindex":
+				c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1,"dev_ifindex":50}`}}
+			case "lease_link_identities":
+				c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1,"link_identities":[{"dev":"host0","ifindex":50,"kind":"dummy"}]}`}}
+			case "owned_link":
+				c.Leases = []riirJournalLease{{PluginID: "journal_plugin", ResourceType: pluginOwnedResourceTypeLink, ResourceKey: "host0", MetadataJSON: `{"name":"host0","kind":"dummy","ifindex":50}`}}
+			}
+			cases = append(cases, c)
+		}
+	}
+	// Malformed rows.
+	good := riirJournalEntry("route", "", "host0")
+	badKey := good
+	badKey.ResourceKey = "wrong"
+	absentWithState := good
+	absentWithState.LeaseBefore = pluginNetLeaseSnapshot{PluginID: "journal_plugin"}
+	foreignBefore := good
+	foreignBefore.LeaseBefore = pluginNetLeaseSnapshot{Exists: true, PluginID: "other", MetadataJSON: `{}`}
+	invalidBefore := good
+	invalidBefore.LeaseBefore = pluginNetLeaseSnapshot{Exists: true, PluginID: "journal_plugin", MetadataJSON: `{`}
+	mixed := good
+	mixed.RuleRequest = &pluginControlNetRuleRequest{Family: "ipv4", Priority: 1, Table: 1}
+	otherSlot := good
+	otherSlot.RouteOriginal = []pluginControlNetRouteState{{Dst: "203.0.113.0/24", Dev: "host0", Table: 100}}
+	malformed := map[string]string{
+		"trailing":          `{"version":2,"entries":[]} {}`,
+		"trailing_garbage":  riirJournalStateJSON(2, "", good) + ` x`,
+		"unknown_field":     `{"version":2,"entries":[],"extra":1}`,
+		"syntax":            `{"version":2,`,
+		"bad_version":       riirJournalStateJSON(3, "", good),
+		"no_entries":        `{"version":2,"entries":[]}`,
+		"wrong_key":         riirJournalStateJSON(2, "", badKey),
+		"absent_with_state": riirJournalStateJSON(2, "", absentWithState),
+		"foreign_before":    riirJournalStateJSON(2, "", foreignBefore),
+		"invalid_before":    riirJournalStateJSON(2, "", invalidBefore),
+		"mixed_requests":    riirJournalStateJSON(2, "", mixed),
+		"original_slot":     riirJournalStateJSON(2, "", otherSlot),
+		"type_error":        `{"version":"2","entries":[]}`,
+	}
+	names := make([]string, 0, len(malformed))
+	for name := range malformed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, started := range []int{0, 1, 2} {
+			for _, op := range []string{"recover", "decode", "check"} {
+				cases = append(cases, riirJournalCase{
+					Name:     fmt.Sprintf("%s/malformed/%s/started=%d", op, name, started),
+					Op:       op,
+					Rows:     []riirJournalRow{{TransactionID: "bad", PluginID: "journal_plugin", Kind: "route", StateJSON: malformed[name], StartedCount: started}},
+					PluginID: "journal_plugin",
+					Refs:     []riirJournalRef{{ResourceType: good.ResourceType, ResourceKey: good.ResourceKey}},
+				})
+			}
+		}
+	}
+	cases = append(cases, riirJournalCase{Name: "recover/unsupported_kind", Op: "recover", Rows: []riirJournalRow{{TransactionID: "k", PluginID: "journal_plugin", Kind: "addr", StateJSON: riirJournalStateJSON(2, "", good), StartedCount: 1}}})
+	cases = append(cases, riirJournalCase{Name: "recover/no_admin_started", Op: "recover", NoAdmin: true, Rows: []riirJournalRow{{TransactionID: "na", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", good), StartedCount: 1}}})
+	cases = append(cases, riirJournalCase{Name: "recover/no_admin_unstarted", Op: "recover", NoAdmin: true, Rows: []riirJournalRow{{TransactionID: "na", PluginID: "journal_plugin", Kind: "route", StateJSON: "junk", StartedCount: 0}}})
+	// Several journals: overlap, fencing, failures, filters.
+	other := riirJournalEntry("neighbor", "", "host1")
+	second := riirJournalEntry("route", "", "host0")
+	second.LeaseBefore = pluginNetLeaseSnapshot{Exists: true, PluginID: "journal_plugin", MetadataJSON: `{"version":1,"state":"intermediate"}`}
+	multi := []riirJournalRow{
+		{TransactionID: "a-old", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", good), StartedCount: 1},
+		{TransactionID: "b-other", PluginID: "other_plugin", Kind: "neighbor", StateJSON: riirJournalStateJSON(2, "", other), StartedCount: 1},
+		{TransactionID: "c-new", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", second), StartedCount: 1},
+	}
+	leases := []riirJournalLease{{PluginID: "journal_plugin", ResourceType: good.ResourceType, ResourceKey: good.ResourceKey, MetadataJSON: `{"version":1,"state":"latest"}`}}
+	for _, variant := range []struct {
+		name   string
+		failed string
+		rerr   string
+		refs   []riirJournalRef
+		plugin string
+		op     string
+	}{
+		{name: "all", op: "recover"},
+		{name: "failed_route", failed: "198.51.100.0/24", op: "recover"},
+		{name: "restore_error", rerr: "injected restore failure", op: "recover"},
+		{name: "refs_route", refs: []riirJournalRef{{good.ResourceType, good.ResourceKey}}, op: "recover"},
+		{name: "refs_link", refs: []riirJournalRef{{pluginOwnedResourceTypeLink, "host1"}}, op: "recover"},
+		{name: "refs_none", refs: []riirJournalRef{{pluginOwnedResourceTypeLink, "host9"}}, op: "recover"},
+		{name: "plugin_filter", plugin: "other_plugin", op: "recover"},
+		{name: "check_route", refs: []riirJournalRef{{good.ResourceType, good.ResourceKey}}, plugin: "journal_plugin", op: "check"},
+		{name: "check_link", refs: []riirJournalRef{{pluginOwnedResourceTypeLink, "host0"}}, plugin: "journal_plugin", op: "check"},
+		{name: "check_other_link", refs: []riirJournalRef{{pluginOwnedResourceTypeLink, "host9"}}, plugin: "journal_plugin", op: "check"},
+	} {
+		cases = append(cases, riirJournalCase{
+			Name: "multi/" + variant.name, Op: variant.op, Rows: multi, Leases: leases,
+			Links:          []riirJournalLink{{Name: "host0", IfIndex: 50}, {Name: "host1", IfIndex: 51}},
+			FailedRouteDst: variant.failed, RouteRestoreErr: variant.rerr, Refs: variant.refs, PluginID: variant.plugin,
+		})
+	}
+	// Two entries in one journal, partly started, one failing.
+	two := riirJournalEntry("route", "", "host0")
+	twoB := riirJournalEntry("route", "", "host0")
+	twoBReq := *twoB.RouteRequest
+	twoBReq.Dst = "203.0.113.0/24"
+	twoB.RouteRequest = &twoBReq
+	twoB.ResourceKey = pluginControlNetRouteLeaseKey(twoBReq)
+	twoB.RouteOriginal = nil
+	for _, started := range []int{1, 2} {
+		for _, failed := range []string{"", "198.51.100.0/24", "203.0.113.0/24"} {
+			cases = append(cases, riirJournalCase{
+				Name:           fmt.Sprintf("recover/two/started=%d/failed=%s", started, failed),
+				Op:             "recover",
+				Rows:           []riirJournalRow{{TransactionID: "two", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", two, twoB), StartedCount: started}},
+				FailedRouteDst: failed,
+			})
+		}
+	}
+	// Multipath and recoverable originals.
+	mp := pluginControlNetRouteRequest{Dst: "198.51.100.0/24", Table: 100, Metric: 10, Nexthops: []pluginControlNetRouteNexthop{{Dev: "host0", Gateway: "192.0.2.2", Weight: 1}, {Dev: "host1", Gateway: "192.0.3.2", Weight: 2}}}
+	mpEntry := pluginNetTransactionEntry{Present: true, ResourceType: pluginOwnedResourceTypeRoute, ResourceKey: pluginControlNetRouteLeaseKey(mp), RouteRequest: &mp,
+		LinkIdentities: []pluginNetTransactionLinkIdentity{{Name: "host0", IfIndex: 50}, {Name: "host1", IfIndex: 51}},
+		RouteOriginal: []pluginControlNetRouteState{{Dst: mp.Dst, Table: 100, Metric: 10, Nexthops: []pluginControlNetRouteNexthopState{{Dev: "host0", DevIfIndex: 50, Gateway: "192.0.2.1", Weight: 1}, {Dev: "host1", DevIfIndex: 51, Gateway: "192.0.3.1", Weight: 1}}}}}
+	for _, variant := range []struct {
+		name  string
+		links []riirJournalLink
+	}{
+		{"same", []riirJournalLink{{Name: "host0", IfIndex: 50}, {Name: "host1", IfIndex: 51}}},
+		{"hop_recreated", []riirJournalLink{{Name: "host0", IfIndex: 50}, {Name: "host1", IfIndex: 61}}},
+	} {
+		cases = append(cases, riirJournalCase{Name: "recover/multipath/" + variant.name, Op: "recover", Links: variant.links,
+			Rows: []riirJournalRow{{TransactionID: "mp", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", mpEntry), StartedCount: 1}}})
+	}
+	// Namespaced entries through the provider: present, replaced, gone.
+	for _, kind := range kinds {
+		for _, ns := range []string{"present", "replaced", "gone", "no_identity"} {
+			entry := riirJournalEntry(kind, "lab1", "host0")
+			entry.NamespaceIdentity = pluginControlNetNamespaceIdentity{Device: 7, Inode: 101}
+			if ns == "no_identity" {
+				entry.NamespaceIdentity = pluginControlNetNamespaceIdentity{}
+			}
+			entry.LinkIdentities = []pluginNetTransactionLinkIdentity{{Name: "host0", IfIndex: 50}}
+			c := riirJournalCase{
+				Name:     fmt.Sprintf("recover/namespace/%s/%s", kind, ns),
+				Op:       "recover",
+				Provider: true,
+				Links:    []riirJournalLink{{Name: "host0", IfIndex: 50}},
+				Rows:     []riirJournalRow{{TransactionID: "ns", PluginID: "journal_plugin", Kind: kind, StateJSON: riirJournalStateJSON(2, "", entry), StartedCount: 1}},
+				Leases:   []riirJournalLease{{PluginID: "journal_plugin", ResourceType: entry.ResourceType, ResourceKey: entry.ResourceKey, MetadataJSON: `{"version":1}`}},
+			}
+			switch ns {
+			case "present", "no_identity":
+				c.Namespaces = []riirJournalNamespace{{Name: "lab1", Device: 7, Inode: 101}}
+			case "replaced":
+				c.Namespaces = []riirJournalNamespace{{Name: "lab1", Device: 7, Inode: 202}}
+			}
+			cases = append(cases, c)
+		}
+	}
+	cases = append(cases, riirJournalCase{Name: "recover/namespace/no_provider", Op: "recover",
+		Rows: []riirJournalRow{{TransactionID: "nsp", PluginID: "journal_plugin", Kind: "route", StateJSON: riirJournalStateJSON(2, "", riirJournalEntry("route", "lab1", "host0")), StartedCount: 1}}})
+	// Journal encoding.
+	for _, kind := range kinds {
+		entry := riirJournalEntry(kind, "", "host0")
+		entry.LinkIdentities = []pluginNetTransactionLinkIdentity{identity}
+		entry.LeaseBefore = pluginNetLeaseSnapshot{Exists: true, PluginID: "journal_plugin", MetadataJSON: `{"html":"<a&b>"}`}
+		nsEntry := riirJournalEntry(kind, "lab1", "eth0")
+		nsEntry.NamespaceIdentity = pluginControlNetNamespaceIdentity{Device: 7, Inode: 101}
+		cases = append(cases, riirJournalCase{Name: "begin/" + kind, Op: "begin", PluginID: "journal_plugin", Kind: kind, Entries: []pluginNetTransactionEntry{entry, nsEntry}})
+	}
+	cases = append(cases, riirJournalCase{Name: "begin/empty", Op: "begin", PluginID: "journal_plugin", Kind: "route", Entries: []pluginNetTransactionEntry{}})
+	return cases
+}
+
+func TestRIIRNetJournalGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_JOURNAL_CASES")
+	if path == "" {
+		t.Skip("RIIR_JOURNAL_CASES is not set")
+	}
+	data, err := json.MarshalIndent(riirJournalCases(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRIIRNetJournalFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_JOURNAL_CASES")
+	resultsPath := os.Getenv("RIIR_JOURNAL_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_JOURNAL_CASES and RIIR_JOURNAL_RESULTS are not set")
+	}
+	if pluginOwnershipBootID != "" {
+		t.Fatalf("run on a host without a boot identity (this one has %q)", pluginOwnershipBootID)
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirJournalCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, c := range cases {
+		line, err := json.Marshal(riirJournalRunCase(t, c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

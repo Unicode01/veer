@@ -3,7 +3,8 @@
 # targets, and puts the results where the host looks for them:
 #
 #   plugins/<id>/lib/<triple>/lib<id>.so
-#   internal/app/pluginworker/<triple>/veer-plugin-worker   (embedded by go build)
+#   internal/app/pluginworker/<triple>/veer-plugin-worker   (embedded by the veer
+#                                                             build, crates/veer-app/build.rs)
 #
 # Usage: scripts/build-native-plugins.sh [triple ...]
 #   triple: x86_64-linux-gnu x86_64-linux-musl aarch64-linux-gnu aarch64-linux-musl
@@ -14,7 +15,8 @@
 # host toolchain is used. musl builds need cargo-zigbuild or a musl cross
 # toolchain.
 #
-# VEER_NATIVE_PROFILE=debug builds without optimizations.
+# VEER_NATIVE_PROFILE=debug builds without optimizations. Cargo's output
+# goes to CARGO_TARGET_DIR (default: target/ in the checkout).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,7 +29,7 @@ if [ "${#TRIPLES[@]}" -eq 0 ]; then
 fi
 
 # cargo-zigbuild finds zig on PATH, in $ZIG or as the ziglang Python
-# package (pip install ziglang cargo-zigbuild).
+# package (pip install ziglang==0.15.2 cargo-zigbuild).
 have_zigbuild=0
 if command -v cargo-zigbuild >/dev/null 2>&1; then
     have_zigbuild=1
@@ -74,6 +76,12 @@ for id in "${plugins[@]}"; do
     packages+=(-p "$(sed -n 's/^name = "\(.*\)"/\1/p' "$ROOT/plugins/$id/Cargo.toml" | head -n1)")
 done
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
+esac
+
 cd "$ROOT"
 for triple in "${TRIPLES[@]}"; do
     target="$(rust_target "$triple")"
@@ -99,7 +107,7 @@ for triple in "${TRIPLES[@]}"; do
     else
         RUSTFLAGS="$rustflags ${RUSTFLAGS:-}" cargo build "${profile_flag[@]}" --target "$target" "${packages[@]}"
     fi
-    out="$ROOT/target/$target/$profile_dir"
+    out="$TARGET_DIR/$target/$profile_dir"
     interpreter="$(worker_interpreter "$triple")"
     if ! LC_ALL=C grep -q -a -F "$interpreter" "$out/veer-plugin-worker"; then
         echo "veer-plugin-worker for $triple is not dynamically linked against $interpreter; it could not load plugins" >&2

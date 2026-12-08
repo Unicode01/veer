@@ -1,0 +1,160 @@
+[package]
+name = "veer-app"
+version = "0.0.1"
+description = "Port of internal/app"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veer-gocompat = { path = "../veer-gocompat" }
+veer-model = { path = "../veer-model" }
+anyhow = { workspace = true }
+veer-sys = { path = "../veer-sys" }
+# internal/store (db.go wraps it; the ProcessManager holds the pool).
+veer-store = { path = "../veer-store" }
+# internal/managednet (runtime_support.go's addr-reload check, the managed
+# network runtime and its support files).
+veer-managednet = { path = "../veer-managednet" }
+# The daemon's async runtime: the ProcessManager's wakeups (Notify), latches
+# and background loops.
+tokio = { workspace = true }
+# Go os.Root (plugin_paths.rs): opens files beneath a directory with every
+# path component, `..` and symlink resolved inside it, race-free (openat2
+# RESOLVE_BENEATH, or a per-component openat walk on older kernels).
+cap-std = "4"
+# Go debug/elf (kernel_module_install.rs): the .modinfo and .BTF sections of
+# the veer_kfuncs module `veer kfuncs build/status` checks. Already in the
+# lock file through aya-obj.
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+# internal/unixcrypt (3d-2a): the system account password hashes of the web
+# login (system_accounts.rs).
+veer-unixcrypt = { path = "../veer-unixcrypt" }
+# internal/netservice: the IPv6 assignment runtime (ipv6_assignment_runtime.rs,
+# all platforms: Go aliases its types), and on Linux the netlink monitor
+# (procmgr_kernel_netlink_linux.rs) tells the DHCP and RA servers when
+# interface events are followed.
+veer-netservice = { path = "../veer-netservice" }
+# SHA-256 of the kernel rule flow contract (kernel_dualstack_maps_linux.rs,
+# Go hashKernelRuleFlowContract): the rule revision stored in every flow
+# entry and compared across hot restarts; and the managed network reload
+# fingerprint (procmgr_managed_network_reload.rs, all platforms). Already in
+# the lock file through veer-unixcrypt.
+sha2 = "0.10"
+# The user-space workers (worker.rs, shared_proxy*.rs) and their sockets:
+# Go's net.ListenConfig/Dialer socket options (SO_REUSEADDR, V6ONLY,
+# keepalive, backlog) on sockets the workers then hand to tokio. Already in
+# the lock file through tokio and veer-sys.
+socket2 = { version = "0.6", features = ["all"] }
+# shared_proxy_http.rs: Go's net/http server and httputil.ReverseProxy for
+# the sites' HTTP port (HTTP/1.1 framing, keep-alive, pipelining, 100
+# continue, upgrades). hyper-util only for its tokio IO adapter and timer;
+# http-body-util for the empty and full bodies of the proxy's own replies.
+#
+# 3d-2a: the management API server (gohttp/server.rs) serves HTTP/1.1 on
+# plain connections and, like Go's ServeTLS, HTTP/2 or HTTP/1.1 by ALPN on
+# TLS ("http2": hyper's h2 server; no h2c). hyper-util's TokioExecutor runs
+# the HTTP/2 streams ("tokio" feature, already enabled).
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+# shared_proxy_quic_initial.rs: QUIC Initial packets (RFC 9001/9369) are
+# protected with AES-128-GCM and AES-ECB header protection; Go used
+# crypto/aes and crypto/cipher. RustCrypto, pure Rust, on the cipher 0.4
+# the lock file already has (blowfish); HKDF-SHA256 is built on hmac.
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = "0.12"
+# shared_site_domain.rs: Go's golang.org/x/net/idna Lookup.ToASCII (UTS 46
+# mapping, punycode). idna_adapter ~1.1 picks the unicode-rs tables instead
+# of ICU4X (much smaller; the result is then limited to LDH labels anyway).
+idna = "1"
+idna_adapter = "~1.1"
+# plugin_compatibility/semver.rs: Masterminds/semver v3 parses constraints
+# with its regular expressions; RE2 and the regex crate share the
+# leftmost-first semantics it relies on.
+regex = "1"
+# plugin_schema.rs: JSON Schema draft 2020-12 for plugin resource, action
+# and event schemas. boon is the Rust implementation by the author of the Go
+# library the daemon used (santhosh-tekuri/jsonschema/v6), with the same
+# validation model and error tree; serde_json is its value type.
+boon = "0.6"
+serde_json = { workspace = true }
+# The eBPF loader: the kernel runtimes (kernel_runtime_linux.rs) load the
+# embedded objects, attach and manage their maps with it. Its object parser
+# (CollectionSpec) builds on every host, which plugin_object.rs uses there.
+veer-ebpf = { path = "../veer-ebpf" }
+# plugin_control_runtime.rs: the host methods crypto.md5 (Go crypto/md5, for
+# CHAP) and crypto.randomBytes (Go crypto/rand). Both already in the lock
+# file (md-5 through veer-unixcrypt, getrandom through rand).
+md-5 = "0.10"
+# plugin_package_container.rs (3c-12): the CRC-32 of the signed package
+# ZIP entries (Go archive/zip checks it); already in the lock file through
+# flate2.
+crc32fast = "1"
+# plugin_package_trust.rs (3c-12): Go crypto/ed25519 for the package
+# signatures (verification; the tests sign with Ed25519KeyPair). Already in
+# the lock file through rustls; no new crypto crate.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+# plugin_control_client.rs (3c-4): Go's crypto/tls for the plugins'
+# net.http.request (TLS 1.2+, private CA, client certificates) on the
+# rustls the rewrite chose, with the ring provider (aws-lc-rs needs cmake
+# and a C toolchain cargo-zigbuild does not give it); PEM parsing comes
+# with rustls' pki-types. tokio-rustls drives it under hyper's client.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# plugin_state_backup.rs / plugin_state_restore.rs (3c-8): Go's archive/tar
+# and compress/gzip for `veer plugin backup` and `restore` archives (USTAR
+# entries; the reader also takes the PAX and GNU long names Go may write).
+# Pure Rust (miniz_oxide); no xattr support needed.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# api_tls/kx.rs: ML-KEM-768 (FIPS 203) for the panel's X25519MLKEM768 key
+# exchange, which ring lacks. Cryspen's formally verified implementation
+# (the code OpenSSH and NSS ship), pure Rust, portable backend only: no C
+# toolchain for cargo-zigbuild and nothing per-CPU to dispatch.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768", "alloc"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# umask(2) without unsafe code (process_security.rs); cap-std depends on it
+# already. "system" and "time": uname, getrlimit and CLOCK_MONOTONIC for the
+# TC runtime (kernelRelease, kernelMemlockStatus, kernelMonotonicNowNS).
+# "pipe" and "process" for the user-space workers: splice(2) TCP relays
+# (Go's TCPConn.ReadFrom), setrlimit(RLIMIT_NOFILE) at worker start (the Go
+# runtime raises it) and kill(2) for preserved worker processes. "event":
+# poll(2) for the plugin catalog's inotify watch (plugin_catalog_watch.rs).
+# "net" and "thread" (3c-4): SCM_RIGHTS on the plugin worker's control
+# socket, setns/unshare into the host mount namespace and the effective
+# capabilities of the host feature probes.
+rustix = { version = "1", features = ["fs", "process", "system", "time", "pipe", "event", "net", "thread"] }
+# Go exec.Cmd ExtraFiles for the plugin worker (plugin_native_worker_linux.rs):
+# its control socket becomes the child's fd 3. The crate's pre_exec dup2 is
+# the only way without unsafe code in veer-app.
+command-fds = "0.3"
+# plugin_control_l2_linux.rs (3c-7): the link-layer address (sockaddr_ll)
+# of AF_PACKET sockets, which rustix has no type for: getifaddrs gives the
+# interface's address to bind to, recvfrom reports the ifindex and packet
+# type of a received frame. Safe wrappers only; already in the lock file
+# through command-fds ("net" adds memoffset).
+nix = { version = "0.31", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+# Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
+# same crate and features veer-store builds, so nothing extra compiles).
+rusqlite = { workspace = true }
+# Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
+# host's tests drive the plugin host API with small JavaScript plugins, as
+# the Go tests did with goja. Pure Rust; no default features (Temporal,
+# float16 and xsum are not needed by the test plugins).
+boa_engine = { version = "0.22", default-features = false }
+
+[features]
+# Go build tag `veer_kfuncs`: embed the optional veer_kfuncs kernel module's
+# ABI probes and source (kernel_module_linux.rs instead of
+# kernel_module_disabled.rs on Linux).
+veer_kfuncs = []

@@ -25,6 +25,12 @@ mod worker;
 fn main() {
     #[cfg(target_os = "linux")]
     {
+        // The daemon turns transparent huge pages off for itself
+        // (veer-sys alloc.rs), and the flag survives fork and exec: the
+        // worker, the keeper and the programs the keeper starts get the
+        // system's setting back.
+        // SAFETY: integer arguments only.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
         if keeper::invoked() {
             std::process::exit(keeper::run());
         }

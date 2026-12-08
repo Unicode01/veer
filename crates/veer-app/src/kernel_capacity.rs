@@ -1,0 +1,520 @@
+//! Port of internal/app/kernel_capacity.go and kernel_capacity_linux.go:
+//! thin wrappers over internal/kernelcap (veer_sys::kernelcap), plus the
+//! adaptive map profile the process detects once.
+//!
+//! The profile is process state (Go's `sync.Once` and the test override);
+//! the override is a `RwLock` so tests can swap it under a test lock.
+
+use std::sync::OnceLock;
+
+use crate::gosync::RwLock;
+
+use veer_sys::kernelcap::capacity as kernelcap;
+
+pub use kernelcap::{
+    ADAPTIVE_MAP_PROFILE_CUSTOM as KERNEL_ADAPTIVE_MAP_PROFILE_CUSTOM, ADAPTIVE_MAP_PROFILE_DEFAULT as KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT,
+    ADAPTIVE_MAP_PROFILE_LARGE as KERNEL_ADAPTIVE_MAP_PROFILE_LARGE, ADAPTIVE_MAP_PROFILE_MEDIUM as KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM,
+    ADAPTIVE_MAP_PROFILE_SMALL as KERNEL_ADAPTIVE_MAP_PROFILE_SMALL, ADAPTIVE_MAP_TARGET_USAGE_PCT as KERNEL_ADAPTIVE_MAP_TARGET_USAGE_PCT,
+    EGRESS_NAT_AUTO_MAP_FLOOR as KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, FLOWS_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
+    FLOWS_MAP_BASE_LIMIT as KERNEL_FLOWS_MAP_BASE_LIMIT, FLOWS_MAP_PER_ENTRY_FACTOR as KERNEL_FLOWS_MAP_PER_ENTRY_FACTOR,
+    NAT_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_NAT_MAP_ADAPTIVE_MAX_LIMIT, NAT_MAP_BASE_LIMIT as KERNEL_NAT_MAP_BASE_LIMIT,
+    NAT_MAP_PER_ENTRY_FACTOR as KERNEL_NAT_MAP_PER_ENTRY_FACTOR, RULES_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_RULES_MAP_ADAPTIVE_MAX_LIMIT,
+    RULES_MAP_BASE_LIMIT as KERNEL_RULES_MAP_BASE_LIMIT,
+};
+
+/// Go `kernelAdaptiveMapProfile` (Go copies kernelcap.AdaptiveMapProfile
+/// field by field; here it is the same type).
+pub type KernelAdaptiveMapProfile = kernelcap::AdaptiveMapProfile;
+
+static KERNEL_ADAPTIVE_MAP_PROFILE_CACHED: OnceLock<KernelAdaptiveMapProfile> = OnceLock::new();
+/// Go `kernelAdaptiveMapProfileOverride` / `...OverrideSet` (tests only).
+static KERNEL_ADAPTIVE_MAP_PROFILE_OVERRIDE: RwLock<Option<KernelAdaptiveMapProfile>> = RwLock::new(None);
+
+/// Go `defaultKernelAdaptiveMapProfile`.
+pub fn default_kernel_adaptive_map_profile() -> KernelAdaptiveMapProfile {
+    kernelcap::default_adaptive_map_profile()
+}
+
+/// Go `kernelAdaptiveMapProfileForTotalMemory`.
+pub fn kernel_adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> KernelAdaptiveMapProfile {
+    kernelcap::adaptive_map_profile_for_total_memory(total_memory_bytes)
+}
+
+/// Go `currentKernelAdaptiveMapProfile`: the profile of this host's
+/// memory, detected once per process.
+pub fn current_kernel_adaptive_map_profile() -> KernelAdaptiveMapProfile {
+    if let Some(profile) = *KERNEL_ADAPTIVE_MAP_PROFILE_OVERRIDE.read() {
+        return profile;
+    }
+    *KERNEL_ADAPTIVE_MAP_PROFILE_CACHED
+        .get_or_init(|| kernel_adaptive_map_profile_for_total_memory(detect_kernel_adaptive_map_total_memory()))
+}
+
+/// Go `kernelAdaptiveMapProfileName`.
+pub fn kernel_adaptive_map_profile_name(profile: &KernelAdaptiveMapProfile) -> &'static str {
+    kernelcap::adaptive_map_profile_name(profile)
+}
+
+/// Go `kernelAdaptiveMapProfileLogFields`.
+pub fn kernel_adaptive_map_profile_log_fields(profile: &KernelAdaptiveMapProfile) -> String {
+    kernelcap::adaptive_map_profile_log_fields(profile)
+}
+
+/// Go `kernelAdaptiveEgressNATAutoMapFloor`.
+pub fn kernel_adaptive_egress_nat_auto_map_floor() -> i64 {
+    current_kernel_adaptive_map_profile().egress_nat_auto_floor
+}
+
+/// Go `normalizeKernelRulesMapLimit`.
+pub fn normalize_kernel_rules_map_limit(limit: i64) -> i64 {
+    kernelcap::normalize_rules_map_limit(limit)
+}
+
+/// Go `normalizeKernelFlowsMapLimit`.
+pub fn normalize_kernel_flows_map_limit(limit: i64) -> i64 {
+    kernelcap::normalize_flows_map_limit(limit)
+}
+
+/// Go `normalizeKernelNATMapLimit`.
+pub fn normalize_kernel_nat_map_limit(limit: i64) -> i64 {
+    kernelcap::normalize_nat_map_limit(limit)
+}
+
+/// Go `kernelEgressNATAutoMapFloors`.
+pub fn kernel_egress_nat_auto_map_floors(flows_configured_limit: i64, nat_configured_limit: i64, enabled: bool) -> (i64, i64) {
+    kernelcap::egress_nat_auto_map_floors(flows_configured_limit, nat_configured_limit, enabled, current_kernel_adaptive_map_profile())
+}
+
+/// Go `effectiveKernelRulesMapLimit`.
+pub fn effective_kernel_rules_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
+    kernelcap::effective_rules_map_limit(configured_limit, requested_entries)
+}
+
+/// Go `effectiveKernelFlowsMapLimit`.
+pub fn effective_kernel_flows_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
+    kernelcap::effective_flows_map_limit(configured_limit, requested_entries, current_kernel_adaptive_map_profile())
+}
+
+/// Go `effectiveKernelNATMapLimit`.
+pub fn effective_kernel_nat_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
+    kernelcap::effective_nat_map_limit(configured_limit, requested_entries, current_kernel_adaptive_map_profile())
+}
+
+/// Go `adaptiveKernelMapLimitForLiveEntries`.
+pub fn adaptive_kernel_map_limit_for_live_entries(entries: i64, base: i64, max: i64) -> i64 {
+    kernelcap::adaptive_map_limit_for_live_entries(entries, base, max)
+}
+
+/// Go `kernelRulesMapCapacityMode`.
+pub fn kernel_rules_map_capacity_mode(configured_limit: i64) -> &'static str {
+    kernelcap::rules_map_capacity_mode(configured_limit)
+}
+
+/// Go `kernelFlowsMapCapacityMode`.
+pub fn kernel_flows_map_capacity_mode(configured_limit: i64) -> &'static str {
+    kernelcap::flows_map_capacity_mode(configured_limit)
+}
+
+/// Go `kernelNATMapCapacityMode`.
+pub fn kernel_nat_map_capacity_mode(configured_limit: i64) -> &'static str {
+    kernelcap::nat_map_capacity_mode(configured_limit)
+}
+
+/// Go `kernelRulesCapacityReason`.
+pub fn kernel_rules_capacity_reason(configured_limit: i64, requested_entries: i64) -> String {
+    kernelcap::rules_capacity_reason(configured_limit, requested_entries)
+}
+
+/// Go `detectKernelAdaptiveMapTotalMemory`.
+pub fn detect_kernel_adaptive_map_total_memory() -> u64 {
+    veer_sys::kernelcap::detect_adaptive_map_total_memory()
+}
+
+/// Go `withKernelAdaptiveMapProfileForTest`: runs `f` with the profile
+/// overridden. Tests that read the profile serialize on the returned lock.
+#[cfg(test)]
+pub fn with_kernel_adaptive_map_profile_for_test<R>(profile: KernelAdaptiveMapProfile, f: impl FnOnce() -> R) -> R {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::replace(&mut *KERNEL_ADAPTIVE_MAP_PROFILE_OVERRIDE.write(), Some(profile));
+    struct Restore(Option<KernelAdaptiveMapProfile>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *KERNEL_ADAPTIVE_MAP_PROFILE_OVERRIDE.write() = self.0;
+        }
+    }
+    let _restore = Restore(previous);
+    f()
+}
+
+// ---- kernel_capacity_linux.go ----
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use anyhow::Result;
+    use veer_ebpf::{CollectionSpec, Map};
+    use veer_sys::kernelcap::capacity as kernelcap;
+
+    use super::current_kernel_adaptive_map_profile;
+    use crate::kernel_runtime_linux::{
+        KernelRuntimeMapCountSnapshot, KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, KERNEL_RULES_MAP_NAME, KERNEL_STATS_MAP_NAME,
+        KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4,
+        KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6,
+    };
+    use crate::kernel_dualstack_maps_linux::{
+        KERNEL_FLOWS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V6,
+        KERNEL_RULES_MAP_NAME_V6,
+    };
+
+    pub use pending::*;
+
+    /// Go `kernelMapCapacities` (an alias of kernelcap.MapCapacities).
+    pub type KernelMapCapacities = kernelcap::MapCapacities;
+
+    /// The live entry counts the adaptive capacities follow (kernelcap.CountSnapshot;
+    /// Go passed the whole `kernelRuntimeMapCountSnapshot` and converted it inside,
+    /// here callers convert with [`to_kernel_cap_count_snapshot`]).
+    pub type KernelMapCountSnapshot = kernelcap::CountSnapshot;
+
+    /// Go `kernelOldBankPlaceholderEntries`: keeps old-bank map symbols
+    /// loadable without reserving a full spare bank in steady state.
+    pub const KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES: i64 = kernelcap::OLD_BANK_PLACEHOLDER_ENTRIES;
+
+    /// The maps of a spec as kernelcap's `MapSpecs` (Go passed the
+    /// `*ebpf.CollectionSpec` itself).
+    struct SpecMaps<'a>(&'a mut CollectionSpec);
+
+    impl kernelcap::MapSpecs for SpecMaps<'_> {
+        fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32> {
+            self.0.max_entries_mut(name)
+        }
+    }
+
+    /// Go `desiredKernelMapCapacitiesWithOccupancy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn desired_kernel_map_capacities_with_occupancy(
+        rules_configured_limit: i64,
+        flows_configured_limit: i64,
+        nat_configured_limit: i64,
+        requested_entries: i64,
+        counts: KernelMapCountSnapshot,
+        include_nat: bool,
+        adaptive_flows: bool,
+        adaptive_nat: bool,
+    ) -> KernelMapCapacities {
+        kernelcap::desired_map_capacities_with_occupancy(
+            rules_configured_limit,
+            flows_configured_limit,
+            nat_configured_limit,
+            requested_entries,
+            counts,
+            include_nat,
+            adaptive_flows,
+            adaptive_nat,
+            current_kernel_adaptive_map_profile(),
+        )
+    }
+
+    /// Go `applyKernelMapCapacitiesWithOccupancy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_kernel_map_capacities_with_occupancy(
+        spec: &mut CollectionSpec,
+        rules_configured_limit: i64,
+        flows_configured_limit: i64,
+        nat_configured_limit: i64,
+        requested_entries: i64,
+        counts: KernelMapCountSnapshot,
+        include_nat: bool,
+        adaptive_flows: bool,
+        adaptive_nat: bool,
+    ) -> Result<KernelMapCapacities> {
+        kernelcap::apply_map_capacities_with_occupancy(
+            &mut SpecMaps(spec),
+            rules_configured_limit,
+            flows_configured_limit,
+            nat_configured_limit,
+            requested_entries,
+            counts,
+            include_nat,
+            adaptive_flows,
+            adaptive_nat,
+            current_kernel_adaptive_map_profile(),
+            &kernel_cap_map_names(),
+        )
+    }
+
+    /// Go `kernelMapReusableWithCapacity`.
+    pub fn kernel_map_reusable_with_capacity(m: Option<&Map>, desired_limit: i64) -> bool {
+        kernelcap::map_reusable_with_capacity(m.map(|m| m.max_entries()), desired_limit)
+    }
+
+    /// Go `toKernelCapCountSnapshot`.
+    pub fn to_kernel_cap_count_snapshot(counts: &KernelRuntimeMapCountSnapshot) -> kernelcap::CountSnapshot {
+        kernelcap::CountSnapshot { flows_entries: counts.flows_entries, nat_entries: counts.nat_entries }
+    }
+
+    /// Go `kernelCapMapNames`.
+    pub fn kernel_cap_map_names() -> kernelcap::MapNames {
+        kernelcap::MapNames {
+            rules: KERNEL_RULES_MAP_NAME.into(),
+            stats: KERNEL_STATS_MAP_NAME.into(),
+            rules_v6: KERNEL_RULES_MAP_NAME_V6.into(),
+            flows: KERNEL_FLOWS_MAP_NAME.into(),
+            flows_v6: KERNEL_FLOWS_MAP_NAME_V6.into(),
+            tc_flows_old_v4: KERNEL_TC_FLOWS_OLD_MAP_NAME_V4.into(),
+            tc_flows_old_v6: KERNEL_TC_FLOWS_OLD_MAP_NAME_V6.into(),
+            xdp_flows_old_v4: KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4.into(),
+            xdp_flows_old_v6: KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6.into(),
+            nat_ports: KERNEL_NAT_PORTS_MAP_NAME.into(),
+            nat_ports_v6: KERNEL_NAT_PORTS_MAP_NAME_V6.into(),
+            tc_nat_ports_old_v4: KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4.into(),
+            tc_nat_ports_old_v6: KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6.into(),
+            nat_peers: KERNEL_NAT_PEERS_MAP_NAME_V4.into(),
+            nat_peers_v6: KERNEL_NAT_PEERS_MAP_NAME_V6.into(),
+            tc_nat_peers_old_v4: KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4.into(),
+            tc_nat_peers_old_v6: KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6.into(),
+        }
+    }
+
+    /// Items of other groups' files this module uses (the XDP old-bank map
+    /// names, ported in kernel_runtime_xdp_linux.rs).
+    pub mod pending {
+        pub use crate::kernel_runtime_xdp_linux::{KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6};
+    }
+
+    #[cfg(test)]
+    mod tests {
+        //! kernel_capacity_linux_test.go.
+        use std::collections::BTreeMap;
+
+        use super::*;
+        use crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+
+        /// A spec with only these (empty) maps, as Go's literal specs; None
+        /// when the tc object was not embedded.
+        fn spec_with_maps(names: &[&str]) -> Option<CollectionSpec> {
+            if EMBEDDED_FORWARD_TC_OBJECT.is_empty() {
+                eprintln!("skipped: forward-tc-bpf.o was not embedded");
+                return None;
+            }
+            let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).unwrap();
+            let template = spec.maps.values().next().unwrap().clone();
+            spec.maps = names
+                .iter()
+                .map(|name| (name.to_string(), veer_ebpf::MapSpec { name: name.to_string(), max_entries: 0, ..template.clone() }))
+                .collect::<BTreeMap<_, _>>();
+            Some(spec)
+        }
+
+        fn max(spec: &CollectionSpec, name: &str) -> i64 {
+            spec.maps[name].max_entries as i64
+        }
+
+        const OLD: i64 = KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES;
+
+        // TestApplyKernelMapCapacitiesWithOccupancySetsOptionalIPv6Maps.
+        #[test]
+        fn apply_sets_optional_ipv6_maps() {
+            let Some(mut spec) = spec_with_maps(&[
+                KERNEL_RULES_MAP_NAME,
+                KERNEL_RULES_MAP_NAME_V6,
+                KERNEL_STATS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME_V6,
+                KERNEL_TC_FLOWS_OLD_MAP_NAME_V4,
+                KERNEL_TC_FLOWS_OLD_MAP_NAME_V6,
+                KERNEL_NAT_PORTS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME_V6,
+                KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4,
+                KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6,
+            ]) else {
+                return;
+            };
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            assert!(c.rules > 0 && c.flows > 0 && c.nat_ports > 0, "{c:?}");
+            for (name, want) in [
+                (KERNEL_RULES_MAP_NAME, c.rules),
+                (KERNEL_RULES_MAP_NAME_V6, c.rules),
+                (KERNEL_FLOWS_MAP_NAME, c.flows),
+                (KERNEL_FLOWS_MAP_NAME_V6, c.flows),
+                (KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, OLD),
+                (KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, OLD),
+                (KERNEL_NAT_PORTS_MAP_NAME, c.nat_ports),
+                (KERNEL_NAT_PORTS_MAP_NAME_V6, c.nat_ports),
+                (KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, OLD),
+                (KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, OLD),
+            ] {
+                assert_eq!(max(&spec, name), want, "{name}");
+            }
+            assert_eq!(c, desired_kernel_map_capacities_with_occupancy(0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false));
+        }
+
+        // TestApplyKernelMapCapacitiesWithOccupancySetsOptionalXDPFlowBanks.
+        #[test]
+        fn apply_sets_optional_xdp_flow_banks() {
+            let Some(mut spec) = spec_with_maps(&[
+                KERNEL_RULES_MAP_NAME,
+                KERNEL_STATS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4,
+                KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6,
+            ]) else {
+                return;
+            };
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false).unwrap();
+            assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4), OLD);
+            assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6), OLD);
+        }
+
+        // TestApplyKernelMapCapacitiesWithOccupancyAllowsSpecWithoutIPv6Maps.
+        #[test]
+        fn apply_allows_spec_without_ipv6_maps() {
+            let Some(mut spec) = spec_with_maps(&[
+                KERNEL_RULES_MAP_NAME,
+                KERNEL_STATS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME,
+                KERNEL_TC_FLOWS_OLD_MAP_NAME_V4,
+                KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4,
+            ]) else {
+                return;
+            };
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            let mut missing = spec.clone();
+            missing.maps.remove(KERNEL_RULES_MAP_NAME);
+            let err = apply_kernel_map_capacities_with_occupancy(&mut missing, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false).unwrap_err();
+            assert_eq!(format!("{err:#}"), "kernel collection spec is missing map \"rules_v4\"");
+        }
+
+        // TestApplyKernelMapCapacitiesWithOccupancySizesNATPeerMaps.
+        #[test]
+        fn apply_sizes_nat_peer_maps() {
+            let names = [
+                KERNEL_RULES_MAP_NAME,
+                KERNEL_STATS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME_V6,
+                KERNEL_NAT_PEERS_MAP_NAME_V4,
+                KERNEL_NAT_PEERS_MAP_NAME_V6,
+                KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4,
+                KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6,
+            ];
+            let Some(mut spec) = spec_with_maps(&names) else { return };
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            for (name, want) in [
+                (KERNEL_NAT_PEERS_MAP_NAME_V4, c.nat_ports),
+                (KERNEL_NAT_PEERS_MAP_NAME_V6, c.nat_ports),
+                (KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, OLD),
+                (KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, OLD),
+            ] {
+                assert_eq!(max(&spec, name), want, "with NAT: {name}");
+            }
+            let Some(mut spec) = spec_with_maps(&names) else { return };
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false).unwrap();
+            for name in [KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6] {
+                assert_eq!(max(&spec, name), OLD, "without NAT: {name}");
+            }
+        }
+
+        #[test]
+        fn adaptive_counts_raise_the_flows_capacity() {
+            let counts = KernelMapCountSnapshot { flows_entries: 900_000, nat_entries: 0 };
+            let c = desired_kernel_map_capacities_with_occupancy(0, 0, 0, 1, counts, true, true, true);
+            assert_eq!(c.flows, crate::kernel_capacity::KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT);
+            assert!(!kernel_map_reusable_with_capacity(None, 1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! kernel_capacity_test.go.
+    use super::*;
+
+    #[test]
+    fn effective_kernel_rules_map_limit_adaptive() {
+        for (name, configured, requested, want) in [
+            ("default floor", 0, 0, KERNEL_RULES_MAP_BASE_LIMIT),
+            ("keep base bucket", 0, 20000, 32768),
+            ("next bucket", 0, 40000, 65536),
+            ("adaptive ceiling", 0, 300000, KERNEL_RULES_MAP_ADAPTIVE_MAX_LIMIT),
+            ("fixed override", 20000, 5000, 20000),
+        ] {
+            assert_eq!(effective_kernel_rules_map_limit(configured, requested), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn kernel_rules_capacity_reason_texts() {
+        assert_eq!(kernel_rules_capacity_reason(0, 300000), "adaptive kernel rules map capacity 262144 is lower than requested entries 300000");
+        assert_eq!(kernel_rules_capacity_reason(20000, 30000), "kernel rules map capacity 20000 is lower than requested entries 30000");
+    }
+
+    #[test]
+    fn kernel_egress_nat_auto_map_floors_follow_the_profile() {
+        with_kernel_adaptive_map_profile_for_test(default_kernel_adaptive_map_profile(), || {
+            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, false), (0, 0));
+            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR));
+            assert_eq!(kernel_egress_nat_auto_map_floors(524288, 0, true), (524288, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR));
+            assert_eq!(kernel_egress_nat_auto_map_floors(131072, 131072, true), (131072, 131072));
+        });
+    }
+
+    #[test]
+    fn adaptive_kernel_map_limit_for_live_entries_rounds_up() {
+        let (base, max) = (KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT);
+        assert_eq!(adaptive_kernel_map_limit_for_live_entries(0, base, max), 0);
+        assert_eq!(adaptive_kernel_map_limit_for_live_entries(180000, base, max), base);
+        assert_eq!(adaptive_kernel_map_limit_for_live_entries(200000, base, max), 524288);
+        assert_eq!(adaptive_kernel_map_limit_for_live_entries(900000, base, max), max);
+    }
+
+    #[test]
+    fn kernel_adaptive_map_profile_for_total_memory_tiers() {
+        for (name, total, flows, nat, floor) in [
+            ("unknown defaults", 0u64, 262144, 262144, 262144),
+            ("small memory", (1 << 30) + (512 << 20), 65536, 65536, 65536),
+            ("mid memory", 4 << 30, 131072, 131072, 131072),
+            ("large memory", 8 << 30, 262144, 262144, 262144),
+        ] {
+            let got = kernel_adaptive_map_profile_for_total_memory(total);
+            assert_eq!((got.flows_base_limit, got.nat_base_limit, got.egress_nat_auto_floor), (flows, nat, floor), "{name}");
+        }
+    }
+
+    #[test]
+    fn kernel_adaptive_map_profile_names() {
+        let profile = |total_memory_bytes: u64, flows: i64, nat: i64, floor: i64| KernelAdaptiveMapProfile {
+            total_memory_bytes,
+            flows_base_limit: flows,
+            nat_base_limit: nat,
+            egress_nat_auto_floor: floor,
+        };
+        for (name, profile, want) in [
+            ("default", profile(0, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT),
+            ("small", profile(1 << 30, 65536, 65536, 65536), KERNEL_ADAPTIVE_MAP_PROFILE_SMALL),
+            ("medium", profile(4 << 30, 131072, 131072, 131072), KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM),
+            ("large", profile(16 << 30, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_LARGE),
+            ("custom", profile(0, 196608, 131072, 98304), KERNEL_ADAPTIVE_MAP_PROFILE_CUSTOM),
+        ] {
+            assert_eq!(kernel_adaptive_map_profile_name(&profile), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn effective_kernel_map_limits_use_adaptive_startup_profile() {
+        let profile = KernelAdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: 65536, nat_base_limit: 65536, egress_nat_auto_floor: 65536 };
+        with_kernel_adaptive_map_profile_for_test(profile, || {
+            assert_eq!(effective_kernel_flows_map_limit(0, 1), 65536);
+            assert_eq!(effective_kernel_nat_map_limit(0, 1), 65536);
+            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (65536, 65536));
+            assert_eq!(effective_kernel_flows_map_limit(131072, 1), 131072);
+            assert_eq!(effective_kernel_nat_map_limit(131072, 1), 131072);
+            assert_eq!(kernel_adaptive_egress_nat_auto_map_floor(), 65536);
+        });
+    }
+}

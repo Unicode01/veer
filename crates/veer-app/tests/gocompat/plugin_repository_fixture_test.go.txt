@@ -1,0 +1,1610 @@
+// Group 3c-13 against the Go code. Copy to
+// internal/app/zz_riir_plugin_repository_fixture_test.go in a scratch checkout
+// of riir-go-baseline and run from internal/app with GOTOOLCHAIN=go1.26.11:
+//
+//	RIIR_REPOSITORY_CASES=<repo>/crates/veer-app/tests/fixtures/plugin_repository/cases.json \
+//	RIIR_REPOSITORY_OUT=<repo>/crates/veer-app/tests/fixtures/plugin_repository \
+//	go test -run '^TestRIIRPluginRepository' -count=1 .
+//
+// Run it on Windows for the committed set, and again on Linux with
+// RIIR_REPOSITORY_OUT=<a new directory> and keep publisher.json and
+// client.json of that run in plugin_repository/linux/: on Linux they also
+// hold file modes (Go's are meaningless on Windows), and a staged package's
+// candidate fingerprint covers its files' modes. The other files are the
+// same on both (temporary roots, server URLs and times are masked; paths use
+// slashes). It writes, next to cases.json:
+//
+//   - archives.json: Go's compress/gzip output (pack's settings) of the
+//     generated inputs of cases.json "gzip", and `veer plugin pack` of the
+//     sources of "pack" (output, digest, bytes);
+//   - publisher.json: a `veer plugin repository` session (init, add, revoke,
+//     publish, rotate-key of every role, status, errors) with crypto/rand's
+//     Reader replaced by a fixed stream, so the keys are fixed: each step's
+//     output and the whole workspace after it (on Linux, with every entry's
+//     mode);
+//   - client.json: Go's package manager adding, refreshing and installing
+//     from the public trees of that session (over an httptest TLS server),
+//     with the repository state, provenance and audit rows after each
+//     action (on Linux, with the state's modes);
+//   - attacks.json: TUF trees built with go-tuf (fixed keys; valid metadata
+//     expires in 2100) that Go's client must refuse (expiry, rollback,
+//     signatures, thresholds, hashes, lengths, root rotation, malformed
+//     metadata, Veer target metadata), each phase's outcome;
+//   - validation.jsonl: the pure checks (URLs, target paths, channels,
+//     repository requests, catalogs, ledgers, policies, results errors);
+//   - cli.json: `veer plugin` commands of cases.json "cli" (dispatcher,
+//     pack, keygen, sign, verify with every key format, lint, test,
+//     contract, init, build errors): output and error of each, and the
+//     files init generated.
+//
+// The Rust side is plugin_repository::fixture_tests (Linux builds replay
+// linux/publisher.json and linux/client.json). To replay a fresh Go run
+// instead, write it to a new directory holding a copy of cases.json and run
+// the Rust fixture tests with VEER_TEST_REPOSITORY_FIXTURES=<that directory>.
+//
+// TestRIIRPluginRepositoryInterop is one step of
+// tests/gocompat/plugin_repository_interop.sh: build this package with
+// `go test -c` (for Linux, GOOS=linux CGO_ENABLED=0 with the eBPF objects in
+// ebpf/) and pass the binary to the driver.
+
+package app
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Unicode01/veer/internal/store"
+	"github.com/secure-systems-lab/go-securesystemslib/cjson"
+	"github.com/sigstore/sigstore/pkg/signature"
+	tufmetadata "github.com/theupdateframework/go-tuf/v2/metadata"
+	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
+)
+
+type riirRepoCaseFile struct {
+	Gzip []struct {
+		Name string `json:"name"`
+		Kind string `json:"kind"`
+		Size int    `json:"size"`
+		Seed uint64 `json:"seed"`
+	} `json:"gzip"`
+	Pack []struct {
+		Name     string `json:"name"`
+		PluginID string `json:"plugin_id"`
+		Manifest string `json:"manifest"`
+		Files    []struct {
+			Path string  `json:"path"`
+			Dir  string  `json:"dir"`
+			Text *string `json:"text"`
+			Kind string  `json:"kind"`
+			Size int     `json:"size"`
+			Seed uint64  `json:"seed"`
+		} `json:"files"`
+	} `json:"pack"`
+	CLI []struct {
+		Name     string           `json:"name"`
+		Setup    []map[string]any `json:"setup"`
+		Commands [][]string       `json:"commands"`
+		Dump     []string         `json:"dump"`
+	} `json:"cli"`
+}
+
+func riirRepoEnv(t *testing.T) (string, riirRepoCaseFile) {
+	t.Helper()
+	out := os.Getenv("RIIR_REPOSITORY_OUT")
+	casesPath := os.Getenv("RIIR_REPOSITORY_CASES")
+	if out == "" || casesPath == "" {
+		t.Skip("RIIR_REPOSITORY_OUT and RIIR_REPOSITORY_CASES")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases riirRepoCaseFile
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	return out, cases
+}
+
+// ---- generated inputs (the Rust side generates the same bytes) ----
+
+func riirRandom(seed uint64, n int) []byte {
+	x := seed ^ 0x9E3779B97F4A7C15
+	if x == 0 {
+		x = 1
+	}
+	out := make([]byte, 0, n)
+	for len(out) < n {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		v := x * 0x2545F4914F6CDD1D
+		for i := 0; i < 8 && len(out) < n; i++ {
+			out = append(out, byte(v>>(8*i)))
+		}
+	}
+	return out
+}
+
+func riirText(firstLine, n int) []byte {
+	out := make([]byte, 0, n+64)
+	for i := firstLine; len(out) < n; i++ {
+		out = append(out, fmt.Sprintf("line %d: the quick brown fox jumps over the lazy dog\n", i)...)
+	}
+	return out[:n]
+}
+
+func riirGenerate(kind string, size int, seed uint64) []byte {
+	switch kind {
+	case "zeros":
+		return make([]byte, size)
+	case "text":
+		return riirText(0, size)
+	case "random":
+		return riirRandom(seed, size)
+	case "mixed":
+		out := make([]byte, 0, size+1000)
+		for b := 0; len(out) < size; b++ {
+			switch b % 3 {
+			case 0:
+				out = append(out, riirRandom(seed+uint64(b), 1000)...)
+			case 1:
+				out = append(out, riirText(b*20, 1000)...)
+			default:
+				out = append(out, out[(b-2)*1000:(b-1)*1000]...)
+			}
+		}
+		return out[:size]
+	}
+	panic("unknown kind " + kind)
+}
+
+// ---- masking ----
+
+var riirTimePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})`)
+var riirIDPattern = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
+
+func riirMaskPaths(text, root string, json bool) string {
+	if root != "" {
+		text = strings.ReplaceAll(text, strings.ReplaceAll(root, `\`, `\\`), "$ROOT")
+		text = strings.ReplaceAll(text, root, "$ROOT")
+		text = strings.ReplaceAll(text, filepath.ToSlash(root), "$ROOT")
+	}
+	if json {
+		return strings.ReplaceAll(text, `\\`, "/")
+	}
+	return strings.ReplaceAll(text, `\`, "/")
+}
+
+func riirMaskAll(text, root, url string) string {
+	if url != "" {
+		text = strings.ReplaceAll(text, url, "$URL")
+	}
+	text = riirMaskPaths(text, root, true)
+	text = riirTimePattern.ReplaceAllString(text, "$$TIME")
+	return riirIDPattern.ReplaceAllString(text, "$$ID")
+}
+
+func riirErrText(err error, root, url string) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	if url != "" {
+		text = strings.ReplaceAll(text, url, "$URL")
+	}
+	text = riirMaskPaths(text, root, false)
+	text = riirTimePattern.ReplaceAllString(text, "$$TIME")
+	return riirIDPattern.ReplaceAllString(text, "$$ID")
+}
+
+func riirWriteJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// riirCLI runs `veer plugin <args>` like runPluginPackageCLIWithError.
+func riirCLI(args ...string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	_, err := runPluginPackageCLI(append([]string{"plugin"}, args...), &stdout, &stderr)
+	if err != nil && stderr.Len() > 0 {
+		err = fmt.Errorf("%s: %s", err.Error(), strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), err
+}
+
+// ---- archives ----
+
+func TestRIIRPluginRepositoryArchiveFixture(t *testing.T) {
+	out, cases := riirRepoEnv(t)
+	type gzipResult struct {
+		Name   string `json:"name"`
+		Size   int    `json:"size"`
+		Length int    `json:"length"`
+		SHA256 string `json:"sha256"`
+		Base64 string `json:"base64,omitempty"`
+	}
+	type packResult struct {
+		Name   string `json:"name"`
+		Output string `json:"output"`
+		Error  string `json:"error,omitempty"`
+		SHA256 string `json:"sha256"`
+		Bytes  int    `json:"bytes"`
+		Base64 string `json:"base64,omitempty"`
+	}
+	result := struct {
+		Gzip []gzipResult `json:"gzip"`
+		Pack []packResult `json:"pack"`
+	}{}
+	for _, c := range cases.Gzip {
+		data := riirGenerate(c.Kind, c.Size, c.Seed)
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		zw.Header.ModTime = time.Unix(0, 0).UTC()
+		zw.Header.OS = 255
+		// Odd chunks: the bytes must not depend on how the input is cut.
+		for rest := data; len(rest) > 0; {
+			n := 7919
+			if n > len(rest) {
+				n = len(rest)
+			}
+			if _, err := zw.Write(rest[:n]); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[n:]
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(buf.Bytes())
+		item := gzipResult{Name: c.Name, Size: c.Size, Length: buf.Len(), SHA256: hex.EncodeToString(sum[:])}
+		if buf.Len() <= 4096 {
+			item.Base64 = base64.StdEncoding.EncodeToString(buf.Bytes())
+		}
+		result.Gzip = append(result.Gzip, item)
+	}
+	for _, c := range cases.Pack {
+		root := t.TempDir()
+		source := filepath.Join(root, c.PluginID)
+		if err := os.MkdirAll(source, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(source, pluginManifestFile), []byte(c.Manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range c.Files {
+			if file.Dir != "" {
+				if err := os.MkdirAll(filepath.Join(source, filepath.FromSlash(file.Dir)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			var data []byte
+			if file.Text != nil {
+				data = []byte(*file.Text)
+			} else {
+				data = riirGenerate(file.Kind, file.Size, file.Seed)
+			}
+			path := filepath.Join(source, filepath.FromSlash(file.Path))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		archive := filepath.Join(root, "out", c.PluginID+".tar.gz")
+		output, err := riirCLI("pack", "--source", source, "--output", archive)
+		item := packResult{Name: c.Name, Output: riirMaskPaths(string(output), root, true), Error: riirErrText(err, root, "")}
+		if err == nil {
+			data, readErr := os.ReadFile(archive)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			sum := sha256.Sum256(data)
+			item.SHA256, item.Bytes = hex.EncodeToString(sum[:]), len(data)
+			if len(data) <= 8192 {
+				item.Base64 = base64.StdEncoding.EncodeToString(data)
+			}
+		}
+		result.Pack = append(result.Pack, item)
+	}
+	riirWriteJSON(t, filepath.Join(out, "archives.json"), result)
+}
+
+// ---- publisher session ----
+
+// riirStream is a fixed crypto/rand.Reader: sha256 of a counter.
+type riirStream struct {
+	counter uint64
+	buf     []byte
+}
+
+func (s *riirStream) Read(p []byte) (int, error) {
+	for i := range p {
+		if len(s.buf) == 0 {
+			var block [8]byte
+			binary.BigEndian.PutUint64(block[:], s.counter)
+			sum := sha256.Sum256(append([]byte("riir-3c-13"), block[:]...))
+			s.buf = sum[:]
+			s.counter++
+		}
+		p[i] = s.buf[0]
+		s.buf = s.buf[1:]
+	}
+	return len(p), nil
+}
+
+func riirDumpTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	if _, err := os.Stat(root); err != nil {
+		return files
+	}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if entry.IsDir() || rel == pluginRepositoryPublisherLockFile {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files[rel] = base64.StdEncoding.EncodeToString(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// riirDumpModes: the permission bits of root and everything under it, by
+// prefix-joined slash path (root itself is the prefix, or "."); none on
+// Windows, where Go's modes only reflect the read-only attribute.
+func riirDumpModes(root, prefix string) map[string]string {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	modes := map[string]string{}
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if prefix != "" {
+			rel = strings.TrimSuffix(prefix+"/"+rel, "/.")
+		}
+		modes[rel] = fmt.Sprintf("%04o", info.Mode().Perm())
+		return nil
+	})
+	return modes
+}
+
+func riirSmallPlugin(t *testing.T, root, id, name, version, stability string) string {
+	t.Helper()
+	writeTestPlugin(t, root, id, `{
+  "api_version": "v1",
+  "id": "`+id+`",
+  "name": "`+name+`",
+  "description": "Published by the 3c-13 fixture.",
+  "version": "`+version+`",
+  "kind": "ui",
+  "stability": "`+stability+`"
+}`)
+	archive := filepath.Join(root, id+"-"+version+".tar.gz")
+	if _, err := riirCLI("pack", "--source", filepath.Join(root, id), "--output", archive); err != nil {
+		t.Fatal(err)
+	}
+	return archive
+}
+
+// riirPublisherStep: one command and the workspace after it (the files
+// that changed since the previous step, and the ones removed).
+type riirPublisherStep struct {
+	Name    string            `json:"name"`
+	Args    []string          `json:"args"`
+	Output  string            `json:"output"`
+	Error   string            `json:"error,omitempty"`
+	Files   map[string]string `json:"files"`
+	Removed []string          `json:"removed,omitempty"`
+	Modes   map[string]string `json:"modes,omitempty"`
+}
+
+type riirClientAction struct {
+	Name   string            `json:"name"`
+	Serve  string            `json:"serve,omitempty"`
+	Result string            `json:"result"`
+	Error  string            `json:"error,omitempty"`
+	State  map[string]string `json:"state"`
+	Modes  map[string]string `json:"modes,omitempty"`
+	Audit  []string          `json:"audit"`
+}
+
+func TestRIIRPluginRepositoryPublisherFixture(t *testing.T) {
+	out, _ := riirRepoEnv(t)
+	savedReader := rand.Reader
+	rand.Reader = &riirStream{}
+	defer func() { rand.Reader = savedReader }()
+	root := t.TempDir()
+	stable := riirSmallPlugin(t, root, "published_stable", "Published Stable", "1.4.0", "stable")
+	preview := riirSmallPlugin(t, root, "published_preview", "Published Preview", "0.3.0-beta.1", "preview")
+	archives := map[string]string{}
+	for name, path := range map[string]string{"stable": stable, "preview": preview} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archives[name] = base64.StdEncoding.EncodeToString(data)
+	}
+	ws := filepath.Join(root, "workspace")
+	steps := []struct {
+		name string
+		args []string
+	}{
+		{"init", []string{"repository", "init", "--directory", ws}},
+		{"add_stable", []string{"repository", "add", "--directory", ws, "--archive", stable, "--channel", "stable"}},
+		{"add_preview", []string{"repository", "add", "--directory", ws, "--archive", preview, "--channel", "preview"}},
+		{"add_stable_again", []string{"repository", "add", "--directory", ws, "--archive", stable}},
+		{"publish", []string{"repository", "publish", "--directory", ws}},
+		{"revoke", []string{"repository", "revoke", "--directory", ws, "--plugin", "published_stable", "--version", "1.4.0", "--channel", "stable", "--reason", "security advisory <CVE>"}},
+		{"revoke_other_reason", []string{"repository", "revoke", "--directory", ws, "--plugin", "published_stable", "--version", "1.4.0", "--reason", "another reason"}},
+		{"revoke_same_reason", []string{"repository", "revoke", "--directory", ws, "--plugin", "PUBLISHED_STABLE", "--version", "1.4.0", "--reason", " security advisory <CVE> "}},
+		{"publish_revoked", []string{"repository", "publish", "--directory", ws}},
+		{"rotate_root", []string{"repository", "rotate-key", "--directory", ws, "--role", "root"}},
+		{"rotate_targets", []string{"repository", "rotate-key", "--directory", ws, "--role", "Targets"}},
+		{"rotate_snapshot", []string{"repository", "rotate-key", "--directory", ws, "--role", "snapshot"}},
+		{"rotate_timestamp", []string{"repository", "rotate-key", "--directory", ws, "--role", "timestamp"}},
+		{"status", []string{"repository", "status", "--directory", ws}},
+		{"add_preview_to_stable", []string{"repository", "add", "--directory", ws, "--archive", preview, "--channel", "stable"}},
+		{"revoke_missing", []string{"repository", "revoke", "--directory", ws, "--plugin", "nothing_here", "--version", "1.0.0", "--reason", "gone"}},
+		{"revoke_bad_version", []string{"repository", "revoke", "--directory", ws, "--plugin", "published_stable", "--version", "v1.4", "--reason", "gone"}},
+		{"rotate_bad_role", []string{"repository", "rotate-key", "--directory", ws, "--role", "mirror"}},
+		{"unknown", []string{"repository", "mirror"}},
+		{"missing_directory", []string{"repository", "publish"}},
+		{"positional", []string{"repository", "status", "--directory", ws, "extra"}},
+	}
+	publicTrees := map[string]string{}
+	var recorded []riirPublisherStep
+	previous := map[string]string{}
+	for _, step := range steps {
+		output, err := riirCLI(step.args...)
+		masked := make([]string, len(step.args))
+		for i, arg := range step.args {
+			masked[i] = riirMaskPaths(arg, root, false)
+		}
+		current := riirDumpTree(t, ws)
+		changed := map[string]string{}
+		var removed []string
+		for path, data := range current {
+			if previous[path] != data {
+				changed[path] = data
+			}
+		}
+		for path := range previous {
+			if _, ok := current[path]; !ok {
+				removed = append(removed, path)
+			}
+		}
+		sort.Strings(removed)
+		previous = current
+		recorded = append(recorded, riirPublisherStep{
+			Name: step.name, Args: masked, Output: riirMaskPaths(string(output), root, true), Error: riirErrText(err, root, ""),
+			Files: changed, Removed: removed, Modes: riirDumpModes(ws, ""),
+		})
+		if strings.HasPrefix(step.name, "publish") || strings.HasPrefix(step.name, "rotate_") && err == nil {
+			copyTo := filepath.Join(root, "public-"+step.name)
+			if err := copyPluginDirectoryStrict(filepath.Join(ws, "public"), copyTo); err != nil {
+				t.Fatal(err)
+			}
+			publicTrees[step.name] = copyTo
+		}
+	}
+	riirWriteJSON(t, filepath.Join(out, "publisher.json"), map[string]any{"archives": archives, "steps": recorded})
+	riirClientSession(t, out, root, publicTrees)
+}
+
+// riirClientSession: Go's package manager over the published trees.
+func riirClientSession(t *testing.T, out, root string, trees map[string]string) {
+	var mu sync.Mutex
+	current := ""
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		dir := current
+		mu.Unlock()
+		http.FileServer(http.Dir(dir)).ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	serve := func(step string) {
+		mu.Lock()
+		current = trees[step]
+		mu.Unlock()
+	}
+	manager := newPluginPackageManagerForTest(t)
+	manager.suppressProbation = true
+	manager.repositoryHTTPClient = server.Client()
+	stateRoot := filepath.Dir(manager.stateRoot)
+	dump := func(name, served string, result any, err error) riirClientAction {
+		state := map[string]string{}
+		repoRoot := filepath.Join(manager.stateRoot, "repositories")
+		_ = filepath.WalkDir(repoRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() {
+				return nil
+			}
+			rel, _ := filepath.Rel(repoRoot, path)
+			rel = filepath.ToSlash(rel)
+			data, _ := os.ReadFile(path)
+			if strings.HasSuffix(rel, ".json") && !strings.Contains(rel, "/metadata/") {
+				state[rel] = riirMaskAll(string(data), stateRoot, server.URL)
+			} else {
+				sum := sha256.Sum256(data)
+				state[rel] = "sha256:" + hex.EncodeToString(sum[:])
+			}
+			return nil
+		})
+		for _, dir := range []string{"provenance", "repository-policies"} {
+			entries, _ := os.ReadDir(filepath.Join(manager.stateRoot, dir))
+			for _, entry := range entries {
+				data, _ := os.ReadFile(filepath.Join(manager.stateRoot, dir, entry.Name()))
+				state[dir+"/"+entry.Name()] = riirMaskAll(string(data), stateRoot, server.URL)
+			}
+		}
+		logs, logErr := store.GetPluginAuditLogs(manager.db, "", 500, 0)
+		if logErr != nil {
+			t.Fatal(logErr)
+		}
+		audit := make([]string, 0, len(logs))
+		for i := len(logs) - 1; i >= 0; i-- {
+			entry := logs[i]
+			audit = append(audit, riirMaskAll(entry.PluginID+" "+entry.Operation+" "+entry.Actor+" "+entry.Outcome+" "+entry.DetailsJSON, stateRoot, server.URL))
+		}
+		encoded := ""
+		if result != nil {
+			data, _ := json.MarshalIndent(result, "", "  ")
+			encoded = riirMaskAll(string(data), stateRoot, server.URL)
+		}
+		modes := map[string]string{}
+		for _, dir := range []string{"repositories", "provenance", "repository-policies"} {
+			for path, mode := range riirDumpModes(filepath.Join(manager.stateRoot, dir), dir) {
+				modes[path] = mode
+			}
+		}
+		return riirClientAction{Name: name, Serve: served, Result: encoded, Error: riirErrText(err, stateRoot, server.URL), State: state, Modes: modes, Audit: audit}
+	}
+	var actions []riirClientAction
+	initialRoot, err := os.ReadFile(filepath.Join(trees["publish"], "metadata", "1.root.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve("publish")
+	repository, err := manager.AddRepository(PluginRepositoryRequest{
+		ID: "Fixture_Repo", Name: " Fixture Repository ", MetadataURL: server.URL + "/metadata", TargetsURL: server.URL + "/targets//",
+		Channel: "", Root: initialRoot,
+	})
+	actions = append(actions, dump("add", "publish", repository, err))
+	catalog, err := manager.RefreshRepository("fixture_repo")
+	actions = append(actions, dump("refresh", "publish", catalog, err))
+	loaded, err := manager.LoadRepositoryCatalog("fixture_repo")
+	actions = append(actions, dump("load_catalog", "publish", loaded, err))
+	stage, err := manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "fixture_repo", PluginID: "published_stable"})
+	actions = append(actions, dump("stage_stable", "publish", stage, err))
+	if err == nil {
+		applied, applyErr := manager.ApplyStage(PluginPackageApplyRequest{StageID: stage.ID, ApprovedPrivilegeDigest: stage.PrivilegeDigest})
+		actions = append(actions, dump("apply_stable", "publish", applied.PluginID+" "+applied.Version+" "+applied.Operation, applyErr))
+	}
+	_, err = manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "fixture_repo", PluginID: "published_preview"})
+	actions = append(actions, dump("stage_preview_on_stable", "publish", nil, err))
+	_, err = manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "fixture_repo", PluginID: "published_stable", Version: "1.4.0"})
+	actions = append(actions, dump("stage_installed_version", "publish", nil, err))
+	updates, err := manager.ListRepositoryUpdates()
+	actions = append(actions, dump("updates", "publish", updates, err))
+	serve("publish_revoked")
+	catalog, err = manager.RefreshRepository("fixture_repo")
+	actions = append(actions, dump("refresh_revoked", "publish_revoked", catalog, err))
+	provenance, err := manager.ListPluginPackageProvenance()
+	actions = append(actions, dump("provenance_revoked", "publish_revoked", provenance, err))
+	updates, err = manager.ListRepositoryUpdates()
+	actions = append(actions, dump("updates_revoked", "publish_revoked", updates, err))
+	policy, err := manager.SetRepositoryPolicy(PluginRepositoryPolicyRequest{PluginID: "published_preview", RepositoryID: "fixture_repo", Channel: "preview"})
+	actions = append(actions, dump("policy_preview", "publish_revoked", policy, err))
+	stage, err = manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "fixture_repo", PluginID: "published_preview"})
+	actions = append(actions, dump("stage_preview_policy", "publish_revoked", stage, err))
+	if err == nil {
+		err = manager.DeleteRepository("fixture_repo")
+		actions = append(actions, dump("delete_with_policy_and_stage", "publish_revoked", nil, err))
+	}
+	var cache map[string]string
+	for _, step := range []string{"rotate_root", "rotate_targets", "rotate_snapshot", "rotate_timestamp"} {
+		serve(step)
+		catalog, err = manager.RefreshRepository("fixture_repo")
+		actions = append(actions, dump("refresh_"+step, step, catalog, err))
+		if step == "rotate_root" {
+			// The whole repository state Go left, for the other side to refresh.
+			cache = riirDumpTree(t, filepath.Join(manager.stateRoot, "repositories", "fixture_repo"))
+			for path, data := range cache {
+				if path == "repository.json" {
+					raw, _ := base64.StdEncoding.DecodeString(data)
+					cache[path] = base64.StdEncoding.EncodeToString([]byte(strings.ReplaceAll(string(raw), server.URL, "$URL")))
+				}
+			}
+		}
+	}
+	results := manager.RefreshAllRepositories()
+	actions = append(actions, dump("refresh_all", "rotate_timestamp", results, pluginRepositoryRefreshResultsError(results)))
+	repositories, err := manager.ListRepositories()
+	actions = append(actions, dump("list", "rotate_timestamp", repositories, err))
+	riirWriteJSON(t, filepath.Join(out, "client.json"), map[string]any{"actions": actions, "cache_after_rotate_root": cache})
+}
+
+// ---- attack trees ----
+
+var riirFar = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+var riirPast = time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func riirSeedKey(n byte) ed25519.PrivateKey {
+	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{n}, ed25519.SeedSize))
+}
+
+func riirSign[T tufmetadata.Roles](t *testing.T, meta *tufmetadata.Metadata[T], keys ...ed25519.PrivateKey) {
+	t.Helper()
+	for _, key := range keys {
+		signer, err := signature.LoadSigner(key, crypto.Hash(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := meta.Sign(signer); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func riirBytes(t *testing.T, value interface{ ToBytes(bool) ([]byte, error) }) []byte {
+	t.Helper()
+	data, err := value.ToBytes(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+type riirTree struct {
+	t        *testing.T
+	keys     map[string]ed25519.PrivateKey
+	root     *tufmetadata.Metadata[tufmetadata.RootType]
+	rootV1   []byte
+	archive  []byte
+	pluginID string
+}
+
+func riirNewTree(t *testing.T, archive []byte) *riirTree {
+	tree := &riirTree{t: t, keys: map[string]ed25519.PrivateKey{}, archive: archive, pluginID: "attack_plugin"}
+	tree.root = tufmetadata.Root(riirFar)
+	for i, role := range []string{tufmetadata.ROOT, tufmetadata.TARGETS, tufmetadata.SNAPSHOT, tufmetadata.TIMESTAMP} {
+		key := riirSeedKey(byte(i + 1))
+		tree.keys[role] = key
+		metaKey, err := tufmetadata.KeyFromPublicKey(key.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.root.Signed.AddKey(metaKey, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	riirSign(t, tree.root, tree.keys[tufmetadata.ROOT])
+	tree.rootV1 = riirBytes(t, tree.root)
+	return tree
+}
+
+type riirMetaOptions struct {
+	version, snapshotVersion, targetsVersion          int64
+	timestampExpires, snapshotExpires, targetsExpires time.Time
+	custom                                            []byte
+	targetPath                                        string
+	extraTargets                                      map[string]*tufmetadata.TargetFiles
+	delegations                                       bool
+	mutateTimestamp, mutateSnapshot, mutateTargets    func(map[string][]byte)
+	signTimestamp, signSnapshot, signTargets          []ed25519.PrivateKey
+	snapshotMetaBad, targetsMetaBad                   bool
+}
+
+func (tree *riirTree) customFor(id, version, channel, stability string) []byte {
+	data, err := json.Marshal(pluginRepositoryTargetMetadata{
+		FormatVersion: pluginRepositoryTargetFormatVersion, Kind: pluginRepositoryTargetKind,
+		PluginID: id, Name: id, Version: version, Channel: channel, Stability: stability,
+	})
+	if err != nil {
+		tree.t.Fatal(err)
+	}
+	return data
+}
+
+// files: the metadata and target files of one version.
+func (tree *riirTree) files(o riirMetaOptions) map[string][]byte {
+	t := tree.t
+	if o.snapshotVersion == 0 {
+		o.snapshotVersion = o.version
+	}
+	if o.targetsVersion == 0 {
+		o.targetsVersion = o.version
+	}
+	for _, expires := range []*time.Time{&o.timestampExpires, &o.snapshotExpires, &o.targetsExpires} {
+		if expires.IsZero() {
+			*expires = riirFar
+		}
+	}
+	if o.targetPath == "" {
+		o.targetPath = "plugins/stable/" + tree.pluginID + "/1.0.0/package.tar.gz"
+	}
+	if o.custom == nil {
+		o.custom = tree.customFor(tree.pluginID, "1.0.0", "stable", "stable")
+	}
+	files := map[string][]byte{}
+	targets := tufmetadata.Targets(o.targetsExpires)
+	targets.Signed.Version = o.targetsVersion
+	info, err := tufmetadata.TargetFile().FromBytes(o.targetPath, tree.archive, "sha256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := json.RawMessage(o.custom)
+	info.Custom = &custom
+	targets.Signed.Targets[o.targetPath] = info
+	for path, extra := range o.extraTargets {
+		targets.Signed.Targets[path] = extra
+	}
+	if o.delegations {
+		targets.Signed.Delegations = &tufmetadata.Delegations{Keys: map[string]*tufmetadata.Key{}, Roles: []tufmetadata.DelegatedRole{{Name: "unused", KeyIDs: []string{"00"}, Threshold: 1, Paths: []string{"other/*"}}}}
+	}
+	digest := hex.EncodeToString(info.Hashes["sha256"])
+	dir, base := filepath.ToSlash(filepath.Dir(o.targetPath)), filepath.Base(o.targetPath)
+	files["/targets/"+dir+"/"+digest+"."+base] = tree.archive
+	signTargets := o.signTargets
+	if signTargets == nil {
+		signTargets = []ed25519.PrivateKey{tree.keys[tufmetadata.TARGETS]}
+	}
+	riirSign(t, targets, signTargets...)
+	targetsBytes := riirBytes(t, targets)
+	files[fmt.Sprintf("/metadata/%d.targets.json", o.targetsVersion)] = targetsBytes
+	if o.mutateTargets != nil {
+		o.mutateTargets(files)
+		targetsBytes = files[fmt.Sprintf("/metadata/%d.targets.json", o.targetsVersion)]
+	}
+
+	snapshot := tufmetadata.Snapshot(o.snapshotExpires)
+	snapshot.Signed.Version = o.snapshotVersion
+	targetsMeta := pluginRepositoryPublisherMetaFile(o.targetsVersion, targetsBytes)
+	if o.targetsMetaBad {
+		targetsMeta.Length++
+	}
+	snapshot.Signed.Meta["targets.json"] = targetsMeta
+	signSnapshot := o.signSnapshot
+	if signSnapshot == nil {
+		signSnapshot = []ed25519.PrivateKey{tree.keys[tufmetadata.SNAPSHOT]}
+	}
+	riirSign(t, snapshot, signSnapshot...)
+	snapshotBytes := riirBytes(t, snapshot)
+	files[fmt.Sprintf("/metadata/%d.snapshot.json", o.snapshotVersion)] = snapshotBytes
+	if o.mutateSnapshot != nil {
+		o.mutateSnapshot(files)
+		snapshotBytes = files[fmt.Sprintf("/metadata/%d.snapshot.json", o.snapshotVersion)]
+	}
+
+	timestamp := tufmetadata.Timestamp(o.timestampExpires)
+	timestamp.Signed.Version = o.version
+	snapshotMeta := pluginRepositoryPublisherMetaFile(o.snapshotVersion, snapshotBytes)
+	if o.snapshotMetaBad {
+		snapshotMeta.Hashes["sha256"][0] ^= 0xff
+	}
+	timestamp.Signed.Meta["snapshot.json"] = snapshotMeta
+	signTimestamp := o.signTimestamp
+	if signTimestamp == nil {
+		signTimestamp = []ed25519.PrivateKey{tree.keys[tufmetadata.TIMESTAMP]}
+	}
+	riirSign(t, timestamp, signTimestamp...)
+	files["/metadata/timestamp.json"] = riirBytes(t, timestamp)
+	if o.mutateTimestamp != nil {
+		o.mutateTimestamp(files)
+	}
+	return files
+}
+
+// rootV2: the next root, signed by the given keys.
+func (tree *riirTree) rootV2(version int64, expires time.Time, newRootKey ed25519.PrivateKey, signers ...ed25519.PrivateKey) []byte {
+	t := tree.t
+	next, err := tufmetadata.Root().FromBytes(tree.rootV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Signed.Version = version
+	next.Signed.Expires = expires
+	next.ClearSignatures()
+	oldKey, _ := tufmetadata.KeyFromPublicKey(tree.keys[tufmetadata.ROOT].Public())
+	oldID, _ := oldKey.ID()
+	if err := next.Signed.RevokeKey(oldID, tufmetadata.ROOT); err != nil {
+		t.Fatal(err)
+	}
+	newKey, _ := tufmetadata.KeyFromPublicKey(newRootKey.Public())
+	if err := next.Signed.AddKey(newKey, tufmetadata.ROOT); err != nil {
+		t.Fatal(err)
+	}
+	riirSign(t, next, signers...)
+	return riirBytes(t, next)
+}
+
+func riirReplace(files map[string][]byte, path, old, new string) {
+	files[path] = bytes.Replace(files[path], []byte(old), []byte(new), 1)
+}
+
+type riirAttackPhase struct {
+	Files  map[string]string `json:"files"`
+	Action string            `json:"action"`
+	Result string            `json:"result"`
+	Error  string            `json:"error,omitempty"`
+}
+
+type riirAttackCase struct {
+	Name   string            `json:"name"`
+	Root   string            `json:"root"`
+	Phases []riirAttackPhase `json:"phases"`
+}
+
+func TestRIIRPluginRepositoryAttackFixture(t *testing.T) {
+	out, _ := riirRepoEnv(t)
+	archive := buildPluginPackageForTest(t, pluginPackageTestSpec{
+		ID: "attack_plugin", Version: "1.0.0", Stability: pluginStabilityStable,
+		Permissions: []string{"plugin.register"}, Control: `exports.onReconcile = function () {};`,
+	})
+	var mu sync.Mutex
+	served := map[string][]byte{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		data, ok := served[r.URL.Path]
+		mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	type phase struct {
+		files  map[string][]byte
+		action string
+	}
+	type attack struct {
+		name   string
+		root   []byte
+		phases []phase
+	}
+	tree := riirNewTree(t, archive)
+	k := tree.keys
+	refresh := func(files map[string][]byte) phase { return phase{files, "refresh"} }
+	stage := func(files map[string][]byte) phase { return phase{files, "stage"} }
+	v := func(o riirMetaOptions) map[string][]byte { return tree.files(o) }
+	merge := func(maps ...map[string][]byte) map[string][]byte {
+		outFiles := map[string][]byte{}
+		for _, m := range maps {
+			for key, value := range m {
+				outFiles[key] = value
+			}
+		}
+		return outFiles
+	}
+	newRootKey := riirSeedKey(9)
+	threshold := func() (root []byte, a, b ed25519.PrivateKey) {
+		r := tufmetadata.Root(riirFar)
+		a, b = riirSeedKey(21), riirSeedKey(22)
+		for i, role := range []string{tufmetadata.ROOT, tufmetadata.TARGETS, tufmetadata.SNAPSHOT} {
+			key, _ := tufmetadata.KeyFromPublicKey(k[role].Public())
+			_ = i
+			_ = r.Signed.AddKey(key, role)
+		}
+		for _, key := range []ed25519.PrivateKey{a, b} {
+			metaKey, _ := tufmetadata.KeyFromPublicKey(key.Public())
+			_ = r.Signed.AddKey(metaKey, tufmetadata.TIMESTAMP)
+		}
+		r.Signed.Roles[tufmetadata.TIMESTAMP].Threshold = 2
+		riirSign(t, r, k[tufmetadata.ROOT])
+		return riirBytes(t, r), a, b
+	}
+	thresholdRoot, thresholdA, thresholdB := threshold()
+	badTargetFile := func(o riirMetaOptions, data []byte) map[string][]byte {
+		files := v(o)
+		for path := range files {
+			if strings.HasPrefix(path, "/targets/") {
+				files[path] = data
+			}
+		}
+		return files
+	}
+	extraSHA512, _ := tufmetadata.TargetFile().FromBytes("plugins/stable/other/1.0.0/package.tar.gz", archive, "sha512")
+	otherCustom := json.RawMessage(tree.customFor("other_plugin", "1.0.0", "stable", "stable"))
+	extraSHA512.Custom = &otherCustom
+	cases := []attack{
+		{"valid_baseline", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1})), stage(v(riirMetaOptions{version: 1}))}},
+		{"expired_timestamp", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, timestampExpires: riirPast}))}},
+		{"expired_snapshot", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, snapshotExpires: riirPast}))}},
+		{"expired_targets", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, targetsExpires: riirPast}))}},
+		{"timestamp_rollback", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 2})), refresh(v(riirMetaOptions{version: 1}))}},
+		{"timestamp_equal_version", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 2})), refresh(v(riirMetaOptions{version: 2, snapshotVersion: 3, targetsVersion: 3}))}},
+		{"snapshot_rollback", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 2})), refresh(v(riirMetaOptions{version: 3, snapshotVersion: 1, targetsVersion: 1}))}},
+		{"targets_rollback", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 2})), refresh(v(riirMetaOptions{version: 3, targetsVersion: 1}))}},
+		{"bad_timestamp_signature", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			var m map[string]any
+			_ = json.Unmarshal(files["/metadata/timestamp.json"], &m)
+			sigs := m["signatures"].([]any)
+			sig := sigs[0].(map[string]any)
+			value := []byte(sig["sig"].(string))
+			if value[0] == '0' {
+				value[0] = '1'
+			} else {
+				value[0] = '0'
+			}
+			sig["sig"] = string(value)
+			files["/metadata/timestamp.json"], _ = json.Marshal(m)
+		}}))}},
+		{"missing_timestamp_signature", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, signTimestamp: []ed25519.PrivateKey{}}))}},
+		{"threshold_two_one_signature", thresholdRoot, []phase{refresh(v(riirMetaOptions{version: 1, signTimestamp: []ed25519.PrivateKey{thresholdA}}))}},
+		{"threshold_two_two_signatures", thresholdRoot, []phase{refresh(v(riirMetaOptions{version: 1, signTimestamp: []ed25519.PrivateKey{thresholdA, thresholdB}}))}},
+		{"snapshot_wrong_key", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, signSnapshot: []ed25519.PrivateKey{k[tufmetadata.TARGETS]}}))}},
+		{"duplicate_signature", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			var m map[string]any
+			_ = json.Unmarshal(files["/metadata/timestamp.json"], &m)
+			sigs := m["signatures"].([]any)
+			m["signatures"] = append(sigs, sigs[0])
+			files["/metadata/timestamp.json"], _ = json.Marshal(m)
+		}}))}},
+		{"snapshot_hash_mismatch", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, snapshotMetaBad: true}))}},
+		{"targets_length_mismatch", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, targetsMetaBad: true}))}},
+		{"target_hash_mismatch", tree.rootV1, []phase{stage(badTargetFile(riirMetaOptions{version: 1}, append(append([]byte(nil), archive[:len(archive)-1]...), archive[len(archive)-1]^0xff)))}},
+		{"target_too_long", tree.rootV1, []phase{stage(badTargetFile(riirMetaOptions{version: 1}, append(append([]byte(nil), archive...), 0)))}},
+		{"target_missing", tree.rootV1, []phase{stage(badTargetFile(riirMetaOptions{version: 1}, nil))}},
+		{"root_rotation_valid", tree.rootV1, []phase{refresh(merge(v(riirMetaOptions{version: 1}), map[string][]byte{"/metadata/2.root.json": tree.rootV2(2, riirFar, newRootKey, k[tufmetadata.ROOT], newRootKey)}))}},
+		{"root_rotation_unsigned_by_old", tree.rootV1, []phase{refresh(merge(v(riirMetaOptions{version: 1}), map[string][]byte{"/metadata/2.root.json": tree.rootV2(2, riirFar, newRootKey, newRootKey)}))}},
+		{"root_rotation_not_self_signed", tree.rootV1, []phase{refresh(merge(v(riirMetaOptions{version: 1}), map[string][]byte{"/metadata/2.root.json": tree.rootV2(2, riirFar, newRootKey, k[tufmetadata.ROOT])}))}},
+		{"root_rotation_bad_version", tree.rootV1, []phase{refresh(merge(v(riirMetaOptions{version: 1}), map[string][]byte{"/metadata/2.root.json": tree.rootV2(3, riirFar, newRootKey, k[tufmetadata.ROOT], newRootKey)}))}},
+		{"root_rotation_expired_final", tree.rootV1, []phase{refresh(merge(v(riirMetaOptions{version: 1}), map[string][]byte{"/metadata/2.root.json": tree.rootV2(2, riirPast, newRootKey, k[tufmetadata.ROOT], newRootKey)}))}},
+		{"timestamp_404", tree.rootV1, []phase{refresh(func() map[string][]byte {
+			f := v(riirMetaOptions{version: 1})
+			delete(f, "/metadata/timestamp.json")
+			return f
+		}())}},
+		{"timestamp_oversize", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			riirReplace(files, "/metadata/timestamp.json", `{"signatures"`, `{"padding":"`+strings.Repeat("x", 70000)+`","signatures"`)
+		}}))}},
+		{"timestamp_malformed", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			files["/metadata/timestamp.json"] = []byte(`{"signed": {"_type": "timestamp", `)
+		}}))}},
+		{"timestamp_wrong_type", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			riirReplace(files, "/metadata/timestamp.json", `"_type":"timestamp"`, `"_type":"snapshot"`)
+		}}))}},
+		{"timestamp_version_string", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			riirReplace(files, "/metadata/timestamp.json", `"version":1}`, `"version":"1"}`)
+		}}))}},
+		{"timestamp_float_field", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			riirReplace(files, "/metadata/timestamp.json", `"_type":"timestamp"`, `"_type":"timestamp","ratio":1.5`)
+		}}))}},
+		{"timestamp_bad_hex_signature", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, mutateTimestamp: func(files map[string][]byte) {
+			var m map[string]any
+			_ = json.Unmarshal(files["/metadata/timestamp.json"], &m)
+			m["signatures"].([]any)[0].(map[string]any)["sig"] = "zz"
+			files["/metadata/timestamp.json"], _ = json.Marshal(m)
+		}}))}},
+		{"unrecognized_fields_kept", tree.rootV1, []phase{refresh(func() map[string][]byte {
+			// a timestamp with an extra signed field, signed over it
+			timestamp := tufmetadata.Timestamp(riirFar)
+			timestamp.Signed.Version = 1
+			files := v(riirMetaOptions{version: 1})
+			timestamp.Signed.Meta["snapshot.json"] = pluginRepositoryPublisherMetaFile(1, files["/metadata/1.snapshot.json"])
+			timestamp.Signed.UnrecognizedFields = map[string]any{"x-note": "kept <&>", "x-count": 7}
+			timestamp.UnrecognizedFields = map[string]any{"x-outer": []any{"a", true}}
+			riirSign(t, timestamp, k[tufmetadata.TIMESTAMP])
+			files["/metadata/timestamp.json"] = riirBytes(t, timestamp)
+			return files
+		}())}},
+		{"delegations_ignored", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, delegations: true})), stage(v(riirMetaOptions{version: 1, delegations: true}))}},
+		{"custom_foreign_kind", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"kind":"other"}`)}))}},
+		{"custom_unknown_field", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"x","version":"1.0.0","channel":"stable","extra":true}`)}))}},
+		{"custom_duplicate_key", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","plugin_id":"b","name":"x","version":"1.0.0","channel":"stable"}`)}))}},
+		{"custom_format_version", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":2,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"x","version":"1.0.0","channel":"stable"}`)}))}},
+		{"custom_bad_path", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, targetPath: "plugins/../escape.tar.gz"}))}},
+		{"custom_bad_plugin_id", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: tree.customFor("Bad Id", "1.0.0", "stable", "stable")}))}},
+		{"custom_prerelease_stable", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: tree.customFor("attack_plugin", "1.0.0-rc.1", "stable", "stable")}))}},
+		{"custom_bad_version", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: tree.customFor("attack_plugin", "v1.0", "stable", "stable")}))}},
+		{"custom_bad_channel", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: tree.customFor("attack_plugin", "1.0.0", "nightly", "stable")}))}},
+		{"custom_bad_stability", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: tree.customFor("attack_plugin", "1.0.0", "stable", "gold")}))}},
+		{"custom_revoked_without_reason", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"x","version":"1.0.0","channel":"stable","revoked":true}`)}))}},
+		{"custom_reason_without_revoked", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"x","version":"1.0.0","channel":"stable","revocation_reason":"why"}`)}))}},
+		{"custom_bad_dependency", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"x","version":"1.0.0","channel":"stable","dependencies":[{"id":"attack_plugin"}]}`)}))}},
+		{"custom_not_json", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, custom: []byte(`[1,2]`)}))}},
+		{"target_only_sha512", tree.rootV1, []phase{refresh(v(riirMetaOptions{version: 1, extraTargets: map[string]*tufmetadata.TargetFiles{"plugins/stable/other/1.0.0/package.tar.gz": extraSHA512}}))}},
+		{"target_manifest_mismatch", tree.rootV1, []phase{stage(v(riirMetaOptions{version: 1, custom: []byte(`{"format_version":1,"kind":"veer-plugin","plugin_id":"attack_plugin","name":"Other Name","version":"1.0.0","channel":"stable","stability":"stable"}`)}))}},
+		{"target_version_mismatch", tree.rootV1, []phase{stage(v(riirMetaOptions{version: 1, targetPath: "plugins/stable/attack_plugin/2.0.0/package.tar.gz", custom: tree.customFor("attack_plugin", "2.0.0", "stable", "stable")}))}},
+	}
+	var recorded []riirAttackCase
+	for _, c := range cases {
+		manager := newPluginPackageManagerForTest(t)
+		manager.repositoryHTTPClient = server.Client()
+		item := riirAttackCase{Name: c.name, Root: base64.StdEncoding.EncodeToString(c.root)}
+		_, addErr := manager.AddRepository(PluginRepositoryRequest{
+			ID: "attack", Name: "Attack", MetadataURL: server.URL + "/metadata/", TargetsURL: server.URL + "/targets/", Channel: "stable", Root: c.root,
+		})
+		if addErr != nil {
+			t.Fatalf("%s: add: %v", c.name, addErr)
+		}
+		stateRoot := filepath.Dir(manager.stateRoot)
+		for _, p := range c.phases {
+			encoded := map[string]string{}
+			mu.Lock()
+			served = map[string][]byte{}
+			for path, data := range p.files {
+				if data != nil {
+					served[path] = data
+					encoded[path] = base64.StdEncoding.EncodeToString(data)
+				}
+			}
+			mu.Unlock()
+			var result any
+			var err error
+			switch p.action {
+			case "refresh":
+				result, err = manager.RefreshRepository("attack")
+			case "stage":
+				var stage PluginPackageStage
+				stage, err = manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "attack", PluginID: "attack_plugin"})
+				if err == nil {
+					result = stage.PluginID + " " + stage.Version + " " + stage.TrustSource + " " + stage.RepositoryTarget
+				}
+			}
+			text := ""
+			if err == nil {
+				data, _ := json.MarshalIndent(result, "", "  ")
+				text = riirMaskAll(string(data), stateRoot, server.URL)
+			}
+			item.Phases = append(item.Phases, riirAttackPhase{Files: encoded, Action: p.action, Result: text, Error: riirErrText(err, stateRoot, server.URL)})
+		}
+		recorded = append(recorded, item)
+	}
+	riirWriteJSON(t, filepath.Join(out, "attacks.json"), map[string]any{"cases": recorded})
+}
+
+// ---- pure validation ----
+
+func TestRIIRPluginRepositoryValidationFixture(t *testing.T) {
+	out, _ := riirRepoEnv(t)
+	var lines []string
+	// One line per check: the input as given, the result (times masked) or
+	// the error.
+	emit := func(kind, input string, result any, err error) {
+		line := map[string]any{"kind": kind, "input": input}
+		if err != nil {
+			line["error"] = riirErrText(err, "", "")
+		} else {
+			data, _ := json.Marshal(result)
+			line["result"] = json.RawMessage(riirTimePattern.ReplaceAllString(string(data), "$$TIME"))
+		}
+		data, _ := json.Marshal(line)
+		lines = append(lines, string(data))
+	}
+	for _, value := range []string{
+		"https://example.test/metadata", "https://example.test/metadata/", " HTTPS://Example.Test:8443/a/b// ", "https://example.test",
+		"http://example.test/", "ftp://example.test/", "/relative/path", "example.test/metadata", "https://user:pass@example.test/",
+		"https://example.test/a?b=c", "https://example.test/a#frag", "https://example.test/a/../b", "https://example.test/a/%2e%2e/b",
+		"https://example.test/a%5Cb/", "https://example.test/a\\b", "https://example.test/%zz", "https:example.test", "https://",
+		"https://example.test/a%2Fb/", "https://[::1]:443/x", "https://example.test/sp%20ace/", "https://example.test/a?",
+	} {
+		normalized, err := normalizePluginRepositoryURL(value)
+		emit("url", value, normalized, err)
+	}
+	for _, value := range []string{"plugins/a.tar.gz", "", "/abs", "a//b", "a/./b", "a/../b", `a\b`, "a/b/", strings.Repeat("a", 513), "ok/" + strings.Repeat("b", 500), "nul\x00"} {
+		emit("target_path", value, validPluginRepositoryTargetPath(value), nil)
+	}
+	for _, value := range []string{"", "stable", " Preview ", "PREVIEW", "beta"} {
+		channel, err := normalizePluginRepositoryChannel(value)
+		emit("channel", value, channel, err)
+	}
+	for _, pair := range [][2]string{{"stable", "stable"}, {"stable", "preview"}, {"preview", "Stable"}, {"preview", "lab"}, {"nightly", "stable"}, {"stable", ""}} {
+		emit("stability", pair[0]+"/"+pair[1], "ok", validatePluginRepositoryCandidateStability(pair[0], pair[1]))
+	}
+	// repository requests against one valid root
+	tree := riirNewTree(t, []byte("unused"))
+	expiredRoot := tufmetadata.Root(riirPast)
+	key, _ := tufmetadata.KeyFromPublicKey(tree.keys[tufmetadata.ROOT].Public())
+	for _, role := range []string{tufmetadata.ROOT, tufmetadata.TARGETS, tufmetadata.SNAPSHOT, tufmetadata.TIMESTAMP} {
+		_ = expiredRoot.Signed.AddKey(key, role)
+	}
+	riirSign(t, expiredRoot, tree.keys[tufmetadata.ROOT])
+	unsignedRoot := tufmetadata.Root(riirFar)
+	_ = unsignedRoot.Signed.AddKey(key, tufmetadata.ROOT)
+	versionZero := tufmetadata.Root(riirFar)
+	versionZero.Signed.Version = 0
+	_ = versionZero.Signed.AddKey(key, tufmetadata.ROOT)
+	riirSign(t, versionZero, tree.keys[tufmetadata.ROOT])
+	manager := newPluginPackageManagerForTest(t)
+	type request struct {
+		name string
+		req  PluginRepositoryRequest
+	}
+	base := func(mutate func(*PluginRepositoryRequest)) PluginRepositoryRequest {
+		req := PluginRepositoryRequest{ID: "valid_repo", Name: "Valid", MetadataURL: "https://example.test/metadata/", TargetsURL: "https://example.test/targets/", Channel: "stable", Root: tree.rootV1}
+		mutate(&req)
+		return req
+	}
+	for _, r := range []request{
+		{"valid", base(func(*PluginRepositoryRequest) {})},
+		{"duplicate", base(func(*PluginRepositoryRequest) {})},
+		{"upper_id", base(func(r *PluginRepositoryRequest) { r.ID = " Second_Repo " })},
+		{"bad_id", base(func(r *PluginRepositoryRequest) { r.ID = "bad-id!" })},
+		{"reserved_id", base(func(r *PluginRepositoryRequest) { r.ID = "veer" })},
+		{"empty_name", base(func(r *PluginRepositoryRequest) { r.ID = "n1"; r.Name = "  " })},
+		{"long_name", base(func(r *PluginRepositoryRequest) { r.ID = "n2"; r.Name = strings.Repeat("n", 129) })},
+		{"newline_name", base(func(r *PluginRepositoryRequest) { r.ID = "n3"; r.Name = "a\nb" })},
+		{"http_metadata", base(func(r *PluginRepositoryRequest) { r.ID = "u1"; r.MetadataURL = "http://example.test/" })},
+		{"query_targets", base(func(r *PluginRepositoryRequest) { r.ID = "u2"; r.TargetsURL = "https://example.test/t?x=1" })},
+		{"bad_channel", base(func(r *PluginRepositoryRequest) { r.ID = "c1"; r.Channel = "edge" })},
+		{"preview_channel", base(func(r *PluginRepositoryRequest) { r.ID = "c2"; r.Channel = "PREVIEW" })},
+		{"empty_root", base(func(r *PluginRepositoryRequest) { r.ID = "r1"; r.Root = nil })},
+		{"invalid_json_root", base(func(r *PluginRepositoryRequest) { r.ID = "r2"; r.Root = json.RawMessage(`{"signed":`) })},
+		{"not_tuf_root", base(func(r *PluginRepositoryRequest) {
+			r.ID = "r3"
+			r.Root = json.RawMessage(`{"signed":{"_type":"timestamp"},"signatures":[]}`)
+		})},
+		{"unsigned_root", base(func(r *PluginRepositoryRequest) { r.ID = "r4"; r.Root = riirBytes(t, unsignedRoot) })},
+		{"expired_root", base(func(r *PluginRepositoryRequest) { r.ID = "r5"; r.Root = riirBytes(t, expiredRoot) })},
+		{"version_zero_root", base(func(r *PluginRepositoryRequest) { r.ID = "r6"; r.Root = riirBytes(t, versionZero) })},
+		{"oversize_root", base(func(r *PluginRepositoryRequest) {
+			r.ID = "r7"
+			r.Root = json.RawMessage(`"` + strings.Repeat("x", 600<<10) + `"`)
+		})},
+	} {
+		repository, err := manager.AddRepository(r.req)
+		emit("add_repository", r.name, repository, err)
+	}
+	repositories, err := manager.ListRepositories()
+	emit("list_repositories", "", repositories, err)
+	for _, id := range []string{"valid_repo", "missing_repo", "Bad!"} {
+		_, err := manager.LoadRepositoryCatalog(id)
+		emit("load_catalog", id, nil, err)
+	}
+	for _, r := range []PluginRepositoryPolicyRequest{
+		{PluginID: "bad!", RepositoryID: "valid_repo"},
+		{PluginID: "p1", RepositoryID: "missing"},
+		{PluginID: "p1", RepositoryID: "valid_repo", Channel: "edge"},
+		{PluginID: "p1", RepositoryID: "valid_repo", PinnedVersion: "1.0"},
+		{PluginID: "p1", RepositoryID: "Valid_Repo", PinnedVersion: "1.0.0", Hold: true},
+		{PluginID: "p2", RepositoryID: "valid_repo"},
+	} {
+		policy, err := manager.SetRepositoryPolicy(r)
+		data, _ := json.Marshal(r)
+		emit("set_policy", string(data), policy, err)
+	}
+	policies, err := manager.ListRepositoryPolicies()
+	emit("list_policies", "", policies, err)
+	// The OS error text differs by platform; record that it is a not-exist error.
+	emit("delete_policy_missing_is_not_exist", "p9", os.IsNotExist(manager.DeleteRepositoryPolicy("p9")), nil)
+	emit("delete_repository_with_policy", "valid_repo", nil, manager.DeleteRepository("valid_repo"))
+	emit("delete_policy", "p1", nil, manager.DeleteRepositoryPolicy("P1"))
+	emit("delete_repository_missing", "missing", nil, manager.DeleteRepository("missing"))
+	// files in the state written by hand
+	repoDir := manager.pluginRepositoryDir("valid_repo")
+	for _, content := range []string{
+		`{"format_version":1,"entries":{}}`,
+		`{"format_version":2,"entries":{}}`,
+		`{"format_version":1}`,
+		`{"format_version":1,"entries":{"a":{"version":"1.0.0","sha256":"` + strings.Repeat("a", 64) + `","target":"plugins/a.tar.gz","seen_at":"2026-01-01T00:00:00Z"}}}`,
+		`{"format_version":1,"entries":{"a":{"version":"1.0","sha256":"` + strings.Repeat("a", 64) + `","target":"plugins/a.tar.gz","seen_at":"2026-01-01T00:00:00Z"}}}`,
+		`{"format_version":1,"entries":{"a":{"version":"1.0.0","sha256":"` + strings.Repeat("g", 64) + `","target":"plugins/a.tar.gz","seen_at":"2026-01-01T00:00:00Z"}}}`,
+		`{"format_version":1,"entries":{"a":{"version":"1.0.0","sha256":"` + strings.Repeat("a", 64) + `","target":"../a","seen_at":"2026-01-01T00:00:00Z"}}}`,
+		`{"format_version":1,"entries":{"a":{"version":"1.0.0","sha256":"` + strings.Repeat("a", 64) + `","target":"plugins/a.tar.gz","seen_at":"yesterday"}}}`,
+		`{"format_version":1,"entries":{},"extra":1}`,
+		`not json`,
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, "versions.json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ledger, err := manager.loadPluginRepositoryLedger("valid_repo")
+		emit("ledger", content, ledger, err)
+	}
+	_ = os.Remove(filepath.Join(repoDir, "versions.json"))
+	target := func(id, version, channel string, revoked bool) PluginRepositoryTarget {
+		reason := ""
+		if revoked {
+			reason = "revoked"
+		}
+		return PluginRepositoryTarget{
+			Target: "plugins/" + channel + "/" + id + "/" + version + "/package.tar.gz", PluginID: id, Name: id, Version: version, Channel: channel,
+			Stability: "stable", Length: 10, SHA256: strings.Repeat("a", 64), Revoked: revoked, RevocationReason: reason,
+		}
+	}
+	catalog := PluginRepositoryCatalog{RepositoryID: "valid_repo", RefreshedAt: "2026-01-01T00:00:00Z", RootVersion: 1, TimestampVersion: 1, SnapshotVersion: 1, TargetsVersion: 1,
+		Targets: []PluginRepositoryTarget{target("a", "1.0.0", "stable", false), target("a", "1.2.0", "stable", false), target("a", "2.0.0", "stable", true), target("a", "3.0.0", "preview", false), target("b", "0.1.0", "stable", false)}}
+	for _, q := range [][3]string{{"stable", "a", ""}, {"stable", "a", "1.0.0"}, {"stable", "a", "2.0.0"}, {"preview", "a", ""}, {"stable", "c", ""}, {"preview", "b", "0.1.0"}} {
+		selected, err := selectPluginRepositoryTarget(catalog, q[0], q[1], q[2])
+		emit("select", strings.Join(q[:], "/"), selected, err)
+	}
+	repository, _ := manager.loadPluginRepository("valid_repo")
+	mutations := map[string]func(*PluginRepositoryCatalog){
+		"valid":            func(*PluginRepositoryCatalog) {},
+		"wrong_repository": func(c *PluginRepositoryCatalog) { c.RepositoryID = "other" },
+		"zero_version":     func(c *PluginRepositoryCatalog) { c.SnapshotVersion = 0 },
+		"bad_time":         func(c *PluginRepositoryCatalog) { c.RefreshedAt = "now" },
+		"duplicate_target": func(c *PluginRepositoryCatalog) { c.Targets = append(c.Targets, c.Targets[0]) },
+		"duplicate_version": func(c *PluginRepositoryCatalog) {
+			d := c.Targets[0]
+			d.Target = "plugins/x.tar.gz"
+			c.Targets = append(c.Targets, d)
+		},
+		"bad_name":          func(c *PluginRepositoryCatalog) { c.Targets[0].Name = " a" },
+		"bad_description":   func(c *PluginRepositoryCatalog) { c.Targets[0].Description = "a\rb" },
+		"bad_version":       func(c *PluginRepositoryCatalog) { c.Targets[0].Version = "01.0.0" },
+		"bad_channel":       func(c *PluginRepositoryCatalog) { c.Targets[0].Channel = "Stable" },
+		"bad_stability":     func(c *PluginRepositoryCatalog) { c.Targets[0].Stability = "preview" },
+		"bad_length":        func(c *PluginRepositoryCatalog) { c.Targets[0].Length = 0 },
+		"bad_digest":        func(c *PluginRepositoryCatalog) { c.Targets[0].SHA256 = strings.Repeat("z", 64) },
+		"bad_compatibility": func(c *PluginRepositoryCatalog) { c.Targets[0].Compatibility = &PluginCompatibility{Runtime: ">>1"} },
+		"unnormalized_compat": func(c *PluginRepositoryCatalog) {
+			c.Targets[0].Compatibility = &PluginCompatibility{OS: []string{"Linux"}}
+		},
+		"bad_dependencies": func(c *PluginRepositoryCatalog) { c.Targets[0].Dependencies = []PluginDependency{{ID: "a"}} },
+		"bad_conflicts":    func(c *PluginRepositoryCatalog) { c.Targets[0].Conflicts = []PluginConflict{{ID: "a"}} },
+		"overlap": func(c *PluginRepositoryCatalog) {
+			c.Targets[0].Dependencies = []PluginDependency{{ID: "z"}}
+			c.Targets[0].Conflicts = []PluginConflict{{ID: "z"}}
+		},
+		"bad_revocation": func(c *PluginRepositoryCatalog) { c.Targets[0].RevocationReason = "x" },
+		"bad_identity":   func(c *PluginRepositoryCatalog) { c.Targets[0].PluginID = "Bad" },
+	}
+	names := make([]string, 0, len(mutations))
+	for name := range mutations {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		var copyCatalog PluginRepositoryCatalog
+		data, _ := json.Marshal(catalog)
+		_ = json.Unmarshal(data, &copyCatalog)
+		mutations[name](&copyCatalog)
+		emit("validate_catalog", name, nil, validatePluginRepositoryCatalog(repository, copyCatalog))
+	}
+	emit("results_error", "none", nil, pluginRepositoryRefreshResultsError(nil))
+	emit("results_error", "two", nil, pluginRepositoryRefreshResultsError([]PluginRepositoryRefreshResult{{RepositoryID: "a", Error: "x"}, {Refreshed: true, RepositoryID: "b"}, {Error: "list failed"}}))
+	for _, p := range []PluginRepositoryPolicy{
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "r", Channel: "stable", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 2, PluginID: "a", RepositoryID: "r", Channel: "stable", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "veer", Channel: "stable", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "r", Channel: "x", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "r", Channel: "stable", PinnedVersion: "1.0", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "r", Channel: "stable", CreatedAt: "x", UpdatedAt: "2026-01-01T00:00:00Z"},
+		{FormatVersion: 1, PluginID: "a", RepositoryID: "r", Channel: "stable", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "x"},
+	} {
+		data, _ := json.Marshal(p)
+		emit("validate_policy", string(data), nil, validatePluginRepositoryPolicy(p))
+	}
+	// canonical JSON and key ids of go-tuf
+	for _, value := range []any{
+		map[string]any{"b": 1, "a": []any{"x\"y\\z", true, nil}, "c": map[string]any{}},
+		map[string]any{"html": "<&> ", "n": -0, "big": 12345678901234},
+		map[string]any{"f": 1.5},
+		map[string]any{"e": 1e21},
+	} {
+		data, err := cjson.EncodeCanonical(value)
+		input, _ := json.Marshal(value)
+		emit("cjson", string(input), string(data), err)
+	}
+	for _, seed := range []byte{1, 2, 9, 200} {
+		metaKey, _ := tufmetadata.KeyFromPublicKey(riirSeedKey(seed).Public())
+		id, err := metaKey.ID()
+		emit("key_id", fmt.Sprint(seed), id, err)
+	}
+	if _, err := trustedmetadata.New(tree.rootV1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "validation.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- CLI cases ----
+
+func riirKeyFile(t *testing.T, seed byte, format string) []byte {
+	t.Helper()
+	seedBytes := bytes.Repeat([]byte{seed}, ed25519.SeedSize)
+	private := ed25519.NewKeyFromSeed(seedBytes)
+	public := private.Public().(ed25519.PublicKey)
+	pemOf := func(kind string, der []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}) }
+	switch format {
+	case "pkcs8_pem":
+		der, err := x509.MarshalPKCS8PrivateKey(private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pemOf("PRIVATE KEY", der)
+	case "base64_public":
+		return []byte(base64.StdEncoding.EncodeToString(public) + "\n")
+	case "pkix_pem":
+		der, err := x509.MarshalPKIXPublicKey(public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pemOf("PUBLIC KEY", der)
+	case "hex_seed":
+		return []byte(hex.EncodeToString(seedBytes))
+	case "base64_seed":
+		return []byte(base64.StdEncoding.EncodeToString(seedBytes))
+	case "raw_base64_seed":
+		return []byte(base64.RawStdEncoding.EncodeToString(seedBytes))
+	case "base64_private":
+		return []byte(base64.StdEncoding.EncodeToString(private))
+	case "bad_private":
+		return []byte(base64.StdEncoding.EncodeToString(append(append([]byte(nil), seedBytes...), bytes.Repeat([]byte{0x55}, 32)...)))
+	case "x25519_pem":
+		der, _ := hex.DecodeString("302e020100300506032b656e04220420")
+		return pemOf("PRIVATE KEY", append(der, seedBytes...))
+	case "x25519_pkix_pem":
+		der, _ := hex.DecodeString("302a300506032b656e032100")
+		return pemOf("PUBLIC KEY", append(der, public...))
+	case "garbage":
+		return []byte("not a key\n")
+	case "bad_der_pem":
+		return pemOf("PRIVATE KEY", []byte{0x30, 0x03, 0x02, 0x01})
+	case "short":
+		return []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{seed}, 10)))
+	}
+	t.Fatalf("unknown key format %s", format)
+	return nil
+}
+
+func riirWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var riirSignerPattern = regexp.MustCompile(`"signer_id": "[0-9a-f]{32}"`)
+var riirPublicPattern = regexp.MustCompile(`"public_key": "[A-Za-z0-9+/=]{44}"`)
+var riirBytesPattern = regexp.MustCompile(`"bytes": [0-9]+`)
+
+func TestRIIRPluginRepositoryCLIFixture(t *testing.T) {
+	out, cases := riirRepoEnv(t)
+	type command struct {
+		Args   []string `json:"args"`
+		Output string   `json:"output"`
+		Error  string   `json:"error,omitempty"`
+	}
+	type result struct {
+		Name     string            `json:"name"`
+		Commands []command         `json:"commands"`
+		Files    map[string]string `json:"files,omitempty"`
+	}
+	var results []result
+	for _, c := range cases.CLI {
+		root := t.TempDir()
+		for _, item := range c.Setup {
+			switch {
+			case item["plugin"] != nil:
+				dir := filepath.Join(root, item["plugin"].(string))
+				riirWriteFile(t, filepath.Join(dir, pluginManifestFile), []byte(item["manifest"].(string)), 0o644)
+				files, _ := item["files"].([]any)
+				for _, raw := range files {
+					file := raw.(map[string]any)
+					riirWriteFile(t, filepath.Join(dir, filepath.FromSlash(file["path"].(string))), []byte(file["text"].(string)), 0o644)
+				}
+			case item["file"] != nil:
+				riirWriteFile(t, filepath.Join(root, filepath.FromSlash(item["file"].(string))), []byte(item["text"].(string)), 0o644)
+			case item["sdk_crate"] != nil:
+				riirWriteFile(t, filepath.Join(root, filepath.FromSlash(item["sdk_crate"].(string)), "Cargo.toml"), []byte("[package]\nname = \"veer-plugin\"\n"), 0o644)
+			case item["key"] != nil:
+				riirWriteFile(t, filepath.Join(root, item["key"].(string)), riirKeyFile(t, byte(item["seed"].(float64)), item["format"].(string)), 0o600)
+			}
+		}
+		item := result{Name: c.Name}
+		for _, raw := range c.Commands {
+			args := make([]string, len(raw))
+			for i, arg := range raw {
+				if strings.Contains(arg, "$ROOT") {
+					arg = filepath.FromSlash(strings.ReplaceAll(arg, "$ROOT", root))
+				}
+				args[i] = arg
+			}
+			output, err := riirCLI(args...)
+			text := riirMaskPaths(string(output), root, true)
+			text = riirSignerPattern.ReplaceAllString(text, `"signer_id": "$$SIGNER"`)
+			text = riirPublicPattern.ReplaceAllString(text, `"public_key": "$$PUBLIC"`)
+			if len(raw) > 0 && (raw[0] == "sign" || raw[0] == "verify") {
+				text = riirBytesPattern.ReplaceAllString(text, `"bytes": $$BYTES`)
+			}
+			if len(text) > 4096 {
+				sum := sha256.Sum256([]byte(text))
+				text = "sha256:" + hex.EncodeToString(sum[:])
+			}
+			item.Commands = append(item.Commands, command{Args: raw, Output: text, Error: riirErrText(err, root, "")})
+		}
+		for _, dir := range c.Dump {
+			if item.Files == nil {
+				item.Files = map[string]string{}
+			}
+			base := filepath.Join(root, dir)
+			_ = filepath.WalkDir(base, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				rel, _ := filepath.Rel(root, path)
+				data, _ := os.ReadFile(path)
+				item.Files[filepath.ToSlash(rel)] = riirMaskPaths(string(data), root, false)
+				return nil
+			})
+		}
+		results = append(results, item)
+	}
+	riirWriteJSON(t, filepath.Join(out, "cli.json"), map[string]any{"cases": results})
+}
+
+// ---- interop (driven by plugin_repository_interop.sh) ----
+//
+// RIIR_REPOSITORY_INTEROP_STEP publish|consume|refresh, _DIR, _RESULT: one
+// step of the cross-implementation scenario. publish: `veer plugin
+// repository` init/add/publish/rotate-key into DIR/workspace. consume: the
+// package manager over DIR/client adds the published repository (served
+// from DIR/workspace/public), refreshes, stages and applies a plugin.
+// refresh: the manager reopens DIR/client and refreshes the repository the
+// other step left (its metadata cache included). consume and refresh write a
+// masked dump to RESULT; the Rust side (plugin_repository::fixture_tests::
+// riir_repository_interop) does the same, and the driver compares them.
+
+func riirInteropManager(t *testing.T, dir string) *pluginPackageManager {
+	t.Helper()
+	db, err := initDB(filepath.Join(dir, "client", "veer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	manager, err := newPluginPackageManager(pluginsEnabledTestConfig(&Config{PluginsDir: filepath.Join(dir, "client", "plugins")}), db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.suppressProbation = true
+	return manager
+}
+
+func riirInteropURL(t *testing.T, manager *pluginPackageManager, from, to string) {
+	t.Helper()
+	path := filepath.Join(manager.pluginRepositoryDir("interop"), "repository.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.ReplaceAll(string(data), from, to)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRIIRPluginRepositoryInterop(t *testing.T) {
+	step, dir, resultPath := os.Getenv("RIIR_REPOSITORY_INTEROP_STEP"), os.Getenv("RIIR_REPOSITORY_INTEROP_DIR"), os.Getenv("RIIR_REPOSITORY_INTEROP_RESULT")
+	if step == "" || dir == "" {
+		t.Skip("RIIR_REPOSITORY_INTEROP_STEP and _DIR")
+	}
+	dir = filepath.Clean(dir) // the driver joins with /
+	workspace := filepath.Join(dir, "workspace")
+	if step == "publish" {
+		stable := riirSmallPlugin(t, dir, "published_stable", "Published Stable", "1.4.0", "stable")
+		preview := riirSmallPlugin(t, dir, "published_preview", "Published Preview", "0.3.0-beta.1", "preview")
+		for _, args := range [][]string{
+			{"repository", "init", "--directory", workspace},
+			{"repository", "add", "--directory", workspace, "--archive", stable, "--channel", "stable"},
+			{"repository", "add", "--directory", workspace, "--archive", preview, "--channel", "preview"},
+			{"repository", "publish", "--directory", workspace},
+			{"repository", "rotate-key", "--directory", workspace, "--role", "root"},
+			{"repository", "rotate-key", "--directory", workspace, "--role", "targets"},
+		} {
+			if _, err := riirCLI(args...); err != nil {
+				t.Fatalf("%v: %v", args, err)
+			}
+		}
+		return
+	}
+	server := httptest.NewTLSServer(http.FileServer(http.Dir(filepath.Join(workspace, "public"))))
+	defer server.Close()
+	manager := riirInteropManager(t, dir)
+	manager.repositoryHTTPClient = server.Client()
+	dump := map[string]string{}
+	record := func(name string, result any, err error) {
+		if err != nil {
+			dump[name] = "error: " + riirErrText(err, dir, server.URL)
+			return
+		}
+		data, _ := json.MarshalIndent(result, "", "  ")
+		dump[name] = riirMaskAll(string(data), dir, server.URL)
+	}
+	if step == "consume" {
+		root, err := os.ReadFile(filepath.Join(workspace, "public", "metadata", "1.root.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		repository, err := manager.AddRepository(PluginRepositoryRequest{ID: "interop", Name: "Interop", MetadataURL: server.URL + "/metadata/", TargetsURL: server.URL + "/targets/", Root: root})
+		record("add", repository, err)
+		catalog, err := manager.RefreshRepository("interop")
+		record("refresh", catalog, err)
+		stage, err := manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "interop", PluginID: "published_stable"})
+		record("stage", stage, err)
+		applied, err := manager.ApplyStage(PluginPackageApplyRequest{StageID: stage.ID, ApprovedPrivilegeDigest: stage.PrivilegeDigest})
+		record("apply", applied.PluginID+" "+applied.Version+" "+applied.Operation, err)
+	} else {
+		riirInteropURL(t, manager, "$URL", server.URL)
+		catalog, err := manager.RefreshRepository("interop")
+		record("refresh_again", catalog, err)
+		provenance, err := manager.ListPluginPackageProvenance()
+		record("provenance", provenance, err)
+		updates, err := manager.ListRepositoryUpdates()
+		record("updates", updates, err)
+		_, err = manager.StageFromRepository(PluginRepositoryStageRequest{RepositoryID: "interop", PluginID: "published_stable"})
+		record("stage_again", nil, err)
+	}
+	repoRoot := filepath.Join(manager.stateRoot, "repositories")
+	_ = filepath.WalkDir(repoRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(repoRoot, path)
+		rel = filepath.ToSlash(rel)
+		data, _ := os.ReadFile(path)
+		if strings.HasSuffix(rel, ".json") && !strings.Contains(rel, "/metadata/") {
+			dump["state "+rel] = riirMaskAll(string(data), dir, server.URL)
+		} else {
+			sum := sha256.Sum256(data)
+			dump["state "+rel] = "sha256:" + hex.EncodeToString(sum[:])
+		}
+		return nil
+	})
+	logs, err := store.GetPluginAuditLogs(manager.db, "", 500, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(logs) - 1; i >= 0; i-- {
+		entry := logs[i]
+		dump[fmt.Sprintf("audit %03d", len(logs)-1-i)] = riirMaskAll(entry.PluginID+" "+entry.Operation+" "+entry.Actor+" "+entry.Outcome+" "+entry.DetailsJSON, dir, server.URL)
+	}
+	riirInteropURL(t, manager, server.URL, "$URL")
+	riirWriteJSON(t, resultPath, dump)
+}

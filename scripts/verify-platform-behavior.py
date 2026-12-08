@@ -7,6 +7,7 @@ import os
 import pty
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,8 +20,13 @@ BOOTSTRAP_FUNCTIONS = (
     "detect_package_manager", "run_with_retry", "rpm_dependency_package", "install_system_deps", "require_runtime_tools",
     "require_build_tools", "file_sha256", "github_repo_slug_from_url", "resolve_install_mode", "resolve_release_tag",
     "resolve_release_base_urls", "release_asset_checksum", "download_release", "count_installed_plugins",
-    "rust_targets_for_arch", "zig_available", "missing_rust_tools", "describe_rust_tools", "bootstrap_workdir_space",
+    "rust_targets_for_arch", "zig_available", "missing_rust_tools", "describe_rust_tools", "format_mb_as_gb",
+    "bootstrap_workdir_space", "check_source_build_space", "default_bootstrap_workdir",
     "ask_rust_install", "check_source_build_plugins", "pinned_zig_sha256", "resolve_zig_download_urls", "install_zig",
+    # The source build's Rust installer, which verify-distro-build.sh runs.
+    "normalize_go_region", "detect_timezone_name", "timezone_indicates_cn", "fetch_country_code",
+    "detect_go_download_region", "rustup_host_triple", "install_rustup_toolchain", "install_rust_toolchain",
+    "prepare_rust_build_env",
 )
 DEPLOY_FUNCTIONS = (
     "write_service_definition", "prepare_selinux_labels", "collect_kernel_helper_modules", "safe_remove_install_path",
@@ -259,8 +265,12 @@ install_bundled_plugins
             "an older plugin that runs is updated too": dict(
                 plugins=[("wan_core", "ok", ""), ("vpn_core", "ok", "")],
                 rc=0, upgrade="wan_core", replaced=True, says="[更新] wan_core 1.7.0 -> 1.8.0"),
-            "the same version is refreshed from the bundle": dict(
-                plugins=[("wan_core", "ok", "")], installed="1.8.0", rc=0, upgrade="wan_core", replaced=True),
+            "the same version with other files is refreshed from the bundle": dict(
+                plugins=[("wan_core", "ok", "")], installed="1.8.0", rc=0, upgrade="wan_core", replaced=True,
+                says="[重装] wan_core 1.8.0"),
+            "the same version with the bundle's files is left alone": dict(
+                plugins=[("wan_core", "ok", "")], installed="1.8.0", identical=True, rc=0, upgrade="",
+                keep="wan_core", says="[相同] wan_core 1.8.0"),
             "a newer installed plugin is kept": dict(
                 plugins=[("wan_core", "ok", "")], installed="1.10.0", rc=0, upgrade="", keep="wan_core",
                 says="[保留] wan_core 1.10.0"),
@@ -299,6 +309,11 @@ install_bundled_plugins
                     (bundle_root / "plugins" / plugin / "plugin.json").write_text(
                         json.dumps({"id": plugin, "version": version}), encoding="utf-8")
                     (bundle_root / "plugins" / plugin / "lib" / f"lib{plugin}.so").write_text("new", encoding="utf-8")
+                if case.get("identical"):
+                    # Installed from this bundle before: the same files.
+                    shutil.rmtree(plugins / "wan_core")
+                    shutil.copytree(bundle_root / "plugins" / "wan_core", plugins / "wan_core")
+                    installed_mtime = (plugins / "wan_core" / "lib" / "libwan_core.so").stat().st_mtime_ns
                 bundle = root / "veer-plugins.tar.gz"
                 if case.get("bundle", True):
                     subprocess.run(["tar", "-C", bundle_root.as_posix(), "-czf", bundle.as_posix(), "plugins"], check=True)
@@ -330,9 +345,16 @@ install_bundled_plugins
                     self.assertIn(case["says"], result.stdout + result.stderr)
                 if "upgrade" in case:
                     self.assertIn(f"upgrade={case['upgrade']} keep={case.get('keep', '')}\n", result.stdout)
-                replaced = case.get("replaced", False)
-                self.assertEqual((plugins / "wan_core" / "lib" / "libwan_core.so").exists(), replaced)
-                self.assertEqual((plugins / "wan_core" / "control.js").exists(), not replaced)
+                # Python 3.12+ warns when tar extraction names no filter.
+                self.assertNotIn("DeprecationWarning", result.stderr)
+                if case.get("identical"):
+                    self.assertIn("没有需要安装或更新的插件", result.stdout)
+                    self.assertEqual((plugins / "wan_core" / "lib" / "libwan_core.so").stat().st_mtime_ns,
+                                     installed_mtime, "an identical plugin is not copied again")
+                else:
+                    replaced = case.get("replaced", False)
+                    self.assertEqual((plugins / "wan_core" / "lib" / "libwan_core.so").exists(), replaced)
+                    self.assertEqual((plugins / "wan_core" / "control.js").exists(), not replaced)
                 self.assertTrue((plugins / "vpn_core" / "control.js").exists(), "plugins outside the bundle stay")
                 # Plugins that were not installed stay out.
                 self.assertFalse((plugins / "lan_core").exists())
@@ -346,9 +368,9 @@ install_bundled_plugins
                     self.assertFalse((root / "args").exists())
 
     def test_source_build_rust_decision(self):
-        # A source build without the Rust tools makes a veer that runs no
-        # plugin: bootstrap installs them on request, and stops without them
-        # when this host runs plugins or the plugin bundle is wanted.
+        # veer and its plugins are Rust: a source build without the Rust
+        # tools installs them (asked on a terminal, directly without one) or
+        # stops before building; installed plugins also ask for the bundle.
         source = library("bootstrap") + """
 missing_rust_tools() { printf '%s' "$TEST_MISSING"; }
 ask_rust_install() { echo asked; return "$TEST_ANSWER"; }
@@ -361,12 +383,13 @@ printf 'install=%s bundle=%s\\n' "$FORWARD_RUST_INSTALL" "$FORWARD_BUILD_PLUGIN_
         cases = {
             "asked and accepted": (True, [script, native], "0", "rust zig", "ask", 0, 0, "install=1 bundle=1"),
             "declined with plugins": (True, [native], "0", "rust", "ask", 1, 1, "本机已安装并启用 1 个插件"),
-            "no terminal with plugins": (True, [native], "0", "zig", "ask", 2, 1, "VEER_INSTALL_RUST=1"),
+            "no terminal with plugins": (True, [native], "0", "zig", "ask", 2, 0, "install=1 bundle=1"),
             "VEER_INSTALL_RUST=1 does not ask": (True, [native], "0", "rust", "1", 9, 0, "install=1 bundle=1"),
             "VEER_INSTALL_RUST=0 with plugins": (True, [native], "0", "rust", "0", 0, 1, "Rust 1.88.0+"),
-            "bundle wanted": (None, [], "1", "cargo-zigbuild", "ask", 1, 1, "VEER_INSTALL_PLUGINS=1"),
-            "no plugins, no terminal": (False, [script], "0", "rust", "ask", 2, 0, "install=0 bundle=0"),
-            "no plugins, declined": (None, [], "0", "rust", "ask", 1, 0, "不能运行插件"),
+            "VEER_INSTALL_RUST=0 without plugins": (None, [], "0", "rust", "0", 0, 1, "veer 与插件都由 Rust 编写"),
+            "bundle wanted, declined": (None, [], "1", "cargo-zigbuild", "ask", 1, 1, "VEER_INSTALL_RUST=1"),
+            "no plugins, no terminal": (False, [script], "0", "rust", "ask", 2, 0, "install=1 bundle=0"),
+            "no plugins, declined": (None, [], "0", "rust", "ask", 1, 1, "VEER_INSTALL_MODE=release"),
             "tools present": (True, [script], "0", "", "ask", 9, 0, "install=0 bundle=1"),
         }
         for name, (enabled, manifests, bundle, missing, mode, answer, expected, output) in cases.items():
@@ -426,7 +449,8 @@ ask_rust_install "本机已安装并启用 1 个插件" "$TEST_REQUIRED" || stat
 echo "status=$status"
 """
         environment = dict(os.environ, FORWARD_RUST_MIN_VERSION="1.88.0", FORWARD_RUST_ROOT="/tmp/veer-test/rust",
-                           FORWARD_WORKDIR=tempfile.gettempdir())
+                           FORWARD_WORKDIR=tempfile.gettempdir(), FORWARD_SOURCE_BUILD_MB="3500",
+                           FORWARD_RUST_TOOLCHAIN_MB="2000")
         for required, answer, expected in (("1", "", 0), ("1", "n", 1), ("0", "", 1), ("0", "Y", 0)):
             with self.subTest(required=required, answer=answer):
                 pid, fd = pty.fork()
@@ -448,11 +472,67 @@ echo "status=$status"
                 os.waitpid(pid, 0)
                 text = output.decode("utf-8", "replace")
                 self.assertIn("缺少: Rust 1.88.0+ (cargo 与 rustc)、zig", text)
+                self.assertIn("工具链与编译约占 5.4 GB 磁盘", text)
                 self.assertIn("[Y/n]" if required == "1" else "[y/N]", text)
                 self.assertIn(f"status={expected}", text)
         result = subprocess.run([BASH, "-c", source], env=dict(environment, TEST_REQUIRED="1"), text=True,
                                 encoding="utf-8", capture_output=True, timeout=30, start_new_session=True)
         self.assertIn("status=2", result.stdout, result.stderr)
+
+    def test_default_bootstrap_workdir(self):
+        # A source build needs a few GB: the default work directory is the
+        # first of /tmp and /var/tmp that has the room and is not a tmpfs
+        # (Debian 13's /tmp is a tmpfs of half the memory), else one that
+        # has the room, else the larger; a release install keeps /tmp.
+        source = library("bootstrap") + """
+df() { printf 'Filesystem 1M-blocks Used Available Capacity Mounted\n'; case "$2" in
+    /tmp) printf 'x 1 1 %s 1%% /tmp\n' "$TEST_TMP_FREE" ;;
+    /var/tmp) printf 'x 1 1 %s 1%% /var\n' "$TEST_VAR_FREE" ;;
+esac; }
+stat() { case "${@: -1}" in /tmp) printf '%s' "$TEST_TMP_TYPE" ;; *) printf 'ext2/ext3' ;; esac; }
+default_bootstrap_workdir
+"""
+        # name: (mode, /tmp free MB, /tmp type, /var/tmp free MB, expected)
+        cases = {
+            "disk /tmp with room": ("auto", "9000", "ext2/ext3", "9000", "/tmp/veer-bootstrap"),
+            "tmpfs /tmp, roomy /var/tmp": ("source", "9000", "tmpfs", "9000", "/var/tmp/veer-bootstrap"),
+            "small tmpfs /tmp": ("auto", "3900", "tmpfs", "36000", "/var/tmp/veer-bootstrap"),
+            "tmpfs /tmp only roomy": ("auto", "9000", "tmpfs", "1000", "/tmp/veer-bootstrap"),
+            "neither roomy, /var/tmp larger": ("auto", "3000", "tmpfs", "4000", "/var/tmp/veer-bootstrap"),
+            "neither roomy, /tmp larger": ("auto", "4000", "ext2/ext3", "3000", "/tmp/veer-bootstrap"),
+            "release keeps /tmp": ("release", "100", "tmpfs", "36000", "/tmp/veer-bootstrap"),
+        }
+        for name, (mode, tmp_free, tmp_type, var_free, expected) in cases.items():
+            with self.subTest(case=name):
+                result = run_shell(source, FORWARD_INSTALL_MODE=mode, FORWARD_SOURCE_BUILD_MB="3500",
+                                   FORWARD_RUST_TOOLCHAIN_MB="2000", TEST_TMP_FREE=tmp_free, TEST_TMP_TYPE=tmp_type,
+                                   TEST_VAR_FREE=var_free)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_source_build_space(self):
+        # The source build stops before installing anything when the work
+        # directory cannot hold it; the toolchain counts only when installed.
+        source = library("bootstrap") + """
+df() { printf 'Filesystem 1M-blocks Used Available Capacity Mounted\nx 1 1 %s 1%% /x\n' "$TEST_FREE"; }
+check_source_build_space
+echo checked
+"""
+        # name: (Rust installed by bootstrap, free MB, rc, output)
+        cases = {
+            "room with toolchain": ("1", "6000", 0, "源码构建约需 5.4 GB"),
+            "short with toolchain": ("1", "5000", 1, "源码构建约需 5.4 GB 磁盘空间"),
+            "host Rust needs less": ("0", "4000", 0, "源码构建约需 3.4 GB"),
+            "short without toolchain": ("0", "3000", 1, "VEER_WORKDIR"),
+            "unknown free space": ("1", "-", 0, "无法检测工作目录可用空间"),
+        }
+        for name, (install, free, expected, output) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="veer-space-") as temp:
+                result = run_shell(source, FORWARD_RUST_INSTALL=install, FORWARD_WORKDIR=temp, TEST_FREE=free,
+                                   FORWARD_SOURCE_BUILD_MB="3500", FORWARD_RUST_TOOLCHAIN_MB="2000")
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertIn(output, result.stdout + result.stderr)
+                self.assertEqual("checked" in result.stdout, expected == 0, result.stdout)
 
     def test_zig_install(self):
         source = library("bootstrap") + """

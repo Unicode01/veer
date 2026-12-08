@@ -1,0 +1,543 @@
+{
+  "enrich": {
+    "items": [
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "fwpr100p0",
+        "MACAddress": "bc:24:11:31:53:db",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "tap100i1",
+        "MACAddress": "BC:24:11:31:53:DC ",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "tap100i2",
+        "MACAddress": "bc:24:11:31:53:ff",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "veth101i0",
+        "MACAddress": "",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "eth0",
+        "MACAddress": "bc:24:11:31:53:db",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 8,
+        "ChildInterface": "tap104i0",
+        "MACAddress": "02:00:00:00:00:01",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      }
+    ],
+    "nics": [
+      {
+        "VMID": "100",
+        "GuestName": "web-100",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr1",
+        "MACAddress": "bc:24:11:31:53:db"
+      },
+      {
+        "VMID": "100",
+        "GuestName": "web-100",
+        "Slot": "1",
+        "ConfigKey": "net1",
+        "Bridge": "vmbr2",
+        "MACAddress": "bc:24:11:31:53:dc"
+      },
+      {
+        "VMID": "100",
+        "GuestName": "web-100",
+        "Slot": "2",
+        "ConfigKey": "net2",
+        "Bridge": "",
+        "MACAddress": "bc:24:11:31:53:dd"
+      },
+      {
+        "VMID": "101",
+        "GuestName": "ct-101",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr1",
+        "MACAddress": "bc:24:11:31:53:db"
+      },
+      {
+        "VMID": "102",
+        "GuestName": "a",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr9",
+        "MACAddress": "bc:24:11:31:53:ee"
+      },
+      {
+        "VMID": "102",
+        "GuestName": "a",
+        "Slot": "10",
+        "ConfigKey": "net10",
+        "Bridge": "VMBR3",
+        "MACAddress": "bc:24:11:00:00:01"
+      },
+      {
+        "VMID": "102",
+        "GuestName": "a",
+        "Slot": "3",
+        "ConfigKey": "net3",
+        "Bridge": "",
+        "MACAddress": "bc:24:11:00:00:02"
+      },
+      {
+        "VMID": "102",
+        "GuestName": "a",
+        "Slot": "4",
+        "ConfigKey": "net4",
+        "Bridge": "vmbr4",
+        "MACAddress": ""
+      },
+      {
+        "VMID": "102",
+        "GuestName": "a",
+        "Slot": "x",
+        "ConfigKey": "netx",
+        "Bridge": "y",
+        "MACAddress": "02:00:00:00:00:02"
+      },
+      {
+        "VMID": "103",
+        "GuestName": "crlf",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr1",
+        "MACAddress": "bc:24:11:31:53:db"
+      },
+      {
+        "VMID": "103",
+        "GuestName": "crlf",
+        "Slot": "1",
+        "ConfigKey": "net1",
+        "Bridge": "vmbr1",
+        "MACAddress": ""
+      },
+      {
+        "VMID": "104",
+        "GuestName": "h1",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr0",
+        "MACAddress": "bc:24:11:31:53:00"
+      },
+      {
+        "VMID": "104",
+        "GuestName": "h1",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "vmbr1",
+        "MACAddress": "02:00:00:00:00:09"
+      },
+      {
+        "VMID": "100",
+        "GuestName": "g",
+        "Slot": "2",
+        "ConfigKey": "net2",
+        "Bridge": "",
+        "MACAddress": ""
+      },
+      {
+        "VMID": "104",
+        "GuestName": "h",
+        "Slot": "0",
+        "ConfigKey": "net0",
+        "Bridge": "",
+        "MACAddress": "02:00:00:00:00:02"
+      }
+    ],
+    "out": [
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "fwpr100p0",
+        "MACAddress": "bc:24:11:31:53:db",
+        "ObservedIPv4s": null,
+        "PVEVMID": "100",
+        "PVEGuestName": "web-100",
+        "PVEGuestNIC": "net0"
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "tap100i1",
+        "MACAddress": "BC:24:11:31:53:DC ",
+        "ObservedIPv4s": null,
+        "PVEVMID": "100",
+        "PVEGuestName": "web-100",
+        "PVEGuestNIC": "net1"
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "tap100i2",
+        "MACAddress": "bc:24:11:31:53:ff",
+        "ObservedIPv4s": null,
+        "PVEVMID": "100",
+        "PVEGuestName": "g",
+        "PVEGuestNIC": "net2"
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "veth101i0",
+        "MACAddress": "",
+        "ObservedIPv4s": null,
+        "PVEVMID": "101",
+        "PVEGuestName": "ct-101",
+        "PVEGuestNIC": "net0"
+      },
+      {
+        "ManagedNetworkID": 7,
+        "ChildInterface": "eth0",
+        "MACAddress": "bc:24:11:31:53:db",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      },
+      {
+        "ManagedNetworkID": 8,
+        "ChildInterface": "tap104i0",
+        "MACAddress": "02:00:00:00:00:01",
+        "ObservedIPv4s": null,
+        "PVEVMID": "",
+        "PVEGuestName": "",
+        "PVEGuestNIC": ""
+      }
+    ]
+  },
+  "nics": [
+    {
+      "VMID": " ",
+      "Content": "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr1\n",
+      "NICs": null,
+      "Bindings": null
+    },
+    {
+      "VMID": "100",
+      "Content": "\nname: web-100\nnet0: virtio=BC:24:11:31:53:DB,bridge=vmbr1,firewall=1\nnet1: virtio=BC:24:11:31:53:DC,bridge=vmbr2,tag=20\nnet2: virtio=BC:24:11:31:53:DD,bridge=none\n",
+      "NICs": [
+        {
+          "VMID": "100",
+          "GuestName": "web-100",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr1",
+          "MACAddress": "bc:24:11:31:53:db"
+        },
+        {
+          "VMID": "100",
+          "GuestName": "web-100",
+          "Slot": "1",
+          "ConfigKey": "net1",
+          "Bridge": "vmbr2",
+          "MACAddress": "bc:24:11:31:53:dc"
+        },
+        {
+          "VMID": "100",
+          "GuestName": "web-100",
+          "Slot": "2",
+          "ConfigKey": "net2",
+          "Bridge": "",
+          "MACAddress": "bc:24:11:31:53:dd"
+        }
+      ],
+      "Bindings": [
+        {
+          "VMID": "100",
+          "Slot": "0",
+          "Bridge": "vmbr1"
+        },
+        {
+          "VMID": "100",
+          "Slot": "1",
+          "Bridge": "vmbr2"
+        }
+      ]
+    },
+    {
+      "VMID": "101",
+      "Content": "\nhostname: ct-101\nnet0: name=eth0,bridge=vmbr1,hwaddr=BC:24:11:31:53:DB,type=veth\n",
+      "NICs": [
+        {
+          "VMID": "101",
+          "GuestName": "ct-101",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr1",
+          "MACAddress": "bc:24:11:31:53:db"
+        }
+      ],
+      "Bindings": [
+        {
+          "VMID": "101",
+          "Slot": "0",
+          "Bridge": "vmbr1"
+        }
+      ]
+    },
+    {
+      "VMID": "102",
+      "Content": "# comment\nname: a # trailing\nhostname: b\nNET10: e1000=bc-24-11-00-00-01,Bridge=VMBR3\nnet: virtio=02:00:00:00:00:01,bridge=x\nnetx: virtio=02:00:00:00:00:02,bridge=y\nscsi0: local:vm-102\nnet3: bridge= ,virtio=bc24.1100.0002\nnet4:bridge=vmbr4\n[snap1]\nname: old\nnet0: virtio=BC:24:11:31:53:EE,bridge=vmbr9\n",
+      "NICs": [
+        {
+          "VMID": "102",
+          "GuestName": "a",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr9",
+          "MACAddress": "bc:24:11:31:53:ee"
+        },
+        {
+          "VMID": "102",
+          "GuestName": "a",
+          "Slot": "10",
+          "ConfigKey": "net10",
+          "Bridge": "VMBR3",
+          "MACAddress": "bc:24:11:00:00:01"
+        },
+        {
+          "VMID": "102",
+          "GuestName": "a",
+          "Slot": "3",
+          "ConfigKey": "net3",
+          "Bridge": "",
+          "MACAddress": "bc:24:11:00:00:02"
+        },
+        {
+          "VMID": "102",
+          "GuestName": "a",
+          "Slot": "4",
+          "ConfigKey": "net4",
+          "Bridge": "vmbr4",
+          "MACAddress": ""
+        },
+        {
+          "VMID": "102",
+          "GuestName": "a",
+          "Slot": "x",
+          "ConfigKey": "netx",
+          "Bridge": "y",
+          "MACAddress": "02:00:00:00:00:02"
+        }
+      ],
+      "Bindings": [
+        {
+          "VMID": "102",
+          "Slot": "0",
+          "Bridge": "vmbr9"
+        },
+        {
+          "VMID": "102",
+          "Slot": "10",
+          "Bridge": "VMBR3"
+        },
+        {
+          "VMID": "102",
+          "Slot": "4",
+          "Bridge": "vmbr4"
+        },
+        {
+          "VMID": "102",
+          "Slot": "x",
+          "Bridge": "y"
+        }
+      ]
+    },
+    {
+      "VMID": "103",
+      "Content": "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr1\r\nname: crlf\r\nnet1 : virtio=zz:24:11:31:53:DB,bridge=vmbr1\r\n",
+      "NICs": [
+        {
+          "VMID": "103",
+          "GuestName": "crlf",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr1",
+          "MACAddress": "bc:24:11:31:53:db"
+        },
+        {
+          "VMID": "103",
+          "GuestName": "crlf",
+          "Slot": "1",
+          "ConfigKey": "net1",
+          "Bridge": "vmbr1",
+          "MACAddress": ""
+        }
+      ],
+      "Bindings": [
+        {
+          "VMID": "103",
+          "Slot": "0",
+          "Bridge": "vmbr1"
+        },
+        {
+          "VMID": "103",
+          "Slot": "1",
+          "Bridge": "vmbr1"
+        }
+      ]
+    },
+    {
+      "VMID": "104",
+      "Content": "hostname: h1\nhostname: h2\nnet0: link_down=1,bridge=vmbr1,macaddr=02:00:00:00:00:09,virtio=BC:24:11:31:53:DB\nnet0: virtio=BC:24:11:31:53:00,bridge=vmbr0\n",
+      "NICs": [
+        {
+          "VMID": "104",
+          "GuestName": "h1",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr0",
+          "MACAddress": "bc:24:11:31:53:00"
+        },
+        {
+          "VMID": "104",
+          "GuestName": "h1",
+          "Slot": "0",
+          "ConfigKey": "net0",
+          "Bridge": "vmbr1",
+          "MACAddress": "02:00:00:00:00:09"
+        }
+      ],
+      "Bindings": [
+        {
+          "VMID": "104",
+          "Slot": "0",
+          "Bridge": "vmbr0"
+        },
+        {
+          "VMID": "104",
+          "Slot": "0",
+          "Bridge": "vmbr1"
+        }
+      ]
+    }
+  ],
+  "ports": [
+    {
+      "Name": "tap100i0",
+      "VMID": "100",
+      "Slot": "0",
+      "OK": true
+    },
+    {
+      "Name": "tap100i",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "tapi0",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "tap100p0",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "veth101i2",
+      "VMID": "101",
+      "Slot": "2",
+      "OK": true
+    },
+    {
+      "Name": "fwpr100p0",
+      "VMID": "100",
+      "Slot": "0",
+      "OK": true
+    },
+    {
+      "Name": "fwpr100i0",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "fwln100i0",
+      "VMID": "100",
+      "Slot": "0",
+      "OK": true
+    },
+    {
+      "Name": "fwln100p0",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": " tap7i12 ",
+      "VMID": "7",
+      "Slot": "12",
+      "OK": true
+    },
+    {
+      "Name": "tap1i2x",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "eth0",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "tap",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "veth1i",
+      "VMID": "",
+      "Slot": "",
+      "OK": false
+    },
+    {
+      "Name": "tap12345678901234567890i1",
+      "VMID": "12345678901234567890",
+      "Slot": "1",
+      "OK": true
+    }
+  ]
+}

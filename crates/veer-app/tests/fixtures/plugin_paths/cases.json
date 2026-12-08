@@ -1,0 +1,315 @@
+[
+ {
+  "op": "normalize",
+  "input": ""
+ },
+ {
+  "op": "normalize",
+  "input": " "
+ },
+ {
+  "op": "normalize",
+  "input": "."
+ },
+ {
+  "op": "normalize",
+  "input": "./"
+ },
+ {
+  "op": "normalize",
+  "input": "a"
+ },
+ {
+  "op": "normalize",
+  "input": "a/"
+ },
+ {
+  "op": "normalize",
+  "input": "/a"
+ },
+ {
+  "op": "normalize",
+  "input": "\\a"
+ },
+ {
+  "op": "normalize",
+  "input": "a\\b"
+ },
+ {
+  "op": "normalize",
+  "input": "a//b"
+ },
+ {
+  "op": "normalize",
+  "input": "a/./b"
+ },
+ {
+  "op": "normalize",
+  "input": "a/../b"
+ },
+ {
+  "op": "normalize",
+  "input": "a/.."
+ },
+ {
+  "op": "normalize",
+  "input": ".."
+ },
+ {
+  "op": "normalize",
+  "input": "../a"
+ },
+ {
+  "op": "normalize",
+  "input": "a/../../b"
+ },
+ {
+  "op": "normalize",
+  "input": "..."
+ },
+ {
+  "op": "normalize",
+  "input": "...."
+ },
+ {
+  "op": "normalize",
+  "input": "..a"
+ },
+ {
+  "op": "normalize",
+  "input": "a/..b"
+ },
+ {
+  "op": "normalize",
+  "input": " a "
+ },
+ {
+  "op": "normalize",
+  "input": "\ta\n"
+ },
+ {
+  "op": "normalize",
+  "input": "./../a"
+ },
+ {
+  "op": "normalize",
+  "input": "a/b/c/../../.."
+ },
+ {
+  "op": "normalize",
+  "input": "a/b/c/../../../.."
+ },
+ {
+  "op": "normalize",
+  "input": "C:/x"
+ },
+ {
+  "op": "normalize",
+  "input": "C:x"
+ },
+ {
+  "op": "normalize",
+  "input": "c:\\x"
+ },
+ {
+  "op": "normalize",
+  "input": "//server/share"
+ },
+ {
+  "op": "normalize",
+  "input": "~/x"
+ },
+ {
+  "op": "normalize",
+  "input": "a\\..\\..\\b"
+ },
+ {
+  "op": "normalize",
+  "input": "été/x"
+ },
+ {
+  "op": "normalize",
+  "input": "a/./../."
+ },
+ {
+  "op": "normalize",
+  "input": "./a/./"
+ },
+ {
+  "op": "normalize",
+  "input": "a b/c"
+ },
+ {
+  "op": "normalize",
+  "input": "a/b/"
+ },
+ {
+  "op": "normalize",
+  "input": "lib/../lib/a.so"
+ },
+ {
+  "op": "normalize",
+  "input": "x/./y/../z/"
+ },
+ {
+  "op": "normalize",
+  "input": "　a"
+ },
+ {
+  "op": "normalize",
+  "input": "a/ "
+ },
+ {
+  "op": "normalize",
+  "input": ".\\.\\x"
+ },
+ {
+  "op": "normalize",
+  "input": "a/b/../../c/d/.."
+ },
+ {
+  "op": "normalize",
+  "input": "../"
+ },
+ {
+  "op": "normalize",
+  "input": "./.."
+ },
+ {
+  "op": "normalize",
+  "input": "control.js"
+ },
+ {
+  "op": "normalize",
+  "input": "ui/index.html"
+ },
+ {
+  "op": "normalize",
+  "input": "a b"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/p"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/p/a"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/p/../p/a"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/pa"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p/",
+  "target": "/srv/p/x"
+ },
+ {
+  "op": "within",
+  "root": "/",
+  "target": "/x"
+ },
+ {
+  "op": "within",
+  "root": "/",
+  "target": "/"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/p/..x"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "/srv/p/x/../../q"
+ },
+ {
+  "op": "within",
+  "root": "/srv//p",
+  "target": "/srv/p/x"
+ },
+ {
+  "op": "within",
+  "root": "/srv/./p",
+  "target": "/srv/p"
+ },
+ {
+  "op": "within",
+  "root": "/a/b",
+  "target": "/a/b/c/.."
+ },
+ {
+  "op": "within",
+  "root": "/a/b",
+  "target": "/a/b/c/../.."
+ },
+ {
+  "op": "within",
+  "root": "/a/b/..",
+  "target": "/a/x"
+ },
+ {
+  "op": "within",
+  "root": "/a",
+  "target": "/A"
+ },
+ {
+  "op": "within",
+  "root": "a",
+  "target": "a/b"
+ },
+ {
+  "op": "within",
+  "root": "a",
+  "target": "b"
+ },
+ {
+  "op": "within",
+  "root": "a/b",
+  "target": "a"
+ },
+ {
+  "op": "within",
+  "root": "",
+  "target": ""
+ },
+ {
+  "op": "within",
+  "root": "",
+  "target": "x"
+ },
+ {
+  "op": "within",
+  "root": ".",
+  "target": "./x"
+ },
+ {
+  "op": "within",
+  "root": "a",
+  "target": "a/../a/b"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p",
+  "target": "relative"
+ },
+ {
+  "op": "within",
+  "root": "/srv/p/x/..",
+  "target": "/srv/p"
+ }
+]

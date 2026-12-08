@@ -1,0 +1,28 @@
+[package]
+name = "veer"
+version = "0.0.1"
+description = "The veer binary (Rust rewrite)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# The build information of `veer version` (Go's debug.ReadBuildInfo).
+build = "build.rs"
+
+[[bin]]
+name = "veer"
+path = "src/main.rs"
+
+[dependencies]
+veer-app = { path = "../veer-app" }
+# The allocator settings (veer_sys::alloc).
+veer-sys = { path = "../veer-sys" }
+
+[features]
+veer_kfuncs = ["veer-app/veer_kfuncs"]
+# Diagnostic builds only (veer_sys::alloc): count live heap bytes.
+heap-stats = ["veer-sys/heap-stats"]
+
+[dev-dependencies]
+# tests/release_checks.rs reads the bundled plugin manifests (release.sh's
+# catalog check); already a workspace dependency.
+serde_json = { workspace = true }

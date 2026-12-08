@@ -1,0 +1,131 @@
+//go:build linux
+
+// Hot restart between the Go and the Rust daemon, through the real pins and
+// meta.json. Copy to internal/app/zz_riir_hotrestart_interop_test.go in a
+// scratch checkout of riir-go-baseline (with the built internal/app/ebpf/*.o
+// copied in), cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run as root in one network and mount namespace with a private bpffs,
+// FORWARD_BPF_STATE_DIR and FORWARD_RUNTIME_STATE_DIR exported for both
+// binaries, in this order:
+//   RIIR_HR_INTEROP=go-pin     ./app.test   -test.run '^TestRIIRHotRestartInterop$'
+//   RIIR_HR_INTEROP=rust-adopt ./veer_app-* --ignored root_hot_restart_interop_with_go
+//   RIIR_HR_INTEROP=rust-pin   ./veer_app-* --ignored root_hot_restart_interop_with_go
+//   RIIR_HR_INTEROP=go-adopt   ./app.test   -test.run '^TestRIIRHotRestartInterop$'
+// go-pin leaves a Go predecessor's TC handoff (flows, NAT ports and stats at
+// the object's layout, one flow of rule 7, the rule as a candidate and a
+// pending purge); the Rust side adopts it and leaves its own handoff from a
+// real collection's hot-restart close (one flow of rule 9), which go-adopt
+// takes over down to a collection load.
+
+package app
+
+import (
+	"os"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
+
+func riirInteropFlowKey() tcFlowKeyV4 {
+	return tcFlowKeyV4{IfIndex: 1, SrcAddr: 0x0a000001, DstAddr: 0x0a000002, SrcPort: 40000, DstPort: 22, Proto: 6}
+}
+
+func TestRIIRHotRestartInterop(t *testing.T) {
+	phase := os.Getenv("RIIR_HR_INTEROP")
+	if phase == "" {
+		t.Skip("RIIR_HR_INTEROP is not set")
+	}
+	spec, err := loadEmbeddedKernelCollectionSpec(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Small maps, as TestLoadEmbeddedKernelCollectionsSmoke sizes them.
+	if _, err := applyKernelMapCapacitiesWithOccupancy(spec, 64, 128, 64, 1, kernelRuntimeMapCountSnapshot{}, true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := kernelTCHotRestartObjectHash(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch phase {
+	case "go-pin":
+		clearKernelHotRestartState(kernelEngineTC)
+		maps := make(map[string]*ebpf.Map)
+		for _, name := range []string{kernelFlowsMapName, kernelNatPortsMapName, kernelStatsMapName} {
+			ms := spec.Maps[name].Copy()
+			ms.MaxEntries = 64
+			ms.Pinning = ebpf.PinNone
+			m, err := ebpf.NewMap(ms)
+			if err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+			defer m.Close()
+			maps[name] = m
+		}
+		if err := maps[kernelFlowsMapName].Put(riirInteropFlowKey(), tcFlowValueV4{RuleID: 7, NATPort: 20001}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pinKernelHotRestartMaps(kernelEngineTC, maps); err != nil {
+			t.Fatal(err)
+		}
+		rule := Rule{ID: 7, InInterface: "lo", InPort: 2222, OutPort: 22, Protocol: "tcp", kernelLogKind: workerKindRange, kernelLogOwnerID: 4}
+		meta := kernelHotRestartMetadataWithRuleState(
+			kernelHotRestartTCMetadataForHotRestart(nil, hash, false),
+			[]Rule{rule},
+			map[kernelFlowPurgeTarget]struct{}{{RuleID: 6, RuleRevision: 11, IfIndex: 2}: {}},
+		)
+		if err := writeKernelHotRestartMetadata(kernelEngineTC, meta); err != nil {
+			t.Fatal(err)
+		}
+	case "go-adopt":
+		meta, err := readKernelHotRestartMetadata(kernelEngineTC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.OwnerPID == os.Getpid() || meta.CompatToken != kernelTCHotRestartCompatToken(false) {
+			t.Fatalf("metadata = %+v, want the Rust predecessor's", meta)
+		}
+		candidates := readKernelHotRestartCandidateRules(kernelEngineTC)
+		if len(candidates) != 1 || candidates[0].ID != 9 || kernelRuleLogKind(candidates[0]) != workerKindRule {
+			t.Fatalf("candidates = %+v, want rule 9", candidates)
+		}
+		pending := readKernelHotRestartFlowPurgeTargets(kernelEngineTC)
+		if _, ok := pending[kernelFlowPurgeTarget{RuleID: 8, RuleRevision: 12, IfIndex: 3}]; !ok || len(pending) != 1 {
+			t.Fatalf("pending purges = %v, want rule 8", pending)
+		}
+		desired := kernelMapCapacities{Rules: 64, Flows: 128, NATPorts: 64}
+		state, err := loadTCKernelHotRestartState(desired, kernelTCHotRestartValidationOptions(hash, false))
+		if err != nil || state == nil {
+			t.Fatalf("loadTCKernelHotRestartState() = %v, %v", state, err)
+		}
+		defer state.close()
+		if err := state.planLayoutCopies(spec, kernelTCHotRestartFlexibleCapacityMaps(), kernelTCMapLayoutRules); err != nil {
+			t.Fatalf("planLayoutCopies() = %v", err)
+		}
+		if len(state.layoutCopies) != 0 || state.tcFlowMigrationFlags&tcFlowMigrationFlagV4Old == 0 {
+			t.Fatalf("state = %+v, want the active banks adopted as old banks", state)
+		}
+		if len(state.predecessorAttachments) != 1 {
+			t.Fatalf("predecessor attachments = %+v, want the Rust daemon's filter", state.predecessorAttachments)
+		}
+		loadSpec, err := kernelCollectionSpecWithReplacementMapCapacities(spec, state.capacitySources(state.replacements))
+		if err != nil {
+			t.Fatal(err)
+		}
+		coll, err := ebpf.NewCollectionWithOptions(loadSpec, kernelCollectionOptions(state.replacements))
+		if err != nil {
+			t.Fatalf("load with the adopted maps: %v", err)
+		}
+		defer coll.Close()
+		var value tcFlowValueV4
+		if err := coll.Maps[kernelTCFlowsOldMapNameV4].Lookup(riirInteropFlowKey(), &value); err != nil || value.RuleID != 9 || value.NATPort != 20009 {
+			t.Fatalf("adopted flow = %+v, %v; want rule 9", value, err)
+		}
+		if err := cleanupStaleTCKernelHotRestartState(); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+}

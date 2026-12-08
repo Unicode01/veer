@@ -8,7 +8,7 @@
 #
 # glibc builds target glibc 2.17 and musl builds link musl dynamically (the
 # worker that loads the library is dynamically linked); both need
-# cargo-zigbuild (pip install ziglang cargo-zigbuild). Without it only the
+# cargo-zigbuild (pip install ziglang==0.15.2 cargo-zigbuild). Without it only the
 # host target builds, with cargo. VEER_NATIVE_PROFILE=debug skips
 # optimizations.
 set -euo pipefail

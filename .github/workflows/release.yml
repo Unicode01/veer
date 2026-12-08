@@ -20,26 +20,30 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Most of it is the two release builds of veer (LTO, one codegen unit):
+    # about 14 minutes each on 8 cores, one core for the last stretch.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
-          # Tags let `go build` stamp the release version into the binary.
+          # Tags let crates/veer/build.rs stamp the release version into the binary.
           fetch-depth: 0
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
       - name: Install eBPF build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev
-      - name: Install native plugin toolchain
-        # The plugin worker and the bundled plugins are Rust, built for
-        # glibc 2.17 and musl on amd64 and arm64 through cargo-zigbuild.
+        # qemu runs the arm64 binary's version check below (the package is
+        # qemu-user-static up to Ubuntu 24.04, qemu-user after).
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev
+          sudo apt-get install -y qemu-user-static || sudo apt-get install -y qemu-user
+      - name: Install Rust toolchain
+        # veer, the plugin worker and the bundled plugins are Rust: veer is a
+        # static musl binary per architecture, the worker and the plugins are
+        # built for glibc 2.17 and musl, on amd64 and arm64, through
+        # cargo-zigbuild. release.sh's release checks build for this host.
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
-          python3 -m pip install --user ziglang cargo-zigbuild
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build binaries with kernel helper support
         # The .ko must match each host's kernel; bootstrap builds it there.
@@ -59,9 +63,20 @@ jobs:
           "$binary" version
           "$binary" version --json | grep -q '"kernel_helper": true'
           (cd dist/release && sha256sum -c sha256sums.txt)
+          # The arm64 binary under user-mode emulation: it starts and reports
+          # the same version.
+          tar -C "$RUNNER_TEMP" -xzf dist/release/veer-linux-arm64.tar.gz
+          arm64="$RUNNER_TEMP/veer-linux-arm64/veer-linux-arm64"
+          file "$arm64" | grep -Eq 'ARM aarch64.*static(ally|-pie) linked'
+          qemu=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          if [ "$("$qemu" "$arm64" version | head -n 1)" != "$("$binary" version | head -n 1)" ]; then
+            echo "arm64 binary reports another version than amd64" >&2
+            exit 1
+          fi
           case "$GITHUB_REF" in
             refs/tags/v*)
-              # Go stamps only v0/v1 tags into this module (no /vN path suffix).
+              # build.rs stamps only v0/v1 tags, as Go did for this module
+              # (no /vN path suffix).
               if [ "$("$binary" version | head -n 1)" != "veer $GITHUB_REF_NAME" ]; then
                 echo "binary does not report $GITHUB_REF_NAME; use a v0.x or v1.x tag" >&2
                 exit 1

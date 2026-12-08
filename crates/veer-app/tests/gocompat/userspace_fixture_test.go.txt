@@ -1,0 +1,703 @@
+// Copy to internal/app/zz_riir_userspace_fixture_test.go in a scratch
+// checkout of riir-go-baseline and run (any OS: nothing here touches the
+// host):
+//   RIIR_USERSPACE_OUT=<dir> go test -run '^TestRIIRUserspaceFixtures$' ./internal/app
+// It writes, into <dir> (crates/veer-app/tests/fixtures/userspace/):
+//   ipc_lines.jsonl  every IPC message the workers send, as writeIPC
+//                    encodes it (the messages come from the LCG below, which
+//                    crates/veer-app/tests/userspace_fixtures.rs runs the
+//                    same way);
+//   handoff_marshal.jsonl  userspaceWorkerHandoffState as prepare writes it;
+//   tls_sni.jsonl    peekSharedProxyClientHello + extractSNI on generated,
+//                    fragmented and broken TLS records;
+//   quic_sni.jsonl   sharedQUICCryptoAccumulator.feed over sequences of
+//                    generated, coalesced, reordered and broken Initials;
+//   host_header.jsonl normalizeSharedProxyHostHeader and
+//                    normalizeSharedProxyClientIP;
+//   site_domain.jsonl normalizeSharedSiteDomain;
+//   listen_scope.jsonl releaseUserspaceListenInterfaces and
+//                    releaseSharedSiteListenInterfaces over generated rule,
+//                    range and site sets with stubbed secondary uplinks.
+// The parser fixtures carry their inputs (hex or JSON) next to Go's output;
+// the Rust test reads the inputs and must write the same line.
+
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type riir3b8LCG struct{ state uint64 }
+
+func (g *riir3b8LCG) next() uint64 {
+	g.state = g.state*6364136223846793005 + 1442695040888963407
+	return g.state >> 11
+}
+
+func (g *riir3b8LCG) pick(n int) int { return int(g.next() % uint64(n)) }
+
+func (g *riir3b8LCG) one(values []string) string { return values[g.pick(len(values))] }
+
+func (g *riir3b8LCG) bytes(n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte(g.next())
+	}
+	return out
+}
+
+type riir3b8Writer struct {
+	t *testing.T
+	f *os.File
+	w *bufio.Writer
+}
+
+func newRIIR3b8Writer(t *testing.T, dir, name string) *riir3b8Writer {
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &riir3b8Writer{t: t, f: f, w: bufio.NewWriter(f)}
+}
+
+func (w *riir3b8Writer) line(v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.w.Write(data)
+	w.w.WriteByte('\n')
+}
+
+func (w *riir3b8Writer) raw(data []byte) {
+	w.w.Write(data)
+	w.w.WriteByte('\n')
+}
+
+func (w *riir3b8Writer) close() {
+	if err := w.w.Flush(); err != nil {
+		w.t.Fatal(err)
+	}
+	w.f.Close()
+}
+
+var (
+	r8Generations = []uint64{0, 1, 7, 18446744073709551615}
+	r8Statuses    = []string{"running", "idle", "error", "draining"}
+	r8Errors      = []string{"", "all 3 rule bindings failed", "1/2 listeners unavailable: tcp listen 0.0.0.0:80: listen tcp4 0.0.0.0:80: bind: address already in use", "<>&  \"\\ quote", "héllo\x01\t\x7f", "invalid port range: start_port must be <= end_port", "2 listeners unavailable: TCP  :80, UDP vmbr0 [::]:443"}
+	r8IDs         = []int64{1, 2, 9, 10, 100, -5, 9223372036854775807, 0}
+	r8Indexes     = []int{0, 1, 2, 31}
+	r8Hashes      = []string{"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "<script>&"}
+	r8Domains     = []string{"", "a.test", "bücher.example", "<x>&y", "xn--bcher-kva.example"}
+)
+
+func (g *riir3b8LCG) ids() []int64 {
+	var out []int64
+	for _, id := range r8IDs {
+		if g.pick(3) == 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (g *riir3b8LCG) errorMap(ids []int64) map[int64]string {
+	if len(ids) == 0 || g.pick(2) == 0 {
+		return nil
+	}
+	m := make(map[int64]string)
+	for _, id := range ids {
+		m[id] = g.one(r8Errors)
+	}
+	return m
+}
+
+func (g *riir3b8LCG) counter() int64 {
+	switch g.pick(4) {
+	case 0:
+		return 0
+	case 1:
+		return int64(g.next() % 1000)
+	case 2:
+		return int64(g.next())
+	default:
+		return -int64(g.next() % 5)
+	}
+}
+
+func (g *riir3b8LCG) ruleStats(id int64) RuleStatsReport {
+	return RuleStatsReport{RuleID: id, ActiveConns: g.counter(), TotalConns: g.counter(), RejectedConns: g.counter(), BytesIn: g.counter(), BytesOut: g.counter(), SpeedIn: g.counter(), SpeedOut: g.counter(), NatTableSize: int(g.counter())}
+}
+
+// riir3b8IPCMessage is message number i of the fixture.
+func riir3b8IPCMessage(g *riir3b8LCG) IPCMessage {
+	switch g.pick(12) {
+	case 0:
+		return IPCMessage{Type: "register", WorkerIndex: r8Indexes[g.pick(len(r8Indexes))], BinaryHash: g.one(r8Hashes)}
+	case 1:
+		return IPCMessage{Type: "register_range", WorkerIndex: r8Indexes[g.pick(len(r8Indexes))], BinaryHash: g.one(r8Hashes)}
+	case 2:
+		return IPCMessage{Type: "register_proxy", BinaryHash: g.one(r8Hashes)}
+	case 3:
+		ids := g.ids()
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: g.one(r8Statuses), Error: g.one(r8Errors), FailedRuleIDs: ids, RuleErrors: g.errorMap(ids)}
+	case 4:
+		ids := g.ids()
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: g.one(r8Statuses), Error: g.one(r8Errors), FailedRangeIDs: ids, RangeErrors: g.errorMap(ids)}
+	case 5:
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: g.one(r8Statuses), Error: g.one(r8Errors), FailedSiteIDs: g.ids()}
+	case 6:
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: "draining", ActiveRuleIDs: g.ids()}
+	case 7:
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: "draining", ActiveRangeIDs: g.ids()}
+	case 8:
+		var stats []RuleStatsReport
+		for _, id := range g.ids() {
+			stats = append(stats, g.ruleStats(id))
+		}
+		return IPCMessage{Type: "stats", Stats: stats}
+	case 9:
+		var stats []RangeStatsReport
+		for _, id := range g.ids() {
+			s := g.ruleStats(id)
+			stats = append(stats, RangeStatsReport{RangeID: s.RuleID, ActiveConns: s.ActiveConns, TotalConns: s.TotalConns, RejectedConns: s.RejectedConns, BytesIn: s.BytesIn, BytesOut: s.BytesOut, SpeedIn: s.SpeedIn, SpeedOut: s.SpeedOut, NatTableSize: s.NatTableSize})
+		}
+		return IPCMessage{Type: "range_stats", RangeStats: stats}
+	case 10:
+		stats := make([]SiteStatsReport, 0)
+		for _, id := range g.ids() {
+			stats = append(stats, SiteStatsReport{SiteID: id, Domain: g.one(r8Domains), ActiveConns: g.counter(), TotalConns: g.counter(), BytesIn: g.counter(), BytesOut: g.counter(), SpeedIn: g.counter(), SpeedOut: g.counter()})
+		}
+		return IPCMessage{Type: "site_stats", SiteStats: stats}
+	default:
+		return IPCMessage{Type: "status", Generation: r8Generations[g.pick(4)], Status: "draining"}
+	}
+}
+
+// ---- TLS ----
+
+type riir3b8TLSCase struct {
+	In     string `json:"in"`
+	Err    string `json:"err"`
+	Record string `json:"record"`
+	SNI    string `json:"sni"`
+}
+
+var r8SNINames = []string{"a.test", "Fragmented.Example.Test.", "", "x", "bücher.example", "\xff\xfe.test", "very-long-label-very-long-label-very-long-label-very-long-label.test"}
+
+// riir3b8ClientHello: a ClientHello with optional extensions before the
+// server name and server-name entries of other types first.
+func riir3b8ClientHello(g *riir3b8LCG, name string) []byte {
+	var names []byte
+	if g.pick(4) == 0 {
+		other := []byte("ignored")
+		names = append(names, 1)
+		names = binary.BigEndian.AppendUint16(names, uint16(len(other)))
+		names = append(names, other...)
+	}
+	names = append(names, 0)
+	names = binary.BigEndian.AppendUint16(names, uint16(len(name)))
+	names = append(names, name...)
+	sni := binary.BigEndian.AppendUint16(nil, uint16(len(names)))
+	sni = append(sni, names...)
+	var extensions []byte
+	if g.pick(3) == 0 {
+		extensions = binary.BigEndian.AppendUint16(extensions, 0x002b)
+		extensions = binary.BigEndian.AppendUint16(extensions, 3)
+		extensions = append(extensions, 2, 3, 4)
+	}
+	if g.pick(8) != 0 {
+		extensions = binary.BigEndian.AppendUint16(extensions, 0)
+		extensions = binary.BigEndian.AppendUint16(extensions, uint16(len(sni)))
+		extensions = append(extensions, sni...)
+	}
+	body := []byte{0x03, 0x03}
+	body = append(body, g.bytes(32)...)
+	session := g.bytes(g.pick(33))
+	body = append(body, byte(len(session)))
+	body = append(body, session...)
+	body = binary.BigEndian.AppendUint16(body, 4)
+	body = append(body, 0x13, 0x01, 0x13, 0x02)
+	body = append(body, 1, 0)
+	if g.pick(10) != 0 {
+		body = binary.BigEndian.AppendUint16(body, uint16(len(extensions)))
+		body = append(body, extensions...)
+	}
+	hello := []byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	return append(hello, body...)
+}
+
+func riir3b8TLSWire(g *riir3b8LCG) []byte {
+	if g.pick(10) == 0 {
+		return g.bytes(g.pick(40))
+	}
+	hello := riir3b8ClientHello(g, g.one(r8SNINames))
+	pieces := 1 + g.pick(3)
+	var wire []byte
+	start := 0
+	for i := 0; i < pieces; i++ {
+		end := len(hello)
+		if i < pieces-1 {
+			end = start + 1 + g.pick(len(hello)-start)
+			if end > len(hello) {
+				end = len(hello)
+			}
+		}
+		data := hello[start:end]
+		version := [][2]byte{{3, 1}, {3, 3}, {3, 0}, {2, 0}}[g.pick(8)%4*boolInt(g.pick(6) == 0)]
+		wire = append(wire, 0x16, version[0], version[1], byte(len(data)>>8), byte(len(data)))
+		wire = append(wire, data...)
+		start = end
+		if start >= len(hello) {
+			break
+		}
+	}
+	wire = append(wire, g.bytes(g.pick(20))...)
+	switch g.pick(8) {
+	case 0:
+		wire[g.pick(len(wire))] ^= byte(1 + g.pick(255))
+	case 1:
+		wire = wire[:g.pick(len(wire)+1)]
+	case 2:
+		wire[3], wire[4] = 0x40, 0x01
+	case 3:
+		if len(wire) > 5 {
+			wire[5] = 2
+		}
+	}
+	return wire
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// ---- QUIC ----
+
+type riir3b8QUICStep struct {
+	Domain   string `json:"domain"`
+	Complete bool   `json:"complete"`
+	Err      string `json:"err"`
+}
+
+type riir3b8QUICCase struct {
+	In    []string          `json:"in"`
+	Steps []riir3b8QUICStep `json:"steps"`
+}
+
+func riir3b8AppendVarint(dst []byte, value uint64) []byte {
+	return appendSharedQUICTestVarint(dst, value)
+}
+
+// riir3b8Initial builds a protected Initial with the given plaintext
+// frames, packet number length and first-byte reserved bits.
+func riir3b8Initial(version uint32, dcid, scid []byte, pn uint64, pnLen int, reserved byte, token []byte, plaintext []byte) []byte {
+	keys, err := deriveSharedQUICInitialKeys(version, dcid)
+	if err != nil {
+		// No keys (empty DCID, other versions): an unprotected packet of the
+		// same shape.
+		keys = sharedQUICInitialKeys{key: make([]byte, 16), iv: make([]byte, 12), hp: make([]byte, 16)}
+	}
+	first := byte(0xc0|byte(pnLen-1)) | reserved<<2
+	if version == sharedQUICVersion2 {
+		first |= 0x10
+	}
+	header := []byte{first}
+	header = binary.BigEndian.AppendUint32(header, version)
+	header = append(header, byte(len(dcid)))
+	header = append(header, dcid...)
+	header = append(header, byte(len(scid)))
+	header = append(header, scid...)
+	header = riir3b8AppendVarint(header, uint64(len(token)))
+	header = append(header, token...)
+	header = riir3b8AppendVarint(header, uint64(pnLen+len(plaintext)+16))
+	pnOffset := len(header)
+	pnBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(pnBytes, pn)
+	aad := append(append([]byte(nil), header...), pnBytes[8-pnLen:]...)
+	block, _ := aes.NewCipher(keys.key)
+	aead, _ := cipher.NewGCM(block)
+	nonce := append([]byte(nil), keys.iv...)
+	for i := 0; i < 8; i++ {
+		nonce[len(nonce)-8+i] ^= pnBytes[i]
+	}
+	packet := append(aad, aead.Seal(nil, nonce, plaintext, aad)...)
+	hp, _ := aes.NewCipher(keys.hp)
+	mask := make([]byte, 16)
+	if pnOffset+20 <= len(packet) {
+		hp.Encrypt(mask, packet[pnOffset+4:pnOffset+20])
+	}
+	packet[0] ^= mask[0] & 0x0f
+	for i := 0; i < pnLen; i++ {
+		packet[pnOffset+i] ^= mask[i+1]
+	}
+	return packet
+}
+
+func riir3b8CryptoFrame(offset uint64, data []byte) []byte {
+	f := riir3b8AppendVarint(nil, 0x06)
+	f = riir3b8AppendVarint(f, offset)
+	f = riir3b8AppendVarint(f, uint64(len(data)))
+	return append(f, data...)
+}
+
+func riir3b8ExtraFrames(g *riir3b8LCG) []byte {
+	var f []byte
+	switch g.pick(10) {
+	case 0:
+		f = append(f, 0x01)
+	case 1:
+		f = riir3b8AppendVarint(f, 0x02)
+		for _, v := range []uint64{5, 0, 1, 0, 1, 1} {
+			f = riir3b8AppendVarint(f, v)
+		}
+	case 2:
+		f = riir3b8AppendVarint(f, 0x03)
+		for _, v := range []uint64{5, 0, 0, 0, 1, 2, 3} {
+			f = riir3b8AppendVarint(f, v)
+		}
+	case 3:
+		f = riir3b8AppendVarint(f, 0x1c)
+		for _, v := range []uint64{1, 6, 3} {
+			f = riir3b8AppendVarint(f, v)
+		}
+		f = append(f, "bye"...)
+	case 4:
+		f = riir3b8AppendVarint(f, 0x08)
+		f = append(f, 0, 0)
+	case 5:
+		f = riir3b8AppendVarint(f, 0x02)
+		f = riir3b8AppendVarint(f, 1)
+		f = riir3b8AppendVarint(f, 0)
+		f = riir3b8AppendVarint(f, 300)
+	case 6:
+		f = riir3b8AppendVarint(f, 0x1d)
+		f = riir3b8AppendVarint(f, 1)
+		f = riir3b8AppendVarint(f, 40)
+	}
+	return f
+}
+
+var r8QUICNames = []string{"quic.example.test", "Q.Test.", " spaced.test ", "", "bücher.example"}
+
+func riir3b8QUICDatagrams(g *riir3b8LCG) [][]byte {
+	if g.pick(12) == 0 {
+		return [][]byte{g.bytes(g.pick(60))}
+	}
+	version := sharedQUICVersion1
+	switch g.pick(8) {
+	case 0:
+		version = sharedQUICVersion2
+	case 1:
+		version = 0xff00001d
+	}
+	if g.pick(3) == 0 {
+		version = sharedQUICVersion2
+	}
+	dcid := g.bytes([]int{8, 8, 8, 1, 20, 4, 0, 21}[g.pick(8)])
+	var hello []byte
+	switch g.pick(10) {
+	case 0:
+		hello = []byte{2, 0, 0, 1, 0}
+	case 1:
+		hello = riir3b8ClientHello(g, g.one(r8QUICNames))
+		hello = hello[:len(hello)-g.pick(len(hello))]
+	default:
+		hello = riir3b8ClientHello(g, g.one(r8QUICNames))
+	}
+	pieces := 1 + g.pick(3)
+	type seg struct {
+		off  uint64
+		data []byte
+	}
+	var segs []seg
+	start := 0
+	for i := 0; i < pieces && start < len(hello); i++ {
+		end := len(hello)
+		if i < pieces-1 {
+			end = start + 1 + g.pick(len(hello)-start)
+		}
+		segs = append(segs, seg{uint64(start), hello[start:end]})
+		start = end
+	}
+	if g.pick(5) == 0 && len(segs) > 0 {
+		// a duplicate, possibly conflicting
+		s := segs[g.pick(len(segs))]
+		dup := append([]byte(nil), s.data...)
+		if g.pick(2) == 0 && len(dup) > 0 {
+			dup[g.pick(len(dup))] ^= 0x55
+		}
+		segs = append(segs, seg{s.off, dup})
+	}
+	if g.pick(10) == 0 {
+		segs = append(segs, seg{sharedQUICMaxCryptoBytes - uint64(g.pick(2)), []byte{1, 2}})
+	}
+	if g.pick(3) == 0 && len(segs) > 1 {
+		i, j := g.pick(len(segs)), g.pick(len(segs))
+		segs[i], segs[j] = segs[j], segs[i]
+	}
+	var packets [][]byte
+	for i, s := range segs {
+		plaintext := append(riir3b8ExtraFrames(g), riir3b8CryptoFrame(s.off, s.data)...)
+		plaintext = append(plaintext, make([]byte, g.pick(40))...)
+		pnLen := 1 + g.pick(4)
+		var reserved byte
+		if g.pick(25) == 0 {
+			reserved = 1
+		}
+		var token []byte
+		if g.pick(6) == 0 {
+			token = g.bytes(g.pick(10))
+		}
+		p := riir3b8Initial(version, dcid, g.bytes(g.pick(9)), uint64(i)+uint64(g.pick(3)), pnLen, reserved, token, plaintext)
+		switch g.pick(14) {
+		case 0:
+			p[len(p)-1-g.pick(16)] ^= 0x01
+		case 1:
+			p = p[:g.pick(len(p)+1)]
+		case 2:
+			p[0] &^= 0x40
+		case 3:
+			p[0] &^= 0x80
+		}
+		packets = append(packets, p)
+	}
+	// coalesce some neighbours into one datagram
+	var datagrams [][]byte
+	for i := 0; i < len(packets); i++ {
+		d := packets[i]
+		if i+1 < len(packets) && g.pick(3) == 0 {
+			d = append(append([]byte(nil), d...), packets[i+1]...)
+			i++
+		}
+		if g.pick(12) == 0 {
+			d = append(d, g.bytes(g.pick(20))...)
+		}
+		datagrams = append(datagrams, d)
+	}
+	return datagrams
+}
+
+// ---- host headers, domains ----
+
+type riir3b8HostCase struct {
+	In       string `json:"in"`
+	Host     string `json:"host"`
+	Err      string `json:"err"`
+	ClientIP string `json:"client_ip"`
+}
+
+var r8HostParts = []string{"a", "B", ".", " ", "\t", ",", "/", ":", "[", "]", "1", "::", "%", "x.y", "80", "2001:db8::1", "Ä", "\r", "@"}
+
+type riir3b8DomainCase struct {
+	In     string `json:"in"`
+	Domain string `json:"domain"`
+	Err    string `json:"err"`
+}
+
+var r8DomainFixed = []string{
+	"EXAMPLE.COM", " example.com. ", "", "a..test", "http://example.com", "example.com:80", "*.example.com", "bad_name.test", "-bad.test",
+	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test", "Bücher.example", "xn--bcher-kva.example", "xn--invalid-.test", "xn--abc",
+	"ab--cd.test", "a--b.test", "a-.test", ".", "..", "a.", ".a", "日本.jp", "ǅ.test", "straße.de", "ẞ.test", "١٢.test", "a١.test",
+	"אב.test", "אa.test", "x‍y.test", "ｅｘａｍｐｌｅ。ｃｏｍ", "soft­hyphen.test", "Kelvin.test",
+	"\U0001f600.test", "à.test", "̀a.test", "xn--ls8h.test", "XN--BCHER-KVA.EXAMPLE", "a_b.test", "1.2.3.4", "a.b.c.d.e.f.g", "․.test", "a。b",
+	"é.é", "faß.de", "ς.test", "TEST．COM",
+}
+
+var r8DomainParts = []string{"a", "Z", "-", ".", "ü", "ß", "xn--", "_", "0", "‍", "١", "א", "Ａ", "。", " ", "­", "--"}
+
+// ---- listen scope ----
+
+type riir3b8ScopeIn struct {
+	Rules  []Rule      `json:"rules"`
+	Ranges []PortRange `json:"ranges"`
+	Sites  []Site      `json:"sites"`
+}
+
+type riir3b8ScopeCase struct {
+	In         riir3b8ScopeIn `json:"in"`
+	RuleIfaces []string       `json:"rule_ifaces"`
+	RangeIface []string       `json:"range_ifaces"`
+	SiteIfaces []string       `json:"site_ifaces"`
+}
+
+var (
+	r8Ifaces    = []string{"", "vmbr0", "vmbr1", "ppp1"}
+	r8ScopeIPs  = []string{"0.0.0.0", "::", "203.0.113.10", "203.0.113.11", "2001:db8::10", "", "bad", "198.51.100.7", " 203.0.113.10", "::ffff:203.0.113.10"}
+	r8Ports     = []int{80, 443, 8080, 30005}
+	r8Protocols = []string{"tcp", "udp", "tcp+udp", "icmp", "", "TCP"}
+)
+
+// riir3b8Secondary: the stubbed secondary uplinks of the scope fixture.
+func riir3b8Secondary(_ *userspaceUplinkRoutes, iface string, ip string) bool {
+	return (iface == "ppp1" && ip == "198.51.100.7") || (iface == "vmbr1" && ip == "203.0.113.11")
+}
+
+func TestRIIRUserspaceFixtures(t *testing.T) {
+	dir := os.Getenv("RIIR_USERSPACE_OUT")
+	if dir == "" {
+		t.Skip("RIIR_USERSPACE_OUT not set")
+	}
+
+	g := &riir3b8LCG{state: 0x3b8}
+	ipc := newRIIR3b8Writer(t, dir, "ipc_lines.jsonl")
+	for i := 0; i < 600; i++ {
+		msg := riir3b8IPCMessage(g)
+		data, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ipc.raw(data)
+	}
+	ipc.close()
+
+	g = &riir3b8LCG{state: 0x3b81}
+	handoff := newRIIR3b8Writer(t, dir, "handoff_marshal.jsonl")
+	kinds := []string{workerKindRule, workerKindRange, workerKindShared}
+	for i := 0; i < 100; i++ {
+		var records []userspaceWorkerHandoffRecord
+		for n := g.pick(4); n > 0; n-- {
+			records = append(records, userspaceWorkerHandoffRecord{Kind: g.one(kinds), Index: g.pick(40), PID: g.pick(1 << 22), StartTicks: g.next(), BinaryHash: g.one(r8Hashes)})
+		}
+		state := userspaceWorkerHandoffState{
+			FormatVersion: userspaceWorkerHandoffFormatVersion,
+			OwnerPID:      g.pick(1 << 22),
+			CreatedAt:     time.Unix(int64(g.next()%4000000000), int64(g.next()%1000000000)).UTC(),
+			Workers:       records,
+		}
+		if i%10 == 0 {
+			state.Workers = []userspaceWorkerHandoffRecord{}
+		}
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handoff.raw(data)
+	}
+	handoff.close()
+
+	g = &riir3b8LCG{state: 0x3b82}
+	tlsOut := newRIIR3b8Writer(t, dir, "tls_sni.jsonl")
+	for i := 0; i < 800; i++ {
+		wire := riir3b8TLSWire(g)
+		c := riir3b8TLSCase{In: hex.EncodeToString(wire)}
+		br := bufio.NewReaderSize(bytes.NewReader(wire), sharedProxyTLSReadBufferSize)
+		record, err := peekSharedProxyClientHello(br)
+		if err != nil {
+			c.Err = err.Error()
+		} else {
+			c.Record = hex.EncodeToString(record)
+			c.SNI = hex.EncodeToString([]byte(extractSNI(record)))
+		}
+		tlsOut.line(c)
+	}
+	tlsOut.close()
+
+	g = &riir3b8LCG{state: 0x3b83}
+	quicOut := newRIIR3b8Writer(t, dir, "quic_sni.jsonl")
+	for i := 0; i < 600; i++ {
+		datagrams := riir3b8QUICDatagrams(g)
+		c := riir3b8QUICCase{}
+		acc := newSharedQUICCryptoAccumulator()
+		for _, d := range datagrams {
+			c.In = append(c.In, hex.EncodeToString(d))
+			domain, complete, err := acc.feed(d)
+			step := riir3b8QUICStep{Domain: hex.EncodeToString([]byte(domain)), Complete: complete}
+			if err != nil {
+				step.Err = err.Error()
+			}
+			c.Steps = append(c.Steps, step)
+		}
+		quicOut.line(c)
+	}
+	quicOut.close()
+
+	g = &riir3b8LCG{state: 0x3b84}
+	hostOut := newRIIR3b8Writer(t, dir, "host_header.jsonl")
+	for i := 0; i < 600; i++ {
+		in := ""
+		for n := 1 + g.pick(5); n > 0; n-- {
+			in += g.one(r8HostParts)
+		}
+		c := riir3b8HostCase{In: in}
+		host, err := normalizeSharedProxyHostHeader(in)
+		if err != nil {
+			c.Err = err.Error()
+		} else {
+			c.Host = host
+		}
+		c.ClientIP = normalizeSharedProxyClientIP(in)
+		hostOut.line(c)
+	}
+	hostOut.close()
+
+	g = &riir3b8LCG{state: 0x3b85}
+	domainOut := newRIIR3b8Writer(t, dir, "site_domain.jsonl")
+	inputs := append([]string(nil), r8DomainFixed...)
+	for i := 0; i < 500; i++ {
+		in := ""
+		for n := 1 + g.pick(7); n > 0; n-- {
+			in += g.one(r8DomainParts)
+		}
+		inputs = append(inputs, in)
+	}
+	for _, in := range inputs {
+		c := riir3b8DomainCase{In: in}
+		domain, err := normalizeSharedSiteDomain(in)
+		if err != nil {
+			c.Err = err.Error()
+		} else {
+			c.Domain = domain
+		}
+		domainOut.line(c)
+	}
+	domainOut.close()
+
+	old := userspaceSecondaryUplinkLookup
+	userspaceSecondaryUplinkLookup = riir3b8Secondary
+	defer func() { userspaceSecondaryUplinkLookup = old }()
+	g = &riir3b8LCG{state: 0x3b86}
+	scopeOut := newRIIR3b8Writer(t, dir, "listen_scope.jsonl")
+	for i := 0; i < 400; i++ {
+		in := riir3b8ScopeIn{Rules: []Rule{}, Ranges: []PortRange{}, Sites: []Site{}}
+		for n := g.pick(5); n > 0; n-- {
+			in.Rules = append(in.Rules, Rule{ID: int64(len(in.Rules) + 1), Enabled: g.pick(4) != 0, InInterface: g.one(r8Ifaces), InIP: g.one(r8ScopeIPs), InPort: r8Ports[g.pick(len(r8Ports))], Protocol: g.one(r8Protocols)})
+		}
+		for n := g.pick(3); n > 0; n-- {
+			start := r8Ports[g.pick(len(r8Ports))] - g.pick(3)
+			in.Ranges = append(in.Ranges, PortRange{ID: int64(len(in.Ranges) + 1), Enabled: g.pick(4) != 0, InInterface: g.one(r8Ifaces), InIP: g.one(r8ScopeIPs), StartPort: start, EndPort: start + g.pick(10), Protocol: g.one(r8Protocols)})
+		}
+		for n := g.pick(3); n > 0; n-- {
+			in.Sites = append(in.Sites, Site{ID: int64(len(in.Sites) + 1), Enabled: g.pick(4) != 0, Domain: "s.test", ListenIface: g.one(r8Ifaces), ListenIP: g.one(r8ScopeIPs), BackendHTTP: 80 * g.pick(2), BackendHTTPS: 443 * g.pick(2), QUIC: g.pick(2) == 0})
+		}
+		ruleAssign := [][]Rule{append([]Rule(nil), in.Rules...)}
+		rangeAssign := [][]PortRange{append([]PortRange(nil), in.Ranges...)}
+		releaseUserspaceListenInterfaces(ruleAssign, rangeAssign, newUserspaceListenScope(in.Rules, in.Ranges, in.Sites))
+		sites := releaseSharedSiteListenInterfaces(in.Sites, newUserspaceListenScope(in.Rules, in.Ranges, in.Sites))
+		c := riir3b8ScopeCase{In: in, RuleIfaces: []string{}, RangeIface: []string{}, SiteIfaces: []string{}}
+		for _, r := range ruleAssign[0] {
+			c.RuleIfaces = append(c.RuleIfaces, r.InInterface)
+		}
+		for _, r := range rangeAssign[0] {
+			c.RangeIface = append(c.RangeIface, r.InInterface)
+		}
+		for _, s := range sites {
+			c.SiteIfaces = append(c.SiteIfaces, s.ListenIface)
+		}
+		scopeOut.line(c)
+	}
+	scopeOut.close()
+}

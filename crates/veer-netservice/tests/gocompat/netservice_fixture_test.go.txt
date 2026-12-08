@@ -1,0 +1,1691 @@
+//go:build linux
+
+// RIIR fixture generator for crates/veer-netservice: writes the frames and
+// responses the Go netservice package builds for a table of inputs, which
+// the Rust tests (src/tests/fixtures.rs) compare byte for byte.
+//
+// Copy into a scratch `git archive riir-go-baseline` checkout as
+// internal/netservice/riir_fixtures_test.go, then:
+//
+//	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o netservice.test ./internal/netservice
+//	RIIR_FIXTURE_DIR=/dir ./netservice.test -test.run '^TestRIIRFixtures$'   # on Linux
+//
+// and copy /dir/*.json to crates/veer-netservice/tests/fixtures/.
+package netservice
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/net/bpf"
+)
+
+func hx(b []byte) string { return hex.EncodeToString(b) }
+
+func hxIP(ip net.IP) *string {
+	if ip == nil {
+		return nil
+	}
+	s := hex.EncodeToString(ip)
+	return &s
+}
+
+func errText(err error) *string {
+	if err == nil {
+		return nil
+	}
+	s := err.Error()
+	return &s
+}
+
+func writeFixture(t *testing.T, name string, v any) {
+	t.Helper()
+	dir := os.Getenv("RIIR_FIXTURE_DIR")
+	data, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// ---------------------------------------------------------------- go net
+
+type goipParseIP struct {
+	In     string  `json:"in"`
+	IP     *string `json:"ip"`
+	String string  `json:"string"`
+	To4    *string `json:"to4"`
+	Canon  string  `json:"canonical"`
+}
+
+type goipParseCIDR struct {
+	In        string  `json:"in"`
+	Err       *string `json:"err"`
+	IP        *string `json:"ip"`
+	NetIP     *string `json:"net_ip"`
+	Mask      *string `json:"mask"`
+	Ones      int     `json:"ones"`
+	Bits      int     `json:"bits"`
+	NetString string  `json:"net_string"`
+	RACanon   *string `json:"ra_canonical"`
+	V4Mask    *string `json:"v4_mask"`
+}
+
+type goipIPString struct {
+	IP     string `json:"ip"`
+	String string `json:"string"`
+}
+
+type errnoEntry struct {
+	Errno int    `json:"errno"`
+	Text  string `json:"text"`
+}
+
+var ipInputs = []string{
+	"", " ", "1.2.3.4", " 1.2.3.4 ", "1.2.3.4 ", "01.2.3.4", "1.2.3.04", "1.2.3.0", "0.0.0.0", "255.255.255.255",
+	"256.1.1.1", "1.2.3", "1.2.3.4.5", "1..2.3", ".1.2.3", "1.2.3.", "1.2.3.4/24", "1.2.3.-4", "1.2.3.4a",
+	"::", "::1", "1::", "1::2", "::ffff:1.2.3.4", "::FFFF:1.2.3.4", "::1.2.3.4", "1:2:3:4:5:6:1.2.3.4",
+	"1:2:3:4:5:6:7:1.2.3.4", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8",
+	"1:2:3:4:5:6:7:8::", "1::2::3", "12345::", "fe80::1%eth0", "fe80::1%", "%eth0", "ABCD:EF01::", "abcd:ef01::",
+	"2001:db8::", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8:0:0:1:0:0:1", "2001:db8:0:1:0:0:0:1",
+	"2001:db8::1:0:0:1", "0:0:0:0:0:ffff:192.0.2.1", "::ffff:0:0", "::ffff:", ":", ":::", "1:", ":1", "1:2:3:4:5:6:7:8:",
+	"::1.2.3", "::1.2.3.04", "::1.2.3.4:5", "1.2.3.4:5", "gggg::", "1:2:3:4:5:6:7:8%z", "ff02::1:2", "ff02::1",
+	"fe80::1234", "2001:db8:1:0::", "0::0", "::0:0:0", "1:0:0:2:0:0:0:3", "1:0:0:0:2:0:0:3", "0:1:0:0:0:0:0:0",
+	"1:0:0:0:0:0:0:0", "0:0:1:0:0:1:0:0", "1.2.3.4\x00", "１.2.3.4",
+}
+
+var cidrInputs = []string{
+	"192.0.2.1/24", "192.0.2.1/32", "192.0.2.1/0", "192.0.2.1/33", "192.0.2.1/", "192.0.2.1", "/24", "192.0.2.1/024",
+	"192.0.2.1/+24", "192.0.2.1/24 ", " 192.0.2.1/24", "192.0.2.1/-1", "192.0.2.1/24/1", "10.0.0.0/8", "10.1.2.3/31",
+	"2001:db8::/64", "2001:db8::1/64", "2001:db8::/48", "2001:db8::/128", "2001:db8::/129", "2001:db8::/0",
+	"::/0", "2001:db8:1:0::/64", "2001:DB8:1::/64", "2001:db8:100::/64", "::ffff:10.0.0.0/120", "::ffff:10.0.0.0/96",
+	"::ffff:10.0.0.0/24", "fe80::1%eth0/64", "2001:db8::/64x", "2001:db8::/99999999999", "2001:db8::/0064",
+	"2402:db8:100:1::/64", "2001:db8:2::20/128", "2001:db8::/65", "2001:db8:0:1::/64", "garbage", "1.2.3.4/24 ",
+	"2001:db8:abcd:12::/63", "2001:db8::8000:0:0:0/64", "::ffff:1.2.3.4/128", "0.0.0.0/0",
+}
+
+func TestRIIRFixtures(t *testing.T) {
+	if os.Getenv("RIIR_FIXTURE_DIR") == "" {
+		t.Skip("RIIR_FIXTURE_DIR not set")
+	}
+	genGoIP(t)
+	genDHCPv4(t)
+	genDHCPv6(t)
+	genRA(t)
+}
+
+func genGoIP(t *testing.T) {
+	var parseIPs []goipParseIP
+	for _, in := range ipInputs {
+		ip := net.ParseIP(in)
+		item := goipParseIP{In: in, IP: hxIP(ip), String: ip.String(), Canon: canonicalIPLiteral(parseIPLiteral(in))}
+		if ip4 := ip.To4(); ip4 != nil {
+			item.To4 = hxIP(ip4)
+		}
+		parseIPs = append(parseIPs, item)
+	}
+	var cidrs []goipParseCIDR
+	for _, in := range cidrInputs {
+		ip, prefix, err := net.ParseCIDR(in)
+		item := goipParseCIDR{In: in, Err: errText(err)}
+		if err == nil {
+			item.IP = hxIP(ip)
+			item.NetIP = hxIP(prefix.IP)
+			m := hx(prefix.Mask)
+			item.Mask = &m
+			item.Ones, item.Bits = prefix.Mask.Size()
+			item.NetString = prefix.String()
+		}
+		if canon, ok := canonicalIPv6RAPrefix(in); ok {
+			item.RACanon = &canon
+		}
+		if mask := parseManagedNetworkIPv4Mask(in); mask != nil {
+			m := hx(mask)
+			item.V4Mask = &m
+		}
+		cidrs = append(cidrs, item)
+	}
+	var strs []goipIPString
+	for _, raw := range [][]byte{
+		{}, {1}, {1, 2, 3, 4}, {1, 2, 3, 4, 5}, make([]byte, 16),
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4},
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4},
+		{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1},
+		{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55},
+	} {
+		strs = append(strs, goipIPString{IP: hx(raw), String: net.IP(raw).String()})
+	}
+	var macs []goipIPString
+	for _, raw := range [][]byte{{}, {0xaa}, {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, {0x02, 0, 0x5e, 0x10, 0, 1, 2, 3}} {
+		macs = append(macs, goipIPString{IP: hx(raw), String: net.HardwareAddr(raw).String()})
+	}
+	var errnos []errnoEntry
+	for i := 0; i < 140; i++ {
+		errnos = append(errnos, errnoEntry{Errno: i, Text: syscall.Errno(i).Error()})
+	}
+	writeFixture(t, "goip.json", map[string]any{
+		"parse_ip":    parseIPs,
+		"parse_cidr":  cidrs,
+		"ip_string":   strs,
+		"mac_string":  macs,
+		"errno_amd64": errnos,
+	})
+}
+
+// ---------------------------------------------------------------- filters
+
+type rawInst struct {
+	Op uint16 `json:"op"`
+	Jt uint8  `json:"jt"`
+	Jf uint8  `json:"jf"`
+	K  uint32 `json:"k"`
+}
+
+func assembleFilter(t *testing.T, insts []bpf.Instruction) []rawInst {
+	raw, err := bpf.Assemble(insts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]rawInst, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, rawInst{Op: r.Op, Jt: r.Jt, Jf: r.Jf, K: r.K})
+	}
+	return out
+}
+
+type filterRun struct {
+	Filter string `json:"filter"`
+	Frame  string `json:"frame"`
+	Result int    `json:"result"`
+}
+
+// ---------------------------------------------------------------- dhcpv4
+
+type v4Opt struct {
+	code byte
+	val  []byte
+}
+
+func ip4(s string) []byte {
+	if s == "" {
+		return make([]byte, 4)
+	}
+	return net.ParseIP(s).To4()
+}
+
+func dhcpv4Packet(op, htype, hlen byte, xid uint32, flags uint16, ciaddr, giaddr string, chaddr []byte, opts []v4Opt, tail []byte) []byte {
+	p := make([]byte, 240)
+	p[0], p[1], p[2] = op, htype, hlen
+	binary.BigEndian.PutUint32(p[4:8], xid)
+	binary.BigEndian.PutUint16(p[10:12], flags)
+	copy(p[12:16], ip4(ciaddr))
+	copy(p[24:28], ip4(giaddr))
+	copy(p[28:44], chaddr)
+	binary.BigEndian.PutUint32(p[236:240], dhcpv4MagicCookie)
+	for _, o := range opts {
+		p = append(p, o.code, byte(len(o.val)))
+		p = append(p, o.val...)
+	}
+	return append(p, tail...)
+}
+
+func dhcpv4ClientFrame(srcMAC []byte, srcIP, dstIP string, ihl int, payload []byte) []byte {
+	ipHeaderLen := ihl * 4
+	udpLen := 8 + len(payload)
+	total := ipHeaderLen + udpLen
+	frame := make([]byte, 14+total)
+	copy(frame[0:6], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+	copy(frame[6:12], srcMAC)
+	binary.BigEndian.PutUint16(frame[12:14], 0x0800)
+	iph := frame[14:]
+	iph[0] = byte(0x40 | ihl)
+	binary.BigEndian.PutUint16(iph[2:4], uint16(total))
+	iph[8] = 64
+	iph[9] = 17
+	copy(iph[12:16], ip4(srcIP))
+	copy(iph[16:20], ip4(dstIP))
+	udp := iph[ipHeaderLen:]
+	binary.BigEndian.PutUint16(udp[0:2], 68)
+	binary.BigEndian.PutUint16(udp[2:4], 67)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(udpLen))
+	copy(udp[8:], payload)
+	return frame
+}
+
+type v4MsgJSON struct {
+	Op          byte     `json:"op"`
+	HType       byte     `json:"htype"`
+	HLen        byte     `json:"hlen"`
+	XID         uint32   `json:"xid"`
+	Flags       uint16   `json:"flags"`
+	CIAddr      *string  `json:"ciaddr"`
+	YIAddr      *string  `json:"yiaddr"`
+	GIAddr      *string  `json:"giaddr"`
+	CHAddr      *string  `json:"chaddr"`
+	MessageType byte     `json:"message_type"`
+	RequestedIP *string  `json:"requested_ip"`
+	ServerID    *string  `json:"server_id"`
+	DNSServers  []string `json:"dns_servers"`
+	ClientID    *string  `json:"client_id"`
+}
+
+func v4MsgToJSON(m parsedManagedNetworkDHCPv4Message) v4MsgJSON {
+	out := v4MsgJSON{Op: m.Op, HType: m.HType, HLen: m.HLen, XID: m.XID, Flags: m.Flags,
+		CIAddr: hxIP(m.CIAddr), YIAddr: hxIP(m.YIAddr), GIAddr: hxIP(m.GIAddr), MessageType: m.MessageType,
+		RequestedIP: hxIP(m.RequestedIP), ServerID: hxIP(m.ServerID)}
+	if m.CHAddr != nil {
+		s := hx(m.CHAddr)
+		out.CHAddr = &s
+	}
+	for _, d := range m.DNSServers {
+		out.DNSServers = append(out.DNSServers, hx(d))
+	}
+	if m.ClientID != nil {
+		s := hx(m.ClientID)
+		out.ClientID = &s
+	}
+	return out
+}
+
+func v4MsgFromJSON(j v4MsgJSON) parsedManagedNetworkDHCPv4Message {
+	dec := func(p *string) []byte {
+		if p == nil {
+			return nil
+		}
+		return mustHex(*p)
+	}
+	m := parsedManagedNetworkDHCPv4Message{Op: j.Op, HType: j.HType, HLen: j.HLen, XID: j.XID, Flags: j.Flags,
+		CIAddr: dec(j.CIAddr), YIAddr: dec(j.YIAddr), GIAddr: dec(j.GIAddr), CHAddr: dec(j.CHAddr),
+		MessageType: j.MessageType, RequestedIP: dec(j.RequestedIP), ServerID: dec(j.ServerID), ClientID: dec(j.ClientID)}
+	for _, d := range j.DNSServers {
+		m.DNSServers = append(m.DNSServers, mustHex(d))
+	}
+	return m
+}
+
+type v4ConfigJSON struct {
+	Bridge          string     `json:"bridge"`
+	UplinkInterface string     `json:"uplink_interface"`
+	ServerCIDR      string     `json:"server_cidr"`
+	ServerIP        string     `json:"server_ip"`
+	Gateway         string     `json:"gateway"`
+	PoolStart       string     `json:"pool_start"`
+	PoolEnd         string     `json:"pool_end"`
+	DNSServers      []string   `json:"dns_servers"`
+	Reservations    [][]string `json:"reservations"`
+}
+
+func (c v4ConfigJSON) config() managedNetworkDHCPv4Config {
+	out := managedNetworkDHCPv4Config{Bridge: c.Bridge, UplinkInterface: c.UplinkInterface, ServerCIDR: c.ServerCIDR,
+		ServerIP: c.ServerIP, Gateway: c.Gateway, PoolStart: c.PoolStart, PoolEnd: c.PoolEnd, DNSServers: c.DNSServers}
+	for _, r := range c.Reservations {
+		out.Reservations = append(out.Reservations, managedNetworkDHCPv4Reservation{MACAddress: r[0], IPv4Address: r[1], Remark: r[2]})
+	}
+	return out
+}
+
+type v4StateJSON struct {
+	IfIndex       int    `json:"ifindex"`
+	IfName        string `json:"ifname"`
+	BridgeIfIndex int    `json:"bridge_ifindex"`
+	MAC           string `json:"mac"`
+}
+
+type v4StepResult struct {
+	Kind     string     `json:"kind"` // dropped, none, reply, error
+	Error    *string    `json:"error,omitempty"`
+	IfIndex  int        `json:"ifindex,omitempty"`
+	DstMAC   string     `json:"dst_mac,omitempty"`
+	DstIP    string     `json:"dst_ip,omitempty"`
+	Frame    string     `json:"frame,omitempty"`
+	Leases   [][]string `json:"leases"`
+	IPOwners [][]string `json:"ip_owners"`
+}
+
+type v4Step struct {
+	Desc   string       `json:"desc"`
+	Frame  string       `json:"frame"`
+	Result v4StepResult `json:"result"`
+}
+
+type v4Session struct {
+	Name   string       `json:"name"`
+	Config v4ConfigJSON `json:"config"`
+	State  v4StateJSON  `json:"state"`
+	Steps  []v4Step     `json:"steps"`
+}
+
+func leaseSnapshot(srv *managedNetworkDHCPv4Server) ([][]string, [][]string) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	leases := [][]string{}
+	for key, lease := range srv.leases {
+		leases = append(leases, []string{hx([]byte(key)), lease.IP})
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i][0] < leases[j][0] })
+	owners := [][]string{}
+	for ip, key := range srv.ipOwners {
+		owners = append(owners, []string{ip, hx([]byte(key))})
+	}
+	sort.Slice(owners, func(i, j int) bool { return owners[i][0] < owners[j][0] })
+	return leases, owners
+}
+
+// simulateDHCPv4 is readManagedNetworkDHCPv4Frame's parse plus
+// handleMessage, with the reply captured instead of sent.
+func simulateDHCPv4(srv *managedNetworkDHCPv4Server, state managedNetworkDHCPv4State, raw []byte) v4StepResult {
+	res := func() v4StepResult {
+		frame, ok := parseManagedNetworkDHCPv4Frame(raw)
+		if !ok {
+			return v4StepResult{Kind: "dropped"}
+		}
+		msg, err := parseManagedNetworkDHCPv4Message(frame.Payload)
+		if err != nil {
+			return v4StepResult{Kind: "error", Error: errText(err)}
+		}
+		if msg.Op != dhcpv4BootRequest || msg.HType != dhcpv4HWTypeEthernet || msg.HLen != 6 || len(msg.CHAddr) != 6 {
+			return v4StepResult{Kind: "none"}
+		}
+		if msg.GIAddr != nil && !msg.GIAddr.Equal(net.IPv4zero) {
+			return v4StepResult{Kind: "none"}
+		}
+		var (
+			responseType byte
+			leaseIP      string
+		)
+		switch msg.MessageType {
+		case dhcpv4MessageDiscover:
+			leaseIP, err = srv.offerLease(state.Config, msg)
+			if err != nil {
+				return v4StepResult{Kind: "error", Error: errText(err)}
+			}
+			responseType = dhcpv4MessageOffer
+		case dhcpv4MessageRequest:
+			serverID := canonicalIPLiteral(msg.ServerID)
+			if serverID != "" && serverID != strings.TrimSpace(state.Config.ServerIP) {
+				return v4StepResult{Kind: "none"}
+			}
+			leaseIP, err = srv.ackLease(state.Config, msg)
+			if err != nil {
+				if err == errDHCPv4NAK {
+					responseType = dhcpv4MessageNak
+					break
+				}
+				return v4StepResult{Kind: "error", Error: errText(err)}
+			}
+			responseType = dhcpv4MessageAck
+		case dhcpv4MessageRelease, dhcpv4MessageDecline:
+			srv.releaseLease(msg)
+			return v4StepResult{Kind: "none"}
+		default:
+			return v4StepResult{Kind: "none"}
+		}
+		reply, err := buildManagedNetworkDHCPv4Reply(state.Config, msg, responseType, leaseIP)
+		if err != nil {
+			return v4StepResult{Kind: "error", Error: errText(err)}
+		}
+		dstIP, dstMAC := managedNetworkDHCPv4ReplyDestination(msg, frame, responseType, leaseIP)
+		out, err := buildManagedNetworkDHCPv4ReplyFrame(state, dstIP, dstMAC, reply)
+		if err != nil {
+			return v4StepResult{Kind: "error", Error: errText(err)}
+		}
+		return v4StepResult{Kind: "reply", IfIndex: managedNetworkDHCPv4ReplyIfIndex(state), DstMAC: hx(dstMAC), DstIP: hx(dstIP), Frame: hx(out)}
+	}()
+	res.Leases, res.IPOwners = leaseSnapshot(srv)
+	return res
+}
+
+var (
+	macA  = []byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
+	macB  = []byte{0xBC, 0x24, 0x11, 0xAA, 0xBB, 0xCC}
+	macC  = []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0c}
+	macD  = []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0d}
+	brMAC = []byte{0x02, 0x00, 0x5e, 0x10, 0x00, 0x01}
+)
+
+func optType(t byte) v4Opt             { return v4Opt{dhcpv4OptionMessageType, []byte{t}} }
+func optReq(ip string) v4Opt           { return v4Opt{dhcpv4OptionRequestedIP, ip4(ip)} }
+func optServer(ip string) v4Opt        { return v4Opt{dhcpv4OptionServerID, ip4(ip)} }
+func optClientID(id []byte) v4Opt      { return v4Opt{dhcpv4OptionClientID, id} }
+func optRaw(code byte, v []byte) v4Opt { return v4Opt{code, v} }
+
+func frameV4(mac []byte, srcIP string, op, htype, hlen byte, flags uint16, ciaddr, giaddr string, opts []v4Opt) []byte {
+	return dhcpv4ClientFrame(mac, srcIP, "255.255.255.255", 5, dhcpv4Packet(op, htype, hlen, 0x3903f326, flags, ciaddr, giaddr, mac, opts, []byte{255}))
+}
+
+func discover(mac []byte, extra ...v4Opt) []byte {
+	return frameV4(mac, "0.0.0.0", 1, 1, 6, 0, "", "", append([]v4Opt{optType(1)}, extra...))
+}
+
+func request(mac []byte, extra ...v4Opt) []byte {
+	return frameV4(mac, "0.0.0.0", 1, 1, 6, 0, "", "", append([]v4Opt{optType(3)}, extra...))
+}
+
+func genDHCPv4(t *testing.T) {
+	baseState := v4StateJSON{IfIndex: 7, IfName: "tap100i0", BridgeIfIndex: 5, MAC: hx(brMAC)}
+	baseConfig := v4ConfigJSON{
+		Bridge: "vmbr1", UplinkInterface: "eno1", ServerCIDR: "192.0.2.1/24", ServerIP: "192.0.2.1", Gateway: "192.0.2.1",
+		PoolStart: "192.0.2.100", PoolEnd: "192.0.2.199", DNSServers: []string{"223.5.5.5", "1.1.1.1"},
+	}
+	type stepIn struct {
+		desc  string
+		frame []byte
+	}
+	sessions := []struct {
+		name   string
+		config v4ConfigJSON
+		state  v4StateJSON
+		steps  []stepIn
+	}{
+		{"basic", baseConfig, baseState, []stepIn{
+			{"discover A", discover(macA)},
+			{"request A selecting", request(macA, optReq("192.0.2.157"), optServer("192.0.2.1"))},
+			{"discover A again", discover(macA)},
+			{"renew A unicast", frameV4(macA, "192.0.2.157", 1, 1, 6, 0, "192.0.2.157", "", []v4Opt{optType(3)})},
+			{"renew A broadcast flag", frameV4(macA, "192.0.2.157", 1, 1, 6, 0x8000, "192.0.2.157", "", []v4Opt{optType(3)})},
+			{"discover B", discover(macB)},
+			{"request B other server", request(macB, optReq("192.0.2.150"), optServer("192.0.2.254"))},
+			{"request B without server id", request(macB)},
+			{"release A", frameV4(macA, "192.0.2.157", 1, 1, 6, 0, "192.0.2.157", "", []v4Opt{optType(7), optServer("192.0.2.1")})},
+			{"inform A", frameV4(macA, "192.0.2.157", 1, 1, 6, 0, "192.0.2.157", "", []v4Opt{optType(8)})},
+			{"decline B", frameV4(macB, "0.0.0.0", 1, 1, 6, 0, "", "", []v4Opt{optType(4)})},
+			{"discover A after release", discover(macA)},
+			{"discover C requesting A's address", discover(macC, optReq("192.0.2.157"))},
+			{"discover C requesting free address", discover(macC, optReq("192.0.2.120"))},
+			{"request C out of pool", request(macC, optReq("192.0.2.10"))},
+			{"request C requested move", request(macC, optReq("192.0.2.121"))},
+			{"request D for C's address", request(macD, optReq("192.0.2.121"))},
+			{"request D for free address", request(macD, optReq("192.0.2.130"))},
+			{"discover D with client id", discover(macD, optClientID([]byte{0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0d}))},
+			{"request D with client id", request(macD, optClientID([]byte{0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0d}), optReq("192.0.2.188"))},
+			{"discover with non-utf8 client id", discover(macB, optClientID([]byte{0xff, 0xfe, 0x00, 0x80}))},
+		}},
+		{"ignored and malformed", baseConfig, baseState, []stepIn{
+			{"boot reply op", frameV4(macA, "0.0.0.0", 2, 1, 6, 0, "", "", []v4Opt{optType(1)})},
+			{"htype 6", frameV4(macA, "0.0.0.0", 1, 6, 6, 0, "", "", []v4Opt{optType(1)})},
+			{"hlen 7", frameV4(macA, "0.0.0.0", 1, 1, 7, 0, "", "", []v4Opt{optType(1)})},
+			{"hlen 0", frameV4(macA, "0.0.0.0", 1, 1, 0, 0, "", "", []v4Opt{optType(1)})},
+			{"hlen 20", frameV4(macA, "0.0.0.0", 1, 1, 20, 0, "", "", []v4Opt{optType(1)})},
+			{"relayed", frameV4(macA, "0.0.0.0", 1, 1, 6, 0, "", "10.0.0.1", []v4Opt{optType(1)})},
+			{"no message type", frameV4(macA, "0.0.0.0", 1, 1, 6, 0, "", "", nil)},
+			{"message type empty", frameV4(macA, "0.0.0.0", 1, 1, 6, 0, "", "", []v4Opt{optRaw(53, nil)})},
+			{"unknown type", frameV4(macA, "0.0.0.0", 1, 1, 6, 0, "", "", []v4Opt{optType(13)})},
+			{"truncated option", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, []byte{12, 40, 'h'}))},
+			{"option code without length", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, []byte{12}))},
+			{"pad options then end", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, []byte{0, 0, 0, 255, 1, 2, 3}))},
+			{"no end option", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, nil))},
+			{"bad cookie", func() []byte {
+				p := dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, []byte{255})
+				p[236] = 0
+				return dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, p)
+			}()},
+			{"short udp payload", func() []byte {
+				f := dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, []byte{255}))
+				binary.BigEndian.PutUint16(f[14+20+4:14+20+6], 8+200)
+				return f
+			}()},
+			{"oversized payload", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 5, dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optType(1)}, make([]byte, 1900)))},
+			{"ihl 6", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 6, dhcpv4Packet(1, 1, 6, 9, 0, "", "", macA, []v4Opt{optType(1)}, []byte{255}))},
+			{"ihl 4", dhcpv4ClientFrame(macA, "0.0.0.0", "255.255.255.255", 4, dhcpv4Packet(1, 1, 6, 9, 0, "", "", macA, []v4Opt{optType(1)}, []byte{255}))},
+			{"total length beyond frame", func() []byte {
+				f := discover(macA)
+				binary.BigEndian.PutUint16(f[14+2:14+4], uint16(len(f)-14+1))
+				return f
+			}()},
+			{"udp length beyond ip", func() []byte {
+				f := discover(macA)
+				binary.BigEndian.PutUint16(f[14+20+4:14+20+6], uint16(len(f)-14-20+1))
+				return f
+			}()},
+			{"udp length 7", func() []byte {
+				f := discover(macA)
+				binary.BigEndian.PutUint16(f[14+20+4:14+20+6], 7)
+				return f
+			}()},
+			{"trailing bytes after ip total length", append(discover(macA), 1, 2, 3, 4)},
+			{"wrong ports", func() []byte {
+				f := discover(macA)
+				binary.BigEndian.PutUint16(f[14+20:14+20+2], 67)
+				return f
+			}()},
+			{"ipv6 ethertype", func() []byte {
+				f := discover(macA)
+				f[12], f[13] = 0x86, 0xdd
+				return f
+			}()},
+			{"ip version 6", func() []byte {
+				f := discover(macA)
+				f[14] = 0x65
+				return f
+			}()},
+			{"tcp", func() []byte {
+				f := discover(macA)
+				f[14+9] = 6
+				return f
+			}()},
+			{"short frame", discover(macA)[:14+20+8+239]},
+			{"requested ip option wrong length", discover(macA, optRaw(50, []byte{192, 0, 2, 1, 0}))},
+			{"dns option in request", discover(macA, optRaw(6, []byte{1, 1, 1, 1, 8, 8, 8, 8}), optRaw(6, []byte{1, 2, 3}))},
+			{"server id option wrong length", request(macA, optRaw(54, []byte{192, 0, 2}))},
+			{"server id zero", request(macA, optServer("0.0.0.0"))},
+			{"server id with spaces config", request(macA, optServer("192.0.2.1"))},
+		}},
+		{"reservations", v4ConfigJSON{
+			Bridge: "vmbr1", ServerCIDR: "192.0.2.1/24", ServerIP: " 192.0.2.1 ", Gateway: "192.0.2.1",
+			PoolStart: "192.0.2.100", PoolEnd: "192.0.2.103",
+			Reservations: [][]string{{"52:54:00:12:34:56", "192.0.2.10", "vm100"}, {" BC:24:11:AA:BB:CC ", " 192.0.2.101 ", "in pool"}},
+		}, baseState, []stepIn{
+			{"discover reserved A (outside pool)", discover(macA)},
+			{"request reserved A other ip", request(macA, optReq("192.0.2.100"))},
+			{"request reserved A its ip", request(macA, optReq("192.0.2.10"), optServer("192.0.2.1"))},
+			{"discover B reserved in pool", discover(macB)},
+			{"discover C", discover(macC)},
+			{"request C for reserved", request(macC, optReq("192.0.2.101"))},
+			{"discover D", discover(macD)},
+			{"discover E", discover([]byte{0x02, 0, 0, 0, 0, 0x0e})},
+			{"discover F exhausted", discover([]byte{0x02, 0, 0, 0, 0, 0x0f})},
+			{"request F exhausted", request([]byte{0x02, 0, 0, 0, 0, 0x0f})},
+			{"request F with server id spaces", request([]byte{0x02, 0, 0, 0, 0, 0x0f}, optServer("192.0.2.1"))},
+		}},
+		{"options variants", v4ConfigJSON{
+			Bridge: "vmbr2", ServerCIDR: "10.20.0.1/16", ServerIP: "10.20.0.1", Gateway: "",
+			PoolStart: "10.20.1.0", PoolEnd: "10.20.1.255", DNSServers: []string{"2001:db8::1", "bogus", " 9.9.9.9", "10.20.0.1"},
+		}, v4StateJSON{IfIndex: 0, IfName: "vmbr2", BridgeIfIndex: 9, MAC: "0200000000aa"}, []stepIn{
+			{"discover", discover(macA)},
+			{"request", request(macA, optReq("10.20.1.171"))},
+			{"renew via ciaddr", frameV4(macA, "10.20.1.171", 1, 1, 6, 0, "10.20.1.171", "", []v4Opt{optType(3)})},
+			{"nak via ciaddr out of pool", frameV4(macB, "10.20.5.5", 1, 1, 6, 0, "10.20.5.5", "", []v4Opt{optType(3)})},
+		}},
+		{"invalid gateway and mask", v4ConfigJSON{
+			Bridge: "vmbr3", ServerCIDR: "bad", ServerIP: "172.16.0.1", Gateway: "fe80::1",
+			PoolStart: "172.16.0.10", PoolEnd: "172.16.0.10", DNSServers: []string{"bogus"},
+		}, baseState, []stepIn{
+			{"discover", discover(macA)},
+			{"discover other exhausted", discover(macB)},
+			{"request other", request(macB)},
+		}},
+		{"invalid server ip", v4ConfigJSON{
+			Bridge: "vmbr4", ServerCIDR: "172.16.0.1/24", ServerIP: "nope", Gateway: "172.16.0.1",
+			PoolStart: "172.16.0.10", PoolEnd: "172.16.0.20",
+		}, baseState, []stepIn{
+			{"discover", discover(macA)},
+		}},
+		{"invalid pool", v4ConfigJSON{
+			Bridge: "vmbr5", ServerCIDR: "172.16.0.1/24", ServerIP: "172.16.0.1",
+			PoolStart: "172.16.0.20", PoolEnd: "172.16.0.10",
+		}, baseState, []stepIn{
+			{"discover", discover(macA)},
+			{"request", request(macA)},
+		}},
+		{"missing state mac", baseConfig, v4StateJSON{IfIndex: 3, IfName: "tap1i0", BridgeIfIndex: 2, MAC: "0200"}, []stepIn{
+			{"discover", discover(macA)},
+		}},
+		{"reservation with bad ip", v4ConfigJSON{
+			Bridge: "vmbr6", ServerCIDR: "192.0.2.1/24", ServerIP: "192.0.2.1",
+			PoolStart: "192.0.2.100", PoolEnd: "192.0.2.110",
+			Reservations: [][]string{{"52:54:00:12:34:56", "192.0.2.010", ""}},
+		}, baseState, []stepIn{
+			{"discover", discover(macA)},
+		}},
+	}
+	var outSessions []v4Session
+	for _, s := range sessions {
+		srv := newManagedNetworkDHCPv4Server(s.config.config())
+		state := managedNetworkDHCPv4State{IfIndex: s.state.IfIndex, IfName: s.state.IfName, BridgeIfIndex: s.state.BridgeIfIndex,
+			MAC: mustHex(s.state.MAC), Config: s.config.config()}
+		session := v4Session{Name: s.name, Config: s.config, State: s.state}
+		for _, step := range s.steps {
+			session.Steps = append(session.Steps, v4Step{Desc: step.desc, Frame: hx(step.frame), Result: simulateDHCPv4(srv, state, step.frame)})
+		}
+		outSessions = append(outSessions, session)
+	}
+
+	// Direct allocation sequences.
+	type allocStep struct {
+		Op     string     `json:"op"`
+		Msg    v4MsgJSON  `json:"msg"`
+		IP     string     `json:"ip"`
+		Err    *string    `json:"err"`
+		Leases [][]string `json:"leases"`
+	}
+	type allocSeq struct {
+		Name   string       `json:"name"`
+		Config v4ConfigJSON `json:"config"`
+		Steps  []allocStep  `json:"steps"`
+	}
+	mk := func(clientID []byte, chaddr []byte, requested, ciaddr string) parsedManagedNetworkDHCPv4Message {
+		m := parsedManagedNetworkDHCPv4Message{ClientID: clientID, CHAddr: chaddr}
+		if requested != "" {
+			m.RequestedIP = net.ParseIP(requested)
+		}
+		if ciaddr != "" {
+			m.CIAddr = net.ParseIP(ciaddr)
+		}
+		return m
+	}
+	type allocIn struct {
+		op  string
+		msg parsedManagedNetworkDHCPv4Message
+	}
+	var allocs []allocSeq
+	probeConfig := v4ConfigJSON{PoolStart: "10.0.0.1", PoolEnd: "10.0.0.5", Reservations: [][]string{{"02:00:00:00:00:99", "10.0.0.3", ""}}}
+	var probeSteps []allocIn
+	for i := 0; i < 7; i++ {
+		probeSteps = append(probeSteps, allocIn{"offer", mk([]byte(fmt.Sprintf("client-%d", i)), nil, "", "")})
+	}
+	probeSteps = append(probeSteps,
+		allocIn{"ack", mk([]byte("client-0"), nil, "", "")},
+		allocIn{"ack", mk([]byte("client-1"), nil, "10.0.0.3", "")},
+		allocIn{"ack", mk([]byte("client-1"), nil, "10.0.0.9", "")},
+		allocIn{"release", mk([]byte("client-2"), nil, "", "")},
+		allocIn{"offer", mk([]byte("client-9"), nil, "", "")},
+		allocIn{"ack", mk(nil, []byte{1, 2, 3}, "", "")},
+		allocIn{"offer", mk(nil, []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11}, "", "")},
+		allocIn{"offer", mk(nil, []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, "", "")},
+		allocIn{"ack", mk([]byte("client-0"), nil, "", "10.0.0.4")},
+	)
+	wideConfig := v4ConfigJSON{PoolStart: "10.0.0.1", PoolEnd: "10.0.255.254"}
+	var wideSteps []allocIn
+	for i := 0; i < 40; i++ {
+		wideSteps = append(wideSteps, allocIn{"offer", mk(nil, []byte{0x52, 0x54, 0x00, byte(i * 7), byte(i * 13), byte(i)}, "", "")})
+	}
+	singleConfig := v4ConfigJSON{PoolStart: "192.168.1.50", PoolEnd: "192.168.1.50"}
+	singleSteps := []allocIn{
+		{"offer", mk([]byte("a"), nil, "", "")},
+		{"offer", mk([]byte("b"), nil, "", "")},
+		{"ack", mk([]byte("b"), nil, "", "")},
+		{"ack", mk([]byte("b"), nil, "192.168.1.50", "")},
+		{"ack", mk([]byte("a"), nil, "192.168.1.50", "")},
+	}
+	badPool := v4ConfigJSON{PoolStart: "0.0.0.0", PoolEnd: "10.0.0.1"}
+	for _, seq := range []struct {
+		name   string
+		config v4ConfigJSON
+		steps  []allocIn
+	}{{"probe", probeConfig, probeSteps}, {"wide", wideConfig, wideSteps}, {"single", singleConfig, singleSteps}, {"bad pool", badPool, []allocIn{{"offer", mk([]byte("a"), nil, "", "")}}}} {
+		srv := newManagedNetworkDHCPv4Server(seq.config.config())
+		out := allocSeq{Name: seq.name, Config: seq.config}
+		for _, step := range seq.steps {
+			var ip string
+			var err error
+			switch step.op {
+			case "offer":
+				ip, err = srv.offerLease(seq.config.config(), step.msg)
+			case "ack":
+				ip, err = srv.ackLease(seq.config.config(), step.msg)
+			case "release":
+				srv.releaseLease(step.msg)
+			}
+			leases, _ := leaseSnapshot(srv)
+			out.Steps = append(out.Steps, allocStep{Op: step.op, Msg: v4MsgToJSON(step.msg), IP: ip, Err: errText(err), Leases: leases})
+		}
+		allocs = append(allocs, out)
+	}
+
+	// Lease offsets.
+	type offsetCase struct {
+		Key    string `json:"key"`
+		Size   uint32 `json:"size"`
+		Offset uint32 `json:"offset"`
+	}
+	var offsets []offsetCase
+	for _, key := range []string{"", "mac:52:54:00:12:34:56", "id:\x01\x02", "id:client-a", "mac:bc:24:11:aa:bb:cc", "\xff\xfe"} {
+		for _, size := range []uint32{0, 1, 2, 100, 65536, 4294967295} {
+			offsets = append(offsets, offsetCase{Key: hx([]byte(key)), Size: size, Offset: managedNetworkDHCPv4LeaseOffset(key, size)})
+		}
+	}
+
+	// Reply builder.
+	type replyCase struct {
+		Name     string       `json:"name"`
+		Config   v4ConfigJSON `json:"config"`
+		Msg      v4MsgJSON    `json:"msg"`
+		Type     byte         `json:"type"`
+		LeaseIP  string       `json:"lease_ip"`
+		Out      *string      `json:"out"`
+		Err      *string      `json:"err"`
+		DstIP    *string      `json:"dst_ip"`
+		DstMAC   *string      `json:"dst_mac"`
+		FrameSrc string       `json:"frame_src_mac"`
+	}
+	replyMsgs := []v4MsgJSON{
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 0x01020304, Flags: 0x8000, CHAddr: macA}),
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 1, CHAddr: macA, CIAddr: net.IPv4(192, 0, 2, 50)}),
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 1, CHAddr: make([]byte, 16), CIAddr: net.IPv4(192, 0, 2, 50).To4()}),
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 1, CHAddr: make([]byte, 17)}),
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 1, CHAddr: []byte{1, 2, 3}, CIAddr: net.IPv4(192, 0, 2, 50).To4()}),
+		v4MsgToJSON(parsedManagedNetworkDHCPv4Message{XID: 1}),
+	}
+	var replies []replyCase
+	cfgs := []v4ConfigJSON{
+		baseConfig,
+		{ServerCIDR: "192.0.2.1/24", ServerIP: "192.0.2.1", Gateway: "192.0.2.1"},
+		{ServerCIDR: "192.0.2.1/25", ServerIP: "192.0.2.1", DNSServers: []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"}},
+		{ServerCIDR: "2001:db8::1/64", ServerIP: "192.0.2.1"},
+		{ServerCIDR: "192.0.2.1/24", ServerIP: "2001:db8::1"},
+		{ServerCIDR: "", ServerIP: "::ffff:192.0.2.1", Gateway: "::ffff:192.0.2.254"},
+	}
+	for ci, cfg := range cfgs {
+		for mi, m := range replyMsgs {
+			for _, typ := range []byte{dhcpv4MessageOffer, dhcpv4MessageAck, dhcpv4MessageNak} {
+				leases := []string{"192.0.2.100"}
+				if ci == 0 && mi == 0 {
+					leases = append(leases, "", "bad")
+				}
+				for _, lease := range leases {
+					msg := v4MsgFromJSON(m)
+					out, err := buildManagedNetworkDHCPv4Reply(cfg.config(), msg, typ, lease)
+					rc := replyCase{Name: fmt.Sprintf("cfg%d-msg%d-type%d-%q", ci, mi, typ, lease), Config: cfg, Msg: m, Type: typ, LeaseIP: lease, Err: errText(err), FrameSrc: hx(macB)}
+					if err == nil {
+						s := hx(out)
+						rc.Out = &s
+					}
+					dstIP, dstMAC := managedNetworkDHCPv4ReplyDestination(msg, managedNetworkDHCPv4Frame{SrcMAC: macB}, typ, lease)
+					rc.DstIP, rc.DstMAC = hxIP(dstIP), hxIP(net.IP(dstMAC))
+					replies = append(replies, rc)
+				}
+			}
+		}
+	}
+
+	// Reply frames.
+	type replyFrameCase struct {
+		State    v4StateJSON `json:"state"`
+		ServerIP string      `json:"server_ip"`
+		DstIP    string      `json:"dst_ip"`
+		DstMAC   string      `json:"dst_mac"`
+		Payload  string      `json:"payload"`
+		Out      *string     `json:"out"`
+		Err      *string     `json:"err"`
+	}
+	var replyFrames []replyFrameCase
+	for _, rf := range []replyFrameCase{
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4bcast), DstMAC: "ffffffffffff", Payload: "020106 00deadbeef"},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4(192, 0, 2, 50).To4()), DstMAC: hx(macA), Payload: hx(make([]byte, 301))},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4(192, 0, 2, 50)), DstMAC: hx(macA), Payload: ""},
+		{State: baseState, ServerIP: "10.255.255.254", DstIP: hx(net.IPv4bcast), DstMAC: "ffffffffffff00", Payload: "ff"},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4bcast), DstMAC: "ffff", Payload: "00"},
+		{State: baseState, ServerIP: "bad", DstIP: hx(net.IPv4bcast), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.ParseIP("2001:db8::1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: "", DstMAC: "ffffffffffff", Payload: "00"},
+		{State: v4StateJSON{IfName: "br0", MAC: "0102"}, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4bcast), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, ServerIP: "192.0.2.1", DstIP: hx(net.IPv4bcast), DstMAC: "ffffffffffff", Payload: hx(make([]byte, 0xffff-8+1))},
+		{State: baseState, ServerIP: "0.0.0.0", DstIP: hx(net.IPv4zero.To4()), DstMAC: "000000000000", Payload: hx([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})},
+	} {
+		rf.Payload = strings.ReplaceAll(rf.Payload, " ", "")
+		state := managedNetworkDHCPv4State{IfIndex: rf.State.IfIndex, IfName: rf.State.IfName, BridgeIfIndex: rf.State.BridgeIfIndex,
+			MAC: mustHex(rf.State.MAC), Config: managedNetworkDHCPv4Config{ServerIP: rf.ServerIP}}
+		var dstIP net.IP
+		if rf.DstIP != "" {
+			dstIP = mustHex(rf.DstIP)
+		}
+		out, err := buildManagedNetworkDHCPv4ReplyFrame(state, dstIP, mustHex(rf.DstMAC), mustHex(rf.Payload))
+		rf.Err = errText(err)
+		if len(rf.Payload) > 4000 {
+			rf.Payload = fmt.Sprintf("zeros:%d", len(rf.Payload)/2)
+		}
+		if err == nil {
+			s := hx(out)
+			if len(s) > 4000 {
+				s = "len:" + fmt.Sprint(len(out))
+			}
+			rf.Out = &s
+		}
+		replyFrames = append(replyFrames, rf)
+	}
+
+	// Message parsing.
+	type parseCase struct {
+		Packet string     `json:"packet"`
+		Msg    *v4MsgJSON `json:"msg"`
+		Err    *string    `json:"err"`
+	}
+	var parses []parseCase
+	base := dhcpv4Packet(1, 1, 6, 0xdeadbeef, 0x8000, "192.0.2.5", "", macA, []v4Opt{optType(3), optReq("192.0.2.9"), optServer("192.0.2.1"), optRaw(6, []byte{1, 1, 1, 1, 8, 8, 8, 8}), optClientID([]byte{1, 0x52, 0x54, 0, 0x12, 0x34, 0x56})}, []byte{255, 0, 0})
+	packets := [][]byte{
+		base, base[:239], base[:240], base[:241], base[:243], base[:244], make([]byte, 2049), make([]byte, 2048),
+		dhcpv4Packet(1, 1, 16, 1, 0, "", "", append(append([]byte{}, macA...), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), nil, []byte{255}),
+		dhcpv4Packet(1, 1, 255, 1, 0, "", "", macA, nil, []byte{255}),
+		dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optRaw(61, nil), optRaw(53, []byte{1, 2}), optRaw(6, []byte{1, 2, 3, 4, 5})}, nil),
+		dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optRaw(61, []byte{9}), optRaw(61, []byte{7, 7})}, []byte{255}),
+		dhcpv4Packet(1, 1, 6, 1, 0, "", "", macA, []v4Opt{optRaw(50, []byte{1, 2, 3, 4}), optRaw(50, []byte{1, 2, 3})}, []byte{255}),
+	}
+	for i := range packets[7] {
+		packets[7][i] = byte(i)
+	}
+	binary.BigEndian.PutUint32(packets[7][236:240], dhcpv4MagicCookie)
+	packets[7][240] = 0
+	for _, p := range packets {
+		msg, err := parseManagedNetworkDHCPv4Message(p)
+		pc := parseCase{Packet: hx(p), Err: errText(err)}
+		if err == nil {
+			j := v4MsgToJSON(msg)
+			pc.Msg = &j
+		}
+		parses = append(parses, pc)
+	}
+
+	// Dynamic guest links.
+	type nameCase struct {
+		Name string `json:"name"`
+		Want bool   `json:"want"`
+	}
+	var names []nameCase
+	for _, n := range []string{"", " ", "tap100i0", " tap100i0 ", "tap100i", "tap100", "tapi0", "tap100i0x", "TAP100i0", "Tapx", "tapx", "veth100i0", "veth100i", "veth100p0", "vethx", "fwpr100p0", "fwpr100i0", "fwln100i0", "fwln100p1", "fwbr100i0", "eth0", "vmbr0", "tap", "tap1i2i3", "veth1i2"} {
+		names = append(names, nameCase{n, isManagedNetworkDynamicGuestLink(n)})
+	}
+
+	// Listen interface resolution.
+	type infoJSON struct {
+		Name   string `json:"name"`
+		Parent string `json:"parent"`
+		Kind   string `json:"kind"`
+	}
+	type listenCase struct {
+		Bridge string     `json:"bridge"`
+		Uplink string     `json:"uplink"`
+		Infos  []infoJSON `json:"infos"`
+		Sticky []string   `json:"sticky"`
+		Exists []string   `json:"exists"`
+		Result []string   `json:"result"`
+	}
+	var listens []listenCase
+	infos := []infoJSON{
+		{"vmbr1", "", "bridge"}, {"vmbr0", "", "bridge"}, {"eno1", "vmbr0", "device"},
+		{"tap100i0", "vmbr1", "tuntap"}, {"tap101i0", "vmbr1", "tuntap"}, {"veth102i0", "vmbr1", "veth"},
+		{"fwpr103p0", "vmbr1", "veth"}, {"eno2", "vmbr1", "device"}, {"vmbr1.10", "vmbr1", "vlan"},
+		{"vmbr9", "vmbr1", "bridge"}, {"uplink1", "vmbr1", "veth"}, {"tap200i0", "vmbr9", "tuntap"},
+		{"wg0", "", "wireguard"}, {" spaced ", "vmbr1", "veth"}, {"dummy0", " vmbr1 ", "Dummy"}, {"BRIDGEKIND", "vmbr1", " Bridge "},
+	}
+	toInfos := func(items []infoJSON) []InterfaceInfo {
+		out := make([]InterfaceInfo, 0, len(items))
+		for _, i := range items {
+			out = append(out, InterfaceInfo{Name: i.Name, Parent: i.Parent, Kind: i.Kind})
+		}
+		return out
+	}
+	for _, lc := range []listenCase{
+		{Bridge: "vmbr1", Uplink: "uplink1", Infos: infos},
+		{Bridge: " vmbr1 ", Uplink: "UPLINK1", Infos: infos, Sticky: []string{"tap200i0", "tap300i0", "tap301i0", "eth9"}, Exists: []string{"tap200i0", "tap300i0"}},
+		{Bridge: "vmbr0", Uplink: "eno1", Infos: infos},
+		{Bridge: "vmbr0", Uplink: "eno1", Infos: infos, Sticky: []string{"tap300i0", "tap300i0", " tap301i0"}, Exists: []string{"tap300i0", "tap301i0"}},
+		{Bridge: "", Infos: infos},
+		{Bridge: "vmbr7", Infos: nil, Sticky: []string{"tap100i0"}, Exists: nil},
+		{Bridge: "vmbr7", Infos: nil, Sticky: []string{"tap100i0"}, Exists: []string{"tap100i0"}},
+	} {
+		exists := map[string]bool{}
+		for _, e := range lc.Exists {
+			exists[e] = true
+		}
+		lc.Result = resolveManagedNetworkDHCPv4ListenInterfacesWithInfos(managedNetworkDHCPv4Config{Bridge: lc.Bridge, UplinkInterface: lc.Uplink},
+			toInfos(lc.Infos), lc.Sticky, func(name string) bool { return exists[name] })
+		listens = append(listens, lc)
+	}
+	var stickyFilter [][]string
+	for _, in := range [][]string{nil, {}, {"eth0"}, {"tap1i0", " tap1i0", "veth2i3", "eth0", "fwln1i1", "TAPX"}} {
+		stickyFilter = append(stickyFilter, managedNetworkDHCPv4FilterStickyInterfaces(in))
+	}
+
+	// Filters.
+	filters := map[string][]rawInst{
+		"dhcpv4":              assembleFilter(t, buildManagedNetworkDHCPv4SocketFilter()),
+		"dhcpv6":              assembleFilter(t, buildIPv6DHCPv6SocketFilter()),
+		"router_solicitation": assembleFilter(t, buildIPv6RouterSolicitationSocketFilter()),
+		"empty":               assembleFilter(t, buildPacketSocketEqualityFilter(nil)),
+		"word": assembleFilter(t, buildPacketSocketEqualityFilter([]packetSocketEqualityCheck{
+			{Offset: 30, Size: 4, Value: 0xc0000201}, {Offset: 0, Size: 1, Value: 0xff},
+		})),
+	}
+	var runs []filterRun
+	vms := map[string]*bpf.VM{}
+	for name, f := range map[string][]bpf.Instruction{
+		"dhcpv4": buildManagedNetworkDHCPv4SocketFilter(), "dhcpv6": buildIPv6DHCPv6SocketFilter(), "router_solicitation": buildIPv6RouterSolicitationSocketFilter(),
+	} {
+		vm, err := bpf.NewVM(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vms[name] = vm
+	}
+	for _, step := range outSessions[1].Steps {
+		raw := mustHex(step.Frame)
+		out, _ := vms["dhcpv4"].Run(raw)
+		runs = append(runs, filterRun{"dhcpv4", step.Frame, out})
+	}
+	for _, raw := range [][]byte{discover(macA)[:30], discover(macA)[:37], discover(macA)[:38], {}} {
+		out, _ := vms["dhcpv4"].Run(raw)
+		runs = append(runs, filterRun{"dhcpv4", hx(raw), out})
+	}
+
+	writeFixture(t, "dhcpv4.json", map[string]any{
+		"sessions":       outSessions,
+		"allocations":    allocs,
+		"lease_offsets":  offsets,
+		"replies":        replies,
+		"reply_frames":   replyFrames,
+		"parse_messages": parses,
+		"guest_links":    names,
+		"listen":         listens,
+		"sticky_filter":  stickyFilter,
+		"filters":        filters,
+		"filter_runs":    runs,
+		"broadcast_ip":   hx(dhcpv4BroadcastIP),
+	})
+	// Filter runs for the IPv6 filters are generated in genDHCPv6/genRA.
+	filterVMs = vms
+}
+
+var filterVMs map[string]*bpf.VM
+
+// ---------------------------------------------------------------- dhcpv6
+
+func v6Opt(code uint16, value []byte) []byte {
+	out := make([]byte, 4+len(value))
+	binary.BigEndian.PutUint16(out[0:2], code)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(value)))
+	copy(out[4:], value)
+	return out
+}
+
+func ianaOpt(iaid uint32, extra []byte) []byte {
+	v := make([]byte, 12)
+	binary.BigEndian.PutUint32(v[0:4], iaid)
+	binary.BigEndian.PutUint32(v[4:8], 100)
+	binary.BigEndian.PutUint32(v[8:12], 200)
+	return v6Opt(3, append(v, extra...))
+}
+
+func dhcpv6Msg(typ byte, opts ...[]byte) []byte {
+	out := []byte{typ, 0xab, 0xcd, 0xef}
+	for _, o := range opts {
+		out = append(out, o...)
+	}
+	return out
+}
+
+func dhcpv6ClientFrame(srcMAC []byte, srcIP, dstIP string, payload []byte) []byte {
+	frame := make([]byte, 14+40+8+len(payload))
+	copy(frame[0:6], []byte{0x33, 0x33, 0, 1, 0, 2})
+	copy(frame[6:12], srcMAC)
+	binary.BigEndian.PutUint16(frame[12:14], 0x86dd)
+	h := frame[14:]
+	h[0] = 0x60
+	binary.BigEndian.PutUint16(h[4:6], uint16(8+len(payload)))
+	h[6] = 17
+	h[7] = 1
+	copy(h[8:24], net.ParseIP(srcIP).To16())
+	copy(h[24:40], net.ParseIP(dstIP).To16())
+	udp := h[40:]
+	binary.BigEndian.PutUint16(udp[0:2], 546)
+	binary.BigEndian.PutUint16(udp[2:4], 547)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(payload)))
+	copy(udp[8:], payload)
+	return frame
+}
+
+type v6MsgJSON struct {
+	Type     byte     `json:"type"`
+	TxID     string   `json:"txid"`
+	ClientID *string  `json:"client_id"`
+	ServerID *string  `json:"server_id"`
+	IAIDs    []string `json:"iaids"`
+}
+
+func v6MsgToJSON(m parsedDHCPv6Message) v6MsgJSON {
+	out := v6MsgJSON{Type: m.Type, TxID: hx(m.TxID[:])}
+	if m.ClientID != nil {
+		s := hx(m.ClientID)
+		out.ClientID = &s
+	}
+	if m.ServerID != nil {
+		s := hx(m.ServerID)
+		out.ServerID = &s
+	}
+	for _, iaid := range m.IAIDs {
+		out.IAIDs = append(out.IAIDs, hx(iaid))
+	}
+	return out
+}
+
+func v6MsgFromJSON(j v6MsgJSON) parsedDHCPv6Message {
+	m := parsedDHCPv6Message{Type: j.Type}
+	copy(m.TxID[:], mustHex(j.TxID))
+	if j.ClientID != nil {
+		m.ClientID = mustHex(*j.ClientID)
+	}
+	if j.ServerID != nil {
+		m.ServerID = mustHex(*j.ServerID)
+	}
+	for _, iaid := range j.IAIDs {
+		m.IAIDs = append(m.IAIDs, mustHex(iaid))
+	}
+	return m
+}
+
+type v6StateJSON struct {
+	IfIndex    int      `json:"ifindex"`
+	IfName     string   `json:"ifname"`
+	MAC        string   `json:"mac"`
+	SrcIP      *string  `json:"src_ip"`
+	DUID       string   `json:"duid"`
+	Addresses  []string `json:"addresses"`
+	DNSServers []string `json:"dns_servers"`
+}
+
+func (s v6StateJSON) state() ipv6DHCPv6State {
+	out := ipv6DHCPv6State{IfIndex: s.IfIndex, IfName: s.IfName, MAC: mustHex(s.MAC), DUID: mustHex(s.DUID),
+		Config: ipv6AssignmentDHCPv6Config{TargetInterface: s.IfName, Addresses: s.Addresses, DNSServers: s.DNSServers}}
+	if s.SrcIP != nil {
+		out.SrcIP = mustHex(*s.SrcIP)
+	}
+	return out
+}
+
+func genDHCPv6(t *testing.T) {
+	mac := []byte{0x02, 0x00, 0x5e, 0x10, 0x00, 0x01}
+	ll := hx(net.ParseIP("fe80::5eff:fe10:1"))
+	duid := buildDHCPv6DUID(mac)
+	clientDUIDLL := []byte{0, 3, 0, 1, 0x52, 0x54, 0, 0x12, 0x34, 0x56}
+	clientDUIDLLT := []byte{0, 1, 0, 1, 0x2a, 0x2b, 0x2c, 0x2d, 0xbc, 0x24, 0x11, 0xaa, 0xbb, 0xcc}
+	clientDUIDEN := []byte{0, 2, 0, 0, 0x01, 0x37, 1, 2, 3, 4, 5, 6}
+
+	// Parse cases.
+	type parseCase struct {
+		Packet string     `json:"packet"`
+		Msg    *v6MsgJSON `json:"msg"`
+		Err    *string    `json:"err"`
+	}
+	var parses []parseCase
+	tooMany := dhcpv6Msg(3, v6Opt(1, clientDUIDLL))
+	for i := 0; i <= dhcpv6MaxIAIDs; i++ {
+		tooMany = append(tooMany, ianaOpt(uint32(i+1), nil)...)
+	}
+	exactly16 := dhcpv6Msg(3, v6Opt(1, clientDUIDLL))
+	for i := 0; i < dhcpv6MaxIAIDs; i++ {
+		exactly16 = append(exactly16, ianaOpt(uint32(i+1), nil)...)
+	}
+	for _, p := range [][]byte{
+		{}, {1}, {1, 2, 3}, {1, 2, 3, 4},
+		dhcpv6Msg(1, v6Opt(1, clientDUIDLL), v6Opt(8, []byte{0, 0}), ianaOpt(7, nil), v6Opt(6, []byte{0, 23})),
+		dhcpv6Msg(3, v6Opt(1, clientDUIDLL), v6Opt(2, duid), ianaOpt(1, v6Opt(5, make([]byte, 24))), ianaOpt(2, nil)),
+		append(dhcpv6Msg(3, v6Opt(1, clientDUIDLL)), 0),
+		append(dhcpv6Msg(3, v6Opt(1, clientDUIDLL)), 0, 3, 0, 12, 0, 0, 0, 1),
+		dhcpv6Msg(3, v6Opt(1, clientDUIDLL), v6Opt(3, make([]byte, 11))),
+		dhcpv6Msg(3, v6Opt(1, clientDUIDLL), v6Opt(1, clientDUIDLL)),
+		dhcpv6Msg(3, v6Opt(2, duid), v6Opt(2, duid)),
+		dhcpv6Msg(3, v6Opt(1, nil)),
+		dhcpv6Msg(3, v6Opt(2, nil)),
+		dhcpv6Msg(3, v6Opt(1, make([]byte, 128))),
+		dhcpv6Msg(3, v6Opt(1, make([]byte, 129))),
+		dhcpv6Msg(3, v6Opt(2, make([]byte, 129))),
+		append([]byte{3, 1, 2, 3}, make([]byte, dhcpv6MaxRequestSize-3)...),
+		append([]byte{3, 1, 2, 3}, make([]byte, dhcpv6MaxRequestSize-4)...),
+		dhcpv6Msg(3, v6Opt(1, clientDUIDLL), ianaOpt(1, nil), ianaOpt(1, nil)),
+		tooMany, exactly16,
+		dhcpv6Msg(11, v6Opt(1, clientDUIDLLT)),
+		dhcpv6Msg(1, v6Opt(3, make([]byte, 12)), v6Opt(0xffff, []byte{1})),
+	} {
+		msg, err := parseDHCPv6Message(p)
+		pc := parseCase{Packet: hx(p), Err: errText(err)}
+		if err == nil {
+			j := v6MsgToJSON(msg)
+			pc.Msg = &j
+		}
+		parses = append(parses, pc)
+	}
+
+	// Response builder.
+	type responseCase struct {
+		Name  string      `json:"name"`
+		State v6StateJSON `json:"state"`
+		Msg   v6MsgJSON   `json:"msg"`
+		Type  byte        `json:"type"`
+		Out   *string     `json:"out"`
+		Err   *string     `json:"err"`
+	}
+	baseState := v6StateJSON{IfIndex: 12, IfName: "tap100i0", MAC: hx(mac), SrcIP: &ll, DUID: hx(duid),
+		Addresses: []string{"2001:db8:100::10"}, DNSServers: []string{"2001:4860:4860::8888", "2400:3200::1"}}
+	iaids := func(n int) []string {
+		out := []string{}
+		for i := 0; i < n; i++ {
+			b := make([]byte, 4)
+			binary.BigEndian.PutUint32(b, uint32(i+1))
+			out = append(out, hx(b))
+		}
+		return out
+	}
+	cl := hx(clientDUIDLL)
+	long := hx(make([]byte, 129))
+	var responses []responseCase
+	for _, rc := range []responseCase{
+		{Name: "advertise", State: baseState, Msg: v6MsgJSON{Type: 1, TxID: "010203", ClientID: &cl, IAIDs: []string{"00000007"}}, Type: 2},
+		{Name: "reply no iaid", State: baseState, Msg: v6MsgJSON{Type: 3, TxID: "aabbcc", ClientID: &cl}, Type: 7},
+		{Name: "reply many addresses", State: func() v6StateJSON {
+			s := baseState
+			s.Addresses = []string{"2001:db8:100::10", " 2001:db8:100::11 ", "::ffff:0.0.0.1x"}
+			return s
+		}(), Msg: v6MsgJSON{Type: 3, TxID: "aabbcc", ClientID: &cl, IAIDs: iaids(2)}, Type: 7},
+		{Name: "reply two addresses", State: func() v6StateJSON {
+			s := baseState
+			s.Addresses = []string{"2001:db8:100::10", " 2001:db8:100::11 "}
+			s.DNSServers = nil
+			return s
+		}(), Msg: v6MsgJSON{Type: 5, TxID: "aabbcc", ClientID: &cl, IAIDs: iaids(3)}, Type: 7},
+		{Name: "no addresses", State: func() v6StateJSON { s := baseState; s.Addresses = nil; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "empty duid", State: func() v6StateJSON { s := baseState; s.DUID = ""; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "long client id", State: baseState, Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &long}, Type: 7},
+		{Name: "no client id", State: baseState, Msg: v6MsgJSON{Type: 3, TxID: "000000"}, Type: 7},
+		{Name: "too many iaids", State: baseState, Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl, IAIDs: iaids(17)}, Type: 7},
+		{Name: "bad dns ipv4", State: func() v6StateJSON { s := baseState; s.DNSServers = []string{"2001:db8::53", "1.1.1.1"}; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "bad dns spaces", State: func() v6StateJSON { s := baseState; s.DNSServers = []string{" 2001:db8::53"}; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "bad address v4", State: func() v6StateJSON { s := baseState; s.Addresses = []string{"192.0.2.1"}; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "bad address mapped", State: func() v6StateJSON { s := baseState; s.Addresses = []string{"::ffff:192.0.2.1"}; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "bad address cidr", State: func() v6StateJSON { s := baseState; s.Addresses = []string{"2001:db8::1/128"}; return s }(), Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl}, Type: 7},
+		{Name: "bad iaid length", State: baseState, Msg: v6MsgJSON{Type: 3, TxID: "000000", ClientID: &cl, IAIDs: []string{"0102"}}, Type: 7},
+		{Name: "bounded 12x2", State: func() v6StateJSON {
+			s := baseState
+			s.Addresses = []string{"2001:db8:100::10", "2001:db8:100::11"}
+			return s
+		}(), Msg: v6MsgJSON{Type: 3, TxID: "010203", ClientID: &cl, IAIDs: iaids(12)}, Type: 7},
+		{Name: "oversized 16x4", State: func() v6StateJSON {
+			s := baseState
+			s.Addresses = []string{"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4"}
+			return s
+		}(), Msg: v6MsgJSON{Type: 3, TxID: "010203", ClientID: &cl, IAIDs: iaids(16)}, Type: 7},
+		{Name: "oversized many addresses no iaid", State: func() v6StateJSON {
+			s := baseState
+			s.Addresses = nil
+			for i := 0; i < 60; i++ {
+				s.Addresses = append(s.Addresses, fmt.Sprintf("2001:db8::%x", i+1))
+			}
+			return s
+		}(), Msg: v6MsgJSON{Type: 3, TxID: "010203", ClientID: &cl}, Type: 7},
+		{Name: "exactly fits", State: func() v6StateJSON {
+			s := baseState
+			s.DNSServers = nil
+			s.Addresses = nil
+			for i := 0; i < 46; i++ {
+				s.Addresses = append(s.Addresses, fmt.Sprintf("2001:db8::%x", i+1))
+			}
+			return s
+		}(), Msg: v6MsgJSON{Type: 3, TxID: "010203", ClientID: &cl}, Type: 7},
+	} {
+		out, err := buildDHCPv6Response(rc.State.state(), v6MsgFromJSON(rc.Msg), rc.Type)
+		rc.Err = errText(err)
+		if err == nil {
+			s := hx(out)
+			rc.Out = &s
+		}
+		responses = append(responses, rc)
+	}
+
+	// Reply frames.
+	type replyFrameCase struct {
+		State   v6StateJSON `json:"state"`
+		DstIP   string      `json:"dst_ip"`
+		DstMAC  string      `json:"dst_mac"`
+		Payload string      `json:"payload"`
+		Out     *string     `json:"out"`
+		Err     *string     `json:"err"`
+	}
+	var replyFrames []replyFrameCase
+	v4src := hx(net.ParseIP("192.0.2.1"))
+	shortSrc := "fe80"
+	for _, rf := range []replyFrameCase{
+		{State: baseState, DstIP: hx(net.ParseIP("fe80::5054:ff:fe12:3456")), DstMAC: hx(clientDUIDLL[4:]), Payload: "07abcdef0001000a"},
+		{State: baseState, DstIP: hx(net.ParseIP("fe80::1")), DstMAC: hx(clientDUIDLL[4:]), Payload: hx(make([]byte, 333))},
+		{State: baseState, DstIP: hx(net.ParseIP("fe80::1")), DstMAC: hx(clientDUIDLL[4:]), Payload: ""},
+		{State: func() v6StateJSON { s := baseState; s.MAC = "0102"; return s }(), DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffff", Payload: "00"},
+		{State: func() v6StateJSON { s := baseState; s.SrcIP = &v4src; return s }(), DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: func() v6StateJSON { s := baseState; s.SrcIP = nil; return s }(), DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: func() v6StateJSON { s := baseState; s.SrcIP = &shortSrc; return s }(), DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, DstIP: hx(net.ParseIP("192.0.2.1")), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, DstIP: hx(net.ParseIP("192.0.2.1").To4()), DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, DstIP: "", DstMAC: "ffffffffffff", Payload: "00"},
+		{State: baseState, DstIP: hx(net.ParseIP("fe80::1")), DstMAC: "ffffffffffff", Payload: hx(make([]byte, 0xffff-8+1))},
+		{State: baseState, DstIP: hx(net.ParseIP("::")), DstMAC: "000000000000", Payload: "ffffffffffffffffffffffffffffffff"},
+	} {
+		var dst net.IP
+		if rf.DstIP != "" {
+			dst = mustHex(rf.DstIP)
+		}
+		out, err := buildIPv6DHCPv6ReplyFrame(rf.State.state(), dst, mustHex(rf.DstMAC), mustHex(rf.Payload))
+		rf.Err = errText(err)
+		if len(rf.Payload) > 4000 {
+			rf.Payload = fmt.Sprintf("zeros:%d", len(rf.Payload)/2)
+		}
+		if err == nil {
+			s := hx(out)
+			if len(s) > 4000 {
+				s = "len:" + fmt.Sprint(len(out))
+			}
+			rf.Out = &s
+		}
+		replyFrames = append(replyFrames, rf)
+	}
+
+	// Client hardware addresses.
+	type hwCase struct {
+		ClientID string  `json:"client_id"`
+		MAC      *string `json:"mac"`
+	}
+	var hws []hwCase
+	for _, id := range [][]byte{nil, {0, 3}, {0, 3, 0, 1}, clientDUIDLL, clientDUIDLL[:9], clientDUIDLLT, clientDUIDLLT[:13], clientDUIDEN,
+		{0, 3, 0, 6, 1, 2, 3, 4, 5, 6}, {0, 1, 0, 1, 1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8}, {0, 3, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8}, {0, 4, 0, 1, 1, 2, 3, 4, 5, 6}} {
+		hw := parseDHCPv6ClientHardwareAddr(id)
+		hc := hwCase{ClientID: hx(id)}
+		if hw != nil {
+			s := hx(hw)
+			hc.MAC = &s
+		}
+		hws = append(hws, hc)
+	}
+
+	// Frame parsing.
+	type frameCase struct {
+		Frame   string  `json:"frame"`
+		OK      bool    `json:"ok"`
+		SrcMAC  string  `json:"src_mac"`
+		SrcIP   string  `json:"src_ip"`
+		Payload *string `json:"payload"`
+	}
+	clientMAC := clientDUIDLL[4:]
+	solicit := dhcpv6Msg(1, v6Opt(1, clientDUIDLL), v6Opt(8, []byte{0, 0}), ianaOpt(0x0c0ffee0, nil), v6Opt(6, []byte{0, 23, 0, 24}))
+	request := dhcpv6Msg(3, v6Opt(1, clientDUIDLL), v6Opt(2, duid), ianaOpt(0x0c0ffee0, nil))
+	good := dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", solicit)
+	mutate := func(f func([]byte)) []byte {
+		b := append([]byte(nil), good...)
+		f(b)
+		return b
+	}
+	var frames []frameCase
+	for _, raw := range [][]byte{
+		good, good[:14+40+8+3], good[:14+40+8+4],
+		dhcpv6ClientFrame(clientMAC, "fe80::1", "ff02::1", solicit),
+		dhcpv6ClientFrame(clientMAC, "fe80::1", "fe80::2", solicit),
+		dhcpv6ClientFrame(clientMAC, "fe80::1", "ff02::1:2", []byte{1, 2, 3, 4}),
+		dhcpv6ClientFrame(clientMAC, "fe80::1", "ff02::1:2", []byte{1, 2, 3}),
+		mutate(func(b []byte) { b[12] = 8; b[13] = 0 }),
+		mutate(func(b []byte) { b[14] = 0x40 }),
+		mutate(func(b []byte) { b[14+6] = 6 }),
+		mutate(func(b []byte) { binary.BigEndian.PutUint16(b[14+4:14+6], uint16(len(b)-14-40+1)) }),
+		mutate(func(b []byte) { binary.BigEndian.PutUint16(b[14+4:14+6], 11) }),
+		mutate(func(b []byte) { binary.BigEndian.PutUint16(b[14+40+4:14+40+6], uint16(len(b)-14-40-1)) }),
+		mutate(func(b []byte) { binary.BigEndian.PutUint16(b[14+40:14+40+2], 547) }),
+		mutate(func(b []byte) { binary.BigEndian.PutUint16(b[14+40+2:14+40+4], 546) }),
+		append(append([]byte(nil), good...), 9, 9, 9),
+		mutate(func(b []byte) { b[14+1] = 0xff; b[14+2] = 0xff; b[14+3] = 0xff }),
+	} {
+		f, ok := parseIPv6DHCPv6Frame(raw)
+		fc := frameCase{Frame: hx(raw), OK: ok}
+		if ok {
+			fc.SrcMAC, fc.SrcIP = hx(f.SrcMAC), hx(f.SrcIP)
+			p := hx(f.Payload)
+			fc.Payload = &p
+		}
+		frames = append(frames, fc)
+	}
+
+	// Sessions: readIPv6DHCPv6Frame's parse plus handleIPv6DHCPv6Message,
+	// with the reply captured instead of sent.
+	type stepCase struct {
+		Desc   string  `json:"desc"`
+		Frame  string  `json:"frame"`
+		Kind   string  `json:"kind"`
+		Error  *string `json:"error,omitempty"`
+		DstMAC string  `json:"dst_mac,omitempty"`
+		Out    string  `json:"out,omitempty"`
+	}
+	type session struct {
+		Name  string      `json:"name"`
+		State v6StateJSON `json:"state"`
+		Steps []stepCase  `json:"steps"`
+	}
+	simulate := func(state ipv6DHCPv6State, raw []byte) stepCase {
+		frame, ok := parseIPv6DHCPv6Frame(raw)
+		if !ok {
+			return stepCase{Kind: "dropped"}
+		}
+		msg, err := parseDHCPv6Message(frame.Payload)
+		if err != nil {
+			return stepCase{Kind: "error", Error: errText(err)}
+		}
+		if len(msg.ClientID) == 0 {
+			return stepCase{Kind: "none"}
+		}
+		if len(msg.ServerID) > 0 && string(msg.ServerID) != string(state.DUID) {
+			return stepCase{Kind: "none"}
+		}
+		responseType := byte(0)
+		switch msg.Type {
+		case dhcpv6MessageSolicit:
+			responseType = dhcpv6MessageAdvertise
+		case dhcpv6MessageRequest, dhcpv6MessageConfirm, dhcpv6MessageRenew, dhcpv6MessageRebind:
+			responseType = dhcpv6MessageReply
+		default:
+			return stepCase{Kind: "none"}
+		}
+		reply, err := buildDHCPv6Response(state, msg, responseType)
+		if err != nil {
+			return stepCase{Kind: "error", Error: errText(err)}
+		}
+		dstIP := append(net.IP(nil), frame.SrcIP...)
+		if dstIP = dstIP.To16(); dstIP == nil || dstIP.To4() != nil {
+			return stepCase{Kind: "error", Error: errText(fmt.Errorf("invalid dhcpv6 remote ip %q", frame.SrcIP.String()))}
+		}
+		dstMAC := append(net.HardwareAddr(nil), frame.SrcMAC...)
+		out, err := buildIPv6DHCPv6ReplyFrame(state, dstIP, dstMAC, reply)
+		if err != nil {
+			return stepCase{Kind: "error", Error: errText(err)}
+		}
+		return stepCase{Kind: "reply", DstMAC: hx(dstMAC), Out: hx(out)}
+	}
+	otherDUID := []byte{0, 3, 0, 1, 2, 0, 0, 0, 0, 9}
+	sessionInputs := []struct {
+		desc  string
+		frame []byte
+	}{
+		{"solicit", good},
+		{"request", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", request)},
+		{"renew", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(5, v6Opt(1, clientDUIDLL), v6Opt(2, duid), ianaOpt(0x0c0ffee0, nil), ianaOpt(2, nil)))},
+		{"rebind", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(6, v6Opt(1, clientDUIDLL), ianaOpt(0x0c0ffee0, nil)))},
+		{"confirm", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(4, v6Opt(1, clientDUIDLL), ianaOpt(0x0c0ffee0, nil)))},
+		{"release", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(8, v6Opt(1, clientDUIDLL), v6Opt(2, duid)))},
+		{"information request", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(11, v6Opt(1, clientDUIDLL)))},
+		{"request other server", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(3, v6Opt(1, clientDUIDLL), v6Opt(2, otherDUID)))},
+		{"no client id", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", dhcpv6Msg(1, ianaOpt(1, nil)))},
+		{"malformed", dhcpv6ClientFrame(clientMAC, "fe80::5054:ff:fe12:3456", "ff02::1:2", append(dhcpv6Msg(1, v6Opt(1, clientDUIDLL)), 0, 1))},
+		{"from v4-mapped source", dhcpv6ClientFrame(clientMAC, "::ffff:192.0.2.1", "ff02::1:2", dhcpv6Msg(1, v6Opt(1, clientDUIDLL)))},
+		{"llt client from global source", dhcpv6ClientFrame(clientDUIDLLT[8:], "2001:db8::77", "ff02::1:2", dhcpv6Msg(1, v6Opt(1, clientDUIDLLT), ianaOpt(1, nil), ianaOpt(2, nil)))},
+	}
+	var sessions []session
+	for _, st := range []v6StateJSON{
+		baseState,
+		func() v6StateJSON { s := baseState; s.Addresses = []string{"2001:db8:100::10", "2001:db8:100::20"}; s.DNSServers = nil; return s }(),
+		func() v6StateJSON { s := baseState; s.Addresses = nil; return s }(),
+	} {
+		sess := session{Name: fmt.Sprintf("%v", st.Addresses), State: st}
+		for _, in := range sessionInputs {
+			sc := simulate(st.state(), in.frame)
+			sc.Desc, sc.Frame = in.desc, hx(in.frame)
+			sess.Steps = append(sess.Steps, sc)
+		}
+		sessions = append(sessions, sess)
+	}
+
+	var runs []filterRun
+	for _, fc := range frames {
+		out, _ := filterVMs["dhcpv6"].Run(mustHex(fc.Frame))
+		runs = append(runs, filterRun{"dhcpv6", fc.Frame, out})
+	}
+	option, _ := BuildDHCPv6Option(23, []byte{1, 2, 3})
+	writeFixture(t, "dhcpv6.json", map[string]any{
+		"parse_messages":     parses,
+		"responses":          responses,
+		"reply_frames":       replyFrames,
+		"client_hw":          hws,
+		"frames":             frames,
+		"sessions":           sessions,
+		"filter_runs":        runs,
+		"duid":               hx(duid),
+		"duid_short_mac":     hx(buildDHCPv6DUID([]byte{1, 2})),
+		"build_option":       hx(option),
+		"all_servers_relays": hx(DHCPv6AllServersAndRelays()),
+	})
+}
+
+// ---------------------------------------------------------------- router advertisements
+
+type raLifetimeJSON struct {
+	PreferredUntil *int64 `json:"preferred_until"` // ns relative to now, nil = zero time
+	ValidUntil     *int64 `json:"valid_until"`
+}
+
+type raStateJSON struct {
+	MTU        int                       `json:"mtu"`
+	MAC        string                    `json:"mac"`
+	SrcIP      *string                   `json:"src_ip"`
+	DstIP      *string                   `json:"dst_ip"`
+	Managed    bool                      `json:"managed"`
+	Prefixes   []string                  `json:"prefixes"`
+	Routes     []string                  `json:"routes"`
+	DNSServers []string                  `json:"dns_servers"`
+	Lifetimes  map[string]raLifetimeJSON `json:"lifetimes"`
+	Deprecated []string                  `json:"deprecated"`
+}
+
+var raNow = time.Unix(1_800_000_000, 0)
+
+func relTime(p *int64) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	return raNow.Add(time.Duration(*p))
+}
+
+func (s raStateJSON) state() ipv6RouterAdvertisementState {
+	out := ipv6RouterAdvertisementState{IfIndex: 4, IfName: "br-lan", MTU: s.MTU, MAC: mustHex(s.MAC), Now: raNow, Deprecated: s.Deprecated,
+		Config: ipv6AssignmentRAConfig{TargetInterface: "br-lan", Managed: s.Managed, Prefixes: s.Prefixes, Routes: s.Routes, DNSServers: s.DNSServers}}
+	if s.SrcIP != nil {
+		out.SrcIP = mustHex(*s.SrcIP)
+	}
+	if s.DstIP != nil {
+		out.DstIP = mustHex(*s.DstIP)
+	}
+	if s.Lifetimes != nil {
+		out.Config.PrefixLifetimes = map[string]RAPrefixLifetime{}
+		for k, v := range s.Lifetimes {
+			out.Config.PrefixLifetimes[k] = RAPrefixLifetime{PreferredUntil: relTime(v.PreferredUntil), ValidUntil: relTime(v.ValidUntil)}
+		}
+	}
+	return out
+}
+
+func ns(d time.Duration) *int64 {
+	v := int64(d)
+	return &v
+}
+
+func genRA(t *testing.T) {
+	mac := hx([]byte{0x02, 0x00, 0x5e, 0x10, 0x00, 0x01})
+	src := hx(net.ParseIP("fe80::5eff:fe10:1"))
+	dst := hx(net.ParseIP("ff02::1"))
+	base := raStateJSON{MTU: 1500, MAC: mac, SrcIP: &src, DstIP: &dst}
+	with := func(f func(*raStateJSON)) raStateJSON {
+		s := base
+		f(&s)
+		return s
+	}
+	type payloadCase struct {
+		Name     string      `json:"name"`
+		State    raStateJSON `json:"state"`
+		Payload  *string     `json:"payload"`
+		Frame    *string     `json:"frame"`
+		Err      *string     `json:"err"`
+		FrameErr *string     `json:"frame_err"`
+	}
+	var cases []payloadCase
+	nine := []string{"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "2001:db8::5", "2001:db8::6", "2001:db8::7", "2001:db8::8", "2001:db8::9"}
+	v4src := hx(net.ParseIP("192.0.2.1"))
+	short := "fe80"
+	for _, pc := range []payloadCase{
+		{Name: "slaac", State: with(func(s *raStateJSON) { s.Prefixes = []string{"2402:db8:100:1::/64"} })},
+		{Name: "managed route only", State: with(func(s *raStateJSON) { s.Managed = true; s.Routes = []string{"2402:db8::/64"} })},
+		{Name: "routes of all lengths", State: with(func(s *raStateJSON) {
+			s.Routes = []string{"::/0", "2001:db8::/32", "2001:db8::/48", "2001:db8::/64", "2001:db8::/65", "2001:db8::1/128", "2001:db8::/1", "10.0.0.0/8", "::ffff:10.0.0.0/104"}
+		})},
+		{Name: "bad route", State: with(func(s *raStateJSON) { s.Routes = []string{"2001:db8::/64", "nope"} })},
+		{Name: "rdnss", State: with(func(s *raStateJSON) {
+			s.Prefixes = []string{"2001:db8:100::/64"}
+			s.DNSServers = []string{"2001:4860:4860::8888", "2400:3200::1"}
+		})},
+		{Name: "rdnss nine", State: with(func(s *raStateJSON) { s.DNSServers = nine })},
+		{Name: "rdnss bad first", State: with(func(s *raStateJSON) { s.DNSServers = []string{"8.8.8.8"} })},
+		{Name: "rdnss bad ninth ignored", State: with(func(s *raStateJSON) { s.DNSServers = append(append([]string{}, nine[:8]...), "bogus") })},
+		{Name: "rdnss mapped", State: with(func(s *raStateJSON) { s.DNSServers = []string{"::ffff:1.1.1.1"} })},
+		{Name: "rdnss spaces", State: with(func(s *raStateJSON) { s.DNSServers = []string{" 2001:db8::53"} })},
+		{Name: "deprecated", State: with(func(s *raStateJSON) {
+			s.Prefixes = []string{"2001:db8:2::/64"}
+			s.Deprecated = []string{"2001:db8:1::/64", "garbage", "2001:db8::/48", "10.0.0.0/64", "2001:db8:3::1/64"}
+		})},
+		{Name: "prefix host bits", State: with(func(s *raStateJSON) { s.Prefixes = []string{"2001:db8:5::abcd/64", "2001:db8:6::/64"} })},
+		{Name: "prefix /48", State: with(func(s *raStateJSON) { s.Prefixes = []string{"2001:db8::/48"} })},
+		{Name: "prefix ipv4", State: with(func(s *raStateJSON) { s.Prefixes = []string{"10.0.0.0/24"} })},
+		{Name: "prefix garbage", State: with(func(s *raStateJSON) { s.Prefixes = []string{"garbage"} })},
+		{Name: "prefix spaces", State: with(func(s *raStateJSON) { s.Prefixes = []string{" 2001:db8::/64"} })},
+		{Name: "prefix mapped /64", State: with(func(s *raStateJSON) { s.Prefixes = []string{"::ffff:0:0/64"} })},
+		{Name: "lifetimes", State: with(func(s *raStateJSON) {
+			s.Prefixes = []string{"2001:db8:1::/64", "2001:db8:2::/64", "2001:db8:3::/64", "2001:db8:4::/64", "2001:db8:5::/64", "2001:db8:6::/64", "2001:db8:7:0::/64"}
+			s.Lifetimes = map[string]raLifetimeJSON{
+				"2001:db8:1::/64":   {PreferredUntil: ns(10 * time.Minute), ValidUntil: ns(20 * time.Minute)},
+				"2001:db8:2::/64":   {PreferredUntil: ns(24 * time.Hour), ValidUntil: ns(48 * time.Hour)},
+				"2001:db8:3::/64":   {ValidUntil: ns(20 * time.Minute)},
+				"2001:db8:4::/64":   {PreferredUntil: ns(90*time.Second + 900*time.Millisecond)},
+				"2001:db8:5::/64":   {PreferredUntil: ns(-time.Minute), ValidUntil: ns(10 * time.Minute)},
+				"2001:db8:6::/64":   {PreferredUntil: ns(-time.Hour), ValidUntil: ns(-time.Minute)},
+				"2001:db8:7::/64":   {PreferredUntil: ns(time.Second)},
+				"2001:db8:7:0::/64": {PreferredUntil: ns(-time.Nanosecond), ValidUntil: ns(1500 * time.Millisecond)},
+			}
+		})},
+		{Name: "no mtu no mac", State: with(func(s *raStateJSON) { s.MTU = 0; s.MAC = ""; s.Prefixes = []string{"2001:db8:1::/64"} })},
+		{Name: "short mac", State: with(func(s *raStateJSON) { s.MAC = "0102030405" })},
+		{Name: "long mac", State: with(func(s *raStateJSON) { s.MAC = "0102030405060708" })},
+		{Name: "jumbo mtu", State: with(func(s *raStateJSON) { s.MTU = 9000 })},
+		{Name: "nil src", State: with(func(s *raStateJSON) { s.SrcIP = nil })},
+		{Name: "v4 src", State: with(func(s *raStateJSON) { s.SrcIP = &v4src })},
+		{Name: "short src", State: with(func(s *raStateJSON) { s.SrcIP = &short })},
+		{Name: "everything", State: with(func(s *raStateJSON) {
+			s.Managed = true
+			s.Prefixes = []string{"2001:db8:a::/64", "2001:db8:b::/64"}
+			s.Routes = []string{"2001:db8::/56"}
+			s.DNSServers = []string{"2001:db8::53"}
+			s.Deprecated = []string{"2001:db8:c::/64"}
+		})},
+	} {
+		payload, err := buildIPv6RouterAdvertisementPayload(pc.State.state())
+		pc.Err = errText(err)
+		if err == nil {
+			p := hx(payload)
+			pc.Payload = &p
+			frame, ferr := buildIPv6RouterAdvertisementFrame(pc.State.state(), payload)
+			pc.FrameErr = errText(ferr)
+			if ferr == nil {
+				f := hx(frame)
+				pc.Frame = &f
+			}
+		}
+		cases = append(cases, pc)
+	}
+
+	// Router solicitation detection.
+	type rsCase struct {
+		Frame  string `json:"frame"`
+		Want   bool   `json:"want"`
+		Filter int    `json:"filter"`
+	}
+	rs := func(mut func([]byte)) []byte {
+		f := make([]byte, 14+40+8)
+		binary.BigEndian.PutUint16(f[12:14], 0x86dd)
+		f[14] = 0x60
+		binary.BigEndian.PutUint16(f[14+4:14+6], 8)
+		f[14+6] = 58
+		f[14+7] = 255
+		f[14+40] = 133
+		if mut != nil {
+			mut(f)
+		}
+		return f
+	}
+	var rss []rsCase
+	for _, f := range [][]byte{
+		rs(nil), rs(func(b []byte) { b[14+40] = 134 }), rs(func(b []byte) { b[14+7] = 64 }), rs(func(b []byte) { b[14+41] = 1 }),
+		rs(func(b []byte) { b[14] = 0x40 }), rs(func(b []byte) { b[14+6] = 17 }), rs(func(b []byte) { b[12] = 8 }),
+		rs(func(b []byte) { binary.BigEndian.PutUint16(b[14+4:14+6], 7) }), rs(func(b []byte) { binary.BigEndian.PutUint16(b[14+4:14+6], 9) }),
+		rs(nil)[:14+40+7], append(rs(func(b []byte) { binary.BigEndian.PutUint16(b[14+4:14+6], 16) }), make([]byte, 8)...),
+		append(rs(nil), 1, 2, 3), {},
+	} {
+		out, _ := filterVMs["router_solicitation"].Run(f)
+		rss = append(rss, rsCase{Frame: hx(f), Want: isIPv6RouterSolicitationFrame(f), Filter: out})
+	}
+
+	// Stale prefixes.
+	type retireCase struct {
+		Stale    map[string]int64 `json:"stale"`
+		Previous []string         `json:"previous"`
+		Current  []string         `json:"current"`
+		Out      map[string]int64 `json:"out"`
+	}
+	toTimes := func(m map[string]int64) map[string]time.Time {
+		if m == nil {
+			return nil
+		}
+		out := map[string]time.Time{}
+		for k, v := range m {
+			out[k] = raNow.Add(time.Duration(v))
+		}
+		return out
+	}
+	var many []string
+	for i := 0; i < ipv6RAMaxStalePrefixes+4; i++ {
+		many = append(many, fmt.Sprintf("2001:db8:%x::/64", i+1))
+	}
+	sameTime := map[string]int64{}
+	for i := 0; i < 18; i++ {
+		sameTime[fmt.Sprintf("2001:db8:%x::/64", 100+i)] = int64(time.Hour)
+	}
+	var retires []retireCase
+	for _, rc := range []retireCase{
+		{Previous: []string{"2001:db8:1::/64"}, Current: []string{"2001:db8:2::/64"}},
+		{Stale: map[string]int64{"2001:db8:1::/64": int64(4 * time.Hour)}, Current: []string{"2001:db8:1:0::/64"}},
+		{Stale: map[string]int64{"2001:db8:1::/64": 0}},
+		{Stale: map[string]int64{"2001:db8:1::/64": 1}},
+		{Previous: []string{"2001:db8:1:0::/64"}, Current: []string{"2001:db8:1::/64"}},
+		{Previous: many},
+		{Stale: sameTime, Previous: []string{"2001:db8:ffff::/64"}},
+		{Stale: map[string]int64{"2001:db8:9::/64": int64(time.Minute), "2001:db8:8::/64": int64(2 * time.Minute)}, Previous: append([]string{" 2001:db8:1::/64 ", "garbage", "10.0.0.0/24", "2001:db8::/48"}, many[:14]...)},
+		{Previous: []string{"::ffff:10.0.0.0/120", "2001:DB8:A::1/64"}, Current: []string{"2001:db8:a::/64"}},
+		{Previous: []string{"2001:db8:a::1/64", "2001:db8:a::/64"}},
+		{Stale: map[string]int64{"bogus-key": int64(time.Hour)}, Current: []string{"bogus-key"}},
+	} {
+		out := retireIPv6RAPrefixes(toTimes(rc.Stale), rc.Previous, rc.Current, raNow)
+		if out != nil {
+			rc.Out = map[string]int64{}
+			for k, v := range out {
+				rc.Out[k] = int64(v.Sub(raNow))
+			}
+		}
+		retires = append(retires, rc)
+	}
+
+	writeFixture(t, "ra.json", map[string]any{
+		"payloads":            cases,
+		"router_solicitation": rss,
+		"retire":              retires,
+		"slla_option":         hx(BuildIPv6SourceLLAOption(mustHex(mac))),
+		"slla_option_long":    hx(BuildIPv6SourceLLAOption([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9})),
+		"slla_option_short":   hx(BuildIPv6SourceLLAOption([]byte{1, 2})),
+		"htons":               []uint16{Htons(0x0003), Htons(0x0800), Htons(0x86dd), Htons(0x1234)},
+	})
+}

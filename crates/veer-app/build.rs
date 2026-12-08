@@ -1,0 +1,158 @@
+//! Embeds the eBPF objects the Go daemon embeds with //go:embed
+//! (internal/app/ebpf/*.o). They are build artifacts (scripts/build-ebpf.sh,
+//! release.sh), not in git. For a Linux target each object is copied from
+//! `VEER_EBPF_OBJECT_DIR` (default: the checkout's internal/app/ebpf) into
+//! OUT_DIR, where the code `include_bytes!`s it. A missing object is a
+//! build warning and embeds as empty, which the runtime reports the way Go
+//! does for an empty embed ("embedded tc eBPF object is empty; build ...").
+//! Other targets embed nothing.
+//!
+//! With the `veer_kfuncs` feature (Go's `veer_kfuncs` build tag) a Linux
+//! build also embeds the optional module's ABI probes
+//! (internal/app/ebpf/veer-kfuncs-*-probe-bpf.o, kernel_module_linux.go) and
+//! the module source of kernel/source.go `HelperSource`
+//! (kernel/veer_kfuncs/{Kbuild,Makefile,build.sh,veer_kfuncs.c}), copied to
+//! OUT_DIR/veer_kfuncs/.
+//!
+//! The plugin worker (Go internal/app/plugin_native_worker_embed.go,
+//! `//go:embed pluginworker`): release builds place veer-plugin-worker
+//! builds under internal/app/pluginworker/<triple>/ before compiling
+//! (scripts/build-native-plugins.sh), as for the Go build. A Linux build
+//! embeds the ones of its architecture that exist there (gnu and musl; the
+//! host's libc picks one at run time) and lists them in
+//! OUT_DIR/plugin_native_workers.rs; without any, nothing is embedded and
+//! the worker comes from VEER_PLUGIN_WORKER or a file next to the
+//! executable, as in Go.
+//!
+//! The WebUI (Go api.go `//go:embed web`, 3d-2a): internal/app/web is
+//! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs,
+/// the XDP plugin dispatcher of kernel_plugin_xdp_linux.rs);
+/// later groups add theirs.
+const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o"];
+
+/// The probes of the optional kernel module (kernel_module_linux.rs), with
+/// the `veer_kfuncs` feature.
+const KFUNCS_OBJECTS: &[&str] = &["veer-kfuncs-probe-bpf.o", "veer-kfuncs-ingress-probe-bpf.o", "veer-kfuncs-wan-probe-bpf.o"];
+
+/// kernel/source.go `HelperSource`, with the `veer_kfuncs` feature.
+const KFUNCS_SOURCE: &[&str] = &["Kbuild", "Makefile", "build.sh", "veer_kfuncs.c"];
+
+fn copy_or_empty(src: &Path, dst: &Path, linux: bool, what: &str) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    let data = if linux {
+        match fs::read(src) {
+            Ok(data) => data,
+            Err(err) => {
+                println!("cargo:warning={what} {} unavailable ({err}); embedding it empty", src.display());
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    fs::write(dst, data).expect("write embedded file");
+}
+
+/// The worker builds a Linux target of `arch` can embed.
+fn plugin_worker_triples(arch: &str) -> Vec<String> {
+    match arch {
+        "x86_64" | "aarch64" => vec![format!("{arch}-linux-gnu"), format!("{arch}-linux-musl")],
+        _ => Vec::new(),
+    }
+}
+
+fn embed_plugin_workers(manifest: &Path, out: &Path, linux: bool) {
+    let dir = manifest.join("..").join("..").join("internal").join("app").join("pluginworker");
+    // The directory (tracked, with its README) changes when a build lands in it.
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let mut entries = String::new();
+    if linux {
+        for triple in plugin_worker_triples(&arch) {
+            let source = dir.join(&triple).join("veer-plugin-worker");
+            let Ok(data) = fs::read(&source) else { continue };
+            if data.is_empty() {
+                continue;
+            }
+            let dest_dir = out.join("pluginworker").join(&triple);
+            fs::create_dir_all(&dest_dir).expect("create OUT_DIR/pluginworker");
+            fs::write(dest_dir.join("veer-plugin-worker"), data).expect("write embedded plugin worker");
+            entries.push_str(&format!(
+                "    ({triple:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pluginworker/{triple}/veer-plugin-worker\"))),\n"
+            ));
+        }
+    }
+    let code = format!(
+        "/// The plugin worker builds embedded at build time: (triple, executable).\npub const EMBEDDED_PLUGIN_NATIVE_WORKERS: &[(&str, &[u8])] = &[\n{entries}];\n"
+    );
+    fs::write(out.join("plugin_native_workers.rs"), code).expect("write plugin_native_workers.rs");
+}
+
+fn main() {
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let linux = env::var("CARGO_CFG_TARGET_OS").map(|os| os == "linux").unwrap_or(false);
+    let kfuncs = env::var_os("CARGO_FEATURE_VEER_KFUNCS").is_some();
+    println!("cargo:rerun-if-env-changed=VEER_EBPF_OBJECT_DIR");
+    let dir = env::var_os("VEER_EBPF_OBJECT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("..").join("..").join("internal").join("app").join("ebpf"));
+    for name in OBJECTS {
+        copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
+    }
+    embed_plugin_workers(&manifest, &out, linux);
+    embed_web_ui(&manifest, &out);
+    if kfuncs {
+        for name in KFUNCS_OBJECTS {
+            copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
+        }
+        let source = manifest.join("..").join("..").join("kernel").join("veer_kfuncs");
+        let dest = out.join("veer_kfuncs");
+        fs::create_dir_all(&dest).expect("create OUT_DIR/veer_kfuncs");
+        for name in KFUNCS_SOURCE {
+            copy_or_empty(&source.join(name), &dest.join(name), linux, "veer_kfuncs source");
+        }
+    }
+}
+
+/// The WebUI (Go internal/app/api.go `//go:embed web`): every file under
+/// internal/app/web except names starting with '.' or '_' (Go's rule for
+/// a directory pattern), listed in OUT_DIR/web_files.rs for api.rs.
+fn embed_web_ui(manifest: &Path, out: &Path) {
+    fn collect(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.starts_with('_') {
+                continue;
+            }
+            let path = entry.path();
+            let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if path.is_dir() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                collect(&path, &child, files);
+            } else {
+                files.push((child, path));
+            }
+        }
+    }
+    let root = manifest.join("..").join("..").join("internal").join("app").join("web");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut files = Vec::new();
+    collect(&root, "", &mut files);
+    files.sort();
+    let mut src = String::from("/// internal/app/web as Go embeds it (`//go:embed web`).\npub static WEB_FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let abs = path;
+        src.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", abs.display().to_string()));
+    }
+    src.push_str("];\n");
+    fs::write(out.join("web_files.rs"), src).expect("write web_files.rs");
+}

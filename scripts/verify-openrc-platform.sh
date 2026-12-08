@@ -35,7 +35,21 @@ cleanup() {
     rm -rf -- "$INSTALL_DIR"
 }
 trap cleanup EXIT
+# The service runs a prebuilt test binary, as in verify-service-platform.sh:
+# the veer-app library test binary, the Rust ports of the two tests through
+# libtest filters. It must embed the plugin worker.
+if [[ -n "${VEER_PLATFORM_TEST_FORMAT:-}" && "$VEER_PLATFORM_TEST_FORMAT" != rust ]]; then
+    echo "VEER_PLATFORM_TEST_FORMAT=$VEER_PLATFORM_TEST_FORMAT: only the Rust test binary is supported now (the Go daemon left the tree)" >&2
+    exit 1
+fi
+lifecycle_args='--exact plugin_control_netns_linux::tests::plugin_host_mount_namespace_service_lifecycle --nocapture --test-threads=1'
+worker_args='--ignored --exact plugin_native_engine::tests::linux::root_plugin_native_worker_service_launch --nocapture --test-threads=1'
 install -m 755 "${VEER_PLATFORM_TEST_BINARY:?requires a prebuilt test binary}" "${INSTALL_DIR}/veer"
+# An --exact filter that matches nothing passes with "0 passed".
+for args in "$lifecycle_args" "$worker_args"; do
+    # shellcheck disable=SC2086
+    [[ $("${INSTALL_DIR}/veer" --list $args | grep -c ': test$') == 1 ]] || { echo "no test matches: $args" >&2; exit 1; }
+done
 python3 "$ROOT_DIR/scripts/verify-platform-behavior.py" --library deploy > "${INSTALL_DIR}/service-functions.sh"
 # shellcheck source=/dev/null
 source "${INSTALL_DIR}/service-functions.sh"
@@ -49,21 +63,22 @@ if [ -z "${VEER_OPENRC_CGROUP:-}" ]; then
     printf '1\n' > "$VEER_PLATFORM_TEST_RESULT"
     exit 1
 fi
-"$VEER_PLATFORM_TEST_LAUNCHER" -test.v -test.run="$VEER_PLATFORM_TEST_PATTERN" -test.count=1 -test.timeout=2m >> "$VEER_PLATFORM_TEST_LOG" 2>&1 || status=$?
+# shellcheck disable=SC2086 # the test binary's arguments, split on purpose
+"$VEER_PLATFORM_TEST_LAUNCHER" $VEER_PLATFORM_TEST_ARGS >> "$VEER_PLATFORM_TEST_LOG" 2>&1 || status=$?
 printf '%s\n' "$status" > "$VEER_PLATFORM_TEST_RESULT"
 exec sleep 86400
 EOF
 chmod 755 "${INSTALL_DIR}/hold-test"
 
 run_phase() {
-    local phase="$1" pattern="$2"
+    local phase="$1" args="$2"
     local test_log="${INSTALL_DIR}/${phase}.log" result="${INSTALL_DIR}/${phase}.result"
     write_service_definition
     cat >> "$SERVICE_FILE" <<EOF
 command="${INSTALL_DIR}/hold-test"
 command_args=""
 export VEER_PLATFORM_TEST_LAUNCHER="${INSTALL_DIR}/veer-openrc-launch"
-export VEER_PLATFORM_TEST_PATTERN="${pattern}"
+export VEER_PLATFORM_TEST_ARGS="${args}"
 export VEER_PLATFORM_TEST_LOG="${test_log}"
 export VEER_PLATFORM_TEST_RESULT="${result}"
 export VEER_RUN_SERVICE_PLATFORM_TEST=1
@@ -77,11 +92,11 @@ EOF
     [[ -f "$result" ]] || { cat "$test_log"; return 1; }
     cat "$test_log"
     [[ $(< "$result") == 0 ]]
-    if grep -F -- '--- SKIP:' "$test_log"; then
+    if grep -E '^skip(ped)?([: ]|$)' "$test_log"; then
         echo 'OpenRC deployment service test was skipped' >&2
         return 1
     fi
-    grep -F -- '--- PASS:' "$test_log"
+    grep -F -- 'test result: ok. 1 passed' "$test_log"
     if [[ "$phase" == create ]]; then
         local group
         for group in "/sys/fs/cgroup/${SERVICE_NAME}" "/sys/fs/cgroup/openrc.${SERVICE_NAME}"; do
@@ -106,12 +121,12 @@ EOF
 }
 
 for phase in create reuse delete; do
-    run_phase "$phase" '^TestPluginHostMountNamespaceServiceLifecycle$'
+    run_phase "$phase" "$lifecycle_args"
     if [[ "$phase" == delete ]]; then
         [[ ! -e "/run/netns/${SERVICE_NAME}" ]]
     else
         ip netns exec "$SERVICE_NAME" true
     fi
 done
-run_phase plugin-worker '^TestPluginNativeWorkerServiceLaunch$'
+run_phase plugin-worker "$worker_args"
 echo 'OpenRC deployment service namespace lifecycle, retained worker and plugin worker: passed'

@@ -1,0 +1,921 @@
+//! Port of internal/app/plugin_control_process{,_linux,_other}.go: managed
+//! processes (`process.start/status/list/stop/restart/logs`), owned by a
+//! plugin control generation rather than an action's deadline. Each runs
+//! under a keeper (plugin_process_keeper) in its own cgroup with a private
+//! directory for its configuration (`{config}` in the arguments), a fixed
+//! environment and no shell; a supervisor thread restarts it on failure
+//! within a budget that a run of 10 minutes refills, with backoff 1 s .. 16 s.
+//! A hot restart hands running processes to the successor
+//! (plugin_process_handoff_linux), which keeps them for the first
+//! generation that starts the same specification.
+//!
+//! Go's `select` over channels becomes one state and condition variable
+//! per process; the owner's stop (the VM's stop channel in Go) is polled.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use sha2::{Digest, Sha256};
+use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
+use veer_gocompat::json::{self, Decoder, GoValue};
+
+use crate::gosync::{Condvar, Mutex};
+use crate::model::Config;
+pub use crate::model::{PluginProcessRequest, PluginProcessStatus};
+use crate::plugin_control_exec::pending::record_plugin_audit;
+use crate::plugin_control_exec::{validate_plugin_exec_request, PluginExecRequest, PLUGIN_EXEC_MAX_OUTPUT_BYTES};
+use crate::plugin_control_runtime::{throwf, HostResult, Latch, PluginControlHost};
+use crate::plugin_process_binaries::PluginBinaryStore;
+use crate::plugin_process_keeper::PluginKeeperRun;
+
+#[cfg(target_os = "linux")]
+pub use crate::plugin_control_process_linux as platform;
+#[cfg(not(target_os = "linux"))]
+pub use crate::plugin_control_process_other as platform;
+
+pub const PLUGIN_PROCESS_CONFIG_LIMIT: usize = 1 << 20;
+
+/// Go `pluginProcessStableRun` (ms): how long a run must last to end a
+/// crash streak; tests shorten it.
+pub static PLUGIN_PROCESS_STABLE_RUN_MS: AtomicU64 = AtomicU64::new(10 * 60 * 1000);
+
+/// How often a waiting supervisor looks at its owner's stop (Go's channel).
+const PLUGIN_PROCESS_OWNER_POLL: Duration = Duration::from_millis(250);
+
+fn plugin_process_stable_run() -> Duration {
+    Duration::from_millis(PLUGIN_PROCESS_STABLE_RUN_MS.load(Ordering::Relaxed))
+}
+
+/// Go `pluginProcessIDPattern`: `^[a-z][a-z0-9_-]{0,31}$`.
+pub fn plugin_process_id_matches(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty() && bytes.len() <= 32 && bytes[0].is_ascii_lowercase() && bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Go's owner stop channel (`<-chan struct{}`): whether the owner stopped.
+pub type OwnerStop = Option<Arc<dyn Fn() -> bool + Send + Sync>>;
+
+fn owner_stopped(stop: &OwnerStop) -> bool {
+    stop.as_ref().is_some_and(|stopped| stopped())
+}
+
+/// The cleanup of one run (Go `cleanup func()`): kills what is left and
+/// releases the run's resource limits.
+pub type RunCleanup = Box<dyn FnOnce() + Send>;
+
+/// Go `pluginProcessStatus.value()`.
+pub fn plugin_process_status_value(status: &PluginProcessStatus) -> GoValue {
+    GoValue::Object(
+        [
+            ("id", GoValue::String(status.id.clone())),
+            ("state", GoValue::String(status.state.clone())),
+            ("pid", GoValue::Int(status.pid)),
+            ("starts", GoValue::Int(status.starts)),
+            ("exit_code", GoValue::Int(status.exit_code)),
+            ("started_at", GoValue::Int(status.started_at)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect(),
+    )
+}
+
+fn stopped_status(id: &str) -> PluginProcessStatus {
+    PluginProcessStatus { id: id.to_string(), state: "stopped".into(), exit_code: -1, ..Default::default() }
+}
+
+/// Go `pluginProcessLog`: the last 64 KiB of a stream.
+#[derive(Default)]
+pub struct PluginProcessLog {
+    st: Mutex<(Vec<u8>, bool)>,
+}
+
+impl PluginProcessLog {
+    /// Go `Write`.
+    pub fn write(&self, data: &[u8]) {
+        let mut st = self.st.lock();
+        let (log, truncated) = &mut *st;
+        let limit = PLUGIN_EXEC_MAX_OUTPUT_BYTES;
+        if data.len() >= limit {
+            log.clear();
+            log.extend_from_slice(&data[data.len() - limit..]);
+            *truncated = true;
+        } else {
+            let excess = (log.len() + data.len()).saturating_sub(limit);
+            if excess > 0 {
+                log.drain(..excess);
+                *truncated = true;
+            }
+            log.extend_from_slice(data);
+        }
+    }
+
+    /// Go `snapshot`: the text (each run of invalid UTF-8 one U+FFFD, as
+    /// Go's `strings.ToValidUTF8`) and whether anything was dropped.
+    pub fn snapshot(&self) -> (String, bool) {
+        let st = self.st.lock();
+        (go_to_valid_utf8(&st.0), st.1)
+    }
+}
+
+/// Go `strings.ToValidUTF8(s, "�")`.
+pub fn go_to_valid_utf8(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    let mut in_run = false;
+    for chunk in data.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            out.push_str(chunk.valid());
+            in_run = false;
+        }
+        if !chunk.invalid().is_empty() && !in_run {
+            out.push('\u{FFFD}');
+            in_run = true;
+        }
+    }
+    out
+}
+
+/// Go `validatePluginProcessRequest`: the request with its defaults
+/// (restart "never", stop timeout 1000 ms) checked.
+pub fn validate_plugin_process_request(req: &mut PluginProcessRequest) -> Result<()> {
+    if !plugin_process_id_matches(&req.id) {
+        return Err(anyhow!("invalid process id"));
+    }
+    validate_plugin_exec_request(&PluginExecRequest { command: req.command.clone(), args: req.args.clone(), stdin: req.stdin.clone(), ..Default::default() })?;
+    if req.config.len() > PLUGIN_PROCESS_CONFIG_LIMIT {
+        return Err(anyhow!("config exceeds {PLUGIN_PROCESS_CONFIG_LIMIT} bytes"));
+    }
+    if req.restart.is_empty() {
+        req.restart = "never".into();
+    }
+    if req.restart != "never" && req.restart != "on-failure" {
+        return Err(anyhow!("restart must be never or on-failure"));
+    }
+    if !(0..=10).contains(&req.max_restarts) {
+        return Err(anyhow!("max_restarts must be between 0 and 10"));
+    }
+    if req.stop_timeout_ms == 0 {
+        req.stop_timeout_ms = 1000;
+    }
+    if !(1..=3000).contains(&req.stop_timeout_ms) {
+        return Err(anyhow!("stop_timeout_ms must be between 1 and 3000"));
+    }
+    if req.config.is_empty() && req.args.iter().any(|arg| arg.contains("{config}")) {
+        return Err(anyhow!("{{config}} requires nonempty config"));
+    }
+    Ok(())
+}
+
+/// Go `pluginProcessFingerprint`: sha256 of the request's JSON.
+pub fn plugin_process_fingerprint(req: &PluginProcessRequest) -> [u8; 32] {
+    Sha256::digest(json::marshal(req).unwrap_or_default()).into()
+}
+
+/// Go `pluginManagedProcessLimitOwner`: the cgroup leaf of a process.
+pub fn plugin_managed_process_limit_owner(key: &str) -> String {
+    let identity = Sha256::digest(key.as_bytes());
+    format!("managed-{}", identity[..24].iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Go `writePluginProcessConfig`.
+pub fn write_plugin_process_config(dir: &str, config: &str) -> Result<()> {
+    if config.is_empty() {
+        return Ok(());
+    }
+    let path = std::path::Path::new(dir).join("config");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = options.open(&path).and_then(|mut file| std::io::Write::write_all(&mut file, config.as_bytes()));
+    result.map_err(|err| anyhow!("write private process configuration: {}", veer_gocompat::os::path_error("open", &path.to_string_lossy(), &err)))
+}
+
+/// Go `pluginProcessClaim`.
+pub struct PluginProcessClaim {
+    pub req: PluginProcessRequest,
+    pub dir: String,
+    pub owner_stop: OwnerStop,
+}
+
+/// What Go's `pluginManagedProcess` keeps under `mu`, plus its channels.
+pub struct ManagedProcessState {
+    pub status: PluginProcessStatus,
+    pub generation: String,
+    pub restart_policy: String,
+    pub stop_timeout: Duration,
+    pub run: Option<Arc<PluginKeeperRun>>,
+    /// A process handed over by the previous daemon: no generation until a
+    /// plugin starts the same specification again.
+    pub adopted: bool,
+    pub handed_off: bool,
+    pub owner: String,
+    /// Restarts since the last run that lasted the stable run; only these
+    /// count against `max_restarts`.
+    pub restarts: i64,
+    /// Go `stop` (closed once).
+    stop: bool,
+    /// Go `restart` (buffered 1).
+    restart: bool,
+    /// Go `claims` (unbuffered): a claim waiting for `await_claim`, and
+    /// whether it still waits for one.
+    claim: Option<PluginProcessClaim>,
+    awaiting_claim: bool,
+}
+
+/// Go `pluginManagedProcess`.
+pub struct PluginManagedProcess {
+    pub st: Mutex<ManagedProcessState>,
+    cond: Condvar,
+    /// Go `done` (closed when the supervisor ends).
+    pub done: Latch,
+    pub fingerprint: [u8; 32],
+    pub command: String,
+    pub max_restarts: i64,
+    pub stdout: PluginProcessLog,
+    pub stderr: PluginProcessLog,
+    pub limit_owner: String,
+    pub limit_config: Option<Arc<Config>>,
+    registry: Weak<PluginProcessRegistry>,
+}
+
+impl std::fmt::Debug for PluginManagedProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginManagedProcess").field("command", &self.command).finish_non_exhaustive()
+    }
+}
+
+/// How a new managed process starts.
+pub struct ManagedProcessSpec {
+    pub fingerprint: [u8; 32],
+    pub command: String,
+    pub max_restarts: i64,
+    pub limit_owner: String,
+    pub limit_config: Option<Arc<Config>>,
+    pub state: ManagedProcessState,
+}
+
+impl ManagedProcessState {
+    /// An adopted process waits for a claim from the start (Go's
+    /// unbuffered `claims`, received once its watcher runs).
+    pub fn set_awaiting_claim(&mut self) {
+        self.awaiting_claim = true;
+    }
+
+    pub fn new(status: PluginProcessStatus, generation: &str, restart_policy: &str, stop_timeout: Duration, owner: &str) -> ManagedProcessState {
+        ManagedProcessState {
+            status,
+            generation: generation.to_string(),
+            restart_policy: restart_policy.to_string(),
+            stop_timeout,
+            run: None,
+            adopted: false,
+            handed_off: false,
+            owner: owner.to_string(),
+            restarts: 0,
+            stop: false,
+            restart: false,
+            claim: None,
+            awaiting_claim: false,
+        }
+    }
+}
+
+impl PluginManagedProcess {
+    pub fn new(spec: ManagedProcessSpec, registry: Weak<PluginProcessRegistry>) -> Arc<PluginManagedProcess> {
+        Arc::new(PluginManagedProcess {
+            st: Mutex::new(spec.state),
+            cond: Condvar::default(),
+            done: Latch::default(),
+            fingerprint: spec.fingerprint,
+            command: spec.command,
+            max_restarts: spec.max_restarts,
+            stdout: PluginProcessLog::default(),
+            stderr: PluginProcessLog::default(),
+            limit_owner: spec.limit_owner,
+            limit_config: spec.limit_config,
+            registry,
+        })
+    }
+
+    /// Wakes a supervisor waiting on this process.
+    pub fn wake(&self) {
+        let _st = self.st.lock();
+        self.cond.notify_all();
+    }
+
+    /// Go `snapshot`.
+    pub fn snapshot(&self) -> PluginProcessStatus {
+        self.st.lock().status.clone()
+    }
+
+    /// Go `close`.
+    pub fn close(&self) {
+        self.st.lock().stop = true;
+        self.cond.notify_all();
+    }
+
+    /// Go `ownedBy`.
+    pub fn owned_by(&self) -> String {
+        self.st.lock().generation.clone()
+    }
+
+    /// Go `unclaimed`.
+    pub fn unclaimed(&self) -> bool {
+        let st = self.st.lock();
+        st.adopted && st.generation.is_empty()
+    }
+
+    /// Go `isHandedOff`.
+    pub fn is_handed_off(&self) -> bool {
+        self.st.lock().handed_off
+    }
+
+    /// The current keeper run (Go `p.run`).
+    pub fn run(&self) -> Option<Arc<PluginKeeperRun>> {
+        self.st.lock().run.clone()
+    }
+
+    /// Go `restartsUsedLocked`: a run that has lasted the stable run ends
+    /// the streak.
+    fn restarts_used_locked(st: &mut ManagedProcessState, now_ms: i64) -> i64 {
+        if st.status.started_at > 0 && now_ms - st.status.started_at >= plugin_process_stable_run().as_millis() as i64 {
+            st.restarts = 0;
+        }
+        st.restarts
+    }
+
+    /// Go `requestRestart`: a health restart, which uses the failure
+    /// budget too.
+    pub fn request_restart(&self) -> Result<PluginProcessStatus> {
+        let mut st = self.st.lock();
+        if st.handed_off || (st.adopted && st.generation.is_empty()) {
+            return Err(anyhow!("process is not supervised by this plugin generation"));
+        }
+        if st.status.state == "restarting" || st.status.state == "backoff" {
+            return Ok(st.status.clone());
+        }
+        if Self::restarts_used_locked(&mut st, now_unix_ms()) >= self.max_restarts {
+            return Err(anyhow!("restart budget exhausted"));
+        }
+        if st.status.state != "running" {
+            return Err(anyhow!("process is not running"));
+        }
+        st.status.state = "restarting".into();
+        st.restart = true;
+        let status = st.status.clone();
+        drop(st);
+        self.cond.notify_all();
+        Ok(status)
+    }
+
+    /// Go `publishState`: the owning plugin learns the state.
+    pub fn publish_state(&self) {
+        let Some(registry) = self.registry.upgrade() else { return };
+        let owner = self.st.lock().owner.clone();
+        if owner.is_empty() {
+            return;
+        }
+        let notify = registry.notify.lock().clone();
+        if let Some(notify) = notify {
+            notify(&owner, &self.snapshot());
+        }
+    }
+
+    /// The supervisor's wait: (stopping, restart requested); neither means
+    /// the run exited.
+    fn wait_supervise_event(&self, run: &PluginKeeperRun, owner_stop: &OwnerStop) -> (bool, bool) {
+        let mut st = self.st.lock();
+        loop {
+            if st.stop || owner_stopped(owner_stop) {
+                return (true, false);
+            }
+            if st.restart {
+                st.restart = false;
+                return (false, true);
+            }
+            if run.has_exited() {
+                return (false, false);
+            }
+            st = self.cond.wait_timeout(st, PLUGIN_PROCESS_OWNER_POLL).0;
+        }
+    }
+
+    /// Go's backoff wait: false when stopped first.
+    fn wait_backoff(&self, delay: Duration, owner_stop: &OwnerStop) -> bool {
+        let deadline = Instant::now() + delay;
+        let mut st = self.st.lock();
+        loop {
+            if st.stop || owner_stopped(owner_stop) {
+                st.status.state = "stopped".into();
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            st = self.cond.wait_timeout(st, (deadline - now).min(PLUGIN_PROCESS_OWNER_POLL)).0;
+        }
+    }
+
+    /// Go `supervise`: waits for the run to exit or be stopped, restarts it
+    /// within the budget, and ends with the process.
+    pub fn supervise(self: &Arc<Self>, req: PluginProcessRequest, dir: String, run: Arc<PluginKeeperRun>, cleanup: RunCleanup, owner_stop: OwnerStop) {
+        let mut run = run;
+        let mut cleanup = Some(cleanup);
+        let mut handed_off = false;
+        run.watch(self);
+        loop {
+            let (stopping, mut requested) = self.wait_supervise_event(&run, &owner_stop);
+            if stopping && self.is_handed_off() {
+                // The successor adopts the keeper: the process, its cgroup
+                // and its directory stay.
+                handed_off = true;
+                run.release();
+                break;
+            }
+            if stopping || requested {
+                self.st.lock().status.state = if stopping { "stopping".into() } else { "restarting".into() };
+                run.stop(Duration::from_millis(req.stop_timeout_ms as u64));
+            }
+            // Reap descendants even if the leader exited on its own.
+            if let Some(cleanup) = cleanup.take() {
+                cleanup();
+            }
+            let (restart, used) = {
+                let mut st = self.st.lock();
+                // A health request may race the leader's natural exit:
+                // consumed here, never in a later run.
+                if st.restart {
+                    st.restart = false;
+                    requested = true;
+                }
+                st.status.pid = 0;
+                st.status.exit_code = run.code();
+                st.status.state = if stopping { "stopped".into() } else { "exited".into() };
+                let used = Self::restarts_used_locked(&mut st, now_unix_ms());
+                let restart = !stopping && (requested || (req.restart == "on-failure" && st.status.exit_code != 0)) && used < req.max_restarts;
+                if restart {
+                    st.status.state = "backoff".into();
+                    st.restarts += 1;
+                }
+                (restart, used)
+            };
+            self.publish_state();
+            if !restart {
+                break;
+            }
+            if !self.wait_backoff(Duration::from_secs(1u64 << used.clamp(0, 4)), &owner_stop) {
+                break;
+            }
+            match self.launch(&req, &dir) {
+                Err(_) => {
+                    self.st.lock().status.state = "failed".into();
+                    self.publish_state();
+                    break;
+                }
+                Ok((next, next_cleanup)) => {
+                    run = next;
+                    cleanup = Some(next_cleanup);
+                    run.watch(self);
+                    self.publish_state();
+                }
+            }
+        }
+        if !handed_off {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        self.done.set();
+    }
+}
+
+/// Unix milliseconds now.
+pub fn now_unix_ms() -> i64 {
+    veer_gocompat::time::GoTime::now().unix_milli()
+}
+
+/// What Go's `pluginProcessRegistry` keeps under `mu`.
+#[derive(Default)]
+pub struct RegistryState {
+    pub closed: bool,
+    pub entries: HashMap<String, Arc<PluginManagedProcess>>,
+    pub binaries: Option<Arc<PluginBinaryStore>>,
+}
+
+/// Go's state notifier.
+pub type PluginProcessStateNotifier = Arc<dyn Fn(&str, &PluginProcessStatus) + Send + Sync>;
+
+/// Go `pluginProcessRegistry`.
+pub struct PluginProcessRegistry {
+    pub mu: Mutex<RegistryState>,
+    pub cfg: Option<Arc<Config>>,
+    notify: Mutex<Option<PluginProcessStateNotifier>>,
+    pub self_ref: Weak<PluginProcessRegistry>,
+}
+
+impl std::fmt::Debug for PluginProcessRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginProcessRegistry").finish_non_exhaustive()
+    }
+}
+
+/// Go `newPluginProcessRegistry`: adopts the processes the previous daemon
+/// handed off before plugins reconcile and ask for them.
+pub fn new_plugin_process_registry(cfg: Option<Arc<Config>>) -> Arc<PluginProcessRegistry> {
+    let registry = PluginProcessRegistry::empty(cfg);
+    registry.adopt_handed_off_processes();
+    registry
+}
+
+impl PluginProcessRegistry {
+    /// Go `&pluginProcessRegistry{cfg: cfg}` (no adoption).
+    pub fn empty(cfg: Option<Arc<Config>>) -> Arc<PluginProcessRegistry> {
+        Arc::new_cyclic(|self_ref| PluginProcessRegistry { mu: Mutex::default(), cfg, notify: Mutex::new(None), self_ref: self_ref.clone() })
+    }
+
+    /// Go `setStateNotifier`.
+    pub fn set_state_notifier(&self, notify: PluginProcessStateNotifier) {
+        *self.notify.lock() = Some(notify);
+    }
+
+    /// Go `get`.
+    pub fn get(&self, owner: &str, id: &str) -> Option<Arc<PluginManagedProcess>> {
+        self.mu.lock().entries.get(&format!("{owner}/{id}")).cloned()
+    }
+
+    /// The registry's entries (tests).
+    pub fn entry_count(&self) -> usize {
+        self.mu.lock().entries.len()
+    }
+
+    /// Go `Start`: starts the process, returns the one this generation
+    /// already runs with the same specification, or claims an adopted one.
+    pub fn start(&self, owner: &str, generation: &str, mut req: PluginProcessRequest, owner_stop: OwnerStop) -> Result<PluginProcessStatus> {
+        validate_plugin_process_request(&mut req)?;
+        let fingerprint = plugin_process_fingerprint(&req);
+        // An adopted process goes to the first generation that starts the
+        // same specification; anything else replaces it.
+        if let Some(old) = self.get(owner, &req.id).filter(|old| old.unclaimed()) {
+            if old.fingerprint == fingerprint {
+                if let Some(status) = self.claim(&old, generation, &req, owner_stop.clone()) {
+                    return Ok(status);
+                }
+            }
+            self.stop(owner, &req.id);
+        }
+        let mut st = self.mu.lock();
+        if st.closed {
+            return Err(anyhow!("process registry is closed"));
+        }
+        if owner_stopped(&owner_stop) {
+            return Err(anyhow!("plugin has stopped"));
+        }
+        let key = format!("{owner}/{}", req.id);
+        if let Some(old) = st.entries.get(&key) {
+            if old.owned_by() != generation || old.fingerprint != fingerprint {
+                return Err(anyhow!("process id is already owned by another specification or generation; stop it first"));
+            }
+            return Ok(old.snapshot());
+        }
+        let count = st.entries.keys().filter(|name| name.starts_with(&format!("{owner}/"))).count();
+        if count >= 8 || st.entries.len() >= 32 {
+            return Err(anyhow!("managed process limit reached"));
+        }
+        let dir = platform::new_plugin_managed_process_directory().map_err(|err| anyhow!("create private process directory: {err:#}"))?;
+        if let Err(err) = write_plugin_process_config(&dir, &req.config) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        let process = PluginManagedProcess::new(
+            ManagedProcessSpec {
+                fingerprint,
+                command: req.command.clone(),
+                max_restarts: req.max_restarts,
+                limit_owner: plugin_managed_process_limit_owner(&key),
+                limit_config: self.cfg.clone(),
+                state: ManagedProcessState::new(
+                    PluginProcessStatus { id: req.id.clone(), state: "starting".into(), exit_code: -1, ..Default::default() },
+                    generation,
+                    &req.restart,
+                    Duration::from_millis(req.stop_timeout_ms as u64),
+                    owner,
+                ),
+            },
+            self.self_ref.clone(),
+        );
+        let (run, cleanup) = match process.launch(&req, &dir) {
+            Ok(launched) => launched,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+        st.entries.insert(key, process.clone());
+        let status = process.snapshot();
+        let supervised = process.clone();
+        std::thread::Builder::new()
+            .name("veer-plugin-process".into())
+            .spawn(move || supervised.supervise(req, dir, run, cleanup, owner_stop))
+            .map_err(|err| anyhow!("start process supervisor: {err}"))?;
+        Ok(status)
+    }
+
+    /// Go `claim`: hands an adopted process to the generation that asked
+    /// for its exact specification. The new private directory serves later
+    /// restarts; the running process keeps what its predecessor gave it.
+    fn claim(&self, process: &Arc<PluginManagedProcess>, generation: &str, req: &PluginProcessRequest, owner_stop: OwnerStop) -> Option<PluginProcessStatus> {
+        if self.mu.lock().closed {
+            return None;
+        }
+        let dir = platform::new_plugin_managed_process_directory().ok()?;
+        if write_plugin_process_config(&dir, &req.config).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        {
+            let mut st = process.st.lock();
+            if st.awaiting_claim && st.claim.is_none() && !process.done.is_set() {
+                st.claim = Some(PluginProcessClaim { req: req.clone(), dir, owner_stop });
+                st.generation = generation.to_string();
+                st.restart_policy = req.restart.clone();
+                st.stop_timeout = Duration::from_millis(req.stop_timeout_ms as u64);
+                drop(st);
+                process.cond.notify_all();
+                return Some(process.snapshot());
+            }
+        }
+        // Go's send blocks until the watcher ends without taking it.
+        while !process.done.wait_timeout(Duration::from_secs(1)) {}
+        let _ = std::fs::remove_dir_all(&dir);
+        None
+    }
+
+    /// Go `awaitClaim`: watches an adopted process until a plugin claims it;
+    /// one nobody claims before `deadline` is stopped (a removed or
+    /// disabled plugin cannot leave one running).
+    pub fn await_claim(&self, key: &str, process: &Arc<PluginManagedProcess>, cleanup: RunCleanup, deadline: Duration) {
+        if let Some((owner, _)) = key.split_once('/') {
+            process.st.lock().owner = owner.to_string();
+        }
+        let Some(run) = process.run() else {
+            process.done.set();
+            return;
+        };
+        run.watch(process);
+        let until = Instant::now() + deadline;
+        let mut state = "stopped";
+        let mut expired = false;
+        {
+            let mut st = process.st.lock();
+            st.awaiting_claim = true;
+            loop {
+                if let Some(claim) = st.claim.take() {
+                    st.awaiting_claim = false;
+                    drop(st);
+                    process.supervise(claim.req, claim.dir, run, cleanup, claim.owner_stop);
+                    return;
+                }
+                if run.has_exited() {
+                    st.awaiting_claim = false;
+                    state = "exited";
+                    break;
+                }
+                if st.stop {
+                    st.awaiting_claim = false;
+                    if st.handed_off {
+                        drop(st);
+                        run.release();
+                        process.done.set();
+                        return;
+                    }
+                    let timeout = st.stop_timeout;
+                    drop(st);
+                    run.stop(timeout);
+                    st = process.st.lock();
+                    break;
+                }
+                let now = Instant::now();
+                if now >= until {
+                    st.awaiting_claim = false;
+                    expired = true;
+                    let timeout = st.stop_timeout;
+                    drop(st);
+                    run.stop(timeout);
+                    st = process.st.lock();
+                    break;
+                }
+                st = process.cond.wait_timeout(st, (until - now).min(PLUGIN_PROCESS_OWNER_POLL)).0;
+            }
+            drop(st);
+        }
+        cleanup();
+        {
+            let mut st = process.st.lock();
+            st.status.pid = 0;
+            st.status.exit_code = run.code();
+            st.status.state = state.into();
+        }
+        process.done.set();
+        if expired {
+            let mut st = self.mu.lock();
+            if st.entries.get(key).is_some_and(|entry| Arc::ptr_eq(entry, process)) {
+                st.entries.remove(key);
+            }
+        }
+    }
+
+    /// Go `Stop`: stops the process and waits for its supervisor.
+    pub fn stop(&self, owner: &str, id: &str) -> PluginProcessStatus {
+        let Some(process) = self.get(owner, id) else { return stopped_status(id) };
+        process.close();
+        while !process.done.wait_timeout(Duration::from_secs(1)) {}
+        let key = format!("{owner}/{id}");
+        let mut st = self.mu.lock();
+        if st.entries.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, &process)) {
+            st.entries.remove(&key);
+        }
+        drop(st);
+        process.snapshot()
+    }
+
+    /// Go `ClosePlugin`: stops a plugin's processes and binary installs.
+    pub fn close_plugin(&self, owner: &str) {
+        let prefix = format!("{owner}/");
+        let (binaries, ids) = {
+            let st = self.mu.lock();
+            let mut ids = Vec::new();
+            for (key, process) in &st.entries {
+                if key.starts_with(&prefix) {
+                    ids.push(process.snapshot().id);
+                    process.close();
+                }
+            }
+            (st.binaries.clone(), ids)
+        };
+        if let Some(binaries) = binaries {
+            binaries.cancel_owner(owner, false);
+        }
+        for id in ids {
+            self.stop(owner, &id);
+        }
+    }
+
+    /// Go `CloseAll`: stops everything; later starts fail.
+    pub fn close_all(&self) {
+        let (binaries, entries) = {
+            let mut st = self.mu.lock();
+            st.closed = true;
+            let entries: Vec<Arc<PluginManagedProcess>> = st.entries.values().cloned().collect();
+            for process in &entries {
+                process.close();
+            }
+            (st.binaries.clone(), entries)
+        };
+        if let Some(binaries) = binaries {
+            binaries.cancel_owner("", true);
+        }
+        for process in entries {
+            while !process.done.wait_timeout(Duration::from_secs(1)) {}
+        }
+        self.mu.lock().entries.clear();
+    }
+
+    /// Go `binaryInUse`: whether a managed process runs this executable.
+    pub fn binary_in_use(&self, path: &str) -> bool {
+        self.mu.lock().entries.values().any(|process| process.command == path)
+    }
+}
+
+impl PluginControlHost {
+    /// Go `managedProcessRegistry`: the permission, policy and phase gates
+    /// of the process methods.
+    pub fn managed_process_registry(&self, api: &str) -> HostResult<Arc<PluginProcessRegistry>> {
+        self.require_permission("exec")?;
+        let cfg = self.cfg();
+        if !cfg.as_deref().map(Config::plugin_exec_enabled).unwrap_or_else(|| Config::default().plugin_exec_enabled()) {
+            throwf!("{api} is disabled while remote plugin installation is enabled");
+        }
+        if !cfg!(target_os = "linux") {
+            throwf!("{api} requires Linux");
+        }
+        if self.worker_vm {
+            throwf!("{api} requires a main plugin runtime");
+        }
+        let Some(rt) = self.runtime() else { throwf!("{api} requires a main plugin runtime") };
+        if self.execution_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+            throwf!("{api}: plugin execution deadline exceeded");
+        }
+        match rt.ext.process_registry.clone() {
+            Some(registry) => Ok(registry),
+            None => throwf!("{api} requires a main plugin runtime"),
+        }
+    }
+
+    /// Go's `executionStop` as an owner stop.
+    pub fn process_owner_stop(&self) -> OwnerStop {
+        let vm = self.execution_stop.clone()?;
+        Some(Arc::new(move || vm.upgrade().is_none_or(|vm| vm.stopped())))
+    }
+
+    /// Go `processIDArg`.
+    pub fn process_id_arg(&self, call: &FunctionCall) -> HostResult<String> {
+        match call.argument(0).export() {
+            GoValue::String(id) if plugin_process_id_matches(&id) => Ok(id),
+            _ => throwf!("invalid process id"),
+        }
+    }
+
+    fn audit(&self, api: &str, outcome: &str, details: Vec<(&str, GoValue)>) {
+        record_plugin_audit(self.db().as_ref(), self.plugin().id(), api, "control", outcome, details.into_iter().map(|(key, value)| (key.to_string(), value)).collect());
+    }
+
+    /// Go `processStart`.
+    pub fn process_start(&self, call: &FunctionCall) -> HostResult<Value> {
+        const API: &str = "process.start";
+        let registry = self.managed_process_registry(API)?;
+        let obj = self.required_object_arg(call, 0, "request")?;
+        let data = match json::marshal(&obj.export()) {
+            Ok(data) if data.len() <= 2 * PLUGIN_PROCESS_CONFIG_LIMIT => data,
+            _ => throwf!("{API}: request is too large or invalid"),
+        };
+        let mut req = PluginProcessRequest::default();
+        let mut decoder = Decoder::new(&data[..]);
+        decoder.disallow_unknown_fields();
+        if decoder.decode(&mut req).is_err() {
+            throwf!("{API}: invalid request");
+        }
+        if let Err(err) = validate_plugin_process_request(&mut req) {
+            throwf!("{API}: {err:#}");
+        }
+        let (id, command) = (req.id.clone(), req.command.clone());
+        let result = registry.start(self.plugin().id(), &self.control_generation, req, self.process_owner_stop());
+        self.audit(API, if result.is_ok() { "success" } else { "error" }, vec![("id", GoValue::String(id)), ("command", GoValue::String(command))]);
+        match result {
+            Ok(status) => Ok(hv::to_value(plugin_process_status_value(&status))),
+            Err(err) => throwf!("{API}: {err:#}"),
+        }
+    }
+
+    /// Go `processStatus`.
+    pub fn process_status(&self, call: &FunctionCall) -> HostResult<Value> {
+        let registry = self.managed_process_registry("process.status")?;
+        let id = self.process_id_arg(call)?;
+        let status = registry.get(self.plugin().id(), &id).map(|process| process.snapshot()).unwrap_or_else(|| stopped_status(&id));
+        Ok(hv::to_value(plugin_process_status_value(&status)))
+    }
+
+    /// Go `processList`: the plugin's processes by id.
+    pub fn process_list(&self, _call: &FunctionCall) -> HostResult<Value> {
+        let registry = self.managed_process_registry("process.list")?;
+        let prefix = format!("{}/", self.plugin().id());
+        let mut items: Vec<PluginProcessStatus> = registry.mu.lock().entries.iter().filter(|(key, _)| key.starts_with(&prefix)).map(|(_, process)| process.snapshot()).collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(hv::to_value(GoValue::Array(items.iter().map(plugin_process_status_value).collect())))
+    }
+
+    /// Go `processLogs`.
+    pub fn process_logs(&self, call: &FunctionCall) -> HostResult<Value> {
+        let registry = self.managed_process_registry("process.logs")?;
+        let id = self.process_id_arg(call)?;
+        let Some(process) = registry.get(self.plugin().id(), &id) else { throwf!("process.logs: process not found") };
+        let (stdout, out_truncated) = process.stdout.snapshot();
+        let (stderr, err_truncated) = process.stderr.snapshot();
+        Ok(hv::to_value(GoValue::Object(
+            [("stdout", GoValue::String(stdout)), ("stderr", GoValue::String(stderr)), ("truncated", GoValue::Bool(out_truncated || err_truncated))]
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )))
+    }
+
+    /// Go `processStop`.
+    pub fn process_stop(&self, call: &FunctionCall) -> HostResult<Value> {
+        let registry = self.managed_process_registry("process.stop")?;
+        let id = self.process_id_arg(call)?;
+        let status = registry.stop(self.plugin().id(), &id);
+        self.audit("process.stop", "success", vec![("id", GoValue::String(id))]);
+        Ok(hv::to_value(plugin_process_status_value(&status)))
+    }
+
+    /// Go `processRestart`.
+    pub fn process_restart(&self, call: &FunctionCall) -> HostResult<Value> {
+        let registry = self.managed_process_registry("process.restart")?;
+        let id = self.process_id_arg(call)?;
+        let Some(process) = registry.get(self.plugin().id(), &id) else { throwf!("process.restart: process not found") };
+        let status = match process.request_restart() {
+            Ok(status) => status,
+            Err(err) => throwf!("process.restart: {err:#}"),
+        };
+        self.audit("process.restart", "success", vec![("id", GoValue::String(id))]);
+        Ok(hv::to_value(plugin_process_status_value(&status)))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod tests;

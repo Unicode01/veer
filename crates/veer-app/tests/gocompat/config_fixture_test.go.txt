@@ -1,0 +1,116 @@
+// Copy to internal/app/zz_riir_config_fixture_test.go in a scratch checkout of
+// riir-go-baseline, cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux:
+//   RIIR_CONFIG_CASES=cases.json RIIR_CONFIG_RESULTS=results.jsonl ./app.test -test.run '^TestRIIRConfigFixtures$'
+// The output is crates/veer-app/tests/fixtures/config/results.jsonl.
+
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type riirConfigDerived struct {
+	Warnings            []string `json:"warnings"`
+	Realms              []string `json:"web_auth_realms"`
+	AdminGroups         []string `json:"web_admin_groups"`
+	RootLogin           bool     `json:"web_root_login"`
+	IdleSeconds         int64    `json:"idle_seconds"`
+	LifetimeSeconds     int64    `json:"lifetime_seconds"`
+	FlowCache           bool     `json:"flow_cache"`
+	WebTLS              bool     `json:"web_tls"`
+	XDPGeneric          bool     `json:"xdp_generic"`
+	AutoRepair          bool     `json:"auto_repair"`
+	WebUI               bool     `json:"web_ui"`
+	Plugins             bool     `json:"plugins"`
+	Dataplane           bool     `json:"dataplane"`
+	Sandbox             string   `json:"sandbox"`
+	Signed              bool     `json:"signed"`
+	RemoteInstall       bool     `json:"remote_install"`
+	Exec                bool     `json:"exec"`
+	AdminAPI            bool     `json:"admin_api"`
+	EnabledExperimental []string `json:"enabled_experimental"`
+	ListenAddr          string   `json:"listen_addr"`
+	ExposesRemote       bool     `json:"exposes_remote"`
+	TCDiag              bool     `json:"tc_diag"`
+	IdleTimeoutMode     string   `json:"idle_timeout_mode"`
+}
+
+type riirConfigResult struct {
+	Name    string             `json:"name"`
+	Error   string             `json:"error,omitempty"`
+	Config  *Config            `json:"config,omitempty"`
+	Derived *riirConfigDerived `json:"derived,omitempty"`
+}
+
+func TestRIIRConfigFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_CONFIG_CASES")
+	if casesPath == "" {
+		t.Skip("set RIIR_CONFIG_CASES and RIIR_CONFIG_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name   string `json:"name"`
+		Config string `json:"config"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	dir := t.TempDir()
+	for _, c := range cases {
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(c.Config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result := riirConfigResult{Name: c.Name}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			result.Error = err.Error()
+		} else {
+			result.Config = cfg
+			result.Derived = &riirConfigDerived{
+				Warnings:            remoteManagementTokenWarnings(cfg),
+				Realms:              cfg.WebAuthRealms(),
+				AdminGroups:         cfg.WebAdminGroups(),
+				RootLogin:           cfg.WebRootLoginAllowed(),
+				IdleSeconds:         int64(cfg.WebSessionIdleTimeout().Seconds()),
+				LifetimeSeconds:     int64(cfg.WebSessionLifetime().Seconds()),
+				FlowCache:           cfg.KernelTCFlowCacheEnabled(),
+				WebTLS:              cfg.WebTLSEnabled(),
+				XDPGeneric:          cfg.XDPGenericEnabled(),
+				AutoRepair:          cfg.ManagedNetworkAutoRepairEnabled(),
+				WebUI:               cfg.WebUIEnabled(),
+				Plugins:             cfg.PluginsEnabled(),
+				Dataplane:           cfg.PluginsDataplaneEnabled(),
+				Sandbox:             cfg.PluginMinimumSandboxLevel(),
+				Signed:              cfg.PluginsRequireSignedPackages(),
+				RemoteInstall:       cfg.PluginRemoteInstallEnabled(),
+				Exec:                cfg.PluginExecEnabled(),
+				AdminAPI:            cfg.PluginAdminAPIEnabled(),
+				EnabledExperimental: cfg.EnabledExperimentalFeatures(),
+				ListenAddr:          apiListenAddr(cfg),
+				ExposesRemote:       apiBindExposesRemoteClients(cfg),
+				TCDiag:              cfg.ExperimentalFeatureEnabled("Kernel TC-Diag"),
+				IdleTimeoutMode:     kernelTCPEstablishedIdleTimeoutMode(cfg.KernelTCPEstablishedIdleTimeoutSeconds),
+			}
+		}
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(os.Getenv("RIIR_CONFIG_RESULTS"), out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

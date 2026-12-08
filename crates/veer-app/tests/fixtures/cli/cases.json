@@ -1,0 +1,759 @@
+{
+ "nonce": "0123456789abcdef0123456789abcdef",
+ "installs": {
+  "empty": {},
+  "bad-config": {
+   "config.json": "{\"web_port\": 8080}"
+  },
+  "placeholder-token": {
+   "config.json": "{\"web_token\":\"change-me-to-a-secure-token\"}"
+  },
+  "bad-json": {
+   "config.json": "{\"web_token\": "
+  },
+  "tls-on": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true}"
+  },
+  "tls-cert": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true}",
+   "tls/panel.crt": "-----BEGIN CERTIFICATE-----\nMIICIjCCAcmgAwIBAgIUZTJMzADlK7qv/Wey9fyeXNXtaoIwCgYIKoZIzj0EAwIw\nMzENMAsGA1UECgwEVmVlcjEiMCAGA1UEAwwZVmVlciBwYW5lbCBjb3JwdXMuZXhh\nbXBsZTAeFw0yNjExMjkxNjI3NTBaFw0zNjExMjYxNjI3NTBaMDMxDTALBgNVBAoM\nBFZlZXIxIjAgBgNVBAMMGVZlZXIgcGFuZWwgY29ycHVzLmV4YW1wbGUwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAASKEu7bczBLsaCOolZYLwgZq5TQj+cXrm9poe30\nXKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUmo4G6MIG3MB0GA1Ud\nDgQWBBTdMLE2phgto0mNEDhWPv7jJmxTtjAfBgNVHSMEGDAWgBTdMLE2phgto0mN\nEDhWPv7jJmxTtjAPBgNVHRMBAf8EBTADAQH/MEIGA1UdEQQ7MDmCCWxvY2FsaG9z\ndIIOY29ycHVzLmV4YW1wbGWHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAGHBMAAAgow\nEwYDVR0lBAwwCgYIKwYBBQUHAwEwCwYDVR0PBAQDAgeAMAoGCCqGSM49BAMCA0cA\nMEQCIHyFlkSqcPEC9CzfZYnt/d/FAnhZaDcVPfn8pBDjxk2uAiBPNTaoQejGICzb\nWIsEdzH8zJoQXz0hLkruafpu16/tfw==\n-----END CERTIFICATE-----\n",
+   "tls/panel.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHEcF8lFc6DHw/fzZ\nmQCFNa5cCy2jGKxd2mJceWHLOG+hRANCAASKEu7bczBLsaCOolZYLwgZq5TQj+cX\nrm9poe30XKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUm\n-----END PRIVATE KEY-----\n"
+  },
+  "tls-off-cert": {
+   "config.json": "{\"web_token\":\"0123456789abcdefghijklmnopqrstuv\"}",
+   "tls/panel.crt": "-----BEGIN CERTIFICATE-----\nMIICIjCCAcmgAwIBAgIUZTJMzADlK7qv/Wey9fyeXNXtaoIwCgYIKoZIzj0EAwIw\nMzENMAsGA1UECgwEVmVlcjEiMCAGA1UEAwwZVmVlciBwYW5lbCBjb3JwdXMuZXhh\nbXBsZTAeFw0yNjExMjkxNjI3NTBaFw0zNjExMjYxNjI3NTBaMDMxDTALBgNVBAoM\nBFZlZXIxIjAgBgNVBAMMGVZlZXIgcGFuZWwgY29ycHVzLmV4YW1wbGUwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAASKEu7bczBLsaCOolZYLwgZq5TQj+cXrm9poe30\nXKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUmo4G6MIG3MB0GA1Ud\nDgQWBBTdMLE2phgto0mNEDhWPv7jJmxTtjAfBgNVHSMEGDAWgBTdMLE2phgto0mN\nEDhWPv7jJmxTtjAPBgNVHRMBAf8EBTADAQH/MEIGA1UdEQQ7MDmCCWxvY2FsaG9z\ndIIOY29ycHVzLmV4YW1wbGWHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAGHBMAAAgow\nEwYDVR0lBAwwCgYIKwYBBQUHAwEwCwYDVR0PBAQDAgeAMAoGCCqGSM49BAMCA0cA\nMEQCIHyFlkSqcPEC9CzfZYnt/d/FAnhZaDcVPfn8pBDjxk2uAiBPNTaoQejGICzb\nWIsEdzH8zJoQXz0hLkruafpu16/tfw==\n-----END CERTIFICATE-----\n",
+   "tls/panel.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHEcF8lFc6DHw/fzZ\nmQCFNa5cCy2jGKxd2mJceWHLOG+hRANCAASKEu7bczBLsaCOolZYLwgZq5TQj+cX\nrm9poe30XKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUm\n-----END PRIVATE KEY-----\n"
+  },
+  "tls-configured": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true,\"web_tls_cert_file\":\"custom/cert.pem\",\"web_tls_key_file\":\"custom/key.pem\"}",
+   "custom/cert.pem": "-----BEGIN CERTIFICATE-----\nMIIBxTCCAWygAwIBAgIUYsMwnXC8jxPgRH+5DPzmz6+T9AcwCgYIKoZIzj0EAwIw\nKzEQMA4GA1UECgwHRXhhbXBsZTEXMBUGA1UEAwwOY3VzdG9tLmV4YW1wbGUwHhcN\nMjYxMTI5MTYyNzUwWhcNMzYxMTI2MTYyNzUwWjArMRAwDgYDVQQKDAdFeGFtcGxl\nMRcwFQYDVQQDDA5jdXN0b20uZXhhbXBsZTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABOBp6G3qUtgKb+i4yVFfwILAxhibhd7MkjxS3VaK82RAPfRqJ4e7Rbz6p9AQ\nrtYsQBT/51J/W+mCWfML1rF1pjyjbjBsMB0GA1UdDgQWBBTxjw0WD8timzRjyA3u\n0qRACXufJDAfBgNVHSMEGDAWgBTxjw0WD8timzRjyA3u0qRACXufJDAPBgNVHRMB\nAf8EBTADAQH/MBkGA1UdEQQSMBCCDmN1c3RvbS5leGFtcGxlMAoGCCqGSM49BAMC\nA0cAMEQCIGP8+eqrZGN+UVURjx7t8o4I891KqlXFc2UZQTGS6+S/AiBd9d0dRgqL\nR6YOUZn6V/XDCyFHgZSwiTqyI8F7j3g/GA==\n-----END CERTIFICATE-----\n",
+   "custom/key.pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgaGgl6+5N1/90IqAs\n36cWiMzFbJszmvgembZ6PhyiAi6hRANCAATgaeht6lLYCm/ouMlRX8CCwMYYm4Xe\nzJI8Ut1WivNkQD30aieHu0W8+qfQEK7WLEAU/+dSf1vpglnzC9axdaY8\n-----END PRIVATE KEY-----\n"
+  },
+  "tls-absolute": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true,\"web_tls_cert_file\":\"{{dir}}/tls-configured/custom/cert.pem\",\"web_tls_key_file\":\"{{dir}}/tls-configured/custom/key.pem\"}"
+  },
+  "tls-noname": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true}",
+   "tls/panel.crt": "-----BEGIN CERTIFICATE-----\nMIIBezCCASGgAwIBAgIUKQ6TUHMw3Tu5wkZq8QbwwWWiqaEwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIbm8gbmFtZXMwHhcNMjYxMTI5MTYyNzUwWhcNMzYxMTI2MTYy\nNzUwWjATMREwDwYDVQQDDAhubyBuYW1lczBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABCngUbbGU2CHHsJj6gJF906W5xNsOPrZNmgAF/5BNrpPWuTDLvMcd6LDVgEa\now6db9X1UCwoDvwFDIaeS5XOqXGjUzBRMB0GA1UdDgQWBBT8ztMoOrJHITzsqKd0\n5UA97mo63zAfBgNVHSMEGDAWgBT8ztMoOrJHITzsqKd05UA97mo63zAPBgNVHRMB\nAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCm8RvEOnddehAshejy6shAeJgM\nPpCe47rkyHW4gsu7qQIgduKkbT466sez/jrkYM688Zq/ysCws7X0hRyVq7fPmgk=\n-----END CERTIFICATE-----\n",
+   "tls/panel.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHDZVfqJuRoP+x4HO\n3Hr0Mt+tB198VQqisFFX6Bj2cP2hRANCAAQp4FG2xlNghx7CY+oCRfdOlucTbDj6\n2TZoABf+QTa6T1rkwy7zHHeiw1YBGqMOnW/V9VAsKA78BQyGnkuVzqlx\n-----END PRIVATE KEY-----\n"
+  },
+  "tls-key-first": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true}",
+   "tls/panel.crt": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHEcF8lFc6DHw/fzZ\nmQCFNa5cCy2jGKxd2mJceWHLOG+hRANCAASKEu7bczBLsaCOolZYLwgZq5TQj+cX\nrm9poe30XKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUm\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nMIICIjCCAcmgAwIBAgIUZTJMzADlK7qv/Wey9fyeXNXtaoIwCgYIKoZIzj0EAwIw\nMzENMAsGA1UECgwEVmVlcjEiMCAGA1UEAwwZVmVlciBwYW5lbCBjb3JwdXMuZXhh\nbXBsZTAeFw0yNjExMjkxNjI3NTBaFw0zNjExMjYxNjI3NTBaMDMxDTALBgNVBAoM\nBFZlZXIxIjAgBgNVBAMMGVZlZXIgcGFuZWwgY29ycHVzLmV4YW1wbGUwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAASKEu7bczBLsaCOolZYLwgZq5TQj+cXrm9poe30\nXKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUmo4G6MIG3MB0GA1Ud\nDgQWBBTdMLE2phgto0mNEDhWPv7jJmxTtjAfBgNVHSMEGDAWgBTdMLE2phgto0mN\nEDhWPv7jJmxTtjAPBgNVHRMBAf8EBTADAQH/MEIGA1UdEQQ7MDmCCWxvY2FsaG9z\ndIIOY29ycHVzLmV4YW1wbGWHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAGHBMAAAgow\nEwYDVR0lBAwwCgYIKwYBBQUHAwEwCwYDVR0PBAQDAgeAMAoGCCqGSM49BAMCA0cA\nMEQCIHyFlkSqcPEC9CzfZYnt/d/FAnhZaDcVPfn8pBDjxk2uAiBPNTaoQejGICzb\nWIsEdzH8zJoQXz0hLkruafpu16/tfw==\n-----END CERTIFICATE-----\n",
+   "tls/panel.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHEcF8lFc6DHw/fzZ\nmQCFNa5cCy2jGKxd2mJceWHLOG+hRANCAASKEu7bczBLsaCOolZYLwgZq5TQj+cX\nrm9poe30XKrnw4SSTtuP/ng7v4ALa3f0Tt0FDwQ89sXILRjJ/bzJ3wUm\n-----END PRIVATE KEY-----\n"
+  },
+  "tls-garbage": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true,\"web_tls_cert_file\":\"garbage.pem\",\"web_tls_key_file\":\"garbage.key\"}",
+   "garbage.pem": "not a certificate\n",
+   "garbage.key": "not a key\n"
+  },
+  "tls-bad-der": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true}",
+   "tls/panel.crt": "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n"
+  },
+  "tls-configured-missing": {
+   "config.json": "{\"web_bind\":\"127.0.0.1\",\"web_port\":8080,\"web_token\":\"0123456789abcdefghijklmnopqrstuv\",\"web_tls\":true,\"web_tls_cert_file\":\"missing.pem\",\"web_tls_key_file\":\"missing.key\"}"
+  },
+  "tls-bad-json": {
+   "config.json": "{"
+  },
+  "tls-bad-type": {
+   "config.json": "{\"web_tls\":\"yes\"}"
+  }
+ },
+ "cases": [
+  {
+   "name": "help",
+   "args": [
+    "help"
+   ]
+  },
+  {
+   "name": "help ignores the rest",
+   "args": [
+    "help",
+    "--bogus",
+    "x"
+   ]
+  },
+  {
+   "name": "top-level -h",
+   "args": [
+    "-h"
+   ]
+  },
+  {
+   "name": "top-level --help",
+   "args": [
+    "--help"
+   ]
+  },
+  {
+   "name": "top-level -help",
+   "args": [
+    "-help"
+   ]
+  },
+  {
+   "name": "top-level --help=true",
+   "args": [
+    "--help=true"
+   ]
+  },
+  {
+   "name": "top-level -h=false",
+   "args": [
+    "-h=false"
+   ]
+  },
+  {
+   "name": "undefined flag",
+   "args": [
+    "--version"
+   ]
+  },
+  {
+   "name": "undefined short flag",
+   "args": [
+    "-x"
+   ]
+  },
+  {
+   "name": "bad flag syntax",
+   "args": [
+    "---config"
+   ]
+  },
+  {
+   "name": "bad flag syntax =",
+   "args": [
+    "-=x"
+   ]
+  },
+  {
+   "name": "config needs an argument",
+   "args": [
+    "-config"
+   ]
+  },
+  {
+   "name": "sock needs an argument",
+   "args": [
+    "--sock"
+   ]
+  },
+  {
+   "name": "id needs an argument",
+   "args": [
+    "-id"
+   ]
+  },
+  {
+   "name": "id not a number",
+   "args": [
+    "-id=abc"
+   ]
+  },
+  {
+   "name": "id float",
+   "args": [
+    "-id",
+    "1.5"
+   ]
+  },
+  {
+   "name": "id out of range",
+   "args": [
+    "-id=99999999999999999999"
+   ]
+  },
+  {
+   "name": "id hex out of range",
+   "args": [
+    "--id=0x8000000000000000"
+   ]
+  },
+  {
+   "name": "worker bad boolean",
+   "args": [
+    "-worker=maybe"
+   ]
+  },
+  {
+   "name": "worker empty boolean",
+   "args": [
+    "-worker="
+   ]
+  },
+  {
+   "name": "flag error after good flags",
+   "args": [
+    "--worker",
+    "--id",
+    "0x10",
+    "--bogus"
+   ]
+  },
+  {
+   "name": "separate true is a command",
+   "args": [
+    "--worker",
+    "true"
+   ]
+  },
+  {
+   "name": "typo",
+   "args": [
+    "kfunc",
+    "status"
+   ]
+  },
+  {
+   "name": "empty command",
+   "args": [
+    ""
+   ]
+  },
+  {
+   "name": "single dash",
+   "args": [
+    "-"
+   ]
+  },
+  {
+   "name": "after double dash",
+   "args": [
+    "--",
+    "version"
+   ]
+  },
+  {
+   "name": "after config",
+   "args": [
+    "--config",
+    "x.json",
+    "extra"
+   ]
+  },
+  {
+   "name": "after worker flags",
+   "args": [
+    "-sock",
+    "/x",
+    "-worker",
+    "extra"
+   ]
+  },
+  {
+   "name": "worker without sock",
+   "args": [
+    "-worker"
+   ]
+  },
+  {
+   "name": "worker wins over range-worker",
+   "args": [
+    "--worker",
+    "--range-worker"
+   ]
+  },
+  {
+   "name": "range-worker without sock",
+   "args": [
+    "--range-worker",
+    "--id=1_0"
+   ]
+  },
+  {
+   "name": "shared-proxy without sock",
+   "args": [
+    "-shared-proxy",
+    "-id",
+    "7"
+   ]
+  },
+  {
+   "name": "worker with empty sock",
+   "args": [
+    "-worker",
+    "-sock="
+   ]
+  },
+  {
+   "name": "daemon config without token",
+   "args": [
+    "--config",
+    "{{install:bad-config}}/config.json"
+   ]
+  },
+  {
+   "name": "daemon config placeholder token",
+   "args": [
+    "-config={{install:placeholder-token}}/config.json"
+   ]
+  },
+  {
+   "name": "daemon config bad JSON",
+   "args": [
+    "--config",
+    "{{install:bad-json}}/config.json"
+   ]
+  },
+  {
+   "name": "daemon missing default config",
+   "args": [
+    "-shared-proxy=false"
+   ],
+   "linux_only": true
+  },
+  {
+   "name": "daemon missing config",
+   "args": [
+    "--config={{install:tls-on}}/missing.json"
+   ],
+   "linux_only": true
+  },
+  {
+   "name": "version",
+   "args": [
+    "version"
+   ],
+   "version": true
+  },
+  {
+   "name": "version --json",
+   "args": [
+    "version",
+    "--json"
+   ],
+   "version": true
+  },
+  {
+   "name": "version -json=true",
+   "args": [
+    "version",
+    "-json=true"
+   ],
+   "version": true
+  },
+  {
+   "name": "version -json=false",
+   "args": [
+    "version",
+    "-json=false"
+   ],
+   "version": true
+  },
+  {
+   "name": "version extra",
+   "args": [
+    "version",
+    "extra"
+   ]
+  },
+  {
+   "name": "version --json extra",
+   "args": [
+    "version",
+    "--json",
+    "extra"
+   ]
+  },
+  {
+   "name": "version -h",
+   "args": [
+    "version",
+    "-h"
+   ]
+  },
+  {
+   "name": "version --bogus",
+   "args": [
+    "version",
+    "--bogus"
+   ]
+  },
+  {
+   "name": "version --json=maybe",
+   "args": [
+    "version",
+    "--json=maybe"
+   ]
+  },
+  {
+   "name": "plugin",
+   "args": [
+    "plugin"
+   ]
+  },
+  {
+   "name": "plugin help",
+   "args": [
+    "plugin",
+    "help"
+   ]
+  },
+  {
+   "name": "plugin bogus",
+   "args": [
+    "plugin",
+    "bogus"
+   ]
+  },
+  {
+   "name": "kfuncs",
+   "args": [
+    "kfuncs"
+   ]
+  },
+  {
+   "name": "kfuncs help",
+   "args": [
+    "kfuncs",
+    "help"
+   ]
+  },
+  {
+   "name": "kfuncs --help",
+   "args": [
+    "kfuncs",
+    "--help"
+   ]
+  },
+  {
+   "name": "kfuncs bogus",
+   "args": [
+    "kfuncs",
+    "bogus"
+   ]
+  },
+  {
+   "name": "kfuncs status -h",
+   "args": [
+    "kfuncs",
+    "status",
+    "-h"
+   ]
+  },
+  {
+   "name": "kfuncs status extra",
+   "args": [
+    "kfuncs",
+    "status",
+    "extra"
+   ]
+  },
+  {
+   "name": "hot-restart",
+   "args": [
+    "hot-restart"
+   ]
+  },
+  {
+   "name": "hot-restart -h",
+   "args": [
+    "hot-restart",
+    "-h"
+   ]
+  },
+  {
+   "name": "hot-restart bogus",
+   "args": [
+    "hot-restart",
+    "bogus"
+   ]
+  },
+  {
+   "name": "hot-restart check -h",
+   "args": [
+    "hot-restart",
+    "check",
+    "-h"
+   ]
+  },
+  {
+   "name": "tls",
+   "args": [
+    "tls"
+   ]
+  },
+  {
+   "name": "tls help",
+   "args": [
+    "tls",
+    "help"
+   ]
+  },
+  {
+   "name": "tls -h",
+   "args": [
+    "tls",
+    "-h"
+   ]
+  },
+  {
+   "name": "tls --help",
+   "args": [
+    "tls",
+    "--help"
+   ]
+  },
+  {
+   "name": "tls bogus",
+   "args": [
+    "tls",
+    "bogus"
+   ]
+  },
+  {
+   "name": "tls fingerprint -h",
+   "args": [
+    "tls",
+    "fingerprint",
+    "-h"
+   ],
+   "go_panics": true
+  },
+  {
+   "name": "tls regenerate --help",
+   "args": [
+    "tls",
+    "regenerate",
+    "--help"
+   ],
+   "go_panics": true
+  },
+  {
+   "name": "tls fingerprint extra",
+   "args": [
+    "tls",
+    "fingerprint",
+    "extra",
+    "--install-dir",
+    "{{install:tls-cert}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint install-dir needs an argument",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir"
+   ]
+  },
+  {
+   "name": "tls fingerprint bad flag",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--jsn"
+   ]
+  },
+  {
+   "name": "tls fingerprint before the panel ran",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-on}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint self-signed",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-cert}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint self-signed --json",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--json",
+    "--install-dir",
+    "{{install:tls-cert}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint web_tls off",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-off-cert}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint web_tls off --json",
+   "args": [
+    "tls",
+    "fingerprint",
+    "-json",
+    "-install-dir={{install:tls-off-cert}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint configured",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-configured}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint configured --json",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--json",
+    "--install-dir",
+    "{{install:tls-configured}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint configured absolute --json",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--json",
+    "--install-dir",
+    "{{install:tls-absolute}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint without names --json",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--json",
+    "--install-dir",
+    "{{install:tls-noname}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint key block first",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-key-first}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint no PEM",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-garbage}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint bad DER",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-bad-der}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint configured missing",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-configured-missing}}"
+   ],
+   "linux_only": true
+  },
+  {
+   "name": "tls fingerprint bad JSON",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-bad-json}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint bad type",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-bad-type}}"
+   ]
+  },
+  {
+   "name": "tls fingerprint missing config",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:empty}}"
+   ],
+   "linux_only": true
+  },
+  {
+   "name": "tls fingerprint other config",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "{{install:tls-cert}}",
+    "--config",
+    "{{install:tls-off-cert}}/config.json"
+   ]
+  },
+  {
+   "name": "tls fingerprint relative install dir",
+   "args": [
+    "tls",
+    "fingerprint",
+    "--install-dir",
+    "tls-cert"
+   ],
+   "linux_only": true
+  },
+  {
+   "name": "tls regenerate configured",
+   "args": [
+    "tls",
+    "regenerate",
+    "--install-dir",
+    "{{install:tls-configured}}"
+   ]
+  },
+  {
+   "name": "tls regenerate",
+   "args": [
+    "tls",
+    "regenerate",
+    "--install-dir",
+    "{{install:tls-on}}"
+   ],
+   "mask_fingerprint": true
+  },
+  {
+   "name": "tls regenerate extra",
+   "args": [
+    "tls",
+    "regenerate",
+    "extra"
+   ]
+  },
+  {
+   "name": "tls regenerate --json",
+   "args": [
+    "tls",
+    "regenerate",
+    "--json"
+   ]
+  }
+ ]
+}

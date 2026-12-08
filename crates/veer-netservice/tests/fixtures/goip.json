@@ -1,0 +1,1632 @@
+{
+ "errno_amd64": [
+  {
+   "errno": 0,
+   "text": "errno 0"
+  },
+  {
+   "errno": 1,
+   "text": "operation not permitted"
+  },
+  {
+   "errno": 2,
+   "text": "no such file or directory"
+  },
+  {
+   "errno": 3,
+   "text": "no such process"
+  },
+  {
+   "errno": 4,
+   "text": "interrupted system call"
+  },
+  {
+   "errno": 5,
+   "text": "input/output error"
+  },
+  {
+   "errno": 6,
+   "text": "no such device or address"
+  },
+  {
+   "errno": 7,
+   "text": "argument list too long"
+  },
+  {
+   "errno": 8,
+   "text": "exec format error"
+  },
+  {
+   "errno": 9,
+   "text": "bad file descriptor"
+  },
+  {
+   "errno": 10,
+   "text": "no child processes"
+  },
+  {
+   "errno": 11,
+   "text": "resource temporarily unavailable"
+  },
+  {
+   "errno": 12,
+   "text": "cannot allocate memory"
+  },
+  {
+   "errno": 13,
+   "text": "permission denied"
+  },
+  {
+   "errno": 14,
+   "text": "bad address"
+  },
+  {
+   "errno": 15,
+   "text": "block device required"
+  },
+  {
+   "errno": 16,
+   "text": "device or resource busy"
+  },
+  {
+   "errno": 17,
+   "text": "file exists"
+  },
+  {
+   "errno": 18,
+   "text": "invalid cross-device link"
+  },
+  {
+   "errno": 19,
+   "text": "no such device"
+  },
+  {
+   "errno": 20,
+   "text": "not a directory"
+  },
+  {
+   "errno": 21,
+   "text": "is a directory"
+  },
+  {
+   "errno": 22,
+   "text": "invalid argument"
+  },
+  {
+   "errno": 23,
+   "text": "too many open files in system"
+  },
+  {
+   "errno": 24,
+   "text": "too many open files"
+  },
+  {
+   "errno": 25,
+   "text": "inappropriate ioctl for device"
+  },
+  {
+   "errno": 26,
+   "text": "text file busy"
+  },
+  {
+   "errno": 27,
+   "text": "file too large"
+  },
+  {
+   "errno": 28,
+   "text": "no space left on device"
+  },
+  {
+   "errno": 29,
+   "text": "illegal seek"
+  },
+  {
+   "errno": 30,
+   "text": "read-only file system"
+  },
+  {
+   "errno": 31,
+   "text": "too many links"
+  },
+  {
+   "errno": 32,
+   "text": "broken pipe"
+  },
+  {
+   "errno": 33,
+   "text": "numerical argument out of domain"
+  },
+  {
+   "errno": 34,
+   "text": "numerical result out of range"
+  },
+  {
+   "errno": 35,
+   "text": "resource deadlock avoided"
+  },
+  {
+   "errno": 36,
+   "text": "file name too long"
+  },
+  {
+   "errno": 37,
+   "text": "no locks available"
+  },
+  {
+   "errno": 38,
+   "text": "function not implemented"
+  },
+  {
+   "errno": 39,
+   "text": "directory not empty"
+  },
+  {
+   "errno": 40,
+   "text": "too many levels of symbolic links"
+  },
+  {
+   "errno": 41,
+   "text": "errno 41"
+  },
+  {
+   "errno": 42,
+   "text": "no message of desired type"
+  },
+  {
+   "errno": 43,
+   "text": "identifier removed"
+  },
+  {
+   "errno": 44,
+   "text": "channel number out of range"
+  },
+  {
+   "errno": 45,
+   "text": "level 2 not synchronized"
+  },
+  {
+   "errno": 46,
+   "text": "level 3 halted"
+  },
+  {
+   "errno": 47,
+   "text": "level 3 reset"
+  },
+  {
+   "errno": 48,
+   "text": "link number out of range"
+  },
+  {
+   "errno": 49,
+   "text": "protocol driver not attached"
+  },
+  {
+   "errno": 50,
+   "text": "no CSI structure available"
+  },
+  {
+   "errno": 51,
+   "text": "level 2 halted"
+  },
+  {
+   "errno": 52,
+   "text": "invalid exchange"
+  },
+  {
+   "errno": 53,
+   "text": "invalid request descriptor"
+  },
+  {
+   "errno": 54,
+   "text": "exchange full"
+  },
+  {
+   "errno": 55,
+   "text": "no anode"
+  },
+  {
+   "errno": 56,
+   "text": "invalid request code"
+  },
+  {
+   "errno": 57,
+   "text": "invalid slot"
+  },
+  {
+   "errno": 58,
+   "text": "errno 58"
+  },
+  {
+   "errno": 59,
+   "text": "bad font file format"
+  },
+  {
+   "errno": 60,
+   "text": "device not a stream"
+  },
+  {
+   "errno": 61,
+   "text": "no data available"
+  },
+  {
+   "errno": 62,
+   "text": "timer expired"
+  },
+  {
+   "errno": 63,
+   "text": "out of streams resources"
+  },
+  {
+   "errno": 64,
+   "text": "machine is not on the network"
+  },
+  {
+   "errno": 65,
+   "text": "package not installed"
+  },
+  {
+   "errno": 66,
+   "text": "object is remote"
+  },
+  {
+   "errno": 67,
+   "text": "link has been severed"
+  },
+  {
+   "errno": 68,
+   "text": "advertise error"
+  },
+  {
+   "errno": 69,
+   "text": "srmount error"
+  },
+  {
+   "errno": 70,
+   "text": "communication error on send"
+  },
+  {
+   "errno": 71,
+   "text": "protocol error"
+  },
+  {
+   "errno": 72,
+   "text": "multihop attempted"
+  },
+  {
+   "errno": 73,
+   "text": "RFS specific error"
+  },
+  {
+   "errno": 74,
+   "text": "bad message"
+  },
+  {
+   "errno": 75,
+   "text": "value too large for defined data type"
+  },
+  {
+   "errno": 76,
+   "text": "name not unique on network"
+  },
+  {
+   "errno": 77,
+   "text": "file descriptor in bad state"
+  },
+  {
+   "errno": 78,
+   "text": "remote address changed"
+  },
+  {
+   "errno": 79,
+   "text": "can not access a needed shared library"
+  },
+  {
+   "errno": 80,
+   "text": "accessing a corrupted shared library"
+  },
+  {
+   "errno": 81,
+   "text": ".lib section in a.out corrupted"
+  },
+  {
+   "errno": 82,
+   "text": "attempting to link in too many shared libraries"
+  },
+  {
+   "errno": 83,
+   "text": "cannot exec a shared library directly"
+  },
+  {
+   "errno": 84,
+   "text": "invalid or incomplete multibyte or wide character"
+  },
+  {
+   "errno": 85,
+   "text": "interrupted system call should be restarted"
+  },
+  {
+   "errno": 86,
+   "text": "streams pipe error"
+  },
+  {
+   "errno": 87,
+   "text": "too many users"
+  },
+  {
+   "errno": 88,
+   "text": "socket operation on non-socket"
+  },
+  {
+   "errno": 89,
+   "text": "destination address required"
+  },
+  {
+   "errno": 90,
+   "text": "message too long"
+  },
+  {
+   "errno": 91,
+   "text": "protocol wrong type for socket"
+  },
+  {
+   "errno": 92,
+   "text": "protocol not available"
+  },
+  {
+   "errno": 93,
+   "text": "protocol not supported"
+  },
+  {
+   "errno": 94,
+   "text": "socket type not supported"
+  },
+  {
+   "errno": 95,
+   "text": "operation not supported"
+  },
+  {
+   "errno": 96,
+   "text": "protocol family not supported"
+  },
+  {
+   "errno": 97,
+   "text": "address family not supported by protocol"
+  },
+  {
+   "errno": 98,
+   "text": "address already in use"
+  },
+  {
+   "errno": 99,
+   "text": "cannot assign requested address"
+  },
+  {
+   "errno": 100,
+   "text": "network is down"
+  },
+  {
+   "errno": 101,
+   "text": "network is unreachable"
+  },
+  {
+   "errno": 102,
+   "text": "network dropped connection on reset"
+  },
+  {
+   "errno": 103,
+   "text": "software caused connection abort"
+  },
+  {
+   "errno": 104,
+   "text": "connection reset by peer"
+  },
+  {
+   "errno": 105,
+   "text": "no buffer space available"
+  },
+  {
+   "errno": 106,
+   "text": "transport endpoint is already connected"
+  },
+  {
+   "errno": 107,
+   "text": "transport endpoint is not connected"
+  },
+  {
+   "errno": 108,
+   "text": "cannot send after transport endpoint shutdown"
+  },
+  {
+   "errno": 109,
+   "text": "too many references: cannot splice"
+  },
+  {
+   "errno": 110,
+   "text": "connection timed out"
+  },
+  {
+   "errno": 111,
+   "text": "connection refused"
+  },
+  {
+   "errno": 112,
+   "text": "host is down"
+  },
+  {
+   "errno": 113,
+   "text": "no route to host"
+  },
+  {
+   "errno": 114,
+   "text": "operation already in progress"
+  },
+  {
+   "errno": 115,
+   "text": "operation now in progress"
+  },
+  {
+   "errno": 116,
+   "text": "stale file handle"
+  },
+  {
+   "errno": 117,
+   "text": "structure needs cleaning"
+  },
+  {
+   "errno": 118,
+   "text": "not a XENIX named type file"
+  },
+  {
+   "errno": 119,
+   "text": "no XENIX semaphores available"
+  },
+  {
+   "errno": 120,
+   "text": "is a named type file"
+  },
+  {
+   "errno": 121,
+   "text": "remote I/O error"
+  },
+  {
+   "errno": 122,
+   "text": "disk quota exceeded"
+  },
+  {
+   "errno": 123,
+   "text": "no medium found"
+  },
+  {
+   "errno": 124,
+   "text": "wrong medium type"
+  },
+  {
+   "errno": 125,
+   "text": "operation canceled"
+  },
+  {
+   "errno": 126,
+   "text": "required key not available"
+  },
+  {
+   "errno": 127,
+   "text": "key has expired"
+  },
+  {
+   "errno": 128,
+   "text": "key has been revoked"
+  },
+  {
+   "errno": 129,
+   "text": "key was rejected by service"
+  },
+  {
+   "errno": 130,
+   "text": "owner died"
+  },
+  {
+   "errno": 131,
+   "text": "state not recoverable"
+  },
+  {
+   "errno": 132,
+   "text": "operation not possible due to RF-kill"
+  },
+  {
+   "errno": 133,
+   "text": "errno 133"
+  },
+  {
+   "errno": 134,
+   "text": "errno 134"
+  },
+  {
+   "errno": 135,
+   "text": "errno 135"
+  },
+  {
+   "errno": 136,
+   "text": "errno 136"
+  },
+  {
+   "errno": 137,
+   "text": "errno 137"
+  },
+  {
+   "errno": 138,
+   "text": "errno 138"
+  },
+  {
+   "errno": 139,
+   "text": "errno 139"
+  }
+ ],
+ "ip_string": [
+  {
+   "ip": "",
+   "string": "\u003cnil\u003e"
+  },
+  {
+   "ip": "01",
+   "string": "?01"
+  },
+  {
+   "ip": "01020304",
+   "string": "1.2.3.4"
+  },
+  {
+   "ip": "0102030405",
+   "string": "?0102030405"
+  },
+  {
+   "ip": "00000000000000000000000000000000",
+   "string": "::"
+  },
+  {
+   "ip": "00000000000000000000ffff01020304",
+   "string": "1.2.3.4"
+  },
+  {
+   "ip": "00000000000000000000000001020304",
+   "string": "::102:304"
+  },
+  {
+   "ip": "20010db8000000000001000000000001",
+   "string": "2001:db8::1:0:0:1"
+  },
+  {
+   "ip": "fe80000000000000021122fffe334455",
+   "string": "fe80::211:22ff:fe33:4455"
+  }
+ ],
+ "mac_string": [
+  {
+   "ip": "",
+   "string": ""
+  },
+  {
+   "ip": "aa",
+   "string": "aa"
+  },
+  {
+   "ip": "aabbccddeeff",
+   "string": "aa:bb:cc:dd:ee:ff"
+  },
+  {
+   "ip": "02005e1000010203",
+   "string": "02:00:5e:10:00:01:02:03"
+  }
+ ],
+ "parse_cidr": [
+  {
+   "in": "192.0.2.1/24",
+   "err": null,
+   "ip": "00000000000000000000ffffc0000201",
+   "net_ip": "c0000200",
+   "mask": "ffffff00",
+   "ones": 24,
+   "bits": 32,
+   "net_string": "192.0.2.0/24",
+   "ra_canonical": null,
+   "v4_mask": "ffffff00"
+  },
+  {
+   "in": "192.0.2.1/32",
+   "err": null,
+   "ip": "00000000000000000000ffffc0000201",
+   "net_ip": "c0000201",
+   "mask": "ffffffff",
+   "ones": 32,
+   "bits": 32,
+   "net_string": "192.0.2.1/32",
+   "ra_canonical": null,
+   "v4_mask": "ffffffff"
+  },
+  {
+   "in": "192.0.2.1/0",
+   "err": null,
+   "ip": "00000000000000000000ffffc0000201",
+   "net_ip": "00000000",
+   "mask": "00000000",
+   "ones": 0,
+   "bits": 32,
+   "net_string": "0.0.0.0/0",
+   "ra_canonical": null,
+   "v4_mask": "00000000"
+  },
+  {
+   "in": "192.0.2.1/33",
+   "err": "invalid CIDR address: 192.0.2.1/33",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "192.0.2.1/",
+   "err": "invalid CIDR address: 192.0.2.1/",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "192.0.2.1",
+   "err": "invalid CIDR address: 192.0.2.1",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "/24",
+   "err": "invalid CIDR address: /24",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "192.0.2.1/024",
+   "err": null,
+   "ip": "00000000000000000000ffffc0000201",
+   "net_ip": "c0000200",
+   "mask": "ffffff00",
+   "ones": 24,
+   "bits": 32,
+   "net_string": "192.0.2.0/24",
+   "ra_canonical": null,
+   "v4_mask": "ffffff00"
+  },
+  {
+   "in": "192.0.2.1/+24",
+   "err": "invalid CIDR address: 192.0.2.1/+24",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "192.0.2.1/24 ",
+   "err": "invalid CIDR address: 192.0.2.1/24 ",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": "ffffff00"
+  },
+  {
+   "in": " 192.0.2.1/24",
+   "err": "invalid CIDR address:  192.0.2.1/24",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": "ffffff00"
+  },
+  {
+   "in": "192.0.2.1/-1",
+   "err": "invalid CIDR address: 192.0.2.1/-1",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "192.0.2.1/24/1",
+   "err": "invalid CIDR address: 192.0.2.1/24/1",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "10.0.0.0/8",
+   "err": null,
+   "ip": "00000000000000000000ffff0a000000",
+   "net_ip": "0a000000",
+   "mask": "ff000000",
+   "ones": 8,
+   "bits": 32,
+   "net_string": "10.0.0.0/8",
+   "ra_canonical": null,
+   "v4_mask": "ff000000"
+  },
+  {
+   "in": "10.1.2.3/31",
+   "err": null,
+   "ip": "00000000000000000000ffff0a010203",
+   "net_ip": "0a010202",
+   "mask": "fffffffe",
+   "ones": 31,
+   "bits": 32,
+   "net_string": "10.1.2.2/31",
+   "ra_canonical": null,
+   "v4_mask": "fffffffe"
+  },
+  {
+   "in": "2001:db8::/64",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8::/64",
+   "ra_canonical": "2001:db8::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::1/64",
+   "err": null,
+   "ip": "20010db8000000000000000000000001",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8::/64",
+   "ra_canonical": "2001:db8::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/48",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffff00000000000000000000",
+   "ones": 48,
+   "bits": 128,
+   "net_string": "2001:db8::/48",
+   "ra_canonical": "2001:db8::/48",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/128",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffffffffffffffffffff",
+   "ones": 128,
+   "bits": 128,
+   "net_string": "2001:db8::/128",
+   "ra_canonical": "2001:db8::/128",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/129",
+   "err": "invalid CIDR address: 2001:db8::/129",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/0",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "00000000000000000000000000000000",
+   "mask": "00000000000000000000000000000000",
+   "ones": 0,
+   "bits": 128,
+   "net_string": "::/0",
+   "ra_canonical": "::/0",
+   "v4_mask": null
+  },
+  {
+   "in": "::/0",
+   "err": null,
+   "ip": "00000000000000000000000000000000",
+   "net_ip": "00000000000000000000000000000000",
+   "mask": "00000000000000000000000000000000",
+   "ones": 0,
+   "bits": 128,
+   "net_string": "::/0",
+   "ra_canonical": "::/0",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8:1:0::/64",
+   "err": null,
+   "ip": "20010db8000100000000000000000000",
+   "net_ip": "20010db8000100000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8:1::/64",
+   "ra_canonical": "2001:db8:1::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:DB8:1::/64",
+   "err": null,
+   "ip": "20010db8000100000000000000000000",
+   "net_ip": "20010db8000100000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8:1::/64",
+   "ra_canonical": "2001:db8:1::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8:100::/64",
+   "err": null,
+   "ip": "20010db8010000000000000000000000",
+   "net_ip": "20010db8010000000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8:100::/64",
+   "ra_canonical": "2001:db8:100::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "::ffff:10.0.0.0/120",
+   "err": null,
+   "ip": "00000000000000000000ffff0a000000",
+   "net_ip": "00000000000000000000ffff0a000000",
+   "mask": "ffffffffffffffffffffffffffffff00",
+   "ones": 120,
+   "bits": 128,
+   "net_string": "10.0.0.0/24",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "::ffff:10.0.0.0/96",
+   "err": null,
+   "ip": "00000000000000000000ffff0a000000",
+   "net_ip": "00000000000000000000ffff00000000",
+   "mask": "ffffffffffffffffffffffff00000000",
+   "ones": 96,
+   "bits": 128,
+   "net_string": "0.0.0.0/0",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "::ffff:10.0.0.0/24",
+   "err": null,
+   "ip": "00000000000000000000ffff0a000000",
+   "net_ip": "00000000000000000000000000000000",
+   "mask": "ffffff00000000000000000000000000",
+   "ones": 24,
+   "bits": 128,
+   "net_string": "::/24",
+   "ra_canonical": "::/24",
+   "v4_mask": null
+  },
+  {
+   "in": "fe80::1%eth0/64",
+   "err": "invalid CIDR address: fe80::1%eth0/64",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/64x",
+   "err": "invalid CIDR address: 2001:db8::/64x",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/99999999999",
+   "err": "invalid CIDR address: 2001:db8::/99999999999",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/0064",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8::/64",
+   "ra_canonical": "2001:db8::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2402:db8:100:1::/64",
+   "err": null,
+   "ip": "24020db8010000010000000000000000",
+   "net_ip": "24020db8010000010000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2402:db8:100:1::/64",
+   "ra_canonical": "2402:db8:100:1::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8:2::20/128",
+   "err": null,
+   "ip": "20010db8000200000000000000000020",
+   "net_ip": "20010db8000200000000000000000020",
+   "mask": "ffffffffffffffffffffffffffffffff",
+   "ones": 128,
+   "bits": 128,
+   "net_string": "2001:db8:2::20/128",
+   "ra_canonical": "2001:db8:2::20/128",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::/65",
+   "err": null,
+   "ip": "20010db8000000000000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffff8000000000000000",
+   "ones": 65,
+   "bits": 128,
+   "net_string": "2001:db8::/65",
+   "ra_canonical": "2001:db8::/65",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8:0:1::/64",
+   "err": null,
+   "ip": "20010db8000000010000000000000000",
+   "net_ip": "20010db8000000010000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8:0:1::/64",
+   "ra_canonical": "2001:db8:0:1::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "garbage",
+   "err": "invalid CIDR address: garbage",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "1.2.3.4/24 ",
+   "err": "invalid CIDR address: 1.2.3.4/24 ",
+   "ip": null,
+   "net_ip": null,
+   "mask": null,
+   "ones": 0,
+   "bits": 0,
+   "net_string": "",
+   "ra_canonical": null,
+   "v4_mask": "ffffff00"
+  },
+  {
+   "in": "2001:db8:abcd:12::/63",
+   "err": null,
+   "ip": "20010db8abcd00120000000000000000",
+   "net_ip": "20010db8abcd00120000000000000000",
+   "mask": "fffffffffffffffe0000000000000000",
+   "ones": 63,
+   "bits": 128,
+   "net_string": "2001:db8:abcd:12::/63",
+   "ra_canonical": "2001:db8:abcd:12::/63",
+   "v4_mask": null
+  },
+  {
+   "in": "2001:db8::8000:0:0:0/64",
+   "err": null,
+   "ip": "20010db8000000008000000000000000",
+   "net_ip": "20010db8000000000000000000000000",
+   "mask": "ffffffffffffffff0000000000000000",
+   "ones": 64,
+   "bits": 128,
+   "net_string": "2001:db8::/64",
+   "ra_canonical": "2001:db8::/64",
+   "v4_mask": null
+  },
+  {
+   "in": "::ffff:1.2.3.4/128",
+   "err": null,
+   "ip": "00000000000000000000ffff01020304",
+   "net_ip": "00000000000000000000ffff01020304",
+   "mask": "ffffffffffffffffffffffffffffffff",
+   "ones": 128,
+   "bits": 128,
+   "net_string": "1.2.3.4/32",
+   "ra_canonical": null,
+   "v4_mask": null
+  },
+  {
+   "in": "0.0.0.0/0",
+   "err": null,
+   "ip": "00000000000000000000ffff00000000",
+   "net_ip": "00000000",
+   "mask": "00000000",
+   "ones": 0,
+   "bits": 32,
+   "net_string": "0.0.0.0/0",
+   "ra_canonical": null,
+   "v4_mask": "00000000"
+  }
+ ],
+ "parse_ip": [
+  {
+   "in": "",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": " ",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.4",
+   "ip": "00000000000000000000ffff01020304",
+   "string": "1.2.3.4",
+   "to4": "01020304",
+   "canonical": "1.2.3.4"
+  },
+  {
+   "in": " 1.2.3.4 ",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": "1.2.3.4"
+  },
+  {
+   "in": "1.2.3.4 ",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": "1.2.3.4"
+  },
+  {
+   "in": "01.2.3.4",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.04",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.0",
+   "ip": "00000000000000000000ffff01020300",
+   "string": "1.2.3.0",
+   "to4": "01020300",
+   "canonical": "1.2.3.0"
+  },
+  {
+   "in": "0.0.0.0",
+   "ip": "00000000000000000000ffff00000000",
+   "string": "0.0.0.0",
+   "to4": "00000000",
+   "canonical": "0.0.0.0"
+  },
+  {
+   "in": "255.255.255.255",
+   "ip": "00000000000000000000ffffffffffff",
+   "string": "255.255.255.255",
+   "to4": "ffffffff",
+   "canonical": "255.255.255.255"
+  },
+  {
+   "in": "256.1.1.1",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.4.5",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1..2.3",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": ".1.2.3",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.4/24",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.-4",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.4a",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "::",
+   "ip": "00000000000000000000000000000000",
+   "string": "::",
+   "to4": null,
+   "canonical": "::"
+  },
+  {
+   "in": "::1",
+   "ip": "00000000000000000000000000000001",
+   "string": "::1",
+   "to4": null,
+   "canonical": "::1"
+  },
+  {
+   "in": "1::",
+   "ip": "00010000000000000000000000000000",
+   "string": "1::",
+   "to4": null,
+   "canonical": "1::"
+  },
+  {
+   "in": "1::2",
+   "ip": "00010000000000000000000000000002",
+   "string": "1::2",
+   "to4": null,
+   "canonical": "1::2"
+  },
+  {
+   "in": "::ffff:1.2.3.4",
+   "ip": "00000000000000000000ffff01020304",
+   "string": "1.2.3.4",
+   "to4": "01020304",
+   "canonical": "1.2.3.4"
+  },
+  {
+   "in": "::FFFF:1.2.3.4",
+   "ip": "00000000000000000000ffff01020304",
+   "string": "1.2.3.4",
+   "to4": "01020304",
+   "canonical": "1.2.3.4"
+  },
+  {
+   "in": "::1.2.3.4",
+   "ip": "00000000000000000000000001020304",
+   "string": "::102:304",
+   "to4": null,
+   "canonical": "::102:304"
+  },
+  {
+   "in": "1:2:3:4:5:6:1.2.3.4",
+   "ip": "00010002000300040005000601020304",
+   "string": "1:2:3:4:5:6:102:304",
+   "to4": null,
+   "canonical": "1:2:3:4:5:6:102:304"
+  },
+  {
+   "in": "1:2:3:4:5:6:7:1.2.3.4",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1:2:3:4:5:6:7:8",
+   "ip": "00010002000300040005000600070008",
+   "string": "1:2:3:4:5:6:7:8",
+   "to4": null,
+   "canonical": "1:2:3:4:5:6:7:8"
+  },
+  {
+   "in": "1:2:3:4:5:6:7:8:9",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1:2:3:4:5:6:7::",
+   "ip": "00010002000300040005000600070000",
+   "string": "1:2:3:4:5:6:7:0",
+   "to4": null,
+   "canonical": "1:2:3:4:5:6:7:0"
+  },
+  {
+   "in": "::2:3:4:5:6:7:8",
+   "ip": "00000002000300040005000600070008",
+   "string": "0:2:3:4:5:6:7:8",
+   "to4": null,
+   "canonical": "0:2:3:4:5:6:7:8"
+  },
+  {
+   "in": "1:2:3:4:5:6:7:8::",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1::2::3",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "12345::",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "fe80::1%eth0",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "fe80::1%",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "%eth0",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "ABCD:EF01::",
+   "ip": "abcdef01000000000000000000000000",
+   "string": "abcd:ef01::",
+   "to4": null,
+   "canonical": "abcd:ef01::"
+  },
+  {
+   "in": "abcd:ef01::",
+   "ip": "abcdef01000000000000000000000000",
+   "string": "abcd:ef01::",
+   "to4": null,
+   "canonical": "abcd:ef01::"
+  },
+  {
+   "in": "2001:db8::",
+   "ip": "20010db8000000000000000000000000",
+   "string": "2001:db8::",
+   "to4": null,
+   "canonical": "2001:db8::"
+  },
+  {
+   "in": "2001:0db8:0000:0000:0000:0000:0000:0001",
+   "ip": "20010db8000000000000000000000001",
+   "string": "2001:db8::1",
+   "to4": null,
+   "canonical": "2001:db8::1"
+  },
+  {
+   "in": "2001:db8:0:0:1:0:0:1",
+   "ip": "20010db8000000000001000000000001",
+   "string": "2001:db8::1:0:0:1",
+   "to4": null,
+   "canonical": "2001:db8::1:0:0:1"
+  },
+  {
+   "in": "2001:db8:0:1:0:0:0:1",
+   "ip": "20010db8000000010000000000000001",
+   "string": "2001:db8:0:1::1",
+   "to4": null,
+   "canonical": "2001:db8:0:1::1"
+  },
+  {
+   "in": "2001:db8::1:0:0:1",
+   "ip": "20010db8000000000001000000000001",
+   "string": "2001:db8::1:0:0:1",
+   "to4": null,
+   "canonical": "2001:db8::1:0:0:1"
+  },
+  {
+   "in": "0:0:0:0:0:ffff:192.0.2.1",
+   "ip": "00000000000000000000ffffc0000201",
+   "string": "192.0.2.1",
+   "to4": "c0000201",
+   "canonical": "192.0.2.1"
+  },
+  {
+   "in": "::ffff:0:0",
+   "ip": "00000000000000000000ffff00000000",
+   "string": "0.0.0.0",
+   "to4": "00000000",
+   "canonical": "0.0.0.0"
+  },
+  {
+   "in": "::ffff:",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": ":",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": ":::",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1:",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": ":1",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1:2:3:4:5:6:7:8:",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "::1.2.3",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "::1.2.3.04",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "::1.2.3.4:5",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1.2.3.4:5",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "gggg::",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "1:2:3:4:5:6:7:8%z",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "ff02::1:2",
+   "ip": "ff020000000000000000000000010002",
+   "string": "ff02::1:2",
+   "to4": null,
+   "canonical": "ff02::1:2"
+  },
+  {
+   "in": "ff02::1",
+   "ip": "ff020000000000000000000000000001",
+   "string": "ff02::1",
+   "to4": null,
+   "canonical": "ff02::1"
+  },
+  {
+   "in": "fe80::1234",
+   "ip": "fe800000000000000000000000001234",
+   "string": "fe80::1234",
+   "to4": null,
+   "canonical": "fe80::1234"
+  },
+  {
+   "in": "2001:db8:1:0::",
+   "ip": "20010db8000100000000000000000000",
+   "string": "2001:db8:1::",
+   "to4": null,
+   "canonical": "2001:db8:1::"
+  },
+  {
+   "in": "0::0",
+   "ip": "00000000000000000000000000000000",
+   "string": "::",
+   "to4": null,
+   "canonical": "::"
+  },
+  {
+   "in": "::0:0:0",
+   "ip": "00000000000000000000000000000000",
+   "string": "::",
+   "to4": null,
+   "canonical": "::"
+  },
+  {
+   "in": "1:0:0:2:0:0:0:3",
+   "ip": "00010000000000020000000000000003",
+   "string": "1:0:0:2::3",
+   "to4": null,
+   "canonical": "1:0:0:2::3"
+  },
+  {
+   "in": "1:0:0:0:2:0:0:3",
+   "ip": "00010000000000000002000000000003",
+   "string": "1::2:0:0:3",
+   "to4": null,
+   "canonical": "1::2:0:0:3"
+  },
+  {
+   "in": "0:1:0:0:0:0:0:0",
+   "ip": "00000001000000000000000000000000",
+   "string": "0:1::",
+   "to4": null,
+   "canonical": "0:1::"
+  },
+  {
+   "in": "1:0:0:0:0:0:0:0",
+   "ip": "00010000000000000000000000000000",
+   "string": "1::",
+   "to4": null,
+   "canonical": "1::"
+  },
+  {
+   "in": "0:0:1:0:0:1:0:0",
+   "ip": "00000000000100000000000100000000",
+   "string": "::1:0:0:1:0:0",
+   "to4": null,
+   "canonical": "::1:0:0:1:0:0"
+  },
+  {
+   "in": "1.2.3.4\u0000",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  },
+  {
+   "in": "１.2.3.4",
+   "ip": null,
+   "string": "\u003cnil\u003e",
+   "to4": null,
+   "canonical": ""
+  }
+ ]
+}

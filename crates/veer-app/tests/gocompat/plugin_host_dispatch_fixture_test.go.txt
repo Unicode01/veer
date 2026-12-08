@@ -1,0 +1,587 @@
+// Copy to internal/app/zz_riir_plugin_host_dispatch_fixture_test.go in a
+// scratch checkout of riir-go-baseline and run from internal/app with the
+// go.mod toolchain (GOTOOLCHAIN=go1.26.11):
+//
+//	RIIR_HOST_DISPATCH_CASES=cases.json go test -run '^TestRIIRPluginHostDispatchGenerateCases$' .
+//	RIIR_HOST_DISPATCH_CASES=cases.json RIIR_HOST_DISPATCH_RESULTS=results.jsonl go test -run '^TestRIIRPluginHostDispatchFixtures$' .
+//
+// The first writes crates/veer-app/tests/fixtures/plugin_host_dispatch/cases.json,
+// the second results.jsonl. Each case is one host call the way a native
+// plugin makes it: the arguments decoded from JSON (numbers as float64) by
+// decodePluginHostJSONValue, then callPluginHostMethod on a host built as
+// plugin_host_capability_enforcement_test.go builds it (no runtime, a
+// fresh SQLite test DB shared by the cases in order), in a given phase,
+// context and permission set. Methods that touch the kernel or the network
+// use deterministic fakes (map controller, L2 and UDP transports).
+// Timestamps and random bytes are masked.
+
+package app
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	hv "github.com/Unicode01/veer/internal/hostvalue"
+)
+
+type riirDispatchCase struct {
+	Name        string   `json:"name"`
+	Method      string   `json:"method"`
+	Args        string   `json:"args"`
+	Permissions []string `json:"permissions"`
+	Phase       string   `json:"phase"`
+	Worker      bool     `json:"worker,omitempty"`
+	Mask        string   `json:"mask,omitempty"`
+}
+
+type riirDispatchResult struct {
+	Name      string          `json:"name"`
+	Value     json.RawMessage `json:"value,omitempty"`
+	Undefined bool            `json:"undefined,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Surface   json.RawMessage `json:"surface"`
+}
+
+var riirDispatchAllPermissions = []string{
+	"blob", "crypto", "ebpf.load", "ebpf.map_read", "ebpf.map_write", "event", "exec", "hook.attach", "kv",
+	"metrics", "net.admin", "net.dns", "net.http", "net.l2", "net.namespace", "net.tcp", "net.tuntap", "net.udp",
+	"operation", "plugin.action", "plugin.event", "plugin.register", "plugin.resource", "resource", "secret",
+	"timer", "ui", "worker",
+}
+
+var riirDispatchPhases = []string{"registration", "runtime", "migration", "dataplane_migration", "upgrade"}
+
+// ---- fakes ----
+
+type riirDispatchController struct{}
+
+func (riirDispatchController) GetPluginMapValue(pluginID, objectID, mapName string, key []byte) ([]byte, error) {
+	if mapName == "fail" {
+		return nil, fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return append([]byte{byte(len(objectID))}, key...), nil
+}
+
+func (riirDispatchController) PutPluginMapValue(pluginID, objectID, mapName string, key, value []byte) error {
+	if mapName == "fail" {
+		return fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return nil
+}
+
+func (riirDispatchController) DeletePluginMapValue(pluginID, objectID, mapName string, key []byte) error {
+	if mapName == "fail" {
+		return fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return nil
+}
+
+func (riirDispatchController) ClearPluginMap(pluginID, objectID, mapName string) error {
+	if mapName == "fail" {
+		return fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return nil
+}
+
+func (riirDispatchController) GetPluginMapPerCPUValues(pluginID, objectID, mapName string, key []byte) ([][]byte, error) {
+	if mapName == "fail" {
+		return nil, fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return [][]byte{key, {0xff}}, nil
+}
+
+func (riirDispatchController) ScanPluginMap(pluginID, objectID, mapName string, request pluginEBPFMapScanRequest) (pluginEBPFMapScanResult, error) {
+	if mapName == "fail" {
+		return pluginEBPFMapScanResult{}, fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return pluginEBPFMapScanResult{
+		Entries: []pluginEBPFMapScanEntry{{Key: request.Cursor, Value: []byte{byte(request.Limit), byte(request.MaxBytes >> 8)}}},
+		Cursor:  []byte{byte(len(objectID))},
+		Done:    request.Limit > 100,
+	}, nil
+}
+
+func (riirDispatchController) ReadPluginRingBuffer(pluginID, objectID, mapName string, request pluginEBPFRingReadRequest) (pluginEBPFRingReadResult, error) {
+	if mapName == "fail" {
+		return pluginEBPFRingReadResult{}, fmt.Errorf("map %s/%s failed", objectID, mapName)
+	}
+	return pluginEBPFRingReadResult{
+		Records:        []pluginEBPFRingRecord{{RawSample: []byte{byte(request.MaxRecords)}, Remaining: request.MaxBytes}},
+		Bytes:          request.MaxBytes / 1024,
+		DroppedRecords: 2,
+		Remaining:      3,
+		TimedOut:       request.TimeoutMS > 1000,
+		LimitReached:   request.MaxRecords == 1,
+	}, nil
+}
+
+type riirDispatchL2 struct{}
+
+func riirDispatchFrame(namespace, iface string, etherType uint16) pluginControlL2Frame {
+	return pluginControlL2Frame{
+		Namespace: namespace, Interface: iface, IfIndex: 7, EtherType: etherType,
+		DstMAC: [6]byte{2, 0, 0, 0, 0, 1}, SrcMAC: [6]byte{2, 0, 0, 0, 0, 2}, Payload: []byte{1, 2}, Frame: []byte{3, 4},
+	}
+}
+
+func (riirDispatchL2) Send(req pluginControlL2SendRequest) error {
+	if req.Interface == "fail0" {
+		return fmt.Errorf("send on %s failed", req.Interface)
+	}
+	return nil
+}
+
+func (riirDispatchL2) Recv(req pluginControlL2RecvRequest) (pluginControlL2Frame, error) {
+	if req.Interface == "timeout0" {
+		return pluginControlL2Frame{}, errPluginControlL2Timeout
+	}
+	return riirDispatchFrame(req.Namespace, req.Interface, req.EtherType), nil
+}
+
+func (riirDispatchL2) RecvMany(req pluginControlL2RecvManyRequest) ([]pluginControlL2Frame, error) {
+	return []pluginControlL2Frame{riirDispatchFrame(req.Recv.Namespace, req.Recv.Interface, uint16(req.MaxFrames))}, nil
+}
+
+func (riirDispatchL2) Exchange(req pluginControlL2ExchangeRequest) (pluginControlL2Frame, error) {
+	if req.Recv.Interface == "timeout0" {
+		return pluginControlL2Frame{}, errPluginControlL2Timeout
+	}
+	return riirDispatchFrame(req.Send.Namespace, req.Send.Interface, req.Recv.EtherType), nil
+}
+
+func (riirDispatchL2) ExchangeMany(req pluginControlL2ExchangeManyRequest) ([]pluginControlL2Frame, error) {
+	return []pluginControlL2Frame{riirDispatchFrame(req.Send.Namespace, req.Send.Interface, uint16(req.Recv.MaxFrames))}, nil
+}
+
+type riirDispatchUDP struct{}
+
+func (riirDispatchUDP) Send(req pluginControlUDPSendRequest) (pluginControlUDPResult, error) {
+	return pluginControlUDPResult{
+		Namespace: req.Namespace, Interface: req.Interface,
+		LocalAddr:  &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 40000},
+		RemoteAddr: &net.UDPAddr{IP: req.RemoteIP, Port: req.RemotePort},
+		Bytes:      len(req.Payload),
+	}, nil
+}
+
+func (riirDispatchUDP) Recv(req pluginControlUDPRecvRequest) (pluginControlUDPDatagram, error) {
+	if req.Interface == "timeout0" {
+		return pluginControlUDPDatagram{}, errPluginControlUDPTimeout
+	}
+	return pluginControlUDPDatagram{
+		Namespace: req.Namespace, Interface: req.Interface,
+		LocalAddr:  &net.UDPAddr{IP: req.LocalIP, Port: req.LocalPort},
+		RemoteAddr: &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51820},
+		Payload:    []byte{0xaa},
+	}, nil
+}
+
+func (riirDispatchUDP) Exchange(req pluginControlUDPExchangeRequest) (pluginControlUDPDatagram, error) {
+	if req.Send.Interface == "timeout0" {
+		return pluginControlUDPDatagram{}, errPluginControlUDPTimeout
+	}
+	return pluginControlUDPDatagram{
+		Namespace: req.Send.Namespace, Interface: req.Send.Interface,
+		LocalAddr:  &net.UDPAddr{IP: net.ParseIP("2001:db8::10"), Port: 40000},
+		RemoteAddr: &net.UDPAddr{IP: req.Send.RemoteIP, Port: req.Send.RemotePort},
+		Payload:    []byte{0xbb, 0xcc},
+	}, nil
+}
+
+// ---- the host ----
+
+func riirDispatchResources(t *testing.T) []PluginResource {
+	resources := []PluginResource{
+		{ID: "items", Methods: []string{"get", "list"}, ControlMethods: []string{"get", "list", "create", "update", "delete"}, MaxRecords: 3, MaxRecordBytes: 64},
+		{ID: "applied", Methods: []string{"get", "list", "create", "update", "delete"}, RuntimeUpdate: "runtime_apply"},
+		{ID: "readonly", Methods: []string{"get", "list"}},
+		{ID: "typed", Methods: []string{"get", "list", "create", "update", "delete"}, SchemaVersion: 1, Schema: json.RawMessage(`{"type":"object","properties":{"port":{"type":"integer","minimum":1,"maximum":65535}},"required":["port"],"additionalProperties":false}`)},
+	}
+	for i := range resources {
+		if err := normalizePluginResource(&resources[i]); err != nil {
+			t.Fatalf("normalize resource %s: %v", resources[i].ID, err)
+		}
+	}
+	return resources
+}
+
+func riirDispatchHost(t *testing.T, root string, c riirDispatchCase) *pluginControlHost {
+	plugin := LoadedPlugin{PluginManifest: PluginManifest{
+		ID: "probe", Name: "Probe", Version: "1.0.0",
+		Control: &PluginControl{
+			Main: "control.js", Permissions: append([]string(nil), c.Permissions...),
+			NetAccess: []PluginNetAccess{
+				{Interfaces: []string{"eth*", "timeout0", "fail0"}, Operations: []string{"l2", "udp"}, RemoteCIDRs: []string{"198.51.100.0/24", "2001:db8::/32"}},
+				{Interfaces: []string{"lan*"}, Operations: []string{"l2"}},
+			},
+			NamespaceAccess: []string{"lab*"},
+		},
+	}}
+	plugin.rootDir = root
+	plugin.Resources = riirDispatchResources(t)
+	plugin.Objects = []PluginObject{{ID: "obj"}}
+	host := &pluginControlHost{vm: hv.New(), plugin: plugin}
+	if err := host.install(); err != nil {
+		t.Fatalf("install host: %v", err)
+	}
+	host.mapController = riirDispatchController{}
+	host.l2Transport = riirDispatchL2{}
+	host.udpTransport = riirDispatchUDP{}
+	switch c.Phase {
+	case "registration":
+		host.registrationPhase = true
+	case "migration":
+		host.migrationPhase = true
+	case "dataplane_migration":
+		host.ebpfMigrationPhase = true
+	case "upgrade":
+		host.upgradePhase = true
+	}
+	host.workerVM = c.Worker
+	if c.Worker {
+		host.workerName = "bg"
+	}
+	return host
+}
+
+func riirDispatchMask(value any, mask string) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			switch {
+			case key == "created_at" || key == "updated_at" || key == "next_fire":
+				out[key] = "<time>"
+			case mask == "host" && (key == "os" || key == "arch" || key == "kernel_release" || key == "available_features" || key == "feature_status"):
+				out[key] = "<env>"
+			default:
+				out[key] = riirDispatchMask(item, mask)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = riirDispatchMask(item, mask)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = riirDispatchMask(item, mask)
+		}
+		return out
+	case string:
+		if mask == "random" {
+			return fmt.Sprintf("<random:%d>", len(typed))
+		}
+		return typed
+	default:
+		return value
+	}
+}
+
+func riirDispatchRunDB(t *testing.T, db *sql.DB, root string, c riirDispatchCase) riirDispatchResult {
+	host := riirDispatchHost(t, root, c)
+	host.db = db
+	result := riirDispatchResult{Name: c.Name}
+	decoded, err := decodePluginHostJSONValue(json.RawMessage(riirDispatchExpand(c.Args)))
+	var args []any
+	if err == nil {
+		var ok bool
+		args, ok = decoded.([]any)
+		if !ok && decoded != nil {
+			err = fmt.Errorf("arguments must be a JSON array")
+		}
+	}
+	if err != nil {
+		result.Error = err.Error()
+	} else {
+		value, undefined, callErr := host.callPluginHostMethod(c.Method, args)
+		switch {
+		case callErr != nil:
+			result.Error = callErr.Error()
+		case undefined:
+			result.Undefined = true
+		default:
+			data, marshalErr := json.Marshal(riirDispatchMask(value, c.Mask))
+			if marshalErr != nil {
+				result.Error = "marshal result: " + marshalErr.Error()
+			} else {
+				result.Value = data
+			}
+		}
+	}
+	surface, err := json.Marshal(host.surface)
+	if err != nil {
+		t.Fatalf("marshal surface: %v", err)
+	}
+	result.Surface = surface
+	return result
+}
+
+// ---- case generation ----
+
+type riirDispatchSpec struct {
+	method string
+	args   []string
+	phase  string
+	mask   string
+}
+
+func riirDispatchSpecs() []riirDispatchSpec {
+	deep := func(levels int) string {
+		return strings.Repeat(`{"a":`, levels) + "1" + strings.Repeat("}", levels)
+	}
+	longKey := func(n int) string { return `{"` + strings.Repeat("k", n) + `":1}` }
+	// Long strings are written as @@x*N@@ and expanded when the case runs.
+	big := func(n int) string { return fmt.Sprintf(`"@@x*%d@@"`, n) }
+	vif := `{"id":"wan0","type":"pipeline","name":"Pipeline"}`
+	return []riirDispatchSpec{
+		{method: "plugin.host", args: []string{`[]`, `[1]`}, mask: "host"},
+		{method: "plugin.capabilities", phase: "registration", args: []string{`["net.dns","Net.DNS"]`, `[["a","b",1]]`, `["bad cap"]`, `[]`, `[null]`, `["a","b"]`}},
+		{method: "plugin.resource", phase: "registration", args: []string{`[{"id":"r1","methods":["get"]}]`, `[{"id":"r1","methods":["get"]},1]`, `[{"id":"r1","bogus":1}]`, `[{"id":"Bad id"}]`, `[]`, `[null]`, `["x"]`, `[{"id":"r2","methods":"get"}]`, `[{"id":"r3","max_records":"5"}]`}},
+		{method: "plugin.action", phase: "registration", args: []string{`[{"id":"go","runtime_update":"runtime_apply"}]`, `[{"id":"go","runtime_update":"sometimes"}]`, `[{"id":"go","max_payload_bytes":1e300}]`, `[{}]`}},
+		{method: "plugin.virtualInterface", phase: "registration", args: []string{`[` + vif + `]`, `[{"id":"x"}]`, `[{"id":"","type":"pipeline"}]`}},
+		{method: "plugin.pipelineNode", phase: "registration", args: []string{`[{"id":"node0","name":"Node"}]`, `[{"id":"node0","type":"handoff"}]`}},
+		{method: "plugin.handoff", phase: "registration", args: []string{`[{"id":"h0","name":"Handoff"}]`}},
+		{method: "pipeline.node", phase: "registration", args: []string{`[{"id":"node1","name":"Node"}]`}},
+		{method: "pipeline.handoff", phase: "registration", args: []string{`[{"id":"h1"}]`}},
+		{method: "pipeline.attach", phase: "registration", args: []string{
+			`[{"id":"hook1","direction":"forward","program":"obj/prog","priority":10}]`,
+			`[{"id":"hook2","direction":"reply","phase":"after_apply","program":"obj/prog"}]`,
+			`[{"id":"hook3","direction":"sideways","program":"obj/prog"}]`,
+			`[{"id":"hook4","direction":"forward","program":"obj/prog","priority":1000}]`,
+			`[{"id":"hook5","direction":"forward","program":"obj/prog","pipeline":"other"}]`,
+			`[{"id":"hook6","direction":"forward","program":"obj/prog","engine":"xdp"}]`,
+			`[{"id":"hook7","direction":"forward","program":"obj/prog","phase":"later"}]`,
+		}},
+		{method: "hooks.attach", phase: "registration", args: []string{
+			`[{"id":"h1","engine":"tc","attach":"ingress","stage":"forward","program":"obj/prog"}]`,
+			`[{"id":"h2","engine":"netfilter","program":"obj/prog","namespace":"other"}]`,
+			`[{"id":"h3","engine":"bogus","program":"obj/prog"}]`,
+		}},
+		{method: "ebpf.loadObject", phase: "registration", args: []string{`[{"id":"obj2","path":"x.o"}]`, `[{"id":"obj3"}]`, `[{"path":"y.o"}]`}},
+		{method: "ui.register", phase: "registration", args: []string{`[{"static_dir":"ui","entry":"index.html"}]`, `[{"entry":"index.html"}]`, `[{}]`, `[{"static_dir":"ui","resources":[{"resource":"items","methods":["list"]}]}]`}},
+		{method: "kv.set", args: []string{
+			`["k1",{"a":1,"b":[true,null,"x",1.5]}]`, `["k2","text"]`, `["K3",3]`, `["%6b4",false]`, `["k5"]`, `[]`, `["bad key",1]`,
+			`["k6",null]`, `["k7",` + deep(62) + `]`, `["k8",` + deep(63) + `]`, `["k9",` + longKey(1024) + `]`, `["k10",` + longKey(1025) + `]`,
+			`["k11",` + big(65530) + `]`, `["k12",` + big(65540) + `]`, `[{"a":1},1]`, `[["k"],1]`, `[123,1]`, `[true,1]`, `["` + strings.Repeat("a", 64) + `",1]`, `["` + strings.Repeat("a", 65) + `",1]`,
+		}},
+		{method: "kv.get", args: []string{`["k1"]`, `["K3"]`, `["missing"]`, `[]`, `[null]`, `["k12"]`}},
+		{method: "kv.list", args: []string{`[]`, `[{"limit":2}]`, `[{"limit":2,"offset":1}]`, `[{"limit":0}]`, `[{"limit":5001}]`, `[{"offset":-1}]`, `[{"limit":"2"}]`, `[5]`, `["x"]`, `[{"limit":1.9}]`}},
+		{method: "kv.delete", args: []string{`["k2"]`, `["missing"]`, `[]`}},
+		{method: "resources.set", args: []string{
+			`["items","a",{"v":1}]`, `["items","a",{"v":1}]`, `["items","a",{"v":1},false]`, `["items","b",{"v":2},"false"]`, `["items","c",{"v":3},true,0]`,
+			`["items","d",{"v":4}]`, `["items","e",` + big(80) + `]`, `["readonly","a",{}]`, `["missing","a",{}]`, `["items","a"]`,
+			`["typed","p",{"port":80}]`, `["typed","q",{"port":0}]`, `["typed","r",{"port":"80"}]`, `["typed","s",{"port":80,"x":1}]`,
+			`["applied","x",{"v":1},true,true]`, `["items","f",null]`,
+		}},
+		{method: "resources.get", args: []string{`["items","a"]`, `["items","zz"]`, `["readonly","a"]`, `["missing","a"]`, `["items"]`}},
+		{method: "resources.list", args: []string{`["items"]`, `["items",{"limit":1,"offset":1}]`, `["readonly"]`, `["typed"]`}},
+		{method: "resources.delete", args: []string{`["items","a"]`, `["items","a"]`, `["items","zz",true]`, `["readonly","a"]`, `["applied","x",true]`}},
+		{method: "plugins.resources.get", args: []string{`["other","items","a"]`, `["Bad Plugin","items","a"]`, `["other","bad res","a"]`, `["other"]`}},
+		{method: "plugins.resources.list", args: []string{`["other","items"]`}},
+		{method: "plugins.resources.set", args: []string{`["other","items","a",{}]`, `["other","items","a"]`}},
+		{method: "plugins.resources.delete", args: []string{`["other","items","a"]`}},
+		{method: "plugins.actions.call", args: []string{`["other","go",{}]`, `["other","Bad Action"]`}},
+		{method: "ebpf.mapPut", args: []string{`["counters","0102","0a0b"]`, `["obj","counters","0x01:02","0a-0b"]`, `["missing","counters","00","00"]`, `["tc_prog_chain_v4","00","00"]`, `["fail","00","00"]`, `["counters","012","00"]`, `["counters","zz","00"]`, `["counters","","00"]`, `["counters","00"]`, `[""," ","00","00"]`, `["counters","00",null]`}},
+		{method: "ebpf.mapGet", args: []string{`["counters","0102"]`, `["obj","counters","ff"]`, `["xdp_plugin_hooks","00"]`, `["fail","00"]`, `["` + strings.Repeat("m", 65) + `","00"]`}},
+		{method: "ebpf.mapGetPerCPU", args: []string{`["counters","0102"]`, `["obj","counters","ff"]`}},
+		{method: "ebpf.mapDelete", args: []string{`["counters","0102"]`, `["obj","counters","ff"]`}},
+		{method: "ebpf.mapClear", args: []string{`["counters"]`, `["obj","counters"]`, `["fail"]`, `[]`}},
+		{method: "ebpf.mapScan", args: []string{
+			`["counters",{}]`, `["obj","counters",{"cursor":"0a0b","limit":256,"max_bytes":1048576}]`, `["counters",{"limit":257}]`, `["counters",{"max_bytes":1048577}]`,
+			`["counters",{"limit":-1}]`, `["counters",{"cursor":"zz"}]`, `["counters",{"bogus":1}]`, `["counters"]`, `["counters",null]`, `["counters",5]`, `["counters",{"limit":"5"}]`, `["counters",{"limit":2.5}]`,
+		}},
+		{method: "ebpf.ringRead", args: []string{
+			`["events",{}]`, `["obj","events",{"max_records":1,"max_bytes":2048,"timeout_ms":15000}]`, `["events",{"max_records":257}]`,
+			`["events",{"timeout_ms":15001}]`, `["events",{"timeout_ms":-5}]`, `["events",{"max_bytes":0}]`, `["fail",{}]`,
+		}},
+		{method: "timer.setTimeout", args: []string{
+			`["t",1000]`, `["t","20"]`, `["t",9]`, `["t",10]`, `["t",86400000]`, `["t",86400001]`, `["t",1e300]`, `["t",-1]`, `["t",true]`, `["t",null]`, `["t"]`,
+			`["t",20,{"p":1}]`, `["t",20,` + big(16380) + `]`, `["t",20,` + big(16390) + `]`, `["T",20]`, `["bad name",20]`, `[{},20]`, `[123,20]`, `["t",20.9]`, `["t"," 20 "]`, `["t","0x14"]`,
+		}},
+		{method: "timer.setInterval", args: []string{`["i",1000]`, `["i",5]`}},
+		{method: "timer.clear", args: []string{`["t"]`, `[]`, `["Bad Name"]`}},
+		{method: "timer.list", args: []string{`[]`}},
+		{method: "worker.call", args: []string{`["w","onWork",{}]`, `["w","1bad",{}]`, `["w","$ok_1"]`, `["w"]`, `["w","h",` + big(1048570) + `]`, `["w","h",` + big(1048580) + `]`}},
+		{method: "worker.dispatch", args: []string{`["w","onWork",{"a":1}]`, `["w","` + strings.Repeat("h", 65) + `",{}]`}},
+		{method: "worker.list", args: []string{`[]`}},
+		{method: "worker.stats", args: []string{`[]`}},
+		{method: "net.l2.send", args: []string{
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","payload":"0102"}]`,
+			`[{"interface":"eth0","ethertype":34915,"dst_mac":"ff:ff:ff:ff:ff:ff","src_mac":"02:00:00:00:00:09"}]`,
+			`[{"interface":"wan0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff"}]`,
+			`[{"interface":"eth0","ethertype":"0","dst_mac":"ff:ff:ff:ff:ff:ff"}]`,
+			`[{"interface":"eth0","ethertype":"0x10000","dst_mac":"ff:ff:ff:ff:ff:ff"}]`,
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"zz"}]`,
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"00:00:5e:00:53:01:02:03"}]`,
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","namespace":"Bad NS"}]`,
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","namespace":"other"}]`,
+			`[{"interface":"fail0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff"}]`,
+			`[{"interface":"eth/0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff"}]`,
+			`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","payload":"zz"}]`,
+			`[]`, `[5]`,
+		}},
+		{method: "net.l2.recv", args: []string{
+			`[{"interface":"eth0","ethertype":"0x8864","timeout_ms":50,"max_bytes":128,"recv_src_mac":"02:00:00:00:00:02","pppoe_code":"0x07","pppoe_session_id":513}]`,
+			`[{"interface":"timeout0","ethertype":"0x8864"}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","timeout_ms":0}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","timeout_ms":5001}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","max_bytes":63}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","max_bytes":65551}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","pppoe_code":256}]`,
+			`[{"interface":"eth0","ethertype":"0x8864","pppoe_session_id":"x"}]`,
+		}},
+		{method: "net.l2.recvMany", args: []string{`[{"interface":"lan0","ethertype":"0x0806","max_frames":3,"idle_timeout_ms":5}]`, `[{"interface":"lan0","ethertype":"0x0806","max_frames":65}]`, `[{"interface":"lan0","ethertype":"0x0806","idle_timeout_ms":0}]`}},
+		{method: "net.l2.exchange", args: []string{`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","recv_ethertype":"0x8864"}]`, `[{"interface":"timeout0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff"}]`, `[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","recv_ethertype":"bad"}]`}},
+		{method: "net.l2.exchangeMany", args: []string{`[{"interface":"eth0","ethertype":"0x8863","dst_mac":"ff:ff:ff:ff:ff:ff","max_frames":2}]`}},
+		{method: "net.udp.send", args: []string{
+			`[{"interface":"eth0","remote_ip":"198.51.100.10","remote_port":51820,"payload_hex":"0102"}]`,
+			`[{"interface":"eth0","dst_ip":"198.51.100.11","port":53,"payload":"00","local_port":5353,"source_ip":"192.0.2.1"}]`,
+			`[{"interface":"eth0","remote_ip":"203.0.113.1","remote_port":53}]`,
+			`[{"interface":"eth0","remote_ip":"198.51.100.10"}]`,
+			`[{"interface":"eth0","remote_ip":"bad","remote_port":53}]`,
+			`[{"interface":"eth0","remote_ip":"198.51.100.10","remote_port":65536}]`,
+			`[{"interface":"eth0","remote_ip":"198.51.100.10","remote_port":53,"timeout_ms":30001}]`,
+			`[{"interface":"wan0","remote_ip":"198.51.100.10","remote_port":53}]`,
+			`[{"remote_ip":"198.51.100.10","remote_port":53}]`,
+		}},
+		{method: "net.udp.recv", args: []string{
+			`[{"interface":"eth0","local_port":5000,"max_bytes":512}]`, `[{"interface":"eth0","port":5000,"remote_ip":"198.51.100.10"}]`,
+			`[{"interface":"eth0"}]`, `[{"interface":"timeout0","local_port":1}]`, `[{"interface":"eth0","local_port":1,"max_bytes":0}]`, `[{"interface":"eth0","local_port":1,"remote_ip":"203.0.113.9"}]`,
+		}},
+		{method: "net.udp.exchange", args: []string{
+			`[{"interface":"eth0","remote_ip":"2001:db8::1","port":51820,"payload_hex":"010203","timeout_ms":50}]`,
+			`[{"interface":"timeout0","remote_ip":"198.51.100.10","remote_port":53}]`,
+		}},
+		{method: "crypto.md5", args: []string{
+			`["abc"]`, `[[1,2,3]]`, `[[256]]`, `[[1.5]]`, `[[-1]]`, `[{"hex":"0x0102"}]`, `[{"text":5}]`, `[{}]`, `[5]`, `[true]`, `[null]`, `[]`, `["a","b"]`, `[{"hex":"zz"}]`, `[[],"x"]`,
+		}},
+		{method: "crypto.randomBytes", mask: "random", args: []string{`[4]`, `[0]`, `[1024]`, `[1025]`, `["4"]`, `[4.7]`, `[-1]`, `[null]`, `[]`, `[true]`, `["abc"]`}},
+		{method: "crypto.sha256File", args: []string{`["control.js"]`, `["sub/../control.js"]`, `["../outside.txt"]`, `[""]`, `[]`, `["sub"]`}},
+		{method: "secret.get", args: []string{`["missing"]`, `[]`}},
+		{method: "secret.set", args: []string{`["s1","v"]`, `["s1"]`, `["s1",` + big(2097160) + `]`}},
+		{method: "secret.delete", args: []string{`["missing"]`}},
+		{method: "log.info", args: []string{`["hello"]`, `["a",{"token":"x"}]`, `[]`}},
+		{method: "log.error", args: []string{`["boom"]`}},
+		{method: "log.warn", args: []string{`["careful",1,true]`}},
+		{method: "log.debug", args: []string{`[{"only":"fields"}]`}},
+		{method: "kv", args: []string{`[]`}},
+		{method: "kv.get.x", args: []string{`[]`}},
+		{method: "kv.get", args: []string{`{"not":"an array"}`, `[1,2`, `[1][2]`, ``}},
+	}
+}
+
+func TestRIIRPluginHostDispatchGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_HOST_DISPATCH_CASES")
+	if path == "" {
+		t.Skip("RIIR_HOST_DISPATCH_CASES is not set")
+	}
+	cases := make([]riirDispatchCase, 0)
+	for _, spec := range riirDispatchSpecs() {
+		phase := spec.phase
+		if phase == "" {
+			phase = "runtime"
+		}
+		for i, args := range spec.args {
+			cases = append(cases, riirDispatchCase{
+				Name: fmt.Sprintf("%s/%d", spec.method, i), Method: spec.method, Args: args,
+				Permissions: riirDispatchAllPermissions, Phase: phase, Mask: spec.mask,
+			})
+		}
+	}
+	// Every phase, context and permission set for the first argument list.
+	for _, spec := range riirDispatchSpecs() {
+		if !pluginHostMethodAllowed(spec.method) || len(spec.args) == 0 {
+			continue
+		}
+		for _, phase := range riirDispatchPhases {
+			for _, worker := range []bool{false, true} {
+				for _, permissions := range [][]string{riirDispatchAllPermissions, {}} {
+					name := fmt.Sprintf("gate/%s/%s/worker=%t/perms=%d", spec.method, phase, worker, len(permissions))
+					cases = append(cases, riirDispatchCase{
+						Name: name, Method: spec.method, Args: spec.args[0], Permissions: permissions, Phase: phase, Worker: worker, Mask: spec.mask,
+					})
+				}
+			}
+		}
+	}
+	data, err := json.MarshalIndent(cases, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// riirDispatchRoot is the plugin root the crypto.sha256File cases read.
+func riirDispatchRoot(t *testing.T) string {
+	root := filepath.Join(t.TempDir(), "plugin")
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "control.js"), []byte("exports.onAction = function () {};\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(root), "outside.txt"), []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestRIIRPluginHostDispatchFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_HOST_DISPATCH_CASES")
+	resultsPath := os.Getenv("RIIR_HOST_DISPATCH_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("RIIR_HOST_DISPATCH_CASES and RIIR_HOST_DISPATCH_RESULTS are not set")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirDispatchCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t)
+	root := riirDispatchRoot(t)
+	var out strings.Builder
+	for _, c := range cases {
+		result := riirDispatchRunDB(t, db, root, c)
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// riirDispatchExpand writes out the @@x*N@@ placeholders of long strings.
+func riirDispatchExpand(args string) string {
+	for {
+		start := strings.Index(args, "@@x*")
+		if start < 0 {
+			return args
+		}
+		end := strings.Index(args[start+4:], "@@")
+		if end < 0 {
+			return args
+		}
+		var n int
+		fmt.Sscanf(args[start+4:start+4+end], "%d", &n)
+		args = args[:start] + strings.Repeat("x", n) + args[start+4+end+2:]
+	}
+}

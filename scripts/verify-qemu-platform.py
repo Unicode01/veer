@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Boot stock distro kernels and test real deployment in disposable QEMU guests."""
+"""Boot stock distro kernels and test real deployment in disposable QEMU guests.
+
+The guest (scripts/verify-vm-guest.sh) deploys the Rust veer (--binary: the
+static x86_64 musl build release.sh ships for every distribution), runs the
+service platform checks from the veer-app library test binary
+(--test-binary: a static x86_64 musl `cargo-zigbuild test --no-run --lib
+--target x86_64-unknown-linux-musl -p veer-app`, built after
+scripts/build-all-ebpf.sh so it embeds the gnu and musl plugin workers),
+the Rust port of the kernel load smoke from it, and the Go tests that start
+a daemon from the Go black-box driver (--driver:
+crates/veer-app/tests/gocompat/go_driver_build.sh, CGO_ENABLED=0) against
+the Rust veer.
+"""
 
 import argparse
 import hashlib
@@ -37,30 +49,48 @@ def run(arguments, **kwargs):
     return subprocess.run(arguments, check=True, **kwargs)
 
 
-def image_for(profile, directory):
+def checksum(path, algorithm):
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def image_for(profile, directory, cache=None):
+    """The pinned cloud image, checked: the copy in `cache` (named as in
+    the URL) when it has the pinned checksum, else downloaded (into
+    `cache` when given)."""
     url, algorithm, expected = IMAGES[profile]
-    image = directory / "base.qcow2"
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        image = cache / url.rsplit("/", 1)[-1]
+        if image.is_file() and checksum(image, algorithm) == expected:
+            print(f"{profile} image {algorithm}: {expected} (cached)", flush=True)
+            return image
+    else:
+        image = directory / "base.qcow2"
     print(f"download pinned {profile} cloud image", flush=True)
     run(["curl", "-fL", "--retry", "3", "--connect-timeout", "30",
          "--max-time", "600", "--output", str(image), url])
-    digest = hashlib.new(algorithm)
-    with image.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    if digest.hexdigest() != expected:
+    if checksum(image, algorithm) != expected:
         raise RuntimeError(f"{profile} image checksum mismatch")
     print(f"{profile} image {algorithm}: {expected}", flush=True)
     return image
 
 
-def payload_for(directory, binary, test_binary):
+def payload_for(directory, binary, test_binary, driver):
     payload = directory / "payload.tar.gz"
     with tarfile.open(payload, "w:gz") as archive:
-        for entry in ("bootstrap.sh", "deploy.sh", "config.example.json", "go.mod",
+        # Cargo.toml and internal/app/ebpf: the driver finds the tree by
+        # them (blackbox_driver.patch) and checks the objects there against
+        # their sources.
+        for entry in ("bootstrap.sh", "deploy.sh", "config.example.json", "Cargo.toml",
                       "internal/app/ebpf", "plugins", "sdk", "scripts"):
             archive.add(ROOT / entry, arcname=entry)
         archive.add(binary, arcname="veer-linux-amd64")
         archive.add(test_binary, arcname="veer-platform.test")
+        archive.add(driver, arcname="veer-driver.test")
     return payload
 
 
@@ -81,11 +111,11 @@ def wait_for_ssh(ssh, process, serial, timeout=300):
     raise RuntimeError(f"guest SSH did not become ready; see {serial}")
 
 
-def verify(profile, binary, test_binary, memory, output):
+def verify(profile, binary, test_binary, driver, memory, output, cache):
     # All disks, seed credentials and keys are scoped to this temporary directory.
     with tempfile.TemporaryDirectory(prefix=f"veer-qemu-{profile}-") as temporary:
         directory = Path(temporary)
-        image = image_for(profile, directory)
+        image = image_for(profile, directory, cache)
         overlay = directory / "guest.qcow2"
         run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b",
              str(image), str(overlay)])
@@ -134,7 +164,7 @@ def verify(profile, binary, test_binary, memory, output):
         try:
             wait_for_ssh(ssh, process, serial)
             run(ssh + ["cloud-init status --wait"], timeout=300)
-            payload = payload_for(directory, binary, test_binary)
+            payload = payload_for(directory, binary, test_binary, driver)
             run(["scp", "-O", "-P", str(port)] + common +
                 [str(payload), "root@127.0.0.1:/root/veer-platform.tar.gz"], timeout=180)
             command = ("mkdir -p /root/veer-platform && "
@@ -186,21 +216,27 @@ def verify(profile, binary, test_binary, memory, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=IMAGES)
-    parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--test-binary", required=True, type=Path)
+    parser.add_argument("--binary", required=True, type=Path,
+                        help="the Rust veer: cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer")
+    parser.add_argument("--test-binary", required=True, type=Path,
+                        help="the veer-app library test binary (static x86_64 musl)")
+    parser.add_argument("--driver", required=True, type=Path,
+                        help="the Go black-box driver (crates/veer-app/tests/gocompat/go_driver_build.sh)")
     parser.add_argument("--memory", type=int, default=2048)
     parser.add_argument("--output", type=Path, default=ROOT / "dist/platform-vm")
+    parser.add_argument("--cache", type=Path, help="keep the downloaded cloud image here")
     args = parser.parse_args()
     if args.memory < 512:
         parser.error("the VM requires at least 512 MiB")
     for command in ("qemu-system-x86_64", "qemu-img", "genisoimage", "ssh", "scp", "ssh-keygen", "curl", "openssl"):
         if shutil.which(command) is None:
             parser.error(f"required command is unavailable: {command}")
-    for binary in (args.binary, args.test_binary):
+    for binary in (args.binary, args.test_binary, args.driver):
         if not binary.is_file():
             parser.error(f"missing prebuilt binary: {binary}")
     args.output.mkdir(parents=True, exist_ok=True)
-    verify(args.profile, args.binary.resolve(), args.test_binary.resolve(), args.memory, args.output.resolve())
+    verify(args.profile, args.binary.resolve(), args.test_binary.resolve(), args.driver.resolve(), args.memory,
+           args.output.resolve(), args.cache.resolve() if args.cache else None)
 
 
 if __name__ == "__main__":

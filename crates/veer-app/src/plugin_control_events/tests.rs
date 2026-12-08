@@ -1,0 +1,865 @@
+//! Ports of plugin_control_events_test.go, plugin_event_schedule_test.go
+//! and the event half of plugin_action_schema_test.go's
+//! TestPluginActionAndEventSchemaVersionsAreImmutable. The JavaScript test
+//! plugins port verbatim, except that busy waits spin in a helper (the
+//! test engine stops a call frame after LOOP_ITERATION_LIMIT iterations).
+
+use std::sync::mpsc;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use veer_gocompat::json::{self, GoSlice, RawJson};
+
+use super::*;
+use crate::model::{PluginControl, PluginEventAccess, PluginNetAccess};
+use crate::plugin_control_runtime::test_support::{
+    load_plugin_catalog_with_control_registration_and_state_for_test, load_plugin_catalog_with_control_registration_for_test, new_test_runtime,
+    open_test_db, plugin_action_by_id_for_test, plugin_by_id_for_test, test_config, wait_for_plugin_record_for_test, wait_until,
+    write_plugin_control_script, write_test_plugin, TempDir,
+};
+use crate::plugin_control_runtime::PLUGIN_CONTROL_KV_RESOURCE_ID;
+use crate::plugin_manifest::pending::PLUGIN_STATUS_ERROR;
+
+/// Go's `t.Cleanup(func() { _ = rt.Close() })`.
+struct Closer(Arc<PluginControlManager>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        let _ = self.0.close_runtime();
+    }
+}
+
+fn strings(values: &[&str]) -> GoSlice<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+fn kv_record(db: &Db, plugin_id: &str, key: &str) -> String {
+    wait_for_plugin_record_for_test(db, plugin_id, PLUGIN_CONTROL_KV_RESOURCE_ID, key, Duration::from_secs(2)).data_json
+}
+
+fn assert_contains_all(data: &str, wants: &[&str]) {
+    for want in wants {
+        assert!(data.contains(want), "data = {data}, want {want}");
+    }
+}
+
+fn publication(topic: &str, source: &str, target: &str, schema_version: i64, payload: &str) -> PluginControlEventPublication {
+    PluginControlEventPublication {
+        topic: topic.to_string(),
+        source_plugin: source.to_string(),
+        target_plugin: target.to_string(),
+        schema_version,
+        payload: payload.as_bytes().to_vec(),
+        ..Default::default()
+    }
+}
+
+/// Go TestPluginEventBusDeliversSystemEventToWorker.
+#[test]
+fn event_bus_delivers_system_event_to_worker() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "event_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "event_plugin",
+  "name": "Event Plugin",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "kv", "net.admin", "plugin.register", "worker"],
+    "net_access": [{"interfaces": ["eth*"], "operations": ["link.read"]}]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "event_plugin",
+        r#"
+events.subscribe({id: 'links', topic: 'net.link', worker: 'net_events', handler: 'onLink', queue_size: 4});
+exports.onLink = function (ctx) {
+  // A subscription starts with a resync; this test follows one link event.
+  if (ctx.event.payload.operation === 'resync') return;
+  kv.set('last_link', {
+    topic: ctx.event.topic,
+    sequence: ctx.event.sequence,
+    operation: ctx.event.payload.operation,
+    name: ctx.event.payload.name,
+    worker: ctx.worker.name
+  });
+};
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let snapshot = rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    let state = snapshot.state_for("event_plugin").expect("event plugin state");
+    assert!(state.error.is_empty(), "event plugin reconcile state = {state:?}");
+
+    let result = rt.publish_plugin_control_event(publication(PLUGIN_EVENT_TOPIC_NET_LINK, "veer", "", 0, r#"{"operation":"update","name":"eth0"}"#));
+    assert!(result.matched == 1 && result.enqueued == 1 && result.dropped == 0, "publish result = {result:?}, want one enqueue");
+    let record = kv_record(&db, "event_plugin", "last_link");
+    assert_contains_all(&record, &[r#""topic":"net.link""#, r#""operation":"update""#, r#""name":"eth0""#, r#""worker":"net_events""#]);
+    // The subscription also received the resync it gets when it starts (the
+    // counter follows the handler's return; Go read it at once).
+    wait_until("both deliveries counted", Duration::from_secs(2), || rt.plugin_event_bus_snapshot("event_plugin").delivered == 2);
+    let stats = rt.plugin_event_bus_snapshot("event_plugin");
+    assert!(stats.subscription_count == 1 && stats.delivered == 2 && stats.errors == 0 && stats.dropped == 0, "event stats = {stats:?}");
+}
+
+/// Go TestPluginEventBusFloodDropsWithoutBlockingPublisher.
+#[test]
+fn event_bus_flood_drops_without_blocking_publisher() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "slow_events",
+        r#"{
+  "api_version": "v1",
+  "id": "slow_events",
+  "name": "Slow Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.register", "worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "slow_events",
+        r#"
+events.subscribe({id: 'slow', topic: 'plugin.slow_events.test', worker: 'slow', handler: 'onEvent', queue_size: 1});
+function spin() { for (var i = 0; i < 200; i++) {} }
+exports.onEvent = function () {
+  var until = Date.now() + 150;
+  while (Date.now() < until) { spin(); }
+};
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_for_test(&cfg));
+
+    let started = Instant::now();
+    for _ in 0..100 {
+        rt.publish_plugin_control_event(publication("plugin.slow_events.test", "slow_events", "slow_events", 0, "{}"));
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed <= Duration::from_millis(100), "100 event publishes blocked for {elapsed:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stats = rt.plugin_event_bus_snapshot("slow_events");
+        if stats.dropped > 0 && stats.delivered > 0 {
+            assert_eq!(stats.enqueued + stats.dropped, 100, "event accounting = {stats:?}, want 100 publications");
+            break;
+        }
+        assert!(Instant::now() < deadline, "event flood did not drain/drop in time: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Go TestPluginEventSubscriptionPermissionsAndCleanup/net topic requires
+/// net admin.
+#[test]
+fn event_subscription_net_topic_requires_net_admin() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "denied_events",
+        r#"{
+  "api_version": "v1",
+  "id": "denied_events",
+  "name": "Denied Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.register", "worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "denied_events", "events.subscribe({id: 'links', topic: 'net.link'});");
+    let cfg = test_config(&dir.0);
+    let catalog = load_plugin_catalog_with_control_registration_for_test(&cfg);
+    let plugin = plugin_by_id_for_test(&catalog, "denied_events");
+    assert!(plugin.status == PLUGIN_STATUS_ERROR && plugin.error.contains("requires net.admin permission"), "denied event plugin = {plugin:?}");
+}
+
+/// Go TestPluginEventSubscriptionPermissionsAndCleanup/deactivate removes
+/// subscriptions.
+#[test]
+fn event_subscription_deactivate_removes_subscriptions() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "cleanup_events",
+        r#"{
+  "api_version": "v1",
+  "id": "cleanup_events",
+  "name": "Cleanup Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.register", "worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "cleanup_events", "\nevents.subscribe({id: 'own', topic: 'plugin.cleanup_events.test'});\nexports.onEvent = function () {};\n");
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_for_test(&cfg));
+    assert_eq!(rt.plugin_event_bus_snapshot("cleanup_events").subscription_count, 1, "subscription count before deactivate");
+    rt.deactivate_plugin_control("cleanup_events");
+    assert_eq!(rt.plugin_event_bus_snapshot("cleanup_events").subscription_count, 0, "subscription count after deactivate");
+    let result = rt.publish_plugin_control_event(publication("plugin.cleanup_events.test", "cleanup_events", "cleanup_events", 0, "{}"));
+    assert!(result.matched == 0 && result.enqueued == 0, "publish after deactivate = {result:?}");
+}
+
+/// Go TestPluginEventBusCrossPluginAccessIsExplicitAndSourceBound.
+#[test]
+fn event_bus_cross_plugin_access_is_explicit_and_source_bound() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "event_source",
+        r#"{
+  "api_version": "v1",
+  "id": "event_source",
+  "name": "Event Source",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.register"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "event_source",
+        r#"
+plugin.action({id: 'publish', runtime_update: 'runtime_query'});
+exports.onAction = function (ctx) {
+  return events.publish('plugin.event_source.session.changed', ctx.payload);
+};
+"#,
+    );
+    write_test_plugin(
+        &dir.0,
+        "event_sink",
+        r#"{
+  "api_version": "v1",
+  "id": "event_sink",
+  "name": "Event Sink",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "kv", "plugin.event", "plugin.register", "worker"],
+    "event_access": [{
+      "plugin": "event_source",
+      "topic_prefixes": ["plugin.event_source.session"]
+    }]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "event_sink",
+        r#"
+events.subscribe({id: 'source_sessions', topic: 'plugin.event_source.session', match: 'prefix', worker: 'events'});
+exports.onEvent = function (ctx) {
+  kv.set('last_cross_event', {
+    topic: ctx.event.topic,
+    source_plugin: ctx.event.source_plugin,
+    value: ctx.event.payload.value
+  });
+};
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let catalog = load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db);
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let snapshot = rt.reconcile_catalog(&catalog);
+    for plugin_id in ["event_source", "event_sink"] {
+        let state = snapshot.state_for(plugin_id).unwrap_or_default();
+        assert!(state.error.is_empty(), "{plugin_id} reconcile state = {state:?}");
+    }
+
+    let source = plugin_by_id_for_test(&catalog, "event_source");
+    let result = rt.query_action(&source, &plugin_action_by_id_for_test(&source, "publish"), br#"{"value":7}"#).expect("publish cross-plugin event");
+    let result_json = String::from_utf8(json::marshal(&result).unwrap()).unwrap();
+    assert!(result_json.contains(r#""enqueued":1"#), "publish result = {result_json}, want one enqueue");
+    let record = kv_record(&db, "event_sink", "last_cross_event");
+    assert_contains_all(&record, &[r#""topic":"plugin.event_source.session.changed""#, r#""source_plugin":"event_source""#, r#""value":7"#]);
+
+    for publication in [
+        publication("plugin.event_source.private.changed", "event_source", "", 0, "{}"),
+        publication("plugin.event_source.session.changed", "spoofed_source", "", 0, "{}"),
+    ] {
+        let topic = publication.topic.clone();
+        let got = rt.publish_plugin_control_event(publication);
+        assert!(got.matched == 0 && got.enqueued == 0, "unauthorized publication {topic} matched: {got:?}");
+    }
+}
+
+/// Go TestPluginEventAccessManifestAndSubscriptionValidation/event access
+/// requires cross-plugin permission.
+#[test]
+fn event_access_requires_cross_plugin_permission() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "missing_event_permission",
+        r#"{
+  "api_version": "v1",
+  "id": "missing_event_permission",
+  "name": "Missing Event Permission",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.register", "worker"],
+    "event_access": [{"plugin":"source","topic_prefixes":["plugin.source.status"]}]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "missing_event_permission", "");
+    let catalog = crate::plugin_runtime::load_plugin_catalog(Some(&test_config(&dir.0)));
+    let plugin = catalog.plugins.iter().find(|candidate| candidate.source == "missing_event_permission").cloned().unwrap_or_default();
+    assert!(plugin.status == PLUGIN_STATUS_ERROR && plugin.error.contains("event_access requires plugin.event permission"), "plugin = {plugin:?}");
+}
+
+/// Go TestPluginEventAccessManifestAndSubscriptionValidation/subscription
+/// must stay under declared prefix.
+#[test]
+fn event_subscription_must_stay_under_declared_prefix() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "narrow_event_access",
+        r#"{
+  "api_version": "v1",
+  "id": "narrow_event_access",
+  "name": "Narrow Event Access",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "plugin.event", "plugin.register", "worker"],
+    "event_access": [{"plugin":"source","topic_prefixes":["plugin.source.status"]}]
+  }
+}"#,
+    );
+    write_plugin_control_script(&dir.0, "narrow_event_access", "events.subscribe({id:'private',topic:'plugin.source.private'});");
+    let plugin = plugin_by_id_for_test(&load_plugin_catalog_with_control_registration_for_test(&test_config(&dir.0)), "narrow_event_access");
+    assert!(plugin.status == PLUGIN_STATUS_ERROR && plugin.error.contains("is not declared in event_access"), "plugin = {plugin:?}");
+}
+
+fn event_plugin(id: &str, permissions: &[&str]) -> LoadedPlugin {
+    let mut plugin = LoadedPlugin::default();
+    plugin.plugin_manifest_id = id.to_string();
+    plugin.plugin_manifest__control = Some(Box::new(PluginControl { permissions: strings(permissions), ..Default::default() }));
+    plugin
+}
+
+/// Go TestPluginEventAccessManifestAndSubscriptionValidation/plugin
+/// lifecycle remains a system topic, and /plugin lifecycle cannot be
+/// claimed as custom access.
+#[test]
+fn plugin_lifecycle_remains_a_system_topic() {
+    let plugin = event_plugin("lifecycle_sink", &["event", "worker"]);
+    let mut spec = PluginEventSubscription { id: "lifecycle".to_string(), topic: PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE.to_string(), ..Default::default() };
+    normalize_plugin_event_subscription(&plugin, &mut spec).expect("normalize lifecycle subscription");
+
+    let mut control = PluginControl {
+        main: "control.js".to_string(),
+        permissions: strings(&["event", "plugin.event", "worker"]),
+        event_access: vec![PluginEventAccess { plugin: "lifecycle".to_string(), topic_prefixes: strings(&[PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE]) }].into(),
+        ..Default::default()
+    };
+    let err = crate::plugin_manifest::normalize_plugin_control(&mut control).expect_err("lifecycle event access must be refused");
+    assert!(format!("{err:#}").contains("reserved for the Veer lifecycle event"), "normalize lifecycle event access error = {err:#}");
+}
+
+/// Go TestPluginNetworkEventRequiresAccessToEveryReferencedInterface.
+#[test]
+fn network_event_requires_access_to_every_referenced_interface() {
+    let mut plugin = event_plugin("route_sink", &["event", "net.admin", "worker"]);
+    plugin.plugin_manifest__control.as_mut().unwrap().net_access =
+        vec![PluginNetAccess { interfaces: strings(&["eth*"]), operations: strings(&["link.read"]), ..Default::default() }].into();
+    assert!(
+        plugin_event_net_access_allowed(&plugin, br#"{"interfaces":["eth0","eth1"],"interface_resolution_complete":true}"#),
+        "authorized multipath event was rejected"
+    );
+    assert!(
+        !plugin_event_net_access_allowed(&plugin, br#"{"interfaces":["eth0","wan0"],"interface_resolution_complete":true}"#),
+        "partially authorized multipath event was accepted"
+    );
+    assert!(!plugin_event_net_access_allowed(&plugin, br#"{"interface_resolution_complete":false,"interfaces":["eth0"]}"#), "incompletely resolved route event was accepted");
+}
+
+/// Go TestStoppedPluginEventSubscriptionDiscardsQueuedEvents.
+#[test]
+fn stopped_subscription_discards_queued_events() {
+    let sub = PluginControlEventSubscriptionRuntime::new(
+        "stopped_events",
+        PluginEventSubscription { id: "events".to_string(), queue_size: 1, ..Default::default() },
+    );
+    assert!(sub.try_send(PluginControlBusEvent { topic: "plugin.stopped_events.test".to_string(), payload: b"{}".to_vec(), ..Default::default() }));
+    sub.stop_runtime();
+    sub.stop_runtime();
+    let (done_tx, done_rx) = mpsc::channel();
+    let runner = sub.clone();
+    std::thread::spawn(move || {
+        run_plugin_event_subscription(Weak::new(), runner);
+        let _ = done_tx.send(());
+    });
+    done_rx.recv_timeout(Duration::from_secs(1)).expect("stopped subscription did not exit");
+    assert!(
+        sub.delivered.load(Ordering::SeqCst) == 0 && sub.errors.load(Ordering::SeqCst) == 0,
+        "stopped subscription processed queued event: delivered={} errors={}",
+        sub.delivered.load(Ordering::SeqCst),
+        sub.errors.load(Ordering::SeqCst)
+    );
+}
+
+/// Go TestPluginEventSchemaRejectsBeforeQueueAndAcceptsMatchingVersion.
+#[test]
+fn event_schema_rejects_before_queue_and_accepts_matching_version() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "schema_events",
+        r#"{
+  "api_version": "v1",
+  "id": "schema_events",
+  "name": "Schema Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "kv", "plugin.register", "worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "schema_events",
+        r#"
+events.subscribe({
+  id: 'updates',
+  topic: 'plugin.schema_events.updated',
+  worker: 'events',
+  schema_version: 2,
+  schema: {
+    type: 'object',
+    required: ['value'],
+    properties: {value: {type: 'integer'}},
+    additionalProperties: false
+  }
+});
+plugin.action({id: 'publish', runtime_update: 'runtime_query'});
+exports.onAction = function (ctx) {
+  return events.publish('plugin.schema_events.updated', ctx.payload, {schema_version: 2});
+};
+exports.onEvent = function (ctx) {
+  kv.set('schema_event', {value: ctx.event.payload.value, schema_version: ctx.event.schema_version});
+};
+"#,
+    );
+    let db = open_test_db();
+    let cfg = test_config(&dir.0);
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let catalog = load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db);
+    let snapshot = rt.reconcile_catalog(&catalog);
+    let state = snapshot.state_for("schema_events").unwrap_or_default();
+    assert!(state.error.is_empty(), "schema event reconcile = {state:?}");
+
+    let wrong_payload = rt.publish_plugin_control_event(publication("plugin.schema_events.updated", "schema_events", "schema_events", 2, r#"{"value":"bad"}"#));
+    assert!(wrong_payload.matched == 1 && wrong_payload.rejected == 1 && wrong_payload.enqueued == 0, "wrong payload publication = {wrong_payload:?}");
+    let wrong_version = rt.publish_plugin_control_event(publication("plugin.schema_events.updated", "schema_events", "schema_events", 1, r#"{"value":7}"#));
+    assert!(wrong_version.matched == 1 && wrong_version.rejected == 1 && wrong_version.enqueued == 0, "wrong version publication = {wrong_version:?}");
+    let stats = rt.plugin_event_bus_snapshot("schema_events");
+    assert!(stats.rejected == 2 && stats.enqueued == 0 && stats.pending == 0, "rejected event stats = {stats:?}");
+
+    let plugin = plugin_by_id_for_test(&catalog, "schema_events");
+    let result = rt.query_action(&plugin, &plugin_action_by_id_for_test(&plugin, "publish"), br#"{"value":7}"#).expect("publish schema event action");
+    let accepted = String::from_utf8(json::marshal(&result).unwrap()).unwrap();
+    assert_contains_all(&accepted, &[r#""matched":1"#, r#""enqueued":1"#, r#""rejected":0"#]);
+    let record = kv_record(&db, "schema_events", "schema_event");
+    assert_contains_all(&record, &[r#""value":7"#, r#""schema_version":2"#]);
+}
+
+/// Go TestPluginDurableEventRetriesDeadLettersAndManualRecovery.
+#[test]
+fn durable_event_retries_dead_letters_and_manual_recovery() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "durable_events",
+        r#"{
+  "api_version":"v1",
+  "id":"durable_events",
+  "name":"Durable Events",
+  "version":"1.0.0",
+  "kind":"control",
+  "control":{
+    "main":"control.js",
+    "permissions":["event","kv","plugin.register","worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "durable_events",
+        r#"
+events.subscribe({
+  id: 'critical',
+  topic: 'plugin.durable_events.changed',
+  worker: 'critical_events',
+  handler: 'onCritical',
+  queue_size: 2,
+  delivery: 'durable',
+  max_attempts: 2,
+  retry_delay_ms: 100
+});
+plugin.action({id: 'dead_letters', runtime_update: 'runtime_query'});
+plugin.action({id: 'allow_delivery', runtime_update: 'runtime_query'});
+plugin.action({id: 'retry_delivery', runtime_update: 'runtime_query'});
+plugin.action({id: 'discard_delivery', runtime_update: 'runtime_query'});
+exports.onCritical = function (ctx) {
+  var allowed = kv.get('allow_delivery');
+  if (!allowed || allowed.data !== true) throw new Error('delivery is intentionally blocked');
+  kv.set('delivered', {
+    delivery_id: ctx.event.delivery_id,
+    delivery: ctx.event.delivery,
+    attempt: ctx.event.attempt,
+    value: ctx.event.payload.value
+  });
+};
+exports.onAction = function (ctx) {
+  if (ctx.action.id === 'dead_letters') return events.deadLetters({limit: 10});
+  if (ctx.action.id === 'allow_delivery') {
+    kv.set('allow_delivery', true);
+    return {allowed: true};
+  }
+  if (ctx.action.id === 'retry_delivery') return events.retry(ctx.payload.delivery_id);
+  if (ctx.action.id === 'discard_delivery') return events.discard(ctx.payload.delivery_id);
+};
+"#,
+    );
+    let db = open_test_db();
+    let cfg = test_config(&dir.0);
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let catalog = load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db);
+    let snapshot = rt.reconcile_catalog(&catalog);
+    let state = snapshot.state_for("durable_events").unwrap_or_default();
+    assert!(state.error.is_empty(), "durable event reconcile = {state:?}");
+
+    let result = rt.publish_plugin_control_event(publication("plugin.durable_events.changed", "durable_events", "durable_events", 1, r#"{"value":17}"#));
+    assert!(result.matched == 1 && result.persisted == 1 && result.enqueued == 1 && result.dropped == 0, "durable publication = {result:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let dead = loop {
+        let items = store::get_dead_plugin_event_deliveries(Some(&*db), "durable_events", 10).unwrap();
+        if items.len() == 1 {
+            break items[0].clone();
+        }
+        assert!(Instant::now() < deadline, "durable event did not reach dead letter: {:?}", rt.plugin_event_bus_snapshot("durable_events"));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        dead.attempts == 2 && dead.max_attempts == 2 && dead.status == store::PLUGIN_EVENT_DELIVERY_DEAD && dead.last_error.contains("intentionally blocked"),
+        "dead delivery = {dead:?}"
+    );
+
+    let plugin = plugin_by_id_for_test(&catalog, "durable_events");
+    let dead_result = rt.query_action(&plugin, &plugin_action_by_id_for_test(&plugin, "dead_letters"), b"{}").expect("list dead letters");
+    let dead_json = String::from_utf8(json::marshal(&dead_result).unwrap()).unwrap();
+    assert!(dead_json.contains(&dead.delivery_id) && dead_json.contains(r#""value":17"#), "dead letter API result = {dead_json}");
+    rt.query_action(&plugin, &plugin_action_by_id_for_test(&plugin, "allow_delivery"), b"{}").expect("allow durable delivery");
+    let retry_payload = format!(r#"{{"delivery_id":"{}"}}"#, dead.delivery_id);
+    rt.query_action(&plugin, &plugin_action_by_id_for_test(&plugin, "retry_delivery"), retry_payload.as_bytes()).expect("retry durable delivery");
+    let record = kv_record(&db, "durable_events", "delivered");
+    assert_contains_all(&record, &[&dead.delivery_id, r#""delivery":"durable""#, r#""value":17"#]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match store::get_plugin_event_delivery(Some(&*db), "durable_events", &dead.delivery_id) {
+            Err(err) if store::is_no_rows(&err) => break,
+            Err(err) => panic!("{err:#}"),
+            Ok(_) => assert!(Instant::now() < deadline, "acknowledged durable delivery remained in the outbox"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait_until("the acknowledgement counted", Duration::from_secs(2), || rt.plugin_event_bus_snapshot("durable_events").delivered == 1);
+    let stats = rt.plugin_event_bus_snapshot("durable_events");
+    assert!(
+        stats.delivered == 1 && stats.retried == 1 && stats.durable_pending == 0 && stats.dead_letters == 0 && stats.errors == 2,
+        "durable event stats = {stats:?}"
+    );
+}
+
+/// Go TestPluginDurableEventRecoversPendingDeliveryAfterRuntimeStart.
+#[test]
+fn durable_event_recovers_pending_delivery_after_runtime_start() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "durable_restart",
+        r#"{
+  "api_version":"v1",
+  "id":"durable_restart",
+  "name":"Durable Restart",
+  "version":"1.0.0",
+  "kind":"control",
+  "control":{
+    "main":"control.js",
+    "permissions":["event","kv","plugin.register","worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "durable_restart",
+        r#"
+events.subscribe({
+  id: 'restart',
+  topic: 'plugin.durable_restart.pending',
+  worker: 'events',
+  delivery: 'durable'
+});
+exports.onEvent = function (ctx) {
+  kv.set('recovered', {delivery_id: ctx.event.delivery_id, attempt: ctx.event.attempt, value: ctx.event.payload.value});
+};
+"#,
+    );
+    let db = open_test_db();
+    let delivery_id = new_plugin_package_id().unwrap();
+    store::create_plugin_event_deliveries(
+        Some(&*db),
+        &[store::PluginEventDelivery {
+            delivery_id: delivery_id.clone(),
+            plugin_id: "durable_restart".to_string(),
+            subscription_id: "restart".to_string(),
+            topic: "plugin.durable_restart.pending".to_string(),
+            sequence: 41,
+            published_at: published_at_now(),
+            source_plugin: "durable_restart".to_string(),
+            target_plugin: "durable_restart".to_string(),
+            schema_version: 1,
+            payload_json: r#"{"value":23}"#.to_string(),
+            max_attempts: 8,
+            next_attempt_unix_ms: unix_milli_now() - 1000,
+            ..Default::default()
+        }],
+        PLUGIN_EVENT_DURABLE_PER_PLUGIN_MAX,
+        PLUGIN_EVENT_DURABLE_GLOBAL_MAX,
+    )
+    .unwrap();
+
+    let cfg = test_config(&dir.0);
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let snapshot = rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    let state = snapshot.state_for("durable_restart").unwrap_or_default();
+    assert!(state.error.is_empty(), "restart event reconcile = {state:?}");
+    let record = kv_record(&db, "durable_restart", "recovered");
+    assert_contains_all(&record, &[&delivery_id, r#""attempt":1"#, r#""value":23"#]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match store::get_plugin_event_delivery(Some(&*db), "durable_restart", &delivery_id) {
+            Err(err) if store::is_no_rows(&err) => break,
+            Err(err) => panic!("{err:#}"),
+            Ok(_) => assert!(Instant::now() < deadline, "recovered durable delivery was not acknowledged"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Go TestPluginDurableEventQueueDefersWithoutDropping.
+#[test]
+fn durable_event_queue_defers_without_dropping() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "durable_queue",
+        r#"{
+  "api_version":"v1",
+  "id":"durable_queue",
+  "name":"Durable Queue",
+  "version":"1.0.0",
+  "kind":"control",
+  "control":{
+    "main":"control.js",
+    "permissions":["event","kv","plugin.register","worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "durable_queue",
+        r#"
+events.subscribe({
+  id: 'queue',
+  topic: 'plugin.durable_queue.item',
+  worker: 'events',
+  queue_size: 1,
+  delivery: 'durable'
+});
+function spin() { for (var i = 0; i < 200; i++) {} }
+exports.onEvent = function () {
+  var until = Date.now() + 30;
+  while (Date.now() < until) { spin(); }
+  var current = kv.get('count');
+  kv.set('count', {value: current ? Number(current.data.value) + 1 : 1});
+};
+"#,
+    );
+    let db = open_test_db();
+    let cfg = test_config(&dir.0);
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    let mut deferred = 0;
+    for i in 0..12 {
+        let result = rt.publish_plugin_control_event(publication("plugin.durable_queue.item", "durable_queue", "durable_queue", 1, "{}"));
+        assert!(result.persisted == 1 && result.dropped == 0 && result.rejected == 0, "durable queue publication {i} = {result:?}");
+        deferred += result.deferred;
+    }
+    assert!(deferred > 0, "durable queue never exercised deferred persistence");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stats = loop {
+        let record = store::get_plugin_record(&*db, "durable_queue", PLUGIN_CONTROL_KV_RESOURCE_ID, "count");
+        let stats = rt.plugin_event_bus_snapshot("durable_queue");
+        if let Ok(record) = &record {
+            if record.data_json.contains(r#""value":12"#) && stats.delivered == 12 && stats.durable_pending == 0 {
+                break stats;
+            }
+        }
+        if let Err(err) = &record {
+            assert!(store::is_no_rows(err), "{err:#}");
+        }
+        assert!(Instant::now() < deadline, "durable queue did not drain: record={:?} stats={stats:?}", record.map(|record| record.data_json));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(stats.delivered == 12 && stats.dropped == 0 && stats.durable_pending == 0 && stats.errors == 0, "durable queue stats = {stats:?}");
+}
+
+/// Go TestPluginDurableEventSchedulesNextRetryAndIdleRecovery
+/// (plugin_event_schedule_test.go).
+#[test]
+fn durable_event_schedules_next_retry_and_idle_recovery() {
+    let db = open_test_db();
+    let sub = PluginControlEventSubscriptionRuntime::new(
+        "scheduler",
+        PluginEventSubscription { id: "events".to_string(), delivery: PLUGIN_EVENT_DELIVERY_DURABLE.to_string(), queue_size: 2, ..Default::default() },
+    );
+    let delay = enqueue_due_durable_plugin_events(Some(&*db), &sub);
+    assert_eq!(delay, PLUGIN_EVENT_DURABLE_RECOVERY_INTERVAL, "idle recovery");
+    let next = unix_milli_now() + 3000;
+    let item = store::PluginEventDelivery {
+        delivery_id: "11111111111111111111111111111111".to_string(),
+        plugin_id: sub.plugin_id.clone(),
+        subscription_id: sub.spec.id.clone(),
+        topic: "plugin.scheduler.pending".to_string(),
+        published_at: published_at_now(),
+        source_plugin: sub.plugin_id.clone(),
+        schema_version: 1,
+        payload_json: "{}".to_string(),
+        max_attempts: 3,
+        next_attempt_unix_ms: next,
+        ..Default::default()
+    };
+    store::create_plugin_event_deliveries(Some(&*db), &[item.clone()], 10, 20).unwrap();
+    let delay = enqueue_due_durable_plugin_events(Some(&*db), &sub);
+    assert!(delay >= Duration::from_secs(1) && delay <= Duration::from_secs(3), "retry schedule = {delay:?}, want remaining time until stored retry");
+    assert_eq!(sub.queue_len(), 0, "future event delivered early");
+    store::mark_plugin_event_delivery_failure(Some(&*db), &item.plugin_id, &item.delivery_id, 1, unix_milli_now() - 1000, false, "retry").unwrap();
+    enqueue_due_durable_plugin_events(Some(&*db), &sub);
+    assert_eq!(sub.queue_len(), 1, "due delivery was not queued");
+    // A partially drained batch must not query the database or enqueue
+    // duplicates.
+    db.close().unwrap();
+    enqueue_due_durable_plugin_events(Some(&*db), &sub);
+    assert!(sub.queue_len() == 1 && sub.last_error().is_empty(), "queued batch reread database: {:?}", sub.last_error());
+}
+
+/// Go TestPluginActionAndEventSchemaVersionsAreImmutable (the event half).
+#[test]
+fn event_schema_versions_are_immutable() {
+    let normalized_subscription = |version: i64, schema: &str| {
+        let plugin = event_plugin("schema_events", &["event", "worker"]);
+        let mut subscription = PluginEventSubscription {
+            id: "updates".to_string(),
+            topic: "plugin.schema_events.updated".to_string(),
+            schema_version: version,
+            schema: RawJson::new(schema.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        normalize_plugin_event_subscription(&plugin, &mut subscription).unwrap();
+        subscription
+    };
+    let previous = LoadedPlugin {
+        event_subscriptions: vec![normalized_subscription(1, r#"{"type":"object","properties":{"value":{"type":"integer"}}}"#)].into(),
+        ..Default::default()
+    };
+    let mut candidate = LoadedPlugin {
+        event_subscriptions: vec![normalized_subscription(1, r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)].into(),
+        ..Default::default()
+    };
+    let err = validate_plugin_event_contract_upgrade(&previous, &candidate).expect_err("same-version event schema change");
+    assert!(format!("{err:#}").contains("without increasing schema_version 1"), "same-version event schema change error = {err:#}");
+    candidate.event_subscriptions[0] = normalized_subscription(2, r#"{"type":"object","properties":{"value":{"type":"string"}}}"#);
+    validate_plugin_event_contract_upgrade(&previous, &candidate).expect("versioned event schema change");
+}
+
+/// The durable retry schedule: the base delay doubled per earlier attempt,
+/// capped at 60 s, at least 100 ms.
+#[test]
+fn durable_event_retry_delay_doubles_to_the_cap() {
+    let cases = [(100, 1, 100), (100, 2, 200), (500, 3, 2000), (50, 1, 100), (40_000, 2, 60_000), (500, 16, 60_000), (60_000, 1, 60_000)];
+    for (base, attempt, want) in cases {
+        assert_eq!(plugin_durable_event_retry_delay(base, attempt), Duration::from_millis(want), "base {base} attempt {attempt}");
+    }
+}
+
+/// A full volatile network queue marks the subscription for a resync,
+/// which follows once the queue has drained.
+#[test]
+fn net_queue_overflow_marks_a_resync() {
+    let rt = crate::plugin_control_runtime::new_plugin_control_manager(
+        None,
+        Some(Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Default::default()))),
+        Default::default(),
+    )
+    .unwrap();
+    let _closer = Closer(rt.clone());
+    let sub = PluginControlEventSubscriptionRuntime::new(
+        "net_sink",
+        PluginEventSubscription { id: "links".to_string(), topic: "net".to_string(), r#match: "prefix".to_string(), queue_size: 1, schema_version: 1, ..Default::default() },
+    );
+    rt.queue_plugin_net_resync(&sub, "subscription_started");
+    assert_eq!(sub.queue_len(), 1, "the start resync is queued");
+    let queued = sub.try_recv().unwrap();
+    assert_eq!(queued.topic, PLUGIN_EVENT_TOPIC_NET_LINK, "a prefix subscription resyncs on net.link");
+    assert_eq!(String::from_utf8(queued.payload).unwrap(), r#"{"operation":"resync","reason":"subscription_started"}"#);
+    assert!(sub.try_send(PluginControlBusEvent::default()));
+    rt.queue_plugin_net_resync(&sub, "again");
+    assert!(sub.lost.load(Ordering::SeqCst), "a full queue marks the subscription lost");
+}

@@ -1,13 +1,65 @@
 #!/usr/bin/env sh
+# The plugin release gates (docs/riir/phase4.md §10): every check runs
+# against the Rust build. The product tests are the Rust ports of the Go
+# tests (the veer-app library test binary, by exact libtest name); the
+# tests that drive a daemon from outside keep their Go originals as a
+# black-box driver (the Go baseline's sources, d136a63, with
+# crates/veer-app/tests/gocompat/blackbox_driver.patch; this tree has no Go)
+# and start the Rust veer (FORWARD_PERF_BINARY, the PPPoE black box's
+# VEER_BINARY).
+#
+# usage: verify-plugin-release.sh
+#   [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]
+# (all: every profile but wireguard, which the platform-runtime job runs)
+#
+# Root tests run in crates/veer-app/tests/gocompat/netns_wrap.sh, a private
+# network and mount namespace with sysfs, cgroup2 and bpffs mounted again,
+# /run/netns on a tmpfs and new bridges given a fixed MAC, on CI as on the
+# test box. A test that skips fails the gate: Go's `--- SKIP:` lines, the
+# Rust tests' `skip:`/`skipped:` lines (libtest's --show-output prints them),
+# and every required test must report `--- PASS: <name>` (Go) or
+# libtest's summary counting every named test as passed (Rust).
+#
+# Inputs. The gate builds what it needs with cargo (and go for the
+# driver, from the Go baseline go_source.sh materializes: git archive of
+# d136a63, fetched when missing, or VEER_GO_SRC); a host without them (the
+# test box: no cargo, an old Go) passes prebuilt Linux builds of this tree
+# instead:
+#   VEER_GATE_APP_TEST         veer-app library test binary
+#                              (cargo test --no-run --lib -p veer-app)
+#   VEER_GATE_NETSERVICE_TEST  veer-netservice library test binary
+#                              (cargo test --no-run --lib -p veer-netservice;
+#                              privileged)
+#   VEER_GATE_VEER             the daemon (cargo build --release -p veer; the
+#                              gate's own build turns LTO off and uses 16
+#                              codegen units, the same code built faster)
+#   VEER_GATE_GO_DRIVER        the black-box driver (crates/veer-app/tests/
+#                              gocompat/go_driver_build.sh: go test -c
+#                              ./internal/app of the Go baseline with the
+#                              patch, applied through go's -overlay)
+#   VEER_GATE_NATIVE_ECHO      the echo example plugin's library (cargo build
+#                              --release -p veer-plugin-example-echo)
+#   VEER_GATE_PLUGIN_WORKER    the plugin worker of this host (default:
+#                              internal/app/pluginworker/<triple>/veer-plugin-worker)
+#   VEER_GATE_PREBUILT=1       the tree already holds the core and plugin eBPF
+#                              objects and the native plugin libraries (do
+#                              not run scripts/build-all-ebpf.sh)
 set -eu
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=/dev/null
 . "$ROOT_DIR/scripts/rust-env.sh"
 PROFILE=${1:-portable}
+GOCOMPAT="$ROOT_DIR/crates/veer-app/tests/gocompat"
 TMP_DIR=
+SCRATCH_DIR=
 PACKAGE_DIR=
-MOUNTED_BPFFS=0
+APP_TEST=${VEER_GATE_APP_TEST:-}
+NETSERVICE_TEST=${VEER_GATE_NETSERVICE_TEST:-}
+VEER=${VEER_GATE_VEER:-}
+GO_DRIVER=${VEER_GATE_GO_DRIVER:-}
+NATIVE_ECHO=${VEER_GATE_NATIVE_ECHO:-}
+EBPF_READY=${VEER_GATE_PREBUILT:-0}
 
 log() {
 	printf '\n==> %s\n' "$*"
@@ -19,26 +71,17 @@ fail() {
 }
 
 cleanup() {
-	if [ "$MOUNTED_BPFFS" -eq 1 ]; then
-		umount /sys/fs/bpf >/dev/null 2>&1 || true
-	fi
 	if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
 		rm -rf -- "$TMP_DIR"
+	fi
+	if [ -n "$SCRATCH_DIR" ] && [ -d "$SCRATCH_DIR" ]; then
+		rm -rf -- "$SCRATCH_DIR"
 	fi
 	if [ -n "$PACKAGE_DIR" ] && [ -d "$PACKAGE_DIR" ]; then
 		case "$PACKAGE_DIR" in
 			"$ROOT_DIR/dist/"*) rm -rf -- "$PACKAGE_DIR" ;;
 		esac
 	fi
-}
-
-ensure_bpffs() {
-	mkdir -p /sys/fs/bpf
-	if mountpoint -q /sys/fs/bpf; then
-		return
-	fi
-	mount -t bpf bpf /sys/fs/bpf
-	MOUNTED_BPFFS=1
 }
 
 trap cleanup EXIT INT TERM
@@ -52,30 +95,152 @@ require_command() {
 require_linux_root() {
 	[ "$(uname -s)" = "Linux" ] || fail "$PROFILE requires Linux"
 	[ "$(id -u)" -eq 0 ] || fail "$PROFILE requires root"
-	for command_name in ip clang unshare ping awk sort; do
+	for command_name in ip clang unshare flock mount ping awk sort python3; do
 		require_command "$command_name"
-	done
-}
-
-prepare_portable_ebpf() {
-	if [ "$(go env GOOS)" = "linux" ]; then
-		log "build core and bundled plugin eBPF objects"
-		sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-		return
-	fi
-
-	log "verify prebuilt plugin eBPF objects on non-Linux host"
-	for object_path in \
-		"$ROOT_DIR/plugins/packet_observer/packet_observer.o" \
-		"$ROOT_DIR/plugins/pppoe_client/pppoe_tunnel.o"
-	do
-		[ -f "$object_path" ] || fail "non-Linux portable gate requires prebuilt object: $object_path"
 	done
 }
 
 new_temp_dir() {
 	if [ -z "$TMP_DIR" ]; then
 		TMP_DIR=$(mktemp -d "$ROOT_DIR/.veer-plugin-release.XXXXXX")
+	fi
+	# The wrapper's TMPDIR, kernel state and tool directories: a short path
+	# (tests make Unix sockets under TMPDIR, 108 bytes at most).
+	if [ -z "$SCRATCH_DIR" ]; then
+		SCRATCH_DIR=$(mktemp -d /tmp/veer-gate.XXXXXX)
+	fi
+}
+
+target_dir() {
+	case "${CARGO_TARGET_DIR:-}" in
+		'') printf '%s\n' "$ROOT_DIR/target" ;;
+		/*) printf '%s\n' "$CARGO_TARGET_DIR" ;;
+		*) printf '%s\n' "$ROOT_DIR/$CARGO_TARGET_DIR" ;;
+	esac
+}
+
+host_triple() {
+	case "$(uname -m)" in
+		x86_64|amd64) printf '%s\n' x86_64-linux-gnu ;;
+		aarch64|arm64) printf '%s\n' aarch64-linux-gnu ;;
+		*) printf '%s\n' unsupported ;;
+	esac
+}
+
+# The core and plugin eBPF objects, the native plugins and the plugin worker
+# veer embeds (once per run).
+prepare_ebpf() {
+	[ "$EBPF_READY" = 1 ] && return 0
+	log "build the core and bundled plugin eBPF objects, native plugins and plugin worker"
+	sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
+	EBPF_READY=1
+}
+
+# The library test executable of a package (cargo's JSON messages).
+cargo_lib_test_binary() {
+	package=$1
+	shift
+	(cd "$ROOT_DIR" && cargo test --locked --no-run --lib -p "$package" --message-format=json-render-diagnostics "$@") |
+		python3 -c 'import json, sys
+found = []
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if message.get("reason") == "compiler-artifact" and message.get("executable") and message.get("profile", {}).get("test"):
+        found.append(message["executable"])
+print(found[-1] if found else "")'
+}
+
+need_app_test() {
+	[ -n "$APP_TEST" ] && return 0
+	prepare_ebpf
+	log "build the veer-app test binary"
+	APP_TEST=$(cargo_lib_test_binary veer-app)
+	if [ -z "$APP_TEST" ] || [ ! -x "$APP_TEST" ]; then
+		fail "cargo did not report the veer-app test binary"
+	fi
+}
+
+need_netservice_test() {
+	[ -n "$NETSERVICE_TEST" ] && return 0
+	log "build the veer-netservice test binary"
+	NETSERVICE_TEST=$(cargo_lib_test_binary veer-netservice)
+	if [ -z "$NETSERVICE_TEST" ] || [ ! -x "$NETSERVICE_TEST" ]; then
+		fail "cargo did not report the veer-netservice test binary"
+	fi
+}
+
+need_veer() {
+	[ -n "$VEER" ] && return 0
+	prepare_ebpf
+	log "build the Rust veer daemon (release profile without LTO)"
+	(cd "$ROOT_DIR" &&
+		CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-false} \
+		CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16} \
+			cargo build --locked --release -p veer)
+	VEER="$(target_dir)/release/veer"
+	[ -x "$VEER" ] || fail "no veer binary at $VEER"
+}
+
+need_native_echo() {
+	[ -n "$NATIVE_ECHO" ] && return 0
+	log "build the native conformance plugin"
+	(cd "$ROOT_DIR" && cargo build --locked --release -p veer-plugin-example-echo)
+	NATIVE_ECHO="$(target_dir)/release/libnative_echo.so"
+	[ -f "$NATIVE_ECHO" ] || fail "no echo plugin library at $NATIVE_ECHO"
+}
+
+plugin_worker() {
+	printf '%s\n' "${VEER_GATE_PLUGIN_WORKER:-$ROOT_DIR/internal/app/pluginworker/$(host_triple)/veer-plugin-worker}"
+}
+
+need_go_driver() {
+	if [ -n "$GO_DRIVER" ]; then
+		# Go's checks want the embedded objects newer than their sources; an
+		# unpacked tree may have them in any order.
+		[ "${VEER_GATE_PREBUILT:-0}" != 1 ] || touch "$ROOT_DIR"/internal/app/ebpf/*.o
+		return 0
+	fi
+	prepare_ebpf
+	require_command go
+	require_command patch
+	[ -n "${VEER_GO_SRC:-}" ] || require_command git
+	new_temp_dir
+	log "build the Go black-box driver (the Go tests that start a daemon)"
+	GO_DRIVER="$TMP_DIR/veer-go-driver.test"
+	sh "$GOCOMPAT/go_driver_build.sh" "$GO_DRIVER"
+}
+
+# Runs a command in the private-namespace wrapper; the label names its
+# bpffs and scratch directories. --rust adds what the Rust in-process
+# tests use (/run/udev masked, a fresh TMPDIR and kernel state directory,
+# clang and llvm-strip on PATH), as the per-group runners do.
+wrap() {
+	tag=$1
+	shift
+	if [ "$1" = --rust ]; then
+		shift
+		sh "$GOCOMPAT/netns_wrap.sh" --tag "$tag" --pin-bridges --mask-udev \
+			--scratch "$SCRATCH_DIR/tmp-$tag" --state "$SCRATCH_DIR/state-$tag" --clang "$SCRATCH_DIR/tools-$tag" -- "$@"
+	else
+		sh "$GOCOMPAT/netns_wrap.sh" --tag "$tag" --pin-bridges --clang "$SCRATCH_DIR/tools-$tag" -- "$@"
+	fi
+}
+
+reject_skips() {
+	label=$1
+	log_file=$2
+	if grep -F -- '--- SKIP:' "$log_file" >/dev/null 2>&1; then
+		printf '\nSkipped tests rejected by the release gate:\n' >&2
+		grep -F -- '--- SKIP:' "$log_file" >&2 || true
+		fail "$label reported a skipped test"
+	fi
+	if grep -E '^skip(ped)?([: ]|$)' "$log_file" >/dev/null 2>&1; then
+		printf '\nSkipped tests rejected by the release gate:\n' >&2
+		grep -E '^skip(ped)?([: ]|$)' "$log_file" >&2 || true
+		fail "$label reported a skipped test"
 	fi
 }
 
@@ -89,11 +254,7 @@ run_no_skips() {
 		fail "$label"
 	fi
 	cat "$log_file"
-	if grep -F -- '--- SKIP:' "$log_file" >/dev/null 2>&1; then
-		printf '\nSkipped tests rejected by the release gate:\n' >&2
-		grep -F -- '--- SKIP:' "$log_file" >&2 || true
-		fail "$label reported a skipped test"
-	fi
+	reject_skips "$label" "$log_file"
 }
 
 require_test_pass() {
@@ -101,6 +262,93 @@ require_test_pass() {
 	test_name=$2
 	grep -F -- "--- PASS: $test_name" "$log_file" >/dev/null 2>&1 || \
 		fail "required test did not pass: $test_name"
+}
+
+# Every name must exist (libtest passes an --exact filter that matches
+# nothing) and the run's summary must count them all as passed: a test's
+# own log lines can split libtest's `test <name> ... ok` line, so the
+# names are checked with --list and the passes by the summary (the last
+# one: tests that re-run the binary as helpers print theirs first).
+require_rust_names() {
+	label=$1
+	binary=$2
+	shift 2
+	listed=$("$binary" --list --include-ignored --exact "$@" 2>/dev/null | grep -c ': test$' || true)
+	[ "$listed" -eq $# ] || {
+		"$binary" --list --include-ignored --exact "$@" 2>/dev/null | grep ': test$' >&2 || true
+		fail "$label: $listed of the $# required tests exist in $binary"
+	}
+}
+
+require_rust_summary() {
+	log_file=$1
+	count=$2
+	summary=$(grep '^test result: ' "$log_file" | tail -n 1)
+	case "$summary" in
+		"test result: ok. $count passed; 0 failed;"*) ;;
+		*) fail "required tests did not all pass ($count expected): ${summary:-no test summary}" ;;
+	esac
+}
+
+# run_rust <label> <tag> <exact test names> [env...]: the veer-app tests
+# (root and unit alike, one at a time) in the wrapper; each must pass, none
+# may skip.
+run_rust() {
+	label=$1
+	tag=$2
+	names=$3
+	shift 3
+	need_app_test
+	need_native_echo
+	[ -x "$(plugin_worker)" ] || fail "no plugin worker at $(plugin_worker) (set VEER_GATE_PLUGIN_WORKER)"
+	log_file="$TMP_DIR/$tag.log"
+	# shellcheck disable=SC2086
+	require_rust_names "$label" "$APP_TEST" $names
+	# shellcheck disable=SC2086
+	run_no_skips "$label" "$log_file" wrap "$tag" --rust env \
+		VEER_REQUIRE_NATIVE_PLUGINS=1 \
+		VEER_TEST_REQUIRE_CLANG=1 \
+		"VEER_PLUGIN_WORKER=$(plugin_worker)" \
+		"VEER_TEST_NATIVE_ECHO=$NATIVE_ECHO" \
+		"VEER_TEST_PLUGINS_DIR=$ROOT_DIR/plugins" \
+		"$@" \
+		"$APP_TEST" --include-ignored --exact --test-threads=1 --show-output $names
+	# shellcheck disable=SC2086
+	require_rust_summary "$log_file" "$(printf '%s\n' $names | wc -l | tr -d ' ')"
+}
+
+# run_driver <label> <tag> <timeout> <Go test names> [env...]: the Go
+# originals that drive a daemon, against the Rust veer, in the wrapper.
+run_driver() {
+	label=$1
+	tag=$2
+	timeout=$3
+	names=$4
+	shift 4
+	need_go_driver
+	need_veer
+	log_file="$TMP_DIR/$tag.log"
+	pattern="^($(printf '%s' "$names" | tr ' ' '|'))\$"
+	(
+		cd "$ROOT_DIR/internal/app"
+		run_no_skips "$label" "$log_file" wrap "$tag" env "FORWARD_PERF_BINARY=$VEER" "$@" \
+			"$GO_DRIVER" -test.v -test.run "$pattern" -test.count=1 -test.timeout="$timeout"
+	)
+	for name in $names; do
+		require_test_pass "$log_file" "$name"
+	done
+}
+
+# The PPPoE black box with the Rust veer, in the wrapper (VEER_PPPOE_BLACKBOX_SYSTEMD=0:
+# a transient systemd unit would start veer in the host's namespaces).
+run_pppoe() {
+	label=$1
+	shift
+	need_veer
+	log "PPPoE Linux blackbox: $label"
+	wrap pppoe env "VEER_BINARY=$VEER" VEER_PPPOE_BLACKBOX_SYSTEMD=0 \
+		"VEER_RUNTIME_STATE_DIR=$SCRATCH_DIR/pppoe-kernel-state" "$@" \
+		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh" || fail "PPPoE Linux blackbox: $label"
 }
 
 validate_positive_integer() {
@@ -132,20 +380,43 @@ assert_minimum() {
 }
 
 run_portable() {
-	for command_name in go node npm npx python3 sh tar cmp govulncheck cargo; do
+	for command_name in go git node npm npx python3 sh tar cmp cargo patch; do
 		require_command "$command_name"
 	done
+	cargo audit --version >/dev/null 2>&1 || fail "required command is unavailable: cargo audit (cargo install --locked cargo-audit)"
 	new_temp_dir
 
-	log "Go module integrity"
-	(cd "$ROOT_DIR" && go mod verify && go mod tidy -diff)
-
-	log "Rust plugin SDK, worker and bundled plugin tests"
-	(cd "$ROOT_DIR" && cargo test --workspace)
-
 	# Plugins are native: on Linux build-all-ebpf.sh also builds the worker
-	# veer embeds and the bundled plugins' libraries (plugins/<id>/lib/).
-	prepare_portable_ebpf
+	# veer embeds and the bundled plugins' libraries (plugins/<id>/lib/),
+	# before the Rust tests so veer-app embeds real objects.
+	if [ "$(uname -s)" = Linux ]; then
+		prepare_ebpf
+	else
+		log "verify prebuilt plugin eBPF objects on non-Linux host"
+		for object_path in \
+			"$ROOT_DIR/plugins/packet_observer/packet_observer.o" \
+			"$ROOT_DIR/plugins/pppoe_client/pppoe_tunnel.o"
+		do
+			[ -f "$object_path" ] || fail "non-Linux portable gate requires prebuilt object: $object_path"
+		done
+	fi
+
+	# On Linux the tests that run bundled plugins must not skip for want of
+	# a worker or library.
+	native_required=0
+	[ "$(uname -s)" = Linux ] && native_required=1
+
+	log "Rust tests"
+	(cd "$ROOT_DIR" && VEER_REQUIRE_NATIVE_PLUGINS=$native_required cargo test --locked --workspace)
+
+	# Clippy's correctness group fails the gate; the other groups and
+	# rustc's warnings are reported (phase4.md §10: the baseline for -D
+	# warnings still needs the workspace's clippy counts).
+	log "Rust lints"
+	(cd "$ROOT_DIR" && cargo clippy --locked --workspace --all-targets -- -D clippy::correctness)
+
+	log "Rust dependency advisories"
+	(cd "$ROOT_DIR" && cargo audit)
 
 	log "deployment platform scripts"
 	sh "$ROOT_DIR/scripts/verify-platform-support.sh"
@@ -154,25 +425,16 @@ run_portable() {
 	sh "$ROOT_DIR/scripts/clean-dev-artifacts.sh" --dry-run
 
 	log "build Veer conformance binary"
-	verify_binary="$TMP_DIR/veer-plugin-verify"
-	case "$(go env GOOS)" in
-		windows) verify_binary="${verify_binary}.exe" ;;
+	exe=
+	case "$(uname -s)" in
+		MINGW* | MSYS* | CYGWIN*) exe=.exe ;;
 	esac
-	(cd "$ROOT_DIR" && go build -trimpath -o "$verify_binary" .)
+	(cd "$ROOT_DIR" && cargo build --locked -p veer)
+	verify_binary="$TMP_DIR/veer-plugin-verify$exe"
+	cp "$(target_dir)/debug/veer$exe" "$verify_binary"
 
-	# On Linux the tests that run bundled plugins must not skip for want of
-	# a worker or library.
-	native_required=0
-	[ "$(uname -s)" = Linux ] && native_required=1
-
-	log "Go tests"
-	(cd "$ROOT_DIR" && VEER_REQUIRE_NATIVE_PLUGINS=$native_required go test ./... -count=1)
-
-	log "Go race tests"
-	(cd "$ROOT_DIR" && VEER_REQUIRE_NATIVE_PLUGINS=$native_required go test -race ./... -count=1 -timeout=15m)
-
-	log "Go vet"
-	(cd "$ROOT_DIR" && go vet ./...)
+	log "Go black-box driver: vet and build"
+	GOOS=linux sh "$GOCOMPAT/go_driver_build.sh" "$TMP_DIR/veer-go-driver.test" vet
 
 	log "WebUI Node tests"
 	(cd "$ROOT_DIR" && node --test internal/app/web_test/*.test.js)
@@ -180,6 +442,8 @@ run_portable() {
 	log "bundled plugin Node tests"
 	(cd "$ROOT_DIR" && node --test plugins/*/test-*.test.js)
 
+	# The browser tests serve internal/app/web with mocked API answers
+	# (internal/app/web_e2e/server.cjs); they start no daemon.
 	log "WebUI browser tests"
 	(cd "$ROOT_DIR" && npm run test:web:e2e)
 
@@ -243,187 +507,132 @@ run_portable() {
 	VEER_PLUGIN_PACKAGE_SKIP_BUILD=1 \
 	VEER_PLUGIN_PACKAGE_DIR="$PACKAGE_DIR" \
 		sh "$ROOT_DIR/scripts/package-plugins.sh"
-
-	log "reachable vulnerability scan"
-	(cd "$ROOT_DIR" && govulncheck ./...)
-
-	fuzz_seconds=${VEER_PLUGIN_RELEASE_FUZZ_SECONDS:-10}
-	validate_positive_integer VEER_PLUGIN_RELEASE_FUZZ_SECONDS "$fuzz_seconds"
-	for fuzz_target in \
-		FuzzNormalizePluginPackageEntryName \
-		FuzzExtractPluginPackageArchive \
-		FuzzPluginManifestDecodeAndNormalize \
-		FuzzPluginHostFrameDecode \
-		FuzzDecodePluginBlobHeader \
-		FuzzNormalizePluginOperationJSONAndStatus \
-		FuzzPluginOperationSecretEnvelope
-	do
-		log "fuzz $fuzz_target (${fuzz_seconds}s)"
-		(cd "$ROOT_DIR" && GOMAXPROCS=2 go test ./internal/app -run '^$' \
-			-fuzz="^${fuzz_target}$" -fuzztime="${fuzz_seconds}s" -parallel=2)
-	done
 }
 
 run_privileged() {
 	require_linux_root
-	require_command nft
-	require_command tc
-	require_command tcpdump
-	# Hot-restart handoff tests pin tail-call maps under /sys/fs/bpf.
-	ensure_bpffs
-	new_temp_dir
-	log "build eBPF objects for privileged integration"
-	sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-	log "build the native conformance plugin"
-	(cd "$ROOT_DIR" && cargo build --release -p veer-plugin-example-echo)
-	log "build privileged integration binary"
-	privileged_binary="$TMP_DIR/veer-plugin-privileged.test"
-	go test -c -o "$privileged_binary" ./internal/app
-
-	privileged_log="$TMP_DIR/privileged.log"
-	privileged_pattern='^(TestNativePlugin.*|TestPluginHostIsolationLoadsRelativeControlModulesInMainAndWorker|TestPluginHostIsolationBrokersTypedServiceDiscoveryAndCall|TestCleanupOrphanPluginHostCgroups|TestLinuxPluginScopedNamespaceNetworkAPIs|TestEgressNATTCActiveTCPRefreshesBothFlowEntries|TestEgressNATTCNextHopCacheFollowsNeighbourChange|TestEgressNATTCFullConeSYNRetryKeepsNATPort|TestPlugin(NetPolicyProviderLinuxIntegration|NetPolicyTransactionsLinuxIntegration|MultipathRouteLinuxIntegration|NamespaceTunTapLinuxIntegration|NamespaceTunTapCrashRecoveryLinuxIntegration|NetTransactionCrashRecoveryLinuxIntegration|WANCoreLinuxIntegration|VToLocalLinuxIntegration|LANCoreLinuxIntegration|ActionApplyPersistsAndRepairsLinuxIntegration|LANCoreResolvesWANCoreStatusLinuxIntegration|ControlNetEnsureVethRejectsMismatchedExistingPeersLinuxIntegration|ControlNetOwnedLinkMACLinuxIntegration|ControlNetEnsureMacvlanLinuxIntegration|ControlNetSetGSOLinuxIntegration|ControlNetAddrReplaceIdempotentLinuxIntegration|DataplaneRuntimeAttachesTCObservePlugin|IPv6AssignmentPlanLinuxIntegration|LANCoreGeneratedEgressNATTCIntegration|LANCoreResolvesWANCoreEgressNATTCIntegration)|TestKernelPluginPipelineRuntime.*|TestKernelXDPPluginPipelineChainHotUpdateAndConflict|TestKernelXDPPluginPipelineRecoversOrphanAfterSIGKILL|TestKernelXDPPluginPipelineHotRestartHandsOffInPlace|TestKernelXDPPluginTCFallbackRunsAheadOfCore|TestKernelXDPPluginTCFallbackHotRestartHandsOffInPlace|TestKernelXDPPluginTCEgressAttachesOnBoundInterfaces|TestKernelXDPPluginTCEgressBesideNativeXDP|TestKernelXDPPluginTCEgressHotRestartHandsOffInPlace|TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD|TestPluginMapHandoffKeepsPreservedMaps|TestPluginMapHandoffSkipsMapsThatDoNotMatchTheirRecord|TestPluginMapHandoffNeedsHotRestart|TestSyncKernelPluginConfigsWriteBankBeforeHeader|TestKernelNetfilterPlugin(PipelineIntegration|PriorityIntegration|NamespaceRecreateIntegration|InitialMissingNamespaceRecoversIntegration)|TestOrderedKernelRuntimeChainsXDPIntoTCPlugin)$'
-	env_command=$(command -v env)
-	set -- \
-		"$env_command" \
-		"HOME=${HOME:-/root}" \
-		"PATH=$PATH" \
-		"GOPATH=$(go env GOPATH)" \
-		"GOMODCACHE=$(go env GOMODCACHE)" \
-		"GOCACHE=$(go env GOCACHE)" \
-		FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 \
-		FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1 \
-		FORWARD_RUN_PLUGIN_PIPELINE_TEST=1 \
-		FORWARD_RUN_PLUGIN_IPV6_PLAN_TEST=1 \
-		FORWARD_RUN_EGRESS_NAT_TEST=1 \
-		VEER_RUN_PLUGIN_NETNS_SCOPED_TESTS=1 \
-		VEER_RUN_XDP_PLUGIN_TESTS=1 \
-		VEER_RUN_NETFILTER_PLUGIN_TEST=1 \
-		VEER_PLUGIN_OOM_TEST=1 \
-		VEER_REQUIRE_NATIVE_PLUGINS=1 \
-		"VEER_PLUGIN_WORKER=$ROOT_DIR/internal/app/pluginworker/x86_64-linux-gnu/veer-plugin-worker" \
-		"VEER_TEST_NATIVE_ECHO=$ROOT_DIR/target/release/libnative_echo.so" \
-		"$privileged_binary" \
-		-test.v -test.run "$privileged_pattern" -test.count=1 -test.timeout=30m
-	if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-		set -- systemd-run --quiet --wait --pipe --collect \
-			--property=Delegate=yes \
-			--property=Type=exec \
-			--property="WorkingDirectory=$ROOT_DIR" \
-			"$@"
-	fi
-	run_no_skips "privileged plugin integration" "$privileged_log" "$@"
-
-	for required_test in \
-		TestNativePluginQueryAndHostCalls \
-		TestNativePluginPanicRestartsInstance \
-		TestNativePluginCrashDemotesSharedPlugin \
-		TestNativePluginTimeoutKillsWorker \
-		TestNativePluginDispatchRunsOnItsOwnInstance \
-		TestNativePluginEventLatency \
-		TestCleanupOrphanPluginHostCgroups \
-		TestPluginHostIsolationLoadsRelativeControlModulesInMainAndWorker \
-		TestPluginHostIsolationBrokersTypedServiceDiscoveryAndCall \
-		TestPluginNetPolicyTransactionsLinuxIntegration \
-		TestPluginNamespaceTunTapCrashRecoveryLinuxIntegration \
-		TestPluginNetTransactionCrashRecoveryLinuxIntegration \
-		TestPluginControlNetAddrReplaceIdempotentLinuxIntegration \
-		TestPluginWANCoreLinuxIntegration \
-		TestPluginVToLocalLinuxIntegration \
-		TestPluginLANCoreLinuxIntegration \
-		TestPluginDataplaneRuntimeAttachesTCObservePlugin \
-		TestPluginIPv6AssignmentPlanLinuxIntegration \
-		TestEgressNATTCActiveTCPRefreshesBothFlowEntries \
-		TestEgressNATTCNextHopCacheFollowsNeighbourChange \
-		TestEgressNATTCFullConeSYNRetryKeepsNATPort \
-		TestPluginLANCoreGeneratedEgressNATTCIntegration \
-		TestPluginLANCoreResolvesWANCoreEgressNATTCIntegration \
-		TestKernelPluginPipelineRuntimeChainsPreForwardPlugin \
-		TestKernelPluginPipelineRuntimePreservesDeclaredMapAcrossObjectUpgrade \
-		TestPluginMapHandoffKeepsPreservedMaps \
-		TestPluginMapHandoffSkipsMapsThatDoNotMatchTheirRecord \
-		TestPluginMapHandoffNeedsHotRestart \
-		TestKernelPluginPipelineRuntimeMigratesStateMapAndRollsBackToPreservedSource \
-		TestKernelPluginPipelineRuntimeIPv6PostApplyForwardsTraffic \
-		TestKernelPluginPipelineRuntimeNoRulePreCorePluginCanDropTraffic \
-		TestKernelPluginPipelineRuntimeNoRulePreCorePluginCanRedirectBetweenInterfaces \
-		TestKernelPluginPipelineRuntimeChainsPostReplyPlugin \
-		TestKernelPluginPipelineRuntimePersistsReplyFlowSnapshotState \
-		TestKernelXDPPluginPipelineChainHotUpdateAndConflict \
-		TestKernelXDPPluginPipelineRecoversOrphanAfterSIGKILL \
-		TestKernelXDPPluginPipelineHotRestartHandsOffInPlace \
-		TestKernelXDPPluginTCFallbackRunsAheadOfCore \
-		TestKernelXDPPluginTCFallbackHotRestartHandsOffInPlace \
-		TestKernelXDPPluginTCEgressAttachesOnBoundInterfaces \
-		TestKernelXDPPluginTCEgressBesideNativeXDP \
-		TestKernelXDPPluginTCEgressHotRestartHandsOffInPlace \
-		TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD \
-		TestSyncKernelPluginConfigsWriteBankBeforeHeader \
-		TestKernelNetfilterPluginPipelineIntegration \
-		TestKernelNetfilterPluginPriorityIntegration \
-		TestKernelNetfilterPluginNamespaceRecreateIntegration \
-		TestKernelNetfilterPluginInitialMissingNamespaceRecoversIntegration \
-		TestOrderedKernelRuntimeChainsXDPIntoTCPlugin
-	do
-		require_test_pass "$privileged_log" "$required_test"
+	for command_name in nft tc tcpdump wg ethtool pppoe-server pppd iperf3; do
+		require_command "$command_name"
 	done
+	new_temp_dir
+	need_app_test
+	need_netservice_test
+	need_veer
+	need_go_driver
+
+	# Go's privileged pattern, in-process tests (Go -> Rust, phase4.md §6-§9;
+	# Go's TestNativePlugin.* is every native plugin test).
+	privileged_rust='
+		plugin_native_engine::tests::native_plugin_library_hash_is_verified
+		plugin_native_engine::tests::native_plugin_manifest_registers_surface
+		plugin_native_manifest::tests::native_plugin_manifest_validation
+		plugin_native_engine::tests::linux::native_plugin_registers_surface_from_manifest
+		plugin_native_engine::tests::linux::native_plugin_local_crypto_calls_match_host
+		plugin_native_engine::tests::linux::native_plugin_local_link_calls_match_host
+		plugin_native_engine::tests::linux::native_plugin_local_l2_udp_calls_match_host
+		plugin_native_engine::tests::linux::root_native_plugin_local_l2_frames_match_host
+		plugin_native_engine::tests::linux::native_plugin_local_udp_matches_host
+		plugin_native_engine::tests::linux::native_plugin_query_and_host_calls
+		plugin_native_engine::tests::linux::native_plugin_reconcile_reaches_instance
+		plugin_native_engine::tests::linux::native_plugin_handler_errors
+		plugin_native_engine::tests::linux::native_plugin_panic_restarts_instance
+		plugin_native_engine::tests::linux::native_plugin_crash_demotes_shared_plugin
+		plugin_native_engine::tests::linux::native_plugin_timeout_kills_worker
+		plugin_native_engine::tests::linux::native_plugin_post_delivers_wake
+		plugin_native_engine::tests::linux::native_plugin_dispatch_runs_on_its_own_instance
+		plugin_native_engine::tests::linux::native_plugin_timer_fires
+		plugin_native_engine::tests::linux::native_plugin_message_latency
+		plugin_native_engine::tests::linux::native_plugin_event_latency
+		plugin_native_engine::tests::linux::native_plugin_raw_exchange_latency
+		plugin_control_runtime::tests::host_isolation_loads_relative_control_modules_in_main_and_worker
+		plugin_services::tests::host_isolation_brokers_typed_service_discovery_and_call
+		plugin_host_sandbox_linux::tests::root_cleanup_orphan_plugin_host_cgroups
+		plugin_control_netns_linux::tests::root_linux_plugin_scoped_namespace_network_apis
+		egress_nat::integration_linux_tests::root_egress_nat_tc_active_tcp_refreshes_both_flow_entries
+		egress_nat::integration_linux_tests::root_egress_nat_tc_next_hop_cache_follows_neighbour_change
+		egress_nat::integration_linux_tests::root_egress_nat_tc_full_cone_syn_retry_keeps_nat_port
+		plugin_control_net_linux::tests::root_plugin_net_policy_provider_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_net_policy_transactions_linux_integration
+		plugin_control_net_linux::tests::root_plugin_multipath_route_linux_integration
+		plugin_control_netns_linux::tests::root_plugin_namespace_tuntap_linux_integration
+		plugin_control_netns_linux::tests::root_plugin_namespace_tuntap_crash_recovery_linux_integration
+		plugin_control_net_journal::linux_tests::root_plugin_net_transaction_crash_recovery_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_wan_core_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_vtolocal_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_lan_core_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_action_apply_persists_and_repairs_wan_core
+		plugin_control_runtime::integration_linux_tests::root_plugin_action_apply_persists_and_repairs_vtolocal
+		plugin_control_runtime::integration_linux_tests::root_plugin_action_apply_persists_and_repairs_lan_core
+		plugin_control_runtime::integration_linux_tests::root_plugin_lan_core_resolves_wan_core_status_linux_integration
+		plugin_control_net_linux::tests::root_plugin_control_net_ensure_veth_rejects_mismatched_existing_peers
+		plugin_control_net_linux::tests::root_owned_link_mac_is_stable
+		plugin_control_net_linux::tests::root_plugin_control_net_ensure_macvlan
+		plugin_control_net_linux::tests::root_plugin_control_net_set_gso
+		plugin_control_net_linux::tests::root_plugin_control_net_addr_replace_idempotent
+		plugin_dataplane_linux::tests::root_plugin_dataplane_runtime_attaches_tc_observe_plugin
+		ipv6_assignment_runtime_linux::tests::root_plugin_ipv6_assignment_plan_linux_integration
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_chains_pre_forward_plugin
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_preserves_declared_map_across_object_upgrade
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_migrates_state_map_and_rolls_back_to_preserved_source
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_ipv6_post_apply_forwards_traffic
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_packet_metadata_across_plugins_dual_stack
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_attaches_explicit_interface_without_rules
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_attaches_explicit_egress_interface_without_rules
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_reconcile_plugins_bootstraps_explicit_interface_without_rules
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_no_rule_post_lookup_plugin_attaches_with_core_disabled
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_no_rule_pre_core_plugin_can_drop_traffic
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_scopes_hooks_per_interface
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_no_rule_pre_core_plugin_can_redirect_between_interfaces
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_chains_post_lookup_plugin
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_chains_post_reply_plugin
+		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_persists_reply_flow_snapshot_state
+		kernel_plugin_xdp_linux::tests::root::root_kernel_xdp_plugin_pipeline_chain_hot_update_and_conflict
+		kernel_plugin_xdp_linux::tests::root::root_kernel_xdp_plugin_pipeline_recovers_orphan_after_sigkill
+		kernel_plugin_xdp_linux::tests::root::root_kernel_xdp_plugin_pipeline_hot_restart_hands_off_in_place
+		kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_fallback_runs_ahead_of_core
+		kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place
+		kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_egress_attaches_on_bound_interfaces
+		kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_egress_beside_native_xdp
+		kernel_plugin_xdp_tc_fallback_linux::tests::root::root_kernel_xdp_plugin_tc_egress_hot_restart_hands_off_in_place
+		kernel_plugin_xdp_linux::tests::root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd
+		plugin_map_handoff_linux::tests::root_plugin_map_handoff_keeps_preserved_maps
+		plugin_map_handoff_linux::tests::root_plugin_map_handoff_skips_maps_that_do_not_match_their_record
+		plugin_map_handoff_linux::tests::root_plugin_map_handoff_needs_hot_restart
+		kernel_plugin_xdp_linux::tests::root_sync_kernel_plugin_configs_write_bank_before_header
+		plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_pipeline_integration
+		plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_priority_integration
+		plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_namespace_recreate_integration
+		plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_initial_missing_namespace_recovers_integration
+		kernel_plugin_xdp_linux::tests::root::root_ordered_kernel_runtime_chains_xdp_into_tc_plugin'
+	run_rust "privileged plugin integration" privileged "$privileged_rust"
+
+	# The two tests of the pattern that start a daemon.
+	run_driver "LAN core generated egress NAT against the Rust daemon" lancore 10m \
+		'TestPluginLANCoreGeneratedEgressNATTCIntegration TestPluginLANCoreResolvesWANCoreEgressNATTCIntegration' \
+		FORWARD_RUN_EGRESS_NAT_TEST=1 FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
 
 	# Stopping DHCPv4, DHCPv6 and RA must leave other descriptors alone. The
-	# test makes its own links, so it runs in a scratch network namespace.
-	require_command unshare
-	netservice_binary="$TMP_DIR/veer-netservice-privileged.test"
-	(cd "$ROOT_DIR" && go test -c -o "$netservice_binary" ./internal/netservice)
+	# test makes its own links in the wrapper's namespace.
+	netservice_test=tests::linux::services_stop_promptly_without_closing_foreign_descriptors
 	netservice_log="$TMP_DIR/netservice-privileged.log"
+	require_rust_names "privileged network service stop" "$NETSERVICE_TEST" "$netservice_test"
 	run_no_skips "privileged network service stop" "$netservice_log" \
-		env VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1 unshare --net "$netservice_binary" \
-		-test.v -test.run '^TestNetworkServicesStopWithoutClosingForeignDescriptors$' -test.count=1 -test.timeout=5m
-	require_test_pass "$netservice_log" TestNetworkServicesStopWithoutClosingForeignDescriptors
+		wrap netservice --rust env VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1 \
+		"$NETSERVICE_TEST" --ignored --exact --show-output "$netservice_test"
+	require_rust_summary "$netservice_log" 1
 
-	pppoe_blackbox_binary="$TMP_DIR/veer-pppoe-blackbox"
-	(cd "$ROOT_DIR" && go build -trimpath -o "$pppoe_blackbox_binary" .)
-
-	log "PPPoE Linux blackbox: IPv4 data and manual redial"
-	VEER_BINARY="$pppoe_blackbox_binary" \
-	VEER_PPPOE_BLACKBOX_SECONDS=8 \
-		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh"
-
-	log "PPPoE Linux blackbox: LAN data through the TC flow cache"
-	VEER_BINARY="$pppoe_blackbox_binary" \
-	VEER_PPPOE_BLACKBOX_SECONDS=4 \
-	VEER_PPPOE_BLACKBOX_FLOW_CACHE=1 \
-		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh"
-
-	log "PPPoE Linux blackbox: IPv6 data"
-	VEER_BINARY="$pppoe_blackbox_binary" \
-	VEER_PPPOE_BLACKBOX_SECONDS=4 \
-	VEER_PPPOE_BLACKBOX_TEST_IPV6=1 \
-		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh"
-
-	log "PPPoE Linux blackbox: timer fence"
-	VEER_BINARY="$pppoe_blackbox_binary" \
-	VEER_PPPOE_BLACKBOX_RUN_IPERF=0 \
-	VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE=1 \
-		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh"
+	run_pppoe "IPv4 data and manual redial" VEER_PPPOE_BLACKBOX_SECONDS=8
+	run_pppoe "LAN data through the TC flow cache" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_FLOW_CACHE=1
+	run_pppoe "IPv6 data" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_TEST_IPV6=1
+	run_pppoe "timer fence" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE=1
 
 	# The firewall next to Veer forwards, the XDP engine, plugin disable and a
 	# broken object, connection tracking, and alongside pppoe_client and vpn_core.
-	for command_name in wg ethtool unshare pppoe-server pppd; do
-		require_command "$command_name"
-	done
-	firewall_log="$TMP_DIR/firewall-system.log"
-	firewall_tests='TestFirewallSystemPortForwardAllowlist TestFirewallSystemFlowCacheUnaffected TestFirewallSystemXDPEnginePinning TestFirewallSystemDisableDetaches TestFirewallSystemBrokenObjectFailsOpen TestFirewallSystemConnectionTracking TestFirewallCoexistVPNCore TestFirewallCoexistPPPoE'
-	firewall_pattern=$(printf '%s' "$firewall_tests" | tr ' ' '|')
-	run_no_skips "firewall plugin system and coexistence" "$firewall_log" \
-		env FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 FORWARD_PERF_BINARY="$pppoe_blackbox_binary" \
-		"$privileged_binary" -test.v -test.run "^($firewall_pattern)$" -test.count=1 -test.timeout=10m
-	for required_test in $firewall_tests; do
-		require_test_pass "$firewall_log" "$required_test"
-	done
+	run_driver "firewall plugin system and coexistence against the Rust daemon" firewall 10m \
+		'TestFirewallSystemPortForwardAllowlist TestFirewallSystemFlowCacheUnaffected TestFirewallSystemXDPEnginePinning TestFirewallSystemDisableDetaches TestFirewallSystemBrokenObjectFailsOpen TestFirewallSystemConnectionTracking TestFirewallCoexistVPNCore TestFirewallCoexistPPPoE' \
+		FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
 
-	log "PPPoE Linux blackbox: automatic redial"
-	VEER_BINARY="$pppoe_blackbox_binary" \
-	VEER_PPPOE_BLACKBOX_RUN_IPERF=0 \
-	VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL=1 \
-		sh "$ROOT_DIR/plugins/pppoe_client/test-blackbox-linux.sh"
+	run_pppoe "automatic redial" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL=1
 }
 
 run_flow_churn() {
@@ -431,53 +640,45 @@ run_flow_churn() {
 	for command_name in bridge mount mountpoint tc; do
 		require_command "$command_name"
 	done
-	ensure_bpffs
 	new_temp_dir
 
-	flow_churn_binary=${VEER_CORE_TEST_BINARY:-}
-	if [ -z "$flow_churn_binary" ]; then
-		log "build eBPF objects for flow churn integration"
-		sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-		log "build flow churn integration binary"
-		flow_churn_binary="$TMP_DIR/veer-flow-churn.test"
-		go test -c -o "$flow_churn_binary" ./internal/app
-	fi
+	flow_churn_rust='
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_handles_worst_case_reply_attachment_churn
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_ignores_reply_attachment_ordering
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_scopes_multiple_rules_and_members
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_scopes_removed_or_reparented_reply_attachment
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_uses_full_revision_for_contract_changes
+		kernel_runtime_retry::tests::collect_prepared_kernel_rule_flow_purge_targets_uses_old_revision
+		kernel_flow_purge_retry_linux::tests::kernel_flow_purge_retry_state_retains_failed_targets_and_unions_new_targets
+		kernel_flow_purge_retry_linux::tests::kernel_flow_purge_retry_state_coalesces_covered_scoped_targets
+		kernel_runtime_stats_linux::tests::root_kernel_flow_prune_preserves_refresh_after_scan_start
+		kernel_runtime_linux::tests::kernel_flow_matches_purge_targets_scopes_interface_and_revision
+		kernel_runtime_linux::tests::kernel_flow_matches_interface_scoped_purge_target_rejects_covered_and_invalid_targets
+		kernel_runtime_linux::tests::kernel_flow_purge_session_identity_requires_full_nat_and_nonzero_session
+		kernel_runtime_stats_linux::tests::root_purge_scopes_transparent_bridge_member_without_deleting_parent
+		kernel_runtime_stats_linux::tests::root_purge_scopes_interface_across_tc_banks_and_families
+		kernel_runtime_stats_linux::tests::root_purge_handles_mixed_scoped_and_full_revision_targets
+		kernel_runtime_stats_linux::tests::root_purge_does_not_pair_zero_session_full_nat_entries
+		core_dataplane_test_support::tests::tc_rule_mutation_map_id_from_fd_info_follows_go
+		kernel_tc_flow_cache_linux::root_tests::root_port_forward_tc_flow_cache_serves_established_tcp'
+	run_rust "kernel flow purge and port forward flow cache" flow-churn "$flow_churn_rust"
 
-	flow_churn_log="$TMP_DIR/flow-churn.log"
-	flow_churn_pattern='^(TestCollectPreparedKernelRuleFlowPurgeTargets.*|TestKernelFlowPurgeRetryState.*|TestKernelFlowPrunePreservesRefreshAfterScanStart|TestKernelFlowMatchesPurgeTargetsScopesInterfaceAndRevision|TestKernelFlowMatchesInterfaceScopedPurgeTargetRejectsCoveredAndInvalidTargets|TestKernelFlowPurgeSessionIdentityRequiresFullNATAndNonzeroSession|TestPurgeKernelFlowsForTargetsScopesTransparentBridgeMemberWithoutDeletingParent|TestPurgeKernelFlowsForTargetsScopesInterfaceAcrossTCBanksAndFamilies|TestPurgeKernelFlowsForTargetsHandlesMixedScopedAndFullRevisionTargets|TestPurgeKernelFlowsForTargetsDoesNotPairZeroSessionFullNATEntries|TestTCRuleMutationMapIDFromFDInfo|TestTCKernelRuleMutationEstablishedTCPConnection|TestTCKernelRuleMutationBridgeMemberChurnKeepsEstablishedTCPConnection|TestPortForwardTCFlowCacheServesEstablishedTCP)$'
-	run_no_skips "kernel flow purge and bridge churn integration" "$flow_churn_log" \
-		env \
-		FORWARD_RUN_TC_RULE_MUTATION_TEST=1 \
-		"$flow_churn_binary" \
-		-test.v -test.run "$flow_churn_pattern" -test.count=1 -test.timeout=10m
-
+	run_driver "TC rule mutation and bridge churn against the Rust daemon" mutation 10m \
+		'TestTCKernelRuleMutationEstablishedTCPConnection TestTCKernelRuleMutationBridgeMemberChurnKeepsEstablishedTCPConnection' \
+		FORWARD_RUN_TC_RULE_MUTATION_TEST=1
 	for required_test in \
-		TestKernelFlowPrunePreservesRefreshAfterScanStart \
-		TestPurgeKernelFlowsForTargetsScopesTransparentBridgeMemberWithoutDeletingParent \
-		TestPurgeKernelFlowsForTargetsScopesInterfaceAcrossTCBanksAndFamilies \
-		TestPurgeKernelFlowsForTargetsHandlesMixedScopedAndFullRevisionTargets \
-		TestPurgeKernelFlowsForTargetsDoesNotPairZeroSessionFullNATEntries \
 		TestTCKernelRuleMutationEstablishedTCPConnection/backend_port_update_breaks_connection \
-		TestTCKernelRuleMutationEstablishedTCPConnection/delete_rule_breaks_connection \
-		TestTCKernelRuleMutationBridgeMemberChurnKeepsEstablishedTCPConnection \
-		TestPortForwardTCFlowCacheServesEstablishedTCP/fullnat \
-		TestPortForwardTCFlowCacheServesEstablishedTCP/transparent
+		TestTCKernelRuleMutationEstablishedTCPConnection/delete_rule_breaks_connection
 	do
-		require_test_pass "$flow_churn_log" "$required_test"
+		require_test_pass "$TMP_DIR/mutation.log" "$required_test"
 	done
 
 	# A daemon under guest, rule and network churn with hot restarts, while
 	# the diagnostics page polls: no failed request, no stalled shutdown, no
-	# descriptor or goroutine growth.
-	churn_soak_log="$TMP_DIR/churn-soak.log"
-	run_no_skips "daemon churn soak" "$churn_soak_log" \
-		env \
-		FORWARD_RUN_CHURN_SOAK_TEST=1 \
-		FORWARD_CHURN_SOAK_RESTART_CYCLES=10 \
-		FORWARD_CHURN_SOAK_LEAK_CYCLES=10 \
-		"$flow_churn_binary" \
-		-test.v -test.run '^TestDaemonChurnSoak$' -test.count=1 -test.timeout=15m
-	require_test_pass "$churn_soak_log" TestDaemonChurnSoak
+	# descriptor growth (the Rust daemon has no goroutines to count:
+	# blackbox_driver.patch).
+	run_driver "daemon churn soak against the Rust daemon" churn 15m TestDaemonChurnSoak \
+		FORWARD_RUN_CHURN_SOAK_TEST=1 FORWARD_CHURN_SOAK_RESTART_CYCLES=10 FORWARD_CHURN_SOAK_LEAK_CYCLES=10
 }
 
 run_core_dataplane() {
@@ -485,35 +686,74 @@ run_core_dataplane() {
 	for command_name in bridge mount mountpoint tc; do
 		require_command "$command_name"
 	done
-	ensure_bpffs
 	new_temp_dir
-	core_binary=${VEER_CORE_TEST_BINARY:-}
-	if [ -z "$core_binary" ]; then
-		sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-		core_binary="$TMP_DIR/veer-core.test"
-		go test -c -o "$core_binary" ./internal/app
-	fi
-	plugin_log="$TMP_DIR/bundled-dataplane.log"
-	plugin_tests='TestPluginDirectTCIncrementalReconcile TestPluginDirectTCCleanupRetainsFailures TestPluginXDPDetachOwnershipLinuxIntegration TestPluginMapTransactionLinuxRejectsLRUBeforeMutation TestBundledPPPoEMSSClampLinux TestPluginControlNetEnsureVethRejectsMismatchedExistingPeersLinuxIntegration TestPluginControlNetOwnedLinkMACLinuxIntegration TestPluginWANCoreLinuxIntegration TestPluginNetPolicyTransactionsLinuxIntegration TestPluginNetRecoveryInterfaceFaultsLinuxIntegration TestPluginNetTransactionCrashRecoveryLinuxIntegration TestPluginControlNetAddrReplaceIdempotentLinuxIntegration TestFirewallMapKeysMatchCompiler TestFirewallExtMapKeysMatchCompiler TestFirewallProgramVerdicts TestFirewallProgramWithoutConfigPasses TestFirewallProgramSynLimit TestFirewallProgramProtocolsAndCatchAll TestFirewallProgramBaseline TestFirewallProgramSets TestFirewallProgramNewOnly TestFirewallProgramConnectionTracking TestFirewallPluginLinuxIntegration'
-	plugin_pattern=$(printf '%s' "$plugin_tests" | tr ' ' '|')
-	run_no_skips "bundled plugin recovery, direct TC updates and PPPoE MSS handling" "$plugin_log" \
-		env FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1 FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 \
-		"$core_binary" -test.v -test.run "^($plugin_pattern)$" -test.count=1 -test.timeout=2m
-	for required_test in $plugin_tests; do
-		require_test_pass "$plugin_log" "$required_test"
-	done
-	core_tests='TestLoadEmbeddedKernelCollectionsSmoke TestKernelPreparersRejectPortTruncation TestTCKernelIPv6Integration TestTCKernelIPv6RangeIntegration TestXDPKernelIPv4FullNATIntegration TestXDPKernelIPv4FullNATTransparentCoexists TestXDPKernelIPv4FullNATToggleDisableReenableRestoresConnectivity TestXDPKernelIPv4FullNATDeleteRecreateRestoresConnectivity TestXDPKernelIPv6Integration TestTCKernelTransparentRejectsACKOnlyNewSession TestXDPKernelTransparentRejectsACKOnlyNewSession TestEgressNATTCIntegration TestEgressNATTCSubsetOverridesIntegration TestEgressNATXDPIntegration TestEgressNATUDPMappingRespectsNATType TestEgressNATKernelWildcardForwardCoexists TestTCFlowCacheServesOnlyMatchingPackets TestEgressNATTCFlowCacheServesEstablishedTCP TestEgressNATTCFlowCacheSkipsPluginHookedInterface TestEgressNATTCFlowCacheYieldsToHookAddedMidStream TestTCReplyDispatchIgnoresFlowEntryOfAnotherFlow TestTCLaterFragmentsFollowTheirFirstFragment TestEgressNATTCPathMTUAndFragments TestKernelMapLayoutCopyCopiesThenCatchesUp TestPlanLayoutCopiesMovesListedPrefixesOutOfReplacements TestHotRestartEngineCheckLiveListedValueGrowthIsCopied TestTCFlowCacheV6ServesOnlyMatchingPackets TestXDPGenericOffloadTargetsFindPeerInItsNamespace TestKernelTCHairpinReachesForwardFromGuest TestEgressNATTCLeavesTransparentProxyRepliesToTheHost TestLoopbackAccessMatrix TestBridgeNeighborKeepaliveKeepsGuestsLearned'
-	core_pattern=$(printf '%s' "$core_tests" | tr ' ' '|')
-	core_log="$TMP_DIR/core-dataplane.log"
-	run_no_skips "core TC/XDP, IPv4/IPv6, NAT and session guard matrix" "$core_log" \
-		env FORWARD_RUN_KERNEL_LOAD_SMOKE=1 FORWARD_RUN_TC_IPV6_TEST=1 \
+
+	# Go's plugin_tests, in-process.
+	plugin_rust='
+		plugin_dataplane_reconcile_linux::tests::root_plugin_direct_tc_incremental_reconcile
+		plugin_dataplane_reconcile_linux::tests::root_plugin_direct_tc_cleanup_retains_failures
+		kernel_plugin_xdp_linux::tests::root::root_plugin_xdp_detach_ownership_linux_integration
+		plugin_ebpf_maps_linux::tests::root_plugin_map_transaction_rejects_lru_before_mutation
+		plugin_control_l2_linux::pppoe_mss_tests::root_bundled_pppoe_mss_clamp_linux
+		plugin_control_net_linux::tests::root_plugin_control_net_ensure_veth_rejects_mismatched_existing_peers
+		plugin_control_net_linux::tests::root_owned_link_mac_is_stable
+		plugin_control_runtime::integration_linux_tests::root_plugin_wan_core_linux_integration
+		plugin_control_runtime::integration_linux_tests::root_plugin_net_policy_transactions_linux_integration
+		plugin_control_net_journal::linux_tests::root_plugin_net_recovery_interface_faults
+		plugin_control_net_journal::linux_tests::root_plugin_net_transaction_crash_recovery_linux_integration
+		plugin_control_net_linux::tests::root_plugin_control_net_addr_replace_idempotent
+		plugin_firewall_prog_linux_tests::firewall_map_keys_match_compiler
+		plugin_firewall_prog_linux_tests::ext::firewall_ext_map_keys_match_compiler
+		plugin_firewall_prog_linux_tests::root_firewall_program_verdicts
+		plugin_firewall_prog_linux_tests::root_firewall_program_without_config_passes
+		plugin_firewall_prog_linux_tests::root_firewall_program_syn_limit
+		plugin_firewall_prog_linux_tests::ext::root_firewall_program_protocols_and_catch_all
+		plugin_firewall_prog_linux_tests::ext::root_firewall_program_baseline
+		plugin_firewall_prog_linux_tests::ext::root_firewall_program_sets
+		plugin_firewall_prog_linux_tests::ext::root_firewall_program_new_only
+		plugin_firewall_prog_linux_tests::ext::root_firewall_program_connection_tracking'
+	run_rust "bundled plugin recovery, direct TC updates and PPPoE MSS handling" bundled-dataplane "$plugin_rust"
+	run_driver "firewall plugin integration against the Rust daemon" firewall-integration 10m \
+		TestFirewallPluginLinuxIntegration FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1
+
+	# Go's core_tests: in-process ones, then the ones that start a daemon.
+	core_rust='
+		kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke
+		kernel_runtime_linux::tests::kernel_preparers_reject_port_truncation
+		kernel_runtime_xdp_linux::tests::xdp_preparer_rejects_port_truncation
+		kernel_tc_flow_cache_linux::root_tests::root_tc_flow_cache_serves_only_matching_packets
+		kernel_tc_flow_cache_linux::root_tests::root_egress_nat_tc_flow_cache_serves_established_tcp
+		kernel_tc_flow_cache_linux::root_tests::root_egress_nat_tc_flow_cache_skips_plugin_hooked_interface
+		kernel_tc_flow_cache_linux::root_tests::root_egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream
+		kernel_tc_flow_cache_linux::tests::root_tc_reply_dispatch_ignores_flow_entry_of_another_flow
+		kernel_tc_fragment_linux::tests::root_tc_later_fragments_follow_their_first_fragment
+		kernel_runtime_map_layout_copy_linux::tests::root_kernel_map_layout_copy_copies_then_catches_up
+		hot_restart_check::tests::root_plan_layout_copies_moves_listed_prefixes_out_of_replacements
+		hot_restart_check::tests::root_hot_restart_engine_check_live_listed_value_growth_is_copied
+		kernel_tc_flow_cache_linux::root_tests::root_tc_flow_cache_v6_serves_only_matching_packets
+		kernel_runtime_xdp_linux::tests::root_xdp_generic_offload_targets_find_the_peer_in_its_namespace
+		kernel_hairpin_linux::integration_tests::root_kernel_tc_hairpin_reaches_forward_from_guest
+		egress_nat::integration_linux_tests::root_egress_nat_tc_leaves_transparent_proxy_replies_to_the_host
+		kernel_bridge_neighbor_keepalive_linux::tests::root_bridge_neighbor_keepalive_keeps_guests_learned'
+	run_rust "core TC/XDP flow cache, fragments, map layouts and hairpin" core-dataplane "$core_rust"
+	run_driver "core TC/XDP, IPv4/IPv6, NAT and session guard matrix against the Rust daemon" core 20m \
+		'TestTCKernelIPv6Integration TestTCKernelIPv6RangeIntegration TestXDPKernelIPv4FullNATIntegration TestXDPKernelIPv4FullNATTransparentCoexists TestXDPKernelIPv4FullNATToggleDisableReenableRestoresConnectivity TestXDPKernelIPv4FullNATDeleteRecreateRestoresConnectivity TestXDPKernelIPv6Integration TestTCKernelTransparentRejectsACKOnlyNewSession TestXDPKernelTransparentRejectsACKOnlyNewSession TestEgressNATTCIntegration TestEgressNATTCSubsetOverridesIntegration TestEgressNATXDPIntegration TestEgressNATUDPMappingRespectsNATType TestEgressNATKernelWildcardForwardCoexists TestEgressNATTCPathMTUAndFragments TestLoopbackAccessMatrix' \
+		FORWARD_RUN_KERNEL_LOAD_SMOKE=1 FORWARD_RUN_TC_IPV6_TEST=1 \
 		FORWARD_RUN_XDP_FULLNAT_TEST=1 FORWARD_RUN_XDP_IPV6_TEST=1 \
 		FORWARD_RUN_TCP_SESSION_GUARD_TEST=1 FORWARD_RUN_EGRESS_NAT_TEST=1 \
-		FORWARD_RUN_EGRESS_NAT_XDP_TEST=1 \
-		"$core_binary" -test.v -test.run "^($core_pattern)$" -test.count=1 -test.timeout=20m
-	for required_test in $core_tests; do
-		require_test_pass "$core_log" "$required_test"
+		FORWARD_RUN_EGRESS_NAT_XDP_TEST=1
+}
+
+# The WireGuard WAN and core NAT test of the platform-runtime job (the Go
+# test drives a daemon through its API: the Rust veer).
+run_wireguard() {
+	require_linux_root
+	for command_name in wg tc sysctl; do
+		require_command "$command_name"
 	done
+	new_temp_dir
+	run_driver "WireGuard WAN and core NAT against the Rust daemon" wireguard 5m TestVPNWireGuardLinuxIntegration \
+		VEER_RUN_WIREGUARD_TESTS=1
 }
 
 run_stability() {
@@ -523,11 +763,8 @@ run_stability() {
 	validate_positive_integer VEER_PLUGIN_RELEASE_STABILITY_SECONDS "$seconds"
 	[ "$seconds" -ge 120 ] || fail "release stability duration must be at least 120 seconds"
 
-	log "build eBPF objects for stability gate"
-	sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-	stability_log="$TMP_DIR/stability.log"
-	run_no_skips "TC plugin long-flow and new-flow stability (${seconds}s)" "$stability_log" \
-		env \
+	run_driver "TC plugin long-flow and new-flow stability (${seconds}s) against the Rust daemon" stability 20m \
+		TestDataplanePluginPipelineStability \
 		FORWARD_RUN_PLUGIN_STABILITY_TEST=1 \
 		FORWARD_PLUGIN_STABILITY_SECONDS="$seconds" \
 		FORWARD_PLUGIN_STABILITY_LONG_CONNECTIONS=64 \
@@ -537,9 +774,7 @@ run_stability() {
 		FORWARD_PLUGIN_STABILITY_NEW_INTERVAL_MS=500 \
 		FORWARD_PERF_BYTES_PER_CONN=1048576 \
 		FORWARD_PERF_WARMUP_BYTES_PER_CONN=65536 \
-		FORWARD_PERF_IO_CHUNK_BYTES=16384 \
-		go test -v ./internal/app -run '^TestDataplanePluginPipelineStability$' -count=1 -timeout=20m
-	require_test_pass "$stability_log" TestDataplanePluginPipelineStability
+		FORWARD_PERF_IO_CHUNK_BYTES=16384
 }
 
 record_tc_sample() {
@@ -554,9 +789,9 @@ record_tc_sample() {
 		pipeline_enabled=1
 	fi
 
-	if ! env \
+	if ! (cd "$ROOT_DIR/internal/app" && wrap perf env \
 		FORWARD_RUN_PERF_TEST=1 \
-		FORWARD_PERF_BINARY="$perf_binary" \
+		FORWARD_PERF_BINARY="$VEER" \
 		FORWARD_PERF_PLUGIN_SOURCE_DIR="$ROOT_DIR/plugins/packet_observer" \
 		FORWARD_PERF_MODES=tc \
 		FORWARD_PERF_PROTOCOL=tcp \
@@ -572,7 +807,7 @@ record_tc_sample() {
 		FORWARD_PERF_PLUGIN_PIPELINE="$pipeline_enabled" \
 		FORWARD_PERF_PLUGIN_PIPELINE_COUNT="$plugin_count" \
 		FORWARD_PERF_PLUGIN_WORKLOAD="$workload" \
-		go test -v ./internal/app -run '^TestDataplanePerfMatrix$' -count=1 -timeout=10m \
+		"$GO_DRIVER" -test.v -test.run '^TestDataplanePerfMatrix$' -test.count=1 -test.timeout=10m) \
 		>"$log_file" 2>&1
 	then
 		cat "$log_file"
@@ -616,6 +851,8 @@ record_tc_pair() {
 }
 
 run_tc_performance() {
+	need_go_driver
+	need_veer
 	for profile in enabled noop observer firewall noop2 noop4 noop8; do
 		: >"$TMP_DIR/tc-${profile}.values"
 		: >"$TMP_DIR/tc-${profile}_baseline.values"
@@ -660,20 +897,28 @@ run_tc_performance() {
 	done
 }
 
-run_xdp_performance() {
-	xdp_log="$TMP_DIR/xdp-benchmark.log"
-	run_no_skips "XDP plugin dispatcher benchmark" "$xdp_log" \
-		env VEER_RUN_XDP_PLUGIN_BENCH=1 \
-		go test ./internal/app -run '^$' -bench '^BenchmarkKernelXDPPluginChain$' -benchtime=1s -count=3 -timeout=10m
-
-	awk '
-		/^BenchmarkKernelXDPPluginChain\// {
+# Collects the kernel's ns/op of each case of a Rust benchmark port's lines
+# (`<Benchmark>/<case>\t<repeat>\t<ns> ns/op (kernel)\t...`) into
+# $TMP_DIR/<prefix><case>.values.
+collect_benchmark_values() {
+	awk -v pattern="$2" '
+		$0 ~ pattern {
 			name = $1
 			sub(/^.*\//, "", name)
-			sub(/-[0-9]+$/, "", name)
-			for (i = 1; i < NF; i++) if ($(i + 1) == "ns/op") print $i >> (out "/xdp-" name ".values")
+			for (i = 1; i + 2 <= NF; i++) if ($(i + 1) == "ns/op" && $(i + 2) == "(kernel)") print $i >> (out "/" prefix name ".values")
 		}
-	' out="$TMP_DIR" "$xdp_log"
+	' out="$TMP_DIR" prefix="$3" "$1"
+}
+
+run_xdp_performance() {
+	# BenchmarkKernelXDPPluginChain's port prints the kernel's ns/op per case
+	# (a fixed repeat, VEER_XDP_PLUGIN_BENCH_REPEAT); three runs, medians as
+	# the Go gate's -count=3.
+	xdp_test=kernel_plugin_xdp_linux::tests::root::root_benchmark_kernel_xdp_plugin_chain
+	for xdp_round in 1 2 3; do
+		run_rust "XDP plugin dispatcher benchmark ($xdp_round/3)" "xdp-benchmark-$xdp_round" "$xdp_test"
+		collect_benchmark_values "$TMP_DIR/xdp-benchmark-$xdp_round.log" '^BenchmarkKernelXDPPluginChain/' xdp-
+	done
 
 	plain=$(median_file "$TMP_DIR/xdp-plain_pass.values") || fail "missing XDP plain benchmark"
 	zero=$(median_file "$TMP_DIR/xdp-dispatcher_0_plugins.values") || fail "missing XDP zero-hook benchmark"
@@ -690,33 +935,19 @@ run_xdp_performance() {
 			fail "XDP ${count}-hook incremental cost ${per_hook}ns exceeds ${xdp_hook_max_ns}ns/hook"
 	done
 
-	# -v makes a skipped benchmark print '--- SKIP:' for run_no_skips; a
-	# case that never ran also fails below for want of values. The stages
-	# benchmark runs in a scratch namespace with forwarding on and a default
-	# route through a dummy interface, where the reverse-path cases look
-	# routes up.
-	firewall_log="$TMP_DIR/xdp-firewall-benchmark.log"
-	firewall_bench_ns="veerfwbench$$"
-	ip netns add "$firewall_bench_ns"
-	ip -n "$firewall_bench_ns" link set lo up
-	ip -n "$firewall_bench_ns" link add fwbench0 type dummy
-	ip -n "$firewall_bench_ns" link set fwbench0 up
-	ip -n "$firewall_bench_ns" route add default dev fwbench0
-	ip netns exec "$firewall_bench_ns" sysctl -qw net.ipv4.ip_forward=1
-	firewall_bench_ifindex=$(ip netns exec "$firewall_bench_ns" cat /sys/class/net/fwbench0/ifindex)
-	run_no_skips "XDP firewall plugin per-packet benchmark" "$firewall_log" \
-		ip netns exec "$firewall_bench_ns" env VEER_RUN_XDP_PLUGIN_BENCH=1 VEER_FIREWALL_BENCH_IFINDEX="$firewall_bench_ifindex" \
-		go test -v ./internal/app -run '^$' -bench '^BenchmarkFirewallProgram(Stages)?$' -benchtime=1s -count=3 -timeout=10m
-	ip netns del "$firewall_bench_ns"
-
-	awk '
-		/^BenchmarkFirewallProgram(Stages)?\// {
-			name = $1
-			sub(/^.*\//, "", name)
-			sub(/-[0-9]+$/, "", name)
-			for (i = 1; i < NF; i++) if ($(i + 1) == "ns/op") print $i >> (out "/xdp-firewall-" name ".values")
-		}
-	' out="$TMP_DIR" "$firewall_log"
+	# The firewall benchmarks' ports, three runs. The stages benchmark's
+	# reverse-path cases look routes up: a dummy interface with a default
+	# route through it and forwarding on, in the wrapper's namespace (a
+	# case without VEER_FIREWALL_BENCH_IFINDEX prints a skip, which fails).
+	firewall_tests='plugin_firewall_prog_linux_tests::bench::root_benchmark_firewall_program plugin_firewall_prog_linux_tests::bench::root_benchmark_firewall_program_stages'
+	for firewall_round in 1 2 3; do
+		# shellcheck disable=SC2016 # the inner shell expands them
+		run_rust "XDP firewall plugin per-packet benchmark ($firewall_round/3)" "xdp-firewall-benchmark-$firewall_round" "$firewall_tests" \
+			sh -c 'ip link add fwbench0 type dummy && ip link set fwbench0 up && ip route add default dev fwbench0 &&
+				sysctl -qw net.ipv4.ip_forward=1 &&
+				VEER_FIREWALL_BENCH_IFINDEX=$(cat /sys/class/net/fwbench0/ifindex) && export VEER_FIREWALL_BENCH_IFINDEX && exec "$@"' sh
+		collect_benchmark_values "$TMP_DIR/xdp-firewall-benchmark-$firewall_round.log" '^BenchmarkFirewallProgram(Stages)?/' xdp-firewall-
+	done
 
 	printf '\nXDP firewall per-packet medians (limit %s ns):\n' "$xdp_firewall_max_ns"
 	for case_name in not_loaded unprotected_port_v4 allowed_source_v4 dropped_source_v4 trusted_source_v4 \
@@ -734,14 +965,9 @@ run_xdp_performance() {
 }
 
 run_netfilter_performance() {
-	netfilter_log="$TMP_DIR/netfilter-performance.log"
-	run_no_skips "Netfilter plugin performance" "$netfilter_log" \
-		env \
-		VEER_RUN_NETFILTER_PLUGIN_TEST=1 \
-		VEER_RUN_NETFILTER_PLUGIN_PERF=1 \
-		VEER_NETFILTER_PLUGIN_MIN_RATIO="$netfilter_hook_ratio" \
-		go test -v ./internal/app -run '^TestKernelNetfilterPluginPerformance$' -count=1 -timeout=10m
-	require_test_pass "$netfilter_log" TestKernelNetfilterPluginPerformance
+	run_rust "Netfilter plugin performance" netfilter-performance \
+		plugin_dataplane_linux::tests::root_kernel_netfilter_plugin_performance \
+		VEER_RUN_NETFILTER_PLUGIN_PERF=1 VEER_NETFILTER_PLUGIN_MIN_RATIO="$netfilter_hook_ratio"
 }
 
 # Forwarding through a Veer port forward with the firewall attached, paired
@@ -763,26 +989,16 @@ run_firewall_dataplane_performance() {
 	validate_ratio VEER_PLUGIN_RELEASE_FIREWALL_VETH_RATIO "$fw_veth"
 	validate_ratio VEER_PLUGIN_RELEASE_FIREWALL_TC_RATIO "$fw_tc"
 	validate_ratio VEER_PLUGIN_RELEASE_FIREWALL_GENERIC_RATIO "$fw_generic"
-	firewall_perf_log="$TMP_DIR/firewall-throughput.log"
-	run_no_skips "Firewall plugin forwarding throughput" "$firewall_perf_log" \
-		env VEER_RUN_FIREWALL_PERF=1 FORWARD_PERF_BINARY="$perf_binary" VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
+	run_driver "Firewall plugin forwarding throughput against the Rust daemon" firewall-throughput 60m TestFirewallPluginThroughput \
+		VEER_RUN_FIREWALL_PERF=1 VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
 		VEER_FIREWALL_PERF_ROUNDS="$perf_samples" VEER_FIREWALL_PERF_SECONDS="$perf_steady_seconds" \
-		VEER_FIREWALL_PERF_MIN_RATIOS="udp_native_unprotected=$fw_native,udp_native_protected=$fw_protected,tcp_native_unprotected_vs_noop=$fw_veth,tcp_native_protected_vs_noop=$fw_veth,tcp_tc_unprotected=$fw_tc,udp_tc_unprotected=$fw_protected,tcp_generic_unprotected=$fw_generic" \
-		go test -v ./internal/app -run '^TestFirewallPluginThroughput$' -count=1 -timeout=60m
-	require_test_pass "$firewall_perf_log" TestFirewallPluginThroughput
-	firewall_flood_log="$TMP_DIR/firewall-syn-flood.log"
-	run_no_skips "Firewall plugin SYN flood" "$firewall_flood_log" \
-		env VEER_RUN_FIREWALL_PERF=1 FORWARD_PERF_BINARY="$perf_binary" VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
-		VEER_FIREWALL_PERF_ROUNDS="$perf_samples" \
-		go test -v ./internal/app -run '^TestFirewallPluginSYNFlood$' -count=1 -timeout=30m
-	require_test_pass "$firewall_flood_log" TestFirewallPluginSYNFlood
-	require_command nft
-	firewall_ct_flood_log="$TMP_DIR/firewall-established-flood.log"
-	run_no_skips "Firewall plugin established-connection flood" "$firewall_ct_flood_log" \
-		env VEER_RUN_FIREWALL_PERF=1 FORWARD_PERF_BINARY="$perf_binary" VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
-		VEER_FIREWALL_PERF_ROUNDS="$perf_samples" \
-		go test -v ./internal/app -run '^TestFirewallPluginEstablishedFlood$' -count=1 -timeout=30m
-	require_test_pass "$firewall_ct_flood_log" TestFirewallPluginEstablishedFlood
+		VEER_FIREWALL_PERF_MIN_RATIOS="udp_native_unprotected=$fw_native,udp_native_protected=$fw_protected,tcp_native_unprotected_vs_noop=$fw_veth,tcp_native_protected_vs_noop=$fw_veth,tcp_tc_unprotected=$fw_tc,udp_tc_unprotected=$fw_protected,tcp_generic_unprotected=$fw_generic"
+	run_driver "Firewall plugin SYN flood against the Rust daemon" firewall-syn-flood 30m TestFirewallPluginSYNFlood \
+		VEER_RUN_FIREWALL_PERF=1 VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
+		VEER_FIREWALL_PERF_ROUNDS="$perf_samples"
+	run_driver "Firewall plugin established-connection flood against the Rust daemon" firewall-established-flood 30m TestFirewallPluginEstablishedFlood \
+		VEER_RUN_FIREWALL_PERF=1 VEER_FIREWALL_PERF_PLUGIN_DIR="$ROOT_DIR/plugins/firewall" \
+		VEER_FIREWALL_PERF_ROUNDS="$perf_samples"
 }
 
 run_performance() {
@@ -805,15 +1021,17 @@ run_performance() {
 	[ $((perf_samples % 2)) -eq 1 ] || fail "performance sample count must be odd"
 	[ "$perf_steady_seconds" -ge 5 ] || fail "performance sample duration must be at least five seconds"
 
-	log "build eBPF objects and performance binary"
-	sh "$ROOT_DIR/scripts/build-all-ebpf.sh"
-	perf_binary="$TMP_DIR/veer-perf"
-	(cd "$ROOT_DIR" && go build -trimpath -o "$perf_binary" .)
-
-	run_tc_performance
-	run_xdp_performance
-	run_netfilter_performance
-	run_firewall_dataplane_performance
+	# VEER_PLUGIN_RELEASE_PERF_PARTS (default "tc xdp netfilter firewall")
+	# runs a subset, for a host that can hold only some of them.
+	for part in ${VEER_PLUGIN_RELEASE_PERF_PARTS:-tc xdp netfilter firewall}; do
+		case "$part" in
+			tc) run_tc_performance ;;
+			xdp) run_xdp_performance ;;
+			netfilter) run_netfilter_performance ;;
+			firewall) run_firewall_dataplane_performance ;;
+			*) fail "unknown performance part: $part" ;;
+		esac
+	done
 }
 
 case "$PROFILE" in
@@ -832,6 +1050,9 @@ case "$PROFILE" in
 	stability)
 		run_stability
 		;;
+	wireguard)
+		run_wireguard
+		;;
 	performance)
 		run_performance
 		;;
@@ -844,7 +1065,7 @@ case "$PROFILE" in
 		run_performance
 		;;
 	*)
-		printf 'usage: %s [portable|privileged|flow-churn|core-dataplane|stability|performance|all]\n' "$0" >&2
+		printf 'usage: %s [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]\n' "$0" >&2
 		exit 2
 		;;
 esac

@@ -41,13 +41,13 @@ VEER_BUILD_KERNEL_MODULE=1 bash release.sh amd64
 VEER_INSTALL_KERNEL_MODULE=1 bash deploy.sh
 ```
 
-ARM64 主机使用 `arm64`。Go 二进制可以交叉构建；`.ko` 必须匹配目标架构、内核配置、符号版本和 vermagic，不能把一台主机的模块作为通用 Linux 发布物。内核更新后的重建见下文“内核升级”。bootstrap 不自动安装构建模块所需的 headers 和工具。
+ARM64 主机使用 `arm64`。veer 二进制可以交叉构建；`.ko` 必须匹配目标架构、内核配置、符号版本和 vermagic，不能把一台主机的模块作为通用 Linux 发布物。内核更新后的重建见下文“内核升级”。bootstrap 不自动安装构建模块所需的 headers 和工具。
 
 单独构建及非默认 build tree：
 
 ```sh
 KDIR=/lib/modules/$(uname -r)/build sh scripts/build-kernel-module.sh
-go build -tags veer_kfuncs -o veer .
+cargo build --release -p veer --features veer_kfuncs   # target/release/veer
 ```
 
 若 headers 包缺少 vmlinux，脚本仅在模块尚无 BTF 时，使用匹配的 base BTF、pahole 和 `resolve_btfids` 补齐，兼容工具原地更新 ELF 和输出独立 BTF 文件的两种方式。原生构建默认读取 `/sys/kernel/btf/vmlinux`；跨内核必须显式提供 `VMLINUX_BTF`。发行版没打包工具时可从对应内核源码构建 `tools/bpf/resolve_btfids`，通过 `RESOLVE_BTFIDS=/absolute/path/resolve_btfids` 指定。不能使用其他内核的 base BTF 冒充匹配版本。
@@ -94,7 +94,7 @@ PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，
 
 热更新时旧进程把 flow、NAT 和 stats map pin 到 `/sys/fs/bpf/forward/hot-restart/<engine>`，新进程用自己的对象逐个比对。任一 map 的类型、key/value 大小或 flags 与新对象不同，或兼容 token 不一致（`kernel_traffic_stats` 开关变化），新进程就放弃交接、改用新 map，日志记为 `... (cold restart)`，内核 NAT 连接和规则计数随之丢失。容量不影响结果：flow/NAT bank 按保留时的大小接管，stats 容量不足时复制内容。
 
-value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，新进程不接管这个 map，而是建一个新布局的 map，把条目逐个复制过去，追加部分填零，日志记为 `copied pinned tc maps: ...`。目前有 TC 的两种连接表项：`flow_value_v4` 在 64 字节之后追加了 40 字节的连接缓存记录（d9041cb），`flow_value_v6` 在 112 字节之后追加了 56 字节的 IPv6 连接缓存记录。从更早的版本升级时，旧进程的 `flows_v4`、`flows_v6` 按此复制进新进程的 old bank，连接不断。复制在新集合加载后做一次，此时旧程序仍在旧 map 上处理包；新程序挂载后再对一遍，补上这段时间旧程序新建、更新和关闭的条目，新程序已经改过的条目不覆盖。允许复制的 map 和旧 value 大小列在 `kernelTCMapLayoutRules`（`internal/app/kernel_runtime_map_layout_copy_linux.go`）。以后再扩展保留 map 的 value，只能在末尾追加、零值表示“未设置”的字段，并把原大小加入该表；其他改动仍然冷重启。
+value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，新进程不接管这个 map，而是建一个新布局的 map，把条目逐个复制过去，追加部分填零，日志记为 `copied pinned tc maps: ...`。目前有 TC 的两种连接表项：`flow_value_v4` 在 64 字节之后追加了 40 字节的连接缓存记录（d9041cb），`flow_value_v6` 在 112 字节之后追加了 56 字节的 IPv6 连接缓存记录。从更早的版本升级时，旧进程的 `flows_v4`、`flows_v6` 按此复制进新进程的 old bank，连接不断。复制在新集合加载后做一次，此时旧程序仍在旧 map 上处理包；新程序挂载后再对一遍，补上这段时间旧程序新建、更新和关闭的条目，新程序已经改过的条目不覆盖。允许复制的 map 和旧 value 大小列在 `tc_layout_rule`（`crates/veer-ebpf/src/hotrestart.rs`）。以后再扩展保留 map 的 value，只能在末尾追加、零值表示“未设置”的字段，并把原大小加入该表；其他改动仍然冷重启。
 
 重启前用即将安装的二进制预检：
 
@@ -127,7 +127,7 @@ sh scripts/verify-kernel-module.sh
 
 脚本也可按阶段分步运行（`build packets-bpf load module packets-kfuncs packets-veer wireguard vpn unload`），`VEER_KMOD_WORK` 在步骤之间保留产物，`VEER_PACKET_CHECKS` 对应 `verify-kfuncs-packets.py --checks`。CI 每个阶段一个步骤：runner 因内核崩溃失去响应时日志会丢失，但各步骤的起止时间仍在，能看出停在哪一步。要看崩溃本身，`sh scripts/verify-kfuncs-guest.sh <loader> --mode bpf --checks <check>` 在 QEMU 客户机里启动本机内核运行检查，客户机控制台（Oops、soft lockup 报告）留在输出中。已知 Ubuntu `7.0.0-1019-azure` 的 x86 JIT 在 BPF 子程序内执行 tail call 时会解引用无效的计数指针；Veer 只在程序本身中 tail call，测试也避开了这种写法。
 
-性能复测使用 `scripts/verify-kfuncs-packets.py --loader <loader> --performance --output <json>`；loader 可用 `go build -o loader ./scripts/kfuncs-test-loader` 构建。WG 使用 `python3 scripts/benchmark-wireguard.py --runtime <directory>`，目录内放 `veer` 和 `plugins/{wan_core,vpn_core}`，增强模式另放匹配 `.ko`。分别用当前源码的普通/带标签二进制执行，保存 results.json；脚本使用独立 netns，WG 实际经过核心 NAT 和加解密。
+性能复测使用 `scripts/verify-kfuncs-packets.py --loader <loader> --performance --output <json>`；loader 可用 `cargo build --release -p veer-ebpf --bin veer-kfuncs-test-loader` 构建（`target/release/veer-kfuncs-test-loader`）。WG 使用 `python3 scripts/benchmark-wireguard.py --runtime <directory>`，目录内放 `veer` 和 `plugins/{wan_core,vpn_core}`，增强模式另放匹配 `.ko`。分别用当前源码的普通/带标签二进制执行，保存 results.json；脚本使用独立 netns，WG 实际经过核心 NAT 和加解密。
 
 PPPoE 单口使用同一脚本附加 `--direct` 复测，与原 helper + veth 路径使用相同的 IPv4/IPv6、TCP/UDP、UDP GSO、畸形包、原始 skb 不变和真实 GRO 聚合检查。单口本机 TCP 测试同时验证 TC egress 成功交接的发送完成语义。
 

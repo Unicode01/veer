@@ -1,0 +1,131 @@
+{"input":"https://example.test/metadata","kind":"url","result":"https://example.test/metadata/"}
+{"input":"https://example.test/metadata/","kind":"url","result":"https://example.test/metadata/"}
+{"input":" HTTPS://Example.Test:8443/a/b// ","kind":"url","result":"https://Example.Test:8443/a/b/"}
+{"input":"https://example.test","kind":"url","result":"https://example.test/"}
+{"error":"URL must be an absolute HTTPS URL","input":"http://example.test/","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"ftp://example.test/","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"/relative/path","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"example.test/metadata","kind":"url"}
+{"error":"URL must not contain credentials, query, fragment, or opaque data","input":"https://user:pass@example.test/","kind":"url"}
+{"error":"URL must not contain credentials, query, fragment, or opaque data","input":"https://example.test/a?b=c","kind":"url"}
+{"error":"URL must not contain credentials, query, fragment, or opaque data","input":"https://example.test/a#frag","kind":"url"}
+{"error":"URL path is invalid","input":"https://example.test/a/../b","kind":"url"}
+{"error":"URL path is invalid","input":"https://example.test/a/%2e%2e/b","kind":"url"}
+{"error":"URL path is invalid","input":"https://example.test/a%5Cb/","kind":"url"}
+{"error":"URL path is invalid","input":"https://example.test/a\\b","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"https://example.test/%zz","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"https:example.test","kind":"url"}
+{"error":"URL must be an absolute HTTPS URL","input":"https://","kind":"url"}
+{"input":"https://example.test/a%2Fb/","kind":"url","result":"https://example.test/a/b/"}
+{"input":"https://[::1]:443/x","kind":"url","result":"https://[::1]:443/x/"}
+{"input":"https://example.test/sp%20ace/","kind":"url","result":"https://example.test/sp%20ace/"}
+{"input":"https://example.test/a?","kind":"url","result":"https://example.test/a/?"}
+{"input":"plugins/a.tar.gz","kind":"target_path","result":true}
+{"input":"","kind":"target_path","result":false}
+{"input":"/abs","kind":"target_path","result":false}
+{"input":"a//b","kind":"target_path","result":false}
+{"input":"a/./b","kind":"target_path","result":false}
+{"input":"a/../b","kind":"target_path","result":false}
+{"input":"a\\b","kind":"target_path","result":false}
+{"input":"a/b/","kind":"target_path","result":false}
+{"input":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"target_path","result":false}
+{"input":"ok/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"target_path","result":true}
+{"input":"nul\u0000","kind":"target_path","result":false}
+{"input":"","kind":"channel","result":"stable"}
+{"input":"stable","kind":"channel","result":"stable"}
+{"input":" Preview ","kind":"channel","result":"preview"}
+{"input":"PREVIEW","kind":"channel","result":"preview"}
+{"error":"channel must be stable or preview","input":"beta","kind":"channel"}
+{"input":"stable/stable","kind":"stability","result":"ok"}
+{"error":"stable repository target requires plugin stability stable, found preview","input":"stable/preview","kind":"stability"}
+{"input":"preview/Stable","kind":"stability","result":"ok"}
+{"error":"preview repository target requires plugin stability preview or stable, found lab","input":"preview/lab","kind":"stability"}
+{"error":"repository channel is invalid","input":"nightly/stable","kind":"stability"}
+{"error":"stable repository target requires plugin stability stable, found ","input":"stable/","kind":"stability"}
+{"input":"valid","kind":"add_repository","result":{"format_version":1,"id":"valid_repo","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"stable","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1}}
+{"error":"repository valid_repo already exists","input":"duplicate","kind":"add_repository"}
+{"input":"upper_id","kind":"add_repository","result":{"format_version":1,"id":"second_repo","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"stable","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1}}
+{"error":"repository id is invalid","input":"bad_id","kind":"add_repository"}
+{"error":"repository id is invalid","input":"reserved_id","kind":"add_repository"}
+{"error":"repository name must contain 1 to 128 printable characters","input":"empty_name","kind":"add_repository"}
+{"error":"repository name must contain 1 to 128 printable characters","input":"long_name","kind":"add_repository"}
+{"error":"repository name must contain 1 to 128 printable characters","input":"newline_name","kind":"add_repository"}
+{"error":"metadata_url: URL must be an absolute HTTPS URL","input":"http_metadata","kind":"add_repository"}
+{"error":"targets_url: URL must not contain credentials, query, fragment, or opaque data","input":"query_targets","kind":"add_repository"}
+{"error":"channel must be stable or preview","input":"bad_channel","kind":"add_repository"}
+{"input":"preview_channel","kind":"add_repository","result":{"format_version":1,"id":"c2","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"preview","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1}}
+{"error":"root must be valid TUF JSON of at most 524288 bytes","input":"empty_root","kind":"add_repository"}
+{"error":"root must be valid TUF JSON of at most 524288 bytes","input":"invalid_json_root","kind":"add_repository"}
+{"error":"root is not valid TUF metadata: value error: expected metadata type root, got - timestamp","input":"not_tuf_root","kind":"add_repository"}
+{"error":"root is not valid TUF metadata: unsigned metadata error: Verifying root failed, not enough signatures, got 0, want 1","input":"unsigned_root","kind":"add_repository"}
+{"error":"root TUF metadata is expired","input":"expired_root","kind":"add_repository"}
+{"error":"root TUF metadata version is invalid","input":"version_zero_root","kind":"add_repository"}
+{"error":"root must be valid TUF JSON of at most 524288 bytes","input":"oversize_root","kind":"add_repository"}
+{"input":"","kind":"list_repositories","result":[{"format_version":1,"id":"c2","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"preview","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1},{"format_version":1,"id":"second_repo","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"stable","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1},{"format_version":1,"id":"valid_repo","name":"Valid","metadata_url":"https://example.test/metadata/","targets_url":"https://example.test/targets/","channel":"stable","root_sha256":"c27d2055fa20c85b9b159c0de2312570c17c884306d98766a1ed0898d25b0748","created_at":"$TIME","updated_at":"$TIME","root_version":1}]}
+{"error":"repository valid_repo has not been refreshed","input":"valid_repo","kind":"load_catalog"}
+{"error":"repository missing_repo not found","input":"missing_repo","kind":"load_catalog"}
+{"error":"repository id is invalid","input":"Bad!","kind":"load_catalog"}
+{"error":"plugin id is invalid","input":"{\"plugin_id\":\"bad!\",\"repository_id\":\"valid_repo\",\"channel\":\"\",\"hold\":false}","kind":"set_policy"}
+{"error":"repository missing not found","input":"{\"plugin_id\":\"p1\",\"repository_id\":\"missing\",\"channel\":\"\",\"hold\":false}","kind":"set_policy"}
+{"error":"channel must be stable or preview","input":"{\"plugin_id\":\"p1\",\"repository_id\":\"valid_repo\",\"channel\":\"edge\",\"hold\":false}","kind":"set_policy"}
+{"error":"pinned_version must be strict SemVer","input":"{\"plugin_id\":\"p1\",\"repository_id\":\"valid_repo\",\"channel\":\"\",\"pinned_version\":\"1.0\",\"hold\":false}","kind":"set_policy"}
+{"input":"{\"plugin_id\":\"p1\",\"repository_id\":\"Valid_Repo\",\"channel\":\"\",\"pinned_version\":\"1.0.0\",\"hold\":true}","kind":"set_policy","result":{"format_version":1,"plugin_id":"p1","repository_id":"valid_repo","channel":"stable","pinned_version":"1.0.0","hold":true,"created_at":"$TIME","updated_at":"$TIME"}}
+{"input":"{\"plugin_id\":\"p2\",\"repository_id\":\"valid_repo\",\"channel\":\"\",\"hold\":false}","kind":"set_policy","result":{"format_version":1,"plugin_id":"p2","repository_id":"valid_repo","channel":"stable","hold":false,"created_at":"$TIME","updated_at":"$TIME"}}
+{"input":"","kind":"list_policies","result":[{"format_version":1,"plugin_id":"p1","repository_id":"valid_repo","channel":"stable","pinned_version":"1.0.0","hold":true,"created_at":"$TIME","updated_at":"$TIME"},{"format_version":1,"plugin_id":"p2","repository_id":"valid_repo","channel":"stable","hold":false,"created_at":"$TIME","updated_at":"$TIME"}]}
+{"input":"p9","kind":"delete_policy_missing_is_not_exist","result":true}
+{"error":"repository valid_repo is referenced by policy for plugin p1","input":"valid_repo","kind":"delete_repository_with_policy"}
+{"input":"p1","kind":"delete_policy","result":null}
+{"error":"repository missing not found","input":"missing","kind":"delete_repository_missing"}
+{"input":"{\"format_version\":1,\"entries\":{}}","kind":"ledger","result":{"format_version":1,"entries":{}}}
+{"error":"repository version ledger is invalid","input":"{\"format_version\":2,\"entries\":{}}","kind":"ledger"}
+{"error":"repository version ledger is invalid","input":"{\"format_version\":1}","kind":"ledger"}
+{"input":"{\"format_version\":1,\"entries\":{\"a\":{\"version\":\"1.0.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"target\":\"plugins/a.tar.gz\",\"seen_at\":\"2026-01-01T00:00:00Z\"}}}","kind":"ledger","result":{"format_version":1,"entries":{"a":{"version":"1.0.0","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target":"plugins/a.tar.gz","seen_at":"$TIME"}}}}
+{"error":"repository version ledger entry a is invalid","input":"{\"format_version\":1,\"entries\":{\"a\":{\"version\":\"1.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"target\":\"plugins/a.tar.gz\",\"seen_at\":\"2026-01-01T00:00:00Z\"}}}","kind":"ledger"}
+{"error":"repository version ledger entry a is invalid","input":"{\"format_version\":1,\"entries\":{\"a\":{\"version\":\"1.0.0\",\"sha256\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\",\"target\":\"plugins/a.tar.gz\",\"seen_at\":\"2026-01-01T00:00:00Z\"}}}","kind":"ledger"}
+{"error":"repository version ledger entry a is invalid","input":"{\"format_version\":1,\"entries\":{\"a\":{\"version\":\"1.0.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"target\":\"../a\",\"seen_at\":\"2026-01-01T00:00:00Z\"}}}","kind":"ledger"}
+{"error":"repository version ledger entry a is invalid","input":"{\"format_version\":1,\"entries\":{\"a\":{\"version\":\"1.0.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"target\":\"plugins/a.tar.gz\",\"seen_at\":\"yesterday\"}}}","kind":"ledger"}
+{"error":"json: unknown field \"extra\"","input":"{\"format_version\":1,\"entries\":{},\"extra\":1}","kind":"ledger"}
+{"error":"invalid character 'o' in literal null (expecting 'u')","input":"not json","kind":"ledger"}
+{"input":"stable/a/","kind":"select","result":{"target":"plugins/stable/a/1.2.0/package.tar.gz","plugin_id":"a","name":"a","version":"1.2.0","channel":"stable","stability":"stable","length":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"input":"stable/a/1.0.0","kind":"select","result":{"target":"plugins/stable/a/1.0.0/package.tar.gz","plugin_id":"a","name":"a","version":"1.0.0","channel":"stable","stability":"stable","length":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"error":"repository has no non-revoked stable target for plugin a version 2.0.0","input":"stable/a/2.0.0","kind":"select"}
+{"input":"preview/a/","kind":"select","result":{"target":"plugins/preview/a/3.0.0/package.tar.gz","plugin_id":"a","name":"a","version":"3.0.0","channel":"preview","stability":"stable","length":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"error":"repository has no non-revoked stable target for plugin c","input":"stable/c/","kind":"select"}
+{"error":"repository has no non-revoked preview target for plugin b version 0.1.0","input":"preview/b/0.1.0","kind":"select"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target channel or stability is invalid","input":"bad_channel","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target compatibility is invalid","input":"bad_compatibility","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target conflicts are invalid","input":"bad_conflicts","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target dependencies are invalid","input":"bad_dependencies","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target description is invalid","input":"bad_description","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target archive digest is invalid","input":"bad_digest","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target identity is invalid","input":"bad_identity","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target archive metadata is invalid","input":"bad_length","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target name is invalid","input":"bad_name","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target revocation metadata is invalid","input":"bad_revocation","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target channel or stability is invalid","input":"bad_stability","kind":"validate_catalog"}
+{"error":"repository catalog metadata is invalid","input":"bad_time","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target version is invalid","input":"bad_version","kind":"validate_catalog"}
+{"error":"repository catalog contains duplicate target plugins/stable/a/1.0.0/package.tar.gz","input":"duplicate_target","kind":"validate_catalog"}
+{"error":"repository catalog contains duplicate plugin version","input":"duplicate_version","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target dependencies are invalid","input":"overlap","kind":"validate_catalog"}
+{"error":"repository catalog target plugins/stable/a/1.0.0/package.tar.gz is invalid: target compatibility is invalid","input":"unnormalized_compat","kind":"validate_catalog"}
+{"input":"valid","kind":"validate_catalog","result":null}
+{"error":"repository catalog metadata is invalid","input":"wrong_repository","kind":"validate_catalog"}
+{"error":"repository catalog metadata is invalid","input":"zero_version","kind":"validate_catalog"}
+{"input":"none","kind":"results_error","result":null}
+{"error":"a: x; repository: list failed","input":"two","kind":"results_error"}
+{"input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"stable\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy","result":null}
+{"error":"repository policy identity is invalid","input":"{\"format_version\":2,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"stable\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy"}
+{"error":"repository policy identity is invalid","input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"veer\",\"channel\":\"stable\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy"}
+{"error":"repository policy channel is invalid","input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"x\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy"}
+{"error":"repository policy pinned version is invalid","input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"stable\",\"pinned_version\":\"1.0\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy"}
+{"error":"repository policy created_at is invalid","input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"stable\",\"hold\":false,\"created_at\":\"x\",\"updated_at\":\"2026-01-01T00:00:00Z\"}","kind":"validate_policy"}
+{"error":"repository policy updated_at is invalid","input":"{\"format_version\":1,\"plugin_id\":\"a\",\"repository_id\":\"r\",\"channel\":\"stable\",\"hold\":false,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"x\"}","kind":"validate_policy"}
+{"input":"{\"a\":[\"x\\\"y\\\\z\",true,null],\"b\":1,\"c\":{}}","kind":"cjson","result":"{\"a\":[\"x\\\"y\\\\z\",true,null],\"b\":1,\"c\":{}}"}
+{"input":"{\"big\":12345678901234,\"html\":\"\\u003c\\u0026\\u003e\\u2028\",\"n\":0}","kind":"cjson","result":"{\"big\":12345678901234,\"html\":\"\u003c\u0026\u003e\u2028\",\"n\":0}"}
+{"error":"Can't canonicalize floating point number '1.5'","input":"{\"f\":1.5}","kind":"cjson"}
+{"error":"Can't canonicalize floating point number '1e+21'","input":"{\"e\":1e+21}","kind":"cjson"}
+{"input":"1","kind":"key_id","result":"7ab6b86cb2c9684b0ddc10896153aa2595decf4d4327a5ff1a8ab7422c828b12"}
+{"input":"2","kind":"key_id","result":"c3f860ca5da4454d33496ca33bb48f0cdcd5b731be7316b67ca191db0185aa26"}
+{"input":"9","kind":"key_id","result":"f2e2bdd2a76c65abf2de0c2eded95abe3c23d3935f8b25a4135283e2dae99a75"}
+{"input":"200","kind":"key_id","result":"ceb19eb1ed38f28768e3534ae10942ccf7faf2144c4aec5e3f8bcfca935bef7b"}

@@ -1,0 +1,293 @@
+// The plugin plans of group 3c-10 against the Go code: the dhcpv4,
+// egress NAT and IPv6 assignment plan compilers (records with existing
+// items, the JSON decode errors, every skip reason), their synthetic IDs,
+// the IPv6 subnet, gateway and DNS helpers and the plan deadlines.
+//
+// Copy to internal/app/zz_riir_plugin_plans_fixture_test.go in a scratch
+// checkout of riir-go-baseline (with internal/app/ebpf/*.o copied in) and
+// run with GOTOOLCHAIN=go1.26.11:
+//   RIIR_PLANS_CASES=cases.json go test ./internal/app -run '^TestRIIRPluginPlansGenerateCases$'
+//   RIIR_PLANS_CASES=cases.json RIIR_PLANS_OUT=results.jsonl go test ./internal/app -run '^TestRIIRPluginPlansFixture$'
+// and commit both as tests/fixtures/plugin_plans/. The Rust side is
+// tests/plugin_plans_fixtures.rs.
+
+package app
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"testing"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+type riirPlanRecord struct {
+	PluginID  string `json:"plugin_id"`
+	RecordKey string `json:"record_key"`
+	DataJSON  string `json:"data_json"`
+	Enabled   bool   `json:"enabled"`
+}
+
+type riirPlanCase struct {
+	Name     string           `json:"name"`
+	Kind     string           `json:"kind"`
+	Records  []riirPlanRecord `json:"records,omitempty"`
+	Networks []ManagedNetwork `json:"networks,omitempty"`
+	Egress   []EgressNAT      `json:"egress,omitempty"`
+	IPv6     []IPv6Assignment `json:"ipv6,omitempty"`
+	Values   []string         `json:"values,omitempty"`
+	Prefix   string           `json:"prefix,omitempty"`
+	Length   int              `json:"length,omitempty"`
+	Index    uint64           `json:"index,omitempty"`
+	Float    float64          `json:"float,omitempty"`
+}
+
+func riirPlanRecords(c riirPlanCase) []store.PluginRecord {
+	var out []store.PluginRecord
+	for _, r := range c.Records {
+		out = append(out, store.PluginRecord{PluginID: r.PluginID, RecordKey: r.RecordKey, DataJSON: r.DataJSON, Enabled: r.Enabled})
+	}
+	return out
+}
+
+func riirErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func riirPlanResult(t *testing.T, c riirPlanCase) any {
+	switch c.Kind {
+	case "dhcpv4":
+		networks, reservations, warnings := compilePluginDHCPv4PlansAndReservationsWithWarnings(riirPlanRecords(c), c.Networks)
+		private := []map[string]any{}
+		for _, item := range networks {
+			private = append(private, map[string]any{"skip_ipv4_address_management": item.skipIPv4AddressManagement})
+		}
+		return map[string]any{"networks": networks, "private": private, "reservations": reservations, "warnings": warnings}
+	case "egress_nat":
+		items, warnings := compilePluginEgressNATPlansWithWarnings(riirPlanRecords(c), c.Egress, egressNATInterfaceSnapshot{})
+		return map[string]any{"items": items, "warnings": warnings}
+	case "ipv6":
+		items, warnings := compilePluginIPv6AssignmentPlansWithWarnings(riirPlanRecords(c), c.IPv6)
+		private := []map[string]any{}
+		for _, item := range items {
+			private = append(private, map[string]any{
+				"dns_servers": item.dnsServers, "gateway_cidr": item.gatewayCIDR, "reject_prefix": item.rejectPrefix, "upstream_routed": item.upstreamRouted,
+				"preferred_until_ms": unixMilliOrZero(item.prefixPreferredUntil), "valid_until_ms": unixMilliOrZero(item.prefixValidUntil),
+			})
+		}
+		return map[string]any{"items": items, "private": private, "warnings": warnings}
+	case "ids":
+		return map[string]any{
+			"dhcpv4": pluginDHCPv4SyntheticID(c.Values[0], c.Values[1]), "egress_nat": pluginEgressNATSyntheticID(c.Values[0], c.Values[1]),
+			"ipv6": pluginIPv6AssignmentSyntheticID(c.Values[0], c.Values[1]), "owner_key": pluginForwardRuleOwnerKey(c.Values[0], c.Values[1]),
+		}
+	case "subnet":
+		_, parent, err := net.ParseCIDR(c.Prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subnet, err := pluginIPv6SubnetByIndex(parent, c.Length, c.Index)
+		out := map[string]any{"error": riirErrText(err)}
+		if subnet != nil {
+			out["subnet"] = subnet.String()
+		}
+		return out
+	case "gateway":
+		_, prefix, err := net.ParseCIDR(c.Prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cidr, err := pluginIPv6GatewayCIDR(prefix, c.Length)
+		return map[string]any{"cidr": cidr, "error": riirErrText(err)}
+	case "dns":
+		servers, err := normalizePluginIPv6DNSServers(c.Values)
+		return map[string]any{"servers": servers, "error": riirErrText(err)}
+	case "deadline":
+		return map[string]any{"ms": unixMilliOrZero(pluginIPv6PlanDeadline(c.Float))}
+	}
+	t.Fatalf("unknown kind %q", c.Kind)
+	return nil
+}
+
+func TestRIIRPluginPlansFixture(t *testing.T) {
+	path := os.Getenv("RIIR_PLANS_CASES")
+	if path == "" {
+		t.Skip("RIIR_PLANS_CASES is not set")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirPlanCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.Create(os.Getenv("RIIR_PLANS_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	w := bufio.NewWriter(out)
+	defer w.Flush()
+	for _, c := range cases {
+		line, err := json.Marshal(map[string]any{"name": c.Name, "result": riirPlanResult(t, c)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(w, "%s\n", line)
+	}
+}
+
+func TestRIIRPluginPlansGenerateCases(t *testing.T) {
+	path := os.Getenv("RIIR_PLANS_CASES")
+	if path == "" {
+		t.Skip("RIIR_PLANS_CASES is not set")
+	}
+	var cases []riirPlanCase
+	add := func(c riirPlanCase) { cases = append(cases, c) }
+	rec := func(plugin, key, data string) riirPlanRecord {
+		return riirPlanRecord{PluginID: plugin, RecordKey: key, DataJSON: data, Enabled: true}
+	}
+
+	// dhcpv4
+	dhcp := func(name, data string, networks ...ManagedNetwork) {
+		add(riirPlanCase{Name: "dhcpv4/" + name, Kind: "dhcpv4", Records: []riirPlanRecord{rec("lan_core", name, data)}, Networks: networks})
+	}
+	dhcp("basic", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","pool_start":"192.168.50.100","pool_end":"192.168.50.200","dns_servers":["8.8.8.8"," 1.1.1.1",""],"remark":" lan ","enabled":true}`)
+	dhcp("defaults", `{"bridge":"br-lan","ipv4_cidr":"10.0.0.1/24","enabled":true}`)
+	dhcp("disabled", `{"bridge":"br-lan","ipv4_cidr":"10.0.0.1/24","enabled":false}`)
+	dhcp("bad-json", `{"bridge":`)
+	dhcp("wrong-type", `{"bridge":7,"enabled":true}`)
+	dhcp("unknown-field", `{"bridge":"br-lan","ipv4_cidr":"10.0.0.1/24","enabled":true,"extra":1}`)
+	dhcp("no-bridge", `{"ipv4_cidr":"10.0.0.1/24","enabled":true}`)
+	dhcp("bad-bridge", `{"bridge":"bad/name","ipv4_cidr":"10.0.0.1/24","enabled":true}`)
+	dhcp("long-bridge", `{"bridge":"a234567890123456","ipv4_cidr":"10.0.0.1/24","enabled":true}`)
+	dhcp("served", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","enabled":true}`, ManagedNetwork{ID: 7, Bridge: "br-lan", IPv4Enabled: true, Enabled: true})
+	dhcp("served-disabled", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","enabled":true}`, ManagedNetwork{ID: 7, Bridge: "br-lan", IPv4Enabled: true})
+	dhcp("v6-dns", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","dns_servers":["2001:db8::53"],"enabled":true}`)
+	dhcp("nine-dns", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","dns_servers":["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4","192.0.2.5","192.0.2.6","192.0.2.7","192.0.2.8","192.0.2.9"],"enabled":true}`)
+	dhcp("bad-cidr", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.0/33","enabled":true}`)
+	dhcp("no-cidr", `{"bridge":"br-lan","enabled":true}`)
+	dhcp("pool-outside", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","pool_start":"192.168.60.10","pool_end":"192.168.60.20","enabled":true}`)
+	dhcp("gateway", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","gateway":"192.168.50.254","enabled":true}`)
+	dhcp("reservations", `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","pool_start":"192.168.50.100","pool_end":"192.168.50.200","reservations":[{"mac_address":"02-00-00-00-00-02","ipv4_address":"192.168.50.20","remark":"vm 2"},{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.10"}],"enabled":true}`)
+	for name, items := range map[string]string{
+		"res-dup-mac":   `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.10"},{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.11"}]`,
+		"res-dup-ip":    `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.10"},{"mac_address":"02:00:00:00:00:02","ipv4_address":"192.168.50.10"}]`,
+		"res-outside":   `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.51.10"}]`,
+		"res-gateway":   `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.1"}]`,
+		"res-broadcast": `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.255"}]`,
+		"res-network":   `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"192.168.50.0"}]`,
+		"res-bad-mac":   `[{"mac_address":"zz","ipv4_address":"192.168.50.10"}]`,
+		"res-eui64-mac": `[{"mac_address":"02:00:00:00:00:00:00:01","ipv4_address":"192.168.50.10"}]`,
+		"res-dot-mac":   `[{"mac_address":"0200.0000.00AB","ipv4_address":"192.168.50.10"}]`,
+		"res-bad-ip":    `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"nope"}]`,
+		"res-v6-ip":     `[{"mac_address":"02:00:00:00:00:01","ipv4_address":"2001:db8::1"}]`,
+	} {
+		dhcp(name, `{"bridge":"br-lan","ipv4_cidr":"192.168.50.1/24","reservations":`+items+`,"enabled":true}`)
+	}
+	add(riirPlanCase{Name: "dhcpv4/two-plugins-same-bridge", Kind: "dhcpv4", Records: []riirPlanRecord{
+		rec("zeta", "a", `{"bridge":"br-x","ipv4_cidr":"10.1.0.1/24","enabled":true}`),
+		rec("alpha", "b", `{"bridge":"br-x","ipv4_cidr":"10.2.0.1/24","enabled":true}`),
+		{PluginID: "alpha", RecordKey: "off", DataJSON: `{"bridge":"br-y","ipv4_cidr":"10.3.0.1/24","enabled":true}`},
+	}})
+	add(riirPlanCase{Name: "dhcpv4/none", Kind: "dhcpv4"})
+
+	// egress NAT
+	egress := func(name, data string, existing ...EgressNAT) {
+		add(riirPlanCase{Name: "egress/" + name, Kind: "egress_nat", Records: []riirPlanRecord{rec("wan_core", name, data)}, Egress: existing})
+	}
+	egress("basic", `{"parent_interface":" br-lan ","out_interface":"eth0","enabled":true}`)
+	egress("full", `{"parent_interface":"br-lan","child_interface":"veth1","out_interface":"eth0","out_source_ip":"192.0.2.1","protocol":"TCP","nat_type":"full_cone","redirect_mode":"prepared_l2","enabled":true}`)
+	egress("disabled", `{"parent_interface":"br-lan","out_interface":"eth0"}`)
+	egress("bad-json", `[]`)
+	egress("no-parent", `{"out_interface":"eth0","enabled":true}`)
+	egress("no-out", `{"parent_interface":"br-lan","enabled":true}`)
+	egress("bad-protocol", `{"parent_interface":"br-lan","out_interface":"eth0","protocol":"sctp","enabled":true}`)
+	egress("bad-type", `{"parent_interface":"br-lan","out_interface":"eth0","nat_type":"weird","enabled":true}`)
+	egress("bad-mode", `{"parent_interface":"br-lan","out_interface":"eth0","redirect_mode":"weird","enabled":true}`)
+	egress("overlap", `{"parent_interface":"br-lan","out_interface":"eth0","enabled":true}`, EgressNAT{ID: 3, ParentInterface: "br-lan", OutInterface: "eth1", Enabled: true})
+	egress("overlap-protocol-apart", `{"parent_interface":"br-lan","out_interface":"eth0","protocol":"udp","enabled":true}`, EgressNAT{ID: 3, ParentInterface: "br-lan", OutInterface: "eth1", Protocol: "tcp", Enabled: true})
+	egress("overlap-disabled", `{"parent_interface":"br-lan","out_interface":"eth0","enabled":true}`, EgressNAT{ID: 3, ParentInterface: "br-lan", OutInterface: "eth1"})
+	add(riirPlanCase{Name: "egress/two-plans-overlap", Kind: "egress_nat", Records: []riirPlanRecord{
+		rec("wan_core", "a", `{"parent_interface":"br-lan","out_interface":"eth0","enabled":true}`),
+		rec("wan_core", "b", `{"parent_interface":"br-lan","out_interface":"eth1","enabled":true}`),
+		rec("wan_core", "a", `{"parent_interface":"br-guest","out_interface":"eth1","enabled":true}`),
+	}})
+
+	// IPv6 assignments
+	ipv6 := func(name, data string, existing ...IPv6Assignment) {
+		add(riirPlanCase{Name: "ipv6/" + name, Kind: "ipv6", Records: []riirPlanRecord{rec("wan_core", name, data)}, IPv6: existing})
+	}
+	ipv6("index", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","subnet_index":3,"upstream_routed":true,"configure_gateway":true,"reject_unassigned":true,"dns_servers":["2001:4860:4860::8888","2001:4860:4860::8844","2001:4860:4860::8888"],"enabled":true}`)
+	ipv6("explicit", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix":"2001:db8:100:5::/64","subnet_index":5,"remark":"lan","enabled":true}`)
+	ipv6("explicit-mismatch", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix":"2001:db8:100:5::/64","subnet_index":4,"enabled":true}`)
+	ipv6("explicit-and-length", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix":"2001:db8:100:5::/64","assigned_prefix_length":64,"enabled":true}`)
+	ipv6("outside", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix":"2001:db8:200::/64","enabled":true}`)
+	ipv6("same-length", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/64","assigned_prefix_length":64,"configure_gateway":true,"enabled":true}`)
+	ipv6("same-length-index", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/64","assigned_prefix_length":64,"subnet_index":1,"enabled":true}`)
+	ipv6("index-too-big", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","subnet_index":256,"enabled":true}`)
+	ipv6("len-80", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix_length":80,"subnet_index":70000,"enabled":true}`)
+	ipv6("len-128-gateway", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/120","assigned_prefix_length":128,"subnet_index":9,"configure_gateway":true,"enabled":true}`)
+	ipv6("wide", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8::/32","assigned_prefix_length":112,"enabled":true}`)
+	ipv6("reject-not-routed", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","reject_unassigned":true,"enabled":true}`)
+	ipv6("no-parent", `{"target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","enabled":true}`)
+	ipv6("no-target", `{"parent_interface":"wan0","parent_prefix":"2001:db8:100::/56","enabled":true}`)
+	ipv6("same-interface", `{"parent_interface":"wan0","target_interface":"wan0","parent_prefix":"2001:db8:100::/56","enabled":true}`)
+	ipv6("v4-parent", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"10.0.0.0/8","enabled":true}`)
+	ipv6("bad-parent", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"nope","enabled":true}`)
+	ipv6("bad-assigned", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","assigned_prefix":"zz","enabled":true}`)
+	ipv6("dns-v4", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","dns_servers":["8.8.8.8"],"enabled":true}`)
+	ipv6("dns-link-local", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","dns_servers":["fe80::1"],"enabled":true}`)
+	ipv6("dns-mapped", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","dns_servers":["::ffff:192.0.2.1"],"enabled":true}`)
+	ipv6("deadlines", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","parent_preferred_until_ms":1700000000123,"parent_valid_until_ms":-5,"enabled":true}`)
+	ipv6("bad-json", `{"parent_interface":["x"]}`)
+	ipv6("disabled", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56"}`)
+	ipv6("overlap", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","subnet_index":1,"enabled":true}`,
+		IPv6Assignment{ID: 4, AssignedPrefix: " 2001:db8:100:1::/64 ", Enabled: true})
+	ipv6("overlap-bad-existing", `{"parent_interface":"wan0","target_interface":"br-lan","parent_prefix":"2001:db8:100::/56","subnet_index":1,"enabled":true}`,
+		IPv6Assignment{ID: 4, AssignedPrefix: "junk", Enabled: true}, IPv6Assignment{ID: 5, AssignedPrefix: "2001:db8:100::/56"})
+
+	for _, pair := range [][2]string{{"lan_core", "default"}, {" lan_core ", " default "}, {"", ""}, {"wan_core", "a:reservation:02:00:00:00:00:01"}} {
+		add(riirPlanCase{Name: "ids/" + pair[0] + "/" + pair[1], Kind: "ids", Values: []string{pair[0], pair[1]}})
+	}
+	for _, s := range []struct {
+		prefix string
+		length int
+		index  uint64
+	}{{"2001:db8:100::/56", 64, 0}, {"2001:db8:100::/56", 64, 255}, {"2001:db8:100::/56", 64, 256}, {"2001:db8:100::/56", 52, 0},
+		{"2001:db8::/32", 96, 1}, {"2001:db8::/32", 97, 1}, {"2001:db8::/64", 128, 18446744073709551615}, {"2001:db8::/64", 64, 0}, {"2001:db8::/64", 64, 1}, {"10.0.0.0/8", 16, 1}} {
+		add(riirPlanCase{Name: fmt.Sprintf("subnet/%s/%d/%d", s.prefix, s.length, s.index), Kind: "subnet", Prefix: s.prefix, Length: s.length, Index: s.index})
+	}
+	for _, g := range []struct {
+		prefix string
+		length int
+	}{{"2001:db8:100:3::/64", 56}, {"2001:db8:100:3::/64", 64}, {"2001:db8:100:3::/64", 65}, {"2001:db8::1/128", 64}, {"2001:db8::fffe/127", 120}, {"10.0.0.0/24", 24}, {"2001:db8::/64", -1}} {
+		add(riirPlanCase{Name: fmt.Sprintf("gateway/%s/%d", g.prefix, g.length), Kind: "gateway", Prefix: g.prefix, Length: g.length})
+	}
+	for name, values := range map[string][]string{
+		"empty": nil, "blank": {" ", ""}, "sorted": {"2001:db8::2", "2001:DB8::1", "2001:db8:0::1"}, "nine": {"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "2001:db8::5", "2001:db8::6", "2001:db8::7", "2001:db8::8", "2001:db8::9"},
+		"loopback": {"::1"}, "unspecified": {"::"}, "multicast": {"ff02::1"}, "garbage": {"x"}, "zone": {"fe80::1%eth0"},
+	} {
+		add(riirPlanCase{Name: "dns/" + name, Kind: "dns", Values: values})
+	}
+	for _, ms := range []float64{0, -1, 1, 1700000000123.9, 9007199254740992, 9007199254740993} {
+		add(riirPlanCase{Name: fmt.Sprintf("deadline/%v", ms), Kind: "deadline", Float: ms})
+	}
+
+	sort.SliceStable(cases, func(i, j int) bool { return cases[i].Name < cases[j].Name })
+	data, err := json.MarshalIndent(cases, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

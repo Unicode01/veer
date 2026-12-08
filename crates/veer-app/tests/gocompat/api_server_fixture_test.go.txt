@@ -1,0 +1,1516 @@
+// Differential harness of groups 3d-2a, 3d-2 and 3d-3: the management API
+// server, its chain, authentication and TLS (3d-2a), the core routes (3d-2:
+// rules, sites, ranges, egress NATs, workers, kernel runtime, stats) and the
+// area routes (3d-3: host network, IPv6 assignments, managed networks and
+// their reservations in the "core" profile; the plugin routes in the
+// "plugins" profile, over the fixture plugins of plugins.json next to the
+// cases), run as real servers on loopback.
+//
+// Copy to internal/app/zz_riir_api_fixture_test.go in a scratch checkout of
+// riir-go-baseline (alone: other groups' harnesses removed). The "core"
+// profile validates against the host's interfaces, so the corpus runs in a
+// private network namespace holding a fixed set of links, on Linux as
+// root (crates/veer-app/tests/gocompat/api_core_netns.sh says how):
+//
+//   GOOS=linux CGO_ENABLED=0 GOTOOLCHAIN=go1.26.11 go test -c -o veer-go.test ./internal/app
+//   sh api_core_netns.sh go ./veer-go.test <repo>/crates/veer-app/tests/fixtures/api/cases.json results.jsonl
+//
+// The output is crates/veer-app/tests/fixtures/api/results.jsonl; its
+// first line records the interfaces and addresses the Go handlers saw. The
+// Rust side (crates/veer-app/src/api/fixture_tests.rs) injects that host
+// data, runs the same cases against the Rust server and compares the
+// normalized lines.
+//
+// TestRIIRAPIValidators runs the validators and conflict checks as pure
+// functions on fixed host data (Windows or Linux, nothing touched):
+//
+//   RIIR_API_VALIDATOR_CASES=<repo>/crates/veer-app/tests/fixtures/api/validators.json
+//   RIIR_API_VALIDATOR_RESULTS=validators.jsonl
+//   GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRAPIValidators$' ./internal/app
+//
+// TestRIIRAPIAreaValidators (group 3d-3) runs the managed network,
+// reservation, IPv6 assignment and plugin record validators and helpers and
+// the Prometheus renderer as pure functions on fixed host data:
+//
+//   RIIR_API_AREA_CASES=<repo>/crates/veer-app/tests/fixtures/api/area_validators.json
+//   RIIR_API_AREA_RESULTS=area_validators.jsonl
+//   GOTOOLCHAIN=go1.26.11 go test -count=1 -run '^TestRIIRAPIAreaValidators$' ./internal/app
+//
+// The cross-implementation tests (sessions, TLS certificates, shutdown) are
+// TestRIIRAPIAuthInterop, TestRIIRAPITLSInterop and TestRIIRAPIShutdown,
+// driven by crates/veer-app/tests/gocompat/api_interop.sh.
+
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	riirAPIToken = "corpus-web-token-0123456789"
+	riirAPIAdmin = "corpus-admin-token-0123456789"
+)
+
+type riirAPICase struct {
+	Name          string      `json:"name"`
+	Profile       string      `json:"profile"`
+	Action        string      `json:"action,omitempty"`
+	Advance       int64       `json:"advance,omitempty"`
+	Conn          string      `json:"conn,omitempty"`
+	Raw           string      `json:"raw,omitempty"`
+	Method        string      `json:"method,omitempty"`
+	Target        string      `json:"target,omitempty"`
+	Host          string      `json:"host,omitempty"`
+	Headers       [][2]string `json:"headers,omitempty"`
+	Body          string      `json:"body,omitempty"`
+	BodyRepeat    int         `json:"body_repeat,omitempty"`
+	BodySuffix    string      `json:"body_suffix,omitempty"`
+	NoContentType bool        `json:"no_content_type,omitempty"`
+	Save          string      `json:"save,omitempty"`
+	SaveCookie    string      `json:"save_cookie,omitempty"`
+	Compare       string      `json:"compare,omitempty"`
+}
+
+type riirAPIResult struct {
+	Name    string      `json:"name"`
+	Status  int         `json:"status"`
+	Reason  string      `json:"reason"`
+	Proto   string      `json:"proto"`
+	Headers [][2]string `json:"headers"`
+	Body    string      `json:"body"`
+	Framing string      `json:"framing"`
+	Logs    []string    `json:"logs"`
+	Error   string      `json:"error,omitempty"`
+}
+
+func riirAPIProfileConfig(name string) *Config {
+	cfg := &Config{WebToken: riirAPIToken, WebAuthRealmsSetting: []string{webAuthRealmSystem, webAuthRealmToken}, PluginAdminToken: riirAPIAdmin}
+	switch name {
+	case "proxy":
+		cfg.WebTrustedProxies = []string{"127.0.0.1"}
+	case "gate_open":
+		cfg.PluginsRemoteInstallEnabled = true
+	case "noui":
+		off := false
+		cfg.WebUIEnabledSetting = &off
+		cfg.PluginAdminToken = ""
+	case "tokenonly":
+		cfg.WebAuthRealmsSetting = nil
+	case "tls":
+		on := true
+		cfg.WebTLSSetting = &on
+	case "plugins":
+		cfg = pluginsEnabledTestConfig(cfg)
+		cfg.PluginsRemoteInstallEnabled = true
+	}
+	return cfg
+}
+
+// riirAPIInstallPlugins writes the fixture plugins (plugins.json next to
+// the cases) under root, every file with the fixture's modification time.
+func riirAPIInstallPlugins(t *testing.T, root string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(os.Getenv("RIIR_API_CASES")), "plugins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		MTimeUnix int64             `json:"mtime_unix"`
+		Files     map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Unix(fixture.MTimeUnix, 0)
+	for name, content := range fixture.Files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// riirAPIServer is one profile's server with a fixed clock and captured logs.
+type riirAPIServer struct {
+	addr string
+	// dir is the profile's directory as JSON shows it (plugins under it).
+	dir    string
+	cfg    *Config
+	db     *sql.DB
+	pm     *ProcessManager
+	auth   *webAuth
+	server *apiServer
+
+	mu   sync.Mutex
+	now  time.Time
+	logs []string
+}
+
+func (s *riirAPIServer) clock() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+func (s *riirAPIServer) logf(format string, args ...any) {
+	s.mu.Lock()
+	s.logs = append(s.logs, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+
+func (s *riirAPIServer) takeLogs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	logs := s.logs
+	s.logs = nil
+	return logs
+}
+
+// riirAPIStdLog collects the standard logger's lines of the plain-HTTP guard.
+type riirAPIStdLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *riirAPIStdLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		if len(line) > 20 && line[4] == '/' && line[7] == '/' {
+			line = line[20:]
+		}
+		if strings.HasPrefix(line, "web server: plain HTTP") {
+			l.lines = append(l.lines, line)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *riirAPIStdLog) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lines := l.lines
+	l.lines = nil
+	return lines
+}
+
+func riirAPIServerParams(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: apiServerReadHeaderTimeout,
+		ReadTimeout:       apiServerReadTimeout,
+		WriteTimeout:      apiServerWriteTimeout,
+		IdleTimeout:       apiServerIdleTimeout,
+		MaxHeaderBytes:    apiServerMaxHeaderBytes,
+	}
+}
+
+func riirAPIStart(t *testing.T, profile string) *riirAPIServer {
+	t.Helper()
+	dir := t.TempDir()
+	files := standardTestAccounts(t, dir)
+	cfg := riirAPIProfileConfig(profile)
+	cfg.PluginsDir = filepath.Join(dir, "plugins")
+	if profile == "plugins" {
+		riirAPIInstallPlugins(t, cfg.PluginsDir)
+	}
+	quotedDir, _ := json.Marshal(dir)
+	s := &riirAPIServer{cfg: cfg, now: testAccountsNow, pm: riirAPIProfilePM(profile), dir: strings.Trim(string(quotedDir), `"`)}
+	db := openTestDB(t)
+	s.db = db
+	if profile == "plugins" {
+		s.pm.db = db
+		s.pm.cfg = cfg
+	}
+	s.auth = newWebAuth(cfg, db, s.pm, webAuthOptions{key: bytes.Repeat([]byte{7}, webSessionKeyBytes), accounts: files, now: s.clock, logf: s.logf})
+	handler := buildAPIHandlerWithAuth(cfg, db, s.pm, s.auth)
+	var panel *panelTLS
+	if cfg.WebTLSEnabled() {
+		var err error
+		if panel, err = setupPanelTLS(cfg, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.addr = ln.Addr().String()
+	s.server = serveAPIListener(ln, handler, panel, s.pm.panelRelayForward, riirAPIServerParams)
+	t.Cleanup(func() { _ = s.server.Close() })
+	return s
+}
+
+var riirAPIRepeat = regexp.MustCompile(`\{\{repeat:((?s).*?):(\d+)\}\}`)
+
+// riirAPITicket signs a ticket with the corpus key: realm, iat and seen as
+// offsets from the clock.
+func riirAPITicket(s *riirAPIServer, realm string, iat, seen int64) string {
+	now := s.clock().Unix()
+	ticket := &webSessionTicket{Version: 1, ID: "AAAAAAAAAAAAAAAAAAAAAA", Realm: realm, IssuedAt: now + iat, SeenAt: now + seen, Fingerprint: s.auth.tokenFingerprint()}
+	if realm == webAuthRealmSystem {
+		ticket.User = "root"
+	}
+	return s.auth.encodeTicket(ticket)
+}
+
+type riirAPISession struct{ cookie, csrf string }
+
+func riirAPIExpand(s *riirAPIServer, text string, saved map[string]riirAPISession) string {
+	text = strings.ReplaceAll(text, "{{addr}}", s.addr)
+	text = strings.ReplaceAll(text, "{{token}}", riirAPIToken)
+	text = strings.ReplaceAll(text, "{{admin}}", riirAPIAdmin)
+	for name, session := range saved {
+		text = strings.ReplaceAll(text, "{{cookie:"+name+"}}", session.cookie)
+		text = strings.ReplaceAll(text, "{{csrf:"+name+"}}", session.csrf)
+	}
+	for {
+		i := strings.Index(text, "{{ticket:")
+		if i < 0 {
+			break
+		}
+		j := strings.Index(text[i:], "}}") + i
+		parts := strings.Split(text[i+len("{{ticket:"):j], ":")
+		iat, _ := strconv.ParseInt(parts[1], 10, 64)
+		seen, _ := strconv.ParseInt(parts[2], 10, 64)
+		text = text[:i] + riirAPITicket(s, parts[0], iat, seen) + text[j+2:]
+	}
+	return riirAPIRepeat.ReplaceAllStringFunc(text, func(m string) string {
+		sub := riirAPIRepeat.FindStringSubmatch(m)
+		n, _ := strconv.Atoi(sub[2])
+		return strings.Repeat(sub[1], n)
+	})
+}
+
+func riirAPIRequestBytes(s *riirAPIServer, c riirAPICase, saved map[string]riirAPISession) []byte {
+	if c.Raw != "" {
+		return []byte(riirAPIExpand(s, c.Raw, saved))
+	}
+	body := riirAPIExpand(s, c.Body, saved) + strings.Repeat("a", c.BodyRepeat) + c.BodySuffix
+	var b strings.Builder
+	host := s.addr
+	if c.Host != "" {
+		host = c.Host
+	}
+	fmt.Fprintf(&b, "%s %s HTTP/1.1\r\nHost: %s\r\n", c.Method, riirAPIExpand(s, c.Target, saved), host)
+	for _, h := range c.Headers {
+		fmt.Fprintf(&b, "%s: %s\r\n", h[0], riirAPIExpand(s, h[1], saved))
+	}
+	if body != "" || c.Method == "POST" || c.Method == "PUT" {
+		if !c.NoContentType && body != "" {
+			b.WriteString("Content-Type: application/json\r\n")
+		}
+		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	}
+	b.WriteString("Connection: close\r\n\r\n")
+	b.WriteString(body)
+	return []byte(b.String())
+}
+
+func riirAPIReadLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if line == "" && err != nil {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// riirAPIReadResponse reads one response off the wire as it was framed.
+func riirAPIReadResponse(r *bufio.Reader, head bool) (*riirAPIResult, error) {
+	statusLine, err := riirAPIReadLine(r)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.SplitN(statusLine, " ", 3)
+	res := &riirAPIResult{Proto: parts[0]}
+	if len(parts) > 1 {
+		res.Status, _ = strconv.Atoi(parts[1])
+	}
+	if len(parts) > 2 {
+		res.Reason = parts[2]
+	}
+	for {
+		line, err := riirAPIReadLine(r)
+		if err != nil {
+			return nil, err
+		}
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			res.Headers = append(res.Headers, [2]string{k, strings.TrimSpace(v)})
+		}
+	}
+	header := func(name string) string {
+		for _, h := range res.Headers {
+			if strings.EqualFold(h[0], name) {
+				return h[1]
+			}
+		}
+		return ""
+	}
+	var body []byte
+	switch {
+	case head || res.Status/100 == 1 || res.Status == 204 || res.Status == 304:
+		res.Framing = "none"
+	case strings.EqualFold(header("Transfer-Encoding"), "chunked"):
+		res.Framing = "chunked"
+		for {
+			sizeLine, err := riirAPIReadLine(r)
+			if err != nil {
+				return nil, err
+			}
+			size, _ := strconv.ParseInt(strings.TrimSpace(strings.Split(sizeLine, ";")[0]), 16, 64)
+			if size == 0 {
+				for {
+					if line, err := riirAPIReadLine(r); err != nil || line == "" {
+						break
+					}
+				}
+				break
+			}
+			chunk := make([]byte, size)
+			if _, err := io.ReadFull(r, chunk); err != nil {
+				return nil, err
+			}
+			body = append(body, chunk...)
+			riirAPIReadLine(r)
+		}
+	default:
+		if n, err := strconv.Atoi(header("Content-Length")); err == nil {
+			res.Framing = "length"
+			body = make([]byte, n)
+			if _, err := io.ReadFull(r, body); err != nil {
+				return nil, err
+			}
+		} else {
+			res.Framing = "close"
+			body, _ = io.ReadAll(r)
+		}
+	}
+	res.Body = string(body)
+	return res, nil
+}
+
+func riirAPIExchange(s *riirAPIServer, c riirAPICase, request []byte) (*riirAPIResult, error) {
+	head := c.Method == "HEAD" || strings.HasPrefix(c.Raw, "HEAD ")
+	var conn net.Conn
+	var err error
+	if c.Conn == "tls" {
+		conn, err = tls.Dial("tcp", s.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	} else {
+		conn, err = net.Dial("tcp", s.addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	go func() { _, _ = conn.Write(request) }()
+	return riirAPIReadResponse(bufio.NewReader(conn), head)
+}
+
+func riirAPIExchangeH2(s *riirAPIServer, c riirAPICase, saved map[string]riirAPISession) (*riirAPIResult, error) {
+	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequest(c.Method, "https://"+s.addr+riirAPIExpand(s, c.Target, saved), nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range c.Headers {
+		req.Header.Add(h[0], riirAPIExpand(s, h[1], saved))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	res := &riirAPIResult{Proto: resp.Proto, Status: resp.StatusCode, Body: string(body), Framing: "h2"}
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			res.Headers = append(res.Headers, [2]string{k, v})
+		}
+	}
+	return res, nil
+}
+
+var (
+	riirAPICSRF     = regexp.MustCompile(`"csrf_token":"[A-Za-z0-9_-]{24}"`)
+	riirAPIBoundary = regexp.MustCompile(`[0-9a-f]{60}`)
+	riirAPISession8 = regexp.MustCompile(`session=[A-Za-z0-9_-]{8}`)
+	// The client's port in log lines (the server's address is {{addr}}).
+	riirAPIClientPort = regexp.MustCompile(`127\.0\.0\.1:[0-9]+`)
+	// The test binary's directory as JSON shows it, with a slash: the kernel
+	// runtime view's module path is under it ({{exe_dir}}/).
+	riirAPIExeDir = func() string {
+		exe, err := os.Executable()
+		if err != nil {
+			return ""
+		}
+		quoted, _ := json.Marshal(filepath.Dir(exe) + "/")
+		return strings.Trim(string(quoted), `"`)
+	}()
+)
+
+// riirAPINormalizeCookie shows a session cookie's ticket with its random
+// id and signature masked.
+func riirAPINormalizeCookie(v string) string {
+	value, rest, _ := strings.Cut(v, ";")
+	name, ticket, ok := strings.Cut(value, "=")
+	if !ok || name != webSessionCookieName || ticket == "" {
+		return v
+	}
+	body, _, _ := strings.Cut(ticket, ".")
+	payload, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil {
+		return v
+	}
+	var fields map[string]any
+	if json.Unmarshal(payload, &fields) == nil {
+		if _, ok := fields["sid"]; ok {
+			fields["sid"] = "<sid>"
+		}
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(fields)
+		payload = bytes.TrimRight(b.Bytes(), "\n")
+	}
+	out := name + "=<ticket " + string(payload) + ">"
+	if rest != "" {
+		out += ";" + rest
+	}
+	return out
+}
+
+// riirAPIDumpBody writes a hashed body as compared to
+// $RIIR_API_DUMP_DIR/<case name>.body (for diffing a mismatch).
+func riirAPIDumpBody(name, body string) {
+	dir := os.Getenv("RIIR_API_DUMP_DIR")
+	if dir == "" {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, strings.ReplaceAll(name, "/", "_")+".body"), []byte(body), 0o644)
+}
+
+func riirAPINormalize(s *riirAPIServer, res *riirAPIResult) {
+	var headers [][2]string
+	// A masked reconcile time leaves the body's length to the clock, a
+	// masked binary directory to where the binary runs.
+	timed := riirAPIMaskVolatile(res.Body) != res.Body
+	exeDir := riirAPIExeDir != "" && strings.Contains(res.Body, riirAPIExeDir)
+	profileDir := s.dir != "" && strings.Contains(res.Body, s.dir)
+	for _, h := range res.Headers {
+		k, v := http.CanonicalHeaderKey(h[0]), strings.ReplaceAll(h[1], s.addr, "{{addr}}")
+		if s.dir != "" {
+			v = strings.ReplaceAll(v, s.dir, "{{dir}}")
+		}
+		switch k {
+		case "Content-Length":
+			if timed || exeDir || profileDir {
+				v = "<length>"
+			}
+		case "Date":
+			v = "<date>"
+		case "Set-Cookie":
+			v = riirAPINormalizeCookie(v)
+		}
+		headers = append(headers, [2]string{k, riirAPIBoundary.ReplaceAllString(v, "<boundary>")})
+	}
+	sort.SliceStable(headers, func(i, j int) bool { return headers[i][0] < headers[j][0] })
+	if headers == nil {
+		headers = [][2]string{}
+	}
+	res.Headers = headers
+	// The profile's directory first: it may lie under the binary's (a
+	// TMPDIR next to the test binary).
+	body := res.Body
+	if profileDir {
+		body = strings.ReplaceAll(body, s.dir, "{{dir}}")
+	}
+	if exeDir {
+		body = strings.ReplaceAll(body, riirAPIExeDir, "{{exe_dir}}/")
+	}
+	if len(res.Body) > 4096 || !isValidUTF8(body) {
+		if timed {
+			body = riirAPIMaskVolatile(body)
+		}
+		riirAPIDumpBody(res.Name, body)
+		sum := sha256.Sum256([]byte(body))
+		body = fmt.Sprintf("sha256:%s:%d", hex.EncodeToString(sum[:]), len(body))
+	} else {
+		body = strings.ReplaceAll(body, s.addr, "{{addr}}")
+		body = riirAPICSRF.ReplaceAllString(body, `"csrf_token":"<csrf>"`)
+		body = riirAPIMaskVolatile(body)
+		body = riirAPIBoundary.ReplaceAllString(body, "<boundary>")
+	}
+	res.Body = body
+	for i, line := range res.Logs {
+		line = strings.ReplaceAll(line, s.addr, "{{addr}}")
+		if s.dir != "" {
+			line = strings.ReplaceAll(line, s.dir, "{{dir}}")
+		}
+		line = riirAPIClientPort.ReplaceAllString(line, "127.0.0.1:<port>")
+		res.Logs[i] = riirAPISession8.ReplaceAllString(line, "session=<sid>")
+	}
+	if res.Logs == nil {
+		res.Logs = []string{}
+	}
+}
+
+func isValidUTF8(s string) bool {
+	for _, r := range s {
+		if r == '�' {
+			return false
+		}
+	}
+	return true
+}
+
+func riirAPIAction(t *testing.T, s *riirAPIServer, action string) {
+	switch action {
+	case "set_ready":
+		s.pm.setReady(true)
+	case "set_unready":
+		s.pm.setReady(false)
+	case "begin_reconcile":
+		s.pm.beginDataplaneReconcile()
+	case "prepare_reconcile":
+		s.pm.mu.Lock()
+		desired := s.pm.desiredGeneration
+		s.pm.mu.Unlock()
+		s.pm.markDataplaneReconcilePrepared(desired)
+	case "fail_reconcile":
+		s.pm.mu.Lock()
+		desired := s.pm.desiredGeneration
+		s.pm.mu.Unlock()
+		s.pm.markDataplaneReconcileFailed(desired, fmt.Errorf("attach failed"))
+	case "runtime_state":
+		riirAPIRuntimeState(t, s)
+	default:
+		t.Fatalf("unknown action %q", action)
+	}
+}
+
+func TestRIIRAPIFixtures(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_API_CASES"), os.Getenv("RIIR_API_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_API_CASES and RIIR_API_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirAPICase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	stdLog := &riirAPIStdLog{}
+	log.SetOutput(stdLog)
+	defer log.SetOutput(os.Stderr)
+	servers := map[string]*riirAPIServer{}
+	saved := map[string]map[string]riirAPISession{}
+	var out bytes.Buffer
+	out.Write(riirAPIHostRecord(t))
+	out.WriteByte(10)
+	for _, c := range cases {
+		s := servers[c.Profile]
+		if s == nil {
+			s = riirAPIStart(t, c.Profile)
+			servers[c.Profile] = s
+			saved[c.Profile] = map[string]riirAPISession{}
+		}
+		if c.Advance != 0 {
+			s.mu.Lock()
+			s.now = s.now.Add(time.Duration(c.Advance) * time.Second)
+			s.mu.Unlock()
+		}
+		if c.Action != "" {
+			riirAPIAction(t, s, c.Action)
+		}
+		if c.Method == "" && c.Raw == "" {
+			continue
+		}
+		s.takeLogs()
+		stdLog.take()
+		var res *riirAPIResult
+		if c.Conn == "h2" {
+			res, err = riirAPIExchangeH2(s, c, saved[c.Profile])
+		} else {
+			res, err = riirAPIExchange(s, c, riirAPIRequestBytes(s, c, saved[c.Profile]))
+		}
+		time.Sleep(20 * time.Millisecond) // log lines written after the response
+		if err != nil {
+			res = &riirAPIResult{Error: "no response"}
+		}
+		res.Name = c.Name
+		res.Logs = append(s.takeLogs(), stdLog.take()...)
+		if c.Save != "" || c.SaveCookie != "" {
+			name := c.Save
+			if name == "" {
+				name = c.SaveCookie
+			}
+			session := saved[c.Profile][name]
+			for _, h := range res.Headers {
+				if strings.EqualFold(h[0], "Set-Cookie") && strings.HasPrefix(h[1], webSessionCookieName+"=") {
+					value, _, _ := strings.Cut(strings.TrimPrefix(h[1], webSessionCookieName+"="), ";")
+					session.cookie = value
+				}
+			}
+			if c.Save != "" {
+				var view struct {
+					CSRF string `json:"csrf_token"`
+				}
+				_ = json.Unmarshal([]byte(res.Body), &view)
+				session.csrf = view.CSRF
+			}
+			saved[c.Profile][name] = session
+		}
+		riirAPINormalize(s, res)
+		line, _ := json.Marshal(res)
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d cases written to %s", len(cases), resultsPath)
+}
+
+// ---- sessions across implementations ----
+
+type riirAPIInteropState struct {
+	Token  riirAPIInteropSession `json:"token"`
+	Root   riirAPIInteropSession `json:"root"`
+	Alice  riirAPIInteropSession `json:"alice"`
+	Clock  int64                 `json:"clock"`
+	Report []string              `json:"report"`
+}
+
+type riirAPIInteropSession struct {
+	Cookie string `json:"cookie"`
+	CSRF   string `json:"csrf"`
+}
+
+// TestRIIRAPIAuthInterop runs one step of the session interop
+// (api_interop.sh): RIIR_API_INTEROP_STEP mint|use|expire,
+// RIIR_API_INTEROP_DIR holding the shared key, database, account files and
+// state.json, RIIR_API_INTEROP_RESULT the report to write.
+func TestRIIRAPIAuthInterop(t *testing.T) {
+	step, dir, result := os.Getenv("RIIR_API_INTEROP_STEP"), os.Getenv("RIIR_API_INTEROP_DIR"), os.Getenv("RIIR_API_INTEROP_RESULT")
+	if step == "" {
+		t.Skip("set RIIR_API_INTEROP_STEP")
+	}
+	files := systemAccountFiles{passwd: filepath.Join(dir, "passwd"), shadow: filepath.Join(dir, "shadow"), group: filepath.Join(dir, "group")}
+	if _, err := os.Stat(files.passwd); err != nil {
+		standardTestAccounts(t, dir)
+	}
+	key, err := loadOrCreateWebSessionKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := initDB(filepath.Join(dir, "veer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var state riirAPIInteropState
+	if data, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil {
+		_ = json.Unmarshal(data, &state)
+	}
+	if state.Clock == 0 {
+		state.Clock = testAccountsNow.Unix()
+	}
+	var logs []string
+	var logMu sync.Mutex
+	now := time.Unix(state.Clock, 0)
+	cfg := riirAPIProfileConfig("plain")
+	auth := newWebAuth(cfg, db, nil, webAuthOptions{key: key, accounts: files, now: func() time.Time { return now },
+		logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		}})
+	handler := buildAPIHandlerWithAuth(cfg, db, &ProcessManager{}, auth)
+	do := func(method, path, body string, headers ...string) *riirAPIResult {
+		req, _ := http.NewRequest(method, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.Host = "127.0.0.1:8080"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		rec := &riirAPIRecorder{header: http.Header{}}
+		handler.ServeHTTP(rec, req)
+		res := &riirAPIResult{Status: rec.code, Body: rec.body.String()}
+		for k, vs := range rec.header {
+			for _, v := range vs {
+				res.Headers = append(res.Headers, [2]string{k, v})
+			}
+		}
+		return res
+	}
+	sessionOf := func(res *riirAPIResult) riirAPIInteropSession {
+		var s riirAPIInteropSession
+		for _, h := range res.Headers {
+			if h[0] == "Set-Cookie" && strings.HasPrefix(h[1], webSessionCookieName+"=") {
+				s.Cookie, _, _ = strings.Cut(strings.TrimPrefix(h[1], webSessionCookieName+"="), ";")
+			}
+		}
+		var view struct {
+			CSRF string `json:"csrf_token"`
+		}
+		_ = json.Unmarshal([]byte(res.Body), &view)
+		s.CSRF = view.CSRF
+		return s
+	}
+	report := func(label string, res *riirAPIResult) {
+		reason := ""
+		for _, h := range res.Headers {
+			if h[0] == webAuthReasonHeader {
+				reason = h[1]
+			}
+		}
+		state.Report = append(state.Report, fmt.Sprintf("%s: %d %s %s", label, res.Status, reason, riirAPICSRF.ReplaceAllString(strings.TrimSpace(res.Body), `"csrf_token":"<csrf>"`)))
+	}
+	cookie := func(s riirAPIInteropSession) string { return webSessionCookieName + "=" + s.Cookie }
+	switch step {
+	case "mint":
+		state.Report = nil
+		r := do("POST", webAuthLoginPath, `{"realm":"token","token":"`+riirAPIToken+`"}`)
+		report("mint token", r)
+		state.Token = sessionOf(r)
+		r = do("POST", webAuthLoginPath, `{"realm":"system","username":"root","password":"Hello world!"}`)
+		report("mint root", r)
+		state.Root = sessionOf(r)
+		r = do("POST", webAuthLoginPath, `{"realm":"system","username":"alice","password":"Hello world!"}`)
+		report("mint alice", r)
+		state.Alice = sessionOf(r)
+	case "use":
+		report("use token tags", do("GET", "/api/tags", "", "Cookie", cookie(state.Token)))
+		report("use root session", do("GET", webAuthSessionPath, "", "Cookie", cookie(state.Root)))
+		report("use root unsafe csrf", do("POST", "/api/tags", "", "Cookie", cookie(state.Root), webCSRFHeader, state.Root.CSRF))
+		report("use root unsafe no csrf", do("POST", "/api/tags", "", "Cookie", cookie(state.Root)))
+		report("use alice logout", do("POST", webAuthLogoutPath, "", "Cookie", cookie(state.Alice), webCSRFHeader, state.Alice.CSRF))
+		report("use alice after logout", do("GET", "/api/tags", "", "Cookie", cookie(state.Alice)))
+		state.Clock += 20 * 60
+	case "expire":
+		report("expire alice revoked", do("GET", "/api/tags", "", "Cookie", cookie(state.Alice)))
+		report("expire root idle refresh", do("GET", "/api/tags", "", "Cookie", cookie(state.Root)))
+		state.Clock += 13 * 3600
+		now = time.Unix(state.Clock, 0)
+		report("expire token after 13h", do("GET", "/api/tags", "", "Cookie", cookie(state.Token)))
+		report("expire session view", do("GET", webAuthSessionPath, "", "Cookie", cookie(state.Token)))
+	}
+	for _, line := range logs {
+		state.Report = append(state.Report, "log "+riirAPISession8.ReplaceAllString(line, "session=<sid>"))
+	}
+	data, _ := json.MarshalIndent(state, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(result, []byte(strings.Join(state.Report, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type riirAPIRecorder struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (r *riirAPIRecorder) Header() http.Header { return r.header }
+func (r *riirAPIRecorder) WriteHeader(code int) {
+	if r.code == 0 {
+		r.code = code
+	}
+}
+func (r *riirAPIRecorder) Write(p []byte) (int, error) {
+	if r.code == 0 {
+		r.code = 200
+	}
+	return r.body.Write(p)
+}
+
+// ---- TLS certificates across implementations ----
+
+// TestRIIRAPITLSInterop: RIIR_API_TLS_STEP generate|serve with
+// RIIR_API_TLS_DIR. generate writes tls/panel.crt and panel.key; serve
+// loads the pair the other side wrote (it must not create a new one),
+// serves it on loopback with the protocol split and reports what clients
+// see in RIIR_API_TLS_RESULT.
+func TestRIIRAPITLSInterop(t *testing.T) {
+	step, dir, result := os.Getenv("RIIR_API_TLS_STEP"), os.Getenv("RIIR_API_TLS_DIR"), os.Getenv("RIIR_API_TLS_RESULT")
+	if step == "" {
+		t.Skip("set RIIR_API_TLS_STEP")
+	}
+	cfg := riirAPIProfileConfig("tls")
+	var lines []string
+	switch step {
+	case "generate":
+		panel, err := setupPanelTLS(cfg, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, "generated "+panel.fingerprint)
+	case "serve":
+		certPath, _ := panelTLSPaths(dir)
+		fingerprint, leaf, err := panelCertificateFileFingerprint(certPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		panel, err := setupPanelTLS(cfg, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, fmt.Sprintf("file %s served %s same %v", fingerprint, panel.fingerprint, fingerprint == panel.fingerprint))
+		var ips []string
+		for _, ip := range leaf.IPAddresses {
+			ips = append(ips, ip.String())
+		}
+		lines = append(lines, fmt.Sprintf("leaf cn %q dns %v has-loopback %v ten-years %v", leaf.Subject.CommonName, leaf.DNSNames[:1], strings.Contains(strings.Join(ips, ","), "127.0.0.1"), leaf.NotAfter.Sub(leaf.NotBefore) > 9*365*24*time.Hour))
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		handler := buildAPIHandler(cfg, openTestDB(t), &ProcessManager{})
+		server := serveAPIListener(ln, handler, panel, nil, riirAPIServerParams)
+		defer server.Close()
+		for _, proto := range []string{"h2", "http/1.1"} {
+			client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}}, ForceAttemptHTTP2: proto == "h2"}}
+			resp, err := client.Get("https://" + addr + "/healthz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			lines = append(lines, fmt.Sprintf("tls %s: %s %d %s cert %s", proto, resp.Proto, resp.StatusCode, strings.TrimSpace(string(body)), panelCertificateFingerprint(resp.TLS.PeerCertificates[0].Raw)))
+			client.CloseIdleConnections()
+		}
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		lines = append(lines, fmt.Sprintf("plain loopback: %d", resp.StatusCode))
+		noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req, _ := http.NewRequest("GET", "http://"+addr+"/api/tags", nil)
+		req.Header.Set("X-Forwarded-For", "198.51.100.9")
+		resp, err = noFollow.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		lines = append(lines, fmt.Sprintf("plain relayed: %d %s", resp.StatusCode, strings.ReplaceAll(resp.Header.Get("Location"), addr, "{{addr}}")))
+	}
+	if err := os.WriteFile(result, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- shutdown ----
+
+// TestRIIRAPIShutdown reports what clients see when the panel shuts down:
+// a connection that never sent a request, an idle keep-alive connection
+// and a request in flight. RIIR_API_SHUTDOWN_RESULT names the report.
+func TestRIIRAPIShutdown(t *testing.T) {
+	result := os.Getenv("RIIR_API_SHUTDOWN_RESULT")
+	if result == "" {
+		t.Skip("set RIIR_API_SHUTDOWN_RESULT")
+	}
+	started := make(chan struct{}, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			started <- struct{}{}
+			time.Sleep(700 * time.Millisecond)
+		}
+		_, _ = io.WriteString(w, "done "+r.URL.Path)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	server := serveAPIListener(ln, handler, nil, nil, riirAPIServerParams)
+	defer server.Close()
+	var lines []string
+	fresh, _ := net.Dial("tcp", addr)
+	idle, _ := net.Dial("tcp", addr)
+	fmt.Fprintf(idle, "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")
+	idleReader := bufio.NewReader(idle)
+	first, err := riirAPIReadResponse(idleReader, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines = append(lines, fmt.Sprintf("idle first: %d %q connection=%q", first.Status, first.Body, riirAPIHeader(first, "Connection")))
+	busy, _ := net.Dial("tcp", addr)
+	fmt.Fprintf(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-started
+	begin := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		done <- server.Shutdown(ctx)
+	}()
+	busyResp, err := riirAPIReadResponse(bufio.NewReader(busy), false)
+	if err != nil {
+		lines = append(lines, "busy: "+err.Error())
+	} else {
+		lines = append(lines, fmt.Sprintf("busy: %d %q connection=%q", busyResp.Status, busyResp.Body, riirAPIHeader(busyResp, "Connection")))
+	}
+	shutdownErr := <-done
+	elapsed := time.Since(begin)
+	lines = append(lines, fmt.Sprintf("shutdown: err=%v within-2s=%v waited-for-busy=%v", shutdownErr, elapsed < 2*time.Second, elapsed >= 500*time.Millisecond))
+	for name, conn := range map[string]net.Conn{"fresh": fresh, "idle": idle} {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := conn.Read(make([]byte, 1))
+		lines = append(lines, fmt.Sprintf("%s after shutdown: closed=%v", name, n == 0 && err != nil && !isTimeout(err)))
+	}
+	_, err = net.DialTimeout("tcp", addr, time.Second)
+	lines = append(lines, fmt.Sprintf("dial after shutdown refused=%v", err != nil))
+	sort.Strings(lines[len(lines)-3 : len(lines)-1])
+	if err := os.WriteFile(result, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+func riirAPIHeader(res *riirAPIResult, name string) string {
+	for _, h := range res.Headers {
+		if strings.EqualFold(h[0], name) {
+			return h[1]
+		}
+	}
+	return ""
+}
+
+var _ = hmac.Equal
+
+// ---- group 3d-2: the core routes ----
+
+// riirAPICoreBinaryHash is the "core" profile manager's binary hash.
+const riirAPICoreBinaryHash = "corpus-binary-hash"
+
+// riirAPIProfilePM is the profile's process manager. The "core" profile's
+// is shutting down: the reconcile after a write returns at once
+// (superseded), so no worker process starts and no host state changes.
+func riirAPIProfilePM(profile string) *ProcessManager {
+	switch profile {
+	case "core":
+		return &ProcessManager{binaryHash: riirAPICoreBinaryHash, shuttingDown: true}
+	case "plugins":
+		// Its database and configuration are set by riirAPIStart.
+		return &ProcessManager{shuttingDown: true}
+	}
+	return &ProcessManager{}
+}
+
+// riirAPIRuntimeState fills the manager with workers, stats and plans
+// derived from the stored rules, ranges, sites and egress NATs (the Rust
+// harness builds the same).
+func riirAPIRuntimeState(t *testing.T, s *riirAPIServer) {
+	t.Helper()
+	rules, err := dbGetRules(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges, err := dbGetRanges(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites, err := dbGetSites(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nats, err := dbGetEgressNATs(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := s.pm
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.kernelRules = map[int64]bool{}
+	pm.kernelRuleEngines = map[int64]string{}
+	pm.kernelRuleStats = map[int64]RuleStatsReport{}
+	pm.rulePlans = map[int64]ruleDataplanePlan{}
+	var workerRules []Rule
+	for _, rule := range rules {
+		if rule.Enabled && len(pm.kernelRules) == 0 {
+			pm.kernelRules[rule.ID] = true
+			pm.kernelRuleEngines[rule.ID] = kernelEngineTC
+			pm.rulePlans[rule.ID] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineKernel}
+			pm.kernelRuleStats[rule.ID] = RuleStatsReport{RuleID: rule.ID, ActiveConns: 4, TotalConns: 9, BytesIn: 77, NatTableSize: 2, ICMPNatSize: 1}
+			continue
+		}
+		workerRules = append(workerRules, rule)
+	}
+	rw := &WorkerInfo{kind: workerKindRule, workerIndex: 0, running: true, binaryHash: riirAPICoreBinaryHash, rules: workerRules,
+		ruleStats: map[int64]RuleStatsReport{}, failedRules: map[int64]bool{}, ruleErrors: map[int64]string{}}
+	for i, rule := range workerRules {
+		id := rule.ID
+		rw.ruleStats[id] = RuleStatsReport{RuleID: id, ActiveConns: id % 3, TotalConns: 10 * id, RejectedConns: id % 2, BytesIn: 1000 - 7*id, BytesOut: 50 * id,
+			SpeedIn: id * id, SpeedOut: 3, NatTableSize: int(id % 4), ICMPNatSize: int(id % 2)}
+		if i == 0 {
+			pm.rulePlans[id] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineUserspace, FallbackReason: "tc: verifier rejected program"}
+		}
+		if i == 1 {
+			rw.failedRules[id] = true
+			rw.ruleErrors[id] = "bind: address already in use"
+			rw.lastError = "1 rule binding failed"
+		}
+	}
+	pm.ruleWorkers = map[int]*WorkerInfo{0: rw}
+	gw := &WorkerInfo{kind: workerKindRange, workerIndex: 1, errored: true, binaryHash: "old-binary-hash", ranges: ranges,
+		rangeStats: map[int64]RangeStatsReport{}, failedRanges: map[int64]bool{}, rangeErrors: map[int64]string{}, lastError: "range worker exited"}
+	for i, pr := range ranges {
+		id := pr.ID
+		gw.rangeStats[id] = RangeStatsReport{RangeID: id, ActiveConns: id, TotalConns: 2 * id, BytesIn: 5 * id, NatTableSize: int(id % 3)}
+		if i == 0 {
+			gw.failedRanges[id] = true
+			gw.rangeErrors[id] = "port bindings failed"
+		}
+	}
+	pm.rangeWorkers = map[int]*WorkerInfo{1: gw}
+	proxy := &WorkerInfo{kind: workerKindShared, running: true, binaryHash: riirAPICoreBinaryHash, failedSites: map[int64]bool{}, lastError: "listener unavailable"}
+	for i := len(sites) - 1; i >= 0; i-- {
+		site := sites[i]
+		proxy.siteStatsMap = append(proxy.siteStatsMap, SiteStatsReport{SiteID: site.ID, Domain: site.Domain, ActiveConns: site.ID, TotalConns: 3 * site.ID, BytesIn: 11 * site.ID})
+		if i == 0 {
+			proxy.failedSites[site.ID] = true
+		}
+	}
+	pm.sharedProxy = proxy
+	pm.drainingWorkers = nil
+	if len(workerRules) >= 2 {
+		pm.drainingWorkers = []*WorkerInfo{{kind: workerKindRule, workerIndex: 7, draining: true, binaryHash: "old-binary-hash", rules: workerRules[:2],
+			activeRuleIDs: []int64{workerRules[0].ID}, ruleStats: map[int64]RuleStatsReport{workerRules[0].ID: {RuleID: workerRules[0].ID, ActiveConns: 1, TotalConns: 1, BytesIn: 1}}}}
+	}
+	pm.kernelEgressNATs = map[int64]bool{}
+	pm.kernelEgressNATEngines = map[int64]string{}
+	pm.kernelEgressNATStats = map[int64]EgressNATStatsReport{}
+	pm.egressNATPlans = map[int64]ruleDataplanePlan{}
+	enabledNATs := 0
+	for _, item := range nats {
+		if !item.Enabled {
+			continue
+		}
+		id := item.ID
+		pm.kernelEgressNATs[id] = true
+		pm.kernelEgressNATStats[id] = EgressNATStatsReport{EgressNATID: id, ActiveConns: id, TotalConns: 4 * id, BytesIn: 9 * id, BytesOut: id, NatTableSize: int(id + 1), ICMPNatSize: int(id % 2)}
+		switch enabledNATs {
+		case 0:
+			pm.egressNATPlans[id] = ruleDataplanePlan{KernelEligible: true, EffectiveEngine: ruleEngineKernel}
+			pm.kernelEgressNATEngines[id] = kernelEngineTC
+		case 1:
+			pm.egressNATPlans[id] = ruleDataplanePlan{KernelEligible: false, EffectiveEngine: ruleEngineUserspace, KernelReason: "tc map ABI mismatch"}
+		}
+		enabledNATs++
+	}
+}
+
+// riirAPIReconcileTime masks the reconcile timestamps (time.Now()).
+var riirAPIReconcileTime = regexp.MustCompile(`"(last_attempt_at|last_applied_at)":"[^"]*"`)
+
+// The other clock and random values of the 3d-3 routes: record, audit and
+// runtime status times (SQLite's clock), the managed network reload times
+// (time.Now()), the secret store's random key ID and the host's uptime.
+var (
+	riirAPIAreaTime  = regexp.MustCompile(`"(created_at|updated_at|due_at|last_requested_at|last_started_at|last_completed_at|rotated_at|last_check_at|last_reload_at)":"[^"]*"`)
+	riirAPIActiveKey = regexp.MustCompile(`"active_key":"[^"]*"`)
+	riirAPIUptime    = regexp.MustCompile(`"uptime_seconds":[-+.0-9eE]+`)
+)
+
+// riirAPIMaskVolatile masks every clock and random value of a body.
+func riirAPIMaskVolatile(body string) string {
+	body = riirAPIReconcileTime.ReplaceAllString(body, `"$1":"<time>"`)
+	body = riirAPIAreaTime.ReplaceAllString(body, `"$1":"<time>"`)
+	body = riirAPIActiveKey.ReplaceAllString(body, `"active_key":"<key>"`)
+	return riirAPIUptime.ReplaceAllString(body, `"uptime_seconds":"<uptime>"`)
+}
+
+// riirAPIHostInterface is an interface as the host record shows it.
+type riirAPIHostInterface struct {
+	Name         string   `json:"name"`
+	Addrs        []string `json:"addrs"`
+	Parent       string   `json:"parent,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	IPv4Networks []string `json:"ipv4_networks"`
+}
+
+// riirAPIHostRecord is the first line of results.jsonl: the interfaces and
+// addresses the handlers saw (the Rust harness uses them as its host data).
+func riirAPIHostRecord(t *testing.T) []byte {
+	t.Helper()
+	infos, err := loadInterfaceInfos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs, err := loadHostInterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostNetwork, err := loadCurrentHostNetworkInterfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, _ := json.Marshal(currentHostSummary())
+	record := struct {
+		Name        string                 `json:"name"`
+		Interfaces  []riirAPIHostInterface `json:"interfaces"`
+		HostAddrs   map[string][]string    `json:"host_addrs"`
+		HostNetwork []HostNetworkInterface `json:"host_network_interfaces"`
+		HostSummary string                 `json:"host_summary"`
+	}{Name: "<host>", Interfaces: []riirAPIHostInterface{}, HostAddrs: map[string][]string{}, HostNetwork: hostNetwork, HostSummary: riirAPIMaskVolatile(string(summary))}
+	for _, info := range infos {
+		record.Interfaces = append(record.Interfaces, riirAPIHostInterface{Name: info.Name, Addrs: info.Addrs, Parent: info.Parent, Kind: info.Kind, IPv4Networks: info.IPv4Networks})
+	}
+	for name, set := range addrs {
+		list := []string{}
+		for ip := range set {
+			list = append(list, ip)
+		}
+		sort.Strings(list)
+		record.HostAddrs[name] = list
+	}
+	line, _ := json.Marshal(record)
+	return line
+}
+
+// ---- the validators as pure functions ----
+
+type riirAPIValidatorProjected struct {
+	Rule         *Rule      `json:"rule,omitempty"`
+	Site         *Site      `json:"site,omitempty"`
+	Range        *PortRange `json:"range,omitempty"`
+	ContentScope string     `json:"content_scope"`
+	ContentIndex int        `json:"content_index"`
+	EnableScope  string     `json:"enable_scope"`
+	EnableIndex  int        `json:"enable_index"`
+}
+
+type riirAPIValidatorCase struct {
+	Name        string                      `json:"name"`
+	Kind        string                      `json:"kind"`
+	Rule        *Rule                       `json:"rule,omitempty"`
+	Site        *Site                       `json:"site,omitempty"`
+	Range       *PortRange                  `json:"range,omitempty"`
+	NAT         *EgressNAT                  `json:"nat,omitempty"`
+	Scope       string                      `json:"scope,omitempty"`
+	Index       int                         `json:"index,omitempty"`
+	ID          int64                       `json:"id,omitempty"`
+	RequireID   bool                        `json:"require_id,omitempty"`
+	RuleStates  []riirAPIValidatorProjected `json:"rule_states,omitempty"`
+	SiteStates  []riirAPIValidatorProjected `json:"site_states,omitempty"`
+	RangeStates []riirAPIValidatorProjected `json:"range_states,omitempty"`
+	NATs        []EgressNAT                 `json:"nats,omitempty"`
+}
+
+type riirAPIValidatorFile struct {
+	Interfaces []InterfaceInfo        `json:"interfaces"`
+	Cases      []riirAPIValidatorCase `json:"cases"`
+}
+
+type riirAPIValidatorResult struct {
+	Name    string                `json:"name"`
+	Item    any                   `json:"item,omitempty"`
+	Message string                `json:"message"`
+	Field   string                `json:"field,omitempty"`
+	Issues  []ruleValidationIssue `json:"issues"`
+	Summary string                `json:"summary"`
+}
+
+// TestRIIRAPIValidators runs api_validation.go's validators and conflict
+// checks on the cases of RIIR_API_VALIDATOR_CASES (fixed host data, no
+// host access) and writes one result line per case to
+// RIIR_API_VALIDATOR_RESULTS.
+func TestRIIRAPIValidators(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_API_VALIDATOR_CASES"), os.Getenv("RIIR_API_VALIDATOR_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_API_VALIDATOR_CASES and RIIR_API_VALIDATOR_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file riirAPIValidatorFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	knownIfaces := map[string]struct{}{}
+	hostAddrs := hostInterfaceAddrs{}
+	for _, info := range file.Interfaces {
+		knownIfaces[info.Name] = struct{}{}
+		set := map[string]struct{}{}
+		for _, ip := range info.Addrs {
+			set[ip] = struct{}{}
+		}
+		hostAddrs[info.Name] = set
+	}
+	ifaceByName := buildInterfaceInfoMap(file.Interfaces)
+	projectRules := func(states []riirAPIValidatorProjected) []projectedRuleState {
+		var out []projectedRuleState
+		for _, st := range states {
+			out = append(out, projectedRuleState{Rule: *st.Rule, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	projectSites := func(states []riirAPIValidatorProjected) []projectedSiteState {
+		var out []projectedSiteState
+		for _, st := range states {
+			out = append(out, projectedSiteState{Site: *st.Site, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	projectRanges := func(states []riirAPIValidatorProjected) []projectedRangeState {
+		var out []projectedRangeState
+		for _, st := range states {
+			out = append(out, projectedRangeState{PortRange: *st.Range, ContentScope: st.ContentScope, ContentIndex: st.ContentIndex, EnableScope: st.EnableScope, EnableIndex: st.EnableIndex})
+		}
+		return out
+	}
+	var out bytes.Buffer
+	for _, c := range file.Cases {
+		res := riirAPIValidatorResult{Name: c.Name}
+		switch c.Kind {
+		case "rule":
+			rule, issues := normalizeAndValidateRule(*c.Rule, c.Scope, c.Index, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Issues = rule, issues
+		case "site":
+			site, msg := normalizeAndValidateSite(*c.Site, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Message = site, msg
+		case "range":
+			pr, msg := normalizeAndValidateRange(*c.Range, c.RequireID, knownIfaces, hostAddrs)
+			res.Item, res.Message = pr, msg
+		case "egress_nat":
+			item, msg := normalizeAndValidateEgressNAT(*c.NAT, c.RequireID, knownIfaces, ifaceByName, hostAddrs)
+			res.Item, res.Message = item, msg
+			if msg != "" {
+				res.Field = egressNATValidationField(msg)
+			}
+		case "conflicts":
+			res.Issues = detectProjectedConflicts(projectRules(c.RuleStates), projectSites(c.SiteStates), projectRanges(c.RangeStates))
+		case "projected_egress":
+			res.Issues = validateProjectedEgressNATs(c.NATs, ifaceByName, c.Scope, c.ID)
+		default:
+			t.Fatalf("unknown kind %q", c.Kind)
+		}
+		if res.Issues == nil {
+			res.Issues = []ruleValidationIssue{}
+		}
+		res.Summary = summarizeRuleIssues(res.Issues)
+		line, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d validator cases written to %s", len(file.Cases), resultsPath)
+}
+
+// ---- group 3d-3: the area validators as pure functions ----
+
+type riirAPIAreaCase struct {
+	Name           string                               `json:"name"`
+	Kind           string                               `json:"kind"`
+	Item           json.RawMessage                      `json:"item,omitempty"`
+	Scope          string                               `json:"scope,omitempty"`
+	RequireID      bool                                 `json:"require_id,omitempty"`
+	Existing       []IPv6Assignment                     `json:"existing,omitempty"`
+	Value          string                               `json:"value,omitempty"`
+	MaxRecordBytes int                                  `json:"max_record_bytes,omitempty"`
+	IDs            []int64                              `json:"ids,omitempty"`
+	Stats          map[int64]ipv6AssignmentRuntimeStats `json:"stats,omitempty"`
+	Catalog        json.RawMessage                      `json:"catalog,omitempty"`
+}
+
+type riirAPIAreaFile struct {
+	HostInterfaces []HostNetworkInterface `json:"host_interfaces"`
+	Cases          []riirAPIAreaCase      `json:"cases"`
+}
+
+type riirAPIAreaResult struct {
+	Name  string `json:"name"`
+	Out   any    `json:"out"`
+	Error string `json:"error"`
+}
+
+type riirAPIAreaManagedOut struct {
+	Normalized   ManagedNetwork        `json:"normalized"`
+	Config       []ruleValidationIssue `json:"config"`
+	Host         []ruleValidationIssue `json:"host"`
+	Create       ManagedNetwork        `json:"create"`
+	CreateIssues []ruleValidationIssue `json:"create_issues"`
+}
+
+type riirAPIAreaIPv6Out struct {
+	Item   IPv6Assignment        `json:"item"`
+	Issues []ruleValidationIssue `json:"issues"`
+}
+
+type riirAPIAreaRecordOut struct {
+	Canonical      string `json:"canonical"`
+	CanonicalError string `json:"canonical_error"`
+	Data           string `json:"data"`
+	DataError      string `json:"data_error"`
+}
+
+type riirAPIAreaAggregateOut struct {
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+	RA     uint64 `json:"ra"`
+	DHCP   uint64 `json:"dhcp"`
+}
+
+func riirAPIErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// TestRIIRAPIAreaValidators runs the managed network, reservation, IPv6
+// assignment and plugin record validators and helpers of group 3d-3 on the
+// cases of RIIR_API_AREA_CASES (fixed host data, no host access) and writes
+// one result line per case to RIIR_API_AREA_RESULTS.
+func TestRIIRAPIAreaValidators(t *testing.T) {
+	casesPath, resultsPath := os.Getenv("RIIR_API_AREA_CASES"), os.Getenv("RIIR_API_AREA_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_API_AREA_CASES and RIIR_API_AREA_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file riirAPIAreaFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	oldLoad := loadHostNetworkInterfacesForManagedNetworkTests
+	loadHostNetworkInterfacesForManagedNetworkTests = func() ([]HostNetworkInterface, error) {
+		return append([]HostNetworkInterface(nil), file.HostInterfaces...), nil
+	}
+	defer func() { loadHostNetworkInterfacesForManagedNetworkTests = oldLoad }()
+	ifaceByName := buildHostNetworkInterfaceMap(file.HostInterfaces)
+	var out bytes.Buffer
+	for _, c := range file.Cases {
+		res := riirAPIAreaResult{Name: c.Name}
+		switch c.Kind {
+		case "managed_network":
+			var item ManagedNetwork
+			if err := json.Unmarshal(c.Item, &item); err != nil {
+				t.Fatal(err)
+			}
+			host, hostErr := validateManagedNetworkBridgeHostState(item)
+			created, createIssues, createErr := prepareManagedNetworkCreate(item)
+			res.Out = riirAPIAreaManagedOut{Normalized: normalizeManagedNetwork(item), Config: validateManagedNetworkBridgeConfig(item, c.Scope), Host: host, Create: created, CreateIssues: createIssues}
+			res.Error = riirAPIErrText(hostErr) + riirAPIErrText(createErr)
+		case "reservation_mac":
+			mac, err := normalizeManagedNetworkReservationMACAddress(c.Value)
+			res.Out, res.Error = mac, riirAPIErrText(err)
+		case "ipv6":
+			var item IPv6Assignment
+			if err := json.Unmarshal(c.Item, &item); err != nil {
+				t.Fatal(err)
+			}
+			normalized, issues := normalizeAndValidateIPv6Assignment(item, c.Scope, c.RequireID, ifaceByName, file.HostInterfaces, c.Existing)
+			res.Out = riirAPIAreaIPv6Out{Item: normalized, Issues: issues}
+		case "plugin_token":
+			token, err := pluginPathToken(c.Value)
+			res.Out, res.Error = token, riirAPIErrText(err)
+		case "record_json":
+			canonical, canonicalErr := canonicalPluginRecordJSON([]byte(c.Value))
+			dataJSON, dataErr := pluginRecordDataJSON(json.RawMessage(c.Value), PluginResource{ID: "res", MaxRecordBytes: c.MaxRecordBytes})
+			res.Out = riirAPIAreaRecordOut{Canonical: canonical, CanonicalError: riirAPIErrText(canonicalErr), Data: dataJSON, DataError: riirAPIErrText(dataErr)}
+		case "record_page":
+			values, _ := url.ParseQuery(c.Value)
+			page, err := pluginRecordListPageFromQuery(values)
+			res.Out, res.Error = map[string]int{"limit": page.Limit, "offset": page.Offset}, riirAPIErrText(err)
+		case "aggregate":
+			status, detail, ra, dhcp := aggregateManagedNetworkIPv6RuntimeStatus(c.IDs, c.Stats)
+			res.Out = riirAPIAreaAggregateOut{Status: status, Detail: detail, RA: ra, DHCP: dhcp}
+		case "prometheus":
+			// The plugins' identity and runtime state (a LoadedPlugin's own
+			// decoder takes manifest fields only).
+			var input struct {
+				Plugins []struct {
+					ID            string               `json:"id"`
+					Name          string               `json:"name"`
+					Version       string               `json:"version"`
+					Stability     string               `json:"stability"`
+					Status        string               `json:"status"`
+					Builtin       bool                 `json:"builtin"`
+					Runtime       PluginRuntimeState   `json:"runtime"`
+					ResourceUsage *PluginResourceUsage `json:"resource_usage"`
+				} `json:"plugins"`
+			}
+			if err := json.Unmarshal(c.Catalog, &input); err != nil {
+				t.Fatal(err)
+			}
+			var catalog PluginCatalog
+			for _, p := range input.Plugins {
+				catalog.Plugins = append(catalog.Plugins, LoadedPlugin{
+					PluginManifest: PluginManifest{ID: p.ID, Name: p.Name, Version: p.Version, Stability: p.Stability},
+					Status:         p.Status, Builtin: p.Builtin, Runtime: p.Runtime, ResourceUsage: p.ResourceUsage,
+				})
+			}
+			res.Out = string(renderPluginPrometheusMetrics(catalog))
+		default:
+			t.Fatalf("unknown kind %q", c.Kind)
+		}
+		line, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d area validator cases written to %s", len(file.Cases), resultsPath)
+}

@@ -1,0 +1,48 @@
+--- a/internal/app/churn_soak_integration_linux_test.go
++++ b/internal/app/churn_soak_integration_linux_test.go
+@@ -395,6 +395,13 @@
+ 	} else {
+ 		sample.threads = len(entries)
+ 	}
++	// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++	// the goroutine count is a Go runtime number. The Rust daemon has no Go
++	// profiles and answers 501 (docs/RIIR.md 5.1); its sample then has no
++	// goroutines, so the growth check covers descriptors and threads are logged.
++	if status, _, err := churnSoakRequest(c.harness.APIBase, http.MethodGet, "/debug/pprof/goroutine?debug=1", nil); err == nil && status == http.StatusNotImplemented {
++		return sample
++	}
+ 	body := c.mustAPI(http.MethodGet, "/debug/pprof/goroutine?debug=1", nil)
+ 	line, _, _ := bufio.NewReader(bytes.NewReader(body)).ReadLine()
+ 	total := strings.TrimPrefix(string(line), "goroutine profile: total ")
+--- a/internal/app/dataplane_perf_linux_test.go
++++ b/internal/app/dataplane_perf_linux_test.go
+@@ -1897,6 +1897,14 @@
+ 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+ 			return dir
+ 		}
++		// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++		// the Rust tree the driver runs in has no go.mod; its root holds the
++		// workspace's Cargo.toml next to internal/app/ebpf.
++		if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
++			if info, err := os.Stat(filepath.Join(dir, "internal", "app", "ebpf")); err == nil && info.IsDir() {
++				return dir
++			}
++		}
+ 		next := filepath.Dir(dir)
+ 		if next == dir {
+ 			t.Fatal("repo root not found")
+--- a/internal/app/plugin_firewall_perf_linux_test.go
++++ b/internal/app/plugin_firewall_perf_linux_test.go
+@@ -279,7 +279,11 @@
+ 	if pluginDir == "" {
+ 		pluginDir = filepath.Join(findRepoRoot(t), "plugins", "firewall")
+ 	}
+-	for _, name := range []string{"plugin.json", "control.js", "firewall.o"} {
++	// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++	// since the native plugins (532c255) the firewall plugin has no control.js
++	// (its control side is a native library), so the baseline's check failed
++	// for every daemon.
++	for _, name := range []string{"plugin.json", "firewall.o"} {
+ 		if _, err := os.Stat(filepath.Join(pluginDir, name)); err != nil {
+ 			t.Fatalf("firewall plugin directory %s is incomplete (build firewall.o with scripts/build-plugin-ebpf.sh): %v", pluginDir, err)
+ 		}

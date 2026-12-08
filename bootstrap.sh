@@ -57,41 +57,30 @@ usage() {
                       设为 1 时为当前内核构建 veer_kfuncs.ko，需当前内核 headers、make 和编译器；
                       配合 VEER_INSTALL_KERNEL_MODULE=1 安装
   VEER_REF             源码构建拉取的 Git ref，默认 main
-  VEER_GO_VERSION      安装的 Go 版本，默认 1.26.11
-  VEER_GO_SHA256       自定义 Go 版本/构建的官方 tar.gz SHA-256
-  VEER_GO_REGION       Go 下载区域策略: auto/cn/global，默认 auto
-  VEER_GO_BASE_URL     显式覆盖 Go 下载源前缀，例如 https://mirror.example.com/golang
-  VEER_GO_CN_BASE_URL
-                      CN 模式优先使用的 Go 镜像前缀，默认 https://mirrors.aliyun.com/golang
-  VEER_GOPROXY         显式覆盖 Go 模块代理，例如 https://goproxy.cn|direct
-  VEER_GOPROXY_CN      CN 模式默认模块代理，默认 https://goproxy.cn|direct
-  VEER_GOPROXY_GLOBAL
-                      global 模式默认模块代理，默认 https://proxy.golang.org|direct
-  VEER_GOSUMDB         显式覆盖 Go 校验源，例如 sum.golang.google.cn
-  VEER_GOSUMDB_CN      CN 模式默认校验源，默认 sum.golang.google.cn
-  VEER_GOSUMDB_GLOBAL
-                      global 模式默认校验源，默认 sum.golang.org
-  VEER_WORKDIR         临时工作目录，默认 /tmp/veer-bootstrap
+  VEER_DOWNLOAD_REGION
+                      源码构建的下载区域: auto/cn/global，默认 auto；cn 时源码、rustup、
+                      crates.io 与 zig 优先使用国内镜像（旧名 VEER_GO_REGION 仍可用）
+  VEER_WORKDIR         临时工作目录；默认 /tmp/veer-bootstrap，源码构建时 /tmp 空间不足
+                      或为内存文件系统 (tmpfs) 则用 /var/tmp/veer-bootstrap
   VEER_KEEP_WORKDIR_ON_ERROR
                         失败时保留临时目录，默认 1
   VEER_SKIP_DEPS       设为 1 时跳过系统依赖安装
-  VEER_SKIP_GO         设为 1 时跳过 Go 安装检查
   VEER_INSTALL_PLUGINS 设为 1 时安装 bundled stable 插件，默认 0
   VEER_ALLOW_INCOMPATIBLE_PLUGINS
                         设为 1 时，已安装插件无法在新版本运行也继续部署，默认 0
-  VEER_INSTALL_RUST    源码构建缺少 Rust 工具链时: ask 在终端询问（默认），
-                        1 直接临时安装，0 不安装；没有终端时 ask 按 0 处理
+  VEER_INSTALL_RUST    源码构建缺少 Rust 工具链时: ask 在终端询问（默认；没有终端时
+                        直接临时安装），1 直接临时安装，0 不安装并停止
   VEER_ZIG_VERSION     临时安装的 zig 版本，默认 0.15.2；其他版本需同时设置 VEER_ZIG_SHA256
   VEER_ZIG_BASE_URL    设置后只从 <地址>/<版本>/<文件> 下载 zig；默认依次尝试官方站点与
                         社区镜像（中国大陆网络优先国内镜像），都按固定 SHA-256 校验
   VEER_SERVICE_MANAGER 服务管理器，auto/systemd/openrc，默认 auto
 
-插件:
-  插件是原生库，由 veer 内置的插件 worker 运行。release 包自带 worker 与插件包。
-  源码构建需要 Rust (1.88+)、对应架构的 rustup 目标、cargo-zigbuild 与 zig，否则
-  构建出的 veer 不能运行插件；缺少时 bootstrap 列出缺少的部分，询问后把它们临时
-  安装到工作目录（部署结束后随工作目录删除，不改动系统中已有的 Rust）。本机已安装
-  并启用插件而不安装工具链时，bootstrap 在构建前停止；装了插件时同时构建插件包。
+源码构建与插件:
+  veer、插件 worker 与插件都由 Rust 编写，源码构建不需要 Go。release 包自带 worker
+  与插件包。源码构建需要 Rust (1.88+)、对应架构的 rustup 目标、cargo-zigbuild 与 zig；
+  缺少时 bootstrap 列出缺少的部分，询问后（没有终端时直接）把它们临时安装到工作目录
+  （部署结束后随工作目录删除，不改动系统中已有的 Rust）；VEER_INSTALL_RUST=0 时在构建前
+  停止。本机已安装并启用插件时同时构建插件包。
   每次部署都把已安装、且插件包里有的插件更新为插件包中的版本（已安装版本更新的除外）；
   插件包里没有、新版本又无法运行的插件会让部署在改动任何文件前停止。
 
@@ -142,25 +131,18 @@ FORWARD_INSTALL_MODE="${VEER_INSTALL_MODE:-auto}"
 FORWARD_VERSION="${VEER_VERSION:-latest}"
 FORWARD_RELEASE_BASE_URL="${VEER_RELEASE_BASE_URL:-}"
 FORWARD_BUILD_KERNEL_MODULE="${VEER_BUILD_KERNEL_MODULE:-0}"
-FORWARD_GO_VERSION="${VEER_GO_VERSION:-${FORWARD_GO_VERSION:-1.26.11}}"
-FORWARD_GO_SHA256="${VEER_GO_SHA256:-${FORWARD_GO_SHA256:-}}"
-FORWARD_GO_REGION="${VEER_GO_REGION:-${FORWARD_GO_REGION:-auto}}"
-FORWARD_GO_BASE_URL="${VEER_GO_BASE_URL:-${FORWARD_GO_BASE_URL:-}}"
-FORWARD_GO_CN_BASE_URL="${VEER_GO_CN_BASE_URL:-${FORWARD_GO_CN_BASE_URL:-https://mirrors.aliyun.com/golang}}"
-FORWARD_GOPROXY="${VEER_GOPROXY:-${FORWARD_GOPROXY:-}}"
-FORWARD_GOPROXY_CN="${VEER_GOPROXY_CN:-${FORWARD_GOPROXY_CN:-https://goproxy.cn|direct}}"
-FORWARD_GOPROXY_GLOBAL="${VEER_GOPROXY_GLOBAL:-${FORWARD_GOPROXY_GLOBAL:-https://proxy.golang.org|direct}}"
-FORWARD_GOSUMDB="${VEER_GOSUMDB:-${FORWARD_GOSUMDB:-}}"
-FORWARD_GOSUMDB_CN="${VEER_GOSUMDB_CN:-${FORWARD_GOSUMDB_CN:-sum.golang.google.cn}}"
-FORWARD_GOSUMDB_GLOBAL="${VEER_GOSUMDB_GLOBAL:-${FORWARD_GOSUMDB_GLOBAL:-sum.golang.org}}"
+# The download region of a source build (mainland China mirrors for the
+# repository, rustup, crates.io and zig). The Go toolchain it was first
+# detected for is gone (veer is Rust); VEER_GO_REGION is still read.
+FORWARD_GO_REGION="${VEER_DOWNLOAD_REGION:-${VEER_GO_REGION:-${FORWARD_GO_REGION:-auto}}}"
 FORWARD_GO_EFFECTIVE_REGION=""
-FORWARD_WORKDIR="${VEER_WORKDIR:-${FORWARD_WORKDIR:-/tmp/veer-bootstrap}}"
+# Empty: default_bootstrap_workdir picks /tmp or /var/tmp below.
+FORWARD_WORKDIR="${VEER_WORKDIR:-${FORWARD_WORKDIR:-}}"
 FORWARD_KEEP_WORKDIR_ON_ERROR="${VEER_KEEP_WORKDIR_ON_ERROR:-${FORWARD_KEEP_WORKDIR_ON_ERROR:-1}}"
 FORWARD_SKIP_DEPS="${VEER_SKIP_DEPS:-${FORWARD_SKIP_DEPS:-}}"
 if [[ -z "${FORWARD_SKIP_DEPS}" ]]; then
     FORWARD_SKIP_DEPS="${FORWARD_SKIP_APT:-0}"
 fi
-FORWARD_SKIP_GO="${VEER_SKIP_GO:-${FORWARD_SKIP_GO:-0}}"
 FORWARD_INSTALL_PLUGINS="${VEER_INSTALL_PLUGINS:-0}"
 FORWARD_INSTALL_RUST="${VEER_INSTALL_RUST:-ask}"
 # cargo-zigbuild 0.24 needs Rust 1.88.
@@ -169,6 +151,12 @@ FORWARD_CARGO_ZIGBUILD_VERSION="0.24.1"
 FORWARD_ZIG_VERSION="${VEER_ZIG_VERSION:-0.15.2}"
 FORWARD_ZIG_SHA256="${VEER_ZIG_SHA256:-}"
 FORWARD_ZIG_BASE_URL="${VEER_ZIG_BASE_URL:-}"
+# Disk a source build takes in the work directory at its peak, in MB, with
+# a margin: the repository with its cargo output (1.7 GB measured with the
+# plugin bundle and the kernel module, x86_64 Debian 13, 2026-12-02), and
+# the temporary Rust toolchain with the crates it downloads (1.7 GB).
+FORWARD_SOURCE_BUILD_MB=2200
+FORWARD_RUST_TOOLCHAIN_MB=2000
 FORWARD_RUST_ROOT="${FORWARD_WORKDIR}/rust"
 # Set by check_source_build_plugins: the Rust tools a source build lacks and
 # whether to install them.
@@ -177,8 +165,6 @@ FORWARD_RUST_INSTALL=0
 FORWARD_REPO_DIR="${FORWARD_WORKDIR}/repo"
 FORWARD_RELEASE_DIR="${FORWARD_WORKDIR}/release"
 FORWARD_DEPLOY_DIR=""
-FORWARD_GO_ROOT="${FORWARD_WORKDIR}/go"
-FORWARD_GO_TARBALL="${FORWARD_WORKDIR}/go${FORWARD_GO_VERSION}.linux-${GO_TARBALL_ARCH:-amd64}.tar.gz"
 
 DEPLOY_ARGS=("$@")
 
@@ -299,12 +285,51 @@ safe_remove_bootstrap_path() {
     esac
 }
 
+# The work directory when VEER_WORKDIR is not set. A source build needs a
+# few GB (FORWARD_SOURCE_BUILD_MB and FORWARD_RUST_TOOLCHAIN_MB), and /tmp
+# is often a tmpfs of half the memory (Debian 13), which would also take
+# that memory from the compiler. Of /tmp and /var/tmp it takes the first
+# that has the room and is not a tmpfs, else the first that has the room,
+# else the one with the most free space (check_source_build_space then
+# stops before the build). A release install stays in /tmp.
+default_bootstrap_workdir() {
+    local need=$((FORWARD_SOURCE_BUILD_MB + FORWARD_RUST_TOOLCHAIN_MB))
+    local dir=""
+    local free=""
+    local roomy=""
+    local largest=""
+    local largest_free=-1
+
+    if [[ "${FORWARD_INSTALL_MODE}" == release ]]; then
+        printf '/tmp/veer-bootstrap'
+        return 0
+    fi
+    for dir in /tmp /var/tmp; do
+        [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+        free="$(df -Pm "${dir}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+        [[ "${free}" =~ ^[0-9]+$ ]] || continue
+        if (( free >= need )); then
+            if [[ "$(stat -f -c %T "${dir}" 2>/dev/null || true)" != tmpfs ]]; then
+                printf '%s/veer-bootstrap' "${dir}"
+                return 0
+            fi
+            [[ -n "${roomy}" ]] || roomy="${dir}"
+        fi
+        if (( free > largest_free )); then
+            largest="${dir}"
+            largest_free="${free}"
+        fi
+    done
+    printf '%s/veer-bootstrap' "${roomy:-${largest:-/tmp}}"
+}
+
+if [[ -z "${FORWARD_WORKDIR}" ]]; then
+    FORWARD_WORKDIR="$(default_bootstrap_workdir)"
+fi
 initialize_bootstrap_workdir "${FORWARD_WORKDIR}"
 FORWARD_RUST_ROOT="${FORWARD_WORKDIR}/rust"
 FORWARD_REPO_DIR="${FORWARD_WORKDIR}/repo"
 FORWARD_RELEASE_DIR="${FORWARD_WORKDIR}/release"
-FORWARD_GO_ROOT="${FORWARD_WORKDIR}/go"
-FORWARD_GO_TARBALL="${FORWARD_WORKDIR}/go${FORWARD_GO_VERSION}.linux-${GO_TARBALL_ARCH:-amd64}.tar.gz"
 
 set_step() {
     CURRENT_STEP="$1"
@@ -439,11 +464,9 @@ detect_arch() {
     case "$(uname -m)" in
         x86_64|amd64)
             GOARCH="amd64"
-            GO_TARBALL_ARCH="amd64"
             ;;
         aarch64|arm64)
             GOARCH="arm64"
-            GO_TARBALL_ARCH="arm64"
             ;;
         *)
             fail "不支持的架构: $(uname -m)"
@@ -711,13 +734,6 @@ require_runtime_environment() {
     fi
 }
 
-current_go_version() {
-    if ! command -v go >/dev/null 2>&1; then
-        return 1
-    fi
-    go version | awk '{print $3}' | sed 's/^go//'
-}
-
 normalize_go_region() {
     local value="${1:-}"
     value="$(printf '%s' "${value}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -732,7 +748,7 @@ normalize_go_region() {
             printf 'global'
             ;;
         *)
-            fail "VEER_GO_REGION 仅支持 auto/cn/global，当前值: ${1:-<empty>}"
+            fail "VEER_DOWNLOAD_REGION (VEER_GO_REGION) 仅支持 auto/cn/global，当前值: ${1:-<empty>}"
             ;;
     esac
 }
@@ -807,12 +823,12 @@ detect_go_download_region() {
     case "${requested}" in
         cn)
             FORWARD_GO_EFFECTIVE_REGION="cn"
-            info "Go 下载区域已强制设为中国大陆镜像"
+            info "下载区域已强制设为中国大陆镜像"
             return 0
             ;;
         global)
             FORWARD_GO_EFFECTIVE_REGION="global"
-            info "Go 下载区域已强制设为默认源"
+            info "下载区域已强制设为默认源"
             return 0
             ;;
     esac
@@ -820,7 +836,7 @@ detect_go_download_region() {
     timezone_name="$(detect_timezone_name)"
     if [[ -n "${timezone_name}" ]] && timezone_indicates_cn "${timezone_name}"; then
         FORWARD_GO_EFFECTIVE_REGION="cn"
-        info "检测到中国大陆时区 (${timezone_name})，Go 下载将优先使用国内镜像"
+        info "检测到中国大陆时区 (${timezone_name})，下载将优先使用国内镜像"
         return 0
     fi
 
@@ -834,13 +850,13 @@ detect_go_download_region() {
 
     if [[ "${country_code}" == "CN" ]]; then
         FORWARD_GO_EFFECTIVE_REGION="cn"
-        info "检测到中国大陆网络 (${country_code})，Go 下载将优先使用国内镜像"
+        info "检测到中国大陆网络 (${country_code})，下载将优先使用国内镜像"
     else
         FORWARD_GO_EFFECTIVE_REGION="global"
         if [[ -n "${country_code}" ]]; then
-            info "Go 下载区域检测结果: ${country_code}，使用默认源"
+            info "下载区域检测结果: ${country_code}，使用默认源"
         else
-            warn "无法确定 Go 下载区域，默认使用 go.dev"
+            warn "无法确定下载区域，使用默认源"
         fi
     fi
 }
@@ -856,52 +872,6 @@ array_contains() {
         fi
     done
     return 1
-}
-
-configure_go_module_env() {
-    local region=""
-    local effective_proxy=""
-    local effective_sumdb=""
-
-    if [[ -z "${FORWARD_GO_EFFECTIVE_REGION}" ]]; then
-        detect_go_download_region
-    fi
-    region="${FORWARD_GO_EFFECTIVE_REGION:-global}"
-
-    if [[ -n "${FORWARD_GOPROXY}" ]]; then
-        effective_proxy="${FORWARD_GOPROXY}"
-    elif [[ ${GOPROXY+x} ]]; then
-        effective_proxy="${GOPROXY}"
-    elif [[ "${region}" == "cn" ]]; then
-        effective_proxy="${FORWARD_GOPROXY_CN}"
-    else
-        effective_proxy="${FORWARD_GOPROXY_GLOBAL}"
-    fi
-
-    if [[ -n "${FORWARD_GOSUMDB}" ]]; then
-        effective_sumdb="${FORWARD_GOSUMDB}"
-    elif [[ ${GOSUMDB+x} ]]; then
-        effective_sumdb="${GOSUMDB}"
-    elif [[ "${region}" == "cn" ]]; then
-        effective_sumdb="${FORWARD_GOSUMDB_CN}"
-    else
-        effective_sumdb="${FORWARD_GOSUMDB_GLOBAL}"
-    fi
-
-    export GOPROXY="${effective_proxy}"
-    export GOSUMDB="${effective_sumdb}"
-
-    if [[ -n "${GOPROXY}" ]]; then
-        info "Go 模块代理: ${GOPROXY}"
-    else
-        warn "Go 模块代理为空，将使用 Go 默认行为"
-    fi
-
-    if [[ -n "${GOSUMDB}" ]]; then
-        info "Go 校验源: ${GOSUMDB}"
-    else
-        warn "Go 校验源为空，模块校验将按当前环境默认行为处理"
-    fi
 }
 
 join_url_path() {
@@ -1019,29 +989,6 @@ resolve_repo_archive_urls() {
     printf '%s\n' "${urls[@]}"
 }
 
-resolve_go_download_urls() {
-    local filename="$1"
-    local region=""
-
-    if [[ -n "${FORWARD_GO_BASE_URL}" ]]; then
-        printf '%s\n' "$(join_url_path "${FORWARD_GO_BASE_URL}" "${filename}")"
-        return 0
-    fi
-
-    if [[ -z "${FORWARD_GO_EFFECTIVE_REGION}" ]]; then
-        detect_go_download_region >/dev/null
-    fi
-    region="${FORWARD_GO_EFFECTIVE_REGION:-global}"
-    if [[ "${region}" == "cn" ]]; then
-        printf '%s\n' "$(join_url_path "${FORWARD_GO_CN_BASE_URL}" "${filename}")"
-        printf '%s\n' "https://golang.google.cn/dl/${filename}"
-        printf '%s\n' "https://go.dev/dl/${filename}"
-        return 0
-    fi
-    printf '%s\n' "https://go.dev/dl/${filename}"
-    printf '%s\n' "https://golang.google.cn/dl/${filename}"
-}
-
 fetch_repo_via_git() {
     local repo_url="$1"
 
@@ -1075,30 +1022,6 @@ fetch_repo_via_archive() {
     rm -f "${archive_path}"
 }
 
-expected_go_tarball_sha256() {
-    local configured=""
-    configured="$(printf '%s' "${FORWARD_GO_SHA256}" | tr '[:upper:]' '[:lower:]')"
-    if [[ -n "${configured}" ]]; then
-        if [[ ! "${configured}" =~ ^[a-f0-9]{64}$ ]]; then
-            return 1
-        fi
-        printf '%s\n' "${configured}"
-        return 0
-    fi
-
-    case "${FORWARD_GO_VERSION}/${GO_TARBALL_ARCH}" in
-        1.26.11/amd64)
-            printf '%s\n' '9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec'
-            ;;
-        1.26.11/arm64)
-            printf '%s\n' '6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e'
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
 file_sha256() {
     python3 - "$1" <<'PY'
 import hashlib
@@ -1110,83 +1033,6 @@ with open(sys.argv[1], "rb") as stream:
         digest.update(chunk)
 print(digest.hexdigest())
 PY
-}
-
-verify_go_tarball() {
-    local expected_sha256="$1"
-    local actual_sha256=""
-    actual_sha256="$(file_sha256 "${FORWARD_GO_TARBALL}")" || return 1
-    [[ "${actual_sha256}" == "${expected_sha256}" ]]
-}
-
-download_go_tarball() {
-    local filename="$1"
-    local expected_sha256=""
-    local url=""
-    local attempt_index=0
-    local total_urls=0
-    local urls=()
-
-    mapfile -t urls < <(resolve_go_download_urls "${filename}")
-    total_urls="${#urls[@]}"
-
-    if (( total_urls == 0 )); then
-        fail "未生成任何 Go 下载地址"
-    fi
-    if ! expected_sha256="$(expected_go_tarball_sha256)"; then
-        fail "缺少 Go ${FORWARD_GO_VERSION} linux-${GO_TARBALL_ARCH} 的可信 SHA-256；自定义版本请设置 VEER_GO_SHA256"
-    fi
-
-    for url in "${urls[@]}"; do
-        attempt_index=$((attempt_index + 1))
-        info "尝试下载 Go ${FORWARD_GO_VERSION} (${attempt_index}/${total_urls}): ${url}"
-        if curl -fL --connect-timeout 15 --retry 3 --retry-all-errors --retry-delay 1 -o "${FORWARD_GO_TARBALL}" "${url}"; then
-            if verify_go_tarball "${expected_sha256}"; then
-                ok "Go 下载并通过 SHA-256 校验: ${url}"
-                return 0
-            fi
-            warn "Go 下载文件 SHA-256 不匹配，拒绝解压: ${url}"
-        fi
-        warn "Go 下载失败，尝试下一个源: ${url}"
-        rm -f "${FORWARD_GO_TARBALL}"
-    done
-
-    fail "下载 Go ${FORWARD_GO_VERSION} 失败，已尝试 ${total_urls} 个源"
-}
-
-install_go_if_needed() {
-    local current=""
-    local filename=""
-
-    if [[ "${FORWARD_SKIP_GO}" == "1" ]]; then
-        warn "已跳过 Go 安装检查"
-        return
-    fi
-
-    current="$(current_go_version || true)"
-    if [[ -n "${current}" ]] && version_ge "${current}" "${FORWARD_GO_VERSION}"; then
-        ok "Go 已满足要求: ${current}"
-        return
-    fi
-
-    filename="go${FORWARD_GO_VERSION}.linux-${GO_TARBALL_ARCH}.tar.gz"
-    FORWARD_GO_TARBALL="${FORWARD_WORKDIR}/${filename}"
-
-    mkdir -p "${FORWARD_WORKDIR}"
-    rm -f "${FORWARD_GO_TARBALL}"
-    safe_remove_bootstrap_path "${FORWARD_GO_ROOT}"
-    detect_go_download_region
-    download_go_tarball "${filename}"
-    tar -C "${FORWARD_WORKDIR}" -xzf "${FORWARD_GO_TARBALL}"
-    rm -f "${FORWARD_GO_TARBALL}"
-
-    export GOROOT="${FORWARD_GO_ROOT}"
-    export PATH="${FORWARD_GO_ROOT}/bin:${PATH}"
-    current="$(current_go_version || true)"
-    if [[ -z "${current}" ]] || ! version_ge "${current}" "${FORWARD_GO_VERSION}"; then
-        fail "Go 安装失败，当前版本: ${current:-unknown}"
-    fi
-    ok "临时 Go 已安装: ${current} (${FORWARD_GO_ROOT})"
 }
 
 # auto installs the published release and falls back to a source build only
@@ -1467,6 +1313,29 @@ describe_rust_tools() {
     done
 }
 
+format_mb_as_gb() {
+    awk -v mb="$1" 'BEGIN { printf "%.1f GB", mb / 1024 }'
+}
+
+# Stops a source build before anything is installed or downloaded when the
+# work directory cannot hold it; cargo would otherwise fail with "No space
+# left on device" many minutes in.
+check_source_build_space() {
+    local need="${FORWARD_SOURCE_BUILD_MB}"
+    local free=""
+
+    (( FORWARD_RUST_INSTALL == 1 )) && need=$((need + FORWARD_RUST_TOOLCHAIN_MB))
+    free="$(df -Pm "${FORWARD_WORKDIR}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    if ! [[ "${free}" =~ ^[0-9]+$ ]]; then
+        warn "无法检测工作目录可用空间: ${FORWARD_WORKDIR}，继续执行"
+        return 0
+    fi
+    if (( free < need )); then
+        fail "源码构建约需 $(format_mb_as_gb "${need}") 磁盘空间，工作目录 ${FORWARD_WORKDIR} 可用 $(bootstrap_workdir_space)\n       设置 VEER_WORKDIR 指向空间足够的磁盘目录，或改用 release 安装 (VEER_INSTALL_MODE=release)"
+    fi
+    ok "工作目录 ${FORWARD_WORKDIR} 可用 $(bootstrap_workdir_space)，源码构建约需 $(format_mb_as_gb "${need}")"
+}
+
 bootstrap_workdir_space() {
     local free=""
     local type=""
@@ -1492,10 +1361,10 @@ ask_rust_install() {
     [[ "${required}" == 1 ]] && choices="[Y/n]"
     { exec {tty_fd}<>/dev/tty; } 2>/dev/null || return 2
     {
-        printf '\n%b  源码构建需要 Rust 工具链来编译插件 worker 与插件：%s\n' "${YELLOW}[?]${NC}" "${reason}"
+        printf '\n%b  源码构建需要 Rust 工具链来编译 veer、插件 worker 与插件：%s\n' "${YELLOW}[?]${NC}" "${reason}"
         printf '        缺少: %s\n' "$(describe_rust_tools "${FORWARD_RUST_MISSING}")"
         printf '        将临时安装到 %s，部署结束后随工作目录删除，不改动系统中已有的 Rust\n' "${FORWARD_RUST_ROOT}"
-        printf '        下载约 200 MB，安装与编译约占 1.5 GB 磁盘（工作目录可用 %s），需要数分钟\n' "$(bootstrap_workdir_space)"
+        printf '        工具链与编译约占 %s 磁盘（工作目录可用 %s），需要十几分钟\n' "$(format_mb_as_gb $((FORWARD_SOURCE_BUILD_MB + FORWARD_RUST_TOOLCHAIN_MB)))" "$(bootstrap_workdir_space)"
         printf '        安装并继续？%s ' "${choices}"
     } >&"${tty_fd}"
     if ! IFS= read -r answer <&"${tty_fd}"; then
@@ -1510,27 +1379,22 @@ ask_rust_install() {
     esac
 }
 
-# A veer built without the Rust tools carries no plugin worker and runs no
-# plugin. Before anything is built this decides whether to install the tools
-# the build lacks: VEER_INSTALL_RUST=1 or 0, or the answer on the terminal.
-# Without them it stops when this host runs plugins or VEER_INSTALL_PLUGINS=1
-# asks for the plugin bundle. With installed plugins the build also makes the
-# bundle, from which deploy.sh updates them.
+# veer, its plugin worker and the plugins are Rust (release.sh builds them
+# with cargo-zigbuild): a source build needs the Rust tools. Before anything
+# is built this decides how to get the ones this host lacks:
+# VEER_INSTALL_RUST=1 installs them into the work directory, 0 stops, ask
+# (the default) asks on the terminal (default yes) and installs them
+# without one, as bootstrap installed the Go toolchain before. With
+# installed plugins the build also makes the plugin bundle, from which
+# deploy.sh updates them.
 check_source_build_plugins() {
     local installed=0
-    local required=0
-    local reason=""
+    local reason="veer 与插件都由 Rust 编写"
     local answer=0
 
     installed="$(count_installed_plugins)"
     if (( installed > 0 )); then
-        required=1
-        reason="本机已安装并启用 ${installed} 个插件"
-    elif [[ "${FORWARD_BUILD_PLUGIN_BUNDLE}" == "1" ]]; then
-        required=1
-        reason="VEER_INSTALL_PLUGINS=1 需要编译插件包"
-    else
-        reason="不安装也能构建，但构建出的 veer 不能运行插件"
+        reason="${reason}，本机已安装并启用 ${installed} 个插件"
     fi
 
     FORWARD_RUST_MISSING="$(missing_rust_tools)"
@@ -1542,19 +1406,18 @@ check_source_build_plugins() {
             1) FORWARD_RUST_INSTALL=1 ;;
             0) ;;
             *)
-                ask_rust_install "${reason}" "${required}" || answer=$?
+                ask_rust_install "${reason}" 1 || answer=$?
                 case "${answer}" in
                     0) FORWARD_RUST_INSTALL=1 ;;
-                    2) info "没有可交互的终端，不安装 Rust 工具链；可设置 VEER_INSTALL_RUST=1 由 bootstrap 临时安装" ;;
+                    2)
+                        FORWARD_RUST_INSTALL=1
+                        info "没有可交互的终端，临时安装 Rust 工具链；设置 VEER_INSTALL_RUST=0 可禁止"
+                        ;;
                 esac
                 ;;
         esac
         if (( FORWARD_RUST_INSTALL == 0 )); then
-            if (( required )); then
-                fail "${reason}，但缺少 $(describe_rust_tools "${FORWARD_RUST_MISSING}")：源码构建的 veer 不带插件 worker，无法运行插件\n       改用 release 安装 (VEER_INSTALL_MODE=release)，设置 VEER_INSTALL_RUST=1 由 bootstrap 临时安装，或自行安装后重试"
-            fi
-            warn "未安装 Rust 工具链 (缺少 $(describe_rust_tools "${FORWARD_RUST_MISSING}"))：构建出的 veer 不能运行插件；需要插件时设置 VEER_INSTALL_RUST=1 重新运行"
-            return 0
+            fail "源码构建需要 $(describe_rust_tools "${FORWARD_RUST_MISSING}")：${reason}\n       改用 release 安装 (VEER_INSTALL_MODE=release)，设置 VEER_INSTALL_RUST=1 由 bootstrap 临时安装，或自行安装后重试"
         fi
         info "将临时安装: $(describe_rust_tools "${FORWARD_RUST_MISSING}")"
     fi
@@ -1577,7 +1440,7 @@ rustup_host_triple() {
 
 # Installs stable Rust with this architecture's targets into
 # FORWARD_RUST_ROOT through rustup-init, checked against its published
-# SHA-256. In mainland China (the Go download region) rustup and crates.io
+# SHA-256. In mainland China (the download region) rustup and crates.io
 # use the rsproxy.cn mirror unless RUSTUP_DIST_SERVER is set.
 install_rustup_toolchain() {
     local host=""
@@ -1636,7 +1499,7 @@ pinned_zig_sha256() {
 }
 
 # zig's official site and two community mirrors, which keep release files at
-# their top level; in mainland China (the Go download region) the domestic
+# their top level; in mainland China (the download region) the domestic
 # mirror goes first, since ziglang.org is slow there. The pinned SHA-256
 # checks whichever serves the file. VEER_ZIG_BASE_URL replaces the list.
 resolve_zig_download_urls() {
@@ -1749,21 +1612,19 @@ prepare_rust_build_env() {
 }
 
 build_from_source() {
-    set_step "检查插件与 Rust 工具链"
+    set_step "检查 Rust 工具链"
     check_source_build_plugins
+    set_step "检查磁盘空间"
+    check_source_build_space
     set_step "检查内存"
     warn_low_memory
     set_step "安装构建依赖"
     install_system_deps build
     set_step "检查构建工具"
     require_build_tools
-    set_step "安装 Go"
-    install_go_if_needed
     set_step "安装 Rust 工具链"
     install_rust_toolchain
     prepare_rust_build_env
-    set_step "配置 Go 模块代理"
-    configure_go_module_env
     set_step "拉取源码"
     clone_repo
     set_step "构建 release"
@@ -1776,7 +1637,6 @@ main() {
     mode="$(resolve_install_mode)"
     set_step "检测架构"
     detect_arch
-    FORWARD_GO_TARBALL="${FORWARD_WORKDIR}/go${FORWARD_GO_VERSION}.linux-${GO_TARBALL_ARCH}.tar.gz"
     set_step "检查发行版"
     require_supported_distro
     set_step "安装系统依赖"

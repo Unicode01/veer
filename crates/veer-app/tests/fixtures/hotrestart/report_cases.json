@@ -1,0 +1,35 @@
+[
+  {"verdict": "cold", "config": "/opt/veer/config.json", "traffic_stats": true,
+   "notes": ["no config at /opt/veer/config.json; checking with the default settings"],
+   "engines": [
+     {"engine": "tc", "source": "running", "pid": 4242, "verdict": "cold", "reason": "flows_old_v4 cannot be adopted",
+      "notes": ["an earlier handoff is still pinned in /sys/fs/bpf/forward/hot-restart/tc"],
+      "maps": [
+        {"name": "flows_old_v4", "from": "flows_v4", "compatible": false, "reason": "value_size=48 but current object expects 104",
+         "preserved": {"type": "Hash", "key_size": 16, "value_size": 48, "max_entries": 64, "flags": 0},
+         "current": {"type": "Hash", "key_size": 16, "value_size": 104, "max_entries": 4096, "flags": 0}},
+        {"name": "flows_old_v6", "from": "flows_v6", "compatible": true, "copied": true,
+         "preserved": {"type": "Hash", "key_size": 40, "value_size": 64, "max_entries": 512, "flags": 1},
+         "current": {"type": "Hash", "key_size": 40, "value_size": 104, "max_entries": 131072, "flags": 1}},
+        {"name": "stats_v4", "compatible": true, "preserved": {"type": "PerCPUHash", "key_size": 4, "value_size": 32, "max_entries": 1024, "flags": 0}},
+        {"name": "nat_ports_v4", "from": "nat_ports_v4", "compatible": true}
+      ]},
+     {"engine": "xdp", "source": "none", "verdict": "none", "reason": "no running xdp dataplane and no pinned handoff"}
+   ]},
+  {"verdict": "hot", "traffic_stats": false,
+   "engines": [
+     {"engine": "tc", "source": "pinned", "path": "/sys/fs/bpf/forward/hot-restart/tc", "verdict": "hot",
+      "maps": [
+        {"name": "flows_old_v4", "from": "flows_v4", "compatible": true, "copied": true,
+         "preserved": {"type": "LRUHash", "key_size": 16, "value_size": 64, "max_entries": 64, "flags": 4096}},
+        {"name": "a_very_long_map_name_that_is_longer_than_34_runes", "compatible": true}
+      ]},
+     {"engine": "xdp", "source": "running", "pid": 7, "verdict": "unknown", "reason": "find the daemon's maps: open /proc/7/fd: <permission> & \"denied\""}
+   ]},
+  {"verdict": "none", "traffic_stats": false, "engines": null},
+  {"verdict": "unknown", "config": "/etc/veer/с конфиг.json", "traffic_stats": false, "engines": [],
+   "notes": ["read runtime metadata: invalid character 'x' looking for beginning of value"]},
+  {"verdict": "bogus", "traffic_stats": true,
+   "engines": [{"engine": "", "source": "weird", "verdict": "", "reason": "  spaced  "},
+               {"engine": "xdp-plugin", "source": "pinned", "path": "", "verdict": "none", "maps": []}]}
+]

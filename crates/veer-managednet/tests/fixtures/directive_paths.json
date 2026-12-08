@@ -1,0 +1,111 @@
+{
+  "base": "$ROOT/net/interfaces",
+  "cases": [
+    {
+      "Content": "source extra-*.cfg\nsource-directory interfaces.d",
+      "Paths": [
+        "$ROOT/net/extra-[x].cfg",
+        "$ROOT/net/extra-a.cfg",
+        "$ROOT/net/extra-b.cfg",
+        "$ROOT/net/interfaces.d/10-a",
+        "$ROOT/net/interfaces.d/20-b.cfg",
+        "$ROOT/net/interfaces.d/30-link",
+        "$ROOT/net/interfaces.d/40-dirlink"
+      ]
+    },
+    {
+      "Content": "source interfaces.d/*",
+      "Paths": [
+        "$ROOT/net/interfaces.d/.hidden",
+        "$ROOT/net/interfaces.d/10-a",
+        "$ROOT/net/interfaces.d/20-b.cfg",
+        "$ROOT/net/interfaces.d/30-link"
+      ]
+    },
+    {
+      "Content": "source $ROOT/other/*.cfg",
+      "Paths": [
+        "$ROOT/other/z.cfg"
+      ]
+    },
+    {
+      "Content": "source ../other/z.cfg extra-a.cfg\nsource extra-a.cfg",
+      "Paths": [
+        "$ROOT/other/z.cfg",
+        "$ROOT/net/extra-a.cfg"
+      ]
+    },
+    {
+      "Content": "source *.cfg",
+      "Paths": [
+        "$ROOT/net/extra-[x].cfg",
+        "$ROOT/net/extra-a.cfg",
+        "$ROOT/net/extra-b.cfg"
+      ]
+    },
+    {
+      "Content": "source extra-\\[x\\].cfg extra-[ab].cfg extra-[^a].cfg extra-?.cfg",
+      "Paths": [
+        "$ROOT/net/extra-[x].cfg",
+        "$ROOT/net/extra-a.cfg",
+        "$ROOT/net/extra-b.cfg"
+      ]
+    },
+    {
+      "Content": "source [",
+      "Paths": []
+    },
+    {
+      "Content": "source missing/*",
+      "Paths": []
+    },
+    {
+      "Content": "source-directory ./interfaces.d ../net/interfaces.d missing",
+      "Paths": [
+        "$ROOT/net/interfaces.d/10-a",
+        "$ROOT/net/interfaces.d/20-b.cfg",
+        "$ROOT/net/interfaces.d/30-link",
+        "$ROOT/net/interfaces.d/40-dirlink"
+      ]
+    },
+    {
+      "Content": "  # source extra-a.cfg\nsource\nsource-directory\n",
+      "Paths": []
+    },
+    {
+      "Content": "source $ROOT//net/./extra-a.cfg",
+      "Paths": [
+        "$ROOT//net/./extra-a.cfg"
+      ]
+    },
+    {
+      "Content": "source $ROOT/net/interfaces.d",
+      "Paths": []
+    },
+    {
+      "Content": "source interfaces.d/*/deep",
+      "Paths": [
+        "$ROOT/net/interfaces.d/40-dirlink/deep",
+        "$ROOT/net/interfaces.d/sub/deep"
+      ]
+    }
+  ],
+  "tree": [
+    "net dir",
+    "net/dir.cfg dir",
+    "net/extra-[x].cfg file",
+    "net/extra-a.cfg file",
+    "net/extra-b.cfg file",
+    "net/interfaces file",
+    "net/interfaces.d dir",
+    "net/interfaces.d/.hidden file",
+    "net/interfaces.d/10-a file",
+    "net/interfaces.d/20-b.cfg file",
+    "net/interfaces.d/30-link symlink:$ROOT/other/z.cfg",
+    "net/interfaces.d/40-dirlink symlink:$ROOT/net/interfaces.d/sub",
+    "net/interfaces.d/sub dir",
+    "net/interfaces.d/sub/deep file",
+    "other dir",
+    "other/z.cfg file"
+  ]
+}

@@ -1,0 +1,511 @@
+//! Port of internal/kernelcap/capacity.go and capacity_linux.go: the sizes
+//! of the kernel dataplane's maps, fixed by config or adapted to the rules,
+//! the live entries and the host's memory.
+
+use anyhow::{anyhow, Result};
+
+pub const RULES_MAP_BASE_LIMIT: i64 = 16384;
+pub const RULES_MAP_ADAPTIVE_MAX_LIMIT: i64 = 262144;
+pub const FLOWS_MAP_BASE_LIMIT: i64 = 262144;
+pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+pub const FLOWS_MAP_PER_ENTRY_FACTOR: i64 = 4;
+pub const NAT_MAP_BASE_LIMIT: i64 = 262144;
+pub const NAT_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+pub const NAT_MAP_PER_ENTRY_FACTOR: i64 = 4;
+pub const EGRESS_NAT_AUTO_MAP_FLOOR: i64 = 262144;
+pub const ADAPTIVE_MAP_TARGET_USAGE_PCT: i64 = 75;
+
+pub const ADAPTIVE_MAP_MEMORY_TIER_SMALL: u64 = 2 << 30;
+pub const ADAPTIVE_MAP_MEMORY_TIER_LARGE: u64 = 8 << 30;
+
+pub const ADAPTIVE_MAP_PROFILE_DEFAULT: &str = "default";
+pub const ADAPTIVE_MAP_PROFILE_SMALL: &str = "small";
+pub const ADAPTIVE_MAP_PROFILE_MEDIUM: &str = "medium";
+pub const ADAPTIVE_MAP_PROFILE_LARGE: &str = "large";
+pub const ADAPTIVE_MAP_PROFILE_CUSTOM: &str = "custom";
+
+/// Go `kernelcap.AdaptiveMapProfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdaptiveMapProfile {
+    pub total_memory_bytes: u64,
+    pub flows_base_limit: i64,
+    pub nat_base_limit: i64,
+    pub egress_nat_auto_floor: i64,
+}
+
+pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
+    AdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: FLOWS_MAP_BASE_LIMIT, nat_base_limit: NAT_MAP_BASE_LIMIT, egress_nat_auto_floor: EGRESS_NAT_AUTO_MAP_FLOOR }
+}
+
+/// Go `AdaptiveMapProfileForTotalMemory`: smaller bases below 2 GiB and
+/// 8 GiB of memory.
+pub fn adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> AdaptiveMapProfile {
+    let mut profile = default_adaptive_map_profile();
+    profile.total_memory_bytes = total_memory_bytes;
+    let base = if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
+        Some(65536)
+    } else if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_LARGE {
+        Some(131072)
+    } else {
+        None
+    };
+    if let Some(base) = base {
+        profile.flows_base_limit = base;
+        profile.nat_base_limit = base;
+        profile.egress_nat_auto_floor = base;
+    }
+    profile
+}
+
+pub fn adaptive_map_profile_name(profile: &AdaptiveMapProfile) -> &'static str {
+    let mem = profile.total_memory_bytes;
+    if mem > 0 && mem < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
+        return ADAPTIVE_MAP_PROFILE_SMALL;
+    }
+    if mem > 0 && mem < ADAPTIVE_MAP_MEMORY_TIER_LARGE {
+        return ADAPTIVE_MAP_PROFILE_MEDIUM;
+    }
+    if mem >= ADAPTIVE_MAP_MEMORY_TIER_LARGE {
+        return ADAPTIVE_MAP_PROFILE_LARGE;
+    }
+    let all_at_most = |v: i64| profile.flows_base_limit <= v && profile.nat_base_limit <= v && profile.egress_nat_auto_floor <= v;
+    if all_at_most(65536) {
+        return ADAPTIVE_MAP_PROFILE_SMALL;
+    }
+    if all_at_most(131072) {
+        return ADAPTIVE_MAP_PROFILE_MEDIUM;
+    }
+    let d = default_adaptive_map_profile();
+    if profile.flows_base_limit == d.flows_base_limit && profile.nat_base_limit == d.nat_base_limit && profile.egress_nat_auto_floor == d.egress_nat_auto_floor {
+        return ADAPTIVE_MAP_PROFILE_DEFAULT;
+    }
+    ADAPTIVE_MAP_PROFILE_CUSTOM
+}
+
+/// Go `FormatAdaptiveMapTotalMemory`: "unknown", "512MiB", "1.5GiB", ...
+pub fn format_adaptive_map_total_memory(total: u64) -> String {
+    if total == 0 {
+        return "unknown".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = total as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 10.0 || unit == 0 {
+        return format!("{}{}", veer_gocompat::fmt::f_float(value, 0), UNITS[unit]);
+    }
+    format!("{}{}", veer_gocompat::fmt::f_float(value, 1), UNITS[unit])
+}
+
+pub fn adaptive_map_profile_log_fields(profile: &AdaptiveMapProfile) -> String {
+    format!(
+        "map_profile={} mem={} flows_base={} nat_base={} egress_nat_floor={}",
+        adaptive_map_profile_name(profile),
+        format_adaptive_map_total_memory(profile.total_memory_bytes),
+        profile.flows_base_limit,
+        profile.nat_base_limit,
+        profile.egress_nat_auto_floor
+    )
+}
+
+pub fn normalize_rules_map_limit(limit: i64) -> i64 {
+    limit.max(0)
+}
+
+pub fn normalize_flows_map_limit(limit: i64) -> i64 {
+    limit.max(0)
+}
+
+pub fn normalize_nat_map_limit(limit: i64) -> i64 {
+    limit.max(0)
+}
+
+/// Go `EgressNATAutoMapFloors`: with egress NAT on, unset flow and NAT
+/// limits start at the profile's floor.
+pub fn egress_nat_auto_map_floors(flows_configured_limit: i64, nat_configured_limit: i64, enabled: bool, profile: AdaptiveMapProfile) -> (i64, i64) {
+    let profile = normalize_adaptive_map_profile(profile);
+    let mut flows = normalize_flows_map_limit(flows_configured_limit);
+    let mut nat = normalize_nat_map_limit(nat_configured_limit);
+    if !enabled {
+        return (flows, nat);
+    }
+    if flows == 0 {
+        flows = profile.egress_nat_auto_floor;
+    }
+    if nat == 0 {
+        nat = profile.egress_nat_auto_floor;
+    }
+    (flows, nat)
+}
+
+pub fn effective_rules_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
+    let configured_limit = normalize_rules_map_limit(configured_limit);
+    if configured_limit > 0 {
+        return configured_limit;
+    }
+    adaptive_map_limit(requested_entries, RULES_MAP_BASE_LIMIT, RULES_MAP_ADAPTIVE_MAX_LIMIT)
+}
+
+pub fn effective_flows_map_limit(configured_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
+    let profile = normalize_adaptive_map_profile(profile);
+    let configured_limit = normalize_flows_map_limit(configured_limit);
+    if configured_limit > 0 {
+        return configured_limit;
+    }
+    let base = profile.flows_base_limit;
+    let target = scale_requested_entries(requested_entries, FLOWS_MAP_PER_ENTRY_FACTOR, FLOWS_MAP_ADAPTIVE_MAX_LIMIT).max(base);
+    adaptive_map_limit(target, base, FLOWS_MAP_ADAPTIVE_MAX_LIMIT)
+}
+
+pub fn effective_nat_map_limit(configured_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
+    let profile = normalize_adaptive_map_profile(profile);
+    let configured_limit = normalize_nat_map_limit(configured_limit);
+    if configured_limit > 0 {
+        return configured_limit;
+    }
+    let base = profile.nat_base_limit;
+    let target = scale_requested_entries(requested_entries, NAT_MAP_PER_ENTRY_FACTOR, NAT_MAP_ADAPTIVE_MAX_LIMIT).max(base);
+    adaptive_map_limit(target, base, NAT_MAP_ADAPTIVE_MAX_LIMIT)
+}
+
+/// Go `AdaptiveMapLimit`: `base` doubled until it holds `requested_entries`,
+/// at most `max`.
+pub fn adaptive_map_limit(requested_entries: i64, base: i64, max: i64) -> i64 {
+    let mut limit = base;
+    if requested_entries <= limit {
+        return limit;
+    }
+    while limit < requested_entries && limit < max {
+        if limit > max / 2 {
+            return max;
+        }
+        limit *= 2;
+    }
+    limit.min(max)
+}
+
+/// Go `AdaptiveMapLimitForLiveEntries`: room for `entries` at the target
+/// usage, 0 for none.
+pub fn adaptive_map_limit_for_live_entries(entries: i64, base: i64, max: i64) -> i64 {
+    if entries <= 0 {
+        return 0;
+    }
+    let required = requested_entries_for_target_usage(entries, ADAPTIVE_MAP_TARGET_USAGE_PCT, max).max(base);
+    adaptive_map_limit(required, base, max)
+}
+
+pub fn requested_entries_for_target_usage(entries: i64, target_usage_pct: i64, max: i64) -> i64 {
+    if entries <= 0 || target_usage_pct <= 0 {
+        return 0;
+    }
+    if max > 0 && entries >= (max * target_usage_pct) / 100 {
+        return max;
+    }
+    let mut required = (entries * 100) / target_usage_pct;
+    if (entries * 100) % target_usage_pct != 0 {
+        required += 1;
+    }
+    if max > 0 && required > max {
+        return max;
+    }
+    required
+}
+
+pub fn scale_requested_entries(requested_entries: i64, factor: i64, max: i64) -> i64 {
+    if requested_entries <= 0 || factor <= 0 {
+        return 0;
+    }
+    if requested_entries > max / factor {
+        return max;
+    }
+    requested_entries * factor
+}
+
+pub fn rules_map_capacity_mode(configured_limit: i64) -> &'static str {
+    map_capacity_mode(normalize_rules_map_limit(configured_limit))
+}
+
+pub fn flows_map_capacity_mode(configured_limit: i64) -> &'static str {
+    map_capacity_mode(normalize_flows_map_limit(configured_limit))
+}
+
+pub fn nat_map_capacity_mode(configured_limit: i64) -> &'static str {
+    map_capacity_mode(normalize_nat_map_limit(configured_limit))
+}
+
+pub fn map_capacity_mode(limit: i64) -> &'static str {
+    if limit > 0 {
+        "fixed"
+    } else {
+        "adaptive"
+    }
+}
+
+pub fn rules_capacity_reason(configured_limit: i64, requested_entries: i64) -> String {
+    let limit = effective_rules_map_limit(configured_limit, requested_entries);
+    if rules_map_capacity_mode(configured_limit) == "fixed" {
+        return format!("kernel rules map capacity {limit} is lower than requested entries {requested_entries}");
+    }
+    format!("adaptive kernel rules map capacity {limit} is lower than requested entries {requested_entries}")
+}
+
+fn normalize_adaptive_map_profile(mut profile: AdaptiveMapProfile) -> AdaptiveMapProfile {
+    let d = default_adaptive_map_profile();
+    if profile.flows_base_limit <= 0 {
+        profile.flows_base_limit = d.flows_base_limit;
+    }
+    if profile.nat_base_limit <= 0 {
+        profile.nat_base_limit = d.nat_base_limit;
+    }
+    if profile.egress_nat_auto_floor <= 0 {
+        profile.egress_nat_auto_floor = d.egress_nat_auto_floor;
+    }
+    profile
+}
+
+// ---- capacity_linux.go ----
+
+/// Go `kernelcap.MapCapacities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MapCapacities {
+    pub rules: i64,
+    pub flows: i64,
+    pub nat_ports: i64,
+}
+
+/// Go `kernelcap.CountSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CountSnapshot {
+    pub flows_entries: i64,
+    pub nat_entries: i64,
+}
+
+/// Go `kernelcap.MapNames`: the map names of one object (empty for maps it
+/// does not have).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapNames {
+    pub rules: String,
+    pub stats: String,
+    pub rules_v6: String,
+    pub flows: String,
+    pub flows_v6: String,
+    pub tc_flows_old_v4: String,
+    pub tc_flows_old_v6: String,
+    pub xdp_flows_old_v4: String,
+    pub xdp_flows_old_v6: String,
+    pub nat_ports: String,
+    pub nat_ports_v6: String,
+    pub tc_nat_ports_old_v4: String,
+    pub tc_nat_ports_old_v6: String,
+    /// The mappings on shared NAT ports, one per flow like the exclusive
+    /// entries in nat_ports, so they take the NAT capacity too.
+    pub nat_peers: String,
+    pub nat_peers_v6: String,
+    pub tc_nat_peers_old_v4: String,
+    pub tc_nat_peers_old_v6: String,
+}
+
+pub const OLD_BANK_PLACEHOLDER_ENTRIES: i64 = 1;
+
+/// The maps of an object specification whose sizes can be set before it is
+/// loaded (Go's `*ebpf.CollectionSpec`): the max_entries of a map by name.
+pub trait MapSpecs {
+    fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32>;
+}
+
+impl MapSpecs for std::collections::HashMap<String, u32> {
+    fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32> {
+        self.get_mut(name)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn desired_map_capacities_with_occupancy(
+    rules_configured_limit: i64,
+    flows_configured_limit: i64,
+    nat_configured_limit: i64,
+    requested_entries: i64,
+    counts: CountSnapshot,
+    include_nat: bool,
+    adaptive_flows: bool,
+    adaptive_nat: bool,
+    profile: AdaptiveMapProfile,
+) -> MapCapacities {
+    let profile = normalize_adaptive_map_profile(profile);
+    let mut capacities = MapCapacities {
+        rules: effective_rules_map_limit(rules_configured_limit, requested_entries),
+        flows: effective_flows_map_limit(flows_configured_limit, requested_entries, profile),
+        nat_ports: 0,
+    };
+    if adaptive_flows {
+        capacities.flows = capacities.flows.max(adaptive_map_limit_for_live_entries(counts.flows_entries, profile.flows_base_limit, FLOWS_MAP_ADAPTIVE_MAX_LIMIT));
+    }
+    if include_nat {
+        capacities.nat_ports = effective_nat_map_limit(nat_configured_limit, requested_entries, profile);
+        if adaptive_nat {
+            capacities.nat_ports = capacities.nat_ports.max(adaptive_map_limit_for_live_entries(counts.nat_entries, profile.nat_base_limit, NAT_MAP_ADAPTIVE_MAX_LIMIT));
+        }
+    }
+    capacities
+}
+
+/// Go `ApplyMapCapacitiesWithOccupancy`: sizes the maps of `spec`; the
+/// old-bank maps (and the NAT maps without NAT) get placeholder sizes.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_map_capacities_with_occupancy(
+    spec: &mut dyn MapSpecs,
+    rules_configured_limit: i64,
+    flows_configured_limit: i64,
+    nat_configured_limit: i64,
+    requested_entries: i64,
+    counts: CountSnapshot,
+    include_nat: bool,
+    adaptive_flows: bool,
+    adaptive_nat: bool,
+    profile: AdaptiveMapProfile,
+    names: &MapNames,
+) -> Result<MapCapacities> {
+    let c = desired_map_capacities_with_occupancy(
+        rules_configured_limit,
+        flows_configured_limit,
+        nat_configured_limit,
+        requested_entries,
+        counts,
+        include_nat,
+        adaptive_flows,
+        adaptive_nat,
+        profile,
+    );
+    const OLD: i64 = OLD_BANK_PLACEHOLDER_ENTRIES;
+    let mut plan: Vec<(&str, i64, bool, &str)> = vec![
+        (&names.rules, c.rules, true, "kernel rules"),
+        (&names.stats, c.rules, true, "kernel rules"),
+        (&names.rules_v6, c.rules, false, "kernel IPv6 rules"),
+        (&names.flows, c.flows, true, "kernel flows"),
+        (&names.flows_v6, c.flows, false, "kernel IPv6 flows"),
+        (&names.tc_flows_old_v4, OLD, false, "tc old IPv4 flows"),
+        (&names.tc_flows_old_v6, OLD, false, "tc old IPv6 flows"),
+        (&names.xdp_flows_old_v4, OLD, false, "xdp old IPv4 flows"),
+        (&names.xdp_flows_old_v6, OLD, false, "xdp old IPv6 flows"),
+    ];
+    if include_nat {
+        plan.extend([
+            (names.nat_ports.as_str(), c.nat_ports, true, "kernel nat ports"),
+            (&names.nat_ports_v6, c.nat_ports, false, "kernel IPv6 nat ports"),
+            (&names.nat_peers, c.nat_ports, false, "kernel nat peers"),
+            (&names.nat_peers_v6, c.nat_ports, false, "kernel IPv6 nat peers"),
+            (&names.tc_nat_ports_old_v4, OLD, false, "tc old IPv4 nat ports"),
+            (&names.tc_nat_ports_old_v6, OLD, false, "tc old IPv6 nat ports"),
+            (&names.tc_nat_peers_old_v4, OLD, false, "tc old IPv4 nat peers"),
+            (&names.tc_nat_peers_old_v6, OLD, false, "tc old IPv6 nat peers"),
+        ]);
+    } else {
+        plan.extend([
+            (names.nat_ports.as_str(), OLD, false, "kernel nat ports"),
+            (&names.nat_ports_v6, OLD, false, "kernel IPv6 nat ports"),
+            (&names.tc_nat_ports_old_v4, OLD, false, "tc old IPv4 nat ports"),
+            (&names.tc_nat_ports_old_v6, OLD, false, "tc old IPv6 nat ports"),
+            (&names.nat_peers, OLD, false, "kernel nat peers"),
+            (&names.nat_peers_v6, OLD, false, "kernel IPv6 nat peers"),
+            (&names.tc_nat_peers_old_v4, OLD, false, "tc old IPv4 nat peers"),
+            (&names.tc_nat_peers_old_v6, OLD, false, "tc old IPv6 nat peers"),
+        ]);
+    }
+    for (name, capacity, required, label) in plan {
+        set_collection_map_capacity(spec, name, capacity, required, label)?;
+    }
+    Ok(c)
+}
+
+/// Go `SetCollectionMapCapacity`.
+pub fn set_collection_map_capacity(spec: &mut dyn MapSpecs, name: &str, capacity: i64, required: bool, label: &str) -> Result<()> {
+    let Some(item) = spec.max_entries_mut(name) else {
+        if required {
+            return Err(anyhow!("kernel collection spec is missing map {}", veer_gocompat::fmt::quote(name)));
+        }
+        return Ok(());
+    };
+    if capacity as u64 > u32::MAX as u64 {
+        let label = if label.is_empty() { "kernel map" } else { label };
+        return Err(anyhow!("{label} capacity {capacity} exceeds uint32 limit"));
+    }
+    *item = capacity as u32;
+    Ok(())
+}
+
+/// Go `MapReusableWithCapacity`: a map (its max_entries; `None` for no map)
+/// holds `desired_limit` entries.
+pub fn map_reusable_with_capacity(max_entries: Option<u32>, desired_limit: i64) -> bool {
+    max_entries.is_some_and(|m| m as i64 >= desired_limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_limits_double_up_to_the_max() {
+        assert_eq!(adaptive_map_limit(100, 16384, 262144), 16384);
+        assert_eq!(adaptive_map_limit(16385, 16384, 262144), 32768);
+        assert_eq!(adaptive_map_limit(1 << 30, 16384, 262144), 262144);
+        assert_eq!(adaptive_map_limit(200000, 131072, 1048576), 262144);
+        assert_eq!(adaptive_map_limit_for_live_entries(0, 65536, 1048576), 0);
+        // 75% target usage: 100000 live entries want 133334.
+        assert_eq!(requested_entries_for_target_usage(100000, 75, 1048576), 133334);
+        assert_eq!(adaptive_map_limit_for_live_entries(100000, 65536, 1048576), 262144);
+        assert_eq!(scale_requested_entries(300000, 4, 1048576), 1048576);
+    }
+
+    #[test]
+    fn profiles_follow_memory() {
+        let small = adaptive_map_profile_for_total_memory(1 << 30);
+        assert_eq!((small.flows_base_limit, adaptive_map_profile_name(&small)), (65536, "small"));
+        let medium = adaptive_map_profile_for_total_memory(4 << 30);
+        assert_eq!(adaptive_map_profile_name(&medium), "medium");
+        assert_eq!(adaptive_map_profile_name(&adaptive_map_profile_for_total_memory(16 << 30)), "large");
+        assert_eq!(adaptive_map_profile_name(&default_adaptive_map_profile()), "default");
+        let custom = AdaptiveMapProfile { flows_base_limit: 524288, ..default_adaptive_map_profile() };
+        assert_eq!(adaptive_map_profile_name(&custom), "custom");
+        assert_eq!(format_adaptive_map_total_memory(0), "unknown");
+        assert_eq!(format_adaptive_map_total_memory(1536 << 20), "1.5GiB");
+        assert_eq!(format_adaptive_map_total_memory(967 << 20), "967MiB");
+        assert_eq!(format_adaptive_map_total_memory(512), "512B");
+        assert_eq!(
+            adaptive_map_profile_log_fields(&small),
+            "map_profile=small mem=1.0GiB flows_base=65536 nat_base=65536 egress_nat_floor=65536"
+        );
+    }
+
+    #[test]
+    fn capacities_apply_to_the_spec() {
+        let mut spec: std::collections::HashMap<String, u32> =
+            ["rules", "stats", "flows", "nat_ports", "nat_peers", "flows_old_v4"].iter().map(|n| (n.to_string(), 0)).collect();
+        let names = MapNames {
+            rules: "rules".into(),
+            stats: "stats".into(),
+            flows: "flows".into(),
+            nat_ports: "nat_ports".into(),
+            nat_peers: "nat_peers".into(),
+            tc_flows_old_v4: "flows_old_v4".into(),
+            ..Default::default()
+        };
+        let counts = CountSnapshot { flows_entries: 300000, nat_entries: 0 };
+        let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, true, true, default_adaptive_map_profile(), &names).unwrap();
+        assert_eq!(c, MapCapacities { rules: 16384, flows: 524288, nat_ports: 262144 });
+        assert_eq!((spec["rules"], spec["stats"], spec["flows"], spec["nat_peers"], spec["flows_old_v4"]), (16384, 16384, 524288, 262144, 1));
+        apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, default_adaptive_map_profile(), &names).unwrap();
+        assert_eq!((spec["nat_ports"], spec["nat_peers"]), (1, 1));
+        let missing = MapNames { rules: "nope".into(), ..names };
+        assert_eq!(
+            apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, default_adaptive_map_profile(), &missing).unwrap_err().to_string(),
+            "kernel collection spec is missing map \"nope\""
+        );
+        assert_eq!(set_collection_map_capacity(&mut spec, "rules", 1 << 33, true, "").unwrap_err().to_string(), "kernel map capacity 8589934592 exceeds uint32 limit");
+        assert_eq!(egress_nat_auto_map_floors(0, 5, true, adaptive_map_profile_for_total_memory(1 << 30)), (65536, 5));
+        assert_eq!(rules_capacity_reason(10, 20), "kernel rules map capacity 10 is lower than requested entries 20");
+        assert!(map_reusable_with_capacity(Some(100), 100) && !map_reusable_with_capacity(None, 0));
+    }
+}

@@ -1,0 +1,349 @@
+//! Ports of api_tls_test.go's listener tests (TestAPIPlainRequestIsLocal,
+//! TestAPIPlainHTTPRefusal, TestAPIPlainRedirectTarget,
+//! TestServeAPIListenerSplitsProtocols) and api_shutdown_test.go.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::api_tls::setup_panel_tls;
+use crate::db::test_support::TempDir;
+use crate::gohttp::testclient::{h2_get, raw_exchange, raw_tls_exchange};
+use crate::model::Config;
+
+/// Tests that read or replace `apiPlainRequestIsLocal` run one at a time.
+pub(crate) static LOCAL_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
+
+fn request(path: &str, remote: &str, local: &str, headers: &[(&str, &str)]) -> Request {
+    let mut r = Request::client("GET", &format!("http://panel{path}"), Vec::new());
+    r.remote_addr = remote.to_string();
+    if !local.is_empty() {
+        r.local_addr = Some(local.parse::<SocketAddr>().unwrap());
+    }
+    for (k, v) in headers {
+        r.header.set(k, v);
+    }
+    r
+}
+
+// TestAPIPlainRequestIsLocal.
+#[test]
+fn api_plain_request_is_local_matches_go() {
+    let _guard = LOCAL_OVERRIDE_LOCK.lock();
+    for (remote, local, want) in [
+        ("127.0.0.1:5000", "127.0.0.1:8080", true),
+        ("[::1]:5000", "[::1]:8080", true),
+        ("10.0.0.5:5000", "10.0.0.5:8080", true),
+        ("[::ffff:10.0.0.5]:5000", "10.0.0.5:8080", true),
+        ("10.0.0.6:5000", "10.0.0.5:8080", false),
+        ("10.0.0.6:5000", "", false),
+    ] {
+        assert_eq!(api_plain_request_is_local(&request("/", remote, local, &[])), want, "remote {remote} local {local}");
+    }
+}
+
+// TestAPIPlainHTTPRefusal.
+#[test]
+fn api_plain_http_refusal_matches_go() {
+    let _guard = LOCAL_OVERRIDE_LOCK.lock();
+    let (local, here) = ("127.0.0.1:5000", "127.0.0.1:8080");
+    let no_relay: PanelRelayFn = Arc::new(String::new);
+    let relay: PanelRelayFn = Arc::new(|| "rule #7".to_string());
+    let cases: Vec<(&str, Request, Option<&PanelRelayFn>, bool)> = vec![
+        ("local", request("/api/rules", local, here, &[]), Some(&no_relay), false),
+        ("local without a relay func", request("/api/rules", local, here, &[]), None, false),
+        ("remote", request("/api/rules", "198.51.100.9:5000", "10.0.0.5:8080", &[]), Some(&no_relay), true),
+        ("proxy relayed plain", request("/api/rules", local, here, &[("X-Forwarded-For", "198.51.100.9")]), Some(&no_relay), true),
+        ("proxy says http", request("/api/rules", local, here, &[("X-Forwarded-Proto", "http")]), Some(&no_relay), true),
+        (
+            "proxy relayed https",
+            request("/api/rules", local, here, &[("X-Forwarded-For", "198.51.100.9"), ("X-Forwarded-Proto", "HTTPS, http")]),
+            Some(&no_relay),
+            false,
+        ),
+        (
+            "forwarded proto https",
+            request("/api/rules", local, here, &[("Forwarded", "for=198.51.100.9;proto=\"https\", for=10.0.0.1;proto=http")]),
+            Some(&no_relay),
+            false,
+        ),
+        ("forwarded without proto", request("/api/rules", local, here, &[("Forwarded", "for=198.51.100.9")]), Some(&no_relay), true),
+        ("proxy relayed probe", request("/readyz", local, here, &[("X-Real-IP", "198.51.100.9")]), Some(&no_relay), false),
+        ("veer forward to the panel", request("/api/rules", local, here, &[]), Some(&relay), true),
+        ("veer forward, health probe", request("/healthz", local, here, &[]), Some(&relay), false),
+        ("veer forward, remote probe", request("/healthz", "198.51.100.9:5000", "10.0.0.5:8080", &[]), Some(&relay), true),
+    ];
+    for (name, r, relay, refused) in cases {
+        let got = api_plain_http_refusal(&r, relay);
+        assert_eq!(!got.is_empty(), refused, "{name}: refusal = {got:?}");
+    }
+}
+
+// TestAPIPlainRedirectTarget.
+#[test]
+fn api_plain_redirect_target_matches_go() {
+    let dir = TempDir::new();
+    let cfg = Config { web_tls_setting: Some(Box::new(true)), web_bind: "0.0.0.0".into(), ..Default::default() };
+    let panel = setup_panel_tls(Some(&cfg), &dir.0.to_string_lossy()).unwrap();
+    for (host, local, want) in [
+        ("127.0.0.1:8080", "127.0.0.1:8080", "https://127.0.0.1:8080/app?tab=1"),
+        ("localhost:8080", "10.0.0.5:8080", "https://localhost:8080/app?tab=1"),
+        ("evil.example", "10.0.0.5:8080", "https://10.0.0.5:8080/app?tab=1"),
+        ("evil.example:8080", "[2001:db8::5]:8080", "https://[2001:db8::5]:8080/app?tab=1"),
+        ("evil.example", "127.0.0.1:8080", ""),
+        ("", "", ""),
+    ] {
+        let mut r = request("/app?tab=1", "198.51.100.9:5000", local, &[]);
+        r.host = host.to_string();
+        assert_eq!(api_plain_redirect_target(&r, Some(&panel)), want, "Host {host:?} via {local}");
+    }
+    let r = request("/", "198.51.100.9:5000", "127.0.0.1:8080", &[]);
+    assert_eq!(api_plain_redirect_target(&r, None), "");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+fn get_req(path: &str, addr: SocketAddr, extra: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Connection: close\r\n\r\n").into_bytes()
+}
+
+// TestServeAPIListenerSplitsProtocols.
+#[test]
+fn serve_api_listener_splits_protocols() {
+    let _guard = LOCAL_OVERRIDE_LOCK.lock();
+    let rt = runtime();
+    let _enter = rt.enter();
+    let dir = TempDir::new();
+    let cfg = Config { web_tls_setting: Some(Box::new(true)), ..Default::default() };
+    let panel = Arc::new(setup_panel_tls(Some(&cfg), &dir.0.to_string_lossy()).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| {
+        let scheme = if r.tls.is_some() { "https" } else { "http" };
+        w.write_str(&format!("{scheme} {}", r.method));
+    });
+    let params = ServerParams { read_header_timeout: Some(Duration::from_secs(5)), ..Default::default() };
+    let server = serve_api_listener(listener, handler, Some(Arc::clone(&panel)), None, params).unwrap();
+
+    // A client that connects and says nothing holds up no one else.
+    let idle = std::net::TcpStream::connect(addr).unwrap();
+
+    let (status, body, alpn) = rt.block_on(h2_get(addr, "/api/x")).unwrap();
+    assert_eq!((status, String::from_utf8_lossy(&body).as_ref(), alpn.as_str()), (200, "https GET", "h2"));
+    let tls = raw_tls_exchange(addr, &get_req("/api/x", addr, ""), false, &[b"http/1.1"]).unwrap();
+    assert_eq!(tls.response.body_string(), "https GET");
+    assert_eq!(tls.alpn.as_deref(), Some(&b"http/1.1"[..]));
+    assert_eq!(crate::api_tls::panel_certificate_fingerprint(&tls.peer_certificate), panel.fingerprint);
+
+    let resp = raw_exchange(addr, &get_req("/api/x", addr, ""), false).unwrap();
+    assert_eq!(resp.body_string(), "http GET", "plain HTTP from this host: {resp:?}");
+
+    let resp = raw_exchange(addr, &get_req("/api/x", addr, "X-Forwarded-For: 198.51.100.9\r\n"), false).unwrap();
+    assert_eq!((resp.status, resp.header("Location")), (308, format!("https://{addr}/api/x")));
+    assert_eq!(resp.header("Cache-Control"), "no-store");
+    assert!(resp.header("X-Frame-Options").is_empty(), "the guard sits outside the security headers");
+
+    set_api_plain_request_is_local(Some(Arc::new(|_: &Request| false)));
+    let resp = raw_exchange(addr, &get_req("/app?tab=rules", addr, ""), false).unwrap();
+    assert_eq!((resp.status, resp.header("Location")), (308, format!("https://{addr}/app?tab=rules")));
+    let post = format!("POST /api/rules HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let resp = raw_exchange(addr, post.as_bytes(), false).unwrap();
+    set_api_plain_request_is_local(None);
+    assert!(resp.status == 400 && resp.body_string().contains("HTTPS") && !resp.body_string().contains("http POST"), "{resp:?}");
+    assert_eq!(resp.body_string(), "{\"error\":\"this panel accepts remote requests over HTTPS only\"}\n");
+
+    rt.block_on(server.shutdown(Duration::from_secs(5))).unwrap();
+    drop(idle);
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(), "the panel port still accepts connections");
+}
+
+fn start_test_server(rt: &tokio::runtime::Runtime, handler: BoxHandler) -> (ApiServer, SocketAddr) {
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let params = ServerParams {
+        read_header_timeout: Some(crate::api::API_SERVER_READ_HEADER_TIMEOUT),
+        idle_timeout: Some(crate::api::API_SERVER_IDLE_TIMEOUT),
+        ..Default::default()
+    };
+    (serve_api_listener(listener, handler, None, None, params).unwrap(), addr)
+}
+
+// TestAPIServerShutdownClosesConnectionsWithoutARequest.
+#[test]
+fn api_server_shutdown_closes_connections_without_a_request() {
+    use std::io::Read;
+    let rt = runtime();
+    let (server, addr) = start_test_server(&rt, Arc::new(|w: &mut ResponseWriter, _r: &mut Request| w.write_str("ok")));
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let begin = Instant::now();
+    rt.block_on(server.shutdown(Duration::from_secs(15))).unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(2), "Shutdown took {:?}", begin.elapsed());
+    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut b = [0u8; 1];
+    assert!(matches!(conn.read(&mut b), Ok(0) | Err(_)), "the connection without a request is still open after Shutdown");
+}
+
+// TestAPIServerShutdownWaitsForARequestInFlight.
+#[test]
+fn api_server_shutdown_waits_for_a_request_in_flight() {
+    let rt = runtime();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let (server, addr) = start_test_server(
+        &rt,
+        Arc::new(move |w: &mut ResponseWriter, _r: &mut Request| {
+            if let Some(tx) = started_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            w.write_str("finished");
+        }),
+    );
+    let client = std::thread::spawn(move || raw_exchange(addr, &get_req("/", addr, ""), false));
+    started_rx.recv().unwrap();
+    rt.block_on(server.shutdown(Duration::from_secs(15))).unwrap();
+    let resp = client.join().unwrap().unwrap();
+    assert_eq!(resp.body_string(), "finished", "request in flight during Shutdown: {resp:?}");
+}
+
+#[test]
+fn idle_keep_alive_connections_close_at_shutdown_and_busy_ones_after_their_reply() {
+    use std::io::{BufReader, Write};
+    let rt = runtime();
+    let (server, addr) = start_test_server(&rt, Arc::new(|w: &mut ResponseWriter, _r: &mut Request| w.write_str("ok")));
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writer.write_all(format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let resp = crate::gohttp::testclient::read_response(&mut reader, false).unwrap();
+    assert_eq!(resp.body_string(), "ok");
+    assert_eq!(server.open_connections(), 1);
+    let begin = Instant::now();
+    rt.block_on(server.shutdown(Duration::from_secs(15))).unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(2), "an idle keep-alive connection held Shutdown {:?}", begin.elapsed());
+}
+
+/// Go's http.Server timeouts: ReadHeaderTimeout from a request's first
+/// byte (from the connection's start for the first request), IdleTimeout
+/// between requests, ReadTimeout over the body, WriteTimeout over the
+/// reply.
+#[test]
+fn server_timeouts_follow_go() {
+    use std::io::{BufReader, Read, Write};
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| {
+        if r.url.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        match r.body.read_all() {
+            Ok(body) => w.write_str(&format!("read {}", body.len())),
+            Err(e) => {
+                w.write_header(400);
+                w.write_str(&e.to_string());
+            }
+        }
+    });
+    let params = ServerParams {
+        read_header_timeout: Some(Duration::from_millis(400)),
+        read_timeout: Some(Duration::from_millis(900)),
+        write_timeout: Some(Duration::from_millis(1000)),
+        idle_timeout: Some(Duration::from_millis(600)),
+        max_header_bytes: 0,
+    };
+    let server = serve_api_listener(listener, handler, None, None, params).unwrap();
+    let closed_within = |mut conn: &std::net::TcpStream, limit: Duration| {
+        conn.set_read_timeout(Some(limit)).unwrap();
+        let begin = Instant::now();
+        let mut b = [0u8; 64];
+        let closed = matches!(conn.read(&mut b), Ok(0)) || begin.elapsed() < limit;
+        (closed, begin.elapsed())
+    };
+    // A connection that never sends anything: closed at ReadHeaderTimeout.
+    let silent = std::net::TcpStream::connect(addr).unwrap();
+    let (closed, after) = closed_within(&silent, Duration::from_secs(3));
+    assert!(closed && after < Duration::from_millis(1500), "silent connection: closed={closed} after {after:?}");
+    // A head that stalls: closed at ReadHeaderTimeout.
+    let partial = std::net::TcpStream::connect(addr).unwrap();
+    (&partial).write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+    let (closed, after) = closed_within(&partial, Duration::from_secs(3));
+    assert!(closed && after < Duration::from_millis(1500), "partial head: closed={closed} after {after:?}");
+    // Keep-alive: a second request later than IdleTimeout finds the
+    // connection closed; one sooner is served.
+    let conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    (&conn).write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(crate::gohttp::testclient::read_response(&mut reader, false).unwrap().body_string(), "read 0");
+    std::thread::sleep(Duration::from_millis(300));
+    (&conn).write_all(b"GET /b HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(crate::gohttp::testclient::read_response(&mut reader, false).unwrap().body_string(), "read 0");
+    let (closed, after) = closed_within(&conn, Duration::from_secs(3));
+    assert!(closed && after < Duration::from_millis(1500), "idle keep-alive: closed={closed} after {after:?}");
+    // A body that stops arriving: the read fails at ReadTimeout.
+    let slow_body = std::net::TcpStream::connect(addr).unwrap();
+    slow_body.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    (&slow_body).write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc").unwrap();
+    let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(slow_body), false).unwrap();
+    assert_eq!((resp.status, resp.body_string().as_str()), (400, "i/o timeout"), "{resp:?}");
+    // A reply later than WriteTimeout is lost.
+    let late = std::net::TcpStream::connect(addr).unwrap();
+    late.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    (&late).write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert!(crate::gohttp::testclient::read_response(&mut BufReader::new(late), false).is_err(), "a late reply was sent");
+    server.close();
+}
+
+/// A handler of a request without a body runs on the connection's own
+/// thread (block_in_place); one whose body is still arriving goes to the
+/// blocking pool, since HTTP/1's connection task feeds that body. Slow
+/// handlers on more connections than worker threads all run at once, and
+/// a body sent in two parts reaches the handler whole.
+#[test]
+fn handlers_neither_starve_the_runtime_nor_wait_on_their_own_body() {
+    use std::io::{BufReader, Write};
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| {
+        if r.url.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let body = r.body.read_all().unwrap_or_default();
+        w.write_str(&format!("{} {}", r.url.path, String::from_utf8_lossy(&body)));
+    });
+    let params = ServerParams { read_timeout: Some(Duration::from_secs(5)), ..Default::default() };
+    let server = serve_api_listener(listener, handler, None, None, params).unwrap();
+
+    // Six slow GETs against two worker threads: together, not one by one.
+    let begin = Instant::now();
+    let slow: Vec<_> = (0..6)
+        .map(|_| {
+            std::thread::spawn(move || raw_exchange(addr, &get_req("/slow", addr, ""), false).unwrap())
+        })
+        .collect();
+    for t in slow {
+        let reply = t.join().unwrap();
+        assert_eq!((reply.status, reply.body_string().as_str()), (200, "/slow "));
+    }
+    assert!(begin.elapsed() < Duration::from_millis(1500), "six 400 ms handlers took {:?}", begin.elapsed());
+
+    // A POST whose body comes 300 ms after its head.
+    let conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (&conn).write_all(b"POST /post HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    (&conn).write_all(b"world").unwrap();
+    let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
+    assert_eq!((resp.status, resp.body_string().as_str()), (200, "/post helloworld"), "{resp:?}");
+    server.close();
+}

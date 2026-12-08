@@ -1,0 +1,41 @@
+#!/usr/bin/perl
+# Generates the libxcrypt reference hashes of xcrypt_hashes.tsv on a Debian
+# 12 host (perl's crypt() is libxcrypt's crypt(3)): every password of the
+# list under every setting, one line each: password (hex), setting, hash.
+# Settings libxcrypt refuses ("*0", "*1", undef) are left out.
+# Run: perl xcrypt_gen.pl > xcrypt_hashes.tsv
+use strict;
+use warnings;
+
+my @passwords = (
+	'', 'a', 'password', 'Hello world!', 'pleaseletmein',
+	"\xe5\xaf\x86\xe7\xa0\x81-utf8", "bad\xff\xfeutf8", "tab\tand space ",
+	'a' x 71, 'a' x 72, 'a' x 73, 'b' x 100, 'c' x 200,
+);
+
+my @settings = (
+	# yescrypt: the distribution default j9T, cheaper costs, p and t, the
+	# WORM and classic flavors, salts of several lengths.
+	'$y$j9T$LdJMENpBABJJ3hIHjB1Bi.', '$y$j9T$q/VRxRA2hIHjB1Bi7ue6m0', '$y$j75$saltsaltsaltsaltsalt..',
+	'$y$jC5$abcdefghijklmnopqrstu.', '$y$j750..$LdJMENpBABJJ3hIHjB1Bi.', '$y$j75//$LdJMENpBABJJ3hIHjB1Bi.',
+	'$y$jD5.7$LdJMENpBABJJ3hIHjB1Bi.', '$y$/75$LdJMENpBABJJ3hIHjB1Bi.', '$y$.75$LdJMENpBABJJ3hIHjB1Bi.',
+	'$y$j7/$LdJMENpBABJJ3hIHjB1Bi.', '$y$jAT$short.', '$y$j9T$', '$y$j8T$0123456789abcdefABCDEF./0123456789',
+	# sha512-crypt and sha256-crypt: default and explicit rounds, clamped
+	# rounds, long (cut to 16) and empty salts.
+	'$6$saltstring', '$6$rounds=1000$roundsalt', '$6$rounds=5000$explicitdefault', '$6$rounds=999$clamped',
+	'$6$rounds=10000$abc', '$6$0123456789abcdefXYZ', '$6$', '$6$a',
+	'$5$saltstring', '$5$rounds=1000$roundsalt', '$5$rounds=5000$explicitdefault', '$5$rounds=999$clamped',
+	'$5$0123456789abcdefXYZ', '$5$',
+	# md5-crypt: 8-character salts, shorter, longer (cut), empty.
+	'$1$saltstri', '$1$abc', '$1$', '$1$12345678901',
+	# bcrypt in its three variants.
+	'$2b$04$CCCCCCCCCCCCCCCCCCCCC.', '$2a$05$abcdefghijklmnopqrstuu', '$2y$04$0123456789ABCDEFabcdee',
+);
+
+for my $pw (@passwords) {
+	for my $setting (@settings) {
+		my $hash = crypt($pw, $setting);
+		next if !defined $hash || $hash eq '*0' || $hash eq '*1';
+		print unpack('H*', $pw), "\t", $setting, "\t", $hash, "\n";
+	}
+}

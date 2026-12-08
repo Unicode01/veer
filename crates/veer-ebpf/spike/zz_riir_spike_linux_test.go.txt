@@ -1,0 +1,375 @@
+//go:build linux
+
+package app
+
+// Scratch test for the RIIR eBPF loader (docs/riir/spike-ebpf.md): not part
+// of the repository. Copy it into a `git archive riir-go-baseline` tree as
+// internal/app/zz_riir_spike_linux_test.go.
+//
+//   TestRIIRSpikeLoadStats: loads the embedded objects exactly like
+//   loadEmbeddedKernelCollectionSpec / loadEmbeddedXDPCollectionSpec and the
+//   load smoke test do, with the verifier's stats log, plus the kfunc probe
+//   objects and any objects in RIIR_SPIKE_EXTRA_OBJECTS, and prints
+//   per-program numbers for spike/cmp.sh.
+//
+//   TestRIIRBidirectionalHotRestart: a Go daemon (FORWARD_PERF_BINARY)
+//   forwards a full-NAT TC rule with a TCP client running; it stops with the
+//   hot restart marker; the Rust driver (RIIR_SPIKE_RUST_BINARY takeover)
+//   adopts the pins, swaps its programs in, holds, and pins its own state;
+//   then the Go daemon starts again and adopts what Rust pinned. The client
+//   must survive the whole chain and the maps must be the same.
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/rlimit"
+)
+
+var riirProcessedRE = regexp.MustCompile(`processed (\d+) insns`)
+
+func riirFirstLine(err error) string {
+	return strings.SplitN(err.Error(), "\n", 2)[0]
+}
+
+func riirPrintCollection(name string, spec *ebpf.CollectionSpec, coll *ebpf.Collection) {
+	names := make([]string, 0, len(coll.Programs))
+	for n := range coll.Programs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		prog := coll.Programs[n]
+		processed := "?"
+		if m := riirProcessedRE.FindStringSubmatch(prog.VerifierLog); m != nil {
+			processed = m[1]
+		}
+		verified := uint32(0)
+		xlated := 0
+		mapCount := 0
+		tag := "?"
+		if info, err := prog.Info(); err == nil {
+			if v, ok := info.VerifiedInstructions(); ok {
+				verified = v
+			}
+			if insns, err := info.Instructions(); err == nil {
+				xlated = int(insns.Size() / 8)
+			}
+			tag = info.Tag
+			if ids, ok := info.MapIDs(); ok {
+				mapCount = len(ids)
+			}
+		}
+		raw := spec.Programs[n].Instructions.Size() / 8
+		fmt.Printf("GOPROG %s %s insns=%d processed=%s verified=%d xlated=%d maps=%d tag=%s\n", name, n, raw, processed, verified, xlated, mapCount, tag)
+	}
+}
+
+func riirStatsOptions() ebpf.CollectionOptions {
+	opts := kernelCollectionOptions(nil)
+	opts.Programs.LogLevel = ebpf.LogLevelStats
+	return opts
+}
+
+func TestRIIRSpikeLoadStats(t *testing.T) {
+	if os.Getenv("RIIR_SPIKE") != "1" {
+		t.Skip("set RIIR_SPIKE=1")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		fmt.Printf("GONOTE memlock: %v\n", err)
+	}
+	fmt.Printf("GOFEATURES kernel=%s ktime_coarse=%v\n", kernelRelease(), kernelCoarseClockSupported())
+	failed := false
+	for _, c := range []struct {
+		name  string
+		stats bool
+		xdp   bool
+	}{{"tc-s0", false, false}, {"tc-s1", true, false}, {"xdp-s0", false, true}, {"xdp-s1", true, true}} {
+		object := embeddedForwardTCObject
+		if c.xdp {
+			object = embeddedForwardXDPObject
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+		if err != nil {
+			t.Fatal(err)
+		}
+		variable := spec.Variables[kernelLoadTrafficStatsVariable]
+		value := uint32(0)
+		if c.stats {
+			value = 1
+		}
+		if err := variable.Set(value); err != nil {
+			t.Fatal(err)
+		}
+		folded := foldKernelLoadSettings(spec, variable, int64(value))
+		coarse := 0
+		if !c.xdp && kernelCoarseClockSupported() {
+			coarse = useKernelCoarseClock(spec)
+		}
+		ref := loadEmbeddedKernelCollectionSpec
+		if c.xdp {
+			ref = loadEmbeddedXDPCollectionSpec
+		}
+		if refSpec, err := ref(c.stats); err != nil {
+			t.Fatal(err)
+		} else {
+			for n, p := range refSpec.Programs {
+				if fmt.Sprintf("%v", p.Instructions) != fmt.Sprintf("%v", spec.Programs[n].Instructions) {
+					t.Fatalf("%s: program %s differs from the runtime's spec", c.name, n)
+				}
+			}
+		}
+		smokeSpec := spec.Copy()
+		if _, err := applyKernelMapCapacitiesWithOccupancy(smokeSpec, 64, 128, 64, 64, kernelRuntimeMapCountSnapshot{}, true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		coll, err := ebpf.NewCollectionWithOptions(smokeSpec, riirStatsOptions())
+		if err != nil {
+			fmt.Printf("GOCASE %s FAILED %s\n", c.name, riirFirstLine(err))
+			logKernelVerifierDetails(err)
+			failed = true
+			continue
+		}
+		fmt.Printf("GOCASE %s ok maps=%d programs=%d folded=%d coarse_calls=%d ms=%d\n", c.name, len(coll.Maps), len(coll.Programs), folded, coarse, time.Since(started).Milliseconds())
+		riirPrintCollection(c.name, smokeSpec, coll)
+		coll.Close()
+	}
+
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(embeddedPluginXDPDispatcherObject))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coll, err := ebpf.NewCollectionWithOptions(spec, riirStatsOptions()); err != nil {
+		fmt.Printf("GOCASE xdp-plugin-dispatcher FAILED %s\n", riirFirstLine(err))
+		failed = true
+	} else {
+		fmt.Printf("GOCASE xdp-plugin-dispatcher ok maps=%d programs=%d\n", len(coll.Maps), len(coll.Programs))
+		riirPrintCollection("xdp-plugin-dispatcher", spec, coll)
+		coll.Close()
+	}
+
+	// probeKernelModuleHandoff from the files (the embedded copies need
+	// -tags veer_kfuncs), printing the programs like the others.
+	dir := os.Getenv("RIIR_SPIKE_OBJ_DIR")
+	if dir == "" {
+		dir = "ebpf"
+	}
+	for _, name := range []string{"veer-kfuncs-probe-bpf.o", "veer-kfuncs-wan-probe-bpf.o", "veer-kfuncs-ingress-probe-bpf.o"} {
+		object, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			fmt.Printf("GOCASE kfunc-probe:%s SKIPPED %v\n", name, err)
+			continue
+		}
+		riirLoadObject("kfunc-probe:"+name, object, true)
+	}
+	for _, path := range strings.Fields(os.Getenv("RIIR_SPIKE_EXTRA_OBJECTS")) {
+		object, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		riirLoadObject("object:"+filepath.Base(path), object, false)
+	}
+	if failed {
+		t.Fatal("a collection failed to load")
+	}
+}
+
+func riirLoadObject(name string, object []byte, probe bool) {
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		fmt.Printf("GOCASE %s FAILED %s\n", name, riirFirstLine(err))
+		return
+	}
+	coll, err := ebpf.NewCollectionWithOptions(spec, riirStatsOptions())
+	if err != nil {
+		fmt.Printf("GOCASE %s FAILED %s\n", name, riirFirstLine(err))
+		return
+	}
+	defer coll.Close()
+	fmt.Printf("GOCASE %s ok maps=%d programs=%d\n", name, len(coll.Maps), len(coll.Programs))
+	riirPrintCollection(name, spec, coll)
+	if probe {
+		result, _, err := coll.Programs["veer_kfuncs_probe"].Test(make([]byte, 64))
+		fmt.Printf("GOKFUNC_PROBE %s result=%d err=%v\n", name, result, err)
+	}
+}
+
+// riirKeepAsm keeps the asm import used.
+var _ = asm.R0
+
+func TestRIIRBidirectionalHotRestart(t *testing.T) {
+	rustBinary := os.Getenv("RIIR_SPIKE_RUST_BINARY")
+	if rustBinary == "" {
+		t.Skip("set RIIR_SPIKE_RUST_BINARY")
+	}
+	baseBinary := requireTCRuleMutationIntegrationBinary(t)
+	harness := startTCRuleMutationHarness(t, baseBinary, "riir-bidi")
+	rule := createTCRuleMutationRule(t, harness.APIBase, harness.Topology, Rule{
+		InInterface:      harness.Topology.ClientHostIF,
+		InIP:             dataplanePerfFrontAddr,
+		InPort:           dataplanePerfFrontPort,
+		OutInterface:     harness.Topology.BackendHostIF,
+		OutIP:            dataplanePerfBackendAddr,
+		OutPort:          dataplanePerfBackendPort,
+		Protocol:         "tcp",
+		Remark:           "riir-bidi",
+		Tag:              "tc-rule-mutation",
+		Transparent:      false,
+		EnginePreference: ruleEngineKernel,
+	})
+	target := dataplanePerfFrontAddr + ":" + strconv.Itoa(rule.InPort)
+	for i := 0; i < 5; i++ {
+		if err := runTCRuleMutationProbe(harness.Topology.ClientNS, target); err != nil {
+			logForwardLogOnFailure(t, harness.LogPath)
+			t.Fatalf("probe %d: %v", i, err)
+		}
+	}
+	client := startTCRuleMutationSteadyClientWithDuration(t, harness.Topology.ClientNS, target, 60*time.Second)
+	waitForTCRuleMutationSteadyClientReady(t, client)
+	goFlowsA := riirMapID(t, harness, kernelFlowsMapName)
+	fmt.Printf("GOBIDI rule id=%d target=%s go_a_flows_v4=%d\n", rule.ID, target, goFlowsA)
+
+	if err := os.WriteFile(harness.HotRestartMarkerPath, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rustOut []byte
+	var rustErr error
+	restartTCRuleMutationForwardAfterStop(t, &harness, func() {
+		cmd := exec.Command(rustBinary, "takeover", "--tc", os.Getenv("RIIR_SPIKE_TC_OBJECT"), "--stats", "0", "--profile", "small", "--hold", "8")
+		cmd.Env = append(os.Environ(),
+			forwardHotRestartMarkerEnv+"="+harness.HotRestartMarkerPath,
+			forwardBPFStateDirEnv+"="+harness.BPFStateRoot,
+			forwardRuntimeStateDirEnv+"="+harness.RuntimeStateRoot,
+		)
+		rustOut, rustErr = cmd.CombinedOutput()
+		fmt.Printf("%s", rustOut)
+		// Probes through the Rust programs while no daemon runs.
+		for i := 0; i < 3; i++ {
+			if err := runTCRuleMutationProbe(harness.Topology.ClientNS, target); err != nil {
+				fmt.Printf("GOBIDI probe through rust %d FAILED %v\n", i, err)
+				rustErr = fmt.Errorf("probe through rust: %w", err)
+			}
+		}
+	})
+	if rustErr != nil {
+		t.Fatalf("rust takeover: %v", rustErr)
+	}
+	waitForTCRuleMutationRuleRunning(t, harness.APIBase, rule.ID)
+	// The Go successor adopted what Rust pinned, without a cold restart.
+	logData, _ := os.ReadFile(harness.LogPath)
+	for _, line := range strings.Split(string(logData), "\n") {
+		if strings.Contains(line, "hot restart") {
+			fmt.Printf("GOLOG %s\n", line)
+		}
+	}
+	if bytes.Contains(logData, []byte("cold restart")) || bytes.Contains(logData, []byte("load tc state failed")) {
+		t.Fatalf("the Go successor did not adopt the Rust state")
+	}
+	pinned := riirPinnedIDs(rustOut)
+	// An adopted map keeps the kernel name it was created with (Go A's
+	// flows_v4 is the old bank now), so look the pinned IDs up by ID.
+	held := make(map[uint32]string)
+	for name, ids := range riirProcessMapIDs(t, harness.Cmd.Process.Pid) {
+		for id := range ids {
+			held[id] = name
+		}
+	}
+	for _, name := range []string{kernelFlowsMapName, kernelTCFlowsOldMapNameV4, kernelNatPortsMapName, kernelTCNatPortsOldMapNameV4, kernelStatsMapName} {
+		kernelName, ok := held[pinned[name]]
+		fmt.Printf("GOBIDI go_b holds rust %s map %d (kernel name %q): %t\n", name, pinned[name], kernelName, ok)
+		if pinned[name] == 0 || !ok {
+			t.Errorf("go successor does not hold the %s map %d rust pinned", name, pinned[name])
+		}
+	}
+	if pinned[kernelTCFlowsOldMapNameV4] != goFlowsA {
+		t.Errorf("rust pinned flows_old_v4 %d, want the first Go daemon's flows_v4 %d", pinned[kernelTCFlowsOldMapNameV4], goFlowsA)
+	}
+	for i := 0; i < 3; i++ {
+		if err := runTCRuleMutationProbe(harness.Topology.ClientNS, target); err != nil {
+			t.Errorf("probe after go successor %d: %v", i, err)
+		}
+	}
+	stdout, stderr, err := waitForTCRuleMutationSteadyClient(client)
+	if err != nil {
+		t.Errorf("steady client across go -> rust -> go: %v\n%s\n%s", err, stdout, stderr)
+	} else {
+		fmt.Printf("GOBIDI steady client ok\n")
+	}
+	_ = os.Remove(harness.HotRestartMarkerPath)
+}
+
+// riirProcessMapIDs: the maps a process holds fds of, by kernel name.
+func riirProcessMapIDs(t *testing.T, pid int) map[string]map[uint32]bool {
+	t.Helper()
+	dir := filepath.Join("/proc", strconv.Itoa(pid), "fdinfo")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]map[uint32]bool)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if !strings.HasPrefix(line, "map_id:") {
+				continue
+			}
+			id, _ := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "map_id:")), 10, 32)
+			m, err := ebpf.NewMapFromID(ebpf.MapID(id))
+			if err != nil {
+				continue
+			}
+			info, err := m.Info()
+			m.Close()
+			if err != nil {
+				continue
+			}
+			if out[info.Name] == nil {
+				out[info.Name] = make(map[uint32]bool)
+			}
+			out[info.Name][uint32(id)] = true
+		}
+	}
+	return out
+}
+
+func riirMapID(t *testing.T, harness tcRuleMutationHarness, name string) uint32 {
+	t.Helper()
+	m := openTCRuleMutationProcessMap(t, harness.Cmd, name)
+	defer m.Close()
+	info, err := m.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := info.ID()
+	return uint32(id)
+}
+
+// riirPinnedIDs reads "PIN <name> id=<id>" lines of the Rust driver.
+func riirPinnedIDs(out []byte) map[string]uint32 {
+	ids := make(map[string]uint32)
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 3 && fields[0] == "PIN" && strings.HasPrefix(fields[2], "id=") {
+			v, _ := strconv.ParseUint(strings.TrimPrefix(fields[2], "id="), 10, 32)
+			ids[fields[1]] = uint32(v)
+		}
+	}
+	return ids
+}

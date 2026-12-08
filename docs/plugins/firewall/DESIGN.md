@@ -64,9 +64,9 @@ generic XDP 的复制与程序无关：veth 上一个只返回 XDP_PASS 的空�
 其他代价：
 
 - 只能做无状态过滤（见第 1 节非目标）。
-- 宿主在所有接口上先试原生模式（`xdpPluginAttachOrder`）。原生失败时用 TC 兜底；退回 generic 时还受顶层设置 `xdp_generic` 控制（默认开启）。
+- 宿主在所有接口上先试原生模式（`xdp_plugin_attach_order`）。原生失败时用 TC 兜底；退回 generic 时还受顶层设置 `xdp_generic` 控制（默认开启）。
 - TC 兜底的计数按 skb 计：一个 GRO 聚合包算一个包，字节数照实。
-- 只要有 XDP 插件 Hook 处于运行状态，核心转发就固定走 TC（[kernel_runtime_chain_linux.go](../../../internal/app/kernel_runtime_chain_linux.go) `entriesForCatalogLocked`）。选择了 XDP 转发引擎的用户启用防火墙后会退回 TC，界面和文档必须提示。
+- 只要有 XDP 插件 Hook 处于运行状态，核心转发就固定走 TC（[kernel_runtime_chain_linux.rs](../../../crates/veer-app/src/kernel_runtime_chain_linux.rs) `entries_for_catalog_locked`）。选择了 XDP 转发引擎的用户启用防火墙后会退回 TC，界面和文档必须提示。
 
 ## 3. 功能范围与分期
 
@@ -349,11 +349,11 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 
 已实现的测试（Linux 测试都要求 root，并在 `scripts/verify-plugin-release.sh` 里出现 skip 即失败）：
 
-- **控制面单元测试**（node，`plugins/firewall/test-*.test.js`，33 个）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚。
-- **BPF 单元测试**（`BPF_PROG_TEST_RUN`）：`TestFirewallProgramVerdicts`（IPv4/IPv6、单层和两层 VLAN、PPPoE 会话、发现帧与 LCP、IPv4/IPv6 首片和非首片、扩展头与过多扩展头、截断包、L3 接口、最长前缀、信任来源、带目标的策略）、`TestFirewallProgramWithoutConfigPasses`、`TestFirewallMapKeysMatchCompiler`（Go 与插件 `src/compile.rs` 的 key 字节一致）、`TestFirewallProgramSynLimit`（窗口内放行、超限丢弃并封禁、封禁对已建立连接生效、其他策略不受影响、ACK 与 SYN-ACK 不计数、信任来源不受限、规则丢弃不计入限速、IPv6 按 /64 聚合、过期封禁失效、`ban_seconds` 为 0 只丢不封、日志事件内容、日志限流与关闭）。以上对 clang 14、18、21 编出的 object 都跑过。 每个程序测试都分 `xdp`、`tc` 两个子测试，分别跑 `xdp_firewall` 和 `tc_firewall`（测试机 69 个通过）；TC 下 30 字节截断帧跳过（`BPF_PROG_RUN` 拒收 34 字节以下、IP 头不完整的 TC 帧），线性区之外的头部也测不了（`BPF_PROG_RUN` 只造线性 skb），拉取路径由性能测试里的 GSO 聚合包间接覆盖（受保护端口的包全部按策略放行计数）。
-- **宿主 TC 兜底**：`TestKernelXDPPluginTCFallbackRunsAheadOfCore`（tcx 和 cls_bpf 两种挂法：兜底排在一个模拟核心的程序之前，丢弃的包核心收不到；同接口排在后面的 Hook 没有兜底时整体改用 generic；排在前面时 XDP 和 TC 同时挂，前面的 Hook 在 generic Dispatcher 里、防火墙在 TC，各只执行一次；去掉后回到纯 TC，没有残留）、`TestKernelXDPPluginTCFallbackHotRestartHandsOffInPlace`（旧进程退出后兜底继续丢包；新进程接管同一个 tcx link 或 cls_bpf 位置并换上自己的程序，pin 被清理），以及字段校验、同 object 规则和特性要求的单元测试。
-- **verifier 矩阵**：clang 14 / 18 / 21 × 6.12（原生）/ 5.10.0-32 / 5.15.0-25（QEMU），数字见 4.9。CI 的 kernel-load-matrix 用 `TestLoadBundledPluginObjectsSmoke` 在各 runner 内核（含 7.x）和来宾内核里加载 `firewall.o`。
-- **集成测试**（真实 daemon）：
+- **控制面单元测试**（Rust，`plugins/firewall/src/tests.rs`，50 个，`cargo test -p veer-plugin-firewall`）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚。
+- **BPF 单元测试**（`BPF_PROG_TEST_RUN`，`crates/veer-app/src/plugin_firewall_prog_linux_tests/`）：`root_firewall_program_verdicts`（IPv4/IPv6、单层和两层 VLAN、PPPoE 会话、发现帧与 LCP、IPv4/IPv6 首片和非首片、扩展头与过多扩展头、截断包、L3 接口、最长前缀、信任来源、带目标的策略）、`root_firewall_program_without_config_passes`、`firewall_map_keys_match_compiler`（宿主测试的 key 编码与插件 `src/compile.rs` 的字节一致）、`root_firewall_program_syn_limit`（窗口内放行、超限丢弃并封禁、封禁对已建立连接生效、其他策略不受影响、ACK 与 SYN-ACK 不计数、信任来源不受限、规则丢弃不计入限速、IPv6 按 /64 聚合、过期封禁失效、`ban_seconds` 为 0 只丢不封、日志事件内容、日志限流与关闭）。以上对 clang 14、18、21 编出的 object 都跑过。 每个程序测试都对 `xdp_firewall` 和 `tc_firewall` 各跑一遍；TC 下 30 字节截断帧跳过（`BPF_PROG_RUN` 拒收 34 字节以下、IP 头不完整的 TC 帧），线性区之外的头部也测不了（`BPF_PROG_RUN` 只造线性 skb），拉取路径由性能测试里的 GSO 聚合包间接覆盖（受保护端口的包全部按策略放行计数）。
+- **宿主 TC 兜底**：`root_kernel_xdp_plugin_tc_fallback_runs_ahead_of_core`（tcx 和 cls_bpf 两种挂法：兜底排在一个模拟核心的程序之前，丢弃的包核心收不到；同接口排在后面的 Hook 没有兜底时整体改用 generic；排在前面时 XDP 和 TC 同时挂，前面的 Hook 在 generic Dispatcher 里、防火墙在 TC，各只执行一次；去掉后回到纯 TC，没有残留）、`root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place`（旧进程退出后兜底继续丢包；新进程接管同一个 tcx link 或 cls_bpf 位置并换上自己的程序，pin 被清理），以及字段校验、同 object 规则和特性要求的单元测试。
+- **verifier 矩阵**：clang 14 / 18 / 21 × 6.12（原生）/ 5.10.0-32 / 5.15.0-25（QEMU），数字见 4.9。CI 的 kernel-load-matrix 用 `root_load_bundled_plugin_objects_smoke` 在各 runner 内核（含 7.x）和来宾内核里加载 `firewall.o`。
+- **集成测试**（真实 daemon；Go 基线 d136a63 的黑盒测试，由 Go 驱动对 Rust daemon 运行，见 `scripts/verify-plugin-release.sh`）：
   - `TestFirewallPluginLinuxIntegration`：veth 原生 XDP 与网桥 TC 兜底两种挂载（网桥上没有 XDP 程序，TC ingress 第一个程序是 `tc_firewall`，状态里模式为 `tc`）；全部丢弃、只放行一个来源；第一次 apply 后丢包日志就能读到（控制面绑定接口后 ring reader 随之启动）；热重启期间被拒来源持续发起连接，漏过 0 个（宿主不交接 map 时 13 个），计数不清零；未确认回滚；SYN 限速：5 个连接放行、第 6 个丢弃并封禁，`bans` 列出来源、`events` 有限速丢包，封禁跨热重启保留，`unban` 后恢复；解绑后 XDP 卸载。
   - `TestFirewallSystemPortForwardAllowlist`：Veer 端口转发（IPv4 透明、IPv4 Full NAT、IPv6 Full NAT）的入口端口按白名单放行，未保护的转发不受影响。
   - `TestFirewallSystemFlowCacheUnaffected`：防火墙未安装 / 安装未绑定 / 绑定三种情况下，TC 连接缓存命中率相同（透明转发约 76–77%，Full NAT 100%）。
@@ -362,7 +362,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
   - `TestFirewallSystemBrokenObjectFailsOpen`：verifier 拒绝或不是 ELF 的 object，首次启动和冷重启两种情况都报错、不挂载、端口可达。
 - **多插件共存**：`TestFirewallCoexistVPNCore`（防火墙在 WAN 上，只放行 WireGuard 对端；vpn_core 的 WireGuard 出口照常工作，LAN 流量经出口出站，其他来源被挡）和 `TestFirewallCoexistPPPoE`（防火墙先绑在 PPPoE 客户端的物理口上再拨号：发现阶段和 LCP 照常，会话起来；PPPoE 会话帧里的 TCP 按策略放行和丢弃，改策略随即生效；LAN 经 PPPoE 出向 NAT 正常；Veer 自己的 LCP 保活一直是 keepalive_ok，会话不变；断开后重拨照常）都已通过。PPPoE 测试需要内核 PPP（测试机的 cloud 内核没有编进，用同版本源码单独编了 ppp_generic、ppp_async、slhc 模块）。PPPoE 服务端的 LCP 回显设置沿用 pppoe_client 黑盒测试：pppoe_client 只在自己收发控制帧时应答服务端的回显，服务端 1 秒一次、3 次不应答就断开的话，不绑防火墙也一样会断（已对照验证）。
 - **性能**（测试机：6.12 KVM 来宾，4 vCPU，EPYC 7763；结果是 3 轮相邻配对比值的中位数）：
-  - 单包开销（`BenchmarkFirewallProgram`，门禁上限每种情况 1000 ns）：空 XDP 程序 29 ns；未加载或端口不受保护 47–49 ns；信任来源 228 ns；放行 IPv4 363 ns、IPv6 315 ns；丢弃 IPv4 390 ns、IPv6 372 ns；带 SYN 限速的策略上已建立连接的包 327 ns、计数的 SYN 380 ns。受保护端口的开销主要是 LPM 查找（每次约 90–100 ns）；丢包路径比 P0 多约 75 ns，用于丢包日志的时间戳和限流判断。
+  - 单包开销（`root_benchmark_firewall_program`，门禁上限每种情况 1000 ns）：空 XDP 程序 29 ns；未加载或端口不受保护 47–49 ns；信任来源 228 ns；放行 IPv4 363 ns、IPv6 315 ns；丢弃 IPv4 390 ns、IPv6 372 ns；带 SYN 限速的策略上已建立连接的包 327 ns、计数的 SYN 380 ns。受保护端口的开销主要是 LPM 查找（每次约 90–100 ns）；丢包路径比 P0 多约 75 ns，用于丢包日志的时间戳和限流判断。
   - 转发吞吐（`TestFirewallPluginThroughput`，经 Veer 透明转发）：64 字节 UDP 原生模式未保护端口 1.013、受保护端口 0.989，满足"原生损失 < 3%"。大流量 TCP 在 veth 上任何原生 XDP 程序（包括只返回 PASS 的空程序）都会让吞吐降到约 8–9%，这是 veth 的特性（原生 XDP 关闭对端 TSO、逐个复制 skb），与防火墙无关；相对空 XDP 程序，防火墙未保护端口 0.957、受保护端口 0.949，单次配对波动 ±8%，这台机器分辨不了 3% 的目标。按单包开销估算，未保护端口比空程序多约 18 ns/包，10 Gbit/s、1500 字节的流量约占 1.5% 个核。
   - 没有原生 XDP 的接口（veth MTU 9000，原生挂载失败），3 轮中位数：
     | 用例 | TC 兜底 | generic |

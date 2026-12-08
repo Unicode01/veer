@@ -1,0 +1,242 @@
+// Copy to internal/app/zz_riir_netlink_recovery_fixture_test.go in a scratch
+// checkout of riir-go-baseline and run (any OS; nothing here touches netlink):
+//   RIIR_NETLINK_RECOVERY_RESULTS=results.jsonl go test -run '^TestRIIRNetlinkRecoveryFixtures$' ./internal/app
+// The output is crates/veer-app/tests/fixtures/netlink_recovery/results.jsonl.
+// The cases come from the LCG below, which the Rust side
+// (crates/veer-app/tests/netlink_recovery_fixtures.rs) runs the same way.
+
+package app
+
+import (
+	"encoding/json"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+type riirNetlinkLCG struct{ state uint64 }
+
+func (g *riirNetlinkLCG) next() uint64 {
+	g.state = g.state*6364136223846793005 + 1442695040888963407
+	return g.state >> 11
+}
+
+func (g *riirNetlinkLCG) pick(n int) int { return int(g.next() % uint64(n)) }
+
+func (g *riirNetlinkLCG) one(values []string) string { return values[g.pick(len(values))] }
+
+// some picks each value with probability 1/3, in list order.
+func (g *riirNetlinkLCG) some(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if g.pick(3) == 0 {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+var (
+	riirNLSources    = []string{"link", "neighbor", "fdb", "addr", "netlink", " "}
+	riirNLInterfaces = []string{"eno1", "ENO2", " vmbr1 ", "tap100i0", ""}
+	riirNLFamilies   = []string{"ipv4", "IPv6", "bogus", ""}
+	riirNLIPs        = []string{"198.51.100.31", "::ffff:198.51.100.31", "2001:DB8::1", "bad", ""}
+	riirNLMACs       = []string{"02:00:5e:10:00:31", "02-00-5E-10-00-32", "0200.5e10.0033", "bad", "02:00:5e:10:00", "02:00:5e:10:00:31:00:01", ""}
+	riirNLIndexes    = []int{3, 1 << 24, 0, -1}
+	riirNLReasons    = []string{
+		`xdp: xdp dataplane requires a learned IPv4 neighbor entry for 192.0.2.10 on "eno1"; tc: skipped`,
+		`tc: resolve outbound path on "vmbr1": no forwarding database entry matched the backend MAC`,
+		"outbound source IP is not assigned to the selected outbound interface",
+		"tc: preferred source IPv6 2001:db8::1 is not assigned",
+		"route lookup returned no usable source IPv4",
+		"kernel dataplane pressure: flows 1/2",
+		" Something Else ",
+		"",
+	}
+	riirNLClasses   = []string{"", "neighbor_missing", "fdb_missing", "source_ip_unassigned", "other"}
+	riirNLEngines   = []string{ruleEngineKernel, ruleEngineUserspace, ruleEngineAuto, ""}
+	riirNLReleases  = []string{"6.12.74+deb12-cloud-amd64", "7.0.14-8-pve", "", ".", "../6.1", "6.1 x", "_6.1", "veer_kfuncs", strings.Repeat("6", 64), strings.Repeat("6", 65)}
+	riirNLProtocols = []string{"tcp", " TCP+udp ", "tcp, icmp", "udp|tcp", "tcp+sctp", "", "+", "icmp/udp"}
+	riirNLLiterals  = []string{"192.0.2.10", "2001:db8::20", "", "0.0.0.0", "::", "bad", "::ffff:192.0.2.1"}
+)
+
+func riirNLTrigger(g *riirNetlinkLCG) kernelNetlinkRecoveryTrigger {
+	var trigger kernelNetlinkRecoveryTrigger
+	for _, s := range g.some(riirNLSources) {
+		trigger.addSource(s)
+	}
+	for _, name := range g.some(riirNLInterfaces) {
+		trigger.addInterfaceName(name)
+	}
+	for _, name := range g.some(riirNLInterfaces) {
+		trigger.addLinkNeighborInterface(name)
+	}
+	for _, name := range g.some(riirNLInterfaces) {
+		trigger.addLinkFDBInterface(name)
+	}
+	for _, f := range g.some(riirNLFamilies) {
+		trigger.addAddrFamily(f)
+	}
+	for _, ip := range g.some(riirNLIPs) {
+		trigger.addBackendIP(ip)
+	}
+	for _, mac := range g.some(riirNLMACs) {
+		trigger.addBackendMAC(mac)
+	}
+	for _, i := range riirNLIndexes {
+		switch g.pick(8) {
+		case 0:
+			trigger.addLinkIndex(i)
+		case 1:
+			trigger.addLinkNeighborIndex(i)
+		case 2:
+			trigger.addLinkFDBIndex(i)
+		}
+	}
+	return trigger
+}
+
+func riirNLPlan(g *riirNetlinkLCG) ruleDataplanePlan {
+	return ruleDataplanePlan{
+		PreferredEngine: g.one(riirNLEngines),
+		EffectiveEngine: g.one(riirNLEngines),
+		KernelEligible:  g.pick(4) != 0,
+		FallbackReason:  g.one(riirNLReasons),
+		TransientFallback: kernelTransientFallbackMetadata{
+			ReasonClass:  g.one(riirNLClasses),
+			OutInterface: g.one(riirNLInterfaces),
+			BackendIP:    g.one(riirNLIPs),
+			BackendMAC:   g.one(riirNLMACs),
+		},
+		AddrRefresh: kernelAddressRefreshMetadata{OutInterface: g.one(riirNLInterfaces), Family: g.one(riirNLFamilies)},
+	}
+}
+
+type riirNetlinkResult struct {
+	Case                int    `json:"case"`
+	Summary             string `json:"summary"`
+	Label               string `json:"label"`
+	MatchesPlan         bool   `json:"matches_plan"`
+	MatchesEgress       bool   `json:"matches_egress"`
+	MatchesAddrRefresh  bool   `json:"matches_addr_refresh"`
+	CooldownSource      string `json:"cooldown_source"`
+	NetlinkFallback     bool   `json:"netlink_fallback"`
+	AddrFallback        bool   `json:"addr_fallback"`
+	CooldownPlan        bool   `json:"cooldown_plan"`
+	ReasonClass         string `json:"reason_class"`
+	MergedSummary       string `json:"merged_summary"`
+	MergedSources       string `json:"merged_sources"`
+	OutInterface        bool   `json:"out_interface"`
+	NeighborInterface   bool   `json:"neighbor_interface"`
+	FDBInterface        bool   `json:"fdb_interface"`
+	BackendIP           bool   `json:"backend_ip"`
+	BackendMAC          bool   `json:"backend_mac"`
+	AddrFamily          bool   `json:"addr_family"`
+	NormalizedIP        string `json:"normalized_ip"`
+	NormalizedMAC       string `json:"normalized_mac"`
+	CooldownCounts      string `json:"cooldown_counts"`
+	CooldownDurationMS  int64  `json:"cooldown_duration_ms"`
+	ValidRelease        bool   `json:"valid_release"`
+	ProtocolMask        int    `json:"protocol_mask"`
+	FamilyFallback      string `json:"family_fallback"`
+	TransientClass      string `json:"transient_class"`
+	TransientInterface  string `json:"transient_interface"`
+	TransientBackendIP  string `json:"transient_backend_ip"`
+	ShouldLog           bool   `json:"should_log"`
+	BackoffSuffix       string `json:"backoff_suffix"`
+	ScopeSummary        string `json:"scope_summary"`
+	NextRetry           bool   `json:"next_retry"`
+}
+
+func TestRIIRNetlinkRecoveryFixtures(t *testing.T) {
+	path := os.Getenv("RIIR_NETLINK_RECOVERY_RESULTS")
+	if path == "" {
+		t.Skip("set RIIR_NETLINK_RECOVERY_RESULTS")
+	}
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	g := &riirNetlinkLCG{state: 0x3b6}
+	for i := 0; i < 600; i++ {
+		trigger := riirNLTrigger(g)
+		other := riirNLTrigger(g)
+		plan := riirNLPlan(g)
+		name := g.one(riirNLInterfaces)
+		ip := g.one(riirNLIPs)
+		mac := g.one(riirNLMACs)
+		family := g.one(riirNLFamilies)
+		merged := trigger.clone()
+		merged.merge(other)
+		counts := map[string]int{}
+		for _, key := range g.some([]string{"addr", "neighbor", "fdb", "link", "netlink", "mixed", "unknown", "zeta", "alpha"}) {
+			counts[key] = g.pick(3)
+		}
+		failures := g.pick(7) - 1
+		rule := Rule{OutInterface: g.one(riirNLInterfaces), OutIP: g.one(riirNLIPs)}
+		transient := kernelTransientFallbackMetadataForRule(rule, g.one(riirNLReasons))
+		retry := kernelIncrementalRetryResult{
+			handled:              g.pick(2) == 0,
+			recoveredRuleOwners:  g.pick(2),
+			cooldownRangeOwners:  g.pick(4) / 3,
+			backoffEgressNATs:    g.pick(4) / 3,
+			deferredEgressNATs:   g.pick(4) / 3,
+			recoveredEgressNATs:  g.pick(2),
+		}
+		var owners []kernelCandidateOwner
+		for _, kind := range []string{workerKindRule, workerKindRange, workerKindEgressNAT, "other"} {
+			for n := g.pick(6); n > 0; n-- {
+				owners = append(owners, kernelCandidateOwner{kind: kind, id: int64(g.pick(9)) - 1})
+			}
+		}
+		last := time.Unix(1000, 0)
+		now := last.Add(time.Duration(g.pick(8)) * time.Second)
+		retryNow, _ := nextKernelNetlinkRetryState(last, now, g.one([]string{"", "rules=1", " "}))
+		res := riirNetlinkResult{
+			Case:               i,
+			Summary:            summarizeKernelNetlinkRecoveryTrigger(trigger),
+			Label:              triggerSourceLabel(trigger),
+			MatchesPlan:        trigger.matchesPlan(plan),
+			MatchesEgress:      triggerMatchesEgressNATFallbackPlan(trigger, plan),
+			MatchesAddrRefresh: triggerMatchesAddrRefreshPlan(trigger, plan),
+			CooldownSource:     kernelNetlinkOwnerRetryCooldownSourceForPlan(trigger, plan),
+			NetlinkFallback:    isNetlinkTriggeredKernelFallbackPlan(plan),
+			AddrFallback:       isAddrTriggeredKernelFallbackPlan(plan),
+			CooldownPlan:       isKernelIncrementalRetryCooldownPlan(plan),
+			ReasonClass:        normalizeTransientKernelFallbackReason(plan.FallbackReason),
+			MergedSummary:      summarizeKernelNetlinkRecoveryTrigger(merged),
+			MergedSources:      mergeKernelNetlinkRecoverySources(triggerSourceLabel(trigger), g.one(riirNLSources)),
+			OutInterface:       trigger.matchesOutInterface(name),
+			NeighborInterface:  trigger.matchesLinkNeighborInterface(name),
+			FDBInterface:       trigger.matchesLinkFDBInterface(name),
+			BackendIP:          trigger.matchesBackendIP(ip),
+			BackendMAC:         trigger.matchesBackendMAC(mac),
+			AddrFamily:         trigger.matchesAddrFamily(family),
+			NormalizedIP:       normalizeKernelTransientFallbackBackendIP(ip),
+			NormalizedMAC:      normalizeKernelTransientFallbackBackendMAC(mac),
+			CooldownCounts:     summarizeKernelNetlinkOwnerRetryCooldownSourceCounts(counts),
+			CooldownDurationMS: kernelNetlinkOwnerRetryCooldownDuration(failures).Milliseconds(),
+			ValidRelease:       validKernelRelease(g.one(riirNLReleases)),
+			ProtocolMask:       ruleProtocolMask(g.one(riirNLProtocols)),
+			FamilyFallback:     kernelRuleFamilyFallbackReasonFromIPs(g.one(riirNLLiterals), g.one(riirNLLiterals), g.pick(2) == 0),
+			TransientClass:     transient.ReasonClass,
+			TransientInterface: transient.OutInterface,
+			TransientBackendIP: transient.BackendIP,
+			ShouldLog:          shouldLogKernelNetlinkRecoveryResult(retry),
+			BackoffSuffix:      kernelIncrementalRetryBackoffDetailSuffix(g.pick(2), 0, g.pick(2), g.one([]string{"", " link=1 "}), g.pick(3), time.Duration(g.pick(3))*1500*time.Millisecond),
+			ScopeSummary:       summarizeKernelIncrementalRetryOwnerScope(owners),
+			NextRetry:          retryNow,
+		}
+		data, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.Write(append(data, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = sort.Strings
+}

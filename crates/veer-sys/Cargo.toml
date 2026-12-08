@@ -1,0 +1,33 @@
+[package]
+name = "veer-sys"
+version = "0.0.1"
+description = "Port of internal/{netinfo,nlretry,netutil,ipcmd,ipcsec,socketio,procrun,tproxysetup,kernelcap,hotrestart}"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+veer-gocompat = { path = "../veer-gocompat" }
+# The generated JSON types of netinfo and kernelcap.
+veer-model = { path = "../veer-model" }
+# Socket options, binds and sends on the sockets Go's net package made
+# (socketio): one cross-platform API over fds and Windows sockets. tokio
+# builds on the same crate.
+socket2 = { version = "0.6", features = ["all"] }
+
+[features]
+# Diagnostic builds only (alloc.rs): the allocator counts live bytes per
+# size and writes them to $VEER_HEAP_STATS_DIR.
+heap-stats = []
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The netlink subscriptions hand their updates to async receivers.
+tokio = { workspace = true }
+
+[dev-dependencies]
+# Reads the Go differential-test results (tests/netutil_fixtures.rs).
+serde_json = { workspace = true }

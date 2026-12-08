@@ -1,0 +1,72 @@
+{"op":"normalize"}
+{"op":"normalize","input":" "}
+{"op":"normalize","input":"."}
+{"op":"normalize","input":"./"}
+{"op":"normalize","input":"a","clean":"a"}
+{"op":"normalize","input":"a/","clean":"a"}
+{"op":"normalize","input":"/a","error":"absolute paths are not allowed"}
+{"op":"normalize","input":"\\a","error":"absolute paths are not allowed"}
+{"op":"normalize","input":"a\\b","clean":"a/b"}
+{"op":"normalize","input":"a//b","clean":"a/b"}
+{"op":"normalize","input":"a/./b","clean":"a/b"}
+{"op":"normalize","input":"a/../b","clean":"b"}
+{"op":"normalize","input":"a/.."}
+{"op":"normalize","input":"..","error":"path traversal is not allowed"}
+{"op":"normalize","input":"../a","error":"path traversal is not allowed"}
+{"op":"normalize","input":"a/../../b","error":"path traversal is not allowed"}
+{"op":"normalize","input":"...","clean":"..."}
+{"op":"normalize","input":"....","clean":"...."}
+{"op":"normalize","input":"..a","clean":"..a"}
+{"op":"normalize","input":"a/..b","clean":"a/..b"}
+{"op":"normalize","input":" a ","clean":"a"}
+{"op":"normalize","input":"\ta\n","clean":"a"}
+{"op":"normalize","input":"./../a","error":"path traversal is not allowed"}
+{"op":"normalize","input":"a/b/c/../../.."}
+{"op":"normalize","input":"a/b/c/../../../..","error":"path traversal is not allowed"}
+{"op":"normalize","input":"C:/x","clean":"C:/x"}
+{"op":"normalize","input":"C:x","clean":"C:x"}
+{"op":"normalize","input":"c:\\x","clean":"c:/x"}
+{"op":"normalize","input":"//server/share","error":"absolute paths are not allowed"}
+{"op":"normalize","input":"~/x","clean":"~/x"}
+{"op":"normalize","input":"a\\..\\..\\b","error":"path traversal is not allowed"}
+{"op":"normalize","input":"été/x","clean":"été/x"}
+{"op":"normalize","input":"a/./../."}
+{"op":"normalize","input":"./a/./","clean":"a"}
+{"op":"normalize","input":"a b/c","clean":"a b/c"}
+{"op":"normalize","input":"a/b/","clean":"a/b"}
+{"op":"normalize","input":"lib/../lib/a.so","clean":"lib/a.so"}
+{"op":"normalize","input":"x/./y/../z/","clean":"x/z"}
+{"op":"normalize","input":"　a","clean":"a"}
+{"op":"normalize","input":"a/ ","clean":"a"}
+{"op":"normalize","input":".\\.\\x","clean":"x"}
+{"op":"normalize","input":"a/b/../../c/d/..","clean":"c"}
+{"op":"normalize","input":"../","error":"path traversal is not allowed"}
+{"op":"normalize","input":"./..","error":"path traversal is not allowed"}
+{"op":"normalize","input":"control.js","clean":"control.js"}
+{"op":"normalize","input":"ui/index.html","clean":"ui/index.html"}
+{"op":"normalize","input":"a\u2028b","clean":"a\u2028b"}
+{"op":"within","root":"/srv/p","target":"/srv/p","within":true}
+{"op":"within","root":"/srv/p","target":"/srv/p/a","within":true}
+{"op":"within","root":"/srv/p","target":"/srv/p/../p/a","within":true}
+{"op":"within","root":"/srv/p","target":"/srv/pa","within":false}
+{"op":"within","root":"/srv/p","target":"/srv","within":false}
+{"op":"within","root":"/srv/p/","target":"/srv/p/x","within":true}
+{"op":"within","root":"/","target":"/x","within":true}
+{"op":"within","root":"/","target":"/","within":true}
+{"op":"within","root":"/srv/p","target":"/srv/p/..x","within":true}
+{"op":"within","root":"/srv/p","target":"/srv/p/x/../../q","within":false}
+{"op":"within","root":"/srv//p","target":"/srv/p/x","within":true}
+{"op":"within","root":"/srv/./p","target":"/srv/p","within":true}
+{"op":"within","root":"/a/b","target":"/a/b/c/..","within":true}
+{"op":"within","root":"/a/b","target":"/a/b/c/../..","within":false}
+{"op":"within","root":"/a/b/..","target":"/a/x","within":true}
+{"op":"within","root":"/a","target":"/A","within":false}
+{"op":"within","root":"a","target":"a/b","within":true}
+{"op":"within","root":"a","target":"b","within":false}
+{"op":"within","root":"a/b","target":"a","within":false}
+{"op":"within","within":true}
+{"op":"within","target":"x","within":true}
+{"op":"within","root":".","target":"./x","within":true}
+{"op":"within","root":"a","target":"a/../a/b","within":true}
+{"op":"within","root":"/srv/p","target":"relative","within":false}
+{"op":"within","root":"/srv/p/x/..","target":"/srv/p","within":true}

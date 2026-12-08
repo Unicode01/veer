@@ -1,0 +1,3787 @@
+[
+  {
+    "name": "host/net.link.get/0",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/1",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"host0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/2",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"host\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/3",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",{\"namespace\":\" HOST \"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/4",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",{\"netns\":\"lab1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/5",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"lab1\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/6",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"Bad NS\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/7",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"other\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/8",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"host\",1]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/9",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"wan0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/10",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"xyz0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/11",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/12",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[null]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/13",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"  eth0  \"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/14",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth/0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/15",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth\\t0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/16",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[5]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/17",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/18",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"sixteen-bytes-xx\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/19",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"fifteen-bytes-x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/20",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[{\"a\":1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/21",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[[\"eth0\"]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/22",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",[\"lab1\"]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/23",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",{\"namespace\":\"\",\"netns\":\"lab2\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/24",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",5]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.get/0/noperm",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\"]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.get/1/noperm",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.get/2/noperm",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth/0\"]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.get/3/noperm",
+    "kind": "host",
+    "method": "net.link.get",
+    "args": "[\"eth0\",\"bad ns\"]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.list/0",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/1",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[\"host\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/2",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[{\"namespace\":\"host\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/3",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[null]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/4",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[\"lab1\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/5",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[\"Bad\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.list/0/noperm",
+    "kind": "host",
+    "method": "net.link.list",
+    "args": "[]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.getOffloads/0",
+    "kind": "host",
+    "method": "net.link.getOffloads",
+    "args": "[\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.getOffloads/1",
+    "kind": "host",
+    "method": "net.link.getOffloads",
+    "args": "[\"host0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.getOffloads/2",
+    "kind": "host",
+    "method": "net.link.getOffloads",
+    "args": "[\"wan0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.getOffloads/3",
+    "kind": "host",
+    "method": "net.link.getOffloads",
+    "args": "[\"xyz0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.getOffloads/4",
+    "kind": "host",
+    "method": "net.link.getOffloads",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/0",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/1",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br0\",\"mtu\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/2",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br 0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/3",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[null]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/4",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/5",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"xyz0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/6",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"bridge\":\"br9\",\"mtu\":65536}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/7",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"interface\":\"br9\",\"namespace\":\"Bad\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/8",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br9\",\"netns\":\"other\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/9",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/10",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"veerbr0\",\"mtu\":1500}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/0/seed:other_plugin",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br7\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ],
+    "seed": [
+      {
+        "plugin_id": "other_plugin",
+        "resource_type": "net.link",
+        "resource_key": "br7",
+        "metadata_json": "{\"name\":\"x\"}"
+      }
+    ]
+  },
+  {
+    "name": "host/net.link.ensureBridge/0/noperm",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br0\",\"mtu\":100}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.ensureBridge/1/noperm",
+    "kind": "host",
+    "method": "net.link.ensureBridge",
+    "args": "[{\"name\":\"br0\",\"namespace\":\"Bad\"}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.ensureVeth/0",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/1",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\",\"peer\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/2",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\",\"peer\":\"veer1\",\"mtu\":575}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/3",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"eth0\",\"peer\":\"veer1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/4",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"name\":\"veer0\",\"peer_name\":\"eth1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/5",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host_name\":\"veer0\",\"peer\":\"veer/1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/6",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\",\"peer\":\"veer1\",\"mtu\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/7",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\",\"peer\":\"veer1\",\"mtu\":65536}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVeth/0/seed:other_plugin",
+    "kind": "host",
+    "method": "net.link.ensureVeth",
+    "args": "[{\"host\":\"veer0\",\"peer\":\"veer1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ],
+    "seed": [
+      {
+        "plugin_id": "other_plugin",
+        "resource_type": "net.link",
+        "resource_key": "veer1",
+        "metadata_json": "{\"name\":\"x\"}"
+      }
+    ]
+  },
+  {
+    "name": "host/net.link.ensureDummy/0",
+    "kind": "host",
+    "method": "net.link.ensureDummy",
+    "args": "[{}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureDummy/1",
+    "kind": "host",
+    "method": "net.link.ensureDummy",
+    "args": "[{\"name\":\"veer0\",\"mtu\":575}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureDummy/2",
+    "kind": "host",
+    "method": "net.link.ensureDummy",
+    "args": "[{\"interface\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureDummy/3",
+    "kind": "host",
+    "method": "net.link.ensureDummy",
+    "args": "[{\"link\":\"veer 0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureHelperWAN/0",
+    "kind": "host",
+    "method": "net.link.ensureHelperWAN",
+    "args": "[{}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureHelperWAN/1",
+    "kind": "host",
+    "method": "net.link.ensureHelperWAN",
+    "args": "[{\"name\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureHelperWAN/2",
+    "kind": "host",
+    "method": "net.link.ensureHelperWAN",
+    "args": "[{\"name\":\"veerw0\",\"mtu\":70000}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/0",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/1",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/2",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"mode\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/3",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"mode\":\"PASSTHRU\",\"mac\":\"01:00:00:00:00:01\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/4",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"mac\":\"00:00:00:00:00:00\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/5",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"mac\":\"zz\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/6",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/7",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"xyz0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/8",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"eth1\",\"parent\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureMacvlan/9",
+    "kind": "host",
+    "method": "net.link.ensureMacvlan",
+    "args": "[{\"name\":\"veer0\",\"parent_interface\":\"eth0\",\"mtu\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/0",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/1",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"vlan_id\":4095}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/2",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"vid\":5,\"protocol\":\"QinQ\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/3",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"eth0\",\"id\":5,\"protocol\":\"802.1AD\",\"mtu\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/4",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"parent\":\"veer0\",\"vlan_id\":5}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVLAN/5",
+    "kind": "host",
+    "method": "net.link.ensureVLAN",
+    "args": "[{\"name\":\"veer0\",\"physical_interface\":\"wan0\",\"vlan_id\":5}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/0",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"name\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/1",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"name\":\"veer0\",\"table\":-1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/2",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"name\":\"veer0\",\"table\":4294967296}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/3",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"name\":\"veer0\",\"table_id\":\"7\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/4",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"name\":\"eth1\",\"table\":7}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.ensureVRF/5",
+    "kind": "host",
+    "method": "net.link.ensureVRF",
+    "args": "[{\"table\":7}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.delete/0",
+    "kind": "host",
+    "method": "net.link.delete",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.delete/1",
+    "kind": "host",
+    "method": "net.link.delete",
+    "args": "[\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.delete/2",
+    "kind": "host",
+    "method": "net.link.delete",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.delete/3",
+    "kind": "host",
+    "method": "net.link.delete",
+    "args": "[\"veer0\",\"lab1\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.delete/0/seed:other_plugin",
+    "kind": "host",
+    "method": "net.link.delete",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ],
+    "seed": [
+      {
+        "plugin_id": "other_plugin",
+        "resource_type": "net.link",
+        "resource_key": "veer0",
+        "metadata_json": "{\"name\":\"x\"}"
+      }
+    ]
+  },
+  {
+    "name": "host/net.link.release/0",
+    "kind": "host",
+    "method": "net.link.release",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.release/1",
+    "kind": "host",
+    "method": "net.link.release",
+    "args": "[\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.release/2",
+    "kind": "host",
+    "method": "net.link.release",
+    "args": "[\"veer0\",{\"netns\":\"Bad\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.release/0/seed:other_plugin",
+    "kind": "host",
+    "method": "net.link.release",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ],
+    "seed": [
+      {
+        "plugin_id": "other_plugin",
+        "resource_type": "net.link",
+        "resource_key": "veer0",
+        "metadata_json": "{\"name\":\"x\"}"
+      }
+    ]
+  },
+  {
+    "name": "host/net.link.release/0/seed:probe",
+    "kind": "host",
+    "method": "net.link.release",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ],
+    "seed": [
+      {
+        "plugin_id": "probe",
+        "resource_type": "net.link",
+        "resource_key": "veer0",
+        "metadata_json": "{\"name\":\"veer0\",\"kind\":\"dummy\"}"
+      }
+    ]
+  },
+  {
+    "name": "host/net.link.owned/0",
+    "kind": "host",
+    "method": "net.link.owned",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.owned/0/noperm",
+    "kind": "host",
+    "method": "net.link.owned",
+    "args": "[]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.link.setMaster/0",
+    "kind": "host",
+    "method": "net.link.setMaster",
+    "args": "[{\"link\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMaster/1",
+    "kind": "host",
+    "method": "net.link.setMaster",
+    "args": "[{\"link\":\"veer0\",\"master\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMaster/2",
+    "kind": "host",
+    "method": "net.link.setMaster",
+    "args": "[{\"interface\":\"veer0\",\"master\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMaster/3",
+    "kind": "host",
+    "method": "net.link.setMaster",
+    "args": "[{\"dev\":\"eth0\",\"bridge\":\"br0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMaster/4",
+    "kind": "host",
+    "method": "net.link.setMaster",
+    "args": "[{\"name\":\"veer0\",\"master\":\"br 0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.clearMaster/0",
+    "kind": "host",
+    "method": "net.link.clearMaster",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.clearMaster/1",
+    "kind": "host",
+    "method": "net.link.clearMaster",
+    "args": "[\"host0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.clearMaster/2",
+    "kind": "host",
+    "method": "net.link.clearMaster",
+    "args": "[\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.clearMaster/3",
+    "kind": "host",
+    "method": "net.link.clearMaster",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.clearMaster/4",
+    "kind": "host",
+    "method": "net.link.clearMaster",
+    "args": "[\"veer0\",\"lab1\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/0",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"veer0\", true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/1",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/2",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"veer0\", null]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/3",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"host0\", true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/4",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"eth0\", true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/5",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[\"veer0\", true, \"Bad\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setUp/6",
+    "kind": "host",
+    "method": "net.link.setUp",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/0",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", 1492]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/1",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"host0\", 1500]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/2",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/3",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", null]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/4",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", 575]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/5",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", \"1492\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/6",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", 1492.9]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/7",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"veer0\", 65536]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setMTU/8",
+    "kind": "host",
+    "method": "net.link.setMTU",
+    "args": "[\"eth0\", 1500]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setARP/0",
+    "kind": "host",
+    "method": "net.link.setARP",
+    "args": "[\"veer0\", true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setARP/1",
+    "kind": "host",
+    "method": "net.link.setARP",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setARP/2",
+    "kind": "host",
+    "method": "net.link.setARP",
+    "args": "[\"veer0\", \"false\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setARP/3",
+    "kind": "host",
+    "method": "net.link.setARP",
+    "args": "[\"host0\", 1]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setARP/4",
+    "kind": "host",
+    "method": "net.link.setARP",
+    "args": "[\"eth0\", true]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setPromiscuous/0",
+    "kind": "host",
+    "method": "net.link.setPromiscuous",
+    "args": "[\"veer0\", false]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setPromiscuous/1",
+    "kind": "host",
+    "method": "net.link.setPromiscuous",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setPromiscuous/2",
+    "kind": "host",
+    "method": "net.link.setPromiscuous",
+    "args": "[\"veerbr0\", 1]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setPromiscuous/3",
+    "kind": "host",
+    "method": "net.link.setPromiscuous",
+    "args": "[\"eth0\", false]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/0",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\", {\"gro\": false}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/1",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\", {\"tso\": true}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/2",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\", {\"TX\": false, \"bogus\": true}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/3",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\", {}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/4",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/5",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"veer0\", \"gro\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/6",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"host0\", {\"gro\": true, \"sg\": true}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/7",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"host0\", {\" GRO \": 1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/8",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"eth0\", {\"gro\": false}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setOffloads/9",
+    "kind": "host",
+    "method": "net.link.setOffloads",
+    "args": "[\"host0\", {\"lro\": false}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/0",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"veer0\", {\"max_size\": 65536, \"max_segs\": 64}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/1",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"veer0\", {\"max_size\": 1000}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/2",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"veer0\", {\"max_size\": 1000, \"max_segs\": 1, \"x\": 1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/3",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/4",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"veer0\", {}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/5",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"host0\", {\"max_size\": 65536, \"max_segs\": 65535}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/6",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"host0\", {\"max_size\": 575, \"max_segs\": 1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.link.setGSO/7",
+    "kind": "host",
+    "method": "net.link.setGSO",
+    "args": "[\"eth0\", {\"max_size\": 1000, \"max_segs\": 1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/0",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"interface\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/1",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"interface\":\"veer0\",\"cidr\":\"bogus\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/2",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"dev\":\"host0\",\"address\":\"192.0.2.1/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/3",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"link\":\"host0\",\"addr\":\"192.0.2.9/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/4",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"interface\":\"wan0\",\"cidr\":\"192.0.2.1/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/5",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[{\"interface\":\"veer0\",\"cidr\":\"192.0.2.1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.replace/6",
+    "kind": "host",
+    "method": "net.addr.replace",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.delete/0",
+    "kind": "host",
+    "method": "net.addr.delete",
+    "args": "[{\"interface\":\"veer0\",\"cidr\":\"192.0.2.1/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.delete/1",
+    "kind": "host",
+    "method": "net.addr.delete",
+    "args": "[{\"interface\":\"veer0\",\"cidr\":\"2001:DB8::1/64\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.addr.delete/2",
+    "kind": "host",
+    "method": "net.addr.delete",
+    "args": "[{\"interface\":\"veer0\",\"cidr\":\"bad\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/0",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"0.0.0.0/0\",\"gateway\":\"192.0.2.1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/1",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/2",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"gateway\":\"2001:db8::1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/3",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"nexthops\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/4",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"nexthops\":[]}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/5",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"next_hops\":[null]}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/6",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"nexthops\":[5]}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/7",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"nexthops\":[{\"dev\":\"veer0\"},{\"dev\":\"eth0\",\"weight\":0}]}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/8",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"\",\"dev\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/9",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"bogus\",\"dev\":\"veer0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/10",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"table\":-1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/11",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"metric\":2147483648}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/12",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"scope\":256}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/13",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"destination\":\"192.0.2.0/24\",\"interface\":\"veer0\",\"namespace\":\"Bad\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/14",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"cidr\":\"192.0.2.0/24\",\"link\":\"veer0\",\"src\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/15",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"gw\":\"192.0.2.1\",\"nexthops\":[{\"dev\":\"veer1\"}]}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.replace/0/noperm",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"0.0.0.0/0\",\"gateway\":\"192.0.2.1\"}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.route.replace/1/noperm",
+    "kind": "host",
+    "method": "net.route.replace",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\"}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.route.delete/0",
+    "kind": "host",
+    "method": "net.route.delete",
+    "args": "[{\"dst\":\"192.0.2.0/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.delete/1",
+    "kind": "host",
+    "method": "net.route.delete",
+    "args": "[{\"dst\":\"192.0.2.0/24\",\"dev\":\"xyz0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/0",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/1",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/2",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/3",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[{}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/4",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[null]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/5",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[{\"op\":\"set\",\"request\":{}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/6",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[{\"op\":\"replace\"}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/7",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[{\"op\":\"Replace\",\"dst\":\"192.0.2.0/24\",\"dev\":\"wan0\"}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/8",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[{\"operation\":\"delete\",\"request\":{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\"}},{\"op\":\"replace\",\"request\":{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.route.transaction/9",
+    "kind": "host",
+    "method": "net.route.transaction",
+    "args": "[[{\"op\":\"replace\",\"request\":{\"dst\":\"192.0.2.0/24\",\"dev\":\"veer0\",\"namespace\":\"lab1\"}},{\"op\":\"replace\",\"request\":{\"dst\":\"198.51.100.0/24\",\"dev\":\"veer0\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/0",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":0,\"table\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/1",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":32766,\"table\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/2",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":0}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/3",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"mask\":255}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/4",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"mark\":-1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/5",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"fwmark\":4294967296}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/6",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv6\",\"priority\":10,\"table\":100,\"src\":\"192.0.2.0/24\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/7",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"bogus\",\"priority\":10,\"table\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/8",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"priority\":10,\"table\":100}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/9",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"pref\":10,\"table_id\":100,\"from\":\"192.0.2.0/24\",\"iif\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/10",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"priority\":10,\"table\":100,\"to\":\"bogus\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/11",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"inet6\",\"priority\":10,\"table\":100,\"iif\":\"eth 0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/12",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"4\",\"priority\":10,\"table\":100,\"oif\":\"sixteen-bytes-xx\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/13",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"in_interface\":\"veer0\",\"out_interface\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.replace/0/noperm",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":0,\"table\":100}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.rule.replace/1/noperm",
+    "kind": "host",
+    "method": "net.rule.replace",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.rule.delete/0",
+    "kind": "host",
+    "method": "net.rule.delete",
+    "args": "[{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"invert\":\"x\",\"oif\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.transaction/0",
+    "kind": "host",
+    "method": "net.rule.transaction",
+    "args": "[[{\"op\":\"replace\",\"request\":{\"family\":\"ipv4\",\"priority\":10,\"table\":100}},{\"op\":\"delete\",\"request\":{\"family\":\"4\",\"priority\":10,\"table\":100}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.rule.transaction/1",
+    "kind": "host",
+    "method": "net.rule.transaction",
+    "args": "[[{\"op\":\"replace\",\"request\":{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"iif\":\"wan0\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/0",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/1",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"x\",\"mac\":\"02:00:00:00:00:01\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/2",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"01:00:00:00:00:01\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/3",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\",\"state\":\"stale\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/4",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\",\"vlan\":4095}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/5",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"wan0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/6",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"dev\":\"eth 0\",\"address\":\"192.0.2.1\",\"lladdr\":\"02:00:00:00:00:01\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.replace/7",
+    "kind": "host",
+    "method": "net.neigh.replace",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\",\"namespace\":\"Bad\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.delete/0",
+    "kind": "host",
+    "method": "net.neigh.delete",
+    "args": "[{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"state\":\"stale\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.delete/1",
+    "kind": "host",
+    "method": "net.neigh.delete",
+    "args": "[{\"interface\":\"wan0\",\"ip\":\"192.0.2.1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.delete/2",
+    "kind": "host",
+    "method": "net.neigh.delete",
+    "args": "[{\"interface\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.transaction/0",
+    "kind": "host",
+    "method": "net.neigh.transaction",
+    "args": "[[{\"op\":\"replace\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.transaction/1",
+    "kind": "host",
+    "method": "net.neigh.transaction",
+    "args": "[[{\"op\":\"delete\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"}},{\"op\":\"delete\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"vlan\":0}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.transaction/2",
+    "kind": "host",
+    "method": "net.neigh.transaction",
+    "args": "[[{\"op\":\"delete\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.transaction/3",
+    "kind": "host",
+    "method": "net.neigh.transaction",
+    "args": "[[{\"op\":\"delete\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"}},{\"op\":\"delete\",\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.2\",\"namespace\":\"lab1\"}}]]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/0",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/1",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\",\"family\":\"IPv4\",\"limit\":2}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/2",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\",\"family\":\"6\",\"limit\":1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/3",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\",\"family\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/4",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\",\"limit\":0}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/5",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\",\"limit\":4097}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/6",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/7",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"dev\":\"eth0\",\"limit\":\"3\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/8",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"link\":\"eth0\",\"namespace\":\"lab1\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/9",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/10",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.neigh.list/0/noperm",
+    "kind": "host",
+    "method": "net.neigh.list",
+    "args": "[{\"interface\":\"eth0\"}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.bridge.fdb.list/0",
+    "kind": "host",
+    "method": "net.bridge.fdb.list",
+    "args": "[{\"interface\":\"eth0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.bridge.fdb.list/1",
+    "kind": "host",
+    "method": "net.bridge.fdb.list",
+    "args": "[{\"interface\":\"eth0\",\"limit\":1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.bridge.fdb.list/2",
+    "kind": "host",
+    "method": "net.bridge.fdb.list",
+    "args": "[{\"interface\":\"eth0\",\"limit\":5000}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.bridge.fdb.list/3",
+    "kind": "host",
+    "method": "net.bridge.fdb.list",
+    "args": "[{\"interface\":\"eth0\",\"family\":\"x\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.bridge.fdb.list/4",
+    "kind": "host",
+    "method": "net.bridge.fdb.list",
+    "args": "[{\"interface\":\"wan0\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/0",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":64,\"index\":5}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/1",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"cidr\":\"2001:db8:1::/48\",\"prefix_length\":56,\"subnet_index\":255}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/2",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"parent_prefix\":\"2001:db8::/48\",\"length\":48}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/3",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"length\":48,\"index\":1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/4",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\"}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/5",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":129}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/6",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":64,\"index\":-1}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/7",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":64,\"index\":65536}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/8",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":40}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/9",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"192.0.2.0/24\",\"new_length\":28}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/10",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"bogus\",\"new_length\":64}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/11",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"new_length\":64}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/12",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/32\",\"new_length\":128,\"index\":3}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/13",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/32\",\"new_length\":100,\"index\":1e10}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/14",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::1/64\",\"new_length\":64}]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/15",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/16",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[\"2001:db8::/48\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.prefix.subnet/0/noperm",
+    "kind": "host",
+    "method": "net.prefix.subnet",
+    "args": "[{\"prefix\":\"2001:db8::/48\",\"new_length\":64,\"index\":5}]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.lease.list/0",
+    "kind": "host",
+    "method": "net.lease.list",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.list/0/noperm",
+    "kind": "host",
+    "method": "net.lease.list",
+    "args": "[]",
+    "permissions": []
+  },
+  {
+    "name": "host/net.lease.restore/0",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"net.route\",\"x|1|0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/1",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"NET.LINK\",\"veer0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/2",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"net.bogus\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/3",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/4",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"net.route\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/5",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"net.route\",\"\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/6",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[null,\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "host/net.lease.restore/7",
+    "kind": "host",
+    "method": "net.lease.restore",
+    "args": "[\"net.route\",\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/0",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"default\",\"metric\":10,\"nexthops\":[{\"dev\":\" host1 \",\"gateway\":\"192.0.2.2\",\"weight\":2,\"onlink\":true},{\"dev\":\"host0\",\"gateway\":\"192.0.2.1\"}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/1",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/2",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.7\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/3",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"2001:DB8::7\",\"dev\":\"host0\",\"table\":5}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/4",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"DEFAULT\",\"dev\":\"host0\",\"gateway\":\"2001:db8::1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/5",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"::/0\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/6",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"src\":\"2001:db8::1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/7",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"dev\":\"host0\",\"namespace\":\"Lab\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/8",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"dev\":\"host0\",\"namespace\":\"a b\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/9",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/10",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.1/24\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/11",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"::ffff:192.0.2.1/120\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/12",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"nexthops\":[{\"dev\":\"h0\",\"gateway\":\"192.0.2.1\"},{\"dev\":\"h0\",\"gateway\":\"192.0.2.1\",\"weight\":3}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/13",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"dev\":\"host0\",\"gateway\":\"::ffff:192.0.2.1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/14",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"192.0.2.0/24\",\"dev\":\"host0\",\"scope\":-1}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/15",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\"x/33\",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/validateRoute/16",
+    "kind": "pure",
+    "method": "validateRoute",
+    "args": "{\"dst\":\" \",\"dev\":\"host0\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/0",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"\",\"gateway\":\"2001:db8::1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/1",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"Default\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/2",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"10.0.0.1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/3",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"10.0.0.1/8\",\"table\":0,\"metric\":3,\"namespace\":\" Lab \"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/4",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"bogus\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeKey/5",
+    "kind": "pure",
+    "method": "routeKey",
+    "args": "{\"dst\":\"10.0.0.0/8\",\"nexthops\":[{\"dev\":\"b\",\"gateway\":\"10.0.0.2\"},{\"dev\":\"a\",\"gateway\":\"10.0.0.1\",\"weight\":3},{\"dev\":\"a\",\"gateway\":\"10.0.0.1\",\"weight\":2}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/0",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"ipv4\",\"priority\":1000,\"table\":100,\"src\":\"192.0.2.0/24\",\"mark\":17,\"mask\":255,\"has_mask\":true,\"iif\":\" eth0 \"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/1",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"\",\"priority\":1,\"table\":1,\"dst\":\"2001:db8::/32\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/2",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"6\",\"priority\":1,\"table\":1,\"src\":\"all\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/3",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"inet\",\"priority\":1,\"table\":1,\"mark\":1,\"mask\":4294967295,\"has_mask\":true}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/4",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"ipv6\",\"priority\":1,\"table\":1,\"src\":\"192.0.2.0/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/5",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"ipv4\",\"priority\":1,\"table\":1,\"src\":\"bogus\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/6",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"x\",\"priority\":1,\"table\":1}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/7",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"IPV4\",\"priority\":1,\"table\":1,\"namespace\":\"Bad NS\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/8",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"priority\":1,\"table\":1,\"mask\":5}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeRule/9",
+    "kind": "pure",
+    "method": "normalizeRule",
+    "args": "{\"family\":\"ipv4\",\"priority\":1,\"table\":1,\"src\":\"192.0.2.9/24\",\"dst\":\"10.0.0.1/8\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/0",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\" eth0 \",\"ip\":\"192.0.2.1\",\"mac\":\"02-00-00-00-00-01\"},\"require_mac\":true}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/1",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"2001:DB8::1\"},\"require_mac\":false}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/2",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"2001:DB8::1\"},\"require_mac\":true}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/3",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"x\"},\"require_mac\":false}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/4",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"state\":\"NOARP\",\"vlan\":7}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/5",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"state\":\"stale\"}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/6",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"vlan\":-1}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/7",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"ff:ff:ff:ff:ff:ff\"}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/8",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"::ffff:192.0.2.1\",\"namespace\":\"Lab\"}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeNeigh/9",
+    "kind": "pure",
+    "method": "normalizeNeigh",
+    "args": "{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"namespace\":\"bad ns\"}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/0",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\" eth0 \",\"cidr\":\"192.0.2.1/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/1",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\"eth0\",\"cidr\":\"2001:DB8::1/64\",\"namespace\":\"Lab\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/2",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\"eth0\",\"cidr\":\"::ffff:192.0.2.1/120\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/3",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\"eth0\",\"cidr\":\"192.0.2.1\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/4",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\"eth0\",\"cidr\":\" 10.1.2.3/8 \"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/normalizeAddress/5",
+    "kind": "pure",
+    "method": "normalizeAddress",
+    "args": "{\"interface\":\"eth0\",\"cidr\":\"10.0.0.1/33\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeForState/0",
+    "kind": "pure",
+    "method": "routeForState",
+    "args": "{\"dst\":\"198.51.100.0/24\",\"table\":100,\"metric\":10,\"nexthops\":[{\"dev\":\"host1\",\"gateway\":\"192.0.3.1\",\"weight\":1},{\"dev\":\"host0\",\"gateway\":\"192.0.2.1\",\"weight\":2,\"onlink\":true}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeForState/1",
+    "kind": "pure",
+    "method": "routeForState",
+    "args": "{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"gateway\":\"192.0.2.1\",\"table\":254}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeForState/2",
+    "kind": "pure",
+    "method": "routeForState",
+    "args": "{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"table\":254,\"nexthops\":[{\"dev\":\"host1\",\"weight\":1}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeForState/3",
+    "kind": "pure",
+    "method": "routeForState",
+    "args": "{\"dst\":\"0.0.0.0/0\",\"table\":254,\"nexthops\":[{\"dev\":\"host1\",\"weight\":0}]}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeForState/4",
+    "kind": "pure",
+    "method": "routeForState",
+    "args": "{\"dst\":\"0.0.0.0/0\",\"table\":254}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeMatches/0",
+    "kind": "pure",
+    "method": "routeMatches",
+    "args": "{\"route\":{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"gateway\":\"192.0.2.1\",\"table\":100},\"route_state\":{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"gateway\":\"192.0.2.1\",\"table\":100,\"protocol\":3}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeMatches/1",
+    "kind": "pure",
+    "method": "routeMatches",
+    "args": "{\"route\":{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"table\":100},\"route_state\":{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"gateway\":\"192.0.2.1\",\"table\":100}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeMatches/2",
+    "kind": "pure",
+    "method": "routeMatches",
+    "args": "{\"route\":{\"dst\":\"default\",\"dev\":\"host0\"},\"route_state\":{\"dst\":\"0.0.0.0/0\",\"dev\":\"host0\",\"table\":254}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/routeMatches/3",
+    "kind": "pure",
+    "method": "routeMatches",
+    "args": "{\"route\":{\"dst\":\"10.0.0.0/8\",\"nexthops\":[{\"dev\":\"b\"},{\"dev\":\"a\",\"weight\":2}]},\"route_state\":{\"dst\":\"10.0.0.0/8\",\"table\":254,\"nexthops\":[{\"dev\":\"a\",\"weight\":2},{\"dev\":\"b\",\"weight\":1}]}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/ruleMatches/0",
+    "kind": "pure",
+    "method": "ruleMatches",
+    "args": "{\"rule\":{\"family\":\"ipv4\",\"priority\":10,\"table\":100,\"mark\":1,\"mask\":4294967295,\"has_mask\":true},\"rule_state\":{\"request\":{\"family\":\"inet\",\"priority\":10,\"table\":100,\"mark\":1}}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/ruleMatches/1",
+    "kind": "pure",
+    "method": "ruleMatches",
+    "args": "{\"rule\":{\"family\":\"ipv4\",\"priority\":10,\"table\":100},\"rule_state\":{\"request\":{\"family\":\"ipv4\",\"priority\":10,\"table\":101}}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/neighMatches/0",
+    "kind": "pure",
+    "method": "neighMatches",
+    "args": "{\"neigh\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\",\"namespace\":\"lab1\"},\"neigh_state\":{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02-00-00-00-00-01\",\"state\":\"permanent\"}}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/neighMatches/1",
+    "kind": "pure",
+    "method": "neighMatches",
+    "args": "{\"neigh\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\"},\"neigh_state\":{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\"}}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/neighMatches/2",
+    "kind": "pure",
+    "method": "neighMatches",
+    "args": "{\"neigh\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\",\"state\":\"noarp\"},\"neigh_state\":{\"request\":{\"interface\":\"eth0\",\"ip\":\"192.0.2.1\",\"mac\":\"02:00:00:00:00:01\"}}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/0",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"02-11-22-33-44-55\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/1",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\" 00:11:22:33:44:55 \"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/2",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"0211.2233.4455\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/3",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"01:00:5e:00:00:01\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/4",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"00:00:00:00:00:00\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/5",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"02:00:00:00:00:00:00:01\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/6",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"x\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/unicastMAC/7",
+    "kind": "pure",
+    "method": "unicastMAC",
+    "args": "\"02:AA:BB:CC:DD:EE\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/0",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"eth0\",\"name\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/1",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\" \",\"name\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/2",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"  eth0  \",\"dev\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/3",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"a\\u0000b\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/4",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"a/b\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/5",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"a\\\\b\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/6",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"a\\nb\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/7",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"fifteen-bytes-x\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/8",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"sixteen-bytes-xx\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/interfaceName/9",
+    "kind": "pure",
+    "method": "interfaceName",
+    "args": "[\"é123456789abcd\",\"x\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/0",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/1",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"host\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/2",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\" HOST \"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/3",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"Lab-1\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/4",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"lab_1.x\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/5",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"a b\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/6",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"..\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/7",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/8",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/9",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"a*\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/requestNamespace/10",
+    "kind": "pure",
+    "method": "requestNamespace",
+    "args": "\"é\"",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/scopedKey/0",
+    "kind": "pure",
+    "method": "scopedKey",
+    "args": "[\"\",\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/scopedKey/1",
+    "kind": "pure",
+    "method": "scopedKey",
+    "args": "[\"host\",\" eth0 \"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/scopedKey/2",
+    "kind": "pure",
+    "method": "scopedKey",
+    "args": "[\" Lab \",\"eth0\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/scopedKey/3",
+    "kind": "pure",
+    "method": "scopedKey",
+    "args": "[\"lab\",\"eth0/192.0.2.1/24\"]",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkHasAddress/0",
+    "kind": "pure",
+    "method": "linkHasAddress",
+    "args": "{\"addresses\":[\"192.0.2.1/24\",\"bogus\"],\"cidr\":\"192.0.2.1/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkHasAddress/1",
+    "kind": "pure",
+    "method": "linkHasAddress",
+    "args": "{\"addresses\":[\"2001:DB8::1/64\"],\"cidr\":\"2001:db8::1/64\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkHasAddress/2",
+    "kind": "pure",
+    "method": "linkHasAddress",
+    "args": "{\"addresses\":[],\"cidr\":\"192.0.2.1/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkHasAddress/3",
+    "kind": "pure",
+    "method": "linkHasAddress",
+    "args": "{\"addresses\":[\"::ffff:192.0.2.1/120\"],\"cidr\":\"192.0.2.1/24\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkInfoMap/0",
+    "kind": "pure",
+    "method": "linkInfoMap",
+    "args": "{\"Name\":\"eth0\",\"IfIndex\":7,\"Kind\":\"device\",\"MTU\":1500,\"MAC\":\"02:00:00:00:00:01\",\"Up\":true,\"ARP\":true,\"OperState\":\"up\"}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  },
+  {
+    "name": "pure/linkInfoMap/1",
+    "kind": "pure",
+    "method": "linkInfoMap",
+    "args": "{\"Namespace\":\" LAB \",\"Name\":\"tun0\",\"Kind\":\"tuntap\",\"TunMode\":\"tun\",\"TunVNetHeader\":true,\"Addresses\":[\"10.0.0.1/32\"],\"VRFTable\":4294967295,\"Statistics\":{\"RXBytes\":18446744073709551615,\"TXDropped\":1}}",
+    "permissions": [
+      "net.admin",
+      "net.namespace"
+    ]
+  }
+]

@@ -1,0 +1,162 @@
+// Copy to internal/app/zz_riir_plugin_state_interop_test.go in a scratch
+// checkout of riir-go-baseline and run from internal/app with the go.mod
+// toolchain (GOTOOLCHAIN=go1.26.11). Portable (no root). The Rust side is
+// plugin_state_backup::interop_tests::state_backup_interop_with_go
+// (ignored; same environment variables). With RIIR_STATE_DIR set:
+//
+//	RIIR_STATE_MODE=backup  go test -run '^TestRIIRPluginStateInterop$' .
+//	    writes $RIIR_STATE_DIR/go-backup.tar.gz from a fresh fixture state
+//	    (plugin package, package state, database rows, keyring and an
+//	    encrypted plugin operation)
+//	RIIR_STATE_MODE=restore RIIR_STATE_ARCHIVE=<archive> RIIR_STATE_OUT=<name> go test -run '^TestRIIRPluginStateInterop$' .
+//	    stages the archive over an "original" fixture, applies it at
+//	    startup recovery, checks the restored markers and the decrypted
+//	    operation, and writes $RIIR_STATE_DIR/<name>.json: the restored
+//	    rows, the operation plaintext, every restored file's SHA256 and
+//	    what is left beside the targets
+//
+// Each archive restored by Go and by Rust must give the same JSON.
+
+package app
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	storepkg "github.com/Unicode01/veer/internal/store"
+)
+
+const riirStatePassword = "operation-interop-secret"
+
+func riirStateTree(t *testing.T, root string) map[string]string {
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if entry.IsDir() {
+			if rel != "." {
+				out[rel+"/"] = "dir"
+			}
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		out[rel] = hex.EncodeToString(sum[:])
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestRIIRPluginStateInterop(t *testing.T) {
+	dir := os.Getenv("RIIR_STATE_DIR")
+	if dir == "" {
+		t.Skip("RIIR_STATE_DIR is not set")
+	}
+	switch os.Getenv("RIIR_STATE_MODE") {
+	case "backup":
+		source := filepath.Join(dir, "go-source")
+		database, plugins := filepath.Join(source, "forward.db"), filepath.Join(source, "plugins")
+		preparePluginStateBackupFixture(t, database, plugins, "restored")
+		addPluginStateBackupOperationFixture(t, database, riirStatePassword)
+		if _, err := createPluginStateBackup(database, plugins, filepath.Join(dir, "go-backup.tar.gz"), true); err != nil {
+			t.Fatal(err)
+		}
+	case "restore":
+		name := os.Getenv("RIIR_STATE_OUT")
+		target := filepath.Join(dir, name)
+		database, plugins := filepath.Join(target, "forward.db"), filepath.Join(target, "plugins")
+		preparePluginStateBackupFixture(t, database, plugins, "original")
+		if _, err := stagePluginStateRestore(os.Getenv("RIIR_STATE_ARCHIVE"), database, plugins); err != nil {
+			t.Fatal(err)
+		}
+		result, err := recoverPendingPluginStateRestore(database, plugins)
+		if err != nil || !result.Applied || result.Failed {
+			t.Fatalf("restore = %+v, %v", result, err)
+		}
+		assertPluginStateBackupFixture(t, database, plugins, "restored")
+		db, err := initDB(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var remarks []string
+		rows, err := db.Query(`SELECT remark FROM rules ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var remark string
+			if err := rows.Scan(&remark); err != nil {
+				t.Fatal(err)
+			}
+			remarks = append(remarks, remark)
+		}
+		_ = rows.Close()
+		records, err := storepkg.GetAllPluginRecords(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordsOut := make([]map[string]any, 0, len(records))
+		for _, record := range records {
+			recordsOut = append(recordsOut, map[string]any{"plugin_id": record.PluginID, "resource_id": record.ResourceID, "record_key": record.RecordKey, "data_json": record.DataJSON, "enabled": record.Enabled, "revision": record.Revision})
+		}
+		secrets, err := newPluginSecretStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		operation, err := storepkg.PluginOperationByKey(db, "state_plugin", "backup")
+		if err != nil || operation == nil {
+			t.Fatalf("restored operation = %v, %v", operation, err)
+		}
+		plaintext, err := decryptPluginOperationPayload(secrets, *operation, "input", operation.InputJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		key, err := os.ReadFile(database + pluginSecretKeyFileSuffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keySum := sha256.Sum256(key)
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		sort.Strings(names)
+		out, err := json.MarshalIndent(map[string]any{
+			"rules": remarks, "records": recordsOut,
+			"operation": map[string]any{"id": operation.OperationID, "kind": operation.Kind, "status": operation.Status, "input": string(plaintext), "input_json": operation.InputJSON},
+			"plugins": riirStateTree(t, plugins), "state": riirStateTree(t, plugins+pluginPackageStateSuffix),
+			"key_sha256": hex.EncodeToString(keySum[:]), "entries": names,
+		}, "", " ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(plaintext), riirStatePassword) {
+			t.Fatalf("operation input = %s", plaintext)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), append(out, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("RIIR_STATE_MODE must be backup or restore")
+	}
+}

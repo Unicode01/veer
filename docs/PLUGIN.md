@@ -18,7 +18,7 @@ veer plugin test --source ./my_plugin --format text
 veer plugin pack --source ./my_plugin
 ```
 
-`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在仓库根目录运行时可省略 `--sdk-crate`。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
+`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在仓库根目录运行时可省略 `--sdk-crate`。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang==0.15.2 cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
 
 UI 插件与数据面插件：
 
@@ -528,7 +528,7 @@ async function saveProfile() {
 
 插件 UI 使用 TypeScript 或 `// @ts-check` 时可引用 `sdk/plugin/webui.d.ts`，其中包含 `window.VeerPluginHost`、RPC 错误、record picker 和 collection editor 类型。
 
-宿主注入的基础样式（`plugins.js` 的 `pluginHostComponentCSS()`，规范见 [docs/ui/DESIGN.md](ui/DESIGN.md) 第 6 节）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
+宿主注入的基础样式（`internal/app/web/js/plugins.js` 的 `pluginHostComponentCSS()`）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
 
 可用 helper：
 
@@ -1030,7 +1030,7 @@ for record in &records {
 Ok(Outcome::Value(json!({"records": records.len(), "pending": batch["remaining"]})))
 ```
 
-宿主每次 pull 读取都会克隆当前 map FD；数据面热替换时，当前批次最多停留到本次 timeout，下一批会自动读取新 object。pull 接口不创建后台 goroutine，push 和 pull 都不会把 eBPF map FD 暴露给插件 worker。需要这些接口的插件可在 `compatibility.features` 分别声明 `ebpf.ring_push.v1` 或 `ebpf.bounded_reads.v1`。
+宿主每次 pull 读取都会克隆当前 map FD；数据面热替换时，当前批次最多停留到本次 timeout，下一批会自动读取新 object。pull 接口不创建后台线程，push 和 pull 都不会把 eBPF map FD 暴露给插件 worker。需要这些接口的插件可在 `compatibility.features` 分别声明 `ebpf.ring_push.v1` 或 `ebpf.bounded_reads.v1`。
 
 控制面需要一次更新多项 eBPF 配置时使用 `ebpf.mapTransaction()`。每次最多 256 个 `put/delete`、总 key/value 不超过 1 MiB；宿主先解析并快照全部槽位，在同一 runtime 锁内应用，失败时逆序恢复。可选的 `commit` 必须是 `put`，始终最后执行：插件应先把配置写入非活动 generation，再用 `commit` 更新 selector，包路径只读取 selector 指向的 generation，才能获得原子可见性。直接批量修改正在读取的活动 map 只有错误回滚，不具备包级原子可见性。
 
@@ -1195,7 +1195,7 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 `process.stop(id)` 先 TERM，默认 1 秒后 KILL（可设 1–3000 ms），并清理同组子进程；这些后代退出（或超过 2 秒）后才返回，有 cgroup 时也等 cgroup 清空。插件实例停止、插件停用及运行时关闭都会停止所属进程。每个进程由一个 keeper 托管：keeper 是内嵌的插件 worker 程序以 `veer-process-keeper` 名义运行（进程名 `veer-keeper`，约 1 MB 内存），设置父进程死亡信号启动程序、转发输出并上报退出码；Veer 异常退出时 keeper 立即强杀程序，效果与原来的父进程死亡信号相同。旧版的 `veer --plugin-process-keeper` 仍可用，它直接转为这个 keeper，供升级时尚未交接的旧 Veer 使用。完整保护要求 cgroup 限额成功，并通过独立 cgroup 清理后代；keeper 与程序位于同一 cgroup，计入同一限额。CPU/内存/PID 复用插件配置；这些资源限制约束的是被托管的进程，不是插件库本身。
 
-热重启时运行中的进程交给新 Veer，不重启：旧进程为每个 keeper 启用一次性抽象 socket 和随机令牌，写入运行状态目录下的私有交接文件，把进程移到不带控制器的 `veer-handoff/` cgroup 叶子，并关闭委托 cgroup 根上的控制器，使 systemd 能把新主进程放进根 cgroup；做不到时改为停止这些进程。新 Veer 只接受同用户、持有令牌的连接，接管后恢复资源限额，保留 PID、启动时间、启动次数和日志尾部。新 Veer 中的插件用完全相同的规格调用 `start` 即认领该进程，不会重启；规格不同则停止旧进程后重新启动；2 分钟内未被认领的进程会被停止。keeper 等待接管最多 90 秒，超时自行停止程序。`process.restart` 在认领前不可用。服务私有 `/tmp` 在旧实例退出后会被删除，运行中的程序不再能在原私有目录创建文件，认领时新建的私有目录供之后的重启使用。
+热重启时运行中的进程交给新 Veer，不重启：旧进程为每个 keeper 启用一次性抽象 socket 和随机令牌，写入运行状态目录下的私有交接文件，把进程移到不带控制器的 `veer-handoff/` cgroup 叶子，并关闭委托 cgroup 根上的控制器，使 systemd 能把新主进程放进根 cgroup；做不到时改为停止这些进程。没有托管进程、只有用户态 worker 留下时也会关闭控制器，做不到则停止 worker。新 Veer 只接受同用户、持有令牌的连接，接管后恢复资源限额，保留 PID、启动时间、启动次数和日志尾部。新 Veer 中的插件用完全相同的规格调用 `start` 即认领该进程，不会重启；规格不同则停止旧进程后重新启动；2 分钟内未被认领的进程会被停止。keeper 等待接管最多 90 秒，超时自行停止程序。`process.restart` 在认领前不可用。服务私有 `/tmp` 在旧实例退出后会被删除，运行中的程序不再能在原私有目录创建文件，认领时新建的私有目录供之后的重启使用。
 
 需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求本地 `exec` 权限和关闭远程插件安装。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
 
@@ -1244,9 +1244,9 @@ trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，�
 
 ## 验收边界
 
-`scripts/verify-plugin-release.sh` 是插件 v1 的权威发布门禁，分层执行，不能用普通 `go test ./...` 的环境性 skip 代替特权验收：
+`scripts/verify-plugin-release.sh` 是插件 v1 的权威发布门禁，分层执行，不能用普通 `cargo test` 的环境性 skip 代替特权验收：
 
-- `portable`：在 Linux CI 重建 core/插件 eBPF，并执行全部 Go、Race、WebUI 单元测试与 Chromium desktop/mobile 回归、SDK、TypeScript contract、manifest/package round-trip、`govulncheck` 和七个短时 fuzz target；非 Linux 本地运行只校验已有插件 object，不能替代 Linux CI。GitHub Actions 对 `main`、`dev` 和 PR 强制执行这一层。
+- `portable`：在 Linux CI 重建 core/插件 eBPF，并执行全部 Rust 测试、clippy、`cargo audit`、Go 黑盒驱动（Go 基线 d136a63 的测试）的 vet 与构建、WebUI 单元测试与 Chromium desktop/mobile 回归、SDK、TypeScript contract 和 manifest/package round-trip；非 Linux 本地运行只校验已有插件 object，不能替代 Linux CI。GitHub Actions 对 `main`、`dev` 和 PR 强制执行这一层。
 - `privileged`：在 root Linux 上执行真实 netns、TUN/TAP、netlink ownership/crash recovery、原生插件 worker 的崩溃/超时/降级、cgroup、WAN/LAN/vtolocal、IPv6 plan、Egress NAT、完整双向 TC chain、XDP dispatcher、XDP-to-TC、Netfilter IPv4/IPv6 accept/drop、nftables 共存、Hook 排序、热更新回退和 namespace 重建恢复，以及 PPPoE IPv4/IPv6、手动重拨、自动重拨和 timer fence 黑盒；指定测试出现任何 skip 即失败。
 - `stability`：至少 120 秒同时维持 64 条长连接中的 16 条活跃流，并持续创建 32 条一批的新连接；任一旧流中断、新流创建失败、TC runtime 失效或测试被 skip 都失败。目标运营商上的 PPPoE 仍需额外运行 24 至 48 小时，覆盖强制断线、重拨、IPv4、IPv6CP、DHCPv6-PD 和业务长流。
 - `performance`：每个 TC profile 都与紧邻执行的独立 disabled baseline 配对，逐轮交替先后顺序并取至少三组配对比值中位数，避免共享宿主的分钟级漂移污染全局 baseline。插件开启但无 Hook 相对关闭插件吞吐不得低于 95%；单个 no-op、observer 或 firewall Hook 不得低于 90%；2/4/8 个 no-op Hook 不得低于 80%。XDP Dispatcher 零 Hook 相对 plain pass 额外成本不得高于 30 ns，每个 no-op Hook 的增量不得高于 75 ns。Netfilter 使用前后 baseline 的中值验证 1/4/8 Hook，默认均不得低于 80%，可通过 `VEER_PLUGIN_RELEASE_NETFILTER_RATIO` 对目标硬件收紧。阈值可为明确记录的目标硬件基线收紧，不能在发布时临时放宽。

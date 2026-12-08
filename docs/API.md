@@ -48,6 +48,8 @@ Veer 当前不只是规则转发 API，还包含：
 - `plugins_remote_install_enabled` 默认 `false`，只能通过本机配置修改并重启生效。关闭时拒绝远程包安装、应用、回滚、卸载、仓库、信任管理和代码 reload；插件页面、资源、动作、启停及诊断访问保留。开启后仍需原有独立管理员令牌和签名审核，同时禁止插件 `process.exec`，拒绝声明 `exec` 权限的远程包。
 - 部署脚本在新建远程监听、首次从回环监听改为远程监听，或在远程监听下显式轮换 Token 时，要求相应 Token 至少 24 个字符
 - 升级已有远程部署时，较短的旧 Token 会为兼容继续生效并产生安全告警，不会仅因升级被强制替换
+- `config.json` 可以只保存令牌的 SHA-256：用 `web_token_sha256` / `plugin_admin_token_sha256`（64 位十六进制）代替 `web_token` / `plugin_admin_token`，同一个令牌只能用其中一种写法。客户端照样发送令牌本身，服务端对收到的令牌算 SHA-256 再比较；存的哈希值本身不能当令牌用。`deploy.sh` 新安装就这样写，已有安装保持原样
+- `veer token hash` 把现有配置里的明文令牌换成 SHA-256（令牌不变）；`veer token reset --web` / `--plugin-admin` 生成新令牌、只保存它的 SHA-256 并只打印这一次。两者都在重启服务后生效，令牌登录的网页会话需要重新登录
 
 ## 认证与错误约定
 
@@ -537,7 +539,7 @@ failregex = auth: (?:login failed|bearer token rejected) client=<HOST>\b
 插件包和运维接口：
 
 - `GET /api/plugin-admin/status`：返回 `configured` 和当前请求的 `authorized`，用于 WebUI 校验当前标签页提供的 `X-Veer-Plugin-Admin`。该接口本身只要求普通 Bearer Token
-- 以下固定运维路由由 `pluginAdminMiddleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
+- 以下固定运维路由由 `plugin_admin_middleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
 - 其余混合读写路由按方法校验：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state` 要求插件管理员权限；这些路由的 `GET` 只要求普通 Bearer Token
 - 包 history/provenance/probation、仓库 catalog/updates、audit、dead-letter 列表和插件 logs 也只要求普通 Bearer Token
 
@@ -1027,17 +1029,14 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 用途与约束：
 
-- Go 标准库 `net/http/pprof`，用于排查主进程的 CPU、内存和 goroutine 问题；首页列出可用的 profile
-- 需要 `Authorization: Bearer <web_token>`
-- 只覆盖主进程；规则/范围 worker、shared-proxy 和插件宿主是独立进程，不在采样范围内
-- API 写超时为 30 秒，`/debug/pprof/profile` 和 `/debug/pprof/trace` 的 `seconds` 必须小于 30，否则返回 `400`
+- 路径与认证沿用 Go 版：需要 `Authorization: Bearer <web_token>`，未认证返回 `401`
+- Rust 版没有 Go 运行时 profile：认证通过的请求一律返回 `501`，正文说明改用 perf 采样（docs/RIIR.md 5.1）
 
 示例：
 
 ```bash
-curl -fsS -H "Authorization: Bearer $TOKEN" -o cpu.pprof 'http://127.0.0.1:8080/debug/pprof/profile?seconds=25'
-go tool pprof -top cpu.pprof
-curl -fsS -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8080/debug/pprof/goroutine?debug=1'
+perf record -g -p "$(pgrep -o -x veer)" -- sleep 25
+perf report
 ```
 
 ### 1.1 获取简化接口列表

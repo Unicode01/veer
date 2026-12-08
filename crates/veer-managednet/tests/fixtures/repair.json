@@ -1,0 +1,687 @@
+{
+  "bindings": [
+    {
+      "VMID": "100",
+      "Slot": "0",
+      "Bridge": "vmbr1"
+    },
+    {
+      "VMID": "101",
+      "Slot": "0",
+      "Bridge": "vmbr1"
+    },
+    {
+      "VMID": "102",
+      "Slot": "0",
+      "Bridge": "vmbr1"
+    },
+    {
+      "VMID": "103",
+      "Slot": "1",
+      "Bridge": "vmbr1"
+    },
+    {
+      "VMID": "104",
+      "Slot": "0",
+      "Bridge": "vmbr2"
+    },
+    {
+      "VMID": "105",
+      "Slot": "0",
+      "Bridge": " vmbr3 "
+    },
+    {
+      "VMID": "",
+      "Slot": "0",
+      "Bridge": "vmbr3"
+    }
+  ],
+  "candidates": [
+    [
+      "fwpr100p0",
+      "tap100i0",
+      "veth100i0"
+    ],
+    [
+      "fwpr101p0",
+      "tap101i0",
+      "veth101i0"
+    ],
+    [
+      "fwpr102p0",
+      "tap102i0",
+      "veth102i0"
+    ],
+    [
+      "fwpr103p1",
+      "tap103i1",
+      "veth103i1"
+    ],
+    [
+      "fwpr104p0",
+      "tap104i0",
+      "veth104i0"
+    ],
+    [
+      "fwpr105p0",
+      "tap105i0",
+      "veth105i0"
+    ],
+    null
+  ],
+  "detects": [
+    {
+      "Binding": {
+        "VMID": "100",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr1",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "100",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr9",
+      "Detached": true,
+      "Name": "tap100i0"
+    },
+    {
+      "Binding": {
+        "VMID": "100",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "100",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": true,
+      "Name": "tap100i0"
+    },
+    {
+      "Binding": {
+        "VMID": "101",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr1",
+      "Detached": true,
+      "Name": "fwpr101p0"
+    },
+    {
+      "Binding": {
+        "VMID": "101",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr9",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "101",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "101",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": true,
+      "Name": "fwpr101p0"
+    },
+    {
+      "Binding": {
+        "VMID": "102",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr1",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "102",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr9",
+      "Detached": true,
+      "Name": "veth102i0"
+    },
+    {
+      "Binding": {
+        "VMID": "102",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "102",
+        "Slot": "0",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": true,
+      "Name": "veth102i0"
+    },
+    {
+      "Binding": {
+        "VMID": "103",
+        "Slot": "1",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr1",
+      "Detached": true,
+      "Name": "tap103i1"
+    },
+    {
+      "Binding": {
+        "VMID": "103",
+        "Slot": "1",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "vmbr9",
+      "Detached": true,
+      "Name": "tap103i1"
+    },
+    {
+      "Binding": {
+        "VMID": "103",
+        "Slot": "1",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "103",
+        "Slot": "1",
+        "Bridge": "vmbr1"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": true,
+      "Name": "tap103i1"
+    },
+    {
+      "Binding": {
+        "VMID": "104",
+        "Slot": "0",
+        "Bridge": "vmbr2"
+      },
+      "Bridge": "vmbr1",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "104",
+        "Slot": "0",
+        "Bridge": "vmbr2"
+      },
+      "Bridge": "vmbr9",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "104",
+        "Slot": "0",
+        "Bridge": "vmbr2"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "104",
+        "Slot": "0",
+        "Bridge": "vmbr2"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "105",
+        "Slot": "0",
+        "Bridge": " vmbr3 "
+      },
+      "Bridge": "vmbr1",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "105",
+        "Slot": "0",
+        "Bridge": " vmbr3 "
+      },
+      "Bridge": "vmbr9",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "105",
+        "Slot": "0",
+        "Bridge": " vmbr3 "
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "105",
+        "Slot": "0",
+        "Bridge": " vmbr3 "
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "",
+        "Slot": "0",
+        "Bridge": "vmbr3"
+      },
+      "Bridge": "vmbr1",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "",
+        "Slot": "0",
+        "Bridge": "vmbr3"
+      },
+      "Bridge": "vmbr9",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "",
+        "Slot": "0",
+        "Bridge": "vmbr3"
+      },
+      "Bridge": "",
+      "Detached": false,
+      "Name": ""
+    },
+    {
+      "Binding": {
+        "VMID": "",
+        "Slot": "0",
+        "Bridge": "vmbr3"
+      },
+      "Bridge": "fwbr101i0",
+      "Detached": false,
+      "Name": ""
+    }
+  ],
+  "infos": [
+    {
+      "name": "vmbr1",
+      "addrs": null
+    },
+    {
+      "name": " tap100i0 ",
+      "addrs": null,
+      "parent": " vmbr1 "
+    },
+    {
+      "name": "fwpr101p0",
+      "addrs": null,
+      "parent": "vmbr9"
+    },
+    {
+      "name": "tap101i0",
+      "addrs": null,
+      "parent": "fwbr101i0"
+    },
+    {
+      "name": "veth102i0",
+      "addrs": null,
+      "parent": "VMBR1"
+    },
+    {
+      "name": "tap103i1",
+      "addrs": null
+    },
+    {
+      "name": "",
+      "addrs": null
+    },
+    {
+      "name": "vmbr3",
+      "addrs": null
+    }
+  ],
+  "issues": {
+    "1": [
+      "guest link fwpr101p0 is not attached to vmbr1",
+      "guest link tap103i1 is not attached to vmbr1"
+    ],
+    "2": [
+      "bridge vmbr2 is missing from current host interfaces"
+    ],
+    "7": [
+      "guest link fwpr101p0 is not attached to vmbr1",
+      "guest link tap103i1 is not attached to vmbr1"
+    ]
+  },
+  "networks": [
+    {
+      "ID": 1,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "vmbr1",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 2,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "vmbr2",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 3,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": " vmbr3 ",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 4,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "vmbr4",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": false,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 0,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "vmbr5",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 6,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    },
+    {
+      "ID": 7,
+      "Name": "",
+      "BridgeMode": "",
+      "Bridge": "vmbr1",
+      "BridgeMTU": 0,
+      "BridgeVLANAware": false,
+      "UplinkInterface": "",
+      "IPv4Enabled": false,
+      "IPv4CIDR": "",
+      "IPv4Gateway": "",
+      "IPv4PoolStart": "",
+      "IPv4PoolEnd": "",
+      "IPv4DNSServers": "",
+      "IPv6Enabled": false,
+      "IPv6ParentInterface": "",
+      "IPv6ParentPrefix": "",
+      "IPv6AssignmentMode": "",
+      "AutoEgressNAT": false,
+      "Remark": "",
+      "Enabled": true,
+      "SkipIPv4AddressManagement": false
+    }
+  ],
+  "parents": {
+    "fwpr101p0": "vmbr9",
+    "tap100i0": "vmbr1",
+    "tap101i0": "fwbr101i0",
+    "tap103i1": "",
+    "veth102i0": "VMBR1",
+    "vmbr1": "",
+    "vmbr3": ""
+  },
+  "summaries": [
+    {
+      "Result": {
+        "Bridges": null,
+        "GuestLinks": null
+      },
+      "Summary": "",
+      "Names": null
+    },
+    {
+      "Result": {
+        "Bridges": [
+          "vmbr1"
+        ],
+        "GuestLinks": null
+      },
+      "Summary": "bridges=vmbr1",
+      "Names": [
+        "vmbr1"
+      ]
+    },
+    {
+      "Result": {
+        "Bridges": [
+          " vmbr2 ",
+          "vmbr1",
+          "",
+          "vmbr1"
+        ],
+        "GuestLinks": [
+          "tap100i0-\u003evmbr1",
+          "fwpr100p0 -\u003e vmbr1",
+          "tap100i0-\u003evmbr1",
+          " ",
+          "x"
+        ]
+      },
+      "Summary": "bridges=vmbr1,vmbr2 guest_links=fwpr100p0 -\u003e vmbr1,tap100i0-\u003evmbr1,x",
+      "Names": [
+        "vmbr2",
+        "vmbr1",
+        "tap100i0",
+        "fwpr100p0",
+        "x"
+      ]
+    },
+    {
+      "Result": {
+        "Bridges": null,
+        "GuestLinks": [
+          "a-\u003eb",
+          "c-\u003ed",
+          "e-\u003ef",
+          "g-\u003eh",
+          "i-\u003ej"
+        ]
+      },
+      "Summary": "guest_links=a-\u003eb,c-\u003ed,e-\u003ef,+2",
+      "Names": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j"
+      ]
+    },
+    {
+      "Result": {
+        "Bridges": [
+          "d",
+          "c",
+          "b",
+          "a",
+          "e"
+        ],
+        "GuestLinks": null
+      },
+      "Summary": "bridges=a,b,c,+2",
+      "Names": [
+        "d",
+        "c",
+        "b",
+        "a",
+        "e"
+      ]
+    },
+    {
+      "Result": {
+        "Bridges": [
+          "a-\u003eb"
+        ],
+        "GuestLinks": [
+          "a-\u003eb-\u003ec",
+          "-\u003e",
+          "a-\u003e"
+        ]
+      },
+      "Summary": "bridges=a-\u003eb guest_links=-\u003e,a-\u003e,a-\u003eb-\u003ec",
+      "Names": [
+        "a-\u003eb",
+        "a",
+        "b-\u003ec"
+      ]
+    }
+  ]
+}

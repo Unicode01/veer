@@ -1,0 +1,122 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_plugin_control_socket_live_test.go in a
+// scratch checkout of riir-go-baseline (git archive riir-go-baseline, plus
+// the built eBPF objects: cp internal/app/ebpf/*.o from the main checkout),
+// cross-build from internal/app with the go.mod toolchain:
+//
+//	GOTOOLCHAIN=go1.26.11 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test .
+//
+// and run as root on the test box in a network namespace of its own (it
+// adds the veth pair lv0/lv1 there):
+//
+//	RIIR_SOCKET_LIVE_PLUGIN=live_plugin.js RIIR_SOCKET_LIVE_OUT=go.json ./app.test -test.run '^TestRIIRPluginControlSocketLive$'
+//
+// It runs crates/veer-app/tests/fixtures/plugin_control_socket/live_plugin.js
+// as a control plugin on a runtime with the real socket registry, UDP and
+// L2 transports, with a UDP echo server on 127.0.0.1:47004 and an L2
+// responder on lv1, and writes the trace the plugin stored. The Rust side
+// (plugin_control_socket::live_tests::root_live_socket_sequence_matches_go)
+// does the same and compares with this file (RIIR_SOCKET_LIVE_GO).
+
+package app
+
+import (
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Unicode01/veer/internal/store"
+)
+
+func TestRIIRPluginControlSocketLive(t *testing.T) {
+	scriptPath, outPath := os.Getenv("RIIR_SOCKET_LIVE_PLUGIN"), os.Getenv("RIIR_SOCKET_LIVE_OUT")
+	if scriptPath == "" || outPath == "" {
+		t.Skip("RIIR_SOCKET_LIVE_PLUGIN and RIIR_SOCKET_LIVE_OUT are not set")
+	}
+	script, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"link", "add", "lv0", "address", "02:00:00:00:00:a0", "type", "veth", "peer", "name", "lv1", "address", "02:00:00:00:00:a1"},
+		{"link", "set", "lv0", "up"},
+		{"link", "set", "lv1", "up"},
+	} {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	defer exec.Command("ip", "link", "del", "lv0").Run()
+	time.Sleep(200 * time.Millisecond)
+
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 47004})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(append([]byte{0x99}, buf[:n]...), addr)
+		}
+	}()
+	stop := make(chan struct{})
+	defer close(stop)
+	responder := newPluginControlL2Transport()
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			frame, err := responder.Recv(pluginControlL2RecvRequest{Interface: "lv1", EtherType: 0x88b5, Timeout: 2 * time.Second, MaxBytes: 2048})
+			if err != nil {
+				continue
+			}
+			_ = responder.Send(pluginControlL2SendRequest{Interface: "lv1", EtherType: 0x88b5, DstMAC: frame.SrcMAC, Payload: append([]byte{0x21}, frame.Payload...)})
+		}
+	}()
+
+	db := openTestDB(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "live_net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePluginControlScript(t, dir, "live_net", string(script))
+	rt := newPluginControlRuntime(db, pluginsEnabledTestConfig(&Config{}), nil).(*pluginControlManager)
+	defer rt.Close()
+	plugin := LoadedPlugin{
+		PluginManifest: PluginManifest{
+			APIVersion: "v1", ID: "live_net", Name: "Live Net", Version: "0.1.0", Kind: "control", Stability: pluginStabilityStable,
+			Control: &PluginControl{
+				Main:        "control.js",
+				Permissions: []string{"kv", "net.tcp", "net.udp", "net.l2"},
+				NetAccess: []PluginNetAccess{
+					{Interfaces: []string{"lo"}, Operations: []string{"tcp", "udp"}, RemoteCIDRs: []string{"127.0.0.0/8"}},
+					{Interfaces: []string{"lv*"}, Operations: []string{"l2"}},
+				},
+			},
+		},
+		Status:          pluginStatusActive,
+		controlMainPath: filepath.Join(dir, "live_net", "control.js"),
+	}
+	if err := rt.ApplyPluginAction(plugin, PluginAction{ID: "run"}, []byte(`{}`)); err != nil {
+		t.Fatalf("ApplyPluginAction(run) error = %v", err)
+	}
+	record, err := store.GetPluginRecord(db, plugin.ID, pluginControlKVResourceID, "trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outPath, []byte(record.DataJSON+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

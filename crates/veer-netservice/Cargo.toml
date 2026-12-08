@@ -1,0 +1,20 @@
+[package]
+name = "veer-netservice"
+version = "0.0.1"
+description = "Port of internal/netservice"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+veer-gocompat = { path = "../veer-gocompat" }
+veer-model = { path = "../veer-model" }
+veer-sys = { path = "../veer-sys" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# Reads the Go fixtures (tests/fixtures/*.json).
+serde_json.workspace = true

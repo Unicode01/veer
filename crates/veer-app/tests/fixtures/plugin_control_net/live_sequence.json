@@ -1,0 +1,1504 @@
+{
+ "keep_macs": [
+  "02:00:00:00:30:01",
+  "02:00:00:00:40:01",
+  "02:00:00:00:40:02",
+  "02:00:00:00:40:03",
+  "02:00:00:00:99:01",
+  "02:00:00:00:99:02"
+ ],
+ "steps": [
+  {
+   "op": "sysctl",
+   "req": {
+    "path": "/proc/sys/net/ipv6/conf/default/addr_gen_mode",
+    "value": "1"
+   }
+  },
+  {
+   "op": "sysctl",
+   "req": {
+    "path": "/proc/sys/net/ipv6/conf/default/accept_dad",
+    "value": "0"
+   }
+  },
+  {
+   "op": "sysctl",
+   "req": {
+    "path": "/proc/sys/net/ipv6/conf/all/accept_dad",
+    "value": "0"
+   }
+  },
+  {
+   "op": "ensureDummy",
+   "req": {
+    "name": "dum0",
+    "mtu": 1400,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureDummy",
+   "req": {
+    "name": "dum0",
+    "mtu": 1450,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureDummy",
+   "req": {
+    "name": "dum1",
+    "up": false
+   }
+  },
+  {
+   "op": "ensureHelperWAN",
+   "req": {
+    "name": "wan0",
+    "mtu": 1500,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureBridge",
+   "req": {
+    "name": "br0",
+    "mtu": 1500,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureBridge",
+   "req": {
+    "name": "br0",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureBridge",
+   "req": {
+    "name": "dum0",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh0",
+    "peer": "vp0",
+    "mtu": 1492,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh0",
+    "peer": "vp0",
+    "mtu": 1500,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh0",
+    "peer": "vpx",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh0",
+    "peer": "dum0",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh1",
+    "peer": "vp1",
+    "up": false
+   }
+  },
+  {
+   "op": "ensureVeth",
+   "req": {
+    "host": "vh0",
+    "peer": "vp1",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv0",
+    "parent": "dum0",
+    "mode": "bridge",
+    "mac": "02:00:00:00:30:01",
+    "mtu": 1400,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv0",
+    "parent": "dum0",
+    "mode": "bridge",
+    "mac": "02:00:00:00:30:01",
+    "mtu": 1400,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv0",
+    "parent": "dum0",
+    "mode": "private",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv0",
+    "parent": "dum0",
+    "mode": "bridge",
+    "mac": "02:00:00:00:30:02",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv0",
+    "parent": "dum1",
+    "mode": "bridge",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv1",
+    "parent": "nosuch0",
+    "mode": "bridge",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureMacvlan",
+   "req": {
+    "name": "mv2",
+    "parent": "dum0",
+    "mode": "vepa",
+    "up": false
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "vl0",
+    "parent": "dum0",
+    "vlan_id": 120,
+    "protocol": "802.1q",
+    "mtu": 1400,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "vl0",
+    "parent": "dum0",
+    "vlan_id": 120,
+    "protocol": "802.1Q",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "vl0",
+    "parent": "dum0",
+    "vlan_id": 121,
+    "protocol": "802.1q",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "vl1",
+    "parent": "dum0",
+    "vlan_id": 200,
+    "protocol": "802.1ad",
+    "up": false
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "vl2",
+    "parent": "dum0",
+    "vlan_id": 5,
+    "protocol": "bogus",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVLAN",
+   "req": {
+    "name": "dum1",
+    "parent": "dum0",
+    "vlan_id": 5,
+    "protocol": "802.1q",
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVRF",
+   "req": {
+    "name": "vrf0",
+    "table": 120,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVRF",
+   "req": {
+    "name": "vrf0",
+    "table": 120,
+    "up": true
+   }
+  },
+  {
+   "op": "ensureVRF",
+   "req": {
+    "name": "vrf0",
+    "table": 121,
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "vp0",
+    "master": "br0",
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "vh1",
+    "master": "vrf0",
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "dum0",
+    "master": "vh0",
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "vp0",
+    "master": "vrf0",
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "vp0",
+    "master": "br0",
+    "up": true
+   }
+  },
+  {
+   "op": "setMaster",
+   "req": {
+    "link": "nosuch0",
+    "master": "br0",
+    "up": true
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "vp0"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "br0"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "vl0"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "vrf0"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "mv0"
+   }
+  },
+  {
+   "op": "linkLookup",
+   "req": {
+    "name": "nosuch0"
+   }
+  },
+  {
+   "op": "linkLookup",
+   "req": {
+    "name": "vh1"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "nosuch0"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "sixteen-bytes-xx"
+   }
+  },
+  {
+   "op": "setUp",
+   "req": {
+    "name": "vh1",
+    "up": false
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "vh1"
+   }
+  },
+  {
+   "op": "setUp",
+   "req": {
+    "name": "vh1",
+    "up": true
+   }
+  },
+  {
+   "op": "setMTU",
+   "req": {
+    "name": "vh0",
+    "mtu": 1480
+   }
+  },
+  {
+   "op": "setMTU",
+   "req": {
+    "name": "vh0",
+    "mtu": 70000
+   }
+  },
+  {
+   "op": "setARP",
+   "req": {
+    "name": "vh0",
+    "enabled": false
+   }
+  },
+  {
+   "op": "setARP",
+   "req": {
+    "name": "vh0",
+    "enabled": true
+   }
+  },
+  {
+   "op": "setPromiscuous",
+   "req": {
+    "name": "vh0",
+    "enabled": true
+   }
+  },
+  {
+   "op": "setPromiscuous",
+   "req": {
+    "name": "vh0",
+    "enabled": false
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "vh0"
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "dum0"
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "br0"
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "nosuch0"
+   }
+  },
+  {
+   "op": "setOffloads",
+   "req": {
+    "name": "vh0",
+    "features": {
+     "gro": false,
+     "tso": false
+    }
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "vh0"
+   }
+  },
+  {
+   "op": "setOffloads",
+   "req": {
+    "name": "vh0",
+    "features": {
+     "bogus": true
+    }
+   }
+  },
+  {
+   "op": "setOffloads",
+   "req": {
+    "name": "vh0",
+    "features": {}
+   }
+  },
+  {
+   "op": "setOffloads",
+   "req": {
+    "name": "vh0",
+    "features": {
+     "gro": true,
+     "tso": true,
+     "lro": true
+    }
+   }
+  },
+  {
+   "op": "getOffloads",
+   "req": {
+    "name": "vh0"
+   }
+  },
+  {
+   "op": "setGSO",
+   "req": {
+    "name": "vh0",
+    "max_size": 32768,
+    "max_segs": 32
+   }
+  },
+  {
+   "op": "setGSO",
+   "req": {
+    "name": "vh0",
+    "max_size": 100,
+    "max_segs": 32
+   }
+  },
+  {
+   "op": "setGSO",
+   "req": {
+    "name": "vh0",
+    "max_size": 65536,
+    "max_segs": 65535
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "vh0",
+    "cidr": "192.0.2.1/24"
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "vh0",
+    "cidr": "192.0.2.1/24"
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "vh0",
+    "cidr": "2001:db8::1/64"
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "dum0",
+    "cidr": "10.0.0.1/24"
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "vh0",
+    "cidr": "bogus"
+   }
+  },
+  {
+   "op": "addrDelete",
+   "req": {
+    "interface": "vh0",
+    "cidr": "192.0.2.99/24"
+   }
+  },
+  {
+   "op": "addrReplace",
+   "req": {
+    "interface": "vh0",
+    "cidr": "192.0.2.50/24"
+   }
+  },
+  {
+   "op": "addrDelete",
+   "req": {
+    "interface": "vh0",
+    "cidr": "192.0.2.50/24"
+   }
+  },
+  {
+   "op": "linkGet",
+   "req": {
+    "name": "vh0"
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 10
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "203.0.113.0/24",
+    "table": 100,
+    "nexthops": [
+     {
+      "dev": "vh0",
+      "gateway": "192.0.2.2",
+      "weight": 1
+     },
+     {
+      "dev": "dum0",
+      "gateway": "10.0.0.2",
+      "weight": 2,
+      "onlink": true
+     }
+    ]
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "default",
+    "gateway": "192.0.2.254",
+    "dev": "vh0",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "2001:db8:1::/48",
+    "gateway": "2001:db8::ff",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 5
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "192.0.2.128/25",
+    "dev": "vh0",
+    "scope": 253
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "::/0",
+    "gateway": "2001:db8::fe",
+    "dev": "vh0",
+    "table": 101
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "198.51.100.7",
+    "dev": "vh0",
+    "src": "192.0.2.1",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 10
+   },
+   "save": "r1"
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "203.0.113.0/24",
+    "table": 100,
+    "nexthops": [
+     {
+      "dev": "vh0",
+      "gateway": "192.0.2.2",
+      "weight": 1
+     },
+     {
+      "dev": "dum0",
+      "gateway": "10.0.0.2",
+      "weight": 2,
+      "onlink": true
+     }
+    ]
+   },
+   "save": "r2"
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "default",
+    "gateway": "192.0.2.254",
+    "dev": "vh0",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "2001:db8:1::/48",
+    "gateway": "2001:db8::ff",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 5
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "192.0.2.128/25",
+    "dev": "vh0",
+    "scope": 253
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "::/0",
+    "gateway": "2001:db8::fe",
+    "dev": "vh0",
+    "table": 101
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "198.51.100.7",
+    "dev": "vh0",
+    "src": "192.0.2.1",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "dum0",
+    "table": 100,
+    "metric": 10
+   }
+  },
+  {
+   "op": "routeDelete",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 10
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 10
+   }
+  },
+  {
+   "op": "routeRestore",
+   "from": "r1"
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "vh0",
+    "table": 100,
+    "metric": 10
+   }
+  },
+  {
+   "op": "routeDelete",
+   "req": {
+    "dst": "203.0.113.0/24",
+    "table": 100,
+    "nexthops": [
+     {
+      "dev": "vh0",
+      "gateway": "192.0.2.2",
+      "weight": 1
+     },
+     {
+      "dev": "dum0",
+      "gateway": "10.0.0.2",
+      "weight": 2,
+      "onlink": true
+     }
+    ]
+   }
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "203.0.113.0/24",
+    "table": 100,
+    "nexthops": [
+     {
+      "dev": "vh0",
+      "gateway": "192.0.2.2",
+      "weight": 1
+     },
+     {
+      "dev": "dum0",
+      "gateway": "10.0.0.2",
+      "weight": 2,
+      "onlink": true
+     }
+    ]
+   }
+  },
+  {
+   "op": "routeRestore",
+   "from": "r2"
+  },
+  {
+   "op": "routeSnapshot",
+   "req": {
+    "dst": "203.0.113.0/24",
+    "table": 100,
+    "nexthops": [
+     {
+      "dev": "vh0",
+      "gateway": "192.0.2.2",
+      "weight": 1
+     },
+     {
+      "dev": "dum0",
+      "gateway": "10.0.0.2",
+      "weight": 2,
+      "onlink": true
+     }
+    ]
+   }
+  },
+  {
+   "op": "routeDelete",
+   "req": {
+    "dst": "198.51.100.128/25",
+    "dev": "vh0",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "dev": "nosuch0",
+    "table": 100
+   }
+  },
+  {
+   "op": "routeReplace",
+   "req": {
+    "dst": "198.51.100.0/24",
+    "gateway": "2001:db8::1",
+    "dev": "vh0",
+    "table": 100
+   }
+  },
+  {
+   "op": "ruleReplace",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleReplace",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   },
+   "save": "u1"
+  },
+  {
+   "op": "ruleReplace",
+   "req": {
+    "family": "ipv6",
+    "priority": 1001,
+    "table": 100,
+    "dst": "2001:db8:2::/48",
+    "oif": "vh0",
+    "invert": true
+   }
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv6",
+    "priority": 1001,
+    "table": 100,
+    "dst": "2001:db8:2::/48",
+    "oif": "vh0",
+    "invert": true
+   }
+  },
+  {
+   "op": "ruleReplace",
+   "req": {
+    "family": "ipv4",
+    "priority": 1002,
+    "table": 101,
+    "mark": 3
+   }
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv4",
+    "priority": 1002,
+    "table": 101,
+    "mark": 3
+   }
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleDelete",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleRestore",
+   "from": "u1"
+  },
+  {
+   "op": "ruleSnapshot",
+   "req": {
+    "family": "ipv4",
+    "priority": 1000,
+    "table": 100,
+    "src": "192.0.2.0/24",
+    "mark": 17,
+    "mask": 255,
+    "has_mask": true,
+    "iif": "vh0"
+   }
+  },
+  {
+   "op": "ruleReplace",
+   "req": {
+    "family": "bogus",
+    "priority": 5,
+    "table": 5
+   }
+  },
+  {
+   "op": "ruleDelete",
+   "req": {
+    "family": "ipv4",
+    "priority": 1500,
+    "table": 100
+   }
+  },
+  {
+   "op": "neighReplace",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.10",
+    "mac": "02:00:00:00:40:01",
+    "state": "permanent"
+   }
+  },
+  {
+   "op": "neighReplace",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.11",
+    "mac": "02:00:00:00:40:02",
+    "state": "noarp"
+   }
+  },
+  {
+   "op": "neighReplace",
+   "req": {
+    "interface": "vh0",
+    "ip": "2001:db8::10",
+    "mac": "02:00:00:00:40:03"
+   }
+  },
+  {
+   "op": "neighReplace",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.12",
+    "mac": "bogus"
+   }
+  },
+  {
+   "op": "neighReplace",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.12",
+    "mac": "02:00:00:00:40:04",
+    "state": "stale"
+   }
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.10"
+   },
+   "save": "n1"
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.11"
+   }
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "2001:db8::10"
+   }
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.99"
+   }
+  },
+  {
+   "op": "neighDelete",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.10"
+   }
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.10"
+   }
+  },
+  {
+   "op": "neighRestore",
+   "from": "n1"
+  },
+  {
+   "op": "neighSnapshot",
+   "req": {
+    "interface": "vh0",
+    "ip": "192.0.2.10"
+   }
+  },
+  {
+   "op": "neighList",
+   "req": {
+    "interface": "vh0",
+    "family": "ipv4"
+   }
+  },
+  {
+   "op": "neighList",
+   "req": {
+    "interface": "vh0",
+    "family": "all"
+   }
+  },
+  {
+   "op": "neighList",
+   "req": {
+    "interface": "vh0",
+    "family": "ipv6"
+   }
+  },
+  {
+   "op": "neighList",
+   "req": {
+    "interface": "nosuch0",
+    "family": "all"
+   }
+  },
+  {
+   "op": "exec",
+   "req": {
+    "args": [
+     "bridge",
+     "fdb",
+     "add",
+     "02:00:00:00:99:01",
+     "dev",
+     "vp0",
+     "master",
+     "static"
+    ]
+   }
+  },
+  {
+   "op": "exec",
+   "req": {
+    "args": [
+     "bridge",
+     "fdb",
+     "add",
+     "02:00:00:00:99:02",
+     "dev",
+     "vp0",
+     "master",
+     "dynamic"
+    ]
+   }
+  },
+  {
+   "op": "fdbList",
+   "req": {
+    "interface": "br0"
+   },
+   "unordered": true
+  },
+  {
+   "op": "fdbList",
+   "req": {
+    "interface": "vp0"
+   },
+   "unordered": true
+  },
+  {
+   "op": "fdbList",
+   "req": {
+    "interface": "vh0"
+   },
+   "unordered": true
+  },
+  {
+   "op": "linkList",
+   "req": {}
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-d",
+     "-j",
+     "link",
+     "show"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "addr",
+     "show"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "route",
+     "show",
+     "table",
+     "all"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-6",
+     "-j",
+     "route",
+     "show",
+     "table",
+     "all"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "rule",
+     "show"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-6",
+     "-j",
+     "rule",
+     "show"
+    ]
+   },
+   "tag": "before-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "neigh",
+     "show",
+     "nud",
+     "permanent"
+    ]
+   },
+   "tag": "before-delete",
+   "unordered": true
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "neigh",
+     "show",
+     "nud",
+     "noarp"
+    ]
+   },
+   "tag": "before-delete",
+   "unordered": true
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "bridge",
+     "-j",
+     "fdb",
+     "show"
+    ]
+   },
+   "tag": "before-delete",
+   "unordered": true
+  },
+  {
+   "op": "clearMaster",
+   "req": {
+    "name": "vp0"
+   }
+  },
+  {
+   "op": "clearMaster",
+   "req": {
+    "name": "vp0"
+   }
+  },
+  {
+   "op": "linkDelete",
+   "req": {
+    "name": "vl1"
+   }
+  },
+  {
+   "op": "linkDelete",
+   "req": {
+    "name": "nosuch0"
+   }
+  },
+  {
+   "op": "linkDelete",
+   "req": {
+    "name": "dum0"
+   }
+  },
+  {
+   "op": "linkDelete",
+   "req": {
+    "name": "vh0"
+   }
+  },
+  {
+   "op": "linkList",
+   "req": {}
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-d",
+     "-j",
+     "link",
+     "show"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "addr",
+     "show"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "route",
+     "show",
+     "table",
+     "all"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-6",
+     "-j",
+     "route",
+     "show",
+     "table",
+     "all"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "rule",
+     "show"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-6",
+     "-j",
+     "rule",
+     "show"
+    ]
+   },
+   "tag": "after-delete"
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "neigh",
+     "show",
+     "nud",
+     "permanent"
+    ]
+   },
+   "tag": "after-delete",
+   "unordered": true
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "ip",
+     "-j",
+     "neigh",
+     "show",
+     "nud",
+     "noarp"
+    ]
+   },
+   "tag": "after-delete",
+   "unordered": true
+  },
+  {
+   "op": "dump",
+   "req": {
+    "args": [
+     "bridge",
+     "-j",
+     "fdb",
+     "show"
+    ]
+   },
+   "tag": "after-delete",
+   "unordered": true
+  }
+ ]
+}

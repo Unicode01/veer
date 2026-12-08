@@ -1,0 +1,4246 @@
+{
+  "appends": [
+    {
+      "Content": "",
+      "Name": "vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "",
+      "Name": " vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "\n\n",
+      "Name": "vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "\n\n",
+      "Name": " vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "\n\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": " vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": " vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": " vmbr9",
+      "Out": "auto lo\niface lo inet loopback\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "vmbr9",
+      "Out": "auto lo\r\niface lo inet loopback\r\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": " vmbr9",
+      "Out": "auto lo\r\niface lo inet loopback\r\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "vmbr9",
+      "Out": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": " vmbr9",
+      "Out": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "vmbr9",
+      "Out": "# iface vmbr9 inet manual\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": " vmbr9",
+      "Out": "# iface vmbr9 inet manual\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "vmbr9",
+      "Out": "iface vmbr9\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": " vmbr9",
+      "Out": "iface vmbr9\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "vmbr9",
+      "Out": "   iface   vmbr9   inet   manual   \n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": " vmbr9",
+      "Out": "   iface   vmbr9   inet   manual   \n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "vmbr9",
+      "Out": "\tiface vmbr9 inet6 manual\r\n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": " vmbr9",
+      "Out": "\tiface vmbr9 inet6 manual\r\n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "vmbr9",
+      "Out": "iface vmbr99 inet manual\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": " vmbr9",
+      "Out": "iface vmbr99 inet manual\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "vmbr9",
+      "Out": "iface\tvmbr9\tinet\tmanual\n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": " vmbr9",
+      "Out": "iface\tvmbr9\tinet\tmanual\n",
+      "Existed": true,
+      "Err": ""
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "vmbr9",
+      "Out": "allow-hotplug vmbr9\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": " vmbr9",
+      "Out": "allow-hotplug vmbr9\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": " vmbr9",
+      "Out": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "vmbr9",
+      "Out": "auto lo\n \n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": " vmbr9",
+      "Out": "auto lo\n \n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "vmbr9",
+      "Out": "auto lo\n\n \n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": " vmbr9",
+      "Out": "auto lo\n\n \n\n# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Existed": false,
+      "Err": ""
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "vmbr9 (no mac)",
+      "Out": "",
+      "Existed": false,
+      "Err": "bridge \"vmbr9\" has no usable ethernet address"
+    }
+  ],
+  "blocks": [
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbr9",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbr9\nauto vmbr9\niface vmbr9 inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbr9\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": " vmbr9 ",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbr9\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge name is required",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br\"x\nauto br\"x\niface br\"x inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br\"x\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br\"x",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br\\\"x\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge br-lan\nauto br-lan\niface br-lan inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge br-lan\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "br-lan",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"br-lan\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:aa:bb:cc:dd:ee",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:aa:bb:cc:dd:ee\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "bc:24:11:31:53:db",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether bc:24:11:31:53:db\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 1500\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "02:00:00:00:00:00:00:01",
+      "Block": "# BEGIN forward managed bridge vmbré\nauto vmbré\niface vmbré inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\thwaddress ether 02:00:00:00:00:00:00:01\n\tmtu 9000\n\tbridge-vlan-aware yes\n# END forward managed bridge vmbré\n",
+      "Err": "",
+      "IsIssue": false
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "00:00:00:00:00:00:00:01",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 0,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 1500,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": -1,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": false,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    },
+    {
+      "Name": "vmbré",
+      "MTU": 9000,
+      "VLAN": true,
+      "HW": "aa:bb:cc",
+      "Block": "",
+      "Err": "bridge \"vmbré\" has no usable ethernet address",
+      "IsIssue": true
+    }
+  ],
+  "defines": [
+    {
+      "Content": "",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "\n\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "\n\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "\n\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "\n\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "\n\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "lo",
+      "Want": true
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "lo",
+      "Want": true
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "lo",
+      "Want": true
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\niface lo inet loopback\n\n\n\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "lo",
+      "Want": true
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\r\niface lo inet loopback\r\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "source /etc/network/interfaces.d/*\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 10.0.0.2/24\n",
+      "Name": "vmbr0",
+      "Want": true
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "# iface vmbr9 inet manual\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr9\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "vmbr9",
+      "Want": true
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": " vmbr9 ",
+      "Want": true
+    },
+    {
+      "Content": "   iface   vmbr9   inet   manual   \n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "vmbr9",
+      "Want": true
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": " vmbr9 ",
+      "Want": true
+    },
+    {
+      "Content": "\tiface vmbr9 inet6 manual\r\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "iface vmbr99 inet manual\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "vmbr9",
+      "Want": true
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": " vmbr9 ",
+      "Want": true
+    },
+    {
+      "Content": "iface\tvmbr9\tinet\tmanual\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "allow-hotplug vmbr9\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "# BEGIN forward managed bridge vmbr8\nauto vmbr8\niface vmbr8 inet manual\n\tbridge-ports none\n# END forward managed bridge vmbr8\n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n \n",
+      "Name": "vmbr0",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "vmbr9",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "lo",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": " vmbr9 ",
+      "Want": false
+    },
+    {
+      "Content": "auto lo\n\n \n\n",
+      "Name": "vmbr0",
+      "Want": false
+    }
+  ]
+}

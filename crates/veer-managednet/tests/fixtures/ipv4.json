@@ -1,0 +1,4096 @@
+{
+  "cidrs": [
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.77/24",
+      "CIDR": "192.0.2.77/24",
+      "ServerIP": "192.0.2.77",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.254/24",
+      "CIDR": "192.0.2.254/24",
+      "ServerIP": "192.0.2.254",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.0/24",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Input": "192.0.2.255/24",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Input": "10.0.0.1/8",
+      "CIDR": "10.0.0.1/8",
+      "ServerIP": "10.0.0.1",
+      "Subnet": "10.0.0.0/8",
+      "Err": ""
+    },
+    {
+      "Input": "10.1.2.3/30",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Input": "10.1.2.1/30",
+      "CIDR": "10.1.2.1/30",
+      "ServerIP": "10.1.2.1",
+      "Subnet": "10.1.2.0/30",
+      "Err": ""
+    },
+    {
+      "Input": "10.1.2.2/30",
+      "CIDR": "10.1.2.2/30",
+      "ServerIP": "10.1.2.2",
+      "Subnet": "10.1.2.0/30",
+      "Err": ""
+    },
+    {
+      "Input": "10.1.2.0/31",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Input": "10.1.2.1/31",
+      "CIDR": "10.1.2.1/31",
+      "ServerIP": "10.1.2.1",
+      "Subnet": "10.1.2.0/31",
+      "Err": ""
+    },
+    {
+      "Input": "10.1.2.1/32",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Input": "10.1.2.1/29",
+      "CIDR": "10.1.2.1/29",
+      "ServerIP": "10.1.2.1",
+      "Subnet": "10.1.2.0/29",
+      "Err": ""
+    },
+    {
+      "Input": "10.1.2.6/29",
+      "CIDR": "10.1.2.6/29",
+      "ServerIP": "10.1.2.6",
+      "Subnet": "10.1.2.0/29",
+      "Err": ""
+    },
+    {
+      "Input": "::ffff:192.0.2.1/120",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "2001:db8::1/64",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "192.0.2.1",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "192.0.2.1/33",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "192.0.2.1/024",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr is required"
+    },
+    {
+      "Input": " 192.0.2.9/16 ",
+      "CIDR": "192.0.2.9/16",
+      "ServerIP": "192.0.2.9",
+      "Subnet": "192.0.0.0/16",
+      "Err": ""
+    },
+    {
+      "Input": "0.0.0.1/0",
+      "CIDR": "0.0.0.1/0",
+      "ServerIP": "0.0.0.1",
+      "Subnet": "0.0.0.0/0",
+      "Err": ""
+    },
+    {
+      "Input": "192.168.1.1/23",
+      "CIDR": "192.168.1.1/23",
+      "ServerIP": "192.168.1.1",
+      "Subnet": "192.168.0.0/23",
+      "Err": ""
+    },
+    {
+      "Input": "172.16.0.1/12",
+      "CIDR": "172.16.0.1/12",
+      "ServerIP": "172.16.0.1",
+      "Subnet": "172.16.0.0/12",
+      "Err": ""
+    },
+    {
+      "Input": "01.2.3.4/24",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "1.2.3.4/x",
+      "CIDR": "",
+      "ServerIP": "",
+      "Subnet": "",
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "10.0.0.1/8",
+      "CIDR": "10.0.0.1/8",
+      "ServerIP": "10.0.0.1",
+      "Subnet": "10.0.0.0/8",
+      "Err": ""
+    },
+    {
+      "Input": "10.0.0.1/8",
+      "CIDR": "10.0.0.1/8",
+      "ServerIP": "10.0.0.1",
+      "Subnet": "10.0.0.0/8",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.77/24",
+      "CIDR": "192.0.2.77/24",
+      "ServerIP": "192.0.2.77",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    },
+    {
+      "Input": "192.0.2.1/24",
+      "CIDR": "192.0.2.1/24",
+      "ServerIP": "192.0.2.1",
+      "Subnet": "192.0.2.0/24",
+      "Err": ""
+    }
+  ],
+  "literals": [
+    {
+      "Input": "1.2.3.4",
+      "Out": "1.2.3.4",
+      "Err": ""
+    },
+    {
+      "Input": " 1.2.3.4 ",
+      "Out": "1.2.3.4",
+      "Err": ""
+    },
+    {
+      "Input": "0.0.0.0",
+      "Out": "",
+      "Err": "must be a specific IPv4 address"
+    },
+    {
+      "Input": "::",
+      "Out": "",
+      "Err": "must be a valid IPv4 address"
+    },
+    {
+      "Input": "::ffff:1.2.3.4",
+      "Out": "1.2.3.4",
+      "Err": ""
+    },
+    {
+      "Input": "2001:db8::1",
+      "Out": "",
+      "Err": "must be a valid IPv4 address"
+    },
+    {
+      "Input": "",
+      "Out": "",
+      "Err": "must be a valid IPv4 address"
+    },
+    {
+      "Input": "1.2.3",
+      "Out": "",
+      "Err": "must be a valid IPv4 address"
+    },
+    {
+      "Input": "255.255.255.255",
+      "Out": "255.255.255.255",
+      "Err": ""
+    },
+    {
+      "Input": "001.2.3.4",
+      "Out": "",
+      "Err": "must be a valid IPv4 address"
+    }
+  ],
+  "plans": [
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.77/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.77/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.77/24",
+          "ServerIP": "192.0.2.77",
+          "Gateway": "192.0.2.77",
+          "PoolStart": "192.0.2.78",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.254/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.254/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.254/24",
+          "ServerIP": "192.0.2.254",
+          "Gateway": "192.0.2.254",
+          "PoolStart": "192.0.2.1",
+          "PoolEnd": "192.0.2.253",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.0/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.255/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.0.0.1/8",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 pool cannot contain more than 65536 addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.3/30",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.1/30",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "10.1.2.1/30"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "10.1.2.1/30",
+          "ServerIP": "10.1.2.1",
+          "Gateway": "10.1.2.1",
+          "PoolStart": "10.1.2.2",
+          "PoolEnd": "10.1.2.2",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.2/30",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "10.1.2.2/30"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "10.1.2.2/30",
+          "ServerIP": "10.1.2.2",
+          "Gateway": "10.1.2.2",
+          "PoolStart": "10.1.2.1",
+          "PoolEnd": "10.1.2.1",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.0/31",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.1/31",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr does not leave room for a dhcp pool"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.1/32",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must use a usable host address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.1/29",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "10.1.2.1/29"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "10.1.2.1/29",
+          "ServerIP": "10.1.2.1",
+          "Gateway": "10.1.2.1",
+          "PoolStart": "10.1.2.2",
+          "PoolEnd": "10.1.2.6",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.1.2.6/29",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "10.1.2.6/29"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "10.1.2.6/29",
+          "ServerIP": "10.1.2.6",
+          "Gateway": "10.1.2.6",
+          "PoolStart": "10.1.2.1",
+          "PoolEnd": "10.1.2.5",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "::ffff:192.0.2.1/120",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "2001:db8::1/64",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/33",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/024",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr is required"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": " 192.0.2.9/16 ",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.9/16"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.9/16",
+          "ServerIP": "192.0.2.9",
+          "Gateway": "192.0.2.9",
+          "PoolStart": "192.0.2.10",
+          "PoolEnd": "192.0.255.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "0.0.0.1/0",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4 pool cannot contain more than 65536 addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.168.1.1/23",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.168.1.1/23"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.168.1.1/23",
+          "ServerIP": "192.168.1.1",
+          "Gateway": "192.168.1.1",
+          "PoolStart": "192.168.1.2",
+          "PoolEnd": "192.168.1.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "172.16.0.1/12",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 pool cannot contain more than 65536 addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "01.2.3.4/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "1.2.3.4/x",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_cidr must be a valid IPv4 CIDR"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "192.0.2.1",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": " 192.0.2.1 ",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "192.0.2.2",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_gateway must match the host address in ipv4_cidr"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "0.0.0.0",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_gateway must be a specific IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "bogus",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_gateway must be a valid IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "::ffff:192.0.2.1",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "2001:db8::1",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_gateway must be a valid IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.100",
+        "IPv4PoolEnd": "192.0.2.120",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.100",
+          "PoolEnd": "192.0.2.120",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.120",
+        "IPv4PoolEnd": "192.0.2.100",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_pool_start must be less than or equal to ipv4_pool_end"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.0",
+        "IPv4PoolEnd": "192.0.2.10",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 pool must not include the gateway address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.2",
+        "IPv4PoolEnd": "192.0.2.255",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4 pool must use usable host addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.1",
+        "IPv4PoolEnd": "192.0.2.10",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 pool must not include the gateway address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.2",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "192.0.2.50",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.50",
+          "DNSServers": null,
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.3.1",
+        "IPv4PoolEnd": "192.0.3.2",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_pool_start and ipv4_pool_end must stay inside ipv4_cidr"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "bogus",
+        "IPv4PoolEnd": "192.0.2.3",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_pool_start must be a valid IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.3",
+        "IPv4PoolEnd": "0.0.0.0",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_pool_end must be a specific IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.50",
+        "IPv4PoolEnd": "192.0.2.50",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.50",
+          "PoolEnd": "192.0.2.50",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.0.0.1/8",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "10.0.0.2",
+        "IPv4PoolEnd": "10.1.0.1",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "10.0.0.1/8"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "10.0.0.1/8",
+          "ServerIP": "10.0.0.1",
+          "Gateway": "10.0.0.1",
+          "PoolStart": "10.0.0.2",
+          "PoolEnd": "10.1.0.1",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "10.0.0.1/8",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "10.0.0.2",
+        "IPv4PoolEnd": "10.1.0.2",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4 pool cannot contain more than 65536 addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.77/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "192.0.2.10",
+        "IPv4PoolEnd": "192.0.2.100",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 pool must not include the gateway address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1, 8.8.8.8",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "1.1.1.1",
+            "8.8.8.8"
+          ],
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "8.8.8.8;1.1.1.1\n9.9.9.9\t1.1.1.1",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.9.9.9"
+          ],
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "  ",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1,,",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "1.1.1.1"
+          ],
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1 2001:db8::1",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_dns_servers must be a valid IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "0.0.0.0",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4_dns_servers must be a specific IPv4 address"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "1.1.1.1",
+            "1.1.1.2",
+            "1.1.1.3",
+            "1.1.1.4",
+            "1.1.1.5",
+            "1.1.1.6",
+            "1.1.1.7",
+            "1.1.1.8"
+          ],
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8,1.1.1.9",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "ipv4_dns_servers cannot contain more than 8 addresses"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "1.1.1.1,1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5,1.1.1.6,1.1.1.7,1.1.1.8",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "1.1.1.1",
+            "1.1.1.2",
+            "1.1.1.3",
+            "1.1.1.4",
+            "1.1.1.5",
+            "1.1.1.6",
+            "1.1.1.7",
+            "1.1.1.8"
+          ],
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "10.0.0.10 10.0.0.9 10.0.0.100",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "10.0.0.10",
+            "10.0.0.100",
+            "10.0.0.9"
+          ],
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "::ffff:8.8.4.4",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "create",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": [
+            "8.8.4.4"
+          ],
+          "Reservations": [
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:00",
+              "IPv4Address": "192.0.2.10",
+              "Remark": ""
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:ff",
+              "IPv4Address": "192.0.2.10",
+              "Remark": "vm"
+            },
+            {
+              "MACAddress": "aa:bb:cc:dd:ee:01",
+              "IPv4Address": "192.0.2.9",
+              "Remark": ""
+            }
+          ]
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": false,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 is disabled"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": false,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": null,
+      "Err": "ipv4 is disabled"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "",
+        "Bridge": "  ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": [
+        {
+          "ID": 1,
+          "ManagedNetworkID": 1,
+          "MACAddress": " aa:bb:cc:dd:ee:ff ",
+          "IPv4Address": "192.0.2.10",
+          "Remark": " vm "
+        },
+        {
+          "ID": 2,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:01",
+          "IPv4Address": "192.0.2.9",
+          "Remark": ""
+        },
+        {
+          "ID": 3,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:00",
+          "IPv4Address": "192.0.2.10",
+          "Remark": ""
+        },
+        {
+          "ID": 4,
+          "ManagedNetworkID": 1,
+          "MACAddress": "",
+          "IPv4Address": "192.0.2.11",
+          "Remark": ""
+        },
+        {
+          "ID": 5,
+          "ManagedNetworkID": 1,
+          "MACAddress": "aa:bb:cc:dd:ee:02",
+          "IPv4Address": " ",
+          "Remark": ""
+        }
+      ],
+      "Plan": null,
+      "Err": "bridge is required"
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": " Existing ",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 9000,
+        "BridgeVLANAware": true,
+        "UplinkInterface": " eno1 ",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": true
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "existing",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "eno1",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "eno1",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": true,
+        "SkipAddressManagement": true
+      },
+      "Err": ""
+    },
+    {
+      "Network": {
+        "ID": 1,
+        "Name": " lab ",
+        "BridgeMode": "weird",
+        "Bridge": " vmbr0 ",
+        "BridgeMTU": 0,
+        "BridgeVLANAware": false,
+        "UplinkInterface": "",
+        "IPv4Enabled": true,
+        "IPv4CIDR": "192.0.2.1/24",
+        "IPv4Gateway": "",
+        "IPv4PoolStart": "",
+        "IPv4PoolEnd": "",
+        "IPv4DNSServers": "",
+        "IPv6Enabled": false,
+        "IPv6ParentInterface": "",
+        "IPv6ParentPrefix": "",
+        "IPv6AssignmentMode": "",
+        "AutoEgressNAT": false,
+        "Remark": "",
+        "Enabled": true,
+        "SkipIPv4AddressManagement": false
+      },
+      "Reservations": null,
+      "Plan": {
+        "ID": 1,
+        "Name": "lab",
+        "BridgeMode": "weird",
+        "Bridge": "vmbr0",
+        "UplinkInterface": "",
+        "AddressSpec": {
+          "InterfaceName": "vmbr0",
+          "CIDR": "192.0.2.1/24"
+        },
+        "DHCPv4": {
+          "Bridge": "vmbr0",
+          "UplinkInterface": "",
+          "ServerCIDR": "192.0.2.1/24",
+          "ServerIP": "192.0.2.1",
+          "Gateway": "192.0.2.1",
+          "PoolStart": "192.0.2.2",
+          "PoolEnd": "192.0.2.254",
+          "DNSServers": null,
+          "Reservations": null
+        },
+        "NeedsForwarding": false,
+        "SkipAddressManagement": false
+      },
+      "Err": ""
+    }
+  ],
+  "reserved": [
+    {
+      "IP": "192.0.2.0",
+      "Network": "192.0.2.0/24",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "192.0.2.0/24",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "192.0.2.0/24",
+      "Want": false
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "192.0.2.0/24",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.0",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "10.1.2.0/30",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "10.1.2.0/30",
+      "Want": true
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "10.1.2.0/30",
+      "Want": false
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "10.1.2.0/30",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.0",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "10.1.2.0/31",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "10.1.2.0/31",
+      "Want": false
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "10.1.2.0/31",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.0",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "10.1.2.1/32",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "10.1.2.1/32",
+      "Want": false
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "10.1.2.1/32",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.0",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "0.0.0.0/0",
+      "Want": false
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "0.0.0.0/0",
+      "Want": true
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "0.0.0.0/0",
+      "Want": true
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "0.0.0.0/0",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.0",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.255",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "192.0.2.1",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.0",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.1",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "10.1.2.3",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "255.255.255.255",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "0.0.0.0",
+      "Network": "2001:db8::/64",
+      "Want": true
+    },
+    {
+      "IP": "2001:db8::",
+      "Network": "2001:db8::/64",
+      "Want": true
+    }
+  ]
+}

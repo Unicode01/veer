@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Builds what the tests and a development binary need besides Go code: the
+# Builds what the tests and a development binary need besides Rust code: the
 # core and bundled plugin eBPF objects, and the native plugins with the
 # plugin worker veer embeds (for this host's target; VEER_NATIVE_TRIPLES
 # overrides it).

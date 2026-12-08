@@ -1,0 +1,1194 @@
+// Copy to internal/app/zz_riir_plugin_manifest_fixture_test.go in a scratch
+// checkout of riir-go-baseline (with the plugins' built .o files copied in
+// for the object cases) and run from internal/app:
+//
+//	RIIR_PLUGIN_MANIFEST_CASES=cases.json go test -run '^TestRIIRPluginManifestGenerateCases$' .
+//	RIIR_PLUGIN_MANIFEST_CASES=cases.json RIIR_PLUGIN_MANIFEST_RESULTS=results.jsonl go test -run '^TestRIIRPluginManifestFixtures$' .
+//
+// The first writes crates/veer-app/tests/fixtures/plugin_manifest/cases.json,
+// the second results.jsonl. The functions compared here are portable; the
+// object cases read the repository's plugins/*/*.o and record their sha256
+// so a rebuilt object is skipped, not compared.
+
+package app
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
+
+type riirManifestCase struct {
+	Op   string          `json:"op"`
+	Name string          `json:"name"`
+	Data json.RawMessage `json:"data"`
+}
+
+type riirManifestResult struct {
+	Op     string          `json:"op"`
+	Name   string          `json:"name"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// ---- case generation ----
+
+func riirDeepCopy(v any) any {
+	data, _ := json.Marshal(v)
+	var out any
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+func riirSetPath(doc map[string]any, path string, value any) {
+	parts := strings.Split(path, ".")
+	current := doc
+	for _, part := range parts[:len(parts)-1] {
+		next, ok := current[part].(map[string]any)
+		if !ok {
+			next = map[string]any{}
+			current[part] = next
+		}
+		current = next
+	}
+	last := parts[len(parts)-1]
+	if value == riirDelete {
+		delete(current, last)
+		return
+	}
+	current[last] = value
+}
+
+var riirDelete = &struct{}{}
+
+func riirJSON(v any) json.RawMessage {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func riirManifestBases() map[string]map[string]any {
+	return map[string]map[string]any{
+		"pipeline": {"api_version": "v1", "id": "edge_plugin", "name": "Edge Plugin", "version": "1.0.0", "kind": "pipeline"},
+		"js":       {"api_version": "v1", "id": "js_plugin", "name": "JS", "version": "0.1.0", "kind": "control", "control": map[string]any{"main": "control.js", "permissions": []any{"kv"}}},
+		"native": {"api_version": "v1", "id": "native_plugin", "name": "Native", "version": "2.3.4", "kind": "control", "stability": "preview",
+			"control": map[string]any{
+				"library":     map[string]any{"x86_64-linux-gnu": map[string]any{"path": "lib/x86_64-linux-gnu/libnative.so"}, "aarch64-linux-musl": map[string]any{"path": "lib/aarch64-linux-musl/libnative.so", "sha256": strings.Repeat("ab", 32)}},
+				"permissions": []any{"kv", "plugin.register", "resource", "event", "worker"},
+				"register": map[string]any{
+					"capabilities": []any{"wan"},
+					"resources":    []any{map[string]any{"id": "sessions", "methods": []any{"list", "get"}}},
+					"actions":      []any{map[string]any{"id": "apply", "runtime_update": "runtime_apply"}, map[string]any{"id": "status", "when": map[string]any{"feature": "control.native.v1"}}},
+				},
+			}},
+	}
+}
+
+type riirMutation struct {
+	name  string
+	path  string
+	value any
+}
+
+func riirManifestMutations() []riirMutation {
+	long := strings.Repeat("a", 64)
+	tooLong := strings.Repeat("a", 65)
+	m := []riirMutation{
+		{"api_version upper", "api_version", " V1 "}, {"api_version empty", "api_version", ""}, {"api_version v2", "api_version", "v2"},
+		{"id upper", "id", " Edge_Plugin "}, {"id long", "id", long}, {"id too long", "id", tooLong}, {"id dot", "id", "a.b"},
+		{"id leading dash", "id", "-a"}, {"id veer", "id", "veer"}, {"id veer_core", "id", "VEER_CORE"}, {"id empty", "id", ""}, {"id unicode", "id", "plüg"},
+		{"name blank", "name", "   "}, {"name trimmed", "name", "  Edge  "}, {"name missing", "name", riirDelete},
+		{"version blank", "version", " "}, {"version missing", "version", riirDelete}, {"version prerelease", "version", "1.2.3-beta.1+build.7"},
+		{"version v prefix", "version", "v1.2.3"}, {"version short", "version", "1.2"}, {"version leading zero", "version", "01.2.3"},
+		{"version bad pre", "version", "1.2.3-"}, {"version zero pre", "version", "1.2.3-01"}, {"version bad meta", "version", "1.2.3+a..b"},
+		{"version huge", "version", "99999999999999999999.0.0"}, {"version spaces", "version", " 1.0.0 "}, {"version letters", "version", "latest"},
+		{"version long", "version", "1.0.0-" + strings.Repeat("a", 260)}, {"version number", "version", 1},
+		{"description trimmed", "description", "  hello \n"}, {"kind upper", "kind", " Control "}, {"kind empty", "kind", ""}, {"kind bad", "kind", "daemon"},
+		{"stability preview", "stability", "Preview"}, {"stability bad", "stability", "production"}, {"stability deprecated", "stability", "deprecated"},
+		{"compat full", "compatibility", map[string]any{"runtime": ">=1.0.0 <2.0.0", "tc_pipeline_abi": 2, "control_api_abi": 1, "os": []any{"Linux", "linux", " "}, "architectures": []any{"arm64", "amd64"}, "kernel": ">=5.10.0", "features": []any{"dataplane.tc_pipeline.v2", "control.native.v1"}}},
+		{"compat bad runtime", "compatibility", map[string]any{"runtime": "not-a-range"}},
+		{"compat blank runtime", "compatibility", map[string]any{"runtime": "  "}},
+		{"compat star", "compatibility", map[string]any{"runtime": "*", "kernel": "5.x"}},
+		{"compat range", "compatibility", map[string]any{"runtime": "1.0 - 2.0", "kernel": "~5.10 || ^6"}},
+		{"compat negative tc", "compatibility", map[string]any{"tc_pipeline_abi": -1}},
+		{"compat negative control", "compatibility", map[string]any{"control_api_abi": -2}},
+		{"compat bad os token", "compatibility", map[string]any{"os": []any{"Linux OS"}}},
+		{"compat bad arch token", "compatibility", map[string]any{"architectures": []any{"_x"}}},
+		{"compat bad kernel", "compatibility", map[string]any{"kernel": ">= five"}},
+		{"compat bad feature", "compatibility", map[string]any{"features": []any{"Feature!"}}},
+		{"compat unknown field", "compatibility", map[string]any{"runtime_api": "1"}},
+		{"compat null", "compatibility", nil},
+		{"compat long constraint", "compatibility", map[string]any{"runtime": strings.Repeat(">=1.0.0 ", 70)}},
+		{"compat many groups", "compatibility", map[string]any{"runtime": strings.Repeat("1.0.0 || ", 32) + "2"}},
+		{"compat improper", "compatibility", map[string]any{"runtime": ">=1.0.0 garbage"}},
+		{"compat wrong type", "compatibility", map[string]any{"os": "linux"}},
+		{"deps ok", "dependencies", []any{map[string]any{"id": "Wan_Core", "version": ">=1.2.0 <2.0.0"}, map[string]any{"id": "helper", "optional": true}}},
+		{"deps self", "dependencies", []any{map[string]any{"id": "edge_plugin"}}},
+		{"deps reserved", "dependencies", []any{map[string]any{"id": "veer_core"}}},
+		{"deps duplicate", "dependencies", []any{map[string]any{"id": "a"}, map[string]any{"id": " A "}}},
+		{"deps bad id", "dependencies", []any{map[string]any{"id": "a b"}}},
+		{"deps bad version", "dependencies", []any{map[string]any{"id": "a", "version": "x.y.z.w"}}},
+		{"deps unknown", "dependencies", []any{map[string]any{"id": "a", "min": "1"}}},
+		{"conflicts ok", "conflicts", []any{map[string]any{"id": "legacy", "version": "<1.0.0"}, map[string]any{"id": "aaa"}}},
+		{"conflicts reserved", "conflicts", []any{map[string]any{"id": "veer"}}},
+		{"conflicts duplicate", "conflicts", []any{map[string]any{"id": "x"}, map[string]any{"id": "x", "version": "1"}}},
+		{"conflicts self", "conflicts", []any{map[string]any{"id": "EDGE_PLUGIN"}}},
+		{"conflicts bad version", "conflicts", []any{map[string]any{"id": "x", "version": "!"}}},
+		{"runtime owned hooks", "hooks", []any{}}, {"runtime owned ui", "ui", map[string]any{}}, {"runtime owned metadata", "metadata", 1},
+		{"unknown top", "typo", true}, {"unknown case", "Name", "x"},
+		{"control empty", "control", map[string]any{}},
+		{"control only permissions", "control", map[string]any{"permissions": []any{"kv"}}},
+		{"control main traversal", "control", map[string]any{"main": "../control.js"}},
+		{"control main dot", "control", map[string]any{"main": "./scripts/../control.js", "sha256": strings.ToUpper(strings.Repeat("ab", 32))}},
+		{"control bad sha", "control", map[string]any{"main": "control.js", "sha256": "abc"}},
+		{"control js worker", "control", map[string]any{"main": "control.js", "worker": "shared"}},
+		{"control js register", "control", map[string]any{"main": "control.js", "register": map[string]any{}}},
+		{"control js upgrade", "control", map[string]any{"main": "control.js", "upgrade_state": true}},
+		{"control main absolute", "control", map[string]any{"main": "/etc/passwd"}},
+		{"control resolved cleared", "control", map[string]any{"main": "c.js", "resolved_sha256": "x"}},
+		{"control unknown", "control", map[string]any{"main": "c.js", "mian": "x"}},
+		{"control bad permission", "control", map[string]any{"main": "c.js", "permissions": []any{"root"}}},
+		{"control bad permission token", "control", map[string]any{"main": "c.js", "permissions": []any{"Net Admin"}}},
+		{"control permissions sorted", "control", map[string]any{"main": "c.js", "permissions": []any{"Timer", "kv", "KV", " ", "blob"}}},
+		{"resource access ok", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "Z_Plugin", "resource": "Settings", "methods": []any{"GET", "list", "get"}}, map[string]any{"plugin": "a", "resource": "x", "methods": []any{"delete"}}}}},
+		{"resource access no permission", "control", map[string]any{"main": "c.js", "resource_access": []any{map[string]any{"plugin": "a", "resource": "x", "methods": []any{"get"}}}}},
+		{"resource access reserved resource", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "__secret", "methods": []any{"get"}}}}},
+		{"resource access reserved plugin", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "veer", "resource": "x", "methods": []any{"get"}}}}},
+		{"resource access bad plugin", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "", "resource": "x", "methods": []any{"get"}}}}},
+		{"resource access bad resource", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "x y", "methods": []any{"get"}}}}},
+		{"resource access empty methods", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "x", "methods": []any{" "}}}}},
+		{"resource access missing methods", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "x"}}}},
+		{"resource access bad method", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "x", "methods": []any{"execute"}}}}},
+		{"resource access duplicate", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.resource"}, "resource_access": []any{map[string]any{"plugin": "a", "resource": "x", "methods": []any{"get"}}, map[string]any{"plugin": "A", "resource": "X", "methods": []any{"list"}}}}},
+		{"action access ok", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.action"}, "action_access": []any{map[string]any{"plugin": "b", "actions": []any{"Z", "apply"}}, map[string]any{"plugin": "b", "actions": []any{"teardown"}}, map[string]any{"plugin": "a", "actions": []any{"x"}}}}},
+		{"action access duplicate", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.action"}, "action_access": []any{map[string]any{"plugin": "b", "actions": []any{"x"}}, map[string]any{"plugin": "b", "actions": []any{"y", "x"}}}}},
+		{"action access no permission", "control", map[string]any{"main": "c.js", "action_access": []any{map[string]any{"plugin": "b", "actions": []any{"x"}}}}},
+		{"action access empty", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.action"}, "action_access": []any{map[string]any{"plugin": "b", "actions": []any{}}}}},
+		{"action access bad action", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.action"}, "action_access": []any{map[string]any{"plugin": "b", "actions": []any{"a/b"}}}}},
+		{"event access ok", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "Other", "topic_prefixes": []any{"plugin.other.z", " PLUGIN.OTHER. ", "plugin.other.a"}}}}},
+		{"event access no plugin.event", "control", map[string]any{"main": "c.js", "permissions": []any{"event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.o"}}}}},
+		{"event access no worker", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.o"}}}}},
+		{"event access lifecycle", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.lifecycle"}}}}},
+		{"event access other plugin", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.x.y"}}}}},
+		{"event access duplicate", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.o.a", "plugin.o.a."}}}}},
+		{"event access empty prefixes", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{}}}}},
+		{"event access bad topic", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "o", "topic_prefixes": []any{"plugin.o.-x"}}}}},
+		{"event access reserved", "control", map[string]any{"main": "c.js", "permissions": []any{"plugin.event", "event", "worker"}, "event_access": []any{map[string]any{"plugin": "veer_core", "topic_prefixes": []any{"plugin.veer_core"}}}}},
+		{"net access ok", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin", "net.dns", "net.http", "net.udp", "net.tcp"}, "net_access": []any{
+			map[string]any{"interfaces": []any{"Veer*", "eth0", "eth0"}, "operations": []any{"Link.Create", "addr.write", "link.create"}},
+			map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns", "http"}, "remote_hosts": []any{"Example.COM.", "*.example.org", "*", "*"}, "remote_ports": []any{443, 53, 443}},
+			map[string]any{"interfaces": []any{"wan*"}, "operations": []any{"udp", "tcp"}, "remote_cidrs": []any{"10.1.2.3/8", " 2001:DB8::1/32 ", "192.0.2.1", "fe80::1%eth0"}},
+		}}},
+		{"net access no access", "control", map[string]any{"main": "c.js", "permissions": []any{"net.l2"}}},
+		{"net access l2 without permission", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"eth*"}, "operations": []any{"l2"}}}}},
+		{"net access admin op without permission", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"eth*"}, "operations": []any{"dns", "route.write"}}}}},
+		{"net access bad op", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"eth*"}, "operations": []any{"root"}}}}},
+		{"net access empty interfaces", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{" "}, "operations": []any{"link.read"}}}}},
+		{"net access bad interface", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"eth 0"}, "operations": []any{"link.read"}}}}},
+		{"net access long interface", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"abcdefghijklmnop"}, "operations": []any{"link.read"}}}}},
+		{"net access long wildcard", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"abcdefghijklmnop*"}, "operations": []any{"link.read"}}}}},
+		{"net access remote host tcp", "control", map[string]any{"main": "c.js", "permissions": []any{"net.tcp"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"tcp"}, "remote_hosts": []any{"a.com"}}}}},
+		{"net access remote without endpoint op", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"link.read"}, "remote_ports": []any{1}}}}},
+		{"net access bad port", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns"}, "remote_ports": []any{0}}}}},
+		{"net access bad host", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns"}, "remote_hosts": []any{"a..b"}}}}},
+		{"net access bad wildcard host", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns"}, "remote_hosts": []any{"a.*.com"}}}}},
+		{"net access double wildcard host", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns"}, "remote_hosts": []any{"*.*.com"}}}}},
+		{"net access bad wildcard base", "control", map[string]any{"main": "c.js", "permissions": []any{"net.dns"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"dns"}, "remote_hosts": []any{"*.-a.com"}}}}},
+		{"net access mapped cidr", "control", map[string]any{"main": "c.js", "permissions": []any{"net.udp"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"udp"}, "remote_cidrs": []any{"::ffff:1.2.3.4"}}}}},
+		{"net access leading zero cidr", "control", map[string]any{"main": "c.js", "permissions": []any{"net.udp"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"udp"}, "remote_cidrs": []any{"10.0.0.0/08"}}}}},
+		{"net access zone prefix", "control", map[string]any{"main": "c.js", "permissions": []any{"net.udp"}, "net_access": []any{map[string]any{"interfaces": []any{"*"}, "operations": []any{"udp"}, "remote_cidrs": []any{"fe80::1%eth0/64"}}}}},
+		{"net access duplicate entry", "control", map[string]any{"main": "c.js", "permissions": []any{"net.admin"}, "net_access": []any{map[string]any{"interfaces": []any{"a"}, "operations": []any{"link.read"}}, map[string]any{"interfaces": []any{"a", "a"}, "operations": []any{"Link.Read"}}}}},
+		{"namespace ok", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}, "namespace_access": []any{"Vpn*", "vpn*", " ", "lab.1"}}},
+		{"namespace missing", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}}},
+		{"namespace without permission", "control", map[string]any{"main": "c.js", "permissions": []any{"kv"}, "namespace_access": []any{"x"}}},
+		{"namespace bad", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}, "namespace_access": []any{"a/b"}}},
+		{"namespace reserved", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}, "namespace_access": []any{".."}}},
+		{"namespace char", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}, "namespace_access": []any{"a!"}}},
+		{"namespace empty", "control", map[string]any{"main": "c.js", "permissions": []any{"net.namespace"}, "namespace_access": []any{" "}}},
+		{"tuntap needs both", "control", map[string]any{"main": "c.js", "permissions": []any{"net.tuntap"}, "net_access": []any{map[string]any{"interfaces": []any{"tun*"}, "operations": []any{"tuntap"}}}}},
+		{"tuntap ok", "control", map[string]any{"main": "c.js", "permissions": []any{"net.tuntap"}, "namespace_access": []any{"*"}, "net_access": []any{map[string]any{"interfaces": []any{"tun*"}, "operations": []any{"tuntap"}}}}},
+		{"native ok", "control", map[string]any{"library": map[string]any{" X86_64-LINUX-GNU ": map[string]any{"path": "./lib/a.so", "sha256": strings.ToUpper(strings.Repeat("cd", 32))}}, "worker": " Group-1 ", "upgrade_state": true, "permissions": []any{"kv"}}},
+		{"native register only", "control", map[string]any{"register": map[string]any{"ui": map[string]any{"static_dir": "web", "entry": "index.html"}}}},
+		{"native register empty", "control", map[string]any{"register": map[string]any{}}},
+		{"native bad target", "control", map[string]any{"library": map[string]any{"riscv64-linux-gnu": map[string]any{"path": "x.so"}}}},
+		{"native empty path", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": " "}}}},
+		{"native escaping path", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "../x.so"}}}},
+		{"native bad sha", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so", "sha256": "zz"}}}},
+		{"native main and library", "control", map[string]any{"main": "c.js", "library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so"}}}},
+		{"native sha on control", "control", map[string]any{"sha256": strings.Repeat("a", 64), "library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so"}}}},
+		{"native bad worker", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so"}}, "worker": "Bad Name"}},
+		{"native dedicated", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so"}}, "worker": "DEDICATED"}},
+		{"native library unknown field", "control", map[string]any{"library": map[string]any{"x86_64-linux-gnu": map[string]any{"path": "x.so", "hash": "x"}}}},
+		{"register bad entry", "control", map[string]any{"register": map[string]any{"actions": []any{[]any{1}}}}},
+		{"register null entry", "control", map[string]any{"register": map[string]any{"hooks": []any{nil}}}},
+		{"register bad when", "control", map[string]any{"register": map[string]any{"actions": []any{map[string]any{"id": "a", "when": map[string]any{}}}}}},
+		{"register when unknown", "control", map[string]any{"register": map[string]any{"actions": []any{map[string]any{"id": "a", "when": map[string]any{"feature": "x", "else": 1}}}}}},
+		{"register when string", "control", map[string]any{"register": map[string]any{"actions": []any{map[string]any{"id": "a", "when": "x"}}}}},
+		{"register when number", "control", map[string]any{"register": map[string]any{"actions": []any{map[string]any{"id": "a", "when": map[string]any{"feature": 5}}}}}},
+		{"register bad ui", "control", map[string]any{"register": map[string]any{"ui": []any{}}}},
+		{"register unknown section", "control", map[string]any{"register": map[string]any{"widgets": []any{}}}},
+		{"register capabilities", "control", map[string]any{"register": map[string]any{"capabilities": []any{"B", "a", "a"}}}},
+		{"register all sections", "control", map[string]any{"register": map[string]any{
+			"virtual_interfaces": []any{map[string]any{"id": "v"}}, "pipeline_nodes": []any{map[string]any{"id": "n"}}, "handoffs": []any{map[string]any{"id": "h"}},
+			"ebpf_objects": []any{map[string]any{"id": "o", "path": "o.o"}}, "ring_subscriptions": []any{map[string]any{"id": "r"}}, "pipeline_attach": []any{map[string]any{"id": "p"}},
+			"hooks": []any{map[string]any{"id": "h", "priority": 1.5}}, "resources": []any{map[string]any{"id": "r", "max_records": 1e3}}, "actions": []any{map[string]any{"id": "a"}},
+			"services": []any{map[string]any{"id": "s", "version": "1.0.0"}}, "subscriptions": []any{map[string]any{"id": "e", "topic": "net.link"}}, "ui": map[string]any{"page": "p"}}}},
+	}
+	// Too many registration entries.
+	many := make([]any, 0, 257)
+	for i := 0; i < 257; i++ {
+		many = append(many, map[string]any{"id": fmt.Sprintf("a%d", i)})
+	}
+	m = append(m, riirMutation{"register too many", "control", map[string]any{"register": map[string]any{"actions": many}}})
+	return m
+}
+
+func riirRawManifestCases() []riirManifestCase {
+	raw := []struct{ name, text string }{
+		{"duplicate top key", `{"api_version":"v1","id":"a","id":"b","name":"x","version":"1.0.0"}`},
+		{"duplicate nested key", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","control":{"main":"c.js","main":"d.js"}}`},
+		{"duplicate deep key", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","control":{"register":{"actions":[{"id":"a","id":"b"}]}}}`},
+		{"trailing value", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0"} {}`},
+		{"not object", `[1,2]`},
+		{"null", `null`},
+		{"string", `"x"`},
+		{"syntax error", `{"id":`},
+		{"type error", `{"api_version":"v1","id":"a","name":5,"version":"1.0.0"}`},
+		{"nested type error", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","dependencies":[{"id":1}]}`},
+		{"deep nesting", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","control":{"register":{"actions":[` + strings.Repeat("[", 70) + strings.Repeat("]", 70) + `]}}}`},
+		{"escaped key", `{"api_version":"v1","id":"esc","name":"x","version":"1.0.0"}`},
+		{"unicode name", `{"api_version":"v1","id":"u","name":" 插件 ","version":"1.0.0","description":" <b>&"}`},
+		{"empty object", `{}`},
+		{"compat number string", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","compatibility":{"tc_pipeline_abi":"2"}}`},
+		{"float abi", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","compatibility":{"tc_pipeline_abi":2.5}}`},
+		{"register raw spacing", `{"api_version":"v1","id":"a","name":"x","version":"1.0.0","control":{"register":{"actions":[ { "id" : "a" , "n":1.50 } ]}}}`},
+	}
+	out := make([]riirManifestCase, 0, len(raw))
+	for _, item := range raw {
+		out = append(out, riirManifestCase{Op: "manifest", Name: item.name, Data: riirJSON(item.text)})
+	}
+	return out
+}
+
+type riirEntryInput struct {
+	Kind  string          `json:"kind"`
+	Entry json.RawMessage `json:"entry"`
+}
+
+func riirEntryCases() []riirManifestCase {
+	entries := []struct{ kind, name, text string }{
+		{"resource", "defaults", `{"id":"Bindings","methods":["update","list","update"],"control_methods":["delete","create"],"max_records":2,"max_record_bytes":128,"secret_fields":["Password"]}`},
+		{"resource", "empty control methods", `{"id":"r","control_methods":[]}`},
+		{"resource", "reserved", `{"id":"__kv"}`},
+		{"resource", "bad id", `{"id":"R S"}`},
+		{"resource", "bad method", `{"id":"r","methods":["root"]}`},
+		{"resource", "bad update", `{"id":"r","runtime_update":"always"}`},
+		{"resource", "too many records", `{"id":"r","max_records":100001}`},
+		{"resource", "too large records", `{"id":"r","max_record_bytes":1048577}`},
+		{"resource", "schema", `{"id":"r","schema":{"type":"object","properties":{"b":{"type":"integer","maximum":1.50},"a":{"type":"string","pattern":"^x"}},"required":["a"]}}`},
+		{"resource", "schema version", `{"id":"r","schema_version":7,"schema":{"type":"object"}}`},
+		{"resource", "schema null", `{"id":"r","schema":null,"schema_version":-3}`},
+		{"resource", "schema not object", `{"id":"r","schema":[1]}`},
+		{"resource", "schema version too big", `{"id":"r","schema_version":1000001,"schema":{}}`},
+		{"resource", "schema invalid type", `{"id":"r","schema":{"type":5}}`},
+		{"resource", "schema external ref", `{"id":"r","schema":{"$ref":"https://example.com/x.json"}}`},
+		{"resource", "schema unknown keyword", `{"id":"r","schema":{"x-custom":1,"type":"string"}}`},
+		{"resource", "schema html", `{"id":"r","schema":{"description":"<a>&","type":"string"}}`},
+		{"resource", "unknown field", `{"id":"r","method":["get"]}`},
+		{"action", "defaults", `{"id":"Apply","runtime_update":"plugin_reconcile"}`},
+		{"action", "query schemas", `{"id":"q","runtime_update":"runtime_query","request_schema":{"type":"object"},"response_schema":{"type":"array"},"response_schema_version":4}`},
+		{"action", "response on apply", `{"id":"a","runtime_update":"runtime_apply","response_schema":{"type":"object"}}`},
+		{"action", "bad update", `{"id":"a","runtime_update":"manual"}`},
+		{"action", "big payload", `{"id":"a","max_payload_bytes":1048577}`},
+		{"action", "bad request schema", `{"id":"a","request_schema":{"minimum":"x"}}`},
+		{"object", "ok", `{"id":"Fw","path":"./obj/fw.o","sha256":"` + strings.ToUpper(strings.Repeat("ef", 32)) + `","description":" d ","programs":[{"id":"Filter","section":"xdp/fw","type":"XDP"},{"id":"filter_tc","section":"tc/fw"},{"id":"ctl","section":"sk","type":"control"}],"state_maps":[{"name":"z","policy":"Preserve","schema_version":2},{"name":"a","policy":"reset"},{"name":"z2","policy":"migrate","schema_version":3,"migrate_from":"z"}]}`},
+		{"object", "builtin", `{"id":"b","path":"builtin:veer-tc"}`},
+		{"object", "variants", `{"id":"v","variants":[{"architecture":"X86_64","path":"a/amd64.o"},{"architecture":"aarch64","path":"a/arm64.o","sha256":"` + strings.Repeat("0", 64) + `"},{"architecture":"armv7l","path":"a/arm.o"}]}`},
+		{"object", "variant duplicate", `{"id":"v","variants":[{"architecture":"x64","path":"a.o"},{"architecture":"amd64","path":"b.o"}]}`},
+		{"object", "variant bad arch", `{"id":"v","variants":[{"architecture":"x 86","path":"a.o"}]}`},
+		{"object", "variant no path", `{"id":"v","variants":[{"architecture":"amd64","path":" "}]}`},
+		{"object", "too many variants", `{"id":"v","variants":[` + strings.TrimSuffix(strings.Repeat(`{"architecture":"a","path":"a.o"},`, 17), ",") + `]}`},
+		{"object", "no path", `{"id":"o"}`},
+		{"object", "sha without path", `{"id":"o","sha256":"` + strings.Repeat("a", 64) + `"}`},
+		{"object", "bad sha", `{"id":"o","path":"o.o","sha256":"x"}`},
+		{"object", "traversal", `{"id":"o","path":"../o.o"}`},
+		{"object", "mixed engines", `{"id":"o","path":"o.o","programs":[{"id":"a","section":"tc"},{"id":"b","section":"nf","type":"netfilter"}]}`},
+		{"object", "duplicate program", `{"id":"o","path":"o.o","programs":[{"id":"a","section":"tc"},{"id":"A","section":"tc2"}]}`},
+		{"object", "program no section", `{"id":"o","path":"o.o","programs":[{"id":"a","section":" "}]}`},
+		{"object", "program bad type", `{"id":"o","path":"o.o","programs":[{"id":"a","section":"s","type":"kprobe"}]}`},
+		{"object", "state map reserved", `{"id":"o","path":"o.o","state_maps":[{"name":"xdp_prog_chain","policy":"preserve","schema_version":1}]}`},
+		{"object", "state map bad name", `{"id":"o","path":"o.o","state_maps":[{"name":"1x","policy":"reset"}]}`},
+		{"object", "migrate from itself", `{"id":"o","path":"o.o","state_maps":[{"name":"a","policy":"migrate","schema_version":2,"migrate_from":"a"}]}`},
+		{"object", "migrate from reset", `{"id":"o","path":"o.o","state_maps":[{"name":"a","policy":"reset"},{"name":"b","policy":"migrate","schema_version":2,"migrate_from":"a"}]}`},
+		{"object", "preserve with from", `{"id":"o","path":"o.o","state_maps":[{"name":"a","policy":"preserve","schema_version":1,"migrate_from":"b"}]}`},
+		{"hook", "tc defaults", `{"id":"Fwd","engine":"TC","stage":"Pre_Forward","program":" o:p ","priority":-5,"before":[" A / B ","a/b"],"after":["c/d"],"context":["TC_PLUGIN_CTX_V6","tc_plugin_ctx_v4"],"interfaces":["eth1","eth0","eth0"],"binding_required":true,"packet_metadata":[{"slot":3,"namespace":" Plug / Name "},{"slot":1,"namespace":"p/n","schema_version":2,"max_bytes":8,"access":"READ_WRITE"}]}`},
+		{"hook", "xdp fallback", `{"id":"x","engine":"xdp","stage":"forward","program":"fw:filter","tc_fallback":" fw:filter_tc ","tc_egress":"fw:eg"}`},
+		{"hook", "fallback on tc", `{"id":"x","engine":"tc","stage":"forward","program":"a:b","tc_fallback":"a:c"}`},
+		{"hook", "bad fallback", `{"id":"x","engine":"xdp","stage":"forward","program":"a:b","tc_fallback":"nocolon"}`},
+		{"hook", "bad egress", `{"id":"x","engine":"xdp","stage":"forward","program":"a:b","tc_egress":"a:"}`},
+		{"hook", "control", `{"id":"c","engine":"control","stage":"configure"}`},
+		{"hook", "netfilter", `{"id":"n","engine":"netfilter","hook":"Local-Out","phase":"SRCNAT","family":"IPv6","namespace":"Lab","program":"o:p","mode":"DROP"}`},
+		{"hook", "netfilter defaults", `{"id":"n","engine":"netfilter","hook":"pre routing","program":"o:p"}`},
+		{"hook", "netfilter attach", `{"id":"n","engine":"netfilter","hook":"input","attach":"ingress","program":"o:p"}`},
+		{"hook", "netfilter stage", `{"id":"n","engine":"netfilter","hook":"input","stage":"forward","program":"o:p"}`},
+		{"hook", "netfilter bad hook", `{"id":"n","engine":"netfilter","hook":"ingress","program":"o:p"}`},
+		{"hook", "netfilter bad phase", `{"id":"n","engine":"netfilter","hook":"input","phase":"nat","program":"o:p"}`},
+		{"hook", "netfilter bad family", `{"id":"n","engine":"netfilter","hook":"input","family":"arp","program":"o:p"}`},
+		{"hook", "netfilter bad namespace", `{"id":"n","engine":"netfilter","hook":"input","namespace":"a b","program":"o:p"}`},
+		{"hook", "netfilter interfaces", `{"id":"n","engine":"netfilter","hook":"input","program":"o:p","interfaces":["eth0"]}`},
+		{"hook", "family on tc", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","family":"inet"}`},
+		{"hook", "bad engine", `{"id":"t","engine":"lwt","stage":"forward","program":"o:p"}`},
+		{"hook", "bad attach", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","attach":"sideways"}`},
+		{"hook", "bad stage", `{"id":"t","engine":"tc","stage":"middle","program":"o:p"}`},
+		{"hook", "bad stage token", `{"id":"t","engine":"control","stage":"a b"}`},
+		{"hook", "priority", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","priority":100001}`},
+		{"hook", "no program", `{"id":"t","engine":"xdp","stage":"forward"}`},
+		{"hook", "long program", `{"id":"t","engine":"tc","stage":"forward","program":"` + strings.Repeat("p", 161) + `"}`},
+		{"hook", "bad mode", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","mode":"mirror"}`},
+		{"hook", "bad context", `{"id":"t","engine":"control","stage":"x","context":["host_memory"]}`},
+		{"hook", "context on xdp", `{"id":"t","engine":"xdp","stage":"forward","program":"o:p","context":["tc_plugin_ctx_v4"]}`},
+		{"hook", "metadata on xdp", `{"id":"t","engine":"xdp","stage":"forward","program":"o:p","packet_metadata":[{"slot":0,"namespace":"p/n"}]}`},
+		{"hook", "metadata bad slot", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":16,"namespace":"p/n"}]}`},
+		{"hook", "metadata duplicate slot", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":1,"namespace":"p/n"},{"slot":1,"namespace":"p/m"}]}`},
+		{"hook", "metadata bad namespace", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":1,"namespace":"pn"}]}`},
+		{"hook", "metadata bad bytes", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":1,"namespace":"p/n","max_bytes":65}]}`},
+		{"hook", "metadata bad access", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":1,"namespace":"p/n","access":"write"}]}`},
+		{"hook", "metadata bad version", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","packet_metadata":[{"slot":1,"namespace":"p/n","schema_version":-1}]}`},
+		{"hook", "binding on control", `{"id":"t","engine":"control","stage":"x","binding_required":true}`},
+		{"hook", "bad interface", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","interfaces":["a very long name"]}`},
+		{"hook", "bad order ref", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","before":["nope"]}`},
+		{"hook", "order both", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","before":["a/b"],"after":["A/B"]}`},
+		{"hook", "order too many", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","before":[` + strings.TrimSuffix(strings.Repeat(`"a/b",`, 33), ",") + `]}`},
+		{"hook", "unknown field", `{"id":"t","engine":"tc","stage":"forward","program":"o:p","prio":1}`},
+		{"ui", "ok", `{"static_dir":"./web/","entry":"index.html","page":"Dash","page_title":" Dash ","sha256":"` + strings.ToUpper(strings.Repeat("12", 32)) + `","resources":[{"resource":"Z","methods":["get"]},{"resource":"a","methods":["list","LIST"]}],"actions":["B","a"],"resource_access":[{"plugin":"other","resource":"r","methods":["list"]}],"resolved_sha256":"x"}`},
+		{"ui", "reserved page", `{"page":"plugins"}`},
+		{"ui", "bad page", `{"page":"a.b"}`},
+		{"ui", "long title", `{"page_title":"` + strings.Repeat("t", 65) + `"}`},
+		{"ui", "cross plugin write", `{"resource_access":[{"plugin":"o","resource":"r","methods":["update"]}]}`},
+		{"ui", "duplicate resource", `{"resources":[{"resource":"a","methods":["get"]},{"resource":"A","methods":["list"]}]}`},
+		{"ui", "bad static", `{"static_dir":"../x"}`},
+		{"ui", "bad actions", `{"actions":[" "]}`},
+		{"virtual_interface", "defaults", `{"id":"VIF","description":" d "}`},
+		{"virtual_interface", "bad type", `{"id":"v","type":"a b"}`},
+		{"virtual_interface", "bad id", `{"id":"v.v"}`},
+	}
+	out := make([]riirManifestCase, 0, len(entries))
+	for _, item := range entries {
+		out = append(out, riirManifestCase{Op: "entry", Name: item.kind + ": " + item.name, Data: riirJSON(riirEntryInput{Kind: item.kind, Entry: json.RawMessage(item.text)})})
+	}
+	return out
+}
+
+type riirRegisterInput struct {
+	Manifest  json.RawMessage `json:"manifest"`
+	Available []string        `json:"available"`
+}
+
+func riirRegisterCases() []riirManifestCase {
+	control := `{"register":{
+	  "capabilities":["wan","lan"],
+	  "virtual_interfaces":[{"id":"v","when":{"not_feature":"dataplane.kfuncs.wan.v1"}}],
+	  "ebpf_objects":[{"id":"o","path":"o.o","programs":[{"id":"p","section":"tc"}]},{"id":"k","path":"k.o","when":{"feature":"dataplane.kfuncs.wan.v1"}}],
+	  "hooks":[{"id":"h","priority":-1,"ratio":0.25,"big":12345678901234567890,"exp":2e3,"nested":[{"n":1},null,true]}],
+	  "actions":[{"id":"a","when":{"feature":"f1","not_feature":"f2"}},{"id":"b","when":{"not_feature":"f1"}}],
+	  "subscriptions":[{"id":"s","topic":"net.link","queue_size":8}],
+	  "ui":{"static_dir":"web","entry":"index.html"}}}`
+	manifest := `{"api_version":"v1","id":"reg","name":"Reg","version":"1.0.0","kind":"control","control":` + control + `}`
+	sets := map[string][]string{
+		"none":   nil,
+		"f1":     {"f1"},
+		"f1 f2":  {"f1", "f2"},
+		"kfuncs": {"dataplane.kfuncs.wan.v1", "f1"},
+	}
+	names := make([]string, 0, len(sets))
+	for name := range sets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := []riirManifestCase{}
+	for _, name := range names {
+		out = append(out, riirManifestCase{Op: "register", Name: name, Data: riirJSON(riirRegisterInput{Manifest: json.RawMessage(manifest), Available: sets[name]})})
+	}
+	return out
+}
+
+type riirNativeInput struct {
+	Files   map[string]string `json:"files"`
+	Control json.RawMessage   `json:"control"`
+	Triple  string            `json:"triple"`
+}
+
+func riirNativeCases() []riirManifestCase {
+	files := map[string]string{"plugin.json": "{}", "lib/x86_64-linux-gnu/libn.so": "gnu", "lib/x86_64-linux-musl/libn.so": "musl", "lib/aarch64-linux-gnu/libn.so": "arm gnu"}
+	gnuSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("gnu")))
+	all := `{"library":{"x86_64-linux-gnu":{"path":"lib/x86_64-linux-gnu/libn.so"},"x86_64-linux-musl":{"path":"lib/x86_64-linux-musl/libn.so"},"aarch64-linux-gnu":{"path":"lib/aarch64-linux-gnu/libn.so"},"aarch64-linux-musl":{"path":"lib/aarch64-linux-musl/libn.so"}},"register":{"hooks":[{"id":"h","when":{"feature":"dataplane.kfuncs.handoff.v1"}}]}}`
+	out := []riirManifestCase{}
+	for _, triple := range []string{"", "x86_64-linux-gnu", "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-linux-musl"} {
+		out = append(out, riirManifestCase{Op: "native", Name: "all builds on " + triple, Data: riirJSON(riirNativeInput{Files: files, Control: json.RawMessage(all), Triple: triple})})
+	}
+	more := []struct{ name, control string }{
+		{"declared sha matches", `{"library":{"x86_64-linux-gnu":{"path":"lib/x86_64-linux-gnu/libn.so","sha256":"` + gnuSHA + `"}}}`},
+		{"declared sha mismatch", `{"library":{"x86_64-linux-gnu":{"path":"lib/x86_64-linux-gnu/libn.so","sha256":"` + strings.Repeat("0", 64) + `"}}}`},
+		{"missing sha ignored", `{"library":{"aarch64-linux-musl":{"path":"lib/none.so","sha256":"` + strings.Repeat("0", 64) + `"}}}`},
+		{"directory", `{"library":{"x86_64-linux-gnu":{"path":"lib"}}}`},
+		{"register only", `{"register":{"ui":{"entry":"x"}}}`},
+	}
+	for _, item := range more {
+		out = append(out, riirManifestCase{Op: "native", Name: item.name, Data: riirJSON(riirNativeInput{Files: files, Control: json.RawMessage(item.control), Triple: "x86_64-linux-gnu"})})
+	}
+	noManifest := map[string]string{"lib/x86_64-linux-gnu/libn.so": "gnu"}
+	out = append(out, riirManifestCase{Op: "native", Name: "no plugin.json", Data: riirJSON(riirNativeInput{Files: noManifest, Control: json.RawMessage(`{"library":{"x86_64-linux-gnu":{"path":"lib/x86_64-linux-gnu/libn.so"}}}`), Triple: "x86_64-linux-gnu"})})
+	return out
+}
+
+type riirRelationshipPlugin struct {
+	ID            string               `json:"id"`
+	Version       string               `json:"version"`
+	Builtin       bool                 `json:"builtin,omitempty"`
+	Enabled       bool                 `json:"enabled"`
+	Status        string               `json:"status"`
+	Error         string               `json:"error,omitempty"`
+	Compatibility *PluginCompatibility `json:"compatibility,omitempty"`
+	Dependencies  []PluginDependency   `json:"dependencies,omitempty"`
+	Conflicts     []PluginConflict     `json:"conflicts,omitempty"`
+}
+
+type riirEnvironment struct {
+	RuntimeVersion string   `json:"runtime_version"`
+	ControlAPIABI  int      `json:"control_api_abi"`
+	TCPipelineABI  int      `json:"tc_pipeline_abi"`
+	OS             string   `json:"os"`
+	Arch           string   `json:"arch"`
+	KernelRelease  string   `json:"kernel_release"`
+	Features       []string `json:"features"`
+}
+
+type riirRelationshipInput struct {
+	Plugins []riirRelationshipPlugin `json:"plugins"`
+	Env     riirEnvironment          `json:"env"`
+}
+
+func riirRelationshipCases() []riirManifestCase {
+	rng := rand.New(rand.NewSource(20261126))
+	versions := []string{"1.0.0", "1.2.3", "2.0.0", "0.9.0", "2.1.0-beta.1", "3.0.0"}
+	constraints := []string{"*", ">=1.0.0", "^1.0.0", "~1.2.0", "<2.0.0", ">=2.0.0 <3.0.0", "1.x", "!=1.0.0", ">=2.1.0-0", "^0.9.0", "1.0.0 - 2.0.0", ">=3 || <1"}
+	ids := []string{"a", "b", "c", "d", "e", "f"}
+	features := []string{"control.native.v1", "dataplane.tc_pipeline.v2", "x.feature"}
+	out := []riirManifestCase{}
+	for n := 0; n < 300; n++ {
+		count := 2 + rng.Intn(5)
+		plugins := []riirRelationshipPlugin{{ID: "veer_core", Version: "builtin", Builtin: true, Enabled: true, Status: "builtin"}}
+		for i := 0; i < count; i++ {
+			p := riirRelationshipPlugin{ID: ids[i], Version: versions[rng.Intn(len(versions))], Enabled: true, Status: "active"}
+			switch rng.Intn(12) {
+			case 0:
+				p.Enabled, p.Status = false, "disabled"
+			case 1:
+				p.Status, p.Error = "error", " broken manifest "
+			}
+			if rng.Intn(4) == 0 {
+				c := &PluginCompatibility{}
+				switch rng.Intn(6) {
+				case 0:
+					c.Runtime = constraints[rng.Intn(len(constraints))]
+				case 1:
+					c.Kernel = []string{">=5.10.0", ">=6.10", "<5.0.0"}[rng.Intn(3)]
+				case 2:
+					c.TCPipelineABI = 1 + rng.Intn(2)
+				case 3:
+					c.OS = []string{[]string{"linux", "windows"}[rng.Intn(2)]}
+				case 4:
+					c.Architectures = []string{[]string{"amd64", "arm64"}[rng.Intn(2)]}
+				case 5:
+					c.Features = []string{features[rng.Intn(len(features))]}
+				}
+				p.Compatibility = c
+			}
+			for j := 0; j < rng.Intn(3); j++ {
+				target := ids[rng.Intn(len(ids))]
+				if target == p.ID {
+					continue
+				}
+				dup := false
+				for _, d := range p.Dependencies {
+					dup = dup || d.ID == target
+				}
+				if dup {
+					continue
+				}
+				p.Dependencies = append(p.Dependencies, PluginDependency{ID: target, Version: constraints[rng.Intn(len(constraints))], Optional: rng.Intn(3) == 0})
+			}
+			if rng.Intn(5) == 0 {
+				target := ids[rng.Intn(len(ids))]
+				if target != p.ID {
+					p.Conflicts = append(p.Conflicts, PluginConflict{ID: target, Version: constraints[rng.Intn(len(constraints))]})
+				}
+			}
+			plugins = append(plugins, p)
+		}
+		env := riirEnvironment{RuntimeVersion: "1.0.0", ControlAPIABI: 1, TCPipelineABI: 2, OS: "linux", Arch: "amd64", KernelRelease: []string{"6.8.0-1070-azure", "", "5.4.0"}[rng.Intn(3)], Features: features[:2]}
+		out = append(out, riirManifestCase{Op: "relationships", Name: fmt.Sprintf("catalog %d", n), Data: riirJSON(riirRelationshipInput{Plugins: plugins, Env: env})})
+	}
+	return out
+}
+
+type riirHookOrderNode struct {
+	PluginID string   `json:"plugin_id"`
+	HookID   string   `json:"hook_id"`
+	Stage    string   `json:"stage"`
+	Priority int      `json:"priority"`
+	Before   []string `json:"before,omitempty"`
+	After    []string `json:"after,omitempty"`
+}
+
+func riirHookOrderCases() []riirManifestCase {
+	rng := rand.New(rand.NewSource(7))
+	plugins := []string{"alpha", "bravo", "charlie", "delta"}
+	hooks := []string{"one", "two", "three"}
+	stages := []string{"pre_forward", "post_lookup"}
+	out := []riirManifestCase{}
+	for n := 0; n < 200; n++ {
+		count := 1 + rng.Intn(7)
+		nodes := []riirHookOrderNode{}
+		for i := 0; i < count; i++ {
+			node := riirHookOrderNode{PluginID: plugins[rng.Intn(len(plugins))], HookID: hooks[rng.Intn(len(hooks))], Stage: stages[rng.Intn(len(stages))], Priority: rng.Intn(5) * 10}
+			for j := 0; j < rng.Intn(3); j++ {
+				ref := plugins[rng.Intn(len(plugins))] + "/" + hooks[rng.Intn(len(hooks))]
+				if rng.Intn(2) == 0 {
+					node.Before = append(node.Before, ref)
+				} else {
+					node.After = append(node.After, ref)
+				}
+			}
+			nodes = append(nodes, node)
+		}
+		out = append(out, riirManifestCase{Op: "hook_order", Name: fmt.Sprintf("nodes %d", n), Data: riirJSON(nodes)})
+	}
+	return out
+}
+
+type riirCapacityHook struct {
+	HookID     string   `json:"hook_id"`
+	Stage      string   `json:"stage"`
+	Group      string   `json:"group"`
+	Attaches   []string `json:"attaches"`
+	Interfaces []string `json:"interfaces,omitempty"`
+}
+
+type riirCapacityPlugin struct {
+	ID      string             `json:"id"`
+	Running bool               `json:"running,omitempty"`
+	Hooks   []riirCapacityHook `json:"hooks"`
+}
+
+type riirCapacityInput struct {
+	Plugins []riirCapacityPlugin `json:"plugins"`
+	Limits  struct {
+		Engine         string `json:"engine"`
+		StageCapacity  int    `json:"stage_capacity"`
+		InterfaceStage int    `json:"interface_stage"`
+		InterfaceGroup int    `json:"interface_group"`
+	} `json:"limits"`
+}
+
+func riirHookCapacityCases() []riirManifestCase {
+	rng := rand.New(rand.NewSource(11))
+	stages := map[string]string{"pre_forward": "forward", "post_lookup": "forward", "post_apply": "forward", "pre_reply": "reply", "post_reply": "reply"}
+	stageNames := []string{"pre_forward", "post_lookup", "post_apply", "pre_reply", "post_reply"}
+	ifaces := []string{"eth0", "eth1", "wan0"}
+	out := []riirManifestCase{}
+	for n := 0; n < 150; n++ {
+		var input riirCapacityInput
+		input.Limits.Engine = []string{"tc", "xdp"}[rng.Intn(2)]
+		input.Limits.StageCapacity = 4 + rng.Intn(10)
+		input.Limits.InterfaceStage = 1 + rng.Intn(4)
+		input.Limits.InterfaceGroup = 2 + rng.Intn(5)
+		for p := 0; p < 2+rng.Intn(8); p++ {
+			plugin := riirCapacityPlugin{ID: fmt.Sprintf("p%02d", p), Running: rng.Intn(3) == 0}
+			for h := 0; h < 1+rng.Intn(3); h++ {
+				stage := stageNames[rng.Intn(len(stageNames))]
+				hook := riirCapacityHook{HookID: fmt.Sprintf("h%d", h), Stage: stage, Group: stages[stage], Attaches: [][]string{{"ingress"}, {"egress"}, {"ingress", "egress"}}[rng.Intn(3)]}
+				for i := 0; i < rng.Intn(3); i++ {
+					hook.Interfaces = append(hook.Interfaces, ifaces[rng.Intn(len(ifaces))])
+				}
+				plugin.Hooks = append(plugin.Hooks, hook)
+			}
+			input.Plugins = append(input.Plugins, plugin)
+		}
+		out = append(out, riirManifestCase{Op: "hook_capacity", Name: fmt.Sprintf("plugins %d", n), Data: riirJSON(input)})
+	}
+	return out
+}
+
+type riirSchemaInput struct {
+	Version   int               `json:"version"`
+	Schema    json.RawMessage   `json:"schema"`
+	Instances []json.RawMessage `json:"instances"`
+}
+
+func riirSchemaCases() []riirManifestCase {
+	schemas := []struct {
+		name, schema string
+		instances    []string
+	}{
+		{"object", `{"type":"object","required":["value","name"],"properties":{"value":{"type":"integer","minimum":1,"maximum":1000},"name":{"type":"string","minLength":2,"maxLength":4,"pattern":"^[a-z]+$"}},"additionalProperties":false}`,
+			[]string{`{"value":5,"name":"ab"}`, `{}`, `{"value":"x","name":"ab"}`, `{"value":0,"name":"ab"}`, `{"value":5000,"name":"ab"}`, `{"value":5,"name":"a"}`, `{"value":5,"name":"ABCDE"}`, `{"value":5,"name":"ab","x":1,"y":2}`, `[]`, `{"value":2.5,"name":"ab"}`, `{`, ``}},
+		{"enum const", `{"type":"object","properties":{"e":{"enum":["a",1,null,true]},"c":{"const":"x"},"o":{"const":{"a":1}},"one":{"enum":["only"]}}}`,
+			[]string{`{"e":"b"}`, `{"c":"y"}`, `{"o":{}}`, `{"one":"two"}`, `{"e":1}`}},
+		{"arrays", `{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":3,"uniqueItems":true,"contains":{"const":7},"minContains":2}`,
+			[]string{`[]`, `[1,2,3,4]`, `[7,7]`, `[1,1]`, `[7,"x"]`, `[1,2]`}},
+		{"combinators", `{"oneOf":[{"type":"string"},{"maxLength":3}],"anyOf":[{"type":"string"},{"type":"number"}],"not":{"const":"no"},"allOf":[{"minLength":1}]}`,
+			[]string{`"ab"`, `true`, `"no"`, `""`, `5`}},
+		{"numbers", `{"type":"number","exclusiveMinimum":0.5,"exclusiveMaximum":1000000,"multipleOf":0.25}`,
+			[]string{`0.5`, `2000000`, `0.3`, `1.25`, `12345678.5`}},
+		{"formats", `{"type":"object","properties":{"ip":{"format":"ipv4"},"mail":{"format":"email"},"when":{"format":"date-time"}}}`,
+			[]string{`{"ip":"1.2.3.4"}`, `{"ip":"300.1.1.1"}`, `{"mail":"x"}`, `{"when":"2026-01-01T00:00:00Z"}`, `{"when":"yesterday"}`}},
+		{"properties", `{"type":"object","minProperties":2,"maxProperties":3,"propertyNames":{"pattern":"^[a-z]+$"},"dependentRequired":{"a":["b","c"]}}`,
+			[]string{`{"a":1}`, `{"a":1,"b":2,"c":3,"d":4}`, `{"A":1,"b":2}`, `{"a":1,"d":2}`}},
+		{"defs and refs", `{"$defs":{"pos":{"type":"integer","minimum":0}},"type":"object","properties":{"n":{"$ref":"#/$defs/pos"}}}`,
+			[]string{`{"n":-1}`, `{"n":3}`}},
+		{"false schema", `{"properties":{"x":false}}`, []string{`{"x":1}`, `{}`}},
+		{"numbers kept", `{"maximum":1.50,"minimum":-0.0,"multipleOf":1e-2}`, []string{`1.6`, `1.49`}},
+		{"multipleOf 0.01", `{"multipleOf":0.01}`, []string{`0.07`, `0.075`, `1.23`, `-0.2`, `100`, `0`}},
+		{"multipleOf 0.1", `{"multipleOf":0.1}`, []string{`1.1`, `0.3`, `-0.2`, `0.15`, `2.0000000000001`}},
+		{"multipleOf 0.05", `{"multipleOf":0.05}`, []string{`4.35`, `4.36`, `0.1`}},
+		{"multipleOf 0.5", `{"multipleOf":0.5}`, []string{`7`, `7.25`, `-3.5`, `1e2`}},
+		{"multipleOf 1e-8", `{"multipleOf":1e-8}`, []string{`1e-7`, `1.5e-8`, `0.000123`, `3e-9`}},
+		{"multipleOf 3", `{"multipleOf":3}`, []string{`9`, `10`, `1e2`, `12345678901234567890`, `-6`}},
+		{"multipleOf 0.25 nested", `{"type":"object","properties":{"price":{"type":"number","multipleOf":0.25}}}`, []string{`{"price":19.75}`, `{"price":19.7}`}},
+		{"numbers beyond f64", `{"type":"string"}`, []string{`1e400`, `-1e999`, `"x"`}},
+		{"numbers beyond f64 nested", `{"type":"array","items":{"type":"boolean"}}`, []string{`[1e400]`, `[true,-1e400]`}},
+		{"html in schema", `{"description":"<b>&</b>","type":"string"}`, []string{`"x"`, `1`}},
+		{"invalid type", `{"type":"str"}`, nil},
+		{"invalid min", `{"minimum":"1"}`, nil},
+		{"external ref", `{"$ref":"https://example.com/schema.json"}`, nil},
+		{"bad regex", `{"pattern":"(["}`, nil},
+		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"string"}`, []string{`1`}},
+		{"not object", `true`, nil},
+		{"null", `null`, nil},
+		{"bad json", `{"a":}`, nil},
+		{"trailing", `{} 1`, nil},
+	}
+	out := []riirManifestCase{}
+	for _, item := range schemas {
+		input := riirSchemaInput{Version: 0, Schema: json.RawMessage(item.schema)}
+		if !json.Valid(input.Schema) {
+			input.Schema = riirJSON(item.schema)
+			input.Version = -1 // marker: schema text given as a JSON string
+		}
+		for _, instance := range item.instances {
+			input.Instances = append(input.Instances, riirJSON(instance))
+		}
+		out = append(out, riirManifestCase{Op: "schema", Name: item.name, Data: riirJSON(input)})
+	}
+	return out
+}
+
+type riirObjectInput struct {
+	Path      string                 `json:"path"`
+	SHA256    string                 `json:"sha256"`
+	Mutation  string                 `json:"mutation,omitempty"`
+	Find      string                 `json:"find,omitempty"`
+	Replace   string                 `json:"replace,omitempty"`
+	Cut       int                    `json:"cut,omitempty"`
+	StateMaps []PluginObjectStateMap `json:"state_maps,omitempty"`
+}
+
+func riirObjectCases(repo string) []riirManifestCase {
+	objects, _ := filepath.Glob(filepath.Join(repo, "plugins", "*", "*.o"))
+	sort.Strings(objects)
+	out := []riirManifestCase{}
+	for _, path := range objects {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		rel, _ := filepath.Rel(repo, path)
+		rel = filepath.ToSlash(rel)
+		sum := fmt.Sprintf("%x", sha256.Sum256(data))
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(data))
+		var contracts []PluginObjectStateMap
+		if err == nil {
+			names := make([]string, 0, len(spec.Maps))
+			for name := range spec.Maps {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				contracts = append(contracts, PluginObjectStateMap{Name: name, Policy: "preserve", SchemaVersion: 1})
+			}
+		}
+		base := riirObjectInput{Path: rel, SHA256: sum, StateMaps: contracts}
+		add := func(name string, mutate func(*riirObjectInput)) {
+			input := base
+			mutate(&input)
+			out = append(out, riirManifestCase{Op: "object", Name: rel + " " + name, Data: riirJSON(input)})
+		}
+		add("as built", func(*riirObjectInput) {})
+		add("trailing garbage", func(i *riirObjectInput) { i.Mutation = "append" })
+		add("bad magic", func(i *riirObjectInput) { i.Mutation = "magic" })
+		for _, cut := range []int{0, 16, 64, len(data) / 2, len(data) - 1} {
+			cut := cut
+			add(fmt.Sprintf("cut %d", cut), func(i *riirObjectInput) { i.Mutation, i.Cut = "cut", cut })
+		}
+		for _, pair := range [][2]string{{"xdp/", "tc//"}, {"tc/", "xd/"}, {"license", "licensf"}, {".maps", ".mapz"}, {"tc_ingress", "sk_ingress"}, {"classifier", "classifiez"}} {
+			pair := pair
+			if bytes.Contains(data, []byte(pair[0])) {
+				add("replace "+pair[0], func(i *riirObjectInput) { i.Mutation, i.Find, i.Replace = "replace", pair[0], pair[1] })
+			}
+		}
+	}
+	return out
+}
+
+func TestRIIRPluginManifestGenerateCases(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PLUGIN_MANIFEST_CASES")
+	if casesPath == "" || os.Getenv("RIIR_PLUGIN_MANIFEST_RESULTS") != "" {
+		t.Skip("set only RIIR_PLUGIN_MANIFEST_CASES")
+	}
+	cases := riirRawManifestCases()
+	bases := riirManifestBases()
+	baseNames := []string{"pipeline", "js", "native"}
+	for _, baseName := range baseNames {
+		cases = append(cases, riirManifestCase{Op: "manifest", Name: baseName, Data: riirJSON(string(riirJSON(bases[baseName])))})
+		for _, mutation := range riirManifestMutations() {
+			if baseName != "pipeline" && !strings.HasPrefix(mutation.path, "control") && !strings.HasPrefix(mutation.name, "id") {
+				continue
+			}
+			doc := riirDeepCopy(bases[baseName]).(map[string]any)
+			riirSetPath(doc, mutation.path, riirDeepCopy(mutation.value))
+			if mutation.value == riirDelete {
+				riirSetPath(doc, mutation.path, riirDelete)
+			}
+			cases = append(cases, riirManifestCase{Op: "manifest", Name: baseName + ": " + mutation.name, Data: riirJSON(string(riirJSON(doc)))})
+		}
+	}
+	cases = append(cases, riirEntryCases()...)
+	cases = append(cases, riirRegisterCases()...)
+	cases = append(cases, riirNativeCases()...)
+	cases = append(cases, riirRelationshipCases()...)
+	cases = append(cases, riirHookOrderCases()...)
+	cases = append(cases, riirHookCapacityCases()...)
+	cases = append(cases, riirSchemaCases()...)
+	cases = append(cases, riirObjectCases(filepath.Join("..", ".."))...)
+	data, err := json.MarshalIndent(cases, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(casesPath, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- running the cases ----
+
+type riirRegisterCallResult struct {
+	Method string `json:"method"`
+	Args   []any  `json:"args"`
+}
+
+type riirRegisterResult struct {
+	Calls   []riirRegisterCallResult `json:"calls"`
+	Follows bool                     `json:"follows"`
+}
+
+type riirNativeResult struct {
+	ResolvedSHA256 string `json:"resolved_sha256"`
+	LibraryPath    string `json:"library_path,omitempty"`
+	LibrarySHA256  string `json:"library_sha256,omitempty"`
+	ControlMain    string `json:"control_main"`
+	Follows        bool   `json:"follows"`
+}
+
+type riirRelationshipResultPlugin struct {
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	Error           string `json:"error,omitempty"`
+	Mode            string `json:"mode"`
+	Reason          string `json:"reason,omitempty"`
+	ResolutionError bool   `json:"resolution_error,omitempty"`
+}
+
+type riirRelationshipResult struct {
+	Plugins []riirRelationshipResultPlugin `json:"plugins"`
+	Order   []string                       `json:"order"`
+	Reverse []string                       `json:"reverse"`
+}
+
+type riirHookOrderResult struct {
+	Order   map[string]int    `json:"order"`
+	Invalid map[string]string `json:"invalid"`
+}
+
+type riirSchemaResult struct {
+	Version     int             `json:"version"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
+	Digest      string          `json:"digest,omitempty"`
+	Validations []string        `json:"validations,omitempty"`
+}
+
+type riirObjectMap struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Bytes uint64 `json:"bytes"`
+	Error string `json:"error,omitempty"`
+}
+
+type riirObjectResult struct {
+	ProgramCount int                        `json:"program_count"`
+	MapCount     int                        `json:"map_count"`
+	Programs     []PluginObjectProgram      `json:"programs"`
+	Instructions [][2]any                   `json:"instructions"`
+	Maps         []riirObjectMap            `json:"maps"`
+	Usage        *PluginObjectResourceUsage `json:"usage,omitempty"`
+	UsageError   string                     `json:"usage_error,omitempty"`
+	StateMaps    string                     `json:"state_maps,omitempty"`
+}
+
+func riirRunCase(t *testing.T, c riirManifestCase) (any, error) {
+	switch c.Op {
+	case "manifest":
+		var text string
+		if err := json.Unmarshal(c.Data, &text); err != nil {
+			t.Fatal(err)
+		}
+		var manifest PluginManifest
+		if err := json.Unmarshal([]byte(text), &manifest); err != nil {
+			return nil, err
+		}
+		if err := normalizePluginManifest(&manifest); err != nil {
+			return nil, err
+		}
+		return manifest, nil
+	case "entry":
+		var input riirEntryInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		strict := func(target any) error {
+			decoder := json.NewDecoder(bytes.NewReader(input.Entry))
+			decoder.DisallowUnknownFields()
+			return decoder.Decode(target)
+		}
+		switch input.Kind {
+		case "resource":
+			var v PluginResource
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginResource(&v)
+			return v, err
+		case "action":
+			var v PluginAction
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginAction(&v)
+			return v, err
+		case "object":
+			var v PluginObject
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginObject(&v)
+			return v, err
+		case "hook":
+			var v PluginHook
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginHook(&v)
+			return v, err
+		case "ui":
+			var v PluginUI
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginUI(&v)
+			return v, err
+		case "virtual_interface":
+			var v PluginVirtualInterface
+			if err := strict(&v); err != nil {
+				return nil, err
+			}
+			err := normalizePluginVirtualInterface(&v)
+			return v, err
+		}
+		t.Fatalf("unknown entry kind %q", input.Kind)
+	case "register":
+		var input riirRegisterInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		var manifest PluginManifest
+		if err := json.Unmarshal(input.Manifest, &manifest); err != nil {
+			return nil, err
+		}
+		if err := normalizePluginManifest(&manifest); err != nil {
+			return nil, err
+		}
+		plugin := LoadedPlugin{PluginManifest: manifest}
+		calls, err := pluginNativeRegisterCalls(plugin, input.Available)
+		if err != nil {
+			return nil, err
+		}
+		result := riirRegisterResult{Calls: []riirRegisterCallResult{}, Follows: pluginNativeRegistrationFollowsChangingFeatures(manifest.Control.Register)}
+		for _, call := range calls {
+			result.Calls = append(result.Calls, riirRegisterCallResult{Method: call.method, Args: call.args})
+		}
+		return result, nil
+	case "native":
+		var input riirNativeInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range input.Files {
+			path := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var control PluginControl
+		decoder := json.NewDecoder(bytes.NewReader(input.Control))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&control); err != nil {
+			t.Fatal(err)
+		}
+		if err := normalizePluginControl(&control); err != nil {
+			return nil, err
+		}
+		pluginNativeTripleOnce.Do(func() {})
+		pluginNativeTripleOnce.value = input.Triple
+		plugin := LoadedPlugin{PluginManifest: PluginManifest{ID: "native", Control: &control}, rootDir: root}
+		if err := resolvePluginNativeControl(&plugin); err != nil {
+			return nil, fmt.Errorf("%s", strings.ReplaceAll(err.Error(), root, "$ROOT"))
+		}
+		rel := func(path string) string {
+			if path == "" {
+				return ""
+			}
+			out, err := filepath.Rel(root, path)
+			if err != nil {
+				return path
+			}
+			return filepath.ToSlash(out)
+		}
+		return riirNativeResult{
+			ResolvedSHA256: plugin.Control.ResolvedSHA256,
+			LibraryPath:    rel(plugin.nativeLibraryPath),
+			LibrarySHA256:  plugin.nativeLibrarySHA256,
+			ControlMain:    rel(plugin.controlMainPath),
+			Follows:        plugin.nativeFollowsHostFeatures,
+		}, nil
+	case "relationships":
+		var input riirRelationshipInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		catalog := PluginCatalog{}
+		for _, p := range input.Plugins {
+			plugin := LoadedPlugin{
+				PluginManifest: PluginManifest{ID: p.ID, Version: p.Version, Compatibility: p.Compatibility, Dependencies: p.Dependencies, Conflicts: p.Conflicts},
+				Builtin:        p.Builtin, Enabled: p.Enabled, Status: p.Status, Error: p.Error,
+			}
+			switch p.Status {
+			case pluginStatusActive:
+				plugin.Runtime = externalPluginRuntimeState()
+			case pluginStatusDisabled:
+				plugin.Runtime = disabledPluginRuntimeState()
+			case pluginStatusError:
+				plugin.Runtime = invalidPluginRuntimeState()
+			default:
+				plugin.Runtime = builtinPluginRuntimeState()
+			}
+			catalog.Plugins = append(catalog.Plugins, plugin)
+		}
+		env := pluginHostEnvironment{RuntimeVersion: input.Env.RuntimeVersion, ControlAPIABI: input.Env.ControlAPIABI, TCPipelineABI: input.Env.TCPipelineABI, OS: input.Env.OS, Arch: input.Env.Arch, KernelRelease: input.Env.KernelRelease, Features: map[string]struct{}{}}
+		for _, feature := range input.Env.Features {
+			env.Features[feature] = struct{}{}
+		}
+		catalog = resolvePluginCatalogRelationships(catalog, env)
+		// A second pass clears and recomputes resolution errors.
+		catalog = resolvePluginCatalogRelationships(catalog, env)
+		result := riirRelationshipResult{Order: []string{}, Reverse: []string{}}
+		byID := map[string]LoadedPlugin{}
+		for _, plugin := range catalog.Plugins {
+			result.Plugins = append(result.Plugins, riirRelationshipResultPlugin{ID: plugin.ID, Status: plugin.Status, Error: plugin.Error, Mode: plugin.Runtime.Mode, Reason: plugin.Runtime.Reason, ResolutionError: plugin.resolutionError})
+			byID[plugin.ID] = plugin
+		}
+		for _, index := range pluginCatalogExecutionIndexes(catalog) {
+			result.Order = append(result.Order, catalog.Plugins[index].ID)
+		}
+		for _, plugin := range pluginMapExecutionOrder(byID, true) {
+			result.Reverse = append(result.Reverse, plugin.ID)
+		}
+		return result, nil
+	case "hook_order":
+		var nodes []riirHookOrderNode
+		if err := json.Unmarshal(c.Data, &nodes); err != nil {
+			t.Fatal(err)
+		}
+		input := make([]pluginHookOrderNode, 0, len(nodes))
+		for _, node := range nodes {
+			input = append(input, pluginHookOrderNode{PluginID: node.PluginID, HookID: node.HookID, Stage: node.Stage, Priority: node.Priority, Before: node.Before, After: node.After})
+		}
+		order, invalid := resolvePluginHookOrder(input)
+		return riirHookOrderResult{Order: order, Invalid: invalid}, nil
+	case "hook_capacity":
+		var input riirCapacityInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		plugins := make([]pluginHookCapacityPlugin, 0, len(input.Plugins))
+		for _, p := range input.Plugins {
+			plugin := pluginHookCapacityPlugin{ID: p.ID, Running: p.Running}
+			for _, h := range p.Hooks {
+				plugin.Hooks = append(plugin.Hooks, pluginHookCapacityHook{HookID: h.HookID, Stage: h.Stage, Group: h.Group, Attaches: h.Attaches, Interfaces: h.Interfaces})
+			}
+			plugins = append(plugins, plugin)
+		}
+		limits := pluginHookCapacityLimits{Engine: input.Limits.Engine, StageCapacity: input.Limits.StageCapacity, InterfaceStage: input.Limits.InterfaceStage, InterfaceGroup: input.Limits.InterfaceGroup}
+		return admitPluginHooksByCapacity(plugins, limits), nil
+	case "schema":
+		var input riirSchemaInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		raw := input.Schema
+		if input.Version == -1 {
+			var text string
+			_ = json.Unmarshal(input.Schema, &text)
+			raw = json.RawMessage(text)
+			input.Version = 0
+		}
+		version, digest := input.Version, ""
+		if err := normalizePluginSchema(&version, &raw, &digest); err != nil {
+			return nil, err
+		}
+		result := riirSchemaResult{Version: version, Schema: raw, Digest: digest}
+		for _, instance := range input.Instances {
+			var text string
+			_ = json.Unmarshal(instance, &text)
+			err := validatePluginSchema(digest, raw, []byte(text))
+			if err != nil {
+				result.Validations = append(result.Validations, err.Error())
+			} else {
+				result.Validations = append(result.Validations, "")
+			}
+		}
+		return result, nil
+	case "object":
+		var input riirObjectInput
+		if err := json.Unmarshal(c.Data, &input); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(input.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch input.Mutation {
+		case "append":
+			data = append(append([]byte(nil), data...), []byte("trailing garbage")...)
+		case "magic":
+			data = append([]byte{0x7f, 'E', 'L', 'G'}, data[4:]...)
+		case "cut":
+			data = data[:input.Cut]
+		case "replace":
+			data = bytes.Replace(data, []byte(input.Find), []byte(input.Replace), 1)
+		}
+		path := filepath.Join(t.TempDir(), "object.o")
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := loadVerifiedPluginObjectSpecSummary(path, fmt.Sprintf("%x", sha256.Sum256(data)))
+		if err != nil {
+			return nil, fmt.Errorf("parse error")
+		}
+		spec, _ := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(data))
+		result := riirObjectResult{ProgramCount: summary.programCount, MapCount: summary.mapCount, Programs: summary.programs, Instructions: [][2]any{}, Maps: []riirObjectMap{}}
+		for _, program := range summary.instructions {
+			result.Instructions = append(result.Instructions, [2]any{program.name, program.instructions})
+		}
+		fixed := *summary
+		fixed.maps = nil
+		for _, item := range summary.maps {
+			bytes, err := estimatePluginMapMemory(spec.Maps[item.name], 4, 0)
+			entry := riirObjectMap{Name: item.name, Type: item.mapType.String(), Bytes: bytes}
+			if err != nil {
+				entry.Error = err.Error()
+			}
+			result.Maps = append(result.Maps, entry)
+			item.bytes, item.err = bytes, err
+			fixed.maps = append(fixed.maps, item)
+		}
+		usage, err := fixed.resourceUsage(pluginResourceLimitsFromConfig(nil))
+		if err != nil {
+			result.UsageError = err.Error()
+		} else {
+			result.Usage = usage
+		}
+		if err := fixed.validateStateMaps(input.StateMaps); err != nil {
+			result.StateMaps = err.Error()
+		}
+		return result, nil
+	}
+	t.Fatalf("unknown op %q", c.Op)
+	return nil, nil
+}
+
+func TestRIIRPluginManifestFixtures(t *testing.T) {
+	casesPath := os.Getenv("RIIR_PLUGIN_MANIFEST_CASES")
+	resultsPath := os.Getenv("RIIR_PLUGIN_MANIFEST_RESULTS")
+	if casesPath == "" || resultsPath == "" {
+		t.Skip("set RIIR_PLUGIN_MANIFEST_CASES and RIIR_PLUGIN_MANIFEST_RESULTS")
+	}
+	data, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []riirManifestCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for _, c := range cases {
+		result := riirManifestResult{Op: c.Op, Name: c.Name}
+		value, err := riirRunCase(t, c)
+		if err != nil {
+			result.Error = err.Error()
+		} else {
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result.Result = encoded
+		}
+		line, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(resultsPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

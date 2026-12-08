@@ -1,0 +1,20 @@
+{
+ "files": {
+  "broken/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"not_broken\",\n  \"name\": \"Broken Plugin\",\n  \"version\": \"0.0.1\"\n}\n",
+  "demo/control.js": "plugin.resource({id: \"items\", methods: [\"list\", \"get\", \"create\", \"update\", \"delete\"], runtime_update: \"manual\", max_records: 3, max_record_bytes: 256,\n  schema_version: 1, schema: {type: \"object\", required: [\"name\"], properties: {name: {type: \"string\", maxLength: 64}, port: {type: \"integer\", minimum: 1, maximum: 65535}}, additionalProperties: false}});\nplugin.resource({id: \"vault\", methods: [\"list\", \"get\", \"create\", \"update\", \"delete\"], runtime_update: \"none\", secret_fields: [\"password\"]});\nplugin.resource({id: \"readonly\", methods: [\"list\"]});\nplugin.resource({id: \"applied\", methods: [\"list\", \"create\", \"delete\"], runtime_update: \"runtime_apply\"});\nplugin.action({id: \"noop\", runtime_update: \"none\", max_payload_bytes: 64});\nplugin.action({id: \"checked\", runtime_update: \"none\", request_schema_version: 1,\n  request_schema: {type: \"object\", required: [\"value\"], properties: {value: {type: \"integer\"}}, additionalProperties: false}});\nplugin.action({id: \"apply\", runtime_update: \"runtime_apply\"});\nui.register({static_dir: \"ui\", entry: \"index.html\"});\nexports.onReconcile = function () {};\n",
+  "demo/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"demo\",\n  \"name\": \"Demo Plugin\",\n  \"version\": \"1.2.0\",\n  \"kind\": \"control\",\n  \"stability\": \"lab\",\n  \"description\": \"corpus fixture <demo> & co\",\n  \"control\": {\n    \"main\": \"control.js\",\n    \"permissions\": [\n      \"plugin.register\",\n      \"ui\"\n    ]\n  }\n}\n",
+  "demo/ui/app.js": "export const answer = 42;\nconsole.log(answer);\n",
+  "demo/ui/blob": "%PDF-1.4 corpus blob\n",
+  "demo/ui/data.json": "{\"items\":[1,2,3]}\n",
+  "demo/ui/index.html": "<!doctype html>\n<title>demo</title>\n<p>demo plugin</p>\n",
+  "demo/ui/logo.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>\n",
+  "demo/ui/nodir/a.txt": "inside a directory without index\n",
+  "demo/ui/notes.txt": "plain notes\n",
+  "demo/ui/notes.veerunknown": "unknown extension\n",
+  "demo/ui/page": "<html><body>sniffed</body></html>\n",
+  "demo/ui/style.css": "body { color: #222; }\n",
+  "demo/ui/sub/index.html": "<p>sub index</p>\n",
+  "other/plugin.json": "{\n  \"api_version\": \"v1\",\n  \"id\": \"other\",\n  \"name\": \"Other Plugin\",\n  \"version\": \"1.0.0\"\n}\n"
+ },
+ "mtime_unix": 1700000000
+}

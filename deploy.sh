@@ -24,6 +24,9 @@
 #                 (新安装默认 system,token；已有安装不指定时保持原状，未设置过的写为 token)
 #   WEB_TOKEN     Bearer Token，对应 config.json 的 web_token (默认随机生成；新远程配置至少 24 个字符)
 #   PLUGIN_ADMIN_TOKEN 插件高权限 Token，对应 plugin_admin_token (首次安装默认独立随机生成；新远程配置至少 24 个字符)
+#                 新安装的 config.json 只保存令牌的 SHA-256 (web_token_sha256 / plugin_admin_token_sha256)，
+#                 令牌只在首次安装时于终端显示一次；已有安装保持原有形式，可用 veer token hash 转换，
+#                 忘记令牌时用 veer token reset --web / --plugin-admin 重新生成
 #   VEER_SERVICE_MANAGER 服务管理器，auto/systemd/openrc，默认 auto
 #   VEER_LINK_CLI 设为 0 时不把 veer 命令链接进 PATH (默认 1，链接到 /usr/local/bin/veer)
 #
@@ -168,6 +171,9 @@ PREVIOUS_SERVICE_NAME=""
 PREVIOUS_SERVICE_RUNNING=false
 ORIGINAL_BINARY_NAME=""
 CONFIG_BACKED_UP=false
+CONFIG_CREATED=false
+WEB_TOKEN_HASHED=false
+PLUGIN_ADMIN_TOKEN_HASHED=false
 BINARY_BACKED_UP=false
 SERVICE_BACKED_UP=false
 PLUGIN_BUNDLE_APPLIED=false
@@ -438,6 +444,20 @@ write_service_definition() {
     cat > "${INSTALL_DIR}/veer-runtime-prepare" <<EOF
 #!/bin/sh
 set -eu
+# ExecStopPost: a daemon that died, or an older one, leaves the controllers of
+# the unit's cgroup enabled. Processes that stay in it (KillMode=process) would
+# then keep systemd from placing the next main process (219/CGROUP).
+if [ "\${1:-}" = --release-cgroup ]; then
+    group="\$(sed -n 's/^0:://p' /proc/self/cgroup)"
+    case "\$group" in */.control) ;; *) exit 0 ;; esac
+    group="/sys/fs/cgroup\${group%/.control}"
+    for control in "\$group"/veer-plugins-*/cgroup.subtree_control "\$group/cgroup.subtree_control"; do
+        [ -f "\$control" ] || continue
+        disable="\$(sed 's/[^ ][^ ]*/-&/g' "\$control")" || continue
+        [ -z "\$disable" ] || printf '%s' "\$disable" > "\$control" || true
+    done
+    exit 0
+fi
 # /run and bpffs are ephemeral and must exist before systemd builds its mount namespace.
 if [ -L /run/netns ] || { [ -e /run/netns ] && [ ! -d /run/netns ]; }; then
     echo '/run/netns must be a directory, not a symbolic link' >&2
@@ -488,6 +508,7 @@ Environment=FORWARD_BPF_STATE_DIR=${BPF_STATE_DIR}
 Environment=FORWARD_RUNTIME_STATE_DIR=${RUNTIME_STATE_DIR}
 ExecStartPre=+${INSTALL_DIR}/veer-runtime-prepare
 ExecStart=${INSTALL_DIR}/veer --config ${INSTALL_DIR}/config.json
+ExecStopPost=-+${INSTALL_DIR}/veer-runtime-prepare --release-cgroup
 Restart=always
 RestartSec=3
 KillMode=process
@@ -1043,7 +1064,12 @@ with tarfile.open(archive_path, "r:gz") as archive:
         member.mode = 0o755 if member.isdir() else 0o644
         member.uid = member.gid = 0
         member.uname = member.gname = "root"
-    archive.extractall(target, members=members)
+    # The entries are checked above; the "data" filter is the same policy,
+    # and naming it keeps Python 3.12+ from warning about the default.
+    if hasattr(tarfile, "data_filter"):
+        archive.extractall(target, members=members, filter="data")
+    else:
+        archive.extractall(target, members=members)
 
 plugin_root = target / "plugins"
 if not plugin_root.is_dir():
@@ -1123,9 +1149,10 @@ PY
 # keeps the installed plugins in step with the release. phase "before" runs
 # before anything changes: every installed plugin the plugin bundle provides
 # goes into PLUGIN_UPGRADE_IDS and is replaced by the bundle's version, unless
-# the installed one is newer (PLUGIN_KEEP_IDS); any other plugin the new
-# version cannot run stops the deploy. phase "after" runs once the bundle is
-# applied and returns 1 if a plugin still cannot run.
+# the installed one is newer or has the bundle's files already
+# (PLUGIN_KEEP_IDS); any other plugin the new version cannot run stops the
+# deploy. phase "after" runs once the bundle is applied and returns 1 if a
+# plugin still cannot run.
 # VEER_ALLOW_INCOMPATIBLE_PLUGINS=1 turns both stops into warnings.
 check_installed_plugins() {
     local phase="$1"
@@ -1151,6 +1178,7 @@ check_installed_plugins() {
         fail "插件兼容性检查未完成，未替换二进制、配置与插件: ${report##*$'\n'}\n       确认已安装插件能在新版本运行后，可设置 VEER_ALLOW_INCOMPATIBLE_PLUGINS=1 跳过检查"
     fi
     assignments="$(python3 - "${report}" "${PLUGIN_BUNDLE_PATH}" "${phase}" <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1175,18 +1203,31 @@ def version_key(value):
     return tuple(numbers + [0] * (3 - len(numbers)))
 
 
-# The bundle's plugins and the installed ones, by directory, with versions.
-bundled, installed = {}, {}
-if phase == "before" and os.path.isfile(bundle_path):
-    try:
-        with tarfile.open(bundle_path, "r:gz") as archive:
-            for member in archive:
-                parts = member.name.split("/")
-                if len(parts) == 3 and parts[0] == "plugins" and parts[2] == "plugin.json" and member.isfile():
-                    stream = archive.extractfile(member)
-                    bundled[parts[1]] = read_version(stream.read(1 << 20)) if stream else ""
-    except (OSError, tarfile.TarError) as err:
-        print(f"        无法读取插件包 {bundle_path}: {err}", file=sys.stderr)
+def stream_digest(stream, head=b""):
+    digest = hashlib.sha256(head)
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def directory_digests(root):
+    """Digest of every file under root by relative path; links count as different."""
+    digests = {}
+    for current, directories, files in os.walk(root):
+        for name in directories + files:
+            path = Path(current) / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                digests[relative] = "link"
+            elif name in files:
+                with path.open("rb") as stream:
+                    digests[relative] = stream_digest(stream)
+    return digests
+
+
+# The installed plugins and the bundle's, by directory, with versions, and
+# the digests of the bundle's files for the plugins that are installed.
+bundled, installed, bundled_files = {}, {}, {}
 plugins_dir = report.get("plugins_dir") or ""
 if phase == "before" and plugins_dir and os.path.isdir(plugins_dir):
     for entry in sorted(Path(plugins_dir).iterdir()):
@@ -1196,6 +1237,36 @@ if phase == "before" and plugins_dir and os.path.isdir(plugins_dir):
                 installed[entry.name] = read_version(manifest.read_bytes())
             except OSError:
                 installed[entry.name] = ""
+if phase == "before" and os.path.isfile(bundle_path):
+    try:
+        with tarfile.open(bundle_path, "r:gz") as archive:
+            for member in archive:
+                parts = member.name.split("/")
+                if len(parts) < 3 or parts[0] != "plugins" or not member.isfile():
+                    continue
+                directory, relative = parts[1], "/".join(parts[2:])
+                if relative != "plugin.json" and directory not in installed:
+                    continue
+                stream = archive.extractfile(member)
+                head = stream.read(1 << 20) if relative == "plugin.json" else b""
+                if relative == "plugin.json":
+                    bundled[directory] = read_version(head)
+                if directory in installed:
+                    bundled_files.setdefault(directory, {})[relative] = stream_digest(stream, head)
+    except (OSError, tarfile.TarError) as err:
+        print(f"        无法读取插件包 {bundle_path}: {err}", file=sys.stderr)
+
+
+def same_as_bundle(directory):
+    expected = bundled_files.get(directory)
+    if not expected:
+        return False
+    try:
+        return directory_digests(Path(plugins_dir) / directory) == expected
+    except OSError:
+        return False
+
+
 if phase == "before" and installed and not os.path.isfile(bundle_path):
     print(f"        未找到插件包 {bundle_path}，已安装插件保持现有版本", file=sys.stderr)
 
@@ -1227,6 +1298,13 @@ for directory, version in installed.items():
         keep.append(directory)
         print(f"        [保留] {directory} {version}: 比插件包中的 {new} 新", file=sys.stderr)
         continue
+    elif version and version == new:
+        if same_as_bundle(directory):
+            keep.append(directory)
+            print(f"        [相同] {directory} {version}: 与插件包中的一致，保持不变", file=sys.stderr)
+            continue
+        # A build of the same version, e.g. a development package.
+        print(f"        [重装] {directory} {version}: 插件包中的同版本文件不同，改用插件包中的文件", file=sys.stderr)
     else:
         print(f"        [更新] {directory} {version or '?'} -> {new or '?'}", file=sys.stderr)
     upgrade.append(directory)
@@ -1292,6 +1370,7 @@ sync_config_file() {
     FORWARD_DEPLOY_PLUGIN_ADMIN_TOKEN="${PLUGIN_ADMIN_TOKEN}" \
     python3 - "$config_path" <<'PY'
 from collections import OrderedDict
+import hashlib
 import ipaddress
 import json
 import os
@@ -1299,7 +1378,9 @@ import sys
 import unicodedata
 
 PLACEHOLDER_WEB_TOKEN = "change-me-to-a-secure-token"
+PLACEHOLDER_PLUGIN_ADMIN_TOKEN = "change-me-to-a-separate-plugin-admin-token"
 REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS = 24
+TOKEN_FIELDS = (("web_token", "web_token_sha256"), ("plugin_admin_token", "plugin_admin_token_sha256"))
 
 config_path = sys.argv[1]
 config_exists = os.path.exists(config_path)
@@ -1545,16 +1626,64 @@ if isinstance(experimental_features, dict):
 
 result["web_auth_realms"] = parse_web_auth_realms(result["web_auth_realms"], "config.json 中的 web_auth_realms")
 
-if result["web_token"] == "":
-    raise SystemExit("web_token 不能为空")
-if result["web_token"] == PLACEHOLDER_WEB_TOKEN:
-    if config_exists and not explicit_keys["web_token"]:
-        raise SystemExit(
-            "现有 config.json 仍使用示例占位 web_token，请先修改 config.json，"
-            "或在部署时通过 WEB_TOKEN=... 覆盖"
-        )
-    raise SystemExit("web_token 不能使用示例占位值 change-me-to-a-secure-token")
-if result.get("plugin_admin_token", "") == result["web_token"]:
+
+def token_sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def current_token_sha256(key: str):
+    value = get_current_string(key)
+    if value is None or value.strip() == "":
+        return None
+    value = value.strip().lower()
+    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        raise SystemExit(f"config.json 中的 {key} 必须是 64 位十六进制的 SHA-256")
+    return value
+
+
+# A new install keeps only the SHA-256 of each token (web_token_sha256,
+# plugin_admin_token_sha256). An existing config keeps the form it has:
+# plaintext until `veer token hash` converts it. A hash already stored
+# stays unless WEB_TOKEN=/PLUGIN_ADMIN_TOKEN= replaces the token.
+hashed_tokens = set()
+kept_token_hashes = {}
+for plain_key, hashed_key in TOKEN_FIELDS:
+    stored_hash = current_token_sha256(hashed_key) if config_exists else None
+    if stored_hash is not None:
+        if (get_current_string(plain_key) or "").strip() != "":
+            raise SystemExit(f"config.json 同时设置了 {plain_key} 和 {hashed_key}，请删掉其中一个")
+        hashed_tokens.add(plain_key)
+        if not explicit_keys[plain_key]:
+            kept_token_hashes[plain_key] = stored_hash
+    elif not config_exists:
+        hashed_tokens.add(plain_key)
+
+web_token_kept = "web_token" in kept_token_hashes
+plugin_admin_token_kept = "plugin_admin_token" in kept_token_hashes
+if not web_token_kept:
+    if result["web_token"] == "":
+        raise SystemExit("web_token 不能为空")
+    if result["web_token"] == PLACEHOLDER_WEB_TOKEN:
+        if config_exists and not explicit_keys["web_token"]:
+            raise SystemExit(
+                "现有 config.json 仍使用示例占位 web_token，请先修改 config.json，"
+                "或在部署时通过 WEB_TOKEN=... 覆盖"
+            )
+        raise SystemExit("web_token 不能使用示例占位值 change-me-to-a-secure-token")
+elif kept_token_hashes["web_token"] == token_sha256(PLACEHOLDER_WEB_TOKEN):
+    raise SystemExit("config.json 中的 web_token_sha256 是示例占位值的哈希，请通过 WEB_TOKEN=... 覆盖")
+if plugin_admin_token_kept and kept_token_hashes["plugin_admin_token"] == token_sha256(PLACEHOLDER_PLUGIN_ADMIN_TOKEN):
+    raise SystemExit("config.json 中的 plugin_admin_token_sha256 是示例占位值的哈希，请通过 PLUGIN_ADMIN_TOKEN=... 覆盖")
+
+
+def configured_token_digest(key: str):
+    if key in kept_token_hashes:
+        return kept_token_hashes[key]
+    value = result.get(key, "")
+    return token_sha256(value) if value else None
+
+
+if configured_token_digest("plugin_admin_token") == configured_token_digest("web_token"):
     raise SystemExit("plugin_admin_token 必须与 web_token 不同")
 
 
@@ -1577,9 +1706,11 @@ def bind_exposes_remote_clients(value: str) -> bool:
         return True
 
 
-validate_management_token("web_token", result["web_token"])
-if result.get("plugin_admin_token", ""):
+if not web_token_kept:
+    validate_management_token("web_token", result["web_token"])
+if not plugin_admin_token_kept and result.get("plugin_admin_token", ""):
     validate_management_token("plugin_admin_token", result["plugin_admin_token"])
+# A stored hash cannot be measured; it was checked when it was made.
 if bind_exposes_remote_clients(result["web_bind"]):
     previous_bind = get_current_string("web_bind") if config_exists else None
     previous_bind_exposed_remote_clients = bind_exposes_remote_clients(previous_bind or "127.0.0.1")
@@ -1592,14 +1723,16 @@ if bind_exposes_remote_clients(result["web_bind"]):
     )
     enforce_new_remote_policy = not config_exists or not previous_bind_exposed_remote_clients
     if (
-        len(result["web_token"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
+        not web_token_kept
+        and len(result["web_token"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
         and (enforce_new_remote_policy or web_token_changed)
     ):
         raise SystemExit(
             f"web_bind 暴露远程管理面时，web_token 至少需要 {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符"
         )
     if (
-        result.get("plugin_admin_token", "")
+        not plugin_admin_token_kept
+        and result.get("plugin_admin_token", "")
         and len(result["plugin_admin_token"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
         and (enforce_new_remote_policy or plugin_admin_token_changed)
     ):
@@ -1607,8 +1740,21 @@ if bind_exposes_remote_clients(result["web_bind"]):
             f"web_bind 暴露远程管理面时，plugin_admin_token 至少需要 {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符"
         )
 
+# Hashed tokens take the place of their plaintext member. An empty
+# plugin_admin_token (the API off) stays plaintext: there is nothing to hide.
+dropped_keys = set()
+for plain_key, hashed_key in TOKEN_FIELDS:
+    if plain_key not in hashed_tokens:
+        continue
+    digest = configured_token_digest(plain_key)
+    if digest is None:
+        dropped_keys.add(hashed_key)
+        continue
+    result = OrderedDict((hashed_key, digest) if key == plain_key else (key, value) for key, value in result.items())
+    dropped_keys.add(plain_key)
+
 for key, value in current.items():
-    if key not in result:
+    if key not in result and key not in dropped_keys:
         result[key] = value
 
 with open(config_path, "w", encoding="utf-8", newline="\n") as f:
@@ -1633,10 +1779,18 @@ values = {
     "WEB_TLS": "true" if data.get("web_tls", False) is True else "false",
     "WEB_AUTH_REALMS": ",".join(data.get("web_auth_realms") or ["token"]),
     "WEB_PORT": str(data.get("web_port", 8080)),
-    "WEB_TOKEN": str(data.get("web_token", "")),
-	"PLUGIN_ADMIN_TOKEN": str(data.get("plugin_admin_token", "")),
     "PLUGINS_DIR": str(data.get("plugins_dir", "plugins")),
 }
+# A token kept as SHA-256 is not in the config: the shell keeps the value it
+# has (forget_unknown_hashed_tokens drops it unless it is the real token).
+for name, plain_key, hashed_key in (
+    ("WEB_TOKEN", "web_token", "web_token_sha256"),
+    ("PLUGIN_ADMIN_TOKEN", "plugin_admin_token", "plugin_admin_token_sha256"),
+):
+    hashed = str(data.get(hashed_key) or "").strip() != ""
+    values[f"{name}_HASHED"] = "true" if hashed else "false"
+    if not hashed:
+        values[name] = str(data.get(plain_key, ""))
 
 for key, value in values.items():
     print(f"{key}={shlex.quote(value)}")
@@ -1672,14 +1826,38 @@ log_explicit_config_overrides() {
     fi
 }
 
+# A token the config keeps as SHA-256 is known here only on a new install or
+# when WEB_TOKEN=/PLUGIN_ADMIN_TOKEN= set it; otherwise the shell holds a
+# random default that is not the token, so forget it.
+forget_unknown_hashed_tokens() {
+    if [[ "${WEB_TOKEN_HASHED}" == "true" && "${CONFIG_CREATED}" != "true" && "${WEB_TOKEN_EXPLICIT}" != "1" ]]; then
+        WEB_TOKEN=""
+    fi
+    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" && "${CONFIG_CREATED}" != "true" && "${PLUGIN_ADMIN_TOKEN_EXPLICIT}" != "1" ]]; then
+        PLUGIN_ADMIN_TOKEN=""
+    fi
+}
+
+# The token line of the summary when the token itself is not printed.
+hidden_token_note() {
+    local hashed="$1" explicit="$2" reset_flag="$3"
+    if [[ "${hashed}" != "true" ]]; then
+        printf '[hidden; stored in config.json]'
+    elif [[ "${explicit}" == "1" ]]; then
+        printf '[the value passed to deploy.sh; config.json keeps only its SHA-256]'
+    else
+        printf '[not shown; config.json keeps only its SHA-256. A new one: %s token reset %s]' "${INSTALL_DIR}/veer" "${reset_flag}"
+    fi
+}
+
 warn_short_remote_management_tokens() {
     if is_loopback_bind "$WEB_BIND"; then
         return
     fi
-    if (( ${#WEB_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
+    if [[ "${WEB_TOKEN_HASHED}" != "true" ]] && (( ${#WEB_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
         warn "现有 web_token 少于 ${REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符；为兼容升级已保留，建议后续轮换为部署脚本生成的随机令牌"
     fi
-    if [[ -n "${PLUGIN_ADMIN_TOKEN}" ]] && (( ${#PLUGIN_ADMIN_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
+    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" != "true" && -n "${PLUGIN_ADMIN_TOKEN}" ]] && (( ${#PLUGIN_ADMIN_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
         warn "现有 plugin_admin_token 少于 ${REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符；为兼容升级已保留，建议后续轮换为独立随机令牌"
     fi
 }
@@ -1849,16 +2027,18 @@ if $HAS_EXISTING_INSTALL; then
 fi
 
 if [[ ! -f "${INSTALL_DIR}/config.json" ]]; then
+    CONFIG_CREATED=true
     sync_config_file "${INSTALL_DIR}/config.json" "127.0.0.1"
     eval "$(load_config_runtime_values "${INSTALL_DIR}/config.json")"
     log_explicit_config_overrides
-    ok "配置文件已生成，并写入完整默认项"
+    ok "配置文件已生成，并写入完整默认项（令牌只保存 SHA-256）"
 else
     sync_config_file "${INSTALL_DIR}/config.json" "127.0.0.1"
     eval "$(load_config_runtime_values "${INSTALL_DIR}/config.json")"
     log_explicit_config_overrides
     ok "配置文件已保留现有值，并补齐缺失默认项"
 fi
+forget_unknown_hashed_tokens
 warn_short_remote_management_tokens
 secure_runtime_secret_files
 
@@ -2105,17 +2285,20 @@ case ",${WEB_AUTH_REALMS}," in
 esac
 echo -e "  就绪探针:  ${CYAN}${API_READY_URL}${NC}"
 echo -e "  就绪超时:  ${CYAN}${READY_TIMEOUT_SECONDS}s${NC}"
-if [[ "${CONFIG_BACKED_UP}" != "true" && -t 1 ]]; then
+if [[ "${CONFIG_BACKED_UP}" != "true" && -t 1 && -n "${WEB_TOKEN}" ]]; then
     echo -e "  Bearer Token (web_token): ${YELLOW}${WEB_TOKEN}${NC}"
     if [[ -n "${PLUGIN_ADMIN_TOKEN}" ]]; then
 	    echo -e "  Plugin Admin Token:       ${YELLOW}${PLUGIN_ADMIN_TOKEN}${NC}"
     else
 	    echo -e "  Plugin Admin API:         ${YELLOW}disabled${NC}"
     fi
+    if [[ "${WEB_TOKEN_HASHED}" == "true" || "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" ]]; then
+        echo -e "             ${YELLOW}config.json 只保存令牌的 SHA-256，令牌只显示这一次，请现在保存${NC}"
+    fi
 else
-    echo -e "  Bearer Token (web_token): ${YELLOW}[hidden; stored in config.json]${NC}"
-    if [[ -n "${PLUGIN_ADMIN_TOKEN}" ]]; then
-        echo -e "  Plugin Admin Token:       ${YELLOW}[hidden; stored in config.json]${NC}"
+    echo -e "  Bearer Token (web_token): ${YELLOW}$(hidden_token_note "${WEB_TOKEN_HASHED}" "${WEB_TOKEN_EXPLICIT}" --web)${NC}"
+    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" || -n "${PLUGIN_ADMIN_TOKEN}" ]]; then
+        echo -e "  Plugin Admin Token:       ${YELLOW}$(hidden_token_note "${PLUGIN_ADMIN_TOKEN_HASHED}" "${PLUGIN_ADMIN_TOKEN_EXPLICIT}" --plugin-admin)${NC}"
     else
 	    echo -e "  Plugin Admin API:         ${YELLOW}disabled${NC}"
     fi

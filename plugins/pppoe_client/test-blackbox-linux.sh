@@ -295,7 +295,17 @@ build_veer_binary() {
 		fi
 		return
 	fi
-	(cd "$ROOT_DIR" && go build -o "$work_dir/veer" .)
+	# The Rust daemon of this checkout (run scripts/build-all-ebpf.sh first
+	# so it embeds the eBPF objects and the plugin worker).
+	# shellcheck source=/dev/null
+	. "$ROOT_DIR/scripts/rust-env.sh"
+	(cd "$ROOT_DIR" && cargo build --locked --release -p veer)
+	case "${CARGO_TARGET_DIR:-}" in
+		'') target_dir=$ROOT_DIR/target ;;
+		/*) target_dir=$CARGO_TARGET_DIR ;;
+		*) target_dir=$ROOT_DIR/$CARGO_TARGET_DIR ;;
+	esac
+	cp "$target_dir/release/veer" "$work_dir/veer"
 	VEER_BINARY="$work_dir/veer"
 }
 

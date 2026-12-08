@@ -1,0 +1,369 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_plugin_control_net_live_test.go in a scratch
+// checkout of riir-go-baseline (git archive riir-go-baseline, plus the built
+// eBPF objects: cp internal/app/ebpf/*.o from the main checkout), cross-build
+// from internal/app with the go.mod toolchain:
+//
+//	GOTOOLCHAIN=go1.26.11 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test .
+//
+// and run as root on the test box (it creates its own network namespace on
+// a locked thread, so the host's network does not change):
+//
+//	RIIR_NET_LIVE_SEQUENCE=live_sequence.json RIIR_NET_LIVE_OUT=go.jsonl ./app.test -test.run '^TestRIIRPluginControlNetLive$'
+//
+// It runs crates/veer-app/tests/fixtures/plugin_control_net/live_sequence.json
+// step by step through linuxPluginControlNetAdmin and writes one JSON line
+// per step: {"op", "result"} or {"op", "error"}. The Rust side
+// (plugin_control_net_linux::tests::root_live_admin_sequence_matches_go)
+// runs the same steps and compares with this file (RIIR_NET_LIVE_GO).
+
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+)
+
+type riirNetLiveStep struct {
+	Op   string          `json:"op"`
+	Req  json.RawMessage `json:"req"`
+	Save string          `json:"save"`
+	From string          `json:"from"`
+}
+
+type riirNetLiveReq struct {
+	Name     string          `json:"name"`
+	Host     string          `json:"host"`
+	Peer     string          `json:"peer"`
+	Parent   string          `json:"parent"`
+	Mode     string          `json:"mode"`
+	MAC      string          `json:"mac"`
+	MTU      int             `json:"mtu"`
+	Up       bool            `json:"up"`
+	VLANID   int             `json:"vlan_id"`
+	Protocol string          `json:"protocol"`
+	Table    uint32          `json:"table"`
+	Link     string          `json:"link"`
+	Master   string          `json:"master"`
+	Enabled  bool            `json:"enabled"`
+	Features map[string]bool `json:"features"`
+	MaxSize  int             `json:"max_size"`
+	MaxSegs  int             `json:"max_segs"`
+	Iface    string          `json:"interface"`
+	Family   string          `json:"family"`
+	Path     string          `json:"path"`
+	Value    string          `json:"value"`
+	Args     []string        `json:"args"`
+}
+
+func riirNetLiveLink(info pluginControlNetLinkInfo) any {
+	return pluginControlNetLinkInfoMap(info)
+}
+
+func riirNetLiveRun(admin *linuxPluginControlNetAdmin, step riirNetLiveStep, saved map[string]json.RawMessage) (any, error) {
+	var req riirNetLiveReq
+	if len(step.Req) > 0 {
+		if err := json.Unmarshal(step.Req, &req); err != nil {
+			return nil, err
+		}
+	}
+	decode := func(out any) error { return json.Unmarshal(step.Req, out) }
+	save := func(value any) (any, error) {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		if step.Save != "" {
+			saved[step.Save] = data
+		}
+		var out any
+		return out, json.Unmarshal(data, &out)
+	}
+	switch step.Op {
+	case "sysctl":
+		return nil, os.WriteFile(req.Path, []byte(req.Value), 0o644)
+	case "exec":
+		err := exec.Command(req.Args[0], req.Args[1:]...).Run()
+		return map[string]any{"ok": err == nil}, nil
+	case "linkGet":
+		info, err := admin.LinkGet(req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "linkLookup":
+		info, present, err := admin.LinkLookup(req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"link": riirNetLiveLink(info), "present": present}, nil
+	case "linkList":
+		infos, err := admin.LinkList()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(infos))
+		for _, info := range infos {
+			out = append(out, riirNetLiveLink(info))
+		}
+		return out, nil
+	case "ensureBridge":
+		info, err := admin.LinkEnsureBridge(pluginControlNetBridgeRequest{Name: req.Name, MTU: req.MTU, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "ensureVeth":
+		result, err := admin.LinkEnsureVeth(pluginControlNetVethRequest{Host: req.Host, Peer: req.Peer, MTU: req.MTU, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"host": riirNetLiveLink(result.Host), "peer": riirNetLiveLink(result.Peer), "created": result.Created}, nil
+	case "ensureDummy", "ensureHelperWAN":
+		dummy := pluginControlNetDummyRequest{Name: req.Name, MTU: req.MTU, Up: req.Up}
+		var result pluginControlNetDummyResult
+		var err error
+		if step.Op == "ensureDummy" {
+			result, err = admin.LinkEnsureDummy(dummy)
+		} else {
+			result, err = admin.LinkEnsureHelperWAN(dummy)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"link": riirNetLiveLink(result.Link), "created": result.Created}, nil
+	case "ensureMacvlan":
+		result, err := admin.LinkEnsureMacvlan(pluginControlNetMacvlanRequest{Name: req.Name, Parent: req.Parent, Mode: req.Mode, MAC: req.MAC, MTU: req.MTU, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"link": riirNetLiveLink(result.Link), "created": result.Created}, nil
+	case "ensureVLAN":
+		result, err := admin.LinkEnsureVLAN(pluginControlNetVLANRequest{Name: req.Name, Parent: req.Parent, VLANID: req.VLANID, Protocol: req.Protocol, MTU: req.MTU, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"link": riirNetLiveLink(result.Link), "created": result.Created}, nil
+	case "ensureVRF":
+		result, err := admin.LinkEnsureVRF(pluginControlNetVRFRequest{Name: req.Name, Table: req.Table, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"link": riirNetLiveLink(result.Link), "created": result.Created}, nil
+	case "linkDelete":
+		return nil, admin.LinkDelete(req.Name)
+	case "setMaster":
+		info, err := admin.LinkSetMaster(pluginControlNetMasterRequest{Link: req.Link, Master: req.Master, Up: req.Up})
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "clearMaster":
+		info, err := admin.LinkClearMaster(req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "setUp":
+		return nil, admin.LinkSetUp(req.Name, req.Up)
+	case "setMTU":
+		return nil, admin.LinkSetMTU(req.Name, req.MTU)
+	case "setARP":
+		info, err := admin.LinkSetARP(req.Name, req.Enabled)
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "setPromiscuous":
+		info, err := admin.LinkSetPromiscuous(req.Name, req.Enabled)
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "getOffloads":
+		features, err := admin.LinkGetOffloads(req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return features, nil
+	case "setOffloads":
+		return nil, admin.LinkSetOffloads(pluginControlNetOffloadRequest{Interface: req.Name, Features: req.Features})
+	case "setGSO":
+		info, err := admin.LinkSetGSO(pluginControlNetGSORequest{Interface: req.Name, MaxSize: req.MaxSize, MaxSegs: req.MaxSegs})
+		if err != nil {
+			return nil, err
+		}
+		return riirNetLiveLink(info), nil
+	case "addrReplace", "addrDelete":
+		var addr pluginControlNetAddrRequest
+		if err := decode(&addr); err != nil {
+			return nil, err
+		}
+		if step.Op == "addrReplace" {
+			return nil, admin.AddrReplace(addr)
+		}
+		return nil, admin.AddrDelete(addr)
+	case "routeSnapshot", "routeReplace", "routeDelete":
+		var route pluginControlNetRouteRequest
+		if err := decode(&route); err != nil {
+			return nil, err
+		}
+		switch step.Op {
+		case "routeReplace":
+			return nil, admin.RouteReplace(route)
+		case "routeDelete":
+			return nil, admin.RouteDelete(route)
+		}
+		states, err := admin.RouteSnapshot(route)
+		if err != nil {
+			return nil, err
+		}
+		return save(states)
+	case "routeRestore":
+		var states []pluginControlNetRouteState
+		if err := json.Unmarshal(saved[step.From], &states); err != nil {
+			return nil, err
+		}
+		return nil, admin.RouteRestore(states)
+	case "ruleSnapshot", "ruleReplace", "ruleDelete":
+		var rule pluginControlNetRuleRequest
+		if err := decode(&rule); err != nil {
+			return nil, err
+		}
+		switch step.Op {
+		case "ruleReplace":
+			return nil, admin.RuleReplace(rule)
+		case "ruleDelete":
+			return nil, admin.RuleDelete(rule)
+		}
+		states, err := admin.RuleSnapshot(rule)
+		if err != nil {
+			return nil, err
+		}
+		return save(states)
+	case "ruleRestore":
+		var states []pluginControlNetRuleState
+		if err := json.Unmarshal(saved[step.From], &states); err != nil {
+			return nil, err
+		}
+		return nil, admin.RuleRestore(states)
+	case "neighSnapshot", "neighReplace", "neighDelete":
+		var neigh pluginControlNetNeighRequest
+		if err := decode(&neigh); err != nil {
+			return nil, err
+		}
+		switch step.Op {
+		case "neighReplace":
+			return nil, admin.NeighReplace(neigh)
+		case "neighDelete":
+			return nil, admin.NeighDelete(neigh)
+		}
+		states, err := admin.NeighSnapshot(neigh)
+		if err != nil {
+			return nil, err
+		}
+		return save(states)
+	case "neighRestore":
+		var states []pluginControlNetNeighState
+		if err := json.Unmarshal(saved[step.From], &states); err != nil {
+			return nil, err
+		}
+		return nil, admin.NeighRestore(states)
+	case "neighList":
+		items, err := admin.NeighList(pluginControlNetReadRequest{Interface: req.Iface, Family: req.Family})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(items))
+		for _, item := range items {
+			out = append(out, pluginControlNetNeighborInfoMap(item))
+		}
+		return out, nil
+	case "fdbList":
+		items, err := admin.BridgeFDBList(pluginControlNetReadRequest{Interface: req.Iface})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(items))
+		for _, item := range items {
+			out = append(out, pluginControlNetFDBInfoMap(item))
+		}
+		return out, nil
+	case "dump":
+		output, _ := exec.Command(req.Args[0], req.Args[1:]...).Output()
+		text := strings.TrimSpace(string(output))
+		if text == "" {
+			return nil, nil
+		}
+		var out any
+		if json.Unmarshal([]byte(text), &out) != nil {
+			return text, nil
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("unknown op %s", step.Op)
+}
+
+func TestRIIRPluginControlNetLive(t *testing.T) {
+	sequencePath := os.Getenv("RIIR_NET_LIVE_SEQUENCE")
+	outPath := os.Getenv("RIIR_NET_LIVE_OUT")
+	if sequencePath == "" || outPath == "" {
+		t.Skip("RIIR_NET_LIVE_SEQUENCE and RIIR_NET_LIVE_OUT are not set")
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	data, err := os.ReadFile(sequencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sequence struct {
+		Steps []riirNetLiveStep `json:"steps"`
+	}
+	if err := json.Unmarshal(data, &sequence); err != nil {
+		t.Fatal(err)
+	}
+	// The thread stays locked: it leaves with the test goroutine and its
+	// namespace with it. Children forked from it start in the namespace.
+	runtime.LockOSThread()
+	if _, err := netns.New(); err != nil {
+		t.Fatal(err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(lo); err != nil {
+		t.Fatal(err)
+	}
+	admin := &linuxPluginControlNetAdmin{}
+	saved := make(map[string]json.RawMessage)
+	var out strings.Builder
+	for _, step := range sequence.Steps {
+		line := map[string]any{"op": step.Op}
+		result, err := riirNetLiveRun(admin, step, saved)
+		if err != nil {
+			line["error"] = err.Error()
+		} else {
+			line["result"] = result
+		}
+		encoded, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(encoded)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(outPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

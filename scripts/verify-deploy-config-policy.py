@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,21 @@ EMBEDDED_CONFIG_PATTERN = re.compile(
 )
 STRONG_WEB_TOKEN = "0123456789abcdefghijklmnopqrstuv"
 STRONG_ADMIN_TOKEN = "zyxwvutsrqponmlkjihgfedcba987654"
+
+
+def sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def hashed_like_new_install(config: dict) -> dict:
+    """config with its tokens replaced in place by their SHA-256 members."""
+    out = {}
+    for key, value in config.items():
+        if key in ("web_token", "plugin_admin_token") and value:
+            out[f"{key}_sha256"] = sha256_hex(value)
+        else:
+            out[key] = value
+    return out
 
 
 def load_embedded_config_script() -> str:
@@ -111,7 +127,12 @@ def main() -> None:
         expected = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
         expected["web_token"] = STRONG_WEB_TOKEN
         expected["plugin_admin_token"] = STRONG_ADMIN_TOKEN
+        # A new install keeps only the SHA-256 of its tokens, where the
+        # plaintext members would be.
+        expected = hashed_like_new_install(expected)
         assert result == expected, "deploy.sh hardcoded defaults differ from config.example.json"
+        assert list(result) == list(expected), "the hashed tokens moved"
+        assert STRONG_WEB_TOKEN not in json.dumps(result) and STRONG_ADMIN_TOKEN not in json.dumps(result)
 
         legacy = {
             "web_bind": "0.0.0.0",
@@ -122,6 +143,8 @@ def main() -> None:
         assert result is not None
         assert result["web_token"] == "short-token"
         assert result["plugin_admin_token"] == "short-admin"
+        # An existing config keeps plaintext tokens until `veer token hash`.
+        assert "web_token_sha256" not in result and "plugin_admin_token_sha256" not in result, result
         # A config from before web_tls keeps plain HTTP; a new one gets HTTPS.
         assert result["web_tls"] is False, result.get("web_tls")
         assert result_new_tls(script, root) is True
@@ -234,7 +257,92 @@ def main() -> None:
             web_bind="0.0.0.0",
             web_bind_explicit=True,
         )
-        assert result is not None and result["web_token"] == STRONG_WEB_TOKEN
+        assert result is not None and result["web_token_sha256"] == sha256_hex(STRONG_WEB_TOKEN), result
+        assert "web_token" not in result
+
+        # Tokens kept as SHA-256. An existing hashed config keeps its hashes;
+        # WEB_TOKEN=/PLUGIN_ADMIN_TOKEN= replace them with the hash of the new
+        # token (checked like a plaintext one first); a stored hash cannot be
+        # measured, so the remote length policy leaves it alone.
+        hashed = {
+            "web_bind": "0.0.0.0",
+            "web_token_sha256": sha256_hex("old-short"),
+            "plugin_admin_token_sha256": sha256_hex(STRONG_ADMIN_TOKEN),
+        }
+        result = run_scenario(script, root, "hashed-kept", hashed)
+        assert result is not None
+        assert result["web_token_sha256"] == hashed["web_token_sha256"], result
+        assert result["plugin_admin_token_sha256"] == hashed["plugin_admin_token_sha256"], result
+        assert "web_token" not in result and "plugin_admin_token" not in result, result
+        result = run_scenario(script, root, "hashed-kept-uppercase", dict(hashed, web_token_sha256=sha256_hex("x").upper()))
+        assert result is not None and result["web_token_sha256"] == sha256_hex("x"), result
+        result = run_scenario(script, root, "hashed-replaced", hashed, web_token=STRONG_WEB_TOKEN, web_token_explicit=True)
+        assert result is not None
+        assert result["web_token_sha256"] == sha256_hex(STRONG_WEB_TOKEN), result
+        assert result["plugin_admin_token_sha256"] == hashed["plugin_admin_token_sha256"], result
+        assert "web_token" not in result, result
+        run_scenario(
+            script,
+            root,
+            "hashed-replaced-short",
+            hashed,
+            web_token="new-short",
+            web_token_explicit=True,
+            expected_exit=1,
+            expected_error_field="web_token",
+        )
+        run_scenario(
+            script,
+            root,
+            "hashed-admin-same-as-web",
+            dict(hashed, web_token_sha256=sha256_hex(STRONG_WEB_TOKEN)),
+            plugin_admin_token=STRONG_WEB_TOKEN,
+            plugin_admin_token_explicit=True,
+            expected_exit=1,
+            expected_error_field="plugin_admin_token",
+        )
+        run_scenario(
+            script,
+            root,
+            "hashed-and-plaintext",
+            dict(hashed, web_token=STRONG_WEB_TOKEN),
+            expected_exit=1,
+            expected_error_field="web_token_sha256",
+        )
+        run_scenario(
+            script,
+            root,
+            "hashed-malformed",
+            dict(hashed, web_token_sha256="sha256:abc"),
+            expected_exit=1,
+            expected_error_field="web_token_sha256",
+        )
+        run_scenario(
+            script,
+            root,
+            "hashed-placeholder",
+            dict(hashed, web_token_sha256=sha256_hex("change-me-to-a-secure-token")),
+            expected_exit=1,
+            expected_error_field="web_token_sha256",
+        )
+        # The plugin admin API off stays off, as a plaintext empty member.
+        result = run_scenario(
+            script,
+            root,
+            "hashed-admin-off",
+            {"web_bind": "127.0.0.1", "web_token_sha256": sha256_hex(STRONG_WEB_TOKEN), "plugin_admin_token": ""},
+        )
+        assert result is not None and result["plugin_admin_token"] == "" and "plugin_admin_token_sha256" not in result, result
+        # A plaintext config that turns the admin API on gets a plaintext token.
+        result = run_scenario(
+            script,
+            root,
+            "plaintext-admin-on",
+            {"web_bind": "127.0.0.1", "web_token": STRONG_WEB_TOKEN, "plugin_admin_token": ""},
+            plugin_admin_token=STRONG_ADMIN_TOKEN,
+            plugin_admin_token_explicit=True,
+        )
+        assert result is not None and result["plugin_admin_token"] == STRONG_ADMIN_TOKEN and "plugin_admin_token_sha256" not in result, result
 
         # kernel_tc_flow_cache left experimental_features: an older config
         # keeps its choice, and a top-level value already present wins. One

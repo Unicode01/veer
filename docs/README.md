@@ -1,6 +1,6 @@
 # Veer 使用指南
 
-Veer 是一个面向虚拟机宿主机和二级路由场景的可编程 Linux 网络转发服务。它用 Go 编写，内置 Web UI、管理 API、SQLite 持久化和 Linux 内核 dataplane，可把端口转发、共享建站、端口范围、Egress NAT、托管网络、IPv6 分发和运行时诊断统一收敛到一个服务里管理；可选的沙箱插件在此之上提供 PPPoE 拨号、VPN 出口与 LAN/WAN 编排。
+Veer 是一个面向虚拟机宿主机和二级路由场景的可编程 Linux 网络转发服务。它用 Rust 编写，内置 Web UI、管理 API、SQLite 持久化和 Linux 内核 dataplane，可把端口转发、共享建站、端口范围、Egress NAT、托管网络、IPv6 分发和运行时诊断统一收敛到一个服务里管理；可选的沙箱插件在此之上提供 PPPoE 拨号、VPN 出口与 LAN/WAN 编排。
 
 开发者 API 见 [API.md](API.md)，安全边界见[安全建议](#安全建议)。下列源码构建、脚本与测试命令均在仓库根目录执行。
 
@@ -44,14 +44,14 @@ VEER_INSTALL_PLUGINS=1 bash <(curl -fsSL https://raw.githubusercontent.com/Unico
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh) -- --no-inherit-stats
 ```
 
-`WEB_BIND=0.0.0.0` 会让管理面接受远程连接。新安装的管理面默认使用 HTTPS（`web_tls: true`，自签证书）；升级已有安装时保持原样，`config.json` 里没有 `web_tls` 的会写成 `false`，继续用明文 HTTP，需要时用 `WEB_TLS=true` 重新部署或改配置后重启开启，`WEB_TLS=false` 则关闭。明文 HTTP 的管理面仅应在受信管理网或 VPN 内使用。详见下文“管理面 HTTPS”。`WEB_AUTH_REALMS` 选择网页登录方式：新安装默认 `system,token`（宿主机管理员账户或访问令牌），升级已有安装时保持原样，没有设置过的写成 `token`，详见下文“网页登录”。对新建非回环配置、首次从回环地址改为远程监听，或在远程监听下显式更换令牌，`deploy.sh` 要求 `web_token`（以及非空的 `plugin_admin_token`）至少包含 24 个字符，一键部署生成的 32 字符随机令牌已满足要求。Veer 运行时为兼容既有及手工管理的配置，只会对远程监听下的短令牌输出安全警告而不会拒绝启动；应安排轮换，但不要在未同步更新 WHMCS/API 客户端时直接更换。
+`WEB_BIND=0.0.0.0` 会让管理面接受远程连接。新安装的管理面默认使用 HTTPS（`web_tls: true`，自签证书）；升级已有安装时保持原样，`config.json` 里没有 `web_tls` 的会写成 `false`，继续用明文 HTTP，需要时用 `WEB_TLS=true` 重新部署或改配置后重启开启，`WEB_TLS=false` 则关闭。明文 HTTP 的管理面仅应在受信管理网或 VPN 内使用。详见下文“管理面 HTTPS”。新安装的 `config.json` 只保存两个令牌的 SHA-256（`web_token_sha256`、`plugin_admin_token_sha256`），令牌本身只在首次安装结束时于终端显示一次，请当场保存；没有终端（如自动化部署）时不显示，可用 `veer token reset --web` 重新生成。升级已有安装时令牌保持原来的写法，见下文“令牌只保存 SHA-256”。`WEB_AUTH_REALMS` 选择网页登录方式：新安装默认 `system,token`（宿主机管理员账户或访问令牌），升级已有安装时保持原样，没有设置过的写成 `token`，详见下文“网页登录”。对新建非回环配置、首次从回环地址改为远程监听，或在远程监听下显式更换令牌，`deploy.sh` 要求 `web_token`（以及非空的 `plugin_admin_token`）至少包含 24 个字符，一键部署生成的 32 字符随机令牌已满足要求。Veer 运行时为兼容既有及手工管理的配置，只会对远程监听下的短令牌输出安全警告而不会拒绝启动；应安排轮换，但不要在未同步更新 WHMCS/API 客户端时直接更换。
 
 `bootstrap.sh` 默认下载最新 [GitHub Release](https://github.com/Unicode01/veer/releases) 中对应架构的 `veer-linux-<arch>.tar.gz`，按同一 release 的 `sha256sums.txt` 校验后，用包内的 `deploy.sh` 安装或热更新；目标机只需运行依赖，不安装 Go、clang 或 Git。安装方式由以下变量控制：
 
 - `VEER_VERSION`：要安装的 release tag，默认 `latest`。
 - `VEER_RELEASE_BASE_URL`：GitHub 访问受限时指定镜像目录。该目录需同时提供 `sha256sums.txt` 和 `veer-linux-<arch>.tar.gz`，会先于 GitHub 尝试。
 - 回退规则：`VEER_VERSION=latest` 时，若还没有 release 或下载失败，回退为从源码构建 `VEER_REF`（默认 `main`）。指定了版本却下载失败、或校验不通过时，直接报错，不会回退。
-- `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 Go 镜像和 Go module 代理。
+- `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 rustup、crates.io 与 zig 镜像。
 - `VEER_INSTALL_MODE`：固定为 `release` 或 `source`，可关闭上述自动选择。
 - `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，`0` 不安装；没有终端时 `ask` 按 `0` 处理。不安装时构建出的 veer 不能运行插件，本机已安装并启用插件或设置了 `VEER_INSTALL_PLUGINS=1` 时会在构建前停止。
 
@@ -204,11 +204,12 @@ Copy-Item config.example.json config.json
 
 - `web_token` 必须填写真实随机值
 - 不能继续使用 `change-me-to-a-secure-token`
+- 不想在配置里留明文时，改用 `web_token_sha256`（见下文“令牌只保存 SHA-256”）
 
-启动：
+启动（先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
 
 ```bash
-go run .
+cargo run --release -p veer
 ```
 
 访问：
@@ -235,6 +236,7 @@ Authorization: Bearer <web_token>
 - `web_ui_enabled`：是否启用静态 Web UI；关闭后仍保留 `/api/*`、`/metrics`、`/debug/pprof/`、`/healthz`、`/readyz`
 - `web_port`：监听端口
 - `web_token`：API 的 Bearer Token，也是网页登录的访问令牌
+- `web_token_sha256`：代替 `web_token`，只保存令牌的 SHA-256（64 位十六进制）；与 `web_token` 二选一，见下文“令牌只保存 SHA-256”
 - `web_auth_realms`：网页登录方式，`system`（宿主机账户）和 / 或 `token`（访问令牌）；没有这一项时只有 `token`。`deploy.sh` 新安装写为 `["system", "token"]`，见下文“网页登录”
 - `web_session_idle_minutes` / `web_session_max_hours`：网页会话的空闲超时（默认 30 分钟，1–1440）和最长有效期（默认 12 小时，1–720）
 - `web_admin_groups`：除 uid 0 外允许用系统账户登录的组，默认 `["sudo", "wheel"]`；`[]` 表示只允许 uid 0
@@ -249,6 +251,7 @@ Authorization: Bearer <web_token>
 - `plugins_remote_install_enabled`：是否开放远程插件安装、更新、回滚、卸载、仓库/信任管理和代码重载；默认关闭，WebUI 同步隐藏入口。关闭时可向本地受信任插件授予 `exec` 权限；开启后禁止 exec。只能在本机修改配置并重启生效，插件页面和资源/动作访问不受该开关影响
 - `plugins_require_signed_packages`：是否要求插件包带可独立验证的 Ed25519 签名；默认开启。首次出现的发布者可直接在安装审核中确认，无需预先维护信任列表；开发环境可显式关闭后审批未签名包
 - `plugin_admin_token`：插件安装、信任、启停和热加载使用的独立高权限令牌；留空时相关写 API 禁用，非空时必须不同于 `web_token`
+- `plugin_admin_token_sha256`：代替 `plugin_admin_token`，只保存它的 SHA-256；与 `plugin_admin_token` 二选一
 - `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`：插件安装数、暂存数和插件持久状态总量上限；`plugins_repository_refresh_minutes` 控制同时启用插件和远程安装后 TUF 元数据的后台刷新周期
 - `plugins_enabled=true` 时，`lab` / `preview` / `stable` 插件可执行控制脚本；进入外部数据面（TC/XDP/Netfilter）仍需同时开启 `plugins_dataplane_enabled`；`deprecated` 插件始终禁用
 - `plugins_dir`：运行时插件目录，默认 `plugins`
@@ -277,16 +280,20 @@ Authorization: Bearer <web_token>
   - Veer 自己有启用的 TCP 规则或端口段转发到管理面端口（目标是本机地址）时的所有本机明文请求：转发只搬运字节，管理面分不出哪个连接来自远程。这时本机客户端也要改用 `https://`，日志会写明是哪条规则。
 - 远程的明文请求：GET/HEAD 用 308 跳到 https，其他请求返回 400，不在网络上明文接收令牌。跳转目标只用证书覆盖的 Host；Host 不在证书里时跳到客户端实际连接的地址，那是回环地址时不跳转，直接返回 400。
 
-没有配置 `web_tls_cert_file` 时，Veer 第一次启动在安装目录的 `tls/` 下生成自签证书（ECDSA P-256，有效期 10 年，私钥 0600），包含 localhost、回环地址、主机名、`web_bind` 和当时各网卡的地址。证书生成后保持不变，重启和升级后指纹不变，客户端可以固定它；只在过期、文件损坏或执行 `veer tls regenerate` 时重新生成，指纹随之改变。浏览器首次访问会提示证书不受信任，请与 `veer tls fingerprint` 输出的 SHA-256 指纹（部署结束时也会打印）核对后继续。WHMCS 等远程 API 客户端改用 `https://` 地址；使用自签证书时需开启其跳过证书校验选项，或把证书导入客户端的信任库。
+没有配置 `web_tls_cert_file` 时，Veer 第一次启动在安装目录的 `tls/` 下生成自签证书（ECDSA P-384，SHA-384 签名，有效期 10 年，私钥 0600），包含 localhost、回环地址、主机名、`web_bind` 和当时各网卡的地址。证书生成后保持不变，重启和升级后指纹不变，客户端可以固定它；只在过期、文件损坏或执行 `veer tls regenerate` 时重新生成，指纹随之改变。浏览器首次访问会提示证书不受信任，请与 `veer tls fingerprint` 输出的 SHA-256 指纹（部署结束时也会打印）核对后继续。WHMCS 等远程 API 客户端改用 `https://` 地址；使用自签证书时需开启其跳过证书校验选项，或把证书导入客户端的信任库。
 
-自备证书（例如 ACME 签发）时设置 `web_tls_cert_file` 和 `web_tls_key_file`；文件更新后约 30 秒内自动换用新证书，不用重启。`veer tls regenerate` 只用于自签证书，执行后需重启服务。
+2026 年 12 月之前生成的自签证书是 ECDSA P-256。升级不会替换它（替换会改变指纹），启动日志会提示；要换成 P-384，执行 `veer tls regenerate` 后重启服务，再在浏览器和客户端里接受或固定新指纹。背景：2026 年 12 月 NSA 建议的曲线只保留 P-384 和 P-521，Chrome 从 2027-03-15 起不再信任使用 P-256 的 CA 密钥，并建议服务器也把自己的密钥换掉。新证书可以在旧版本（包括 v0.4.2）上照常使用。
+
+管理面的 TLS 密钥交换只提供 X25519MLKEM768（X25519 与 ML-KEM-768 的混合方案，可抵御“先录下流量、日后再解密”）和 P-384。主流浏览器、Go 1.24 及以上、OpenSSL 3.5 及以上会用混合方案；其他客户端只要支持 P-384 即可连接（TLS 1.3 下多一次往返）。只支持 X25519 或 P-256 的客户端无法连接。
+
+自备证书（例如 ACME 签发）时设置 `web_tls_cert_file` 和 `web_tls_key_file`；文件更新后约 30 秒内自动换用新证书，不用重启。证书链里有 ECDSA P-256 密钥时，启动和换证书时日志会提示：签发它的 CA 用 P-256 密钥时，Chrome 从 2027-03-15 起会拦截，请换用 P-384 或 RSA 密钥的 CA（例如 Let's Encrypt 的 ECDSA 中间证书是 P-384）。`veer tls regenerate` 只用于自签证书，执行后需重启服务。
 
 ## 网页登录
 
 WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 
 - **系统账户**（`system`）：用宿主机的账户和密码登录，类似 PVE 的 `root@pam`，登录后身份显示为 `root@system`、`alice@system`。
-- **访问令牌**（`token`）：输入 `config.json` 的 `web_token`，身份显示为 `token`。
+- **访问令牌**（`token`）：输入访问令牌（`web_token`，或 `web_token_sha256` 对应的那个令牌），身份显示为 `token`。
 
 `deploy.sh` 新安装写入 `["system", "token"]`；升级已有安装时，没有这一项的配置写成 `["token"]`，行为和以前一样。用 `WEB_AUTH_REALMS=system,token` 重新部署，或改配置后重启，即可开启系统账户登录。脚本和集成用 `Authorization: Bearer <web_token>` 调 API，不受登录方式影响。
 
@@ -299,7 +306,7 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
   - 只对客户端提供 HTTPS，自己终止 TLS。
 
   对外用明文 HTTP、又不发转发头的本机代理（例如 nginx 默认不加 `X-Forwarded-For`），会让远程客户端在 Veer 看来是本机回环连接，系统账户密码就会经明文网络传输。Veer 无法分辨这种情况，只能由部署者避免。
-- **校验方式：** 发布版是静态二进制，不链接 libpam。守护进程以 root 运行，直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group`，用纯 Go 校验 yescrypt（`$y$`，Debian 12 / PVE 8 / Ubuntu 22.04 起的默认）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`，OpenWrt 常见）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）。因此：
+- **校验方式：** 发布版是静态二进制，不链接 libpam。守护进程以 root 运行，直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group`，用纯 Rust 实现校验 yescrypt（`$y$`，Debian 12 / PVE 8 / Ubuntu 22.04 起的默认）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`，OpenWrt 常见）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）。因此：
   - 只有 `/etc/shadow` 里的本地账户能登录；LDAP、SSSD、NIS 等账户不能登录。
   - PAM 里配置的策略不生效，包括 pam_faillock、pam_access、二次验证模块和密码复杂度要求。
   - 锁定的账户（`passwd -l`，哈希以 `!` 或 `*` 开头）、没有密码的账户（OpenWrt 默认的 root 就是这样）、按 shadow 字段已过期的账户（`chage -E`）和已过期或必须先修改的密码（`passwd -e`）都会被拒绝。网页不提供改密码；需要时在主机上用 `passwd` 修改。
@@ -314,6 +321,17 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 - **重启：** 会话用安装目录下 `auth/session.key` 签名，重启和热重启后仍然有效。删除这个文件再重启，所有会话立即失效。
 - **失效条件：** 登出会撤销会话；系统账户改了密码、被锁定、过期或移出管理组，访问令牌会话在 `web_token` 轮换后，都会立即失效。
 - **写操作：** 带 Cookie 的写请求要带登录时下发的 CSRF 令牌，并校验 `Origin`，详见 [API.md](API.md#网页登录与会话)。
+
+**令牌只保存 SHA-256**
+
+`config.json` 可以不存令牌本身，只存它的 SHA-256（64 位十六进制）：`web_token_sha256` 代替 `web_token`，`plugin_admin_token_sha256` 代替 `plugin_admin_token`，每个令牌二选一。客户端、WHMCS 和网页登录照样使用令牌本身，服务端对收到的令牌算 SHA-256 后比较；配置里的哈希值不能当令牌用。部署脚本生成的令牌是 32 位随机字母数字，SHA-256 足以防止从哈希反推；自己指定的令牌要足够长且随机，否则配置泄露后可以被离线穷举。
+
+- **新安装：** `deploy.sh` 只写 SHA-256，令牌在部署结束时于终端显示一次。
+- **已有安装：** 升级保持原来的写法，不会自动转换。需要时在主机上执行 `veer token hash`：把配置里的明文令牌换成 SHA-256，令牌本身不变，客户端不用改；执行前确认令牌已在别处保存，之后本机不再保留它。
+- **忘记令牌或需要轮换：** `veer token reset --web`（或 `--plugin-admin`，可同时给）生成新的随机令牌，只保存它的 SHA-256，并只打印这一次；用旧令牌的客户端要换成新的。
+- 两个命令默认修改 `veer` 所在目录的 `config.json`（`--install-dir`、`--config` 可改），只改令牌那一项，其余内容和顺序不变，都在 `systemctl restart veer` 后生效。改写法或换令牌后，用令牌登录的网页会话需要重新登录。
+- 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露令牌。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
+- v0.4.2 及以前的版本不认识这两项，会因 `web_token` 为空拒绝启动。降级前先把 `web_token_sha256`、`plugin_admin_token_sha256` 改回 `web_token`、`plugin_admin_token`，填入令牌本身。
 
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.md#日志)。
 
@@ -433,7 +451,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
 
-主进程 CPU、内存或 goroutine 异常时，可用 `/debug/pprof/` 采样（需要 Bearer Token，用法见 [API](API.md) 中的 `GET /debug/pprof/`）。
+主进程 CPU 异常时用 `perf` 采样：`perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`，再 `perf report`。内存看 `/proc/<pid>/status` 的 `VmRSS`、`RssAnon` 和 `/proc/<pid>/smaps_rollup`。`/debug/pprof/` 只是为兼容保留的路径，认证通过后返回 `501`（见 [API](API.md) 中的 `GET /debug/pprof/`）。
 
 热更新与异常退出：
 
@@ -477,10 +495,12 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 
 构建要求：
 
-- Go 1.26.11+
+- Rust（stable）与 cargo；veer、插件 worker 和 bundled 原生插件都由 Rust 编译，不再需要 Go
+- 交叉构建与发布：rustup 目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（veer）与 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（插件 worker 与插件），以及 `cargo-zigbuild` 和 zig（`pip install ziglang==0.15.2 cargo-zigbuild`）
 - `clang`
 - Debian/Ubuntu 通常需要 `linux-libc-dev`
 - RHEL-compatible/Fedora 通常需要 `kernel-headers`
+- `release.sh` 的发布前检查在 Linux 构建机上按本机目标编译，需要 C 编译器 `cc`
 
 运行内核 dataplane、透明转发或低位端口可能需要：
 
@@ -492,11 +512,13 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 
 ## 构建与测试
 
-本地构建：
+本地构建（本机目标，`target/release/veer`；先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
 
 ```bash
-go build -o veer .
+cargo build --release -p veer
 ```
+
+`cargo build` 的输出目录可用 `CARGO_TARGET_DIR` 改到别处，`release.sh` 与 `scripts/build-native-plugins.sh` 同样使用它。
 
 交叉构建 Linux 二进制：
 
@@ -511,7 +533,7 @@ go build -o veer .
 ./release.sh arm64
 ```
 
-`release.sh` 会先编译并嵌入 core eBPF 对象，同时生成可选的 `veer-plugins.tar.gz` 和独立开发者产物 `veer-plugin-sdk.tar.gz`：
+`release.sh` 用 `cargo zigbuild --release --target <arch>-unknown-linux-musl -p veer` 为每个架构编译一个静态链接的 musl 二进制，其中嵌入 core eBPF 对象和该架构的 glibc 与 musl 两份插件 worker（运行时按宿主 libc 选用）；`VEER_KFUNCS_SUPPORT=1` 时加 `--features veer_kfuncs`。每个二进制编译时生成随机的 `VEER_BUILD_NONCE`（16 字节 hex，即 `veer version --json` 的 `build_id`；自行 `cargo build` 不设置时为空），版本号由 `crates/veer/build.rs` 从 git 读取。没有 cargo-zigbuild 时只能编译本机架构（`VEER_BUILD_PLUGIN_BUNDLE=0`），二进制按本机工具链链接本机 libc。编译前 `release.sh` 在 Linux 构建机上校验 eBPF map ABI 与 stable 插件目录（`crates/veer/tests/release_checks.rs`）。同时生成可选的 `veer-plugins.tar.gz` 和独立开发者产物 `veer-plugin-sdk.tar.gz`：
 
 - `internal/app/ebpf/forward-tc-bpf.o`
 - `internal/app/ebpf/forward-xdp-bpf.o`
@@ -548,13 +570,14 @@ git tag v1.2.3 <已通过 CI 的 main 提交>
 git push origin v1.2.3
 ```
 
-tag 只能使用 `v0.x.y` 或 `v1.x.y`：模块路径没有 `/vN` 后缀，Go 不会把 v2 及以上的 tag 写入二进制。工作流会检查 `veer version` 是否等于 tag，不一致时不发布。bootstrap 默认安装最新 release，因此打 tag 即对所有新部署生效；未打 tag 的 `main` 只影响显式设置 `VEER_REF` 的部署和尚无 release 时的回退构建。
+tag 只能使用 `v0.x.y` 或 `v1.x.y`：`crates/veer/build.rs` 按 Go 模块的版本规则读取 tag（模块路径没有 `/vN` 后缀），v2 及以上的 tag 不会写入二进制。工作流会检查 `veer version` 是否等于 tag，不一致时不发布。bootstrap 默认安装最新 release，因此打 tag 即对所有新部署生效；未打 tag 的 `main` 只影响显式设置 `VEER_REF` 的部署和尚无 release 时的回退构建。
 
 常规测试：
 
 ```bash
 sh scripts/build-all-ebpf.sh  # fresh clone 或清理过 .o 后先执行一次
-go test ./...
+cargo test --workspace
+node --test internal/app/web_test/*.test.js
 ```
 
 插件发布使用 `sh scripts/verify-plugin-release.sh portable`；root Linux 的完整验收与性能门槛见 [PLUGIN.md](PLUGIN.md#验收边界)。
@@ -563,30 +586,41 @@ go test ./...
 
 ```bash
 sh scripts/build-all-ebpf.sh
-sudo env "PATH=$PATH" VEER_RUN_FLOW_CHURN_AUDIT=1 go test ./internal/app -run '^TestKernelFlowTablesAcrossInterfaceChurn$' -count=1 -v -timeout=20m
+cargo build --release -p veer
+# 这项审计是 Go 基线（d136a63）的黑盒测试：由 Go 构建驱动，再对 Rust 的 veer 运行
+sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-driver.test
+cd internal/app && sudo env "FORWARD_PERF_BINARY=$PWD/../../target/release/veer" VEER_RUN_FLOW_CHURN_AUDIT=1 \
+  /tmp/veer-driver.test -test.run '^TestKernelFlowTablesAcrossInterfaceChurn$' -test.count=1 -test.v -test.timeout=20m
 ```
 
 它启动真实进程并保持 TCP/UDP 流量，对上联、网桥和子接口做 down/up、脱离与重新加入网桥、删除重建和地址变更，每一步之后读取内核 flow 与 NAT 端口表，要求没有条目指向已不存在的接口、已撤下的规则或旧的规则版本，并核对流量恢复；接口只是短暂失去载波或地址、或全 NAT 端口转发在网桥与成员口路径间变化时，还要求原有 TCP 连接不中断。`VEER_FLOW_CHURN_SCENARIO=<名称>` 只运行单个场景。
 
-兼容性门槛包括：Debian 11、Ubuntu 22.04、Rocky Linux 9、Alpine 3.19 和当前 Fedora 容器中的真实依赖安装与 release 构建；Ubuntu amd64/arm64 原生 Linux 测试和 core dataplane；实际部署 unit 下命名 namespace 的创建、跨服务退出保留、重启复用和删除。容器只验证发行版用户环境与编译器。
+兼容性门槛包括：Debian 11、Ubuntu 22.04、Rocky Linux 9、Alpine 3.19 和当前 Fedora 容器中按 bootstrap 源码构建方式进行的真实依赖安装、Rust 工具链安装与 release 构建，以及在该镜像中启动构建出的静态二进制；Ubuntu amd64/arm64 原生 Linux 测试和 core dataplane；实际部署 unit 下命名 namespace 的创建、跨服务退出保留、重启复用和删除。容器只验证发行版用户环境与编译器。
 
 CI 另外启动官方 Alpine 3.19.8 和 Rocky Linux 9.8 云镜像的 QEMU VM，使用各自默认内核验证实际安装、热更新、崩溃恢复、开机启动、插件沙箱与 TC/XDP 的 IPv4/IPv6 转发和 egress NAT；Alpine 验证 OpenRC 及保留 worker 时的 cgroup 隔离，Rocky 全程保持 SELinux enforcing。镜像固定版本并校验摘要，关键测试被跳过会使验收失败，串口与测试日志保留为 CI artifact。这些结果只覆盖所列镜像与默认策略，自定义内核或 SELinux 策略仍需单独验收。
 
 在装有 QEMU、genisoimage 和 OpenSSH 的 Linux 主机上可复现 VM 验收（可用时使用 KVM，否则使用 TCG）：
 
 ```bash
-sh scripts/build-all-ebpf.sh
-CGO_ENABLED=0 go build -o /tmp/veer-vm-binary .
-CGO_ENABLED=0 go test -c -o /tmp/veer-vm.test ./internal/app
-python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
-python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
+VEER_NATIVE_TRIPLES="x86_64-linux-gnu x86_64-linux-musl" sh scripts/build-all-ebpf.sh
+cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer
+cp target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
+# 静态 musl 的 veer-app 测试二进制：cargo 输出的 Executable 路径
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
+cp <上一步输出的 unittests 可执行文件> /tmp/veer-vm.test
+# 启动 daemon 的测试仍由 Go 原测试作黑盒驱动（docs/riir/phase4.md §10），从 Go 基线 d136a63 的源码构建，需要 Go 与 git
+sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
+python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
+python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
 ```
 
 旧内核的 eBPF verifier 比新内核更容易拒绝程序：Ubuntu 22.04 初版内核（5.15.0-25）上，TC 对象里的一次 BPF-to-BPF 调用曾使 `forward_ingress_v4_egress_nat` 超过 100 万条指令的处理上限，整个 TC 数据面因此退回用户态，而新内核照常加载。CI 因此还用 QEMU 依次启动 Debian 11（5.10.0-32）、Ubuntu 22.04 初版（5.15.0-25）、Ubuntu 22.04 更新（5.15.0-203）和 Debian 12（6.1.0-50）的发行版内核，在其中用运行时的加载方式载入嵌入的 TC、TC-stats、XDP、XDP-stats 对象和 XDP 插件 dispatcher，任一程序被拒绝或测试被跳过即失败。内核包固定版本并校验 SHA256，从会长期保留该文件的归档下载（Launchpad、archive.debian.org、snapshot.debian.org）。这项检查只证明能加载，不跑转发流量。本地需要 QEMU、busybox 和 dpkg-deb：
 
 ```bash
 sh scripts/build-ebpf.sh
-CGO_ENABLED=0 go test -c -o /tmp/veer-kernel-load.test ./internal/app
+sh scripts/build-plugin-ebpf.sh
+cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
+cp <上一步输出的 unittests 可执行文件> /tmp/veer-kernel-load.test
 python3 scripts/verify-kernel-load-matrix.py --test-binary /tmp/veer-kernel-load.test
 ```
 
@@ -657,7 +691,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 ### 部署要求
 
-- 使用部署脚本生成的随机令牌，分别保存 `web_token` 与 `plugin_admin_token`，不要复用。
+- 使用部署脚本生成的随机令牌，分别保存 `web_token` 与 `plugin_admin_token`，不要复用。新安装的配置只保存它们的 SHA-256；已有安装可用 `veer token hash` 转换（见“令牌只保存 SHA-256”）。
 - 不要把 `config.json`、`forward.db*`、`*.veer-secrets.key` 或部署输出上传到工单、日志平台和制品仓库。
 - 非回环管理监听不得直接暴露在公网明文链路上。反向代理应自行限制来源并校验证书。
 - 只安装来源可信的插件。签名证明发布来源与完整性，不等同于代码安全审计；外部 dataplane 插件会执行受信 eBPF 对象。
@@ -674,7 +708,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 ### 发布门禁
 
-GitHub CI 执行 module 完整性、Go 测试与 race、vet、staticcheck、govulncheck、fuzz、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
+GitHub CI 执行 Rust 测试、clippy、cargo audit、Go 黑盒驱动（Go 基线的测试）的 vet 与构建、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
 
 ## License
 

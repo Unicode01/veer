@@ -1,0 +1,122 @@
+//go:build linux
+
+// Copy to internal/app/zz_riir_kernel_helpers_fixture_test.go in a scratch
+// checkout of riir-go-baseline (with the built internal/app/ebpf/*.o copied
+// in for the go:embed lines), cross-build with
+//   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o app.test ./internal/app
+// and run on Linux:
+//   RIIR_KERNEL_HELPERS_RESULTS=results.jsonl ./app.test -test.run '^TestRIIRKernelHelpersFixtures$'
+// The output is crates/veer-app/tests/fixtures/kernel_helpers/results.jsonl.
+// The cases come from the LCG below, which the Rust side
+// (kernel_dualstack_maps_linux.rs, kernel_rule_id.rs) runs the same way.
+
+package app
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+type riirLCG struct{ state uint64 }
+
+func (g *riirLCG) next() uint64 {
+	g.state = g.state*6364136223846793005 + 1442695040888963407
+	return g.state >> 11
+}
+
+func (g *riirLCG) pick(n uint64) uint64 { return g.next() % n }
+
+func (g *riirLCG) bytes16() [16]byte {
+	var out [16]byte
+	for i := range out {
+		out[i] = byte(g.next())
+	}
+	return out
+}
+
+func riirCandidateRule(g *riirLCG) (kernelCandidateOwner, Rule) {
+	kinds := []string{workerKindRule, workerKindRange, workerKindEgressNAT}
+	ifaces := []string{"vmbr0", "vmbr1", "tap100i0", "eno1"}
+	protos := []string{"tcp", "udp"}
+	modes := []string{"", kernelModeEgressNAT}
+	owner := kernelCandidateOwner{kind: kinds[g.pick(3)], id: int64(g.pick(8)) - 1}
+	rule := Rule{
+		ID:           int64(g.pick(12)),
+		InInterface:  ifaces[g.pick(4)],
+		InIP:         "0.0.0.0",
+		InPort:       int(g.pick(4)) * 1000,
+		OutInterface: ifaces[g.pick(4)],
+		OutIP:        "192.0.2.10",
+		OutPort:      22,
+		Protocol:     protos[g.pick(2)],
+		Transparent:  g.pick(4) == 0,
+	}
+	rule.kernelMode = modes[g.pick(2)]
+	if g.pick(6) == 0 {
+		rule.kernelOwnerKey = "plugin_forward_rule:p\x00k" + fmt.Sprint(g.pick(2))
+	}
+	if g.pick(3) == 0 && owner.kind == workerKindRule && owner.id > 0 {
+		rule.ID = owner.id
+	}
+	rule.kernelLogKind = owner.kind
+	rule.kernelLogOwnerID = owner.id
+	return owner, rule
+}
+
+func TestRIIRKernelHelpersFixtures(t *testing.T) {
+	resultsPath := os.Getenv("RIIR_KERNEL_HELPERS_RESULTS")
+	if resultsPath == "" {
+		t.Skip("set RIIR_KERNEL_HELPERS_RESULTS")
+	}
+	var out strings.Builder
+	g := &riirLCG{state: 0x5eed}
+	for i := 0; i < 200; i++ {
+		protos := []uint8{6, 17, 1}
+		key := tcRuleKeyV4{IfIndex: uint32(g.pick(64)), DstAddr: uint32(g.next()), DstPort: uint16(g.next()), Proto: protos[g.pick(3)]}
+		backendAddr, backendPort, flags := uint32(g.next()), uint16(g.next()), uint16(g.next())
+		outIfIndex, natAddr := uint32(g.pick(1000)), uint32(g.next())
+		revision, err := kernelRuleFlowRevisionV4(key, backendAddr, backendPort, flags, outIfIndex, natAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&out, "{\"kind\":\"revision_v4\",\"case\":%d,\"revision\":%d}\n", i, revision)
+	}
+	for i := 0; i < 100; i++ {
+		key := tcRuleKeyV6{IfIndex: uint32(g.pick(64)), DstAddr: g.bytes16(), DstPort: uint16(g.next()), Proto: uint8(g.pick(18))}
+		backendAddr := g.bytes16()
+		backendPort, flags := uint16(g.next()), uint16(g.next())
+		outIfIndex := uint32(g.pick(1000))
+		natAddr := g.bytes16()
+		revision, err := kernelRuleFlowRevisionV6(key, backendAddr, backendPort, flags, outIfIndex, natAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&out, "{\"kind\":\"revision_v6\",\"case\":%d,\"revision\":%d}\n", i, revision)
+	}
+	for i := 0; i < 80; i++ {
+		var previous []Rule
+		for n := g.pick(5); n > 0; n-- {
+			_, rule := riirCandidateRule(g)
+			previous = append(previous, rule)
+		}
+		var candidates []kernelCandidateRule
+		for n := g.pick(6) + 1; n > 0; n-- {
+			owner, rule := riirCandidateRule(g)
+			candidates = append(candidates, kernelCandidateRule{owner: owner, rule: rule})
+		}
+		ids := make([]string, 0, len(candidates))
+		errText := ""
+		if err := stabilizeKernelCandidateRuleIDs(candidates, previous); err != nil {
+			errText = err.Error()
+		}
+		for _, candidate := range candidates {
+			ids = append(ids, fmt.Sprint(candidate.rule.ID))
+		}
+		fmt.Fprintf(&out, "{\"kind\":\"rule_ids\",\"case\":%d,\"ids\":[%s],\"error\":%q}\n", i, strings.Join(ids, ","), errText)
+	}
+	if err := os.WriteFile(resultsPath, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

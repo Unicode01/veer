@@ -16,18 +16,32 @@ concurrency:
 jobs:
   portable:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # cargo test --workspace, clippy and the conformance builds of the Rust
+    # workspace, cargo-audit's install.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Install eBPF build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev php-cli python3 shellcheck
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev php-cli python3 shellcheck patch
+      - name: Install the Rust toolchain, clippy and cargo-audit
+        # cargo-audit checks Cargo.lock against the RustSec advisory database
+        # (the gate's replacement for govulncheck).
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          cargo install --locked cargo-audit
       - name: Install WebUI browser test dependencies
         run: |
           npm ci
@@ -48,42 +62,77 @@ jobs:
           /tmp/veer-flow-time-test
       - name: Audit WebUI dependencies
         run: npm audit --audit-level=high
-      - name: Install Go analysis tools
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-          go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
       - name: Run portable plugin release gate
         run: sh scripts/verify-plugin-release.sh portable
-      - name: Run Go static analysis
-        run: staticcheck ./...
 
   core-dataplane:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The Rust builds (the veer-app test binary, the daemon without LTO) and
+    # the Go driver, then about 15 minutes of tests.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain
+        # The gates build the veer-app test binary, the daemon, the native
+        # plugins and the plugin worker for this runner with cargo; Go only
+        # builds the black-box driver (the Go tests that start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install core dataplane dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool python3 patch
       - name: Run privileged core dataplane matrix
-        run: sudo env "PATH=$PATH" sh scripts/verify-plugin-release.sh core-dataplane
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" sh scripts/verify-plugin-release.sh core-dataplane
 
   privileged:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The Rust builds and the Go driver, then about 25 minutes of tests.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain
+        # The gates build the veer-app test binary, the daemon, the native
+        # plugins and the plugin worker for this runner with cargo; Go only
+        # builds the black-box driver (the Go tests that start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install privileged plugin and PPPoE dependencies
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool nftables tcpdump ppp pppoe iperf3 curl procps wireguard-tools
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool nftables tcpdump ppp pppoe iperf3 curl procps wireguard-tools python3 patch
       - name: Load PPP kernel modules
         run: |
           # Cloud runner kernels may ship the PPP drivers only in the extra modules package.
@@ -95,6 +144,9 @@ jobs:
         run: |
           sudo env \
             "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "VEER_GO_SRC=$VEER_GO_SRC" \
             GOPATH=/tmp/veer-privileged-gopath \
             GOMODCACHE=/tmp/veer-privileged-gomodcache \
             GOCACHE=/tmp/veer-privileged-gocache \
@@ -102,19 +154,42 @@ jobs:
 
   flow-churn:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The Rust builds and the Go driver, then about 10 minutes of tests.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain
+        # The gates build the veer-app test binary, the daemon, the native
+        # plugins and the plugin worker for this runner with cargo; Go only
+        # builds the black-box driver (the Go tests that start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install flow churn dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping python3 patch
       - name: Run privileged flow churn gate
         run: |
           sudo env \
             "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "VEER_GO_SRC=$VEER_GO_SRC" \
             GOPATH=/tmp/veer-flow-churn-gopath \
             GOMODCACHE=/tmp/veer-flow-churn-gomodcache \
             GOCACHE=/tmp/veer-flow-churn-gocache \
@@ -122,29 +197,28 @@ jobs:
 
   platform-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A release build of veer per image, with the Rust toolchain bootstrap
+    # installs for a source build (scripts/verify-distro-build.sh).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         image: ["debian:11", "ubuntu:22.04", "rockylinux:9", "fedora:latest", "alpine:3.19"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build with distribution dependencies and compiler
+      - name: Build from source as bootstrap does and start the static binary
         env:
           PLATFORM_IMAGE: ${{ matrix.image }}
         run: |
           docker run --rm \
             --env VEER_PLATFORM_TEST_CONTAINER=1 \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
-            --mount "type=bind,source=$(go env GOROOT),target=/opt/veer-go,readonly" \
             "$PLATFORM_IMAGE" sh /src/scripts/verify-distro-build.sh
 
   platform-runtime:
-    timeout-minutes: 30
+    # Each runner builds natively (x86_64 and arm64): the unit suites, then
+    # the root checks on that build.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -154,43 +228,86 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain
+        # The gates build the veer-app test binary, the daemon, the native
+        # plugins and the plugin worker for this runner with cargo; Go only
+        # builds the black-box driver (the Go tests that start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install native dataplane dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 iptables nftables util-linux ethtool wireguard-tools iputils-ping
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 iptables nftables util-linux ethtool wireguard-tools iputils-ping python3 patch
       - name: Build native eBPF and run Linux tests
+        # Go's internal/app, internal/kernelcap and internal/tproxysetup are
+        # veer-app and veer-sys (kernelcap, tproxysetup) in Rust.
         run: |
           sh scripts/build-all-ebpf.sh
-          go test ./internal/app ./internal/kernelcap ./internal/tproxysetup -count=1
+          cargo test --locked -p veer-app -p veer-sys
       - name: Verify opt-in WireGuard WAN and core NAT
-        run: sudo env "PATH=$PATH" VEER_RUN_WIREGUARD_TESTS=1 go test ./internal/app -run '^TestVPNWireGuardLinuxIntegration$' -count=1 -v -timeout=5m
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh wireguard
       - name: Verify real deployment unit and namespace persistence
-        run: sudo env "PATH=$PATH" bash scripts/verify-service-platform.sh
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" bash scripts/verify-service-platform.sh
       - name: Verify native core dataplane
-        run: sudo env "PATH=$PATH" sh scripts/verify-plugin-release.sh core-dataplane
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh core-dataplane
 
   vpn-cores:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - name: Install the Rust toolchain
+        # The gates build the veer-app test binary, the daemon, the native
+        # plugins and the plugin worker for this runner with cargo; Go only
+        # builds the black-box driver (the Go tests that start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install VPN integration dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux wireguard-tools iputils-ping ethtool curl
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev iproute2 util-linux wireguard-tools iputils-ping ethtool curl python3 patch
       - name: Build packet adapters
         run: sh scripts/build-all-ebpf.sh
       - name: Verify real Mihomo and sing-box WANs and managed process lifecycle
-        run: sudo env "PATH=$PATH" sh scripts/verify-vpn-cores.sh
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" sh scripts/verify-vpn-cores.sh
 
   platform-vm:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # The Rust builds (veer and the veer-app test binary, static on musl, the
+    # native plugins and workers for gnu and musl) and the Go driver, then
+    # about 15 minutes in the guest.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -199,27 +316,48 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - name: Install VM and eBPF build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage clang llvm linux-libc-dev
-      - name: Install the musl plugin toolchain
-        # The Alpine guest runs the musl plugin worker; cargo-zigbuild links
-        # it dynamically, as release builds do.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage clang llvm linux-libc-dev python3 patch
+      - name: Install the Rust toolchain and the musl toolchain
+        # veer and the veer-app test binary are static x86_64 musl builds, the
+        # veer release.sh ships for every distribution; the Alpine guest runs
+        # the musl plugin worker, which cargo-zigbuild links dynamically, as
+        # release builds do. Go only builds the black-box driver.
         run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
           rustup target add x86_64-unknown-linux-musl
-          python3 -m pip install --user ziglang cargo-zigbuild
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build guest binaries
+        # veer: release.sh's build without LTO (the same code, built faster,
+        # as the release gates build it).
         run: |
           VEER_NATIVE_TRIPLES="x86_64-linux-gnu x86_64-linux-musl" sh scripts/build-all-ebpf.sh
-          CGO_ENABLED=0 go build -trimpath -o /tmp/veer-vm-binary .
-          CGO_ENABLED=0 go test -c -o /tmp/veer-vm.test ./internal/app
+          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p veer
+          install -m 0755 target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
+          CARGO_PROFILE_DEV_DEBUG=0 cargo-zigbuild test --locked --no-run --lib --target x86_64-unknown-linux-musl -p veer-app \
+            --message-format=json-render-diagnostics > /tmp/veer-vm-test.json
+          test_binary=$(python3 -c 'import json, sys
+          found = [m["executable"] for m in (json.loads(l) for l in open(sys.argv[1]) if l.startswith("{"))
+                   if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test")]
+          print(found[-1] if found else "")' /tmp/veer-vm-test.json)
+          test -n "$test_binary"
+          install -m 0755 "$test_binary" /tmp/veer-vm.test
+          sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
       - name: Verify stock kernel, deployment, plugin worker and reboot
         run: |
           # The runner user cannot normally open /dev/kvm; use the available KVM device.
           sudo python3 scripts/verify-qemu-platform.py "${{ matrix.profile }}" \
-            --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test \
+            --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test \
             --output "${RUNNER_TEMP}/veer-vm-logs"
       - name: Preserve VM verification logs
         if: always()
@@ -231,23 +369,39 @@ jobs:
 
   kernel-load-matrix:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The static veer-app test binary (a debug build on musl), then the guests.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
       - name: Install VM and eBPF build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static clang llvm linux-libc-dev
-      - name: Build eBPF objects, plugin objects and the test binary
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static clang llvm linux-libc-dev python3
+      - name: Install the Rust toolchain and the musl toolchain
+        # The guests run a static x86_64 musl veer-app test binary.
         run: |
-          sh scripts/build-all-ebpf.sh
-          CGO_ENABLED=0 go test -c -o /tmp/veer-kernel-load.test ./internal/app
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build eBPF objects, plugin objects and the test binary
+        # The test binary embeds the core objects; the guests get the
+        # plugin objects as files. No native plugins: nothing here runs one.
+        run: |
+          sh scripts/build-ebpf.sh
+          sh scripts/build-plugin-ebpf.sh
+          CARGO_PROFILE_DEV_DEBUG=0 cargo-zigbuild test --locked --no-run --lib --target x86_64-unknown-linux-musl -p veer-app \
+            --message-format=json-render-diagnostics > /tmp/veer-kernel-load.json
+          test_binary=$(python3 -c 'import json, sys
+          found = [m["executable"] for m in (json.loads(l) for l in open(sys.argv[1]) if l.startswith("{"))
+                   if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test")]
+          print(found[-1] if found else "")' /tmp/veer-kernel-load.json)
+          test -n "$test_binary"
+          install -m 0755 "$test_binary" /tmp/veer-kernel-load.test
       - name: Load the embedded eBPF collections and plugin objects on distribution kernels and the runner's
         run: |
           # The runner user cannot normally open /dev/kvm; use the available KVM device.
-          # --host also loads them on the runner's own (azure) kernel.
+          # --host also loads them on the runner's own (azure) kernel, in the
+          # root test wrapper.
           sudo python3 scripts/verify-kernel-load-matrix.py --test-binary /tmp/veer-kernel-load.test --host \
             --output "${RUNNER_TEMP}/kernel-load-logs"
       - name: Preserve kernel load logs
@@ -268,21 +422,43 @@ jobs:
         # verify-kfuncs-packets.py). Check both while ubuntu-latest moves.
         os: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # The Rust builds (the kfuncs daemon, the veer-app kfuncs test binary,
+    # the loader, the native plugins) and the Go driver, then about 15
+    # minutes of checks.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Go builds only the black-box driver, from the Go baseline's
+          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
+          # go_source.sh): this tree has no go.mod. The baseline's go.mod
+          # says go 1.26.11.
+          go-version: "1.26.11"
           cache: true
+          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
+      - name: Fetch the Go baseline for the black-box driver
+        # As the runner user: git refuses a checkout another user owns, so
+        # the steps that run as root build the driver from this copy
+        # (VEER_GO_SRC).
+        run: |
+          sh crates/veer-app/tests/gocompat/go_source.sh "$RUNNER_TEMP/veer-go"
+          echo "VEER_GO_SRC=$RUNNER_TEMP/veer-go" >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain
+        # The daemon, the loader and the tests are Rust; Go only builds the
+        # black-box driver (TestVPNWireGuardLinuxIntegration and the VPN
+        # core tests start a daemon).
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Install matching kernel build and network test dependencies
-        run: sudo apt-get update && sudo apt-get install -y linux-headers-$(uname -r) build-essential clang llvm pahole kmod iproute2 util-linux iputils-ping ethtool wireguard-tools iperf3 curl tcpdump
+        run: sudo apt-get update && sudo apt-get install -y linux-headers-$(uname -r) build-essential clang llvm pahole kmod iproute2 util-linux iputils-ping ethtool wireguard-tools iperf3 curl tcpdump python3 patch
       # One step per phase: GitHub keeps each step's start and end time even
       # when the runner stops responding and the job's log is lost. To see a
       # kernel crash, scripts/verify-kfuncs-guest.sh runs a packet check in a
       # QEMU guest on the runner's own kernel and keeps its console.
-      - name: Build the module, eBPF objects and test binaries
-        run: sudo env "PATH=$PATH" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh build
+      - name: Build the module, eBPF objects, native plugins and the Rust and driver binaries
+        run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "VEER_GO_SRC=$VEER_GO_SRC" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh build
       - name: PPPoE packets through the plugin loader, plain BPF, module not loaded
         run: sudo env "PATH=$PATH" VEER_KMOD_WORK="$RUNNER_TEMP/kmod" sh scripts/verify-kernel-module.sh packets-bpf
       - name: Load the module

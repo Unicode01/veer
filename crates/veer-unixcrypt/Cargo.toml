@@ -1,0 +1,22 @@
+[package]
+name = "veer-unixcrypt"
+version = "0.0.1"
+description = "Port of internal/unixcrypt"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The digests and the Blowfish block cipher are RustCrypto's, as Go's are the
+# standard library's and x/crypto's: hand-rolling them would only add risk.
+blowfish = { version = "0.9", features = ["bcrypt"] }
+hmac = "0.12"
+md-5 = "0.10"
+sha2 = "0.10"
+
+[dev-dependencies]
+# Reads tests/fixtures/go_fixture.json (Go's results on libxcrypt hashes).
+serde_json = { workspace = true }
+# An independent scrypt, as the Go test checks classic yescrypt against
+# x/crypto's scrypt.
+scrypt = { version = "0.11", default-features = false }

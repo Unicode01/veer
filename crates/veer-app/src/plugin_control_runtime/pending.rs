@@ -1,0 +1,574 @@
+//! Items of other groups' Go files that the control runtime calls. Each is
+//! marked with its owner. "faithful" items are copies of the Go code the
+//! runtime needs to run handlers at all (the upgrade gate, handler health,
+//! plugin logs, the surface checks, the resource data helpers); the owner
+//! replaces each with a `pub use` of its real item. "stub" items panic with
+//! `RIIR-NEEDS` where the owner's code is needed; "faithful when empty"
+//! items reproduce Go for the case with nothing to do (no subscriptions,
+//! no secret fields, no migration rows) and panic otherwise.
+//!
+//! The host methods whose bodies are other groups' are at the end: each
+//! runs its Go gate (phase and permission checks) and then panics with the
+//! owner's `RIIR-NEEDS`, so the method table is complete and the capability
+//! probe sees every gate.
+
+#![allow(unused_variables)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use std::sync::{Arc, Weak};
+
+use anyhow::{anyhow, Result};
+use veer_gocompat::hostvalue::{self as hv, Value};
+use veer_gocompat::json::GoValue;
+use veer_gocompat::log;
+use veer_store::{Db, PluginRecord};
+
+use super::host::{object_field, HostResult, PluginControlHost, GO_NIL_DEREFERENCE};
+use super::{PluginControlControllers, PluginControlManager, PluginControlVM};
+use crate::gosync::Mutex;
+use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginResource, PluginResourceRecord, PluginRuntimeState};
+use crate::plugin_manifest::pending::plugin_control_has_permission;
+
+// ======== 3c-10: plugin_dataplane.go (ported) ========
+
+pub use crate::plugin_dataplane::{apply_plugin_runtime_snapshot, apply_plugin_runtime_surface, plugin_runtime_error_state, PluginRuntimeSnapshot};
+
+pub use crate::plugin_runtime::disabled_plugin_runtime_state;
+
+pub use crate::plugin_control_lifecycle::{clone_plugin_runtime_surfaces, preserve_previous_plugin_control_runtime, preserved_plugin_control_runtime_state};
+
+// ======== 3c-3: plugin_runtime_update.go ========
+
+pub use crate::plugin_runtime_update::{
+    apply_plugin_action_with_appliers, apply_plugin_resource_data_with_appliers, err_plugin_runtime_target_not_loaded, is_plugin_runtime_target_not_loaded,
+    mark_plugin_resource_mutation, mark_plugin_runtime_applied_to_current_revision, mark_plugin_runtime_error, PluginRuntimeTargetNotLoaded,
+};
+
+/// Go `loadPluginResourceRecordsWithSecretStore(rt.db, rt.secrets, ...)`:
+/// the runtime's store.
+pub fn load_plugin_resource_records_with_secret_store(rt: &PluginControlManager, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<Vec<PluginResourceRecord>> {
+    let db = rt.db.as_ref().ok_or_else(|| anyhow!("plugin resource store is unavailable"))?;
+    let secrets = rt.ext.secret_store.as_ref().ok().and_then(|store| store.as_deref());
+    crate::plugin_runtime_update::load_plugin_resource_records_with_secret_store(db, secrets, plugin, resource)
+}
+
+// ======== 3c-3: plugin_control.go ========
+
+pub use crate::plugin_control::{
+    plugin_control_digest, plugin_control_has_action_access, plugin_control_has_any_net_access, plugin_control_has_namespace_access,
+    plugin_control_has_net_access, plugin_control_has_resource_access, plugin_control_net_endpoint_authorized, plugin_control_registration_allowed,
+    plugin_control_stability_allowed, plugin_interface_pattern_matches,
+};
+
+// ======== 3c-3: plugin_control_lifecycle.go ========
+
+pub use crate::plugin_control_lifecycle::{
+    begin_synchronous_plugin_call, plugin_control_event_key, probe_plugin_control_upgrade_hook, release_lease, LeaseGuard, PluginControlUpgradeGate,
+    PluginControlUpgradeLease, SyncCallGuard,
+};
+
+// ======== 3c-3: plugin_services.go ========
+
+pub use crate::plugin_services::invoke_plugin_action;
+
+// ======== 3c-3: plugin_control_health.go ========
+
+pub use crate::plugin_control_health::{bounded_plugin_control_health_error, plugin_control_circuit_key, PluginControlCircuitRuntime};
+
+// ======== 3c-4: plugin_host_runtime.go, plugin_native_engine.go, plugin_host_preflight.go ========
+
+pub use crate::plugin_host_preflight::{current_plugin_host_feature_availability, PluginHostFeatureAvailability};
+pub use crate::plugin_host_runtime::{note_plugin_host_failure, note_plugin_host_success, plugin_host_fatal_error};
+pub use crate::plugin_native_engine::{drop_native_instance, init_native, run_native_with_timeout, PluginControlVmNative};
+
+/// Go's `rt.nativePool.Close()` part of `Close`.
+pub fn close_native_pool(rt: &PluginControlManager) {
+    if let Some(pool) = &rt.ext.native_pool {
+        pool.close();
+    }
+}
+
+// ======== 3c-3: plugin_control_attachments.go ========
+
+pub use crate::kernel_runtime::KERNEL_ENGINE_TC;
+pub use crate::plugin_control_attachments::{host_core_engine_pinned_to_tc, host_kernel_engine_order};
+
+// ======== 3c-3 and 3c-10: the catalog ========
+
+pub use crate::plugin_hot_reload::plugin_catalog_config_for_process;
+pub use crate::plugin_runtime::load_plugin_catalog_with_state;
+
+/// Go `loadPluginCatalogWithControlRegistrationAndState` (plugin_dataplane.go)
+/// for the control runtime's catalog lookups; tests may override the
+/// catalog for a config.
+pub fn load_plugin_catalog_with_control_registration_and_state(cfg: Option<&Config>, db: Option<&Db>) -> PluginCatalog {
+    #[cfg(test)]
+    if let Some(catalog) = cfg.and_then(|cfg| super::test_support::test_catalog_override(cfg, db)) {
+        return catalog;
+    }
+    crate::plugin_dataplane::load_plugin_catalog_with_control_registration_and_state(cfg, db.map(|db| db as &dyn veer_store::RuleStore))
+}
+
+/// Go's controller assertions on the `*ProcessManager` passed to
+/// `newPluginControlRuntime`: the manager is the map controller, every
+/// update provider and the attachment status provider.
+pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::ProcessManager>) -> PluginControlControllers {
+    let controller = Arc::new(crate::plugin_ebpf_maps::ProcessManagerController(pm.clone()));
+    PluginControlControllers {
+        map: Some(controller.clone()),
+        per_cpu: Some(controller.clone()),
+        scan: Some(controller.clone()),
+        ring_read: Some(controller.clone()),
+        transaction: Some(controller.clone()),
+        data_applier_provider: Some(controller.clone()),
+        update_provider: Some(controller.clone()),
+        reconcile_provider: Some(controller.clone()),
+        action_update_provider: Some(controller),
+        attachment_status: Some(Arc::new(crate::plugin_control_attachments::ProcessManagerAttachmentStatus(pm.clone()))),
+        process_manager: Some(pm),
+        ..Default::default()
+    }
+}
+
+/// Go `validatePluginActionRequest` and `validatePluginActionResponse`
+/// (plugin_action_schema.go).
+pub use crate::plugin_action_schema::{validate_plugin_action_request, validate_plugin_action_response};
+
+// ======== 3d-3: api_plugin_data.go ========
+
+pub use crate::api::plugin_data::{
+    canonical_plugin_record_json, normalize_plugin_record_list_page, plugin_path_token, plugin_record_data_json, plugin_record_data_json_for_update,
+    plugin_resource_allows, plugin_resource_control_allows, plugin_resource_max_record_bytes, plugin_resource_max_records, redact_plugin_resource_data,
+    PluginRecordListPage, PLUGIN_RESOURCE_LIST_DEFAULT_LIMIT, PLUGIN_RESOURCE_LIST_HARD_LIMIT,
+};
+
+// ======== 3c-8: plugin_resource_migration.go (and 3c-13) ========
+
+/// Go `newPluginPackageID` (plugin_package_trust.go, 3c-12).
+pub use crate::plugin_package_trust::new_plugin_package_id;
+
+pub use crate::plugin_resource_migration::{commit_plugin_resource_migration_transaction, rollback_plugin_resource_migration_transaction};
+
+// ======== 3c-8: plugin_resource_ownership.go ========
+
+/// Go `cleanupInactivePluginOwnedResources`.
+pub fn cleanup_inactive_plugin_owned_resources(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) -> Vec<(String, anyhow::Error)> {
+    rt.cleanup_inactive_plugin_owned_resources(active)
+}
+
+// ======== 3c-5: plugin_control_events.go, plugin_control_ring.go, plugin_control_metrics.go ========
+
+pub use crate::plugin_control_events::{publish_plugin_lifecycle_changes, publish_plugin_resource_changed, reconcile_plugin_event_subscriptions, PluginControlBusEvent};
+pub use crate::plugin_control_ring::{plugin_ring_read_conflict_error, reconcile_plugin_ring_subscriptions, stop_all_plugin_ring_subscriptions};
+
+/// Go `clearInactivePluginMetrics`.
+pub fn clear_inactive_plugin_metrics(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
+    rt.clear_inactive_plugin_metrics(active);
+}
+
+/// Go `clearPluginMetrics`.
+pub fn clear_plugin_metrics(rt: &PluginControlManager, plugin_id: &str) {
+    rt.clear_plugin_metrics(plugin_id);
+}
+
+pub const PLUGIN_CONTROL_MAP_SCAN_DEFAULT_ENTRIES: i64 = 64;
+pub const PLUGIN_CONTROL_MAP_SCAN_MAX_ENTRIES: i64 = 256;
+pub const PLUGIN_CONTROL_MAP_SCAN_DEFAULT_BYTES: i64 = 256 << 10;
+pub const PLUGIN_CONTROL_MAP_SCAN_MAX_BYTES: i64 = 1 << 20;
+pub const PLUGIN_CONTROL_RING_DEFAULT_RECORDS: i64 = 64;
+pub const PLUGIN_CONTROL_RING_MAX_RECORDS: i64 = 256;
+pub const PLUGIN_CONTROL_RING_DEFAULT_BYTES: i64 = 256 << 10;
+pub const PLUGIN_CONTROL_RING_MAX_BYTES: i64 = 1 << 20;
+
+pub use crate::plugin_ebpf_maps::{
+    PluginEBPFMapScanController, PluginEBPFMapScanEntry, PluginEBPFMapScanRequest, PluginEBPFMapScanResult, PluginEBPFMapTransactionController,
+    PluginEBPFRingReadController, PluginEBPFRingReadRequest, PluginEBPFRingReadResult, PluginEBPFRingRecord,
+};
+
+pub use crate::plugin_control_socket_events::{plugin_control_socket_event_object, PluginControlSocketEvent};
+
+// ======== the parts of the manager other groups own ========
+
+/// What later groups add to `pluginControlManager` (Go fields `circuitMu`
+/// and `controlCircuits` (3c-3), the event bus, rings, logs, metrics and
+/// their persistence (3c-5), the transports and registries
+/// (3c-6/3c-7/3c-11), the secret and blob stores (3c-11; 3c-5 holds the
+/// part operations need), the native worker pool (3c-4)).
+pub struct PluginControlManagerExt {
+    pub circuits: Mutex<HashMap<String, PluginControlCircuitRuntime>>,
+    pub logs: Mutex<PluginLogs>,
+    /// Go `logPersistence` (None without a database).
+    pub log_persistence: Option<crate::plugin_control_log_persistence::PluginLogPersistence>,
+    /// Go `eventMu`, `eventSubscriptions`, `eventSequence`.
+    pub events: crate::plugin_control_events::PluginEventBus,
+    /// Go `ringMu`, `ringSubscriptions`, `ringPendingBytes`.
+    pub rings: crate::plugin_control_ring::PluginRingBus,
+    /// Go `metricMu`, `pluginMetrics`.
+    pub metrics: crate::plugin_control_metrics::PluginMetrics,
+    /// Go `secretStore` and `secretStoreErr` (the error as its text).
+    pub secret_store: std::result::Result<Option<Arc<crate::plugin_secrets::PluginSecretStore>>, String>,
+    /// Go `blobMu` and `blobStore` (opened on first use).
+    pub blob_store: Mutex<Option<Arc<crate::plugin_blob_store::PluginBlobStore>>>,
+    pub l2_transport: Mutex<Option<Arc<dyn PluginControlL2Transport>>>,
+    pub udp_transport: Mutex<Option<Arc<dyn PluginControlUDPTransport>>>,
+    /// Go `nativePool` (3c-4).
+    pub native_pool: Option<Arc<crate::plugin_native_worker::PluginNativeWorkerPool>>,
+    /// Go `nativeHostCalls` (3c-4).
+    pub native: crate::plugin_native_engine::PluginNativeRuntimeState,
+    /// Go `networkBroker` (3c-4; tests replace it).
+    pub network_broker: Mutex<Option<Arc<dyn crate::plugin_control_client::PluginControlNetworkBroker>>>,
+    /// Go `netAdmin` (3c-6; tests replace it).
+    pub net_admin: Mutex<Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>>,
+    /// Go `socketRegistry` (3c-7; tests replace it).
+    pub socket_registry: Mutex<Option<Arc<crate::plugin_control_socket::PluginControlSocketRegistry>>>,
+    /// Go `processRegistry` (3c-11; None only for test managers).
+    pub process_registry: Option<Arc<crate::plugin_control_process::PluginProcessRegistry>>,
+}
+
+impl Default for PluginControlManagerExt {
+    fn default() -> Self {
+        PluginControlManagerExt {
+            circuits: Mutex::default(),
+            logs: Mutex::default(),
+            log_persistence: None,
+            events: Default::default(),
+            rings: Default::default(),
+            metrics: Mutex::default(),
+            secret_store: Ok(None),
+            blob_store: Mutex::new(None),
+            l2_transport: Mutex::new(None),
+            udp_transport: Mutex::new(None),
+            native_pool: None,
+            native: Default::default(),
+            network_broker: Mutex::new(None),
+            net_admin: Mutex::new(None),
+            socket_registry: Mutex::new(None),
+            process_registry: None,
+        }
+    }
+}
+
+impl PluginControlManagerExt {
+    /// Go's construction of these fields in `newPluginControlRuntime`: the
+    /// L2 and UDP transports, the socket transport the socket registry and
+    /// the network broker share, the net admin.
+    pub fn new(db: Option<&Db>, cfg: Option<&Config>) -> PluginControlManagerExt {
+        let socket_transport = crate::plugin_control_socket::new_plugin_control_socket_transport();
+        PluginControlManagerExt {
+            native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
+            l2_transport: Mutex::new(Some(crate::plugin_control_l2::new_plugin_control_l2_transport())),
+            udp_transport: Mutex::new(Some(crate::plugin_control_udp::new_plugin_control_udp_transport())),
+            socket_registry: Mutex::new(Some(crate::plugin_control_socket::PluginControlSocketRegistry::new(Some(socket_transport.clone())))),
+            network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(socket_transport)))),
+            secret_store: crate::plugin_secrets::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
+            log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
+            net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
+            process_registry: Some(new_process_registry(cfg)),
+            ..Default::default()
+        }
+    }
+}
+
+/// Go `newPluginProcessRegistry(cfg)`. Test runtimes do not adopt: unit
+/// tests run in parallel, and one runtime must not take the handoff file
+/// a hand-over test wrote (those tests adopt explicitly, as Go's do).
+fn new_process_registry(cfg: Option<&Config>) -> Arc<crate::plugin_control_process::PluginProcessRegistry> {
+    let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
+    if cfg!(test) {
+        return crate::plugin_control_process::PluginProcessRegistry::empty(cfg);
+    }
+    crate::plugin_control_process::new_plugin_process_registry(cfg)
+}
+
+/// The runtime's socket registry (Go `rt.socketRegistry`, possibly nil).
+fn socket_registry(rt: &PluginControlManager) -> Option<Arc<crate::plugin_control_socket::PluginControlSocketRegistry>> {
+    rt.ext.socket_registry.lock().clone()
+}
+
+/// Go's `processRegistry.setStateNotifier` wiring: every state a managed
+/// process enters becomes a `process.state` event for its plugin.
+pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {
+    let Some(registry) = &manager.ext.process_registry else { return };
+    let weak = Arc::downgrade(manager);
+    registry.set_state_notifier(Arc::new(move |owner: &str, status: &crate::plugin_control_process::PluginProcessStatus| {
+        if let Some(manager) = weak.upgrade() {
+            manager.publish_plugin_system_event(
+                crate::plugin_control_events::PLUGIN_EVENT_TOPIC_PROCESS_STATE,
+                owner,
+                &status.id,
+                &crate::plugin_control_process::plugin_process_status_value(status),
+            );
+        }
+    }));
+}
+
+/// Go `rt.processRegistry.ClosePlugin`.
+fn close_plugin_processes(rt: &PluginControlManager, plugin_id: &str) {
+    if let Some(registry) = &rt.ext.process_registry {
+        registry.close_plugin(plugin_id);
+    }
+}
+
+/// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
+/// its processes, sockets and blob uploads.
+pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    close_plugin_processes(rt, plugin_id);
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin(plugin_id);
+    }
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_plugin(plugin_id);
+    }
+}
+
+/// Go's `socketRegistry.CloseInactive` and the blob `AbortPlugin` of
+/// `Reconcile` for plugins no longer active.
+pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>, previous: Option<&BTreeMap<String, LoadedPlugin>>) {
+    close_inactive_plugin_sockets(rt, active);
+    if let (Some(store), Some(previous)) = (rt.current_plugin_blob_store(), previous) {
+        for plugin_id in previous.keys() {
+            if !active.contains_key(plugin_id) {
+                store.abort_plugin(plugin_id);
+            }
+        }
+    }
+}
+
+/// Go's `socketRegistry.CloseInactive`.
+pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_inactive(active);
+    }
+}
+
+/// Go's per-plugin cleanup of `deactivatePluginControl` (event and ring
+/// subscriptions, circuits, processes, sockets, blob uploads).
+pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
+    rt.stop_plugin_event_subscriptions(plugin_id);
+    rt.stop_plugin_ring_subscriptions(plugin_id);
+    rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
+    close_plugin_processes(rt, plugin_id);
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin(plugin_id);
+    }
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_plugin(plugin_id);
+    }
+}
+
+/// Go's socket and blob generation cleanup of a replaced VM.
+pub fn close_plugin_generation(rt: &PluginControlManager, plugin_id: &str, key: &str) {
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_plugin_generation(plugin_id, key);
+    }
+    if let Some(store) = rt.current_plugin_blob_store() {
+        store.abort_generation(plugin_id, key);
+    }
+}
+
+/// Go's cleanup of `Close` for the parts other groups own: subscriptions,
+/// circuits, the log writer (flushed), logs, metrics, the process
+/// registry, the socket registry, the blob store and the managed TUN/TAP
+/// devices.
+pub fn close_plugin_control_manager_ext(rt: &PluginControlManager) {
+    rt.stop_all_plugin_event_subscriptions();
+    crate::plugin_control_ring::stop_all_plugin_ring_subscriptions(rt);
+    rt.ext.circuits.lock().clear();
+    if let Some(persistence) = &rt.ext.log_persistence {
+        if !persistence.close_and_flush(crate::plugin_control_log_persistence::PLUGIN_LOG_PERSIST_TIMEOUT) {
+            log::printf!("plugin log persistence shutdown timed out");
+        }
+    }
+    crate::plugin_control_logs::clear_all_plugin_logs(rt);
+    rt.clear_all_plugin_metrics();
+    if let Some(registry) = &rt.ext.process_registry {
+        registry.close_all();
+    }
+    if let Some(registry) = socket_registry(rt) {
+        registry.close_all();
+    }
+    if let Some(store) = rt.current_plugin_blob_store() {
+        let _ = store.close();
+    }
+    let admin = rt.ext.net_admin.lock().clone();
+    if let Some(provider) = admin.as_deref().and_then(|admin| admin.network_provider()) {
+        provider.tuntap_close_all("");
+    }
+}
+
+/// Go's per-plugin additions to `Snapshot`: operations, event bus, rings,
+/// health (3c-3), isolation (3c-4), metrics, leases (3c-8).
+pub fn complete_plugin_runtime_snapshot(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_ids: &[String], states: &mut BTreeMap<String, PluginRuntimeState>) {
+    let mut operation_states = BTreeMap::new();
+    let mut lease_states: BTreeMap<String, Vec<crate::model::PluginResourceLeaseState>> = BTreeMap::new();
+    if let Some(db) = rt.db.as_ref() {
+        let operation_plugin_ids: Vec<String> = plugin_ids
+            .iter()
+            .filter(|plugin_id| plugins.get(*plugin_id).is_some_and(|plugin| plugin_control_has_permission(plugin, "operation")))
+            .cloned()
+            .collect();
+        match crate::plugin_control_operations::plugin_operation_runtime_snapshots(db, &operation_plugin_ids) {
+            Ok(summaries) => operation_states = summaries,
+            Err(err) => log::printf!("plugin operation snapshot failed: {:#}", err),
+        }
+        match crate::plugin_resource_ownership::plugin_owned_resource_lease_states_by_plugin(db, plugin_ids) {
+            Ok(leases) => lease_states = leases,
+            Err(err) => log::printf!("plugin resource lease snapshot failed: {:#}", err),
+        }
+    }
+    let empty = LoadedPlugin::default();
+    for plugin_id in plugin_ids {
+        let Some(state) = states.get_mut(plugin_id) else { continue };
+        let plugin = plugins.get(plugin_id).unwrap_or(&empty);
+        let events = rt.plugin_event_bus_snapshot(plugin_id);
+        if events.subscription_count > 0 || plugin_control_has_permission(plugin, "event") {
+            state.event_bus = Some(Box::new(events));
+        }
+        let rings = rt.plugin_ring_bus_snapshot(plugin_id);
+        if rings.subscription_count > 0 || !plugin.ring_subscriptions.is_empty() {
+            state.ring_buffers = Some(Box::new(rings));
+        }
+        let health = rt.plugin_control_health_snapshot(plugin_id);
+        if health.calls > 0 || health.rejected > 0 || plugin.control().is_some() {
+            state.control_health = Some(Box::new(health));
+        }
+        state.isolation = Some(Box::new(rt.plugin_host_isolation_snapshot(plugin_id)));
+        state.metrics = rt.plugin_metric_snapshot(plugin_id).into();
+        if rt.db.is_some() {
+            if let Some(operations) = operation_states.get(plugin_id) {
+                state.operations = Some(Box::new(operations.clone()));
+            }
+            if let Some(leases) = lease_states.get(plugin_id) {
+                state.leases = leases.clone().into();
+            }
+        }
+    }
+}
+
+// ======== 3c-11: plugin_secrets.go ========
+
+/// The secret steps of `Reconcile` for a registered plugin: Go's
+/// `secretStoreErr` check and `migratePluginSecretsForPlugin` (the reason
+/// and error of a failure).
+pub fn migrate_plugin_secrets_for_plugin(rt: &PluginControlManager, plugin: &LoadedPlugin) -> std::result::Result<(), (&'static str, String)> {
+    match &rt.ext.secret_store {
+        Err(err) => Err(("plugin secret store initialization failed", err.clone())),
+        Ok(None) => Ok(()),
+        Ok(Some(store)) => store.migrate_plugin_secrets_for_plugin(plugin).map_err(|err| ("plugin secret migration failed", format!("{err:#}"))),
+    }
+}
+
+/// Go `decryptPluginRecord`.
+pub fn decrypt_plugin_record(host: &PluginControlHost, record: PluginRecord, resource: &PluginResource, api: &str) -> HostResult<PluginRecord> {
+    host.decrypt_plugin_record(record, resource, api)
+}
+
+/// Go `decryptPluginRecords`.
+pub fn decrypt_plugin_records(host: &PluginControlHost, records: Vec<PluginRecord>, resource: &PluginResource, api: &str) -> HostResult<Vec<PluginRecord>> {
+    host.decrypt_plugin_records(records, resource, api)
+}
+
+/// Go `encryptPluginRecordData`.
+pub fn encrypt_plugin_record_data(host: &PluginControlHost, plugin_id: &str, resource: &PluginResource, key: &str, data_json: &str, api: &str) -> HostResult<String> {
+    host.encrypt_plugin_record_data(plugin_id, resource, key, data_json, api)
+}
+
+// ======== 3c-5: plugin_control_logs.go ========
+
+pub use crate::plugin_control_logs::{
+    append_plugin_log, plugin_control_failure_log_entry, plugin_log_entries, write_plugin_log, PluginLogBuffer, PluginLogs,
+};
+
+// ======== crypto (Go standard library) ========
+
+/// Go `md5.Sum`.
+pub fn md5_digest(data: &[u8]) -> [u8; 16] {
+    use md5::Digest;
+    md5::Md5::digest(data).into()
+}
+
+/// Go `crypto/rand.Read`.
+pub fn fill_random(out: &mut [u8]) -> Result<()> {
+    getrandom::fill(out).map_err(|err| anyhow!("{err}"))
+}
+
+// ======== Go path/filepath with the platform's rules ========
+
+/// Go `filepath.IsAbs`.
+pub fn filepath_is_abs(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute() || (cfg!(not(unix)) && path.starts_with('/'))
+}
+
+/// Go `filepath.Abs`.
+pub fn filepath_abs(path: &str) -> Result<String> {
+    if cfg!(unix) {
+        return veer_gocompat::filepath::abs(path).map_err(|err| anyhow!("{err}"));
+    }
+    let joined = if std::path::Path::new(path).is_absolute() { std::path::PathBuf::from(path) } else { std::env::current_dir()?.join(path) };
+    Ok(joined.to_string_lossy().into_owned())
+}
+
+/// Go `filepath.EvalSymlinks`.
+pub fn filepath_eval_symlinks(path: &str) -> Result<String> {
+    crate::plugin_object::eval_symlinks(path).map_err(|err| anyhow!("{err}"))
+}
+
+/// Go `filepath.Join`.
+pub fn filepath_join(root: &str, rel: &str) -> String {
+    if cfg!(unix) {
+        return veer_gocompat::filepath::join(&[root, rel]);
+    }
+    let joined = std::path::Path::new(root).join(rel);
+    let text = joined.to_string_lossy().replace('/', "\\");
+    // Lexical clean of `..` the way filepath.Join would.
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split('\\') {
+        match part {
+            "" | "." if !parts.is_empty() => {}
+            ".." if parts.len() > 1 => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("\\")
+}
+
+/// Go `filepath.FromSlash`.
+pub fn filepath_from_slash(path: &str) -> String {
+    if cfg!(unix) {
+        path.to_string()
+    } else {
+        path.replace('/', "\\")
+    }
+}
+
+// ======== 3c-6/3c-7: plugin_control_net.go, plugin_control_l2.go, plugin_control_udp.go, plugin_control_netns.go ========
+
+pub use crate::plugin_control_l2::{
+    is_plugin_control_l2_timeout, PluginControlL2ExchangeManyRequest, PluginControlL2ExchangeRequest, PluginControlL2Frame,
+    PluginControlL2RecvManyRequest, PluginControlL2RecvRequest, PluginControlL2SendRequest, PluginControlL2Timeout, PluginControlL2Transport,
+    PLUGIN_CONTROL_L2_DEFAULT_TIMEOUT, PLUGIN_CONTROL_L2_MAX_PAYLOAD_BYTES, PLUGIN_CONTROL_L2_MAX_RECV_FRAMES, PLUGIN_CONTROL_L2_MAX_TIMEOUT,
+};
+pub use crate::plugin_control_net::{
+    net_namespace_object_field, require_net_access, require_net_endpoint_access, require_plugin_network_namespace,
+    validate_plugin_control_interface_name,
+};
+pub use crate::plugin_control_net_scope::normalize_plugin_control_request_namespace;
+pub use crate::plugin_control_netns::require_namespace_access;
+pub use crate::plugin_control_udp::{
+    go_udp_addr_string, is_plugin_control_udp_timeout, PluginControlUDPAddr, PluginControlUDPDatagram, PluginControlUDPExchangeRequest,
+    PluginControlUDPRecvRequest, PluginControlUDPResult, PluginControlUDPSendRequest, PluginControlUDPTimeout, PluginControlUDPTransport,
+    PLUGIN_CONTROL_UDP_DEFAULT_TIMEOUT, PLUGIN_CONTROL_UDP_MAX_PAYLOAD_BYTES, PLUGIN_CONTROL_UDP_MAX_TIMEOUT,
+};
+
+#[allow(dead_code)]
+fn unused(_: &PluginControlVM, _: GoValue, _: &str) -> &'static str {
+    GO_NIL_DEREFERENCE
+}
+
+#[allow(dead_code)]
+fn unused_field(obj: &hv::Object) -> Value {
+    object_field(obj, "")
+}

@@ -1,0 +1,1 @@
+{"id":"","object":"","map":"","worker":"","handler":"","queue_size":0,"max_records":0,"max_bytes":0,"poll_timeout_ms":0,"pending":0,"pending_bytes":0,"peak_pending_bytes":0,"read_calls":0,"read_records":0,"read_bytes":0,"read_dropped_records":0,"enqueued_batches":0,"delivered_batches":0,"dropped_batches":0,"dropped_records":0,"read_errors":0,"handler_errors":0}

@@ -1,0 +1,40 @@
+[
+  {"engine": "tc", "object_hash": " 0123abcd ", "traffic_stats": false,
+   "tc_attachments": [
+     {"link_index": 7, "parent": 4294967282, "priority": 20, "handle": 10},
+     {"link_index": 7, "parent": 4294967282, "priority": 10, "handle": 20, "tcx": true},
+     {"link_index": 12, "parent": 4294967283, "priority": 21, "handle": 11}
+   ],
+   "owner_pid": 4242, "owner_start_ticks": 987654321},
+  {"engine": "tc", "object_hash": "ff", "traffic_stats": true, "tc_attachments": [], "owner_pid": 1},
+  {"engine": "tc", "runtime": true, "traffic_stats": true,
+   "tc_attachments": [{"link_index": 3, "parent": 4294967282, "priority": 20, "handle": 10, "tcx": true}],
+   "owner_pid": 99, "owner_start_ticks": 0},
+  {"engine": "tc", "runtime": true, "traffic_stats": false, "owner_pid": 0},
+  {"engine": "tc", "object_hash": "abc", "traffic_stats": false,
+   "tc_attachments": [{"link_index": 2, "parent": 4294967282, "priority": 20, "handle": 10}],
+   "with_rule_state": true,
+   "rules": [
+     {"id": 30, "in_interface": "vmbr0", "in_ip": "0.0.0.0", "in_port": 2222, "out_interface": "vmbr1", "out_ip": "192.0.2.6", "out_port": 22, "protocol": "tcp", "transparent": true},
+     {"id": 7, "in_interface": "vmbr0", "in_ip": "198.51.100.1", "in_port": 53, "out_interface": "eno1", "out_ip": "192.0.2.53", "out_source_ip": "192.0.2.1", "out_port": 53, "protocol": "udp",
+      "kernel_log_kind": "range", "kernel_log_owner_id": 4, "kernel_mode": "full_nat"},
+     {"id": 7, "in_interface": "dup", "protocol": "tcp"},
+     {"id": 0, "in_interface": "zero", "protocol": "tcp"},
+     {"id": -3, "in_interface": "negative", "protocol": "tcp"},
+     {"id": 4294967296, "in_interface": "too-big", "protocol": "tcp"},
+     {"id": 4294967295, "in_interface": "tap100i0", "protocol": "udp", "kernel_log_kind": "  egress_nat ", "kernel_log_owner_id": 12,
+      "kernel_owner_key": "  plugin_forward_rule:p\u0000k<1>&  ", "kernel_mode": "egress_nat", "kernel_nat_type": "full_cone", "kernel_redirect_mode": "prepared_l2"},
+     {"id": 11, "in_interface": "méthode", "in_ip": "2001:db8::1", "in_port": 80, "out_interface": "vmbr1", "out_ip": "2001:db8::2", "out_port": 8080, "protocol": ""}
+   ],
+   "pending": [[9, 3, 0], [1, 2, 3], [1, 2, 1], [0, 5, 5], [1, 0, 0], [9, 1, 7], [1, 18446744073709551615, 4294967295]],
+   "owner_pid": 31337, "owner_start_ticks": 18446744073709551615},
+  {"engine": "tc", "object_hash": "", "traffic_stats": true, "with_rule_state": true, "rules": [], "pending": [], "owner_pid": 5},
+  {"engine": "xdp", "object_hash": "deadbeef", "traffic_stats": false,
+   "xdp_attachments": [{"ifindex": 4, "flags": 4}, {"ifindex": 9, "flags": 2}],
+   "with_rule_state": true,
+   "rules": [{"id": 3, "in_interface": "eth0", "in_ip": "0.0.0.0", "in_port": 443, "out_interface": "eth1", "out_ip": "10.0.0.2", "out_port": 8443, "protocol": "tcp", "transparent": true}],
+   "pending": [[3, 77, 0]],
+   "owner_pid": 2, "owner_start_ticks": 3},
+  {"engine": "xdp", "runtime": true, "traffic_stats": true, "xdp_attachments": [{"ifindex": 1, "flags": 2}], "owner_pid": 8},
+  {"engine": "xdp", "object_hash": "x", "traffic_stats": true, "xdp_attachments": [], "owner_pid": 8, "owner_start_ticks": 1}
+]

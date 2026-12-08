@@ -1,0 +1,267 @@
+// nlparity runs a fixed script of netlink operations with
+// vishvananda/netlink v1.3.1 and prints what the operations return, one
+// "op json" line each. The Rust port runs the same script
+// (crates/veer-sys/src/netlink/tests.rs, parity_script) so that the
+// requests captured on nlmon and the printed output can be compared.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+func out(op string, v any) {
+	b, _ := json.Marshal(v)
+	fmt.Printf("%s %s\n", op, b)
+}
+
+func check(op string, err error) {
+	if err != nil {
+		out(op, map[string]string{"error": err.Error()})
+	} else {
+		out(op, "ok")
+	}
+}
+
+func ipnet(n *net.IPNet) string {
+	if n == nil {
+		return ""
+	}
+	return n.String()
+}
+
+func ipstr(ip net.IP) string {
+	if len(ip) == 0 {
+		return ""
+	}
+	return ip.String()
+}
+
+func linkView(l netlink.Link) map[string]any {
+	a := l.Attrs()
+	v := map[string]any{
+		"name": a.Name, "index": a.Index, "type": l.Type(), "mtu": a.MTU, "flags": uint32(a.Flags), "raw_flags": a.RawFlags,
+		"master": a.MasterIndex, "parent": a.ParentIndex, "hw": a.HardwareAddr.String(), "oper": a.OperState.String(),
+		"txqlen": a.TxQLen, "alias": a.Alias, "encap": a.EncapType, "promisc": a.Promisc, "netnsid": a.NetNsID,
+		"gso_size": a.GSOMaxSize, "gso_segs": a.GSOMaxSegs, "stats": a.Statistics != nil, "xdp": a.Xdp != nil && a.Xdp.Attached,
+	}
+	switch t := l.(type) {
+	case *netlink.Bridge:
+		if t.VlanFiltering != nil {
+			v["vlan_filtering"] = *t.VlanFiltering
+		}
+	case *netlink.Vlan:
+		v["vlan_id"] = t.VlanId
+		v["vlan_proto"] = t.VlanProtocol.String()
+	case *netlink.Macvlan:
+		v["macvlan_mode"] = int(t.Mode)
+	case *netlink.Vrf:
+		v["vrf_table"] = t.Table
+	}
+	return v
+}
+
+func addrView(a netlink.Addr) map[string]any {
+	return map[string]any{"ipnet": ipnet(a.IPNet), "peer": ipnet(a.Peer), "label": a.Label, "flags": a.Flags, "scope": a.Scope,
+		"broadcast": ipstr(a.Broadcast), "link": a.LinkIndex}
+}
+
+func routeView(r netlink.Route) map[string]any {
+	var mp []map[string]any
+	for _, nh := range r.MultiPath {
+		mp = append(mp, map[string]any{"link": nh.LinkIndex, "hops": nh.Hops, "gw": ipstr(nh.Gw), "flags": nh.Flags})
+	}
+	return map[string]any{"dst": ipnet(r.Dst), "gw": ipstr(r.Gw), "src": ipstr(r.Src), "link": r.LinkIndex, "table": r.Table,
+		"type": r.Type, "protocol": int(r.Protocol), "scope": int(r.Scope), "priority": r.Priority, "family": r.Family, "tos": r.Tos,
+		"flags": r.Flags, "mtu": r.MTU, "mtu_lock": r.MTULock, "congctl": r.Congctl, "hoplimit": r.Hoplimit, "advmss": r.AdvMSS, "mp": mp}
+}
+
+func ruleView(r netlink.Rule) map[string]any {
+	mask := int64(-1)
+	if r.Mask != nil {
+		mask = int64(*r.Mask)
+	}
+	return map[string]any{"priority": r.Priority, "family": r.Family, "table": r.Table, "mark": r.Mark, "mask": mask,
+		"src": ipnet(r.Src), "dst": ipnet(r.Dst), "iif": r.IifName, "oif": r.OifName, "invert": r.Invert, "goto": r.Goto,
+		"flow": r.Flow, "sp": r.SuppressPrefixlen, "sg": r.SuppressIfgroup, "protocol": r.Protocol, "type": r.Type, "tos": r.Tos}
+}
+
+func neighView(n netlink.Neigh) map[string]any {
+	return map[string]any{"link": n.LinkIndex, "family": n.Family, "state": n.State, "type": n.Type, "flags": n.Flags,
+		"ip": ipstr(n.IP), "hw": n.HardwareAddr.String(), "vlan": n.Vlan, "master": n.MasterIndex}
+}
+
+func main() {
+	hw := func(s string) net.HardwareAddr { h, _ := net.ParseMAC(s); return h }
+	cidr := func(s string) *net.IPNet { _, n, _ := net.ParseCIDR(s); return n }
+
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		fmt.Println("fatal", err)
+		os.Exit(1)
+	}
+	check("set-up-lo", netlink.LinkSetUp(lo))
+
+	dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "nlp-dummy"}}
+	check("add-dummy", netlink.LinkAdd(dummy))
+	battrs := netlink.NewLinkAttrs()
+	battrs.Name = "nlp-br"
+	battrs.MTU = 1400
+	br := &netlink.Bridge{LinkAttrs: battrs}
+	check("add-bridge", netlink.LinkAdd(br))
+	check("bridge-vlan-filtering", netlink.BridgeSetVlanFiltering(br, true))
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "nlp-v0", MTU: 1450}, PeerName: "nlp-v1", PeerHardwareAddr: hw("02:00:00:00:00:01")}
+	check("add-veth", netlink.LinkAdd(veth))
+	mvattrs := netlink.NewLinkAttrs()
+	mvattrs.Name = "nlp-mv"
+	mvattrs.ParentIndex = dummy.Index
+	check("add-macvlan", netlink.LinkAdd(&netlink.Macvlan{LinkAttrs: mvattrs, Mode: netlink.MACVLAN_MODE_BRIDGE}))
+	vlattrs := netlink.NewLinkAttrs()
+	vlattrs.Name = "nlp-vl"
+	vlattrs.ParentIndex = dummy.Index
+	check("add-vlan", netlink.LinkAdd(&netlink.Vlan{LinkAttrs: vlattrs, VlanId: 42, VlanProtocol: netlink.VLAN_PROTOCOL_8021AD}))
+	vrfattrs := netlink.NewLinkAttrs()
+	vrfattrs.Name = "nlp-vrf"
+	check("add-vrf", netlink.LinkAdd(&netlink.Vrf{LinkAttrs: vrfattrs, Table: 1042}))
+	gen := &netlink.GenericLink{LinkAttrs: netlink.LinkAttrs{Name: "nlp-gen"}, LinkType: "dummy"}
+	check("add-generic", netlink.LinkAdd(gen))
+
+	check("set-mtu", netlink.LinkSetMTU(dummy, 1300))
+	check("set-up-dummy", netlink.LinkSetUp(dummy))
+	check("set-up-br", netlink.LinkSetUp(br))
+	v1, err := netlink.LinkByName("nlp-v1")
+	check("by-name-v1", err)
+	check("set-up-v0", netlink.LinkSetUp(veth))
+	check("set-up-v1", netlink.LinkSetUp(v1))
+	check("set-master", netlink.LinkSetMaster(veth, br))
+	check("set-hw", netlink.LinkSetHardwareAddr(dummy, hw("02:00:00:00:00:aa")))
+	check("arp-off", netlink.LinkSetARPOff(dummy))
+	check("arp-on", netlink.LinkSetARPOn(dummy))
+	check("promisc-on", netlink.SetPromiscOn(dummy))
+	check("promisc-off", netlink.SetPromiscOff(dummy))
+	check("gso-size", netlink.LinkSetGSOMaxSize(dummy, 32768))
+	check("gso-segs", netlink.LinkSetGSOMaxSegs(dummy, 100))
+	check("set-down-gen", netlink.LinkSetDown(gen))
+	check("xdp-detach", netlink.LinkSetXdpFdWithFlags(dummy, -1, 2))
+
+	a1, _ := netlink.ParseAddr("192.0.2.1/24")
+	a1.Label = "nlp-dummy:a"
+	check("addr-add-v4", netlink.AddrAdd(dummy, a1))
+	a2, _ := netlink.ParseAddr("198.51.100.1/32")
+	a2.Peer = cidr("198.51.100.2/32")
+	check("addr-replace-peer", netlink.AddrReplace(dummy, a2))
+	a3, _ := netlink.ParseAddr("2001:db8::1/64")
+	a3.Flags = unix.IFA_F_NODAD
+	check("addr-add-v6", netlink.AddrAdd(dummy, a3))
+	a4, _ := netlink.ParseAddr("2001:db8:1::1/64")
+	a4.Flags = unix.IFA_F_NODAD | unix.IFA_F_NOPREFIXROUTE
+	check("addr-replace-noprefixroute", netlink.AddrReplace(dummy, a4))
+	addrs, err := netlink.AddrList(dummy, netlink.FAMILY_ALL)
+	check("addr-list", err)
+	for _, a := range addrs {
+		out("addr", addrView(a))
+	}
+
+	check("route-replace", netlink.RouteReplace(&netlink.Route{LinkIndex: dummy.Index, Dst: cidr("203.0.113.0/24"), Gw: net.ParseIP("192.0.2.254"), Priority: 10, Protocol: unix.RTPROT_STATIC}))
+	check("route-add-v6-metrics", netlink.RouteAdd(&netlink.Route{LinkIndex: dummy.Index, Dst: cidr("2001:db8:5::/48"), MTU: 1280, MTULock: true, Congctl: "reno", AdvMSS: 1200, Hoplimit: 32}))
+	check("route-multipath", netlink.RouteReplace(&netlink.Route{Dst: cidr("198.18.0.0/15"), Table: 1042, MultiPath: []*netlink.NexthopInfo{
+		{LinkIndex: dummy.Index, Gw: net.ParseIP("192.0.2.10"), Hops: 1}, {LinkIndex: dummy.Index, Gw: net.ParseIP("192.0.2.11"), Flags: int(netlink.FLAG_ONLINK)}}}))
+	check("route-unreachable", netlink.RouteReplace(&netlink.Route{Dst: cidr("10.99.0.0/16"), LinkIndex: lo.Attrs().Index, Type: unix.RTN_UNREACHABLE, Priority: 2147483647, Protocol: unix.RTPROT_STATIC}))
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 1042}, netlink.RT_FILTER_TABLE)
+	check("route-list-table", err)
+	for _, r := range routes {
+		out("route", routeView(r))
+	}
+	routes, err = netlink.RouteList(nil, netlink.FAMILY_V6)
+	check("route-list-v6", err)
+	for _, r := range routes {
+		out("route6", routeView(r))
+	}
+	routes, err = netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{}, 0)
+	check("route-list-all", err)
+	out("route-all-count", len(routes))
+	routes, err = netlink.RouteGet(net.ParseIP("203.0.113.9"))
+	check("route-get", err)
+	for _, r := range routes {
+		out("route-got", routeView(r))
+	}
+	_, err = netlink.RouteGetWithOptions(net.ParseIP("203.0.113.9"), &netlink.RouteGetOptions{Mark: 7, SrcAddr: net.ParseIP("192.0.2.1")})
+	check("route-get-options", err)
+	check("route-del", netlink.RouteDel(&netlink.Route{LinkIndex: dummy.Index, Dst: cidr("203.0.113.0/24")}))
+	check("route-del-missing", netlink.RouteDel(&netlink.Route{LinkIndex: dummy.Index, Dst: cidr("203.0.113.0/24")}))
+
+	r1 := netlink.NewRule()
+	r1.Family = netlink.FAMILY_V4
+	r1.Priority = 100
+	r1.Table = 198
+	r1.Mark = 1
+	m := uint32(1)
+	r1.Mask = &m
+	check("rule-add-mark", netlink.RuleAdd(r1))
+	r2 := netlink.NewRule()
+	r2.Priority = 101
+	r2.Table = 1042
+	r2.IifName = "nlp-dummy"
+	r2.Src = cidr("192.0.2.0/24")
+	r2.Invert = true
+	check("rule-add-iif", netlink.RuleAdd(r2))
+	check("rule-add-dup", netlink.RuleAdd(r1))
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
+	check("rule-list", err)
+	for _, r := range rules {
+		out("rule", ruleView(r))
+	}
+	check("rule-del", netlink.RuleDel(r1))
+
+	check("neigh-set", netlink.NeighSet(&netlink.Neigh{LinkIndex: dummy.Index, Family: netlink.FAMILY_V4, IP: net.ParseIP("192.0.2.77"), HardwareAddr: hw("02:00:00:00:00:77"), State: netlink.NUD_PERMANENT, Type: unix.RTN_UNICAST}))
+	check("neigh-proxy", netlink.NeighSet(&netlink.Neigh{LinkIndex: dummy.Index, Family: unix.AF_INET6, IP: net.ParseIP("2001:db8::77").To16(), State: netlink.NUD_PERMANENT, Flags: netlink.NTF_PROXY}))
+	check("fdb-add", netlink.NeighSet(&netlink.Neigh{LinkIndex: veth.Index, Family: unix.AF_BRIDGE, HardwareAddr: hw("02:00:00:00:00:99"), State: netlink.NUD_PERMANENT, Flags: netlink.NTF_MASTER, Vlan: 1}))
+	neighs, err := netlink.NeighList(dummy.Index, netlink.FAMILY_V4)
+	check("neigh-list", err)
+	for _, n := range neighs {
+		out("neigh", neighView(n))
+	}
+	neighs, err = netlink.NeighProxyList(0, unix.AF_INET6)
+	check("neigh-proxy-list", err)
+	for _, n := range neighs {
+		out("proxy", neighView(n))
+	}
+	neighs, err = netlink.NeighListExecute(netlink.Ndmsg{Family: unix.AF_BRIDGE, Index: uint32(veth.Index)})
+	check("fdb-list", err)
+	sort.Slice(neighs, func(i, j int) bool { return neighs[i].HardwareAddr.String() < neighs[j].HardwareAddr.String() })
+	for _, n := range neighs {
+		out("fdb", neighView(n))
+	}
+	check("neigh-del", netlink.NeighDel(&netlink.Neigh{LinkIndex: dummy.Index, Family: netlink.FAMILY_V4, IP: net.ParseIP("192.0.2.77")}))
+	check("addr-del", netlink.AddrDel(dummy, a1))
+
+	links, err := netlink.LinkList()
+	check("link-list", err)
+	for _, l := range links {
+		out("link", linkView(l))
+	}
+	byIndex, err := netlink.LinkByIndex(dummy.Index)
+	check("by-index", err)
+	if err == nil {
+		out("link-by-index", linkView(byIndex))
+	}
+	_, err = netlink.LinkByName("nlp-missing")
+	check("by-name-missing", err)
+	_, err = netlink.LinkByIndex(9999)
+	check("by-index-missing", err)
+	ctrl, err := netlink.GenlFamilyGet("nlctrl")
+	check("genl-nlctrl", err)
+	if err == nil {
+		out("genl", map[string]any{"id": ctrl.ID, "name": ctrl.Name, "version": ctrl.Version, "groups": len(ctrl.Groups)})
+	}
+	_, err = netlink.GenlFamilyGet("nlp-nosuchfamily")
+	check("genl-missing", err)
+	check("link-del", netlink.LinkDel(gen))
+	check("link-add-dup", netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "nlp-dummy"}}))
+}
