@@ -364,6 +364,18 @@ created from main right before dev -> main.
    Not a leak and not the fixes: the failed job was rerun, and passed
    (144 -> 150), so run 47049625787 is green.
 
+   **The check leaves the database out since 2026-12-09.** It failed
+   again on unchanged code (+16 on f4b360b, +22 on main 842a4c4) and on
+   dev 647898a (144 -> 162). The SQLite descriptors are why: in WAL
+   mode every connection holds a shared lock on forward.db, so the unix
+   VFS parks a closed connection's descriptor for reuse while any other
+   connection is open, and their number is the high-water mark of
+   concurrent connections (13 to 29 at the same point in both builds,
+   also with the poller paused). The driver patch now counts
+   descriptors on forward.db* apart and only logs them. Test box, 10/10
+   cycles, ae0246a and 647898a alternating, three runs each: the other
+   descriptors grew by 0 in all six, the database's by 0 to +12.
+
    **Later dev commits on OVH.** f4b360b (panel tokens kept as SHA-256
    on new installs) from 2026-12-04 08:59 UTC and fd47dd0 (P-384 panel
    certificates, X25519MLKEM768 or P-384 key exchange) from 2026-12-06
