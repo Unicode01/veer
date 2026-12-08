@@ -106,7 +106,11 @@ fi
 
 case "$manager" in
     openrc) apk add --no-cache bash curl python3 iproute2 iptables nftables util-linux procps ethtool iputils ;;
-    systemd) dnf install -y bash python3 iproute iptables nftables util-linux procps-ng ethtool iputils policycoreutils ;;
+    # --nobest: the pinned image is older than the repositories (Rocky 9.8
+    # image, 9.9 repos since 2026-12-08); with dnf's default best=1 asking
+    # for an installed package (python3) means upgrading it, which the
+    # image's python-unversioned-command blocks.
+    systemd) dnf install -y --nobest bash python3 iproute iptables nftables util-linux procps-ng ethtool iputils policycoreutils ;;
 esac
 # Keep low-memory test guests responsive without changing production configuration.
 fallocate -l 256M /var/tmp/veer-vm.swap
