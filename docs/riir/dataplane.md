@@ -533,7 +533,14 @@ is an internal marker (`forward-tc-bpf.c:712-717`).
 without `KNOWN` (fresh map, ifindex >= 65536) makes BPF try every form
 (`forward-tc-bpf.c:2696-2715`). Go writes all 65536 entries each sync
 (`kernel_tc_ifindex_hints_linux.go:100-116`), widening before map changes and
-narrowing after (`:118-158`).
+narrowing after (`:118-158`). Rust writes all of a map once, then only the
+entries whose hints change (keyed by the map's kernel ID; a failed write
+forgets the record, so the next sync writes all again). It also clears an
+inactive plugin hook chain once per hook map instead of on every reconcile,
+and while the planner runs over the rules, supports_rule shares one prepare
+context (interface, address and route lookups) between rules. With 1000
+kernel rules this took a rule write through the API from about 205 ms
+(210 ms daemon CPU) to about 78 ms (80-100 ms).
 
 ### 2.5 Map sizing (map_profile)
 

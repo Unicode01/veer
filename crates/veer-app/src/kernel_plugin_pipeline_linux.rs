@@ -552,6 +552,20 @@ fn kernel_map_identity(m: Option<&Map>) -> u32 {
 // ---- the reconcile ----
 
 impl TcRuntimeState {
+    /// clear_kernel_plugin_pipeline_programs, skipped when this hook map
+    /// was cleared already and nothing was installed since: a dataplane
+    /// reconcile without plugin hooks (every rule change) otherwise wrote
+    /// the config and deleted all 384 hook slots each time (Go did).
+    fn clear_kernel_plugin_pipeline_once_locked(&mut self, pieces: &KernelCollectionPieces<'_>) -> Result<()> {
+        let hooks = kernel_map_identity(pieces.plugin_hooks_v4);
+        if hooks != 0 && hooks == self.plugin_pipeline_cleared_on {
+            return Ok(());
+        }
+        clear_kernel_plugin_pipeline_programs(pieces)?;
+        self.plugin_pipeline_cleared_on = hooks;
+        Ok(())
+    }
+
     /// Go `reconcilePluginPipelineLocked`: loads the desired hooks, fills
     /// the inactive bank and switches to it; keeps the previous chain when
     /// an update fails and the previous chain is still compatible.
@@ -570,7 +584,7 @@ impl TcRuntimeState {
         let mut states = states.clone();
         self.plugin_pipeline_active = self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(desired);
         if !self.plugin_pipeline_active {
-            if let Err(err) = clear_kernel_plugin_pipeline_programs(pieces) {
+            if let Err(err) = self.clear_kernel_plugin_pipeline_once_locked(pieces) {
                 log::printf!("kernel plugin pipeline cleanup: clear inactive tc chain failed: {err:#}");
             }
             if !self.cleanup_idle_plugin_pipeline_runtime_locked("inactive plugin pipeline") {
@@ -605,7 +619,7 @@ impl TcRuntimeState {
         }
         if programs.is_empty() {
             drop(loaded);
-            if let Err(err) = clear_kernel_plugin_pipeline_programs(pieces) {
+            if let Err(err) = self.clear_kernel_plugin_pipeline_once_locked(pieces) {
                 log::printf!("kernel plugin pipeline cleanup: clear empty tc chain failed: {err:#}");
             }
             let old_loaded = std::mem::take(&mut self.plugin_pipeline_loaded);
@@ -625,6 +639,7 @@ impl TcRuntimeState {
                 std::thread::sleep(remaining);
             }
         }
+        self.plugin_pipeline_cleared_on = 0;
         let active_bank = match install_kernel_plugin_pipeline_programs(pieces, &programs, core) {
             Ok(bank) => bank,
             Err(err) => {

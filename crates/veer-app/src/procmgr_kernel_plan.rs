@@ -394,6 +394,9 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
     configured_kernel_rules_map_limit: i64,
     initial_reserved_kernel_entries: i64,
 ) -> (Vec<KernelCandidateRule>, Plans, Plans) {
+    // One set of interface lookups for the whole pass, not one per rule.
+    #[cfg(target_os = "linux")]
+    let _support_scope = crate::kernel_runtime_linux::kernel_support_scope();
     let mut rule_plans = Plans::new();
     let mut range_plans = Plans::new();
     let mut family_fallback_cache = KernelRuleFamilyFallbackCache::default();

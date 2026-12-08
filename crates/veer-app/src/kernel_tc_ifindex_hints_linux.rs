@@ -100,14 +100,35 @@ pub fn read_kernel_if_parent_map(m: Option<&Map>) -> Result<BTreeMap<u32, u32>> 
     Ok(parents)
 }
 
+/// What the runtime last wrote to a hints map: the map's kernel ID and the
+/// hints; every other entry the map covers holds KNOWN alone. None until a
+/// sync of the whole map succeeds, and again after a failed write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelTCIfindexHintsWritten(pub Option<(u32, KernelTCIfindexHints)>);
+
 /// Go `syncKernelTCIfindexHintsMap`: marks every ifindex the map covers as
 /// known with the given hints. Objects without the map are left alone.
-pub fn sync_kernel_tc_ifindex_hints_map(m: Option<&Map>, hints: &KernelTCIfindexHints) -> Result<()> {
+/// The first sync of a map writes all of it (65536 entries); later ones
+/// write only the entries whose hints change, as `written` records.
+pub fn sync_kernel_tc_ifindex_hints_map(m: Option<&Map>, hints: &KernelTCIfindexHints, written: &mut KernelTCIfindexHintsWritten) -> Result<()> {
     let Some(m) = m else { return Ok(()) };
     let size = m.max_entries();
-    let keys: Vec<u32> = (0..size).collect();
+    let id = m.id().ok();
+    let keys: Vec<u32> = match (id, written.0.take()) {
+        (Some(id), Some((written_id, previous))) if written_id == id => {
+            let mut keys: Vec<u32> = previous.0.keys().chain(hints.0.keys()).copied().filter(|i| *i < size && previous.0.get(i) != hints.0.get(i)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        }
+        _ => (0..size).collect(),
+    };
     let values: Vec<u32> = keys.iter().map(|i| KERNEL_TC_IFINDEX_HINT_KNOWN | hints.0.get(i).copied().unwrap_or(0)).collect();
-    update_kernel_map_entries(Some(m), &keys, &values).map_err(|err| err.context("update tc ifindex hints"))
+    update_kernel_map_entries(Some(m), &keys, &values).map_err(|err| err.context("update tc ifindex hints"))?;
+    if let Some(id) = id {
+        written.0 = Some((id, hints.clone()));
+    }
+    Ok(())
 }
 
 /// Go `widenKernelTCIfindexHints`: covers both the rules and parents the
@@ -118,23 +139,24 @@ pub fn widen_kernel_tc_ifindex_hints(
     current: &[PreparedKernelRule],
     next: &[PreparedKernelRule],
     next_parents: &BTreeMap<u32, u32>,
+    written: &mut KernelTCIfindexHintsWritten,
 ) -> Result<()> {
     let Some(hints_map) = coll.maps.get(KERNEL_TC_IFINDEX_HINTS_MAP_NAME) else { return Ok(()) };
     let current_parents = read_kernel_if_parent_map(coll.maps.get(KERNEL_IF_PARENT_MAP_NAME))?;
     let mut hints = build_kernel_tc_ifindex_hints(current, &current_parents)?;
     hints.add_prepared_rules(next)?;
     hints.add_parents(next_parents);
-    sync_kernel_tc_ifindex_hints_map(Some(hints_map), &hints)
+    sync_kernel_tc_ifindex_hints_map(Some(hints_map), &hints, written)
 }
 
 /// Go `narrowKernelTCIfindexHints`: matches the hints to the rules the rule
 /// maps already hold and to the parent map as it stands. A failure leaves
 /// wider hints in place, which only costs lookups.
-pub fn narrow_kernel_tc_ifindex_hints(coll: &Collection, prepared: &[PreparedKernelRule]) -> Result<()> {
+pub fn narrow_kernel_tc_ifindex_hints(coll: &Collection, prepared: &[PreparedKernelRule], written: &mut KernelTCIfindexHintsWritten) -> Result<()> {
     let Some(hints_map) = coll.maps.get(KERNEL_TC_IFINDEX_HINTS_MAP_NAME) else { return Ok(()) };
     let parents = read_kernel_if_parent_map(coll.maps.get(KERNEL_IF_PARENT_MAP_NAME))?;
     let hints = build_kernel_tc_ifindex_hints(prepared, &parents)?;
-    sync_kernel_tc_ifindex_hints_map(Some(hints_map), &hints)
+    sync_kernel_tc_ifindex_hints_map(Some(hints_map), &hints, written)
 }
 
 #[cfg(test)]
@@ -264,16 +286,28 @@ mod tests {
         coll.maps[KERNEL_IF_PARENT_MAP_NAME].put(&9u32, &5u32).unwrap();
         let current = vec![v4(1, 3, 0xc000_0201, 443, 0)];
         let next = vec![v4(2, 4, 0, 0, KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT)];
-        widen_kernel_tc_ifindex_hints(&coll, &current, &next, &BTreeMap::from([(11, 4)])).unwrap();
+        let mut written = KernelTCIfindexHintsWritten::default();
+        widen_kernel_tc_ifindex_hints(&coll, &current, &next, &BTreeMap::from([(11, 4)]), &mut written).unwrap();
         assert_eq!(hint(3), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_EXACT);
         assert_eq!(hint(4), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_HAIRPIN);
         assert_eq!(hint(9), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
         assert_eq!(hint(11), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
         assert_eq!(hint(65535), KERNEL_TC_IFINDEX_HINT_KNOWN);
-        narrow_kernel_tc_ifindex_hints(&coll, &next).unwrap();
+        narrow_kernel_tc_ifindex_hints(&coll, &next, &mut written).unwrap();
         assert_eq!(hint(3), KERNEL_TC_IFINDEX_HINT_KNOWN);
         assert_eq!(hint(11), KERNEL_TC_IFINDEX_HINT_KNOWN, "the parent map does not hold 11");
         assert_eq!(hint(9), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
+        // Later syncs of the same map write only the entries whose hints
+        // change: one cleared behind the runtime's back stays cleared...
+        hints_map.put(&20u32, &0u32).unwrap();
+        narrow_kernel_tc_ifindex_hints(&coll, &[], &mut written).unwrap();
+        assert_eq!(hint(4), KERNEL_TC_IFINDEX_HINT_KNOWN, "the rule on 4 is gone");
+        assert_eq!(hint(9), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
+        assert_eq!(hint(20), 0, "an unchanged entry is not written again");
+        // ...until there is no record of the map (a failed write, a new
+        // map): then all of it again.
+        narrow_kernel_tc_ifindex_hints(&coll, &[], &mut KernelTCIfindexHintsWritten::default()).unwrap();
+        assert_eq!(hint(20), KERNEL_TC_IFINDEX_HINT_KNOWN);
 
         // Hairpin: entries first, address list, stale entries after.
         let key = |addr: u32| TcHairpinKeyV4 { dst_addr: addr, dst_port: 443, proto: 6, pad: 0 };
