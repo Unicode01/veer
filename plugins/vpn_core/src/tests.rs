@@ -1473,7 +1473,8 @@ fn health_wakes_only_when_a_probe_is_due_or_done() {
     assert_eq!(next["kind"], "timeout");
     let delay = js::number(&next["delay_ms"]);
     assert!(delay > 55_000.0 && delay <= 60_000.0, "{next}");
-    assert!(h.timers().values().all(|t| t["kind"] != "interval" || t["name"] == "tunnel_repair"), "{:?}", h.timers());
+    // Health adds no interval: those left are the exit checks.
+    assert!(h.timers().values().all(|t| t["kind"] != "interval" || t["name"] == "tunnel_repair" || t["name"] == "tunnel_maps"), "{:?}", h.timers());
 }
 
 // ------------------------------------------------------------ proxy cores
@@ -1862,10 +1863,9 @@ fn lost_or_corrupt_adapter_entries_are_repaired_without_touching_networking() {
         let links = h.st().links.clone();
         let procs = h.st().procs.clone();
         let (lease, specs) = (h.lease(), h.specs().len());
-        // The check every link or core event arms.
         let tick = |h: &mut Env| {
             for _ in 0..5 {
-                h.timer("tunnel_event");
+                h.timer("tunnel_maps");
             }
         };
         h.st().map_writes = 0;
@@ -2373,7 +2373,7 @@ fn exits_are_checked_after_events_not_polled() {
     for driver in ["wireguard", "mihomo"] {
         let mut h = any_fixture(driver, Opts::default());
         h.apply();
-        // The only interval left is the five-minute safety check.
+        // The intervals left: the five-minute safety check and the five-second map check.
         let mut intervals: Vec<(String, Value)> = h
             .timers()
             .values()
@@ -2381,7 +2381,7 @@ fn exits_are_checked_after_events_not_polled() {
             .map(|t| (js::string(&t["name"]), t["delay_ms"].clone()))
             .collect();
         intervals.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(intervals, vec![("tunnel_repair".to_string(), json!(300000))]);
+        assert_eq!(intervals, vec![("tunnel_maps".to_string(), json!(5000)), ("tunnel_repair".to_string(), json!(300000))]);
         let fire = |h: &mut Env, name: &str| {
             {
                 let mut st = h.st();
@@ -2407,11 +2407,13 @@ fn exits_are_checked_after_events_not_polled() {
         assert_eq!(maps, 2);
         assert_eq!(links, 3, "{driver}");
         assert!(!h.timers().contains_key("tunnel_retry"), "a healthy exit arms no retry");
-        // Nothing polls the adapter entries: the next check puts back a lost one.
+        // The map check reads the two adapter entries and nothing else, and puts back a lost one.
+        assert_eq!(fire(&mut h, "tunnel_maps"), (0, 0, 2));
         let (lost_key, lost_value) = h.st().map.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
         h.st().map.remove(&lost_key);
-        fire(&mut h, "tunnel_repair");
-        assert_eq!(h.st().map.get(&lost_key), Some(&lost_value), "the safety check must restore a lost entry");
+        fire(&mut h, "tunnel_maps");
+        assert_eq!(h.st().map.get(&lost_key), Some(&lost_value), "the map check must restore a lost entry");
+        assert_eq!(fire(&mut h, "tunnel_maps"), (0, 0, 2));
         // A managed core changing state arms the check; other processes do not.
         if driver == "mihomo" || h.timers().contains_key("tunnel_event") {
             h.fake().remove_timer("tunnel_event");
