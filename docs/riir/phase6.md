@@ -364,6 +364,43 @@ created from main right before dev -> main.
    Not a leak and not the fixes: the failed job was rerun, and passed
    (144 -> 150), so run 47049625787 is green.
 
+   **Later dev commits on OVH.** f4b360b (panel tokens kept as SHA-256
+   on new installs) from 2026-12-04 08:59 UTC and fd47dd0 (P-384 panel
+   certificates, X25519MLKEM768 or P-384 key exchange) from 2026-12-06
+   06:13 UTC, both by hot restart. Config byte-identical, tokens still
+   plaintext, keep-alive connections kept; OVH serves the panel over
+   plain HTTP, so the TLS change does not apply there. A read-only check
+   on 2026-12-05 found no restart, no error line and no growth (RSS 43.7
+   MB, 173 descriptors, 72 threads). Not tested on OVH: VM egress and
+   recovery from a kill -9.
+
+   **The test ended on 2026-12-08**, a day early, by the user's decision.
+
+   **Release rehearsal of dev fd47dd0** (2026-12-08, test box, the 5b
+   method of phase5.md §7: `ab_riir_box.sh <stage> rehearsal`). Inputs:
+   the dev Release run 47613961805's package (`v0.0.0-fd47dd069836`), the
+   v0.4.2 release assets and v0.4.2's bootstrap.sh, fd47dd0's
+   bootstrap.sh, the 5a plugin bundle and sing-box. Since the 5b
+   candidate, bootstrap.sh and deploy.sh have changed (cgroup
+   ExecStopPost, token hashing for new installs, the source-build work
+   directory); plugins/ has not.
+   | Step | Result |
+   |---|---|
+   | 1. v0.4.2 install (bootstrap, release mode) | rc 0, 3.3 s |
+   | 2. setup | all 7 plugins active, converged by itself in 11.3 s |
+   | 3. upgrade to fd47dd0: bootstrap | rc 0, 14.3 s, verdict hot; unready 10.64 s |
+   | ... plugins; processes | 5 bundled plugins reinstalled (same versions, different files), vpn_core kept; keeper and sing-box kept, worker replaced, 4 adopted lines, no cold line |
+   | ... config.json; counters | unchanged (tokens stay plaintext); none went down, all still counting |
+   | ... streams | largest gap: forward 28.7 ms, NAT 23.6 ms, UDP 18.6 ms with 0 of 7419 lost and one NAT peer |
+   | ... diff; checks | brlan's reply_ingress detached (tc attachments 30 -> 28), the pin, the worker; 20/20 |
+   | 4. rollback to v0.4.2: bootstrap | rc 0, 15.0 s, verdict hot; unready 10.95 s |
+   | ... streams | largest gap 112 ms (all three at the same instant), UDP 0 of 12919 lost |
+   | ... diff; checks | the worker only; 20/20 |
+   | error lines; panics; cold lines | 0; 0; 0 |
+   The same as 5b, including the baseline detach of brlan's reply_ingress
+   (phase5.md §7, finding 3). The host was unchanged after the run; the
+   stage directories were deleted.
+
 4. **The archive branch** from main (Go), pushed (OK).
 5. **dev -> main** (OK), then a release with hand-written notes
    (release-process), then the PVE deploy (OK each).
