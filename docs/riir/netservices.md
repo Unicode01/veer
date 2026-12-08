@@ -278,7 +278,9 @@ Worker behaviour:
 - Drain exit: every 2 s, if pending upgrade and the sum of
   `active_conns + nat_table_size` (proxy: `active_conns`) is 0, or there are
   no rules, log and `os.Exit(0)` (`app/worker.go:526-554`,
-  `app/range_worker.go:299-327`, `app/shared_proxy.go:152-175`).
+  `app/range_worker.go:299-327`, `app/shared_proxy.go:152-175`). Rust: the
+  2 s ticker starts only once an upgrade is pending, on the same grid from
+  the worker's start, so an idle worker does not wake every 2 s.
 
 Daemon behaviour (`app/procmgr.go:708-1123,3467-3628`):
 
@@ -477,7 +479,10 @@ Sites keep `listen_interface` iff TCP 80 or TCP/UDP 443 needs it
   session whose last activity (either direction) is > 120 s old; and the reply
   reader ends the session when no **backend** packet arrived for 120 s, even if
   the client kept sending (next client packet opens a new session with a new
-  source port). **Contract** to reproduce exactly.
+  source port). **Contract** to reproduce exactly. Rust: the scan timer runs
+  only while the table has sessions (first scan 30 s after the first
+  session), so an idle UDP listener sleeps on its socket alone; Go's 30 s
+  ticker ran per listener always (500 UDP rules: about 17 wakeups/s idle).
 - Packet buffer 65535 bytes (`app/listener_set.go:13`).
 
 ### 3.6 Per-rule stats semantics
@@ -815,7 +820,9 @@ Listening sockets (`:541-747`):
   `netservice/dhcpv4_helpers.go:54-89`) that still exist and are unparented or
   on this bridge. No ports -> listen on the bridge itself.
 - The bridge must have a non-zero MAC, else error `bridge "x" has no usable
-  ethernet address yet: ...` (retried every 2 s).
+  ethernet address yet: ...` (retried every 2 s; Rust: while netlink link+addr
+  monitoring is up, after 2 s doubling to 30 s, and at once on a link or
+  address change).
 - Socket per interface: `AF_PACKET, SOCK_RAW, ETH_P_ALL`, `SO_RCVTIMEO` 2 s,
   `PACKET_ADD_MEMBERSHIP` `PACKET_MR_ALLMULTI` **and** `PACKET_MR_PROMISC`
   (the port's promiscuity count rises while open, visible in `ip -d link`),
@@ -827,7 +834,10 @@ Listening sockets (`:541-747`):
   listen set, an ifindex, the bridge ifindex or the bridge MAC changes
   (checked after each timeout/read; skipped while netlink link+addr
   monitoring is up and nothing changed, at least every 60 s,
-  `netservice/iface_events.go:8-53`).
+  `netservice/iface_events.go:8-53`). Rust, while that monitoring is up:
+  no 2 s timeout; every link or address change wakes the DHCPv4, DHCPv6 and
+  RS listeners through an eventfd each (`InterfaceWatch`), checks are at
+  least 250 ms apart, and the wait ends at the next due check (60 s safety).
 
 Request handling (`:752-862,902-973`):
 

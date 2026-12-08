@@ -173,14 +173,20 @@ impl PluginManagedProcess {
         let reaped = Arc::new(Latch::default());
         let read_conn = local.try_clone().map_err(|err| anyhow!("open process keeper channel: {err}"))?;
         let run = PluginKeeperRun::new(Some(local), keeper_pid, 0, Some(reaped.clone()));
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            reaped.set();
-        });
+        std::thread::Builder::new()
+            .name("keeper-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+                reaped.set();
+            })
+            .expect("spawn process keeper reaper thread");
         {
             let run = run.clone();
             let process = self.clone();
-            std::thread::spawn(move || run.read(BufReader::with_capacity(64 << 10, read_conn), &process.stdout, &process.stderr));
+            std::thread::Builder::new()
+                .name("keeper-read".into())
+                .spawn(move || run.read(BufReader::with_capacity(64 << 10, read_conn), &process.stdout, &process.stderr))
+                .expect("spawn process keeper reader thread");
         }
         let limit_cleanup = match limit_plugin_managed_process(keeper_pid, &self.limit_owner, self.limit_config.as_deref()) {
             Ok(cleanup) => cleanup,

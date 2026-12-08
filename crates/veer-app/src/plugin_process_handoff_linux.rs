@@ -211,7 +211,10 @@ impl PluginProcessRegistry {
         {
             let run = run.clone();
             let process = process.clone();
-            std::thread::spawn(move || run.read(reader, &process.stdout, &process.stderr));
+            std::thread::Builder::new()
+                .name("keeper-read".into())
+                .spawn(move || run.read(reader, &process.stdout, &process.stderr))
+                .expect("spawn process keeper reader thread");
         }
         let limit_cleanup = adopt_plugin_managed_process_limits(record.keeper_pid, &record.limit_owner, self.cfg.as_deref());
         let cleanup_run = run.clone();
@@ -229,7 +232,10 @@ impl PluginProcessRegistry {
         }
         let registry = self.self_ref.upgrade().ok_or_else(|| anyhow!("process registry is closed"))?;
         let deadline = Duration::from_millis(PLUGIN_PROCESS_CLAIM_DEADLINE_MS.load(Ordering::Relaxed));
-        std::thread::spawn(move || registry.await_claim(&key, &process, cleanup, deadline));
+        std::thread::Builder::new()
+            .name("keeper-claim".into())
+            .spawn(move || registry.await_claim(&key, &process, cleanup, deadline))
+            .expect("spawn adopted process thread");
         Ok(())
     }
 }

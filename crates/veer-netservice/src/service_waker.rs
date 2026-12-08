@@ -9,6 +9,7 @@
 //! file.
 
 use veer_sys::netlink::errno_is;
+use crate::iface_events::{InterfaceWatch, INTERFACE_POLL_EVERY};
 use crate::sys;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -33,6 +34,11 @@ impl ServiceWaker {
         }
     }
 
+    /// Whether `wake` can end a wait (its eventfd exists).
+    fn can_wake(&self) -> bool {
+        self.fd.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// Releases the eventfd. Call it only after every thread that waits on
     /// it has returned.
     pub(crate) fn close(&self) {
@@ -44,7 +50,30 @@ impl ServiceWaker {
     /// passes. Returns how many of fds are ready, with their revents set,
     /// and whether the waker fired; a woken caller must stop using its
     /// sockets. A signal interrupting the wait resumes it for the time left.
+    #[cfg(test)]
     pub(crate) fn wait(&self, fds: &mut [libc::pollfd], timeout: Duration) -> anyhow::Result<(usize, bool)> {
+        self.wait_with(fds, None, timeout)
+    }
+
+    /// Like `wait`, but also ends when `watch` reports an interface change
+    /// (the watch is drained). Zero ready sockets without the waker means
+    /// the timeout passed or an interface changed: time to check the
+    /// interfaces. Without either eventfd (the watch's or the waker's) the
+    /// wait is capped at Go's 2 s, so that changes and `stop` are still seen
+    /// in time.
+    pub(crate) fn wait_or_interface_change(
+        &self,
+        fds: &mut [libc::pollfd],
+        watch: &InterfaceWatch,
+        timeout: Duration,
+    ) -> anyhow::Result<(usize, bool)> {
+        let timeout = if watch.raw_fd().is_some() && self.can_wake() { timeout } else { timeout.min(INTERFACE_POLL_EVERY) };
+        let result = self.wait_with(fds, watch.raw_fd(), timeout);
+        watch.drain();
+        result
+    }
+
+    fn wait_with(&self, fds: &mut [libc::pollfd], watch_fd: Option<RawFd>, timeout: Duration) -> anyhow::Result<(usize, bool)> {
         for fd in fds.iter_mut() {
             fd.revents = 0;
         }
@@ -55,6 +84,9 @@ impl ServiceWaker {
         let mut all: Vec<libc::pollfd> = fds.to_vec();
         if let Some(wake_fd) = wake_fd {
             all.push(libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 });
+        }
+        if let Some(watch_fd) = watch_fd {
+            all.push(libc::pollfd { fd: watch_fd, events: libc::POLLIN, revents: 0 });
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -88,9 +120,22 @@ impl ServiceWaker {
     }
 
     /// Waits on a single socket; see `wait`.
+    #[cfg(test)]
     pub(crate) fn wait_readable(&self, fd: RawFd, timeout: Duration) -> anyhow::Result<(bool, bool)> {
         let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
         let (ready, woken) = self.wait(&mut fds, timeout)?;
+        Ok((ready > 0, woken))
+    }
+
+    /// Waits on a single socket; see `wait_or_interface_change`.
+    pub(crate) fn wait_readable_or_interface_change(
+        &self,
+        fd: RawFd,
+        watch: &InterfaceWatch,
+        timeout: Duration,
+    ) -> anyhow::Result<(bool, bool)> {
+        let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
+        let (ready, woken) = self.wait_or_interface_change(&mut fds, watch, timeout)?;
         Ok((ready > 0, woken))
     }
 }

@@ -6,11 +6,14 @@
 //! catalog drift checks, the plugin reconcile retry and the plugin package
 //! probation check) and `scheduleKernelDegradedIdleRebuildCheck`.
 //!
-//! The loop is a tokio task; each pass blocks (store, netlink, bpf, worker
-//! starts and stops) and runs on a blocking thread.
+//! Each pass blocks (store, netlink, bpf, worker starts and stops), so the
+//! loop runs on a thread of its own that sleeps between passes: one wakeup a
+//! pass, where a runtime timer that hands each pass to the blocking pool
+//! wakes several threads. The tokio task only waits for that thread.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
@@ -117,22 +120,44 @@ fn check_worker_slot(wi: &mut WorkerInfo, kind: &'static str, index: i64, now: &
 }
 
 impl ProcessManager {
-    /// Go `monitorLoop` (a tokio task): a pass every 2 s until shutdown.
+    /// Go `monitorLoop` (a tokio task): a pass every 2 s until shutdown,
+    /// on the "veer-monitor" thread; the task ends with the thread. The
+    /// thread enters the runtime, as the blocking pool's threads do.
     pub async fn monitor_loop(self: Arc<Self>) {
-        let _done = CloseOnDrop(&self.monitor_done);
-        let _watch = CloseWatchOnDrop(&self);
-        let period = MONITOR_INTERVAL.to_std();
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = self.shutdown.wait() => return,
-                _ = ticker.tick() => {}
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let runtime = tokio::runtime::Handle::current();
+        let pm = self.clone();
+        let spawned = std::thread::Builder::new().name("veer-monitor".into()).spawn(move || {
+            let _runtime = runtime.enter();
+            pm.run_monitor();
+            drop(done_tx);
+        });
+        match spawned {
+            Ok(_) => {
+                let _ = done_rx.await;
             }
-            let pm = self.clone();
-            match tokio::task::spawn_blocking(move || pm.monitor_pass()).await {
-                Ok(true) => {}
-                Ok(false) | Err(_) => return,
+            Err(err) => {
+                log::printf!("monitor: no thread of its own ({err}); running on the blocking pool");
+                let _ = tokio::task::spawn_blocking(move || self.run_monitor()).await;
+            }
+        }
+    }
+
+    /// The monitor's loop: a pass a period after the previous one started,
+    /// or right away after one that took longer (the ticker's Delay
+    /// behaviour). Blocks until shutdown.
+    fn run_monitor(self: &Arc<Self>) {
+        let _done = CloseOnDrop(&self.monitor_done);
+        let _watch = CloseWatchOnDrop(self);
+        let period = MONITOR_INTERVAL.to_std();
+        let mut next = Instant::now() + period;
+        loop {
+            if self.shutdown.wait_blocking_timeout(next.saturating_duration_since(Instant::now())) {
+                return;
+            }
+            next = Instant::now() + period;
+            if !self.monitor_pass() {
+                return;
             }
         }
     }

@@ -931,7 +931,7 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
 
 | Mechanism | Value | Source |
 | --- | --- | --- |
-| Monitor tick | 2 s | `procmgr.go:5057` |
+| Monitor tick | 2 s (Rust: on its own `veer-monitor` thread, not a runtime timer plus a blocking task) | `procmgr.go:5057` |
 | Kernel maintenance | 10 s, env `VEER_KERNEL_MAINTENANCE_INTERVAL_MS` (legacy `FORWARD_...`) | `procmgr.go:85,110-111,224-233` |
 | Stats refresh | 5 s (demand window 15 s) | `procmgr.go:81-82` |
 | Attachment check / heal backoff | 15 s / 30 s | `procmgr.go:88-89` |
