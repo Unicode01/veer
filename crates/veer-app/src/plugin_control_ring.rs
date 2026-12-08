@@ -73,7 +73,7 @@ pub struct PluginRingSubscriptionRuntime {
     capacity: usize,
     queue: Mutex<VecDeque<PluginRingBatch>>,
     cond: Condvar,
-    stop: Latch,
+    stop: Arc<Latch>,
     reader_done: Latch,
     delivery_done: Latch,
     stopped: AtomicBool,
@@ -102,7 +102,7 @@ impl PluginRingSubscriptionRuntime {
             capacity,
             queue: Mutex::new(VecDeque::new()),
             cond: Condvar::new(),
-            stop: Latch::new(),
+            stop: Arc::new(Latch::new()),
             reader_done: Latch::new(),
             delivery_done: Latch::new(),
             stopped: AtomicBool::new(false),
@@ -517,12 +517,19 @@ fn wait_plugin_ring_readers(subscriptions: &[Arc<PluginRingSubscriptionRuntime>]
     }
 }
 
-/// Go `runPluginRingReader`: polls the ring and queues each non-empty
-/// read as a batch; read errors back off 100 ms doubling to 5 s.
+/// Go `runPluginRingReader`: reads the ring and queues each non-empty
+/// read as a batch; read errors back off 100 ms doubling to 5 s. A read
+/// waits until records come or the subscription stops: an idle ring
+/// costs no wakeups.
 pub fn run_plugin_ring_reader(rt: Weak<PluginControlManager>, controller: Arc<dyn PluginEBPFRingReadController>, sub: Arc<PluginRingSubscriptionRuntime>) {
     let mut retry = PLUGIN_RING_READ_RETRY_MIN;
     while !sub.is_stopped() {
-        let request = PluginEBPFRingReadRequest { max_records: sub.spec.max_records, max_bytes: sub.spec.max_bytes, timeout_ms: sub.spec.poll_timeout_ms };
+        let request = PluginEBPFRingReadRequest {
+            max_records: sub.spec.max_records,
+            max_bytes: sub.spec.max_bytes,
+            timeout_ms: sub.spec.poll_timeout_ms,
+            wake: Some(sub.stop.clone()),
+        };
         let result = controller.read_plugin_ring_buffer(&sub.plugin_id, &sub.spec.object, &sub.spec.map, &request);
         if sub.is_stopped() {
             break;

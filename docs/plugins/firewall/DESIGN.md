@@ -449,7 +449,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 | `set_flush` | `{set}`：删掉集合的全部运行时元素 |
 | `set_list` | `{set, cursor, limit}`：分页列出元素、来源（static / api / policy）和剩余秒数 |
 
-fail2ban 之类的工具可以直接调这些动作（HTTP `POST /api/plugins/firewall/actions/set_add`）。策略写入的元素（`add_to_set`）不记 KV，冷重启后清空。过期元素数据面查到时忽略，控制面每 60 秒删一次（还没删的过期元素，策略再次写入时直接覆盖；reconcile 不会把待触发的清理往后推）。
+fail2ban 之类的工具可以直接调这些动作（HTTP `POST /api/plugins/firewall/actions/set_add`）。策略写入的元素（`add_to_set`）不记 KV，冷重启后清空。过期元素数据面查到时忽略，控制面在下一个元素到期时删除：清理扫描时记下最早的到期时间，并按启用的 `add_to_set` 策略中最短的超时估计策略新写入元素的到期，两次清理至少间隔 60 秒，最长 24 小时；没有会过期的元素（只有永久元素、超时为 0 的策略）时不设定时器（1.2.1 起，之前固定每 60 秒扫描一次）。还没删的过期元素，策略再次写入时直接覆盖；reconcile 和 `set_add` 只会把待触发的清理提前，不会往后推。
 
 ### 11.2 连接跟踪
 

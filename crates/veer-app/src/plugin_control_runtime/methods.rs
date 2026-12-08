@@ -1015,6 +1015,7 @@ impl PluginControlHost {
             max_records: options.max_records,
             max_bytes: options.max_bytes,
             timeout_ms: (timeout.as_millis() as i64).max(1),
+            wake: None,
         };
         let result = match controller.read_plugin_ring_buffer(self.plugin().id(), &object_id, &map_name, &request) {
             Ok(result) => result,

@@ -10,10 +10,10 @@
 //! exit and repairs what differs. An exit that is still negotiating its TUN
 //! offloads is checked again every PENDING_RETRY_MS, a failed repair with
 //! backoff from RETRY_MIN_MS to RETRY_MAX_MS, and REPAIR_TIMER checks
-//! everything every SAFETY_REPAIR_MS in case an event was lost. The TC map
-//! entries have no event: MAP_TIMER reads them every MAP_CHECK_MS and puts
-//! back what the last check or install wrote (two map reads per exit, no
-//! link or record reads).
+//! everything every SAFETY_REPAIR_MS in case an event was lost. Each of
+//! these checks also reads the TC map entries and puts back what differs.
+//! The entries are lost only with the adapter object, which a reconcile
+//! follows, or by hand; nothing polls them.
 
 #![recursion_limit = "256"]
 
@@ -38,13 +38,11 @@ const MAP: &str = "tunnel_links";
 const REPAIR_TIMER: &str = "tunnel_repair";
 const EVENT_TIMER: &str = "tunnel_event";
 const RETRY_TIMER: &str = "tunnel_retry";
-const MAP_TIMER: &str = "tunnel_maps";
 const HOOK_IN: &str = "tunnel-links";
 const HOOK_DIRECT_OUT: &str = "tunnel-direct-out";
 const SAFETY_REPAIR_MS: u64 = 300000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 const PENDING_RETRY_MS: u64 = 1000;
-const MAP_CHECK_MS: u64 = 5000;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60000;
 const KFUNCS_FEATURE: &str = "dataplane.kfuncs.handoff.v1";
@@ -56,27 +54,17 @@ pub fn fail(code: &str, message: &str) -> Error {
     Error::msg(format!("[{code}] {message}"))
 }
 
-/// The adapter entries last written for an exit and the ifindexes they
-/// belong to.
-struct Expected {
-    tunnel: Value,
-    pipeline: Value,
-    entries: Vec<Value>,
-}
-
 pub struct VpnCore {
     /// Host capabilities, learned on the first message.
     features: Option<(bool, bool)>,
     changing: bool,
-    /// Per exit key; dropped whenever the entries are withdrawn on purpose.
-    expected_maps: BTreeMap<String, Expected>,
     /// Retry delay per exit key whose last repair failed.
     retry_delays: BTreeMap<String, u64>,
 }
 
 impl Plugin for VpnCore {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(VpnCore { features: None, changing: false, expected_maps: BTreeMap::new(), retry_delays: BTreeMap::new() })
+        Ok(VpnCore { features: None, changing: false, retry_delays: BTreeMap::new() })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
@@ -781,11 +769,8 @@ impl<'a> Ctx<'a> {
     }
 
     fn on_timer(&mut self, name: &str) -> Result<()> {
-        if name == "vpn_health" {
+        if name == health::HEALTH_TIMER || name == health::HEALTH_DONE_TIMER {
             return self.health_tick();
-        }
-        if name == MAP_TIMER {
-            return self.check_maps();
         }
         // Stop timers this version no longer arms, such as wg_repair from 0.9.0.
         if name != REPAIR_TIMER && name != EVENT_TIMER && name != RETRY_TIMER {
@@ -826,7 +811,6 @@ impl<'a> Ctx<'a> {
             })();
             if let Err(err) = outcome {
                 failed.push(key.clone());
-                self.st.expected_maps.remove(&key);
                 if let Err(cleanup) = self.clear_maps(&lease) {
                     self.host.error(&format!("Tunnel map cleanup failed: {cleanup}"));
                 }
@@ -844,38 +828,6 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         self.host.timer_set_timeout(EVENT_TIMER, EVENT_REPAIR_DELAY_MS, &json!({}))
-    }
-
-    /// Puts back an exit's adapter entries when they differ from what was
-    /// last written, as long as its lease still holds the same tunnel and
-    /// boundary.
-    fn check_maps(&mut self) -> Result<()> {
-        let keys: Vec<String> = self.st.expected_maps.keys().cloned().collect();
-        for key in keys {
-            let want = &self.st.expected_maps[&key];
-            // Hash-map reads may throw for absent keys.
-            let intact = want.entries.iter().all(|entry| {
-                self.host.call("ebpf.mapGet", json!([OBJECT, MAP, entry["key"]])).map(|value| eq(&value, &entry["value"])).unwrap_or(false)
-            });
-            if intact {
-                continue;
-            }
-            let lease = self.host.kv_get(&format!("lease_{key}"))?.and_then(|record| record.get("data").cloned()).unwrap_or(Value::Null);
-            let want = &self.st.expected_maps[&key];
-            if !truthy(&lease)
-                || !flag(&lease, "active")
-                || flag(&lease, "pending")
-                || !eq(g(&lease, "tunnel_ifindex"), &want.tunnel)
-                || !eq(g(&lease, "pipeline_ifindex"), &want.pipeline)
-            {
-                self.st.expected_maps.remove(&key);
-                continue;
-            }
-            if let Err(err) = self.host.call("ebpf.mapTransaction", json!([{"operations": want.entries}])) {
-                self.host.error(&format!("Tunnel map repair failed: {err}"));
-            }
-        }
-        Ok(())
     }
 
     /// An exit still negotiating its TUN offloads is checked again soon; a
@@ -904,10 +856,9 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER] {
             self.host.timer_clear(name)?;
         }
-        self.st.expected_maps.clear();
         let mut failures = Vec::new();
         // Chained exits first, so no core keeps dialing through a removed front.
         let leases = self.all_leases()?;
@@ -925,17 +876,15 @@ impl<'a> Ctx<'a> {
     fn arm_repair(&mut self) -> Result<()> {
         self.health_arm()?;
         let leases = self.all_leases()?;
-        self.st.expected_maps.retain(|k, _| leases.get(k).map(|lease| flag(lease, "active")).unwrap_or(false));
         if leases.values().any(|lease| flag(lease, "active")) {
             self.host.timer_set_interval(REPAIR_TIMER, SAFETY_REPAIR_MS, &json!({}))?;
-            self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
             // Whatever was just applied gets one check soon: a TUN that is
             // still negotiating or an apply that failed is then retried from there.
             if leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending")) {
                 self.host.timer_set_timeout(RETRY_TIMER, PENDING_RETRY_MS, &json!({}))?;
             }
         } else {
-            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER] {
+            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER] {
                 self.host.timer_clear(name)?;
             }
         }
@@ -1437,9 +1386,6 @@ impl<'a> Ctx<'a> {
     }
 
     fn clear_maps(&mut self, lease: &Value) -> Result<()> {
-        if truthy(lease) && truthy(g(g(lease, "plan"), "key")) {
-            self.st.expected_maps.remove(text(g(lease, "plan"), "key"));
-        }
         for field in ["tunnel_ifindex", "pipeline_ifindex"] {
             let index = js::number(g(lease, field));
             if !(index.is_finite() && index != 0.0) {
@@ -1465,13 +1411,6 @@ impl<'a> Ctx<'a> {
                 "value": format!("{}{}{}{}{}", u32hex(if boundary.direct { 3 } else { 2 }), u32hex(peer_index), mac_hex(g(&boundary.peer, "address"))?,
                     mac_hex(g(&boundary.local, "address"))?, u32hex(mtu))}),
         ];
-        // Every caller writes these or checks them against the map.
-        if truthy(g(p, "key")) {
-            self.st.expected_maps.insert(
-                text(p, "key").to_string(),
-                Expected { tunnel: tunnel["ifindex"].clone(), pipeline: boundary.peer["ifindex"].clone(), entries: entries.clone() },
-            );
-        }
         Ok(entries)
     }
 
@@ -1817,9 +1756,6 @@ impl<'a> Ctx<'a> {
     }
 
     fn suspend_tun(&mut self, p: &Value, lease: &Value) -> Result<()> {
-        if truthy(g(p, "key")) {
-            self.st.expected_maps.remove(text(p, "key"));
-        }
         self.clear_maps(lease)?;
         // Keep the selected WAN boundary, but withdraw availability. Never
         // fall back to the host's direct default route when a core is absent

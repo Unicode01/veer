@@ -5,8 +5,6 @@
 //! without it unless `VEER_REQUIRE_NATIVE_PLUGINS=1`. They run one at a
 //! time (the stable run and the claim deadline are process-wide).
 
-use std::sync::atomic::AtomicBool;
-
 use super::*;
 use crate::db::test_support::TempDir;
 
@@ -202,11 +200,8 @@ fn idempotence_stop_and_owner_shutdown() {
         return;
     }
     let registry = PluginProcessRegistry::empty(None);
-    let stop = Arc::new(AtomicBool::new(false));
-    let owner_stop: OwnerStop = {
-        let stop = stop.clone();
-        Some(Arc::new(move || stop.load(Ordering::SeqCst)))
-    };
+    let stop = Arc::new(Latch::default());
+    let owner_stop: OwnerStop = Some(stop.clone());
     let req = managed_test_request("sleep");
     let a = registry.start("one", "v1", req.clone(), owner_stop.clone()).unwrap();
     let b = registry.start("one", "v1", req.clone(), owner_stop.clone()).unwrap();
@@ -214,7 +209,7 @@ fn idempotence_stop_and_owner_shutdown() {
     let mut changed = req.clone();
     changed.stdin = "changed".into();
     assert!(registry.start("one", "v1", changed, owner_stop.clone()).is_err(), "changed process replaced silently");
-    stop.store(true, Ordering::SeqCst);
+    stop.set();
     let process = registry.get("one", "core").unwrap();
     wait_done(&process);
     assert_eq!(process.snapshot().state, "stopped");

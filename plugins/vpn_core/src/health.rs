@@ -1,13 +1,33 @@
 //! VPN path probes, health-check.js. Network I/O runs only on the dispatched
 //! health worker's own instance. Probe results never repair, restart,
 //! withdraw or republish a WAN, and contain no core configuration.
+//!
+//! Nothing here polls. HEALTH_TIMER is a one-shot armed for the earliest
+//! moment something is due: an automatic probe's interval, or the deadline
+//! of a running probe. A probe that finishes wakes HEALTH_DONE_TIMER from
+//! the worker, so its result is collected at once; the deadline only covers
+//! a worker that never answers. An exit whose path is not ready has nothing
+//! due: the repair that readies it arms the timer again.
 
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, json, Result, Value};
 
 use crate::Ctx;
 
-const HEALTH_TIMER: &str = "vpn_health";
+pub(crate) const HEALTH_TIMER: &str = "vpn_health";
+/// Set by the health worker when its probe is done; only the worker sets it,
+/// so the main instance re-arming HEALTH_TIMER cannot postpone it.
+pub(crate) const HEALTH_DONE_TIMER: &str = "vpn_health_done";
+/// The wait before a probe that could not be queued is tried again.
+const HEALTH_RETRY_MS: f64 = 5000.0;
+/// The wait before a probe that became due (automatic probes turned on, an
+/// exit's path changed) starts, so a burst of changes queues one probe.
+const HEALTH_SOON_MS: f64 = 250.0;
+/// A running probe's result is given up on this long after its timeout.
+const HEALTH_GRACE_MS: f64 = 3000.0;
+/// The host's timer delay bounds.
+const TIMER_MIN_MS: f64 = 10.0;
+const TIMER_MAX_MS: f64 = 86_400_000.0;
 
 fn integer(value: &Value, min: f64, max: f64, fallback: f64) -> Result<f64> {
     let n = if value.is_null() { fallback } else { js::number(value) };
@@ -192,7 +212,7 @@ impl<'a> Ctx<'a> {
         if truthy(&p) && truthy(&op) && truthy(input) && !js::strict_eq(g(g(input, "path"), "fingerprint"), g(&p, "fingerprint")) {
             state = "stale".to_string();
         }
-        if truthy(&p) && active(&op) && now() - js::number(g(input, "started_at")) >= js::number(g(g(input, "config"), "timeout_ms")) + 3000.0 {
+        if truthy(&p) && active(&op) && now() - js::number(g(input, "started_at")) >= js::number(g(g(input, "config"), "timeout_ms")) + HEALTH_GRACE_MS {
             state = "stale".to_string();
         }
         if truthy(&p) && state != "checking" && truthy(&result) && now() - js::number(g(&result, "checked_at")) > (120000f64).max(js::number(&c["interval_seconds"]) * 2000.0) {
@@ -209,7 +229,7 @@ impl<'a> Ctx<'a> {
         }
         let old = self.health_operation(key);
         let started = now();
-        if active(&old) && started - js::number(&old["input"]["started_at"]) < js::number(&old["input"]["config"]["timeout_ms"]) + 3000.0 {
+        if active(&old) && started - js::number(&old["input"]["started_at"]) < js::number(&old["input"]["config"]["timeout_ms"]) + HEALTH_GRACE_MS {
             return self.health_status(key);
         }
         self.health_cancel(&old)?;
@@ -274,6 +294,9 @@ impl<'a> Ctx<'a> {
         result["last_success_at"] = if js::string(&result["state"]) == "healthy" { js::num(checked) } else { g(input, "last_success_at").clone() };
         if self.host.resources_get("profiles", &key)?.is_some() {
             self.host.kv_set(&format!("health_result_{key}"), &json!({"id": payload["id"], "revision": payload["revision"], "result": result}))?;
+            // Timers belong to the plugin, so this wakes the main instance,
+            // which collects the result now instead of polling for it.
+            self.host.timer_set_timeout(HEALTH_DONE_TIMER, TIMER_MIN_MS as u64, &json!({}))?;
         }
         Ok(())
     }
@@ -292,7 +315,7 @@ impl<'a> Ctx<'a> {
             }
             self.host.call("operations.complete", json!([op["id"], op["revision"], result]))?;
             self.host.kv_delete(&format!("health_result_{key}"))?;
-        } else if now() - js::number(&op["input"]["started_at"]) >= js::number(&op["input"]["config"]["timeout_ms"]) + 3000.0 {
+        } else if now() - js::number(&op["input"]["started_at"]) >= js::number(&op["input"]["config"]["timeout_ms"]) + HEALTH_GRACE_MS {
             let input = &op["input"];
             let result = json!({"state": "unhealthy", "reason": "timeout", "message": "检测任务超时", "checked_at": js::num(now()),
                 "latency_ms": js::num(now() - js::number(&input["started_at"])), "consecutive_failures": js::num(js::number(&input["failures"]) + 1.0),
@@ -302,21 +325,57 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// When the exit next needs the health timer: a running probe's
+    /// deadline, or when its automatic probe is due (0 when it is due now).
+    /// None when nothing is due: automatic probes are off, or the exit's path
+    /// is not ready and the repair that readies it arms the timer again.
+    fn health_due(&mut self, key: &str, lease: &Value, op: &Value) -> Result<Option<f64>> {
+        if active(op) {
+            return Ok(Some(js::number(&op["input"]["started_at"]) + js::number(&op["input"]["config"]["timeout_ms"]) + HEALTH_GRACE_MS));
+        }
+        if !js::is_true(g(lease, "active")) {
+            return Ok(None);
+        }
+        let c = self.health_config(key)?;
+        if !js::is_true(&c["enabled"]) {
+            return Ok(None);
+        }
+        let p = self.probe_path(key, false);
+        if !truthy(&p) {
+            return Ok(None);
+        }
+        let same_path = truthy(op) && js::strict_eq(&op["input"]["path"]["fingerprint"], g(&p, "fingerprint"));
+        Ok(Some(if same_path { js::number(&op["input"]["started_at"]) + js::number(&c["interval_seconds"]) * 1000.0 } else { 0.0 }))
+    }
+
+    /// Arms HEALTH_TIMER once, for the earliest due moment of any exit.
     pub fn health_arm(&mut self) -> Result<()> {
+        self.health_arm_after(false)
+    }
+
+    /// `failed`: a probe that was due could not be queued; what is still due
+    /// then waits HEALTH_RETRY_MS, so a failure cannot spin.
+    fn health_arm_after(&mut self, failed: bool) -> Result<()> {
         let leases = self.all_leases()?;
-        let running = leases.keys().any(|key| active(&self.health_operation(key)));
-        let mut enabled = false;
+        let mut next: Option<f64> = None;
         for (key, lease) in &leases {
-            if js::is_true(g(lease, "active")) && js::is_true(&self.health_config(key)?["enabled"]) {
-                enabled = true;
-                break;
+            let op = self.health_operation(key);
+            if let Some(due) = self.health_due(key, lease, &op)? {
+                next = Some(next.map_or(due, |next| next.min(due)));
             }
         }
-        if running || enabled {
-            self.host.timer_set_interval(HEALTH_TIMER, if running { 1000 } else { 5000 }, &json!({}))
+        let Some(due) = next else {
+            return self.host.timer_clear(HEALTH_TIMER);
+        };
+        let wait = due - now();
+        let delay = if wait > 0.0 {
+            wait.ceil().clamp(TIMER_MIN_MS, TIMER_MAX_MS)
+        } else if failed {
+            HEALTH_RETRY_MS
         } else {
-            self.host.timer_clear(HEALTH_TIMER)
-        }
+            HEALTH_SOON_MS
+        };
+        self.host.timer_set_timeout(HEALTH_TIMER, delay as u64, &json!({}))
     }
 
     pub fn health_remove(&mut self, key: &str) -> Result<()> {
@@ -339,31 +398,32 @@ impl<'a> Ctx<'a> {
         self.health_status(key)
     }
 
+    /// HEALTH_TIMER or HEALTH_DONE_TIMER: collects finished probes, starts
+    /// the automatic probes that are due and arms the next wakeup.
     pub fn health_tick(&mut self) -> Result<()> {
         let leases = self.all_leases()?;
+        let mut failed = false;
         for (key, lease) in &leases {
             let outcome = (|| -> Result<()> {
                 self.health_collect(key)?;
-                let c = self.health_config(key)?;
                 let op = self.health_operation(key);
-                if !js::is_true(g(lease, "active")) || !js::is_true(&c["enabled"]) {
+                if active(&op) {
                     return Ok(());
                 }
-                let p = self.probe_path(key, false);
-                let recent = truthy(&op)
-                    && js::strict_eq(&op["input"]["path"]["fingerprint"], g(&p, "fingerprint"))
-                    && now() - js::number(&op["input"]["started_at"]) < js::number(&c["interval_seconds"]) * 1000.0;
-                if !truthy(&p) || recent {
-                    return Ok(());
+                match self.health_due(key, lease, &op)? {
+                    Some(due) if due <= now() => {
+                        self.health_start(key)?;
+                    }
+                    _ => {}
                 }
-                self.health_start(key)?;
                 Ok(())
             })();
             if outcome.is_err() {
+                failed = true;
                 self.host.warn(&format!("VPN health probe could not be queued: {key}"));
             }
         }
-        self.health_arm()
+        self.health_arm_after(failed)
     }
 
     pub fn health_all(&mut self) -> Result<Value> {
@@ -377,6 +437,7 @@ impl<'a> Ctx<'a> {
 
     pub fn health_stop(&mut self) -> Result<()> {
         self.host.timer_clear(HEALTH_TIMER)?;
+        self.host.timer_clear(HEALTH_DONE_TIMER)?;
         for key in self.all_leases()?.keys() {
             self.health_cancel(&self.health_operation(key))?;
         }

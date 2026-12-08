@@ -609,7 +609,8 @@ test_forged_padt_is_ignored() {
 	ac_mac=$(ip netns exec "$server_ns" cat "/sys/class/net/$wan_peer/address")
 	send_forged_padt 02:00:00:00:66:66 "$session_id"
 	send_forged_padt "$ac_mac" "$((session_id + 1))"
-	# Longer than the 2 s tick that picks up the tunnel's session events.
+	# A counted PADT wakes the plugin through the session_end ring at once;
+	# give a wrongly counted one time to act.
 	sleep 5
 	api_get_resource sessions last >"$work_dir/session-after-forged-padt.json"
 	if [ "$(session_generation "$work_dir/session-after-forged-padt.json")" != "$previous_generation" ] ||
@@ -1022,7 +1023,7 @@ EOF
 )
 	elif [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ]; then
 		# Silence is found in about 10 s; the AC's PADT or Terminate-Request
-		# within the 2 s tunnel tick, so the trigger tells the two apart.
+		# at once through the session_end ring, so the trigger tells the two apart.
 		keepalive_test_fields=$(cat <<'EOF'
   "keepalive_interval_ms": 3000,
   "keepalive_failure_threshold": 3,

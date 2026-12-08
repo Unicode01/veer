@@ -1014,7 +1014,7 @@ host.call("net.route.replace", json!([{
 }
 ```
 
-订阅要求同时声明 `ebpf.load`、`ebpf.map_read` 和 `worker`。宿主 reader 与 worker 队列解耦；慢 handler 不会阻塞 eBPF 数据面或 reader，但队列满、插件累计 pending payload 达到 16 MiB 时会丢弃新批次。`ebpf.ringStats()` 返回读取、投递、丢弃、handler 错误和 pending byte 统计。一个 object/map 只能有一个 push 消费者，启用订阅后不能再对同一 map 调用 `ringRead`。dataplane 重算会先停止旧 reader，object 挂载完成后再订阅当前 map FD。该能力对应 `ebpf.ring_push.v1`。
+订阅要求同时声明 `ebpf.load`、`ebpf.map_read` 和 `worker`（原生插件不需要 `worker`，批次投递到插件实例本身）。宿主 reader 阻塞等待记录到来或订阅停止，ring 空闲时不唤醒；`poll_timeout_ms` 只在宿主无法这样等待时作为轮询间隔。reader 与 worker 队列解耦；慢 handler 不会阻塞 eBPF 数据面或 reader，但队列满、插件累计 pending payload 达到 16 MiB 时会丢弃新批次。`ebpf.ringStats()` 返回读取、投递、丢弃、handler 错误和 pending byte 统计。一个 object/map 只能有一个 push 消费者，启用订阅后不能再对同一 map 调用 `ringRead`。dataplane 重算会先停止旧 reader，object 挂载完成后再订阅当前 map FD。该能力对应 `ebpf.ring_push.v1`。
 
 按需诊断仍可使用 pull-based `ebpf.ringRead(object, map, options)`。单次最多读取 256 条、1 MiB，等待最长 15 秒；无数据时返回 `timed_out=true`，达到记录或字节边界时返回 `limit_reached=true`。读取应通过 `worker.dispatch` 放到插件的另一个实例中，每次处理有限批次后返回，再通过 timer 或下一次 dispatch 继续，避免阻塞主实例：
 
@@ -1136,6 +1136,8 @@ VPN 的“拆除”保留配置，“删除”清理自有出口、配置和未�
 WAN 自愈仍会检查实际接口、地址、路由、策略规则、邻居和 offload 状态；状态一致时跳过重复写入及不变的恢复租约更新，发现漂移时再补回。已有的匹配策略规则不会先删除再添加。WAN Core 1.7.0 起不再定时巡检，而是按事件修复：宿主投递 `veer*` 接口的链路、地址、路由、邻居、策略规则和 offload 事件，以及本插件记录的变化。除动态邻居的状态变化外，任何网络事件（含 `resync`）约 250 ms 后都完整应用全部会话：接口被停用再启用时内核会清掉其 IPv4 路由而不发路由事件，所以链路事件也要重放路由。profile 变化只做轻检查，读取各会话的边界接口，核对存在与身份、MTU、启用与 ARP 状态、GSO 上限、地址和记录版本，不一致的会话完整应用。修复定时器只在第一个事件时设定，后续事件不会把它往后推。未达到目标状态的会话按各自的退避（2 秒到 60 秒）重试，另有每 5 分钟一次的完整核对兜底。拆除未完成时，status 仍记录驱动身份，驱动可以直接重试拆除。自身写入引起的事件最多再触发一次不写任何东西的核对。在 8 个外部 TUN 出口、无流量的测试中，1.6.3 把 veer 空闲 CPU 从单核的约 6.0% 降到约 2.0%（含当时读取 offload 的 ethtool 子进程）；宿主随后改用 ioctl 读写 offload，1.7.0 空闲时不再有巡检开销。
 
 PPPoE 的 TC Hook 都设置了 `binding_required`：拨号成功后插件写入 `hook_bindings`（物理口和本地边界），记录出现之前 Hook 不挂载，不会以全局 Hook 跑在每个接口上（那会关掉所有接口的连接缓存，并让核心固定走 TC）。关闭 `sync_hook_bindings` 的 profile 需要自行维护这些记录。
+
+PPPoE Client 1.11.0 起会话期间不再轮询：AC 发来 PADT 或 LCP Terminate-Request 时，隧道除了计数还写入 `pppoe_session_end` ring，插件经 ring 订阅立即收到并重拨；物理口和本地边界的链路事件（含 `resync`）约 250 ms 后触发隧道自愈；另有每 5 分钟一次的核对兜底丢失的事件，自愈失败时从 2 秒起加倍重试到 5 分钟。为此新增 `event` 权限（升级需重新批准），内核要求 5.10 以上（ring buffer）。旧版每 2 秒的巡检和 profile 里未公开的 `tunnel_repair_interval_ms` 不再使用。
 
 PPPoE tunnel 自愈按接口名重新解析 ifindex，并核对 veth 配对、接口启用状态和已保存的 WAN MAC。同名 handoff 接口重建可更新 map，同时保留当前 PPP 会话的 MAC 身份和接口准备参数；接口缺失或身份不匹配时停用 map、记录 `last_repair_error`，保留配置以便重试。WAN MAC 变化需要重新拨号；旧 tunnel 记录若没有接口名，或接口变化但缺少恢复参数，也需要重新拨号。IPv4/IPv6 MSS clamp 都对双向 SYN/SYN-ACK 生效；IPv6 支持至多 6 层 Hop-by-Hop、Routing、Destination Options 扩展头，不改写分片、AH 或 ESP 报文。
 

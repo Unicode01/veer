@@ -2,6 +2,12 @@
 //! router advertisements and DHCPv6 address/prefix delegation over raw L2,
 //! a bidirectional TC tunnel between the physical interface and one local
 //! Linux L3 boundary, LCP keepalive with redial, and the WAN Core handoff.
+//!
+//! Between sessions nothing polls. The tunnel wakes the plugin through the
+//! pppoe_session_end ring when the AC sends a PADT or a Terminate-Request,
+//! and link events of the tunnel's interfaces trigger its repair; a check
+//! every 5 minutes covers anything an event missed, and a failed repair
+//! retries with backoff until it works.
 
 #![recursion_limit = "256"]
 
@@ -11,6 +17,7 @@ mod session;
 
 use codec::*;
 use veer_plugin::js::{self, get as g, truthy};
+use veer_plugin::netconf::events;
 use veer_plugin::{bail, export_plugin, json, Error, Host, Message, Outcome, Plugin, Result, Value};
 
 pub(crate) const ETH_P_PPP_DISC: &str = "0x8863";
@@ -18,6 +25,17 @@ pub(crate) const ETH_P_PPP_SESS: &str = "0x8864";
 pub(crate) const TUNNEL_CONFIG_RESOURCE: &str = "tunnel_configs";
 pub(crate) const TUNNEL_CONFIG_KEY: &str = "active";
 pub(crate) const TUNNEL_REPAIR_TIMER: &str = "tunnel_repair";
+/// The repair a link event of a tunnel interface asks for, debounced: a
+/// flap comes as several events.
+pub(crate) const TUNNEL_EVENT_TIMER: &str = "tunnel_event";
+/// A failed repair, again: 2 s doubling up to the fallback interval.
+pub(crate) const TUNNEL_RETRY_TIMER: &str = "tunnel_retry";
+const TUNNEL_EVENT_DELAY_MS: f64 = 250.0;
+const TUNNEL_RETRY_MIN_MS: f64 = 2000.0;
+/// The repair check without an event, for anything events missed.
+const TUNNEL_REPAIR_FALLBACK_MS: f64 = 300000.0;
+/// Every timer of the tunnel's repair.
+const TUNNEL_TIMERS: [&str; 3] = [TUNNEL_REPAIR_TIMER, TUNNEL_EVENT_TIMER, TUNNEL_RETRY_TIMER];
 pub(crate) const REDIAL_RETRY_TIMER: &str = "redial_retry";
 pub(crate) const DHCPV6_LEASE_TIMER: &str = "dhcpv6_lease";
 const LEGACY_TUNNEL_CONFIG_HEX_BYTES: usize = 48;
@@ -117,6 +135,14 @@ impl Plugin for PppoeClient {
             }
             "onTimer" => {
                 ctx.on_timer(c)?;
+                Ok(Outcome::Done)
+            }
+            "onSessionEnd" => {
+                ctx.on_session_end();
+                Ok(Outcome::Done)
+            }
+            "onNetEvent" => {
+                ctx.on_net_event(c)?;
                 Ok(Outcome::Done)
             }
             "onAction" => match ctx.on_action(c)? {
@@ -245,7 +271,7 @@ impl<'a> Ctx<'a> {
     // -------------------------------------------------------- handlers
 
     fn on_reconcile(&self) -> Result<()> {
-        if let Err(err) = self.apply_stored_tunnel_config(false) {
+        if let Err(err) = self.repair_tunnel(0.0) {
             self.info(&format!("pppoe tunnel config replay deferred: {}", error_message(&err)));
         }
         self.arm_tunnel_repair()?;
@@ -253,7 +279,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn on_deactivate(&self) -> Result<()> {
-        for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER, TUNNEL_REPAIR_TIMER] {
+        for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER].into_iter().chain(TUNNEL_TIMERS) {
             self.timer_clear(name)?;
         }
         let mut failures = Vec::new();
@@ -327,20 +353,55 @@ impl<'a> Ctx<'a> {
         let payload = js::or(g(timer, "payload"), &json!({})).clone();
         match s(timer, "name").as_str() {
             TUNNEL_REPAIR_TIMER => {
-                self.apply_stored_tunnel_config(false)?;
-                // The tunnel counts the AC's PADT and Terminate-Request;
-                // this 2 s timer is where the control plane sees them.
+                self.repair_tunnel(0.0)?;
+                // The pppoe_session_end ring reports the AC's PADT and
+                // Terminate-Request at once; this catches a lost wake.
                 if let Err(err) = self.check_peer_termination() {
                     self.info(&format!("pppoe peer termination check deferred: {}", error_message(&err)));
                 }
                 self.arm_tunnel_repair()
             }
+            TUNNEL_EVENT_TIMER => self.repair_tunnel(0.0),
+            TUNNEL_RETRY_TIMER => self.repair_tunnel(num(&payload, "attempt")),
             "session_control" => self.service_session_control_timer(&payload),
             REDIAL_RETRY_TIMER => self.service_redial_retry_timer(&payload),
             DHCPV6_LEASE_TIMER => self.service_dhcpv6_lease_timer(&payload),
             "lcp_echo" => self.service_lcp_echo_timer(&payload),
             _ => Ok(()),
         }
+    }
+
+    /// The tunnel saw the AC end the session: the counts it keeps tell how,
+    /// as on the fallback check.
+    fn on_session_end(&self) {
+        if let Err(err) = self.check_peer_termination() {
+            self.info(&format!("pppoe peer termination check deferred: {}", error_message(&err)));
+        }
+    }
+
+    /// A link event of a tunnel interface, or a resync, schedules a repair.
+    fn on_net_event(&self, c: &Value) -> Result<()> {
+        let events = events(c);
+        let resync = events.iter().any(|event| s(g(event, "payload"), "operation") == "resync");
+        if !resync {
+            let Some(record) = self.res_get(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY)?.filter(|r| !js::is_false(g(r, "enabled"))) else {
+                return Ok(());
+            };
+            let data = g(&record, "data");
+            let names: Vec<String> = ["wan_interface", "local_interface", "pipeline_interface"].iter().map(|key| s(data, key)).filter(|name| !name.is_empty()).collect();
+            let indexes: Vec<f64> = ["wan_ifindex", "local_ifindex", "pipeline_ifindex"].iter().map(|key| num(data, key)).filter(|index| *index > 0.0).collect();
+            let ours = events.iter().any(|event| {
+                let payload = g(event, "payload");
+                names.contains(&s(payload, "name")) || indexes.contains(&num(payload, "ifindex"))
+            });
+            if !ours {
+                return Ok(());
+            }
+        }
+        if self.host.timer_pending(TUNNEL_EVENT_TIMER).unwrap_or(false) {
+            return Ok(());
+        }
+        self.timer_timeout(TUNNEL_EVENT_TIMER, TUNNEL_EVENT_DELAY_MS, &json!({}))
     }
 
     fn on_action(&self, c: &Value) -> Result<Option<Value>> {
@@ -353,7 +414,7 @@ impl<'a> Ctx<'a> {
                 self.res_delete("sessions", record)?;
             }
             self.res_delete("wan_links", &key)?;
-            for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER, TUNNEL_REPAIR_TIMER] {
+            for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER].into_iter().chain(TUNNEL_TIMERS) {
                 self.timer_clear(name)?;
             }
             self.clear_tunnel_config()?;
@@ -917,7 +978,7 @@ impl<'a> Ctx<'a> {
             "local_ifindex": js::num(local_ifindex), "pipeline_ifindex": js::num(pipeline_ifindex), "wan_ifindex": js::num(wan_ifindex),
             "local_src_mac": local_src_mac, "local_dst_mac": local_dst_mac, "wan_src_mac": wan_src_mac, "wan_dst_mac": wan_dst_mac,
             "lcp_magic": lcp_magic, "session_id": session_id, "flags": flags, "mss_clamp_v4": profile["mss_clamp_v4"], "mss_clamp_v6": profile["mss_clamp_v6"],
-            "decap_mode": profile["decap_mode"], "tunnel_repair_interval_ms": js::num(clamp_int(g(profile, "tunnel_repair_interval_ms"), 500.0, 86400000.0, 2000.0)),
+            "decap_mode": profile["decap_mode"],
             "updated_at": iso_now(),
         });
         if let Err(err) = self.res_set_apply(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY, &record, true, true) {
@@ -1143,9 +1204,22 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    fn apply_stored_tunnel_config(&self, report_errors: bool) -> Result<()> {
+    /// Whether the stored tunnel config is in place now.
+    fn apply_stored_tunnel_config(&self, report_errors: bool) -> Result<bool> {
         let records = self.res_list(TUNNEL_CONFIG_RESOURCE)?;
         self.apply_tunnel_config_records(&records, report_errors)
+    }
+
+    /// Puts the stored tunnel config in place; when that fails, tries again
+    /// after 2 s doubling up to the fallback interval (`attempt` counts the
+    /// failures so far), until it works.
+    fn repair_tunnel(&self, attempt: f64) -> Result<()> {
+        if self.apply_stored_tunnel_config(false)? {
+            return self.timer_clear(TUNNEL_RETRY_TIMER);
+        }
+        let attempt = attempt.clamp(0.0, 16.0);
+        let delay = (TUNNEL_RETRY_MIN_MS * 2f64.powf(attempt)).min(TUNNEL_REPAIR_FALLBACK_MS);
+        self.timer_timeout(TUNNEL_RETRY_TIMER, delay, &json!({"attempt": attempt + 1.0}))
     }
 
     /// The host reads ctx.records before the event waits for this plugin's
@@ -1159,9 +1233,12 @@ impl<'a> Ctx<'a> {
         self.res_list(TUNNEL_CONFIG_RESOURCE)
     }
 
-    fn apply_tunnel_config_records(&self, records: &[Value], report_errors: bool) -> Result<()> {
+    /// Whether the tunnel config is in place now; errors are returned only
+    /// with `report_errors`, else kept in the record's last_repair_error.
+    fn apply_tunnel_config_records(&self, records: &[Value], report_errors: bool) -> Result<bool> {
         let Some(selected) = select_tunnel_config_record(records) else {
-            return self.clear_tunnel_map(report_errors);
+            self.clear_tunnel_map(report_errors)?;
+            return Ok(true);
         };
         let mut failures = Vec::new();
         if let Err(err) = self.apply_tunnel_config_record(&selected) {
@@ -1184,7 +1261,7 @@ impl<'a> Ctx<'a> {
         if report_errors && !failures.is_empty() {
             bail!("failed to apply PPPoE tunnel config: {}", failures.join("; "));
         }
-        Ok(())
+        Ok(failures.is_empty())
     }
 
     fn apply_tunnel_config_record(&self, record: &Value) -> Result<()> {
@@ -1239,14 +1316,17 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// The fallback check while a tunnel config is active. (Records of 1.10
+    /// and older carry tunnel_repair_interval_ms, a poll events replaced.)
     fn arm_tunnel_repair(&self) -> Result<()> {
         let record = self.res_get(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY)?;
-        let Some(record) = record.filter(|r| !js::is_false(g(r, "enabled"))) else {
-            return self.timer_clear(TUNNEL_REPAIR_TIMER);
-        };
-        let data = js::or(g(&record, "data"), &json!({})).clone();
-        let interval = clamp_int(g(&data, "tunnel_repair_interval_ms"), 500.0, 86400000.0, 2000.0);
-        self.timer_interval(TUNNEL_REPAIR_TIMER, interval, &json!({}))
+        if record.filter(|r| !js::is_false(g(r, "enabled"))).is_none() {
+            for name in TUNNEL_TIMERS {
+                self.timer_clear(name)?;
+            }
+            return Ok(());
+        }
+        self.timer_interval(TUNNEL_REPAIR_TIMER, TUNNEL_REPAIR_FALLBACK_MS, &json!({}))
     }
 
     fn clear_tunnel_stats(&self) {

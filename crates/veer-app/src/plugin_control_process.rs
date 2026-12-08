@@ -42,9 +42,6 @@ pub const PLUGIN_PROCESS_CONFIG_LIMIT: usize = 1 << 20;
 /// crash streak; tests shorten it.
 pub static PLUGIN_PROCESS_STABLE_RUN_MS: AtomicU64 = AtomicU64::new(10 * 60 * 1000);
 
-/// How often a waiting supervisor looks at its owner's stop (Go's channel).
-const PLUGIN_PROCESS_OWNER_POLL: Duration = Duration::from_millis(250);
-
 fn plugin_process_stable_run() -> Duration {
     Duration::from_millis(PLUGIN_PROCESS_STABLE_RUN_MS.load(Ordering::Relaxed))
 }
@@ -55,11 +52,45 @@ pub fn plugin_process_id_matches(id: &str) -> bool {
     !bytes.is_empty() && bytes.len() <= 32 && bytes[0].is_ascii_lowercase() && bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-/// Go's owner stop channel (`<-chan struct{}`): whether the owner stopped.
-pub type OwnerStop = Option<Arc<dyn Fn() -> bool + Send + Sync>>;
+/// Go's owner stop channel (`<-chan struct{}`).
+pub trait ProcessOwnerStop: Send + Sync {
+    /// Whether the owner stopped.
+    fn stopped(&self) -> bool;
+    /// Calls `wake` when the owner stops, for as long as the caller keeps
+    /// `wake`; at once when it already has.
+    fn on_stop(&self, wake: &Arc<dyn Fn() + Send + Sync>);
+}
+
+impl ProcessOwnerStop for Latch {
+    fn stopped(&self) -> bool {
+        self.is_set()
+    }
+
+    fn on_stop(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        self.on_set(wake);
+    }
+}
+
+/// A plugin VM as an owner: stopped once it stops or goes away.
+struct VmOwnerStop(Weak<crate::plugin_control_runtime::PluginControlVM>);
+
+impl ProcessOwnerStop for VmOwnerStop {
+    fn stopped(&self) -> bool {
+        self.0.upgrade().is_none_or(|vm| vm.stopped())
+    }
+
+    fn on_stop(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        match self.0.upgrade() {
+            Some(vm) => vm.on_stop(wake),
+            None => wake(),
+        }
+    }
+}
+
+pub type OwnerStop = Option<Arc<dyn ProcessOwnerStop>>;
 
 fn owner_stopped(stop: &OwnerStop) -> bool {
-    stop.as_ref().is_some_and(|stopped| stopped())
+    stop.as_ref().is_some_and(|owner| owner.stopped())
 }
 
 /// The cleanup of one run (Go `cleanup func()`): kills what is left and
@@ -403,7 +434,9 @@ impl PluginManagedProcess {
             if run.has_exited() {
                 return (false, false);
             }
-            st = self.cond.wait_timeout(st, PLUGIN_PROCESS_OWNER_POLL).0;
+            // Stop, restart, the run's exit and the owner's stop all
+            // notify: nothing to poll.
+            st = self.cond.wait(st);
         }
     }
 
@@ -420,7 +453,7 @@ impl PluginManagedProcess {
             if now >= deadline {
                 return true;
             }
-            st = self.cond.wait_timeout(st, (deadline - now).min(PLUGIN_PROCESS_OWNER_POLL)).0;
+            st = self.cond.wait_timeout(st, deadline - now).0;
         }
     }
 
@@ -431,6 +464,17 @@ impl PluginManagedProcess {
         let mut cleanup = Some(cleanup);
         let mut handed_off = false;
         run.watch(self);
+        // Kept for the whole supervision: the owner's stop wakes the waits.
+        let _owner_wake = owner_stop.as_ref().map(|owner| {
+            let process = Arc::downgrade(self);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(process) = process.upgrade() {
+                    process.wake();
+                }
+            });
+            owner.on_stop(&wake);
+            wake
+        });
         loop {
             let (stopping, mut requested) = self.wait_supervise_event(&run, &owner_stop);
             if stopping && self.is_handed_off() {
@@ -710,7 +754,8 @@ impl PluginProcessRegistry {
                     st = process.st.lock();
                     break;
                 }
-                st = process.cond.wait_timeout(st, (until - now).min(PLUGIN_PROCESS_OWNER_POLL)).0;
+                // A claim, the run's exit and a stop all notify.
+                st = process.cond.wait_timeout(st, until - now).0;
             }
             drop(st);
         }
@@ -819,8 +864,7 @@ impl PluginControlHost {
 
     /// Go's `executionStop` as an owner stop.
     pub fn process_owner_stop(&self) -> OwnerStop {
-        let vm = self.execution_stop.clone()?;
-        Some(Arc::new(move || vm.upgrade().is_none_or(|vm| vm.stopped())))
+        Some(Arc::new(VmOwnerStop(self.execution_stop.clone()?)))
     }
 
     /// Go `processIDArg`.

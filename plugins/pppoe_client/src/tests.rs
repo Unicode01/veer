@@ -2194,6 +2194,61 @@ fn tunnel_repair_follows_the_current_interfaces() {
 }
 
 #[test]
+fn the_tunnel_wakes_the_plugin_when_the_ac_ends_the_session() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+    let repair = t.h.fake.timer("tunnel_repair").unwrap();
+    assert_eq!(repair["delay_ms"], 300000, "only the fallback check is armed: {repair}");
+    t.h.ring("session_end", &["0100000034120000".to_string()]).unwrap();
+    assert!(!t.has_timer("redial_retry"), "a wake without a count changes nothing");
+    t.set_session_events(1, 1, 0);
+    t.h.ring("session_end", &["0200000034120000".to_string()]).unwrap();
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "redial_wait", "{keepalive}");
+    assert_eq!(keepalive["redial_trigger"], "ac_terminate");
+    assert!(t.has_timer("redial_retry"));
+    assert_eq!(t.session_events(), (0, 0, 0), "an event is handled once");
+    assert!(!t.has_timer("tunnel_repair"), "the ended session's tunnel needs no checks");
+}
+
+#[test]
+fn link_events_of_the_tunnel_interfaces_repair_it() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+    let installed = t.last_put();
+    assert_ne!(installed, zero());
+    assert_eq!(t.h.emit("net.link", json!({"operation": "update", "name": "eth9", "ifindex": 99})).unwrap(), 1);
+    assert!(!t.has_timer("tunnel_event"), "another interface needs no repair");
+
+    t.w().link_mut("veerlocal0")["up"] = json!(false);
+    t.h.emit("net.link", json!({"operation": "update", "name": "veerlocal0", "admin_up": false})).unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_event").unwrap()["delay_ms"], 250);
+    t.h.fake.edit_timer("tunnel_event", |timer| timer["delay_ms"] = json!(1234));
+    t.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_event").unwrap()["delay_ms"], 1234, "a pending repair is not pushed back");
+    t.h.fire_timer("tunnel_event").unwrap();
+    assert_eq!(t.last_put(), zero(), "a down endpoint must deactivate the tunnel");
+    // A failed repair retries with backoff until it works.
+    assert_eq!(t.h.fake.timer("tunnel_retry").unwrap()["delay_ms"], 2000);
+    t.h.fire_timer("tunnel_retry").unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_retry").unwrap()["delay_ms"], 4000);
+    t.w().link_mut("veerlocal0")["up"] = json!(true);
+    t.h.fire_timer("tunnel_retry").unwrap();
+    assert_eq!(t.last_put(), installed, "the endpoint is back");
+    assert!(!t.has_timer("tunnel_retry"), "a working tunnel needs no retry");
+
+    // A resync stands for events that may be lost, of any interface.
+    t.h.emit("net.link", json!({"operation": "resync", "reason": "test"})).unwrap();
+    assert!(t.has_timer("tunnel_event"));
+    t.run("disconnect", json!({"interface": "eth0", "profile_key": "default"}));
+    for timer in ["tunnel_event", "tunnel_retry", "tunnel_repair"] {
+        assert!(!t.has_timer(timer), "disconnect clears {timer}");
+    }
+    t.h.emit("net.link", json!({"operation": "update", "name": "veerlocal0"})).unwrap();
+    assert!(!t.has_timer("tunnel_event"), "no tunnel, nothing to repair");
+}
+
+#[test]
 fn tunnel_dataplane_switch_preserves_the_session() {
     let mut t = T::new(auth("pap"));
     t.run("traffic_probe", json!({"interface": "eth0", "username": "user", "password": "pass", "auth": "pap", "timeout_ms": 50,

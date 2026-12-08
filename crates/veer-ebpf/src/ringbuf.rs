@@ -4,9 +4,10 @@
 //! The consumer page is mapped read-write and the producer page plus the
 //! data area twice over (so a record that wraps reads contiguously)
 //! read-only, as the kernel lays them out; an epoll on the map fd waits for
-//! data until the deadline.
+//! data until the deadline, or until a wake fd added with
+//! [`Reader::add_wake_fd`] turns readable.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -18,6 +19,8 @@ use crate::types::MapType;
 const BPF_RINGBUF_BUSY_BIT: u32 = 1 << 31;
 const BPF_RINGBUF_DISCARD_BIT: u32 = 1 << 30;
 const BPF_RINGBUF_HDR_SZ: usize = 8;
+/// The epoll token of a wake fd (the map is 0).
+const WAKE_TOKEN: u64 = 1;
 
 /// ringbuf.Record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +95,17 @@ impl Reader {
         Ok(Reader { epoll, consumer, consumer_len: page, producer, producer_len, mask: size as u64 - 1, deadline: None })
     }
 
+    /// Ends a wait in [`Reader::read`] once `fd` turns readable, as the
+    /// deadline does; `fd` must stay open while the reader waits.
+    pub fn add_wake_fd(&mut self, fd: BorrowedFd<'_>) -> Result<()> {
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: WAKE_TOKEN };
+        // SAFETY: registering an open fd with a valid event.
+        if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut event) } != 0 {
+            return Err(Error::last_os_error().context("can't add wake fd to epoll"));
+        }
+        Ok(())
+    }
+
     /// Reader.SetDeadline: Read gives up at `deadline` (None: wait forever).
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
@@ -143,11 +157,16 @@ impl Reader {
     }
 
     /// Reader.Read: the next record, waiting until the deadline; a passed
-    /// deadline is ErrDeadlineExceeded ("i/o timeout").
+    /// deadline, or a readable wake fd, is ErrDeadlineExceeded ("i/o
+    /// timeout").
     pub fn read(&mut self) -> Result<Record> {
+        let mut woken = false;
         loop {
             if let Some(record) = self.read_record() {
                 return Ok(record);
+            }
+            if woken {
+                return Err(Error::DeadlineExceeded);
             }
             let timeout = match self.deadline {
                 None => -1,
@@ -168,6 +187,11 @@ impl Reader {
                     continue;
                 }
                 return Err(Error::from(err).context("epoll wait"));
+            }
+            if n > 0 && events[0].u64 == WAKE_TOKEN {
+                // Records that came with the wake are still read first.
+                woken = true;
+                continue;
             }
             if n == 0 && self.read_record_peek_empty() {
                 if let Some(deadline) = self.deadline {

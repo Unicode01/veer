@@ -141,8 +141,33 @@ fn root_plugin_map_scan_paginates_kernel_map() {
 #[ignore = "needs root (creates kernel maps)"]
 fn root_plugin_ring_read_times_out_without_records() {
     let m = new_map("veer_plugin_ring_test", MapType::RING_BUF, 0, 0, 4096);
-    let result = read_plugin_ring_buffer(&m, "events", &PluginEBPFRingReadRequest { max_records: 4, max_bytes: 4096, timeout_ms: 10 }).unwrap();
+    let result = read_plugin_ring_buffer(&m, "events", &PluginEBPFRingReadRequest { max_records: 4, max_bytes: 4096, timeout_ms: 10, wake: None }).unwrap();
     assert!(result.timed_out && result.records.is_empty() && result.bytes == 0, "result = {result:?}");
+}
+
+// A subscription read waits for records or its stop latch, not the timeout.
+#[test]
+#[ignore = "needs root (creates kernel maps)"]
+fn root_plugin_ring_read_wakes_on_stop() {
+    let m = new_map("veer_plugin_ring_wake", MapType::RING_BUF, 0, 0, 4096);
+    let stop = Arc::new(crate::procmgr::Latch::new());
+    let request = PluginEBPFRingReadRequest { max_records: 4, max_bytes: 4096, timeout_ms: 15_000, wake: Some(stop.clone()) };
+    let closer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stop.close();
+        })
+    };
+    let started = std::time::Instant::now();
+    let result = read_plugin_ring_buffer(&m, "events", &request).unwrap();
+    closer.join().unwrap();
+    assert!(result.timed_out && result.records.is_empty(), "result = {result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "stop did not wake the read: {:?}", started.elapsed());
+    // A closed latch ends the next read at once.
+    let started = std::time::Instant::now();
+    let result = read_plugin_ring_buffer(&m, "events", &request).unwrap();
+    assert!(result.timed_out && started.elapsed() < std::time::Duration::from_secs(1), "closed latch read took {:?}", started.elapsed());
 }
 
 // TestPluginRingReadLinuxRejectsNonRingMap.
@@ -150,7 +175,7 @@ fn root_plugin_ring_read_times_out_without_records() {
 #[ignore = "needs root (creates kernel maps)"]
 fn root_plugin_ring_read_rejects_non_ring_map() {
     let m = new_map("veer_plugin_not_ring", MapType::HASH, 4, 8, 1);
-    assert!(read_plugin_ring_buffer(&m, "events", &PluginEBPFRingReadRequest { max_records: 1, max_bytes: 64, timeout_ms: 1 }).is_err());
+    assert!(read_plugin_ring_buffer(&m, "events", &PluginEBPFRingReadRequest { max_records: 1, max_bytes: 64, timeout_ms: 1, wake: None }).is_err());
 }
 
 // TestPluginMapTransactionLinuxRejectsLRUBeforeMutation.

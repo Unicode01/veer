@@ -1444,6 +1444,38 @@ fn health_automatic_probes_are_opt_in_and_respect_cadence() {
     assert_eq!(h.links(), 0);
 }
 
+#[test]
+fn health_wakes_only_when_a_probe_is_due_or_done() {
+    let mut h = fixture(profile(json!({})));
+    h.fake().adapter("net.http.request", |_| Ok(json!({"status_code": 204})));
+    h.apply();
+    assert!(!h.timers().contains_key("vpn_health"), "nothing is due without automatic probes");
+    // Turning probes on makes one due at once.
+    h.act("health_settings", json!({"settings": {"enabled": true, "interval_seconds": 60}}));
+    let timer = h.timers()["vpn_health"].clone();
+    assert_eq!(timer["kind"], "timeout", "{timer}");
+    assert!(js::number(&timer["delay_ms"]) <= 250.0, "{timer}");
+    // The probe runs on the worker, which wakes the main instance when it is done.
+    h.st().hold_dispatch = true;
+    health_tick(&mut h);
+    assert_eq!(health_state(&mut h)["state"], "checking");
+    let deadline = h.timers()["vpn_health"].clone();
+    assert_eq!(deadline["kind"], "timeout");
+    assert!(js::number(&deadline["delay_ms"]) > 5000.0, "a running probe waits for its deadline, not a poll: {deadline}");
+    h.fake().remove_timer("vpn_health_done");
+    h.st().hold_dispatch = false;
+    h.drain();
+    assert_eq!(h.timers()["vpn_health_done"]["kind"], "timeout");
+    h.timer("vpn_health_done");
+    assert_eq!(health_state(&mut h)["state"], "healthy");
+    // The next wakeup is the next automatic probe.
+    let next = h.timers()["vpn_health"].clone();
+    assert_eq!(next["kind"], "timeout");
+    let delay = js::number(&next["delay_ms"]);
+    assert!(delay > 55_000.0 && delay <= 60_000.0, "{next}");
+    assert!(h.timers().values().all(|t| t["kind"] != "interval" || t["name"] == "tunnel_repair"), "{:?}", h.timers());
+}
+
 // ------------------------------------------------------------ proxy cores
 
 #[test]
@@ -1830,9 +1862,10 @@ fn lost_or_corrupt_adapter_entries_are_repaired_without_touching_networking() {
         let links = h.st().links.clone();
         let procs = h.st().procs.clone();
         let (lease, specs) = (h.lease(), h.specs().len());
+        // The check every link or core event arms.
         let tick = |h: &mut Env| {
             for _ in 0..5 {
-                h.timer("tunnel_maps");
+                h.timer("tunnel_event");
             }
         };
         h.st().map_writes = 0;
@@ -2340,7 +2373,7 @@ fn exits_are_checked_after_events_not_polled() {
     for driver in ["wireguard", "mihomo"] {
         let mut h = any_fixture(driver, Opts::default());
         h.apply();
-        // The intervals left: the five-minute safety check and the five-second map check.
+        // The only interval left is the five-minute safety check.
         let mut intervals: Vec<(String, Value)> = h
             .timers()
             .values()
@@ -2348,7 +2381,7 @@ fn exits_are_checked_after_events_not_polled() {
             .map(|t| (js::string(&t["name"]), t["delay_ms"].clone()))
             .collect();
         intervals.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(intervals, vec![("tunnel_maps".to_string(), json!(5000)), ("tunnel_repair".to_string(), json!(300000))]);
+        assert_eq!(intervals, vec![("tunnel_repair".to_string(), json!(300000))]);
         let fire = |h: &mut Env, name: &str| {
             {
                 let mut st = h.st();
@@ -2374,13 +2407,11 @@ fn exits_are_checked_after_events_not_polled() {
         assert_eq!(maps, 2);
         assert_eq!(links, 3, "{driver}");
         assert!(!h.timers().contains_key("tunnel_retry"), "a healthy exit arms no retry");
-        // The map check reads the two adapter entries and nothing else, and puts back a lost one.
-        assert_eq!(fire(&mut h, "tunnel_maps"), (0, 0, 2));
+        // Nothing polls the adapter entries: the next check puts back a lost one.
         let (lost_key, lost_value) = h.st().map.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
         h.st().map.remove(&lost_key);
-        fire(&mut h, "tunnel_maps");
-        assert_eq!(h.st().map.get(&lost_key), Some(&lost_value), "the map check must restore a lost entry");
-        assert_eq!(fire(&mut h, "tunnel_maps"), (0, 0, 2));
+        fire(&mut h, "tunnel_repair");
+        assert_eq!(h.st().map.get(&lost_key), Some(&lost_value), "the safety check must restore a lost entry");
         // A managed core changing state arms the check; other processes do not.
         if driver == "mihomo" || h.timers().contains_key("tunnel_event") {
             h.fake().remove_timer("tunnel_event");

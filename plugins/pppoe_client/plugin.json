@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "pppoe_client",
   "name": "PPPoE Client",
-  "version": "1.10.2",
+  "version": "1.11.0",
   "kind": "pipeline",
   "stability": "stable",
   "description": "PPPoE WAN control and bidirectional TC pipeline integration.",
@@ -10,13 +10,17 @@
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
     "tc_pipeline_abi": 2,
+    "kernel": ">=5.10.0",
     "features": [
+      "control.events.v1",
       "control.native.v1",
+      "control.net_events.v1",
       "control.net_offloads.v1",
       "control.raw_l2",
       "control.typed_services.v1",
       "dataplane.hook_bindings.v1",
       "dataplane.tc_pipeline.v2",
+      "ebpf.ring_push.v1",
       "ui.capabilities.v1"
     ]
   },
@@ -47,6 +51,7 @@
       "ebpf.load",
       "ebpf.map_read",
       "ebpf.map_write",
+      "event",
       "hook.attach",
       "net.admin",
       "net.l2",
@@ -157,6 +162,18 @@
           "when": {
             "feature": "dataplane.kfuncs.handoff.v1"
           }
+        }
+      ],
+      "ring_subscriptions": [
+        {
+          "id": "session_end",
+          "object": "pppoe_tunnel",
+          "map": "pppoe_session_end",
+          "handler": "onSessionEnd",
+          "queue_size": 4,
+          "max_records": 16,
+          "max_bytes": 4096,
+          "poll_timeout_ms": 1000
         }
       ],
       "pipeline_attach": [
@@ -359,6 +376,14 @@
             "wan_links",
             "tunnel_configs"
           ]
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "tunnel_links",
+          "topic": "net.link",
+          "handler": "onNetEvent",
+          "queue_size": 16
         }
       ],
       "ui": {
