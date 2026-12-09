@@ -335,6 +335,48 @@ fn root_kernel_runtime_batch_map_counters_are_concurrent_safe() {
     assert_eq!(count_kernel_runtime_flow_entries_exact_v4(&xdp_flows_v4).unwrap(), ENTRIES as i64);
 }
 
+// The batch counters start small and grow; a bucket larger than the batch
+// (ENOSPC) grows it and resumes at that bucket. A first batch of one entry
+// meets such buckets all the time.
+#[test]
+#[ignore = "needs root"]
+fn root_batch_counts_grow_the_batch_and_resume_after_enospc() {
+    const ENTRIES: u32 = 5000;
+    let flows = hash::<TcFlowKeyV4, TcFlowValueV4>("count_grow_v4", 8192);
+    let keys: Vec<TcFlowKeyV4> = (1..=ENTRIES).map(|i| TcFlowKeyV4 { if_index: i, src_port: (i % 7) as u16, ..Default::default() }).collect();
+    let values: Vec<TcFlowValueV4> = (1..=ENTRIES).map(|i| TcFlowValueV4 { rule_id: i, ..Default::default() }).collect();
+    for (key, value) in keys.iter().zip(&values) {
+        flows.put(key, value).unwrap();
+    }
+    for first in [1, 3, KERNEL_RUNTIME_MAP_COUNT_FIRST_BATCH, KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE] {
+        let mut seen = BTreeSet::new();
+        let (count, supported, result) = visit_kernel_runtime_map_values_batch_from::<TcFlowKeyV4, TcFlowValueV4>(&flows, first, |value| {
+            assert!(seen.insert(value.rule_id), "rule {} visited twice", value.rule_id);
+        });
+        result.unwrap();
+        assert!(supported, "first batch {first}");
+        assert_eq!((count, seen.len()), (ENTRIES as i64, ENTRIES as usize), "first batch {first}");
+    }
+    assert_eq!(count_kernel_flow_map_entries(&flows).unwrap(), ENTRIES as i64);
+
+    // The rule maps count in batches too, past the largest batch.
+    let rules = hash::<TcRuleKeyV4, TcRuleValueV4>("count_rules_v4", 16384);
+    for i in 1..=ENTRIES {
+        rules.put(&TcRuleKeyV4 { if_index: i, ..Default::default() }, &TcRuleValueV4::default()).unwrap();
+    }
+    assert_eq!(count_tc_rule_map_entries(Some(&rules)).unwrap(), ENTRIES as i64);
+    assert_eq!(count_tc_rule_map_entries(None).unwrap(), 0);
+    let rules_v6 = hash::<TcRuleKeyV6, TcRuleValueV6>("count_rules_v6", 64);
+    rules_v6.put(&TcRuleKeyV6 { if_index: 1, ..Default::default() }, &TcRuleValueV6::default()).unwrap();
+    assert_eq!(count_tc_rule_map_entries_v6(Some(&rules_v6)).unwrap(), 1);
+    let xdp_rules = hash::<TcRuleKeyV4, XdpRuleValueV4>("count_xdp_rules", 64);
+    xdp_rules.put(&TcRuleKeyV4 { if_index: 1, ..Default::default() }, &XdpRuleValueV4::default()).unwrap();
+    xdp_rules.put(&TcRuleKeyV4 { if_index: 2, ..Default::default() }, &XdpRuleValueV4::default()).unwrap();
+    assert_eq!(count_xdp_rule_map_entries(Some(&xdp_rules)).unwrap(), 2);
+    // A map of another layout fails the count, as the walk did.
+    assert!(count_tc_rule_map_entries(Some(&xdp_rules)).is_err());
+}
+
 // TestSnapshotKernelRuntimeMapsClonesRefsAndAuxMaps.
 #[test]
 #[ignore = "needs root"]

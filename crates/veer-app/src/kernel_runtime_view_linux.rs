@@ -73,6 +73,14 @@ pub const KERNEL_RUNTIME_MAP_DETAIL_CACHE_TTL: GoDuration = GoDuration::from_sec
 pub const KERNEL_RUNTIME_INTERFACE_LABEL_CACHE_TTL: GoDuration = GoDuration::from_secs(30);
 pub const KERNEL_RUNTIME_INTERFACE_CACHE_PRUNE_EVERY: u64 = 64;
 pub const KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE: usize = 4096;
+/// The first batch of a batched walk; each batch that comes back full
+/// makes the next one four times larger, up to
+/// [`KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE`]. The maintenance pass counts a
+/// dozen maps every ten seconds and most of them are empty or small: at
+/// 4096 entries the key and value buffers were up to 700 KB each, which
+/// the allocator mapped, the vec filled and the pass unmapped again, 56
+/// times a pass.
+pub const KERNEL_RUNTIME_MAP_COUNT_FIRST_BATCH: usize = 64;
 
 /// Go `kernelRuntimeMapEngine`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -918,40 +926,61 @@ fn count_iterate<K: Pod, V: Pod>(m: Option<&Map>) -> Result<i64> {
     }
 }
 
+// The rule counters run on every pressure sample (each maintenance pass).
+// Go walked the rule maps one key at a time, two syscalls per rule; they
+// are hash maps, so a batch count reads them in one or a few calls and
+// walks only where the kernel has no batch lookup.
+
 /// Go `countTCRuleMapEntries`.
 pub fn count_tc_rule_map_entries(m: Option<&Map>) -> Result<i64> {
-    count_iterate::<TcRuleKeyV4, TcRuleValueV4>(m)
+    count_kernel_runtime_map_entries_exact::<TcRuleKeyV4, TcRuleValueV4>(m)
 }
 
 /// Go `countTCRuleMapEntriesV6`.
 pub fn count_tc_rule_map_entries_v6(m: Option<&Map>) -> Result<i64> {
-    count_iterate::<TcRuleKeyV6, TcRuleValueV6>(m)
+    count_kernel_runtime_map_entries_exact::<TcRuleKeyV6, TcRuleValueV6>(m)
 }
 
 /// Go `countXDPRuleMapEntries`.
 pub fn count_xdp_rule_map_entries(m: Option<&Map>) -> Result<i64> {
-    count_iterate::<TcRuleKeyV4, XdpRuleValueV4>(m)
+    count_kernel_runtime_map_entries_exact::<TcRuleKeyV4, XdpRuleValueV4>(m)
 }
 
 /// Go `countXDPRuleMapEntriesV6`.
 pub fn count_xdp_rule_map_entries_v6(m: Option<&Map>) -> Result<i64> {
-    count_iterate::<TcRuleKeyV6, XdpRuleValueV6>(m)
+    count_kernel_runtime_map_entries_exact::<TcRuleKeyV6, XdpRuleValueV6>(m)
 }
 
 /// Go `visitKernelRuntimeMapValuesBatch`: counts a map's entries in
 /// batches and passes each value to `visit`. Returns (count, supported,
 /// result); supported is false when the kernel has no batch lookup for the
 /// map.
-fn visit_kernel_runtime_map_values_batch<K: Pod, V: Pod>(m: &Map, mut visit: impl FnMut(&V)) -> (i64, bool, Result<()>) {
+fn visit_kernel_runtime_map_values_batch<K: Pod, V: Pod>(m: &Map, visit: impl FnMut(&V)) -> (i64, bool, Result<()>) {
+    visit_kernel_runtime_map_values_batch_from::<K, V>(m, KERNEL_RUNTIME_MAP_COUNT_FIRST_BATCH, visit)
+}
+
+/// [`visit_kernel_runtime_map_values_batch`] from a first batch of `first`
+/// entries.
+fn visit_kernel_runtime_map_values_batch_from<K: Pod, V: Pod>(m: &Map, first: usize, mut visit: impl FnMut(&V)) -> (i64, bool, Result<()>) {
     let mut cursor = MapBatchCursor::default();
-    let mut keys = vec![veer_ebpf::pod::zeroed::<K>(); KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE];
-    let mut values = vec![veer_ebpf::pod::zeroed::<V>(); KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE];
+    let mut size = first.clamp(1, KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE);
+    let mut keys = vec![veer_ebpf::pod::zeroed::<K>(); size];
+    let mut values = vec![veer_ebpf::pod::zeroed::<V>(); size];
     let mut count = 0;
     loop {
         let (n, result) = m.batch_lookup(&mut cursor, &mut keys, &mut values);
         let at_end = match result {
             Ok(()) => false,
             Err(err) if err.is_key_not_exist() => true,
+            // A hash bucket holds more entries than the batch: the kernel
+            // copied none and left the cursor on that bucket, so a larger
+            // batch takes it from there.
+            Err(err) if n == 0 && err.raw_os_error() == Some(veer_ebpf::error::libc_errno::ENOSPC) && size < KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE => {
+                size = (size * 4).min(KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE);
+                keys.resize(size, veer_ebpf::pod::zeroed::<K>());
+                values.resize(size, veer_ebpf::pod::zeroed::<V>());
+                continue;
+            }
             Err(err) => {
                 if count == 0 && err.is_not_supported() {
                     return (0, false, Ok(()));
@@ -963,6 +992,11 @@ fn visit_kernel_runtime_map_values_batch<K: Pod, V: Pod>(m: &Map, mut visit: imp
         values[..n].iter().for_each(&mut visit);
         if n == 0 || at_end {
             return (count, true, Ok(()));
+        }
+        if n == size && size < KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE {
+            size = (size * 4).min(KERNEL_RUNTIME_MAP_COUNT_BATCH_SIZE);
+            keys.resize(size, veer_ebpf::pod::zeroed::<K>());
+            values.resize(size, veer_ebpf::pod::zeroed::<V>());
         }
     }
 }

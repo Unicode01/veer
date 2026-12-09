@@ -4,6 +4,15 @@
 //! error or three unclean daemon starts roll it back to its previous
 //! history (or disable a first install). The ProcessManager checks the
 //! probations every five seconds and marks a clean shutdown.
+//!
+//! Not in Go: a check builds a package manager, which prepares a dozen
+//! state directories and runs the crash recoveries, about 55 file system
+//! calls. When a check finds no probation, the next ones are skipped until
+//! a package manager is built again (every change to the package state is
+//! made through one) or [`PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY`]
+//! passed. The recoveries a check would have run then wait for the next
+//! manager: they only find work after a crash, which the daemon's start
+//! recovers, or after an operation failed past its own rollback.
 
 use std::collections::BTreeSet;
 
@@ -19,8 +28,8 @@ use crate::plugin_control_runtime::PLUGIN_CONTROL_MAX_LOG_MESSAGE_BYTES;
 use crate::plugin_package_apply::valid_plugin_package_history_id;
 use crate::plugin_package_stage::validate_plugin_package_id;
 use crate::plugin_package_trust::{
-    audit_details, new_plugin_package_manager, pending::lock_plugin_package_operations, read_dir_sorted, read_plugin_package_json,
-    plugin_package_error_is_not_exist, write_plugin_package_json_atomic, PluginPackageManager,
+    audit_details, new_plugin_package_manager, pending::lock_plugin_package_operations, plugin_package_state_generation, read_dir_sorted,
+    read_plugin_package_json, plugin_package_error_is_not_exist, write_plugin_package_json_atomic, PluginPackageManager,
 };
 use crate::plugin_package_types::{
     PluginPackageApplyRequest, PluginPackageOperationResult, PluginPackageProbation, PluginPackageRollbackRequest, PLUGIN_PACKAGE_PROBATION_BOOTS,
@@ -30,6 +39,20 @@ use crate::plugin_runtime::{plugin_id_matches, reserved_builtin_plugin_id};
 use crate::procmgr::ProcessManager;
 
 pub const PLUGIN_PACKAGE_PROBATION_CHECK_EVERY: GoDuration = GoDuration::from_secs(5);
+/// After a check that found no probation, how long the checks may be
+/// skipped while no package manager is built.
+pub const PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY: GoDuration = GoDuration::from_secs(5 * 60);
+
+/// Whether a probation check may be skipped: the last check found no
+/// probation (`idle` holds the package state generation after it and its
+/// time), no package manager was built or dropped since, and the idle
+/// recheck is not due.
+pub fn plugin_package_probation_check_idle(idle: Option<&(u64, GoTime)>, generation: u64, now: &GoTime) -> bool {
+    match idle {
+        Some((at_generation, at)) => *at_generation == generation && now.sub(at) < PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY,
+        None => false,
+    }
+}
 
 impl PluginPackageManager<'_> {
     /// Go `startPluginPackageProbation`.
@@ -456,21 +479,39 @@ impl ProcessManager {
     /// monitor (every five seconds; a blocking call).
     pub fn check_plugin_package_probations(&self, now: &GoTime) {
         let Some(cfg) = self.cfg.clone() else { return };
+        if plugin_package_probation_check_idle(self.state.lock().plugin_reconcile.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now) {
+            return;
+        }
+        let before = plugin_package_state_generation();
+        let idle = self.check_plugin_package_probations_with(cfg, now);
+        // The check's own manager moved the generation twice; any other
+        // manager in the window may have written a probation the check
+        // did not see, so the next check runs.
+        let after = plugin_package_state_generation();
+        self.state.lock().plugin_reconcile.plugin_probation_idle = (idle && after == before + 2).then(|| (after, now.clone()));
+    }
+
+    /// The check itself; true when there was no probation (the manager is
+    /// dropped by then).
+    fn check_plugin_package_probations_with(&self, cfg: std::sync::Arc<crate::model::Config>, now: &GoTime) -> bool {
         let _unlock = lock_plugin_package_operations(Some(self));
         let manager = match new_plugin_package_manager(Some(cfg), self.db.clone(), Some(self)) {
             Ok(manager) => manager,
             Err(err) => {
                 log::printf!("plugin probation: initialize manager: {err:#}");
-                return;
+                return false;
             }
         };
         let records = match manager.list_probations() {
             Ok(records) => records,
             Err(err) => {
                 log::printf!("plugin probation: list: {err:#}");
-                return;
+                return false;
             }
         };
+        if records.is_empty() {
+            return true;
+        }
         let now = now.utc();
         let mut recovered_groups: BTreeSet<String> = BTreeSet::new();
         for mut record in records {
@@ -555,6 +596,7 @@ impl ProcessManager {
                 }
             }
         }
+        false
     }
 
     /// Go `pluginPackageProbationFailure`: why the plugin failed probation
@@ -602,3 +644,6 @@ impl ProcessManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

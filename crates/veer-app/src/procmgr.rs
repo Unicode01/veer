@@ -501,6 +501,10 @@ pub struct PluginCatalogState {
 #[derive(Default)]
 pub struct PluginReconcileState {
     pub plugin_probation_check_at: GoTime,
+    /// Not in Go: the package state generation and the time of the last
+    /// probation check that found no probation (see
+    /// `plugin_package_probation_check_idle`).
+    pub plugin_probation_idle: Option<(u64, GoTime)>,
     pub plugin_reconcile_last_error: String,
     pub plugin_reconcile_retry_count: i64,
     pub plugin_reconcile_next_retry_at: GoTime,

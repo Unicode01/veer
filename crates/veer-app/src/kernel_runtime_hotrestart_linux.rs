@@ -654,11 +654,17 @@ fn write_file(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Writes metadata like Go's `writeKernel*Metadata`: owner filled in,
-/// `json.Marshal`, no trailing newline.
+/// `json.Marshal`, no trailing newline. Not in Go: a file that already
+/// holds these bytes is left alone. The runtime metadata is written after
+/// every reconcile, so every rule change, and it rarely changes; the state
+/// directory is under the install directory, on disk.
 fn write_metadata(dir: &Path, path: &Path, meta: &KernelHotRestartMetadata, what: &str) -> Result<()> {
     mkdir_all(dir).map_err(|err| err.context(format!("create {what} metadata dir {}", veer_gocompat::fmt::quote(&dir.to_string_lossy()))))?;
     let meta = populate_kernel_metadata_owner(meta.clone());
     let data = json::marshal(&meta).map_err(|err| anyhow!("marshal {what} metadata: {err}"))?;
+    if std::fs::read(path).is_ok_and(|current| current == data) {
+        return Ok(());
+    }
     write_file(path, &data).map_err(|err| err.context(format!("write {what} metadata")))
 }
 

@@ -18,6 +18,18 @@ use crate::kernel_runtime_occupancy_linux::KernelOccupancyValueV4;
 use crate::kernel_runtime_xdp_linux::{new_xdp_kernel_rule_runtime, PreparedXDPKernelRule, XdpFlowValueV4};
 use crate::model::Rule;
 
+#[test]
+fn detail_counts_are_exact_only_at_their_own_sample() {
+    let now = GoTime::now();
+    let mut counts = KernelRuntimeMapCountSnapshot::default();
+    assert!(!detail_counts_exact_at(&counts, &now), "never sampled");
+    assert!(!detail_counts_exact_at(&counts, &GoTime::default()), "a zero time is no sample");
+    counts.detail_sampled_at = now.clone();
+    assert!(detail_counts_exact_at(&counts, &now));
+    let later = now.add(GoDuration::from_millis(1));
+    assert!(!detail_counts_exact_at(&counts, &later), "an earlier sample is a cached one");
+}
+
 // TestBuildKernelRuntimePressureStateLevels.
 #[test]
 fn build_kernel_runtime_pressure_state_levels() {

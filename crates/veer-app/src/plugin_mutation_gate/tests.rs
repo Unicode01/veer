@@ -125,6 +125,7 @@ exports.onReconcile = function () { var end = Date.now() + 500; while (Date.now(
             suppress_probation: Default::default(),
             probation_recovery: Default::default(),
             repository_http_client: None,
+            state_touch: Default::default(),
         };
         let begun = if kind == "package" {
             manager.begin_package_resource_migration(&PluginPackageTransaction { resource_migration_id: id.clone(), ..Default::default() })
