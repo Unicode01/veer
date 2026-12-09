@@ -986,6 +986,8 @@ host.call("net.route.replace", json!([{
 }]))?;
 ```
 
+route、rule、neigh 的 replace 在表项已经就位时什么都不写：槽位里只有这一条、内容与请求一致、租约不变，就不写 journal（每次写入都是带 fsync 的数据库提交）、不调用 netlink，也就不会产生插件自己会收到的网络事件。比较按内核实际保存的值：默认路由（`default`、`0.0.0.0/0`、`::/0`）与内核导出的零前缀目的地址相同；IPv6 路由 `metric` 为 0 时内核存为 1024，且 scope 一律为 universe（请求里的 `scope` 对 IPv6 不生效）。旧版对默认路由和 IPv6 路由永远判为不一致，每次修复都会重写一遍并触发下一次修复（WAN Core 的 PPPoE 默认路由在真实环境里因此持续写盘）。
+
 每条 route 支持 1 至 64 个下一跳，`weight` 范围是 1 至 256。`nexthops` 不能与顶层 `dev/gateway` 混用；MPLS、任意 encap/via 和原始 flags 不向插件开放。路由事务 journal 会保存并恢复原始 multipath 与内核 flags。需要该能力的插件应声明 `compatibility.features=["control.net_multipath.v1"]`。
 
 声明 `ebpf.map_read` 后，`ebpf.mapGet(object, map, keyHex)` 返回普通 map value 的十六进制字符串；`ebpf.mapGetPerCPU(object, map, keyHex)` 返回按 possible CPU 排列的十六进制 value 数组，已经去掉每 CPU 的 8 字节对齐 padding。`ebpf.mapScan(object, map, options)` 以最后一条 key 的十六进制值作为游标，单次最多读取 256 条、1 MiB；它是并发更新下的 best-effort 快照，per-CPU map 仍应按已知 key 使用 `mapGetPerCPU`。插件可按自己的 value ABI 聚合这些值，适合无原子竞争的包数和字节数统计。

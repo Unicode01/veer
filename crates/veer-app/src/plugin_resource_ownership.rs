@@ -629,8 +629,7 @@ pub fn plugin_control_route_request_matches_state(req: &PluginControlNetRouteReq
         || req.gateway != want.gateway
         || req.src != want.src
         || req.table != want.table
-        || req.metric != want.metric
-        || req.scope != want.scope
+        || plugin_control_route_kernel_metric_scope(&req) != plugin_control_route_kernel_metric_scope(&want)
         || req.nexthops.len() != want.nexthops.len()
     {
         return false;
@@ -638,6 +637,17 @@ pub fn plugin_control_route_request_matches_state(req: &PluginControlNetRouteReq
     req.nexthops.iter().zip(want.nexthops.iter()).all(|(left, right)| {
         left.gateway == right.gateway && left.dev == right.dev && left.weight == right.weight && left.onlink == right.onlink
     })
+}
+
+/// The metric and scope the kernel keeps for a route request: an IPv6 route
+/// asked for with metric 0 is kept at 1024, and every IPv6 route at universe
+/// scope. Go compared the requested values, so an IPv6 route installed with
+/// metric 0 or a link scope never matched its own state.
+pub fn plugin_control_route_kernel_metric_scope(req: &PluginControlNetRouteRequest) -> (i64, i64) {
+    if req.dst.contains(':') {
+        return (if req.metric == 0 { 1024 } else { req.metric }, 0);
+    }
+    (req.metric, req.scope)
 }
 
 /// Go `pluginControlNetRouteRequestForState`.

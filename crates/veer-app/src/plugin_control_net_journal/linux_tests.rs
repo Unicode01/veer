@@ -972,3 +972,79 @@ fn run_plugin_net_transaction_crash_recovery_helper() -> Result<Db> {
     std::fs::write(env("VEER_PLUGIN_NET_CRASH_READY"), "ready\n")?;
     Ok(db)
 }
+
+// ---- a WAN boundary in place writes nothing ----
+
+/// What WAN Core installs on a PPPoE boundary, against the kernel: default
+/// routes (IPv4 in main, IPv4 and IPv6 in a table, IPv6 with metric 0), an
+/// IPv6 route with a link scope, policy rules of both families and a
+/// permanent IPv6 neighbour. Once a pass installed them, a repair pass must
+/// find every slot in place and write nothing: no journal row (each is an
+/// fsynced SQLite write) and no kernel replace (its event starts the next
+/// repair). A default route or an IPv6 route never matched its kernel state,
+/// which turned every repair into a write that started the next one.
+#[test]
+#[ignore = "needs root: a network namespace of its own (in /run/netns)"]
+fn root_wan_boundary_in_place_writes_nothing() {
+    in_new_netns(wan_boundary_in_place_writes_nothing);
+}
+
+fn wan_boundary_in_place_writes_nothing() {
+    use crate::plugin_control_runtime::test_support::TempDir;
+    use crate::plugin_resource_ownership::test_support::{count_plugin_net_store_writes, write_network_lease_plugin, LeaseTestRuntime};
+    let base = new_plugin_control_net_admin();
+    let provider = base.network_provider().expect("the Linux admin is a provider");
+    let ns_name = integration_link_name("vwns");
+    let ns = provider.namespace_ensure(&PluginControlNetNamespaceRequest { name: ns_name.clone(), loopback_up: true }).unwrap();
+    let _delete_namespace = DeleteNamespace(base.clone(), ns_name.clone(), ns.info.identity.clone());
+    let admin = plugin_control_net_admin_in_namespace(base.clone(), &ns_name).unwrap();
+    admin.link_ensure_veth(&PluginControlNetVethRequest { host: "host0".into(), peer: "host0p".into(), up: true, ..Default::default() }).unwrap();
+    // WAN Core turns ARP off on the boundary it hands off through.
+    admin.link_set_arp("host0", false).unwrap();
+    admin.addr_replace(&PluginControlNetAddrRequest { interface: "host0".into(), cidr: "192.0.2.2/24".into(), ..Default::default() }).unwrap();
+
+    let dir = TempDir::new();
+    write_network_lease_plugin(
+        &dir.0,
+        "wan_boundary",
+        r#"
+exports.onAction = function () {
+  net.route.replace({dst:"0.0.0.0/0", dev:"host0", src:"192.0.2.2"});
+  net.route.replace({dst:"0.0.0.0/0", gateway:"192.0.2.1", dev:"host0", table:12000});
+  net.route.replace({dst:"192.0.2.1/32", dev:"host0", src:"192.0.2.2", table:12000, scope:253});
+  net.route.replace({dst:"::/0", gateway:"fe80::1", dev:"host0", table:12000});
+  net.route.replace({dst:"2001:db8:5::/64", dev:"host0", table:12000, scope:253});
+  net.rule.replace({family:"ipv4", priority:12000, table:12000, src:"192.0.2.2/32", dst:"192.0.2.1/32"});
+  net.rule.replace({family:"ipv6", priority:12000, table:254, dst:"2001:db8:1::/56"});
+  net.rule.replace({family:"ipv6", priority:12001, table:12000, src:"2001:db8:1::/56"});
+  net.neigh.replace({interface:"host0", ip:"fe80::1", mac:"02:00:00:00:00:02", state:"permanent"});
+  return {};
+};"#,
+    );
+    let run = LeaseTestRuntime::new(dir, admin.clone(), "wan_boundary");
+    let writes = count_plugin_net_store_writes(&run.db.db);
+    run.query("wan_boundary", "{}").unwrap();
+    let (journal, _) = writes();
+    assert!(journal > 0, "the first pass installed nothing through the journal");
+    let routes = [
+        PluginControlNetRouteRequest { dst: "0.0.0.0/0".into(), dev: "host0".into(), src: "192.0.2.2".into(), ..Default::default() },
+        PluginControlNetRouteRequest { dst: "0.0.0.0/0".into(), gateway: "192.0.2.1".into(), dev: "host0".into(), table: 12000, ..Default::default() },
+        PluginControlNetRouteRequest { dst: "::/0".into(), gateway: "fe80::1".into(), dev: "host0".into(), table: 12000, ..Default::default() },
+        PluginControlNetRouteRequest { dst: "2001:db8:5::/64".into(), dev: "host0".into(), table: 12000, scope: 253, ..Default::default() },
+    ];
+    for route in &routes {
+        let states = admin.route_snapshot(route).unwrap();
+        assert!(
+            states.len() == 1 && crate::plugin_resource_ownership::plugin_control_route_request_matches_state(route, &states[0]),
+            "the slot of {} in table {} does not hold the route the plugin installed: {states:?}",
+            route.dst,
+            route.table
+        );
+    }
+    for round in 0..3 {
+        run.query("wan_boundary", "{}").unwrap();
+        let (journal, leases) = writes();
+        assert!(journal == 0 && leases == 0, "repair pass {round} wrote journal={journal} leases={leases}; want nothing");
+    }
+    assert!(veer_store::get_plugin_net_transactions(&run.db.db).unwrap().is_empty(), "a transaction was left in the journal");
+}
