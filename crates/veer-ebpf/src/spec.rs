@@ -681,17 +681,18 @@ mod tests {
     fn tc_object_folds_and_switches_like_go() {
         let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
         let spec = CollectionSpec::from_bytes(&data).unwrap();
-        assert_eq!(counts(&spec), (34, 58));
+        assert_eq!(counts(&spec), (34, 60));
         let rodata = &spec.maps[".rodata"];
         assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
         for stats in [false, true] {
             let mut spec = spec.clone();
             // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
-            // 212 switched clock calls over the TC object.
+            // 212 switched clock calls over the TC object; the shared NAT
+            // reservations' retry memory (forward_common.h) added 8 calls.
             assert_eq!(spec.set_kernel_load_settings(stats).unwrap(), 356);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 212);
+            assert_eq!(spec.use_coarse_clock(), 220);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read is left.
             let variable = spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().clone();
             let map_ref = spec.map_placeholder(&variable.section_name).unwrap();
@@ -728,7 +729,7 @@ mod tests {
     fn xdp_and_dispatcher_objects() {
         if let Some(data) = object("internal/app/ebpf/forward-xdp-bpf.o") {
             let mut spec = CollectionSpec::from_bytes(&data).unwrap();
-            assert_eq!(counts(&spec), (8, 36));
+            assert_eq!(counts(&spec), (8, 38));
             assert_eq!(spec.set_kernel_load_settings(true).unwrap(), 24);
             // The XDP runtime never switches the clock (its object has 10
             // bpf_ktime_get_ns calls that stay).
