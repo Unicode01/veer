@@ -6,9 +6,9 @@
 //! instead of polling for drift. With no plugin subscribed a message is
 //! read and dropped.
 //!
-//! Each monitor runs on its own thread (Go: a goroutine); it polls its
-//! socket with a short timeout so that the stop latch ends it, where Go
-//! closed the file under a blocked read.
+//! Each monitor runs on its own thread (Go: a goroutine) and sleeps in
+//! poll(2) on its socket and the stop latch's eventfd, so it wakes only for
+//! a message or the stop, where Go closed the file under a blocked read.
 
 use std::collections::BTreeMap;
 use std::os::fd::AsFd;
@@ -52,7 +52,8 @@ const ETHTOOL_A_HEADER_DEV_NAME: u16 = 2;
 const SIZEOF_RTATTR: usize = 4;
 const RTA_ALIGNTO: usize = 4;
 
-/// How long a read waits before it looks at the stop latch again.
+/// How long a read waits before it looks at the stop latch again, when
+/// the latch has no eventfd to wait on.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 type OpenFn = fn() -> Result<(GroupSocket, u16)>;
@@ -160,17 +161,25 @@ fn read_plugin_net_events(
 ) -> Result<()> {
     let mut buf = vec![0u8; 64 << 10];
     let fd = socket.as_fd();
+    let stop_fd = stop.poll_fd();
     let timeout = Timespec { tv_sec: 0, tv_nsec: STOP_POLL_INTERVAL.as_nanos() as i64 };
     loop {
         if stop.is_closed() {
             return Ok(());
         }
         let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-        match poll(&mut fds, Some(&timeout)) {
+        let ready = match &stop_fd {
+            Some(stop_fd) => poll(&mut [PollFd::new(&fd, PollFlags::IN), PollFd::new(stop_fd, PollFlags::IN)], None),
+            None => poll(&mut fds, Some(&timeout)),
+        };
+        match ready {
             Ok(0) => continue,
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(err) => return Err(anyhow!("{err}")),
+        }
+        if stop.is_closed() {
+            return Ok(());
         }
         let n = match socket.recv(&mut buf) {
             Ok(n) => n,

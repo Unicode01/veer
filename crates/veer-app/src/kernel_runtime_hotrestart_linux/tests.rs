@@ -330,6 +330,18 @@ fn metadata_files_round_trip() {
 
     // The owner is alive: the orphan cleanup keeps the runtime metadata.
     write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
+    // The same metadata again leaves the file alone; other metadata
+    // replaces it.
+    let runtime_path = kernel_runtime_metadata_path(KERNEL_ENGINE_TC);
+    let planted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    std::fs::File::options().write(true).open(&runtime_path).unwrap().set_modified(planted).unwrap();
+    write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
+    assert_eq!(std::fs::metadata(&runtime_path).unwrap().modified().unwrap(), planted, "identical metadata was written again");
+    let changed = kernel_hot_restart_tc_metadata_for_hot_restart(&[], "other-hash", false);
+    write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &changed).unwrap();
+    assert_ne!(std::fs::metadata(&runtime_path).unwrap().modified().unwrap(), planted);
+    assert_eq!(read_kernel_runtime_metadata(KERNEL_ENGINE_TC).unwrap().object_hash, "other-hash");
+    write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
     cleanup_orphan_tc_kernel_runtime_state().unwrap();
     assert!(read_kernel_runtime_metadata(KERNEL_ENGINE_TC).is_ok());
     clear_kernel_runtime_metadata(KERNEL_ENGINE_TC);

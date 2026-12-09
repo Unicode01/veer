@@ -781,7 +781,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn on_timer(&mut self, name: &str) -> Result<()> {
-        if name == "vpn_health" {
+        if name == health::HEALTH_TIMER || name == health::HEALTH_DONE_TIMER {
             return self.health_tick();
         }
         if name == MAP_TIMER {

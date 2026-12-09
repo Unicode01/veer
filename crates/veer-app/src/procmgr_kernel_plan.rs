@@ -60,7 +60,8 @@ pub fn kernel_protocol_variants(protocol: &str) -> &'static [&'static str] {
 
 /// Go `allocateSyntheticKernelRuleID`: the next free uint32 rule id.
 pub fn allocate_synthetic_kernel_rule_id(next_id: &mut i64) -> Result<i64> {
-    let limit = u32::MAX as i64;
+    // The top of the range belongs to the egress targets.
+    let limit = crate::kernel_rule_id::KERNEL_EGRESS_TARGET_RULE_ID_BASE as i64 - 1;
     if *next_id <= 0 {
         *next_id = 1;
     }
@@ -394,6 +395,9 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
     configured_kernel_rules_map_limit: i64,
     initial_reserved_kernel_entries: i64,
 ) -> (Vec<KernelCandidateRule>, Plans, Plans) {
+    // One set of interface lookups for the whole pass, not one per rule.
+    #[cfg(target_os = "linux")]
+    let _support_scope = crate::kernel_runtime_linux::kernel_support_scope();
     let mut rule_plans = Plans::new();
     let mut range_plans = Plans::new();
     let mut family_fallback_cache = KernelRuleFamilyFallbackCache::default();

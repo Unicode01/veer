@@ -135,6 +135,17 @@ declare global {
       danger?: boolean;
     }): Promise<boolean>;
     requestResize(): void;
+    /**
+     * Open a host page (`core:<page>`) or a plugin page (`plugin:<id>`) listed
+     * in `ui.navigate` (ui.navigate.v1). Params (at most 16 string values) go
+     * to the target plugin page only. Rejects when the target is not allowed,
+     * unavailable or the page is hidden.
+     */
+    navigate(target: string, options?: { params?: Record<string, string> }): Promise<boolean>;
+    /** Called when another page navigates here with params. */
+    onNavigate(callback: (params: Record<string, string>) => void): () => void;
+    /** The params of the navigation that opened or last reached this page. */
+    readonly navigation: { readonly params: Readonly<Record<string, string>> };
     data: {
       list<T = unknown>(resource: string, options?: { limit?: number; offset?: number }): Promise<{ records: VeerPluginUIRecord<T>[]; runtime_status?: unknown }>;
       get<T = unknown>(resource: string, key: string): Promise<VeerPluginUIRecord<T>>;

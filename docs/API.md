@@ -345,6 +345,14 @@ failregex = auth: (?:login failed|bearer token rejected) client=<HOST>\b
 - `GET /api/kernel/runtime`
 - `POST /api/kernel/runtime/dismiss-note`
 
+### 数据面策略
+
+- `GET /api/egress-targets`：插件声明的出口目标（`egress_target_plans`）及其状态（`running`、`down`、`pending`）、出口、SNAT 地址和流量统计。
+- `GET /api/dataplane/accounting?groups=1,2`：策略记账分组的 forward/reply 包数和字节数；省略 `groups` 返回所有非零分组。
+- `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex` 驱逐活跃 flow，返回 `{"flows": n}`。
+
+详见 `docs/PLUGIN.md` 的“策略记录 ABI v1”和“活跃 flow 驱逐”。
+
 ### 统计
 
 - `GET /api/rules/stats`

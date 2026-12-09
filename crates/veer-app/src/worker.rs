@@ -455,8 +455,9 @@ static NEXT_NAT_ENTRY: AtomicU64 = AtomicU64::new(1);
 
 /// Go `serveUDP`: one connected backend socket per client endpoint (the
 /// source address, the local address it reached and the interface), NAT
-/// budget per process, sessions idle after 120 s (scan every 30 s; the
-/// reply reader also ends a session after 120 s without a backend packet).
+/// budget per process, sessions idle after 120 s (scan every 30 s while the
+/// table has sessions, Go scanned always; the reply reader also ends a
+/// session after 120 s without a backend packet).
 pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>, stats: Option<Arc<RuleStats>>) -> Result<(), String> {
     let target = resolve_udp_target(&rule)?;
     let network = udp_listen_network_for_ip(&rule.in_ip);
@@ -467,15 +468,20 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
     let mut readers = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; UDP_PACKET_BUFFER_SIZE];
     let mut oob = vec![0u8; udp_reply_packet_info_buffer_size()];
-    let mut next_cleanup = tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL;
+    // No scan is due while the table is empty: an idle listener sleeps on
+    // its socket alone.
+    let mut next_cleanup: Option<tokio::time::Instant> = None;
+    let cleanup = |table: &NatTable, now: Instant| {
+        table.cleanup(now);
+        (!table.entries.lock().is_empty()).then(|| tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL)
+    };
     let result = loop {
         let read = tokio::select! {
             biased;
             _ = ctx.done() => break Ok(()),
             _ = closer.done() => break Err(format!("read {network} {local}: use of closed network connection")),
-            _ = tokio::time::sleep_until(next_cleanup) => {
-                table.cleanup(Instant::now());
-                next_cleanup = tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL;
+            _ = async move { match next_cleanup { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                next_cleanup = cleanup(&table, Instant::now());
                 continue;
             }
             read = pc.async_io(Interest::READABLE, || read_udp_with_reply_info(&*pc, &info, &mut buf, &mut oob)) => read,
@@ -486,9 +492,8 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
             Err(_) if ctx.is_done() => break Ok(()),
             Err(err) => break Err(format!("read {network} {local}: {}", veer_gocompat::os::io_text(&err))),
         };
-        if tokio::time::Instant::now() >= next_cleanup {
-            table.cleanup(now);
-            next_cleanup = tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL;
+        if next_cleanup.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            next_cleanup = cleanup(&table, now);
         }
         if n > 0 {
             inc(&stats, |s| &s.bytes_in, n as i64);
@@ -533,6 +538,7 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
                 let id = NEXT_NAT_ENTRY.fetch_add(1, Ordering::Relaxed);
                 let closed = Ctx::background();
                 table.entries.lock().insert(key.clone(), NatEntry { id, conn: out.clone(), last_active: now, closed: closed.clone() });
+                next_cleanup.get_or_insert_with(|| tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL);
                 inc(&stats, |s| &s.total_conns, 1);
                 inc(&stats, |s| &s.nat_table_size, 1);
                 let (table, pc, reader_out, key, stats) = (table.clone(), pc.clone(), out.clone(), key.clone(), stats.clone());

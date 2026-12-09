@@ -449,6 +449,75 @@ section h2 {
     letter-spacing: 0;
 }
 
+.overview-plugin-widgets {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+}
+
+.overview-plugin-widget {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+}
+
+.overview-plugin-widget:hover,
+.overview-plugin-widget:focus-visible {
+    border-color: var(--text-muted);
+}
+
+.overview-plugin-widget-items {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.overview-plugin-widget-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+    font-size: var(--fs-sm);
+}
+
+.overview-plugin-widget-item > span:first-child {
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.overview-plugin-widget-item > span:last-child {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.overview-plugin-widget-item.tone-ok > span:last-child { color: var(--success-text); }
+.overview-plugin-widget-item.tone-warn > span:last-child { color: var(--warning-text); }
+.overview-plugin-widget-item.tone-error > span:last-child { color: var(--danger-text); }
+.overview-plugin-widget-item.tone-off > span:last-child { color: var(--neutral-text); }
+
+.overview-plugin-widget-note,
+.overview-plugin-widget-status {
+    color: var(--text-muted);
+    font-size: var(--fs-sm);
+    overflow-wrap: anywhere;
+}
+
+.overview-plugin-widget-status.is-error {
+    color: var(--warning-text);
+}
+
 .confirm-dialog {
     width: min(100%, 420px);
     text-align: left;

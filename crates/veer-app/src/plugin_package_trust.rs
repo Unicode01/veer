@@ -21,7 +21,7 @@
 //! is that test.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
@@ -53,6 +53,43 @@ pub type PluginPackageRuntimeApplyBatchHook = Box<dyn Fn(&[String]) -> Result<bo
 /// Go `pluginPackageManager.batchFault`: the batch fault injection hook.
 pub type PluginPackageBatchFaultHook = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
+/// Moves when a [`PluginPackageManager`] is built and again when it is
+/// dropped. Every change to the package state (`<plugins_dir>.veer-state`)
+/// is made through a manager: the API's package operations, the probation
+/// check, repository refreshes, startup recovery. A generation that did
+/// not move across a window saw no manager live in it, so the package
+/// state did not change in it.
+static PLUGIN_PACKAGE_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// See [`PLUGIN_PACKAGE_STATE_GENERATION`].
+pub fn plugin_package_state_generation() -> u64 {
+    PLUGIN_PACKAGE_STATE_GENERATION.load(Ordering::SeqCst)
+}
+
+/// The [`PluginPackageManager`] field that moves the package state
+/// generation when the manager is built and when it is dropped.
+#[derive(Debug)]
+pub struct PluginPackageStateTouch(());
+
+impl PluginPackageStateTouch {
+    pub fn new() -> PluginPackageStateTouch {
+        PLUGIN_PACKAGE_STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        PluginPackageStateTouch(())
+    }
+}
+
+impl Default for PluginPackageStateTouch {
+    fn default() -> PluginPackageStateTouch {
+        PluginPackageStateTouch::new()
+    }
+}
+
+impl Drop for PluginPackageStateTouch {
+    fn drop(&mut self) {
+        PLUGIN_PACKAGE_STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Go `pluginPackageManager`.
 pub struct PluginPackageManager<'a> {
     pub cfg: Option<Arc<Config>>,
@@ -67,6 +104,8 @@ pub struct PluginPackageManager<'a> {
     pub probation_recovery: AtomicBool,
     /// Go `repositoryHTTPClient` (plugin_repository.go's, 3c-13).
     pub repository_http_client: Option<pending::PluginRepositoryHttpClient>,
+    /// Not in Go: see [`plugin_package_state_generation`].
+    pub state_touch: PluginPackageStateTouch,
 }
 
 /// Go `pluginPackageVerifiedSignature`.
@@ -122,6 +161,7 @@ pub fn new_plugin_package_manager<'a>(cfg: Option<Arc<Config>>, db: Option<Db>, 
         suppress_probation: AtomicBool::new(false),
         probation_recovery: AtomicBool::new(false),
         repository_http_client: None,
+        state_touch: PluginPackageStateTouch::new(),
     };
     manager.recover_plugin_trust_rotations()?;
     manager.recover_batch_transactions()?;

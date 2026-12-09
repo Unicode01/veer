@@ -21,7 +21,9 @@ use crate::kernel_runtime_view_linux::{
     kernel_runtime_flow_map_capacity_breakdown, kernel_runtime_map_refs_from_collection, kernel_runtime_nat_map_capacity,
     kernel_runtime_nat_map_capacity_breakdown, KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs,
 };
-use crate::kernel_runtime_xdp_linux::{xdp_runtime_nat_state_for_decision, XdpKernelRuleRuntime, XdpRuntimeState};
+use crate::kernel_runtime_xdp_linux::{
+    prepared_xdp_kernel_rules_need_nat_map, xdp_runtime_nat_state_for_decision, XdpKernelRuleRuntime, XdpRuntimeState,
+};
 
 /// Go `kernelRuntimePressureSampleTTL`.
 pub const KERNEL_RUNTIME_PRESSURE_SAMPLE_TTL: GoDuration = GoDuration::from_secs(5);
@@ -60,6 +62,16 @@ impl KernelRuntimePressureState {
         }
         KERNEL_RUNTIME_PRESSURE_SAMPLE_TTL
     }
+}
+
+/// Not in Go: whether the detail counts of this sample were all read
+/// exactly (they carry the sample's time only then). The pressure refresh
+/// then has the exact flow and NAT totals, which Go counted again, map by
+/// map, whenever they were zero: on an idle runtime every flow and NAT map
+/// was walked twice per sample, and a hash map walk reads every bucket
+/// (131072 per map by default) however few entries it holds.
+pub fn detail_counts_exact_at(counts: &KernelRuntimeMapCountSnapshot, now: &GoTime) -> bool {
+    !now.is_zero() && counts.detail_sampled_at == *now
 }
 
 /// The level of a pressure state (Go reads `state.level`).
@@ -156,7 +168,11 @@ impl TcRuntimeState {
         let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
         let counts = self.current_runtime_map_counts_locked_with_force(now, force);
         let counts = count_tc_kernel_runtime_map_entry_details(now, &refs, counts, true);
-        let counts = kernel_runtime_counts_for_idle_growth_decision(&refs, counts, true, "kernel dataplane pressure");
+        let counts = if detail_counts_exact_at(&counts, now) {
+            counts
+        } else {
+            kernel_runtime_counts_for_idle_growth_decision(&refs, counts, true, "kernel dataplane pressure")
+        };
         self.runtime_map_counts = counts.clone();
         let mut next = build_kernel_runtime_pressure_state_from_detailed_counts(&self.pressure_state.level, &refs, &counts, true);
         next.sampled_at = now.clone();
@@ -218,8 +234,13 @@ impl XdpRuntimeState {
         let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
         let counts = self.current_runtime_map_counts_locked_with_force(now, force);
         let counts = count_xdp_kernel_runtime_map_entry_details(now, &refs, counts);
-        let counts = kernel_runtime_counts_for_idle_growth_decision(&refs, counts, false, "xdp dataplane pressure");
-        let (counts, include_nat) = xdp_runtime_nat_state_for_decision(&self.prepared_rules, &refs, counts, "xdp dataplane pressure");
+        let (counts, include_nat) = if detail_counts_exact_at(&counts, now) {
+            let include_nat = prepared_xdp_kernel_rules_need_nat_map(&self.prepared_rules) || counts.nat_entries > 0;
+            (counts, include_nat)
+        } else {
+            let counts = kernel_runtime_counts_for_idle_growth_decision(&refs, counts, false, "xdp dataplane pressure");
+            xdp_runtime_nat_state_for_decision(&self.prepared_rules, &refs, counts, "xdp dataplane pressure")
+        };
         self.runtime_map_counts = counts.clone();
         let mut next = build_kernel_runtime_pressure_state_from_detailed_counts(&self.pressure_state.level, &refs, &counts, include_nat);
         next.sampled_at = now.clone();

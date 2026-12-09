@@ -38,7 +38,7 @@ use crate::kernel_runtime_linux::{
     KernelCollectionPieces, LinuxKernelRuleRuntime, TcRuntimeState, KERNEL_TC_PACKET_METADATA_BINDINGS_MAP_NAME,
     KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V4, KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6, KERNEL_TC_PACKET_METADATA_MAP_NAME_V4,
     KERNEL_TC_PACKET_METADATA_MAP_NAME_V6, KERNEL_TC_PLUGIN_CONTEXT_MAP_NAME, KERNEL_TC_PLUGIN_CONTEXT_MAP_NAME_V6,
-    KERNEL_TC_PLUGIN_METRICS_MAP_NAME, KERNEL_TC_PROGRAM_CHAIN_MAP_NAME, TC_PLUGIN_HOOK_BANK_SLOTS, TC_PLUGIN_HOOK_SLOT_POST_APPLY,
+    KERNEL_TC_PLUGIN_METRICS_MAP_NAME, KERNEL_TC_POLICY_MAP_NAME, KERNEL_TC_PROGRAM_CHAIN_MAP_NAME, TC_PLUGIN_HOOK_BANK_SLOTS, TC_PLUGIN_HOOK_SLOT_POST_APPLY,
     TC_PLUGIN_HOOK_SLOT_POST_LOOKUP, TC_PLUGIN_HOOK_SLOT_POST_REPLY, TC_PLUGIN_HOOK_SLOT_PRE_FORWARD, TC_PLUGIN_HOOK_SLOT_PRE_REPLY,
     TC_PLUGIN_HOOK_SLOT_REPLY_APPLY, TC_PLUGIN_HOOK_STAGE_CAPACITY, TC_PLUGIN_METRIC_MAX_ENTRIES, TC_PLUGIN_METRIC_POST_APPLY_BASE,
     TC_PLUGIN_METRIC_POST_LOOKUP_BASE, TC_PLUGIN_METRIC_POST_REPLY_BASE, TC_PLUGIN_METRIC_PRE_FORWARD_BASE, TC_PLUGIN_METRIC_PRE_REPLY_BASE,
@@ -56,7 +56,7 @@ use crate::plugin_hook_capacity::{
     PluginHookCapacityPlugin,
 };
 use crate::plugin_hook_order::{plugin_hook_order_key, resolve_plugin_hook_order, PluginHookOrderNode};
-use crate::plugin_manifest::valid_plugin_hook_context;
+use crate::plugin_manifest::{valid_plugin_hook_context, PLUGIN_HOOK_POLICY_ACCOUNTING, PLUGIN_HOOK_POLICY_EGRESS};
 use crate::plugin_object::{load_verified_plugin_object_collection_spec, parse_plugin_program_ref, plugin_object_program_by_ref, resolve_plugin_object_real_path};
 use crate::plugin_runtime::{
     external_plugin_runtime_state, BUILTIN_PLUGIN_PIPELINE_ID, PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V4, PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V6,
@@ -104,7 +104,7 @@ pub const KERNEL_TC_PLUGIN_CONFIG_BANK_BASE_KEY: u32 = 1;
 pub const KERNEL_TC_PLUGIN_CONFIG_ENTRIES: u32 = 3;
 
 veer_ebpf::pod! {
-    /// Go `kernelTCPluginConfigV4` (struct tc_plugin_config_v4, 108 bytes).
+    /// Go `kernelTCPluginConfigV4` (struct tc_plugin_config_v4, 124 bytes).
     #[derive(Debug, PartialEq, Eq, Hash)]
     pub struct KernelTCPluginConfigV4 {
         pub pre_forward_count: u32,
@@ -134,6 +134,10 @@ veer_ebpf::pod! {
         pub pre_reply_metadata_mask: u32,
         pub post_reply_metadata_mask: u32,
         pub reply_apply_metadata_mask: u32,
+        pub pre_forward_policy_mask: u32,
+        pub pre_forward_egress_mask: u32,
+        pub pre_reply_policy_mask: u32,
+        pub post_reply_policy_mask: u32,
     }
 }
 
@@ -367,6 +371,21 @@ pub struct KernelPluginPipelineHookPlan {
     pub after: Vec<String>,
     pub order: i64,
     pub packet_metadata: Vec<KernelPluginPacketMetadataBinding>,
+    /// The hook's policy declaration (dataplane.policy.v1), sorted:
+    /// "accounting", "egress".
+    pub policy: Vec<String>,
+}
+
+impl KernelPluginPipelineHookPlan {
+    /// Whether the hook may write the policy record at all.
+    pub fn writes_policy(&self) -> bool {
+        !self.policy.is_empty()
+    }
+
+    /// Whether the hook may choose the packet's egress target.
+    pub fn selects_egress(&self) -> bool {
+        self.policy.iter().any(|item| item == PLUGIN_HOOK_POLICY_EGRESS)
+    }
 }
 
 /// Go `loadedKernelPluginPipelineProgram`.
@@ -552,6 +571,20 @@ fn kernel_map_identity(m: Option<&Map>) -> u32 {
 // ---- the reconcile ----
 
 impl TcRuntimeState {
+    /// clear_kernel_plugin_pipeline_programs, skipped when this hook map
+    /// was cleared already and nothing was installed since: a dataplane
+    /// reconcile without plugin hooks (every rule change) otherwise wrote
+    /// the config and deleted all 384 hook slots each time (Go did).
+    fn clear_kernel_plugin_pipeline_once_locked(&mut self, pieces: &KernelCollectionPieces<'_>) -> Result<()> {
+        let hooks = kernel_map_identity(pieces.plugin_hooks_v4);
+        if hooks != 0 && hooks == self.plugin_pipeline_cleared_on {
+            return Ok(());
+        }
+        clear_kernel_plugin_pipeline_programs(pieces)?;
+        self.plugin_pipeline_cleared_on = hooks;
+        Ok(())
+    }
+
     /// Go `reconcilePluginPipelineLocked`: loads the desired hooks, fills
     /// the inactive bank and switches to it; keeps the previous chain when
     /// an update fails and the previous chain is still compatible.
@@ -570,7 +603,7 @@ impl TcRuntimeState {
         let mut states = states.clone();
         self.plugin_pipeline_active = self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(desired);
         if !self.plugin_pipeline_active {
-            if let Err(err) = clear_kernel_plugin_pipeline_programs(pieces) {
+            if let Err(err) = self.clear_kernel_plugin_pipeline_once_locked(pieces) {
                 log::printf!("kernel plugin pipeline cleanup: clear inactive tc chain failed: {err:#}");
             }
             if !self.cleanup_idle_plugin_pipeline_runtime_locked("inactive plugin pipeline") {
@@ -605,7 +638,7 @@ impl TcRuntimeState {
         }
         if programs.is_empty() {
             drop(loaded);
-            if let Err(err) = clear_kernel_plugin_pipeline_programs(pieces) {
+            if let Err(err) = self.clear_kernel_plugin_pipeline_once_locked(pieces) {
                 log::printf!("kernel plugin pipeline cleanup: clear empty tc chain failed: {err:#}");
             }
             let old_loaded = std::mem::take(&mut self.plugin_pipeline_loaded);
@@ -625,6 +658,7 @@ impl TcRuntimeState {
                 std::thread::sleep(remaining);
             }
         }
+        self.plugin_pipeline_cleared_on = 0;
         let active_bank = match install_kernel_plugin_pipeline_programs(pieces, &programs, core) {
             Ok(bank) => bank,
             Err(err) => {
@@ -764,12 +798,14 @@ impl TcRuntimeState {
 
         let mut object_cache: BTreeMap<String, LoadedPluginObject> = BTreeMap::new();
         let object_needs_context = kernel_plugin_pipeline_object_context_needs(desired);
+        let object_needs_policy = kernel_plugin_pipeline_object_policy_needs(desired);
         let object_metadata = kernel_plugin_object_metadata_bindings(desired);
         let mut failed_plugins: BTreeMap<String, String> = BTreeMap::new();
         let mut programs: Vec<LoadedKernelPluginPipelineProgram> = Vec::new();
         for item in desired {
             for plan in &item.hooks {
                 let needs_plugin_ctx = object_needs_context.get(&plan.object_path).copied().unwrap_or(false);
+                let needs_policy = object_needs_policy.get(&plan.object_path).copied().unwrap_or(false);
                 let metadata_bindings =
                     object_metadata.get(&kernel_plugin_object_metadata_key(&plan.plugin_id, &plan.object_id, &plan.object_path)).cloned().unwrap_or_default();
                 let (previous, unchanged) = previous_kernel_plugin_pipeline_object(&self.plugin_pipeline_loaded, plan);
@@ -782,6 +818,7 @@ impl TcRuntimeState {
                         &plan.object_sha256,
                         pieces,
                         needs_plugin_ctx,
+                        needs_policy,
                         &metadata_bindings,
                         &plan.object_state_maps,
                         previous,
@@ -835,6 +872,7 @@ impl TcRuntimeState {
                 after: go_slice(&item.plan.after),
                 order: item.plan.order,
                 packet_metadata: plugin_packet_metadata_bindings_for_state(&item.plan.packet_metadata),
+                policy: go_slice(&item.plan.policy),
                 chain_slot: slot as i64,
                 status: "chained".to_string(),
                 ..Default::default()
@@ -866,11 +904,12 @@ impl TcRuntimeState {
         for item in &programs {
             let metadata_bindings =
                 object_metadata.get(&kernel_plugin_object_metadata_key(&item.plan.plugin_id, &item.plan.object_id, &item.plan.object_path)).cloned().unwrap_or_default();
-            let cache_key = kernel_plugin_pipeline_object_cache_key_with_metadata(
+            let cache_key = kernel_plugin_pipeline_object_load_key(
                 &item.plan.plugin_id,
                 &item.plan.object_id,
                 &item.plan.object_path,
                 object_needs_context.get(&item.plan.object_path).copied().unwrap_or(false),
+                object_needs_policy.get(&item.plan.object_path).copied().unwrap_or(false),
                 &metadata_bindings,
             );
             let Some(object) = object_cache.get(&cache_key) else { continue };
@@ -1348,6 +1387,24 @@ pub fn kernel_plugin_pipeline_object_cache_key_with_metadata(
     format!("{key}\x00metadata:{plugin_id}/{object_id}:{}", hex_lower(&Sha256::digest(&payload)))
 }
 
+/// The key an object loads under: the metadata key, apart for an object
+/// whose hooks write the policy record (it loads with the core's record
+/// map). The loader and the list of loaded objects both use it.
+pub fn kernel_plugin_pipeline_object_load_key(
+    plugin_id: &str,
+    object_id: &str,
+    object_path: &str,
+    needs_plugin_ctx: bool,
+    needs_policy: bool,
+    bindings: &[KernelPluginPacketMetadataBinding],
+) -> String {
+    let mut key = kernel_plugin_pipeline_object_cache_key_with_metadata(plugin_id, object_id, object_path, needs_plugin_ctx, bindings);
+    if needs_policy {
+        key.push_str("\x00policy");
+    }
+    key
+}
+
 fn hex_lower(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1639,6 +1696,9 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
             Err(err) => return (item, plugin_runtime_error_state(&format!("hook {} object path: {err:#}", hook.id))),
         };
         let attach = if hook.attach.is_empty() { "ingress".to_string() } else { hook.attach.clone() };
+        if let Err(err) = validate_kernel_plugin_pipeline_hook_policy(&hook.policy, &stage, &attach) {
+            return (item, plugin_runtime_error_state(&format!("hook {}: {err:#}", hook.id)));
+        }
         item.hooks.push(KernelPluginPipelineHookPlan {
             plugin_id: plugin.id().to_string(),
             hook_id: hook.id.clone(),
@@ -1659,6 +1719,7 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
             after: hook.after.to_vec(),
             order: 0,
             packet_metadata: kernel_plugin_packet_metadata_bindings(&hook.packet_metadata),
+            policy: hook.policy.to_vec(),
         });
     }
     if item.hooks.is_empty() {
@@ -1677,6 +1738,44 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
 }
 
 // ---- loading ----
+
+/// The stages a policy declaration (dataplane.policy.v1) works on: the core
+/// reads the record after the pre_forward chain (egress and accounting) and
+/// after the post_reply chain (accounting from pre_reply and post_reply).
+pub fn validate_kernel_plugin_pipeline_hook_policy(policy: &[String], stage: &str, attach: &str) -> Result<()> {
+    for item in policy {
+        let ok = match item.as_str() {
+            PLUGIN_HOOK_POLICY_EGRESS => stage == KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD && attach != "egress",
+            PLUGIN_HOOK_POLICY_ACCOUNTING => matches!(
+                stage,
+                KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD | KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY | KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY
+            ),
+            _ => false,
+        };
+        if !ok {
+            return Err(match item.as_str() {
+                PLUGIN_HOOK_POLICY_EGRESS => anyhow!(
+                    "policy egress needs a forward hook before Veer Core (priority below {PLUGIN_PIPELINE_CORE_PRIORITY}) on ingress, got stage {stage} attach {attach}"
+                ),
+                PLUGIN_HOOK_POLICY_ACCOUNTING => {
+                    anyhow!("policy accounting needs a forward hook before Veer Core or a reply hook around it, got stage {stage}")
+                }
+                _ => anyhow!("unknown policy {}", quote(item)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The object paths whose hooks write the policy record: those objects get
+/// the core's tc_policy_v1 in place of their own.
+pub fn kernel_plugin_pipeline_object_policy_needs(desired: &[KernelPluginPipelineDesiredPlugin]) -> BTreeMap<String, bool> {
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    for hook in desired.iter().flat_map(|item| item.hooks.iter()) {
+        *out.entry(hook.object_path.clone()).or_insert(false) |= hook.writes_policy();
+    }
+    out
+}
 
 /// Go `kernelPluginPipelineObjectContextNeeds`: whether some hook of each
 /// object needs the plugin contexts.
@@ -1803,6 +1902,7 @@ pub fn load_plugin_object_for_pipeline(
     expected_sha256: &str,
     pieces: &KernelCollectionPieces<'_>,
     needs_plugin_ctx: bool,
+    needs_policy: bool,
     metadata_bindings: &[KernelPluginPacketMetadataBinding],
     state_maps: &[PluginObjectStateMap],
     previous: Option<&LoadedPluginObjectRef>,
@@ -1821,7 +1921,7 @@ pub fn load_plugin_object_for_pipeline(
             quote(KERNEL_TC_PLUGIN_CONTEXT_MAP_NAME_V6)
         )
     };
-    let cache_key = kernel_plugin_pipeline_object_cache_key_with_metadata(plugin_id, object_id, object_path, needs_plugin_ctx, metadata_bindings);
+    let cache_key = kernel_plugin_pipeline_object_load_key(plugin_id, object_id, object_path, needs_plugin_ctx, needs_policy, metadata_bindings);
     if let Some(object) = cache.get(&cache_key) {
         if missing_ctx(&object.spec) {
             return Err(ctx_error());
@@ -1859,6 +1959,13 @@ pub fn load_plugin_object_for_pipeline(
     }
     let mut shared: HashMap<String, &Map> = HashMap::new();
     shared.insert(KERNEL_TC_PROGRAM_CHAIN_MAP_NAME.to_string(), prog_chain);
+    if needs_policy {
+        let Some(policy) = pieces.policy else {
+            return Err(anyhow!("tc policy map is unavailable"));
+        };
+        validate_kernel_plugin_policy_object_spec(&spec, object_path)?;
+        shared.insert(KERNEL_TC_POLICY_MAP_NAME.to_string(), policy);
+    }
     if needs_plugin_ctx {
         let (Some(ctx_v4), Some(ctx_v6)) = (pieces.plugin_ctx_v4, pieces.plugin_ctx_v6) else {
             return Err(anyhow!("tc plugin context maps are unavailable"));
@@ -1897,6 +2004,31 @@ pub fn load_plugin_object_for_pipeline(
     let object = LoadedPluginObject { path: object_path.to_string(), spec: Arc::new(spec), coll: Some(Arc::new(coll)), migrations };
     cache.insert(cache_key, object.clone());
     Ok(object)
+}
+
+/// sizeof(struct tc_policy_v1).
+pub const KERNEL_TC_POLICY_VALUE_SIZE: u32 = 16;
+
+/// A hook that declares a policy must write the core's record, so its object
+/// declares tc_policy_v1 the way VEER_DECLARE_POLICY does.
+pub fn validate_kernel_plugin_policy_object_spec(spec: &CollectionSpec, object_path: &str) -> Result<()> {
+    let Some(map) = spec.maps.get(KERNEL_TC_POLICY_MAP_NAME) else {
+        return Err(anyhow!(
+            "plugin object {object_path} must declare shared map {} (VEER_DECLARE_POLICY) for hooks that declare a policy",
+            quote(KERNEL_TC_POLICY_MAP_NAME)
+        ));
+    };
+    if map.map_type != MapType::PER_CPU_ARRAY || map.key_size != 4 || map.value_size != KERNEL_TC_POLICY_VALUE_SIZE || map.max_entries != 1 {
+        return Err(anyhow!(
+            "plugin object {object_path} declares incompatible shared map {}: type={} key={} value={} max_entries={}, want per-CPU array 4/{KERNEL_TC_POLICY_VALUE_SIZE}/1",
+            quote(KERNEL_TC_POLICY_MAP_NAME),
+            map.map_type,
+            map.key_size,
+            map.value_size,
+            map.max_entries
+        ));
+    }
+    Ok(())
 }
 
 /// Go `logKernelVerifierDetails`.
@@ -2007,6 +2139,10 @@ pub fn install_kernel_plugin_pipeline_programs(
         pre_reply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY),
         post_reply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY),
         reply_apply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_REPLY_APPLY),
+        pre_forward_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD], |plan| plan.writes_policy()),
+        pre_forward_egress_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD], |plan| plan.selects_egress()),
+        pre_reply_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY], |plan| plan.writes_policy()),
+        post_reply_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY], |plan| plan.writes_policy()),
     };
     clear_kernel_plugin_metrics(Some(metrics)).map_err(|err| anyhow!("reset tc plugin metrics before chain switch: {err:#}"))?;
     // Discard flow cache entries recorded for interfaces that gain hooks,
@@ -2028,7 +2164,12 @@ pub fn install_kernel_plugin_pipeline_programs(
 /// Go `kernelPluginStageMetadataMask`: the stage positions whose hook has
 /// packet metadata bindings.
 pub fn kernel_plugin_stage_metadata_mask(items: &[&LoadedKernelPluginPipelineProgram]) -> u32 {
-    items.iter().take(32).enumerate().filter(|(_, item)| !item.plan.packet_metadata.is_empty()).fold(0u32, |mask, (index, _)| mask | (1u32 << index))
+    kernel_plugin_stage_mask(items, |plan| !plan.packet_metadata.is_empty())
+}
+
+/// The stage positions whose hook plan passes `test`.
+pub fn kernel_plugin_stage_mask(items: &[&LoadedKernelPluginPipelineProgram], test: impl Fn(&KernelPluginPipelineHookPlan) -> bool) -> u32 {
+    items.iter().take(32).enumerate().filter(|(_, item)| test(&item.plan)).fold(0u32, |mask, (index, _)| mask | (1u32 << index))
 }
 
 /// Go `buildKernelPluginPipelineInterfaceMasks`: per attach point the
@@ -2351,6 +2492,7 @@ veer_gocompat::go_json_struct! {
         after: Vec<String> => "after" [omitempty],
         order: i64 => "order" as "int",
         packet_metadata: Vec<KernelPluginPacketMetadataBinding> => "packet_metadata" [omitempty],
+        policy: Vec<String> => "policy" [omitempty],
     }
 }
 
@@ -2414,6 +2556,7 @@ pub fn kernel_plugin_pipeline_fingerprint(
             after: hook.after.clone(),
             order: hook.order,
             packet_metadata: hook.packet_metadata.clone(),
+            policy: hook.policy.clone(),
         });
     }
     for (id, state) in states {

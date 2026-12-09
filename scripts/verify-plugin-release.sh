@@ -625,6 +625,8 @@ run_privileged() {
 	run_pppoe "LAN data through the TC flow cache" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_FLOW_CACHE=1
 	run_pppoe "IPv6 data" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_TEST_IPV6=1
 	run_pppoe "timer fence" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE=1
+	# A router's WAN boundary, PPPoE keepalive and LAN at rest write nothing.
+	run_pppoe "steady state" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_LAN_TRAFFIC=0 VEER_PPPOE_BLACKBOX_STEADY_SECONDS=30
 
 	# The firewall next to Veer forwards, the XDP engine, plugin disable and a
 	# broken object, connection tracking, and alongside pppoe_client and vpn_core.

@@ -86,6 +86,10 @@ pub struct PluginEBPFRingReadRequest {
     pub max_records: i64,
     pub max_bytes: i64,
     pub timeout_ms: i64,
+    /// A subscription's stop: when set, the first wait lasts until records
+    /// come or the latch closes, and `timeout_ms` only applies where the
+    /// latch cannot be polled.
+    pub wake: Option<std::sync::Arc<crate::procmgr::Latch>>,
 }
 
 /// Go `pluginEBPFRingRecord`.

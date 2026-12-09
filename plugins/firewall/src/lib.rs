@@ -27,6 +27,7 @@
 
 pub mod compile;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use compile::{Cidr, Compiled, Policy, Settings};
@@ -45,7 +46,10 @@ const DYN_KEY: &str = "dyn_sets";
 const DEFAULT_CONFIRM_SECONDS: f64 = 120.0;
 const SYNC_RETRY_MS: u64 = 3000;
 const SYNC_RETRY_LIMIT: i64 = 20;
-const PRUNE_MS: u64 = 60000;
+/// The shortest gap between prunes.
+const PRUNE_MS: f64 = 60000.0;
+/// The longest timer the host takes.
+const TIMER_MAX_MS: f64 = 86_400_000.0;
 const TX_LIMIT: usize = 256;
 const CFG_HAS_L3: u64 = 1;
 const CFG_ACTIVE: u64 = 2;
@@ -88,11 +92,13 @@ pub struct Firewall {
     tc_egress: Option<bool>,
     /// The latest sampled drops, oldest first.
     drop_log: VecDeque<Value>,
+    /// When the prune timer this instance set is due (wall ms).
+    prune_due: Cell<Option<f64>>,
 }
 
 impl Plugin for Firewall {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(Firewall { tc_egress: None, drop_log: VecDeque::new() })
+        Ok(Firewall { tc_egress: None, drop_log: VecDeque::new(), prune_due: Cell::new(None) })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
@@ -100,7 +106,7 @@ impl Plugin for Firewall {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
             self.tc_egress = Some(js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(TC_EGRESS_FEATURE)));
         }
-        let fw = Fw { host, tc_egress: self.tc_egress.unwrap_or(false) };
+        let fw = Fw { host, tc_egress: self.tc_egress.unwrap_or(false), prune_due: &self.prune_due };
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             "onReconcile" => {
@@ -112,6 +118,7 @@ impl Plugin for Firewall {
                     CONFIRM_TIMER => fw.rollback("deadline")?,
                     SYNC_TIMER => fw.sync()?,
                     PRUNE_TIMER => {
+                        self.prune_due.set(None);
                         fw.prune()?;
                     }
                     _ => {}
@@ -198,10 +205,37 @@ impl From<RulesetErrors> for Error {
 struct Fw<'a> {
     host: &'a Host,
     tc_egress: bool,
+    prune_due: &'a Cell<Option<f64>>,
 }
 
 fn now() -> f64 {
     js::now_ms() as f64
+}
+
+/// Whether any set_add element in KV has a timeout.
+fn timed_elements(dyn_sets: &Map<String, Value>) -> bool {
+    dyn_sets.values().filter_map(Value::as_object).flat_map(|own| own.values()).any(|expires| js::number(expires) != 0.0)
+}
+
+/// The shortest add_to_set timeout (ms) of the applied enabled policies;
+/// None when none adds elements that expire.
+fn policy_add_ms(applied: &Value) -> Option<f64> {
+    js::array(g(applied, "policies"))
+        .iter()
+        .filter(|p| truthy(g(p, "enabled")) && truthy(g(p, "data")))
+        .filter_map(|p| {
+            let add = g(g(p, "data"), "add_to_set");
+            if !truthy(add) {
+                return None;
+            }
+            // compile.rs: no timeout_seconds is an hour; 0 never expires.
+            let seconds = match g(add, "timeout_seconds") {
+                Value::Null => 3600.0,
+                value => js::number(value),
+            };
+            (seconds > 0.0).then_some(seconds * 1000.0)
+        })
+        .reduce(f64::min)
 }
 
 fn u32_map(value: &Value) -> BTreeMap<String, u32> {
@@ -679,8 +713,9 @@ impl<'a> Fw<'a> {
         self.ebpf("mapPut", json!([OBJECT, "fw_log_cfg", compile::u32le(0), log_config_hex(ruleset.settings.log_per_second)]))?;
         self.ebpf("mapPut", json!([OBJECT, "fw_cfg", compile::u32le(0), compile::u32le(generation as u64) + &compile::u32le(flags)]))?;
         self.remove_stale("fw_sets", &stale_sets)?;
-        if ruleset.policies.iter().any(|policy| policy.add_to_set.is_some()) || !self.dynamic_elements()?.is_empty() {
-            self.arm_prune()?;
+        // The prune that follows works out when the next one is due.
+        if ruleset.policies.iter().any(|policy| policy.add_to_set.as_ref().is_some_and(|add| add.seconds > 0)) || timed_elements(&self.dynamic_elements()?) {
+            self.schedule_prune(PRUNE_MS)?;
         }
         let mut summary = compiled.summary;
         summary["sets"] = json!(ruleset.sets.len());
@@ -961,11 +996,8 @@ impl<'a> Fw<'a> {
                 }
                 // Timers do not outlive the process either; one still
                 // pending is left alone.
-                let adding = js::array(g(&applied, "policies"))
-                    .iter()
-                    .any(|p| truthy(g(p, "enabled")) && truthy(g(p, "data")) && truthy(g(g(p, "data"), "add_to_set")));
-                if !self.dynamic_elements()?.is_empty() || adding {
-                    self.arm_prune_unless_pending()?;
+                if timed_elements(&self.dynamic_elements()?) || policy_add_ms(&applied).is_some() {
+                    self.schedule_prune(PRUNE_MS)?;
                 }
                 return Ok(());
             }
@@ -1310,7 +1342,7 @@ impl<'a> Fw<'a> {
         dyn_sets.insert(name, Value::Object(own));
         self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
         if seconds != 0.0 {
-            self.arm_prune()?;
+            self.schedule_prune(seconds * 1000.0)?;
         }
         Ok(json!({"added": added}))
     }
@@ -1438,26 +1470,30 @@ impl<'a> Fw<'a> {
         Ok(())
     }
 
-    fn arm_prune(&self) -> Result<()> {
-        self.host.timer_set_timeout(PRUNE_TIMER, PRUNE_MS, &json!({}))
-    }
-
-    fn arm_prune_unless_pending(&self) -> Result<()> {
-        let pending = self.host.timer_pending(PRUNE_TIMER).unwrap_or(false);
-        if !pending {
-            self.arm_prune()?;
+    /// Makes a prune due within `delay_ms` (at least PRUNE_MS away); a
+    /// pending one due sooner, or set by an earlier instance, stays.
+    fn schedule_prune(&self, delay_ms: f64) -> Result<()> {
+        let delay = delay_ms.clamp(PRUNE_MS, TIMER_MAX_MS).ceil();
+        let due = now() + delay;
+        if self.prune_due.get().is_none_or(|at| at <= due) && self.host.timer_pending(PRUNE_TIMER).unwrap_or(false) {
+            return Ok(());
         }
+        self.host.timer_set_timeout(PRUNE_TIMER, delay as u64, &json!({}))?;
+        self.prune_due.set(Some(due));
         Ok(())
     }
 
     /// Removes expired runtime elements from fw_sets (the dataplane already
-    /// ignores them) and from KV, then re-arms itself while any may expire.
+    /// ignores them) and from KV, then sleeps until the next one can
+    /// expire: the earliest element, or a fresh add_to_set element.
+    /// Nothing that can expire: no timer.
     fn prune(&self) -> Result<Value> {
         let Some(mono) = self.monotonic_ms() else {
             return Ok(Value::Null);
         };
         let mut expired = Vec::new();
-        let mut timed = false;
+        let mut next: Option<f64> = None;
+        let mut soonest = |delay: f64| next = Some(next.map_or(delay, |next: f64| next.min(delay)));
         self.scan_all("fw_sets", |entry| {
             let Some(value) = compile::decode_set_value(&js::string(g(entry, "value"))) else {
                 return;
@@ -1468,7 +1504,7 @@ impl<'a> Fw<'a> {
             if value.expires_ms <= mono {
                 expired.push(js::string(g(entry, "key")));
             } else {
-                timed = true;
+                soonest(value.expires_ms - mono);
             }
         })?;
         for key in &expired {
@@ -1482,6 +1518,9 @@ impl<'a> Fw<'a> {
                 let before = own.len();
                 own.retain(|_, expires| {
                     let expires = js::number(expires);
+                    if expires > wall {
+                        soonest(expires - wall);
+                    }
                     !(expires != 0.0 && expires <= wall)
                 });
                 changed |= own.len() != before;
@@ -1490,12 +1529,11 @@ impl<'a> Fw<'a> {
         if changed {
             self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
         }
-        let adding = self
-            .read_snapshot("applied")?
-            .map(|applied| js::array(g(&applied, "policies")).iter().any(|p| truthy(g(p, "enabled")) && truthy(g(g(p, "data"), "add_to_set"))))
-            .unwrap_or(false);
-        if timed || adding {
-            self.arm_prune()?;
+        if let Some(add) = self.read_snapshot("applied")?.as_ref().and_then(policy_add_ms) {
+            soonest(add);
+        }
+        if let Some(delay) = next {
+            self.schedule_prune(delay)?;
         }
         Ok(json!({"removed": expired.len()}))
     }

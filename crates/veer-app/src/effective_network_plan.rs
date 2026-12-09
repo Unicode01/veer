@@ -24,6 +24,7 @@ pub struct EffectiveNetworkPlanWarnings {
     pub dhc_pv4: Vec<String>,
     pub managed_network: Vec<String>,
     pub egress_nat: Vec<String>,
+    pub egress_target: Vec<String>,
     pub i_pv6_assignment: Vec<String>,
     pub i_pv6_resolution: Vec<String>,
 }
@@ -40,6 +41,8 @@ pub struct EffectiveNetworkPlan {
     pub explicit_egress_nats: Vec<EgressNAT>,
     pub synthetic_egress_nats: Vec<EgressNAT>,
     pub egress_nats: Vec<EgressNAT>,
+    /// The egress targets of plugins (crate::dataplane_policy).
+    pub egress_targets: Vec<crate::dataplane_policy::EgressTarget>,
     pub managed_compilation: ManagedNetworkRuntimeCompilation,
     pub interface_snapshot: EgressNATInterfaceSnapshot,
     pub stable_interface_snapshot: EgressNATInterfaceSnapshot,
@@ -131,6 +134,9 @@ pub fn load_effective_network_plan(db: Option<&dyn SqlRuleStore>, cfg: Option<&C
     }
     let egress_nats: Vec<EgressNAT> = plan.explicit_egress_nats.iter().chain(plan.synthetic_egress_nats.iter()).cloned().collect();
     plan.egress_nats = compile_egress_nat_subsets(egress_nats, &plan.stable_interface_snapshot);
+    let egress_target_records = crate::dataplane_policy::load_active_plugin_egress_target_plan_records_with_catalog(db, cfg, options.plugin_catalog)
+        .map_err(|err| anyhow!("load plugin egress target plans: {err:#}"))?;
+    (plan.egress_targets, plan.warnings.egress_target) = crate::dataplane_policy::compile_egress_target_plans(&egress_target_records);
     Ok(plan)
 }
 

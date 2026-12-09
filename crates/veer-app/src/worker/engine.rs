@@ -172,6 +172,26 @@ impl DrainExit for CancelOnDrain {
     }
 }
 
+/// Go's drain checkers ticked every 2 s from the start and did nothing until
+/// an upgrade was pending. This waits for `pending` (signalled through
+/// `started`) and returns a ticker on the same 2 s grid from the call, or
+/// none once `ctx` ends.
+pub(crate) async fn drain_ticker(ctx: &Ctx, pending: &AtomicBool, started: &tokio::sync::Notify) -> Option<tokio::time::Interval> {
+    const EVERY: Duration = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    while !pending.load(Ordering::SeqCst) {
+        tokio::select! {
+            _ = ctx.done() => return None,
+            _ = started.notified() => {}
+        }
+    }
+    let ticks = start.elapsed().as_nanos() / EVERY.as_nanos() + 1;
+    let first = start + EVERY * u32::try_from(ticks).unwrap_or(u32::MAX);
+    let mut ticker = tokio::time::interval_at(first, EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(ticker)
+}
+
 /// Go's `stateMu` fields.
 struct WorkerState<K: UserspaceWorkerKind> {
     stats: Option<RuleStatsMap>,
@@ -193,11 +213,20 @@ pub struct UserspaceWorker<K: UserspaceWorkerKind> {
     pub ipc: IpcClient,
     state: Mutex<WorkerState<K>>,
     pending_upgrade: AtomicBool,
+    /// Signalled once `pending_upgrade` turns true.
+    upgrade_started: tokio::sync::Notify,
 }
 
 impl<K: UserspaceWorkerKind> UserspaceWorker<K> {
     pub fn new(index: i64, hash: String) -> UserspaceWorker<K> {
-        UserspaceWorker { index, hash, ipc: IpcClient::default(), state: Mutex::new(WorkerState::default()), pending_upgrade: AtomicBool::new(false) }
+        UserspaceWorker {
+            index,
+            hash,
+            ipc: IpcClient::default(),
+            state: Mutex::new(WorkerState::default()),
+            pending_upgrade: AtomicBool::new(false),
+            upgrade_started: tokio::sync::Notify::new(),
+        }
     }
 
     async fn send(&self, msg: IPCMessage) {
@@ -337,17 +366,14 @@ impl<K: UserspaceWorkerKind> UserspaceWorker<K> {
     }
 
     /// The drain check (Go's ticker goroutine): every 2 s while an upgrade
-    /// is pending, exit once no session is left.
+    /// is pending, exit once no session is left. The ticks keep Go's grid
+    /// from the start, but the ticker only runs once an upgrade is pending.
     async fn drain_loop(&self, ctx: &Ctx, exit: &dyn DrainExit) {
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_secs(2));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let Some(mut ticker) = drain_ticker(ctx, &self.pending_upgrade, &self.upgrade_started).await else { return };
         loop {
             tokio::select! {
                 _ = ctx.done() => return,
                 _ = ticker.tick() => {}
-            }
-            if !self.pending_upgrade.load(Ordering::SeqCst) {
-                continue;
             }
             // Go's snapshotRuleStatsMap: nil for an empty map too.
             let stats = self.state.lock().stats.clone().filter(|m| !m.is_empty());
@@ -386,6 +412,7 @@ impl<K: UserspaceWorkerKind> IpcHandler for UserspaceWorker<K> {
         async move {
             if msg.r#type == K::CONFIG_TYPE {
                 if !msg.binary_hash.is_empty() && msg.binary_hash != self.hash && !self.pending_upgrade.swap(true, Ordering::SeqCst) {
+                    self.upgrade_started.notify_one();
                     log::printf!("{}[{}]: binary update detected, closing listeners for new worker", K::LOG_NAME, self.index);
                     self.stop_bindings(false).await;
                 }

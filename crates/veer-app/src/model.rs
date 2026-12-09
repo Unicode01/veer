@@ -2234,6 +2234,7 @@ veer_gocompat::go_json_struct! {
         pub context: GoSlice<String> => "context" [omitempty],
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub binding_required: bool => "binding_required" [omitempty],
+        pub policy: GoSlice<String> => "policy" [omitempty],
     }
 }
 
@@ -2259,6 +2260,10 @@ veer_gocompat::go_json_struct! {
         pub resources: GoSlice<PluginUIResourceAccess> => "resources",
         pub actions: GoSlice<String> => "actions",
         pub resource_access: GoSlice<PluginResourceAccess> => "resource_access",
+        /// Added after Go: left out when unused, so older registrations keep
+        /// their shape.
+        pub navigate: GoSlice<String> => "navigate" [omitempty],
+        pub dashboard_widgets: GoSlice<PluginUIDashboardWidget> => "dashboard_widgets" [omitempty],
     }
 }
 
@@ -3846,6 +3851,7 @@ veer_gocompat::go_json_struct! {
         pub mode: String => "mode",
         pub context: GoSlice<String> => "context" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
+        pub policy: GoSlice<String> => "policy" [omitempty],
         pub priority: i64 => "priority" [omitempty] as "int",
         pub before: GoSlice<String> => "before" [omitempty],
         pub after: GoSlice<String> => "after" [omitempty],
@@ -4040,6 +4046,7 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub binding_required: bool => "binding_required" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
+        pub policy: GoSlice<String> => "policy" [omitempty],
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
     }
@@ -4366,6 +4373,32 @@ veer_gocompat::go_json_struct! {
         pub resources: GoSlice<PluginUIResourceAccess> => "resources" [omitempty],
         pub actions: GoSlice<String> => "actions" [omitempty],
         pub resource_access: GoSlice<PluginResourceAccess> => "resource_access" [omitempty],
+        /// The deep-link targets the page may open (ui.navigate.v1).
+        pub navigate: GoSlice<String> => "navigate" [omitempty],
+        /// The overview summaries (ui.dashboard_widgets.v1).
+        pub dashboard_widgets: GoSlice<PluginUIDashboardWidget> => "dashboard_widgets" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// An overview summary of a plugin page (ui.dashboard_widgets.v1).
+    #[derive(Debug, Clone, Default)]
+    pub struct PluginUIDashboardWidget ["app.PluginUIDashboardWidget"] {
+        pub id: String => "id",
+        pub title: String => "title" [omitempty],
+        pub source: PluginUIDashboardWidgetSource => "source",
+        pub refresh_seconds: i64 => "refresh_seconds" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// Where a dashboard widget reads its data: a record of the plugin or a
+    /// runtime query action.
+    #[derive(Debug, Clone, Default)]
+    pub struct PluginUIDashboardWidgetSource ["app.PluginUIDashboardWidgetSource"] {
+        pub resource: String => "resource" [omitempty],
+        pub key: String => "key" [omitempty],
+        pub action: String => "action" [omitempty],
     }
 }
 

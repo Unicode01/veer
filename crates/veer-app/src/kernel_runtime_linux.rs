@@ -131,6 +131,12 @@ pub const KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V4: &str = "tc_packet_me
 pub const KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6: &str = "tc_packet_meta_generation_v6";
 pub const KERNEL_TC_PACKET_METADATA_MAP_NAME_V4: &str = "tc_packet_meta_v4";
 pub const KERNEL_TC_PACKET_METADATA_MAP_NAME_V6: &str = "tc_packet_meta_v6";
+/// The per-packet policy record of dataplane.policy.v1 (struct tc_policy_v1).
+pub const KERNEL_TC_POLICY_MAP_NAME: &str = "tc_policy_v1";
+/// Per-CPU accounting groups of dataplane.policy.v1 (struct tc_policy_accounting_v1).
+pub const KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME: &str = "tc_policy_accounting_v1";
+/// Egress targets by egress_id (struct rule_value_v4).
+pub const KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4: &str = "egress_targets_v4";
 pub const KERNEL_TC_FLOWS_OLD_MAP_NAME_V4: &str = names::FLOWS_OLD_V4;
 pub const KERNEL_TC_FLOWS_OLD_MAP_NAME_V6: &str = names::FLOWS_OLD_V6;
 pub const KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4: &str = names::NAT_PORTS_OLD_V4;
@@ -572,6 +578,9 @@ pub struct KernelCollectionPieces<'a> {
     pub packet_metadata_generation_v6: Option<&'a Map>,
     pub packet_metadata_v4: Option<&'a Map>,
     pub packet_metadata_v6: Option<&'a Map>,
+    pub policy: Option<&'a Map>,
+    pub policy_accounting: Option<&'a Map>,
+    pub egress_targets_v4: Option<&'a Map>,
     pub rules_v4: Option<&'a Map>,
     pub rules_v6: Option<&'a Map>,
     pub flows_v4: Option<&'a Map>,
@@ -874,7 +883,25 @@ pub struct TcRuntimeState {
     /// none.
     pub plugin_pipeline_prog_chain: u32,
     pub plugin_pipeline_bank_switched_at: GoTime,
+    /// The kernel ID of the hook map the empty plugin chain was last
+    /// cleared on; 0 once programs may have been installed since.
+    pub plugin_pipeline_cleared_on: u32,
     pub plugin_runtime_snapshot: PluginRuntimeSnapshot,
+    /// What the last tc_ifindex_hints sync wrote, so the next writes only
+    /// the entries that change (not in Go, which rewrote all 65536 twice
+    /// per reconcile).
+    pub tc_ifindex_hints_written: crate::kernel_tc_ifindex_hints_linux::KernelTCIfindexHintsWritten,
+    /// The egress targets the plugins declared (crate::dataplane_policy).
+    pub egress_targets: Vec<crate::dataplane_policy::EgressTarget>,
+    /// The targets as the last reconcile prepared them.
+    pub egress_target_prepared: Vec<crate::kernel_policy_linux::PreparedEgressTarget>,
+    /// The revision each target's flows were last made with (kept while a
+    /// target is down).
+    pub egress_target_revisions: BTreeMap<u32, u64>,
+    /// Whether the flows kept from before a start were checked against the
+    /// targets.
+    pub egress_target_flows_checked: bool,
+    pub egress_target_error_log: BTreeSet<String>,
 }
 
 /// Go `linuxKernelRuleRuntime`, the TC engine.
@@ -1067,6 +1094,7 @@ impl LinuxKernelRuleRuntime {
         let started_at = GoTime::now();
         let mut metrics = KernelReconcileMetrics { request_entries: rules.len() as i64, ..Default::default() };
         let results = st.reconcile_locked(rules, plugin_catalog_override, &mut metrics);
+        st.finish_egress_targets_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
         results
     }
@@ -1340,6 +1368,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        Some(self)
+    }
+
     fn as_engine_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelEngineRuntimeViewer> {
         Some(self)
     }
@@ -1389,24 +1421,84 @@ impl KernelRuleRuntimeWithPluginCatalog for LinuxKernelRuleRuntime {
 impl KernelRuleSupportRuntime for LinuxKernelRuleRuntime {
     fn supports_rule(&self, rule: &Rule) -> (bool, String) {
         let conf = &self.conf;
-        let mut ctx = new_kernel_prepare_context(conf.enable_traffic_stats, conf.enable_prepared_l2, conf.enable_reply_l2_cache);
-        let prepared = match prepare_kernel_rule(&mut ctx, rule) {
-            Ok(prepared) => prepared,
-            Err(err) => return (false, format!("{err:#}")),
+        let options = (conf.enable_traffic_stats, conf.enable_prepared_l2, conf.enable_reply_l2_cache);
+        let mut scoped = KERNEL_SUPPORT_SCOPE.with(|scope| scope.borrow_mut().as_mut().map(|entries| entries.remove(&options).unwrap_or_default()));
+        let mut fresh = KernelSupportScopeEntry::default();
+        let entry = scoped.as_mut().unwrap_or(&mut fresh);
+        let ctx = entry.ctx.get_or_insert_with(|| new_kernel_prepare_context(options.0, options.1, options.2));
+        let result = match prepare_kernel_rule(ctx, rule) {
+            Err(err) => (false, format!("{err:#}")),
+            Ok(prepared) if kernel_prepared_rules_include_ipv6(&prepared) => {
+                match entry.ipv6.get_or_insert_with(|| kernel_embedded_object_supports_ipv6(conf.enable_traffic_stats)) {
+                    Ok(()) => (true, String::new()),
+                    Err(reason) => (false, reason.clone()),
+                }
+            }
+            Ok(_) => (true, String::new()),
         };
-        if kernel_prepared_rules_include_ipv6(&prepared) {
-            let spec = match load_embedded_kernel_collection_spec(conf.enable_traffic_stats) {
-                Ok(spec) => spec,
-                Err(err) => return (false, format!("{err:#}")),
-            };
-            if let Err(err) = validate_kernel_collection_spec(Some(&spec)) {
-                return (false, format!("{err:#}"));
-            }
-            if !kernel_collection_spec_supports_ipv6(Some(&spec)) {
-                return (false, KERNEL_MISSING_IPV6_MAPS.to_string());
-            }
+        if let Some(entry) = scoped {
+            KERNEL_SUPPORT_SCOPE.with(|scope| {
+                if let Some(entries) = scope.borrow_mut().as_mut() {
+                    entries.insert(options, entry);
+                }
+            });
         }
-        (true, String::new())
+        result
+    }
+}
+
+/// Whether the embedded tc object carries the IPv6 maps, or why not.
+fn kernel_embedded_object_supports_ipv6(enable_traffic_stats: bool) -> std::result::Result<(), String> {
+    let spec = load_embedded_kernel_collection_spec(enable_traffic_stats).map_err(|err| format!("{err:#}"))?;
+    validate_kernel_collection_spec(Some(&spec)).map_err(|err| format!("{err:#}"))?;
+    if !kernel_collection_spec_supports_ipv6(Some(&spec)) {
+        return Err(KERNEL_MISSING_IPV6_MAPS.to_string());
+    }
+    Ok(())
+}
+
+/// What supports_rule keeps for one set of prepare options while a
+/// [`KernelSupportScope`] is open.
+#[derive(Default)]
+struct KernelSupportScopeEntry {
+    ctx: Option<KernelPrepareContext>,
+    ipv6: Option<std::result::Result<(), String>>,
+}
+
+type KernelSupportScopeEntries = HashMap<(bool, bool, bool), KernelSupportScopeEntry>;
+
+thread_local! {
+    static KERNEL_SUPPORT_SCOPE: std::cell::RefCell<Option<KernelSupportScopeEntries>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While open on this thread, supports_rule shares one prepare context
+/// (its interface, address and route lookups) and one check of the
+/// embedded object between rules, as the reconcile's own prepare step
+/// does. Go built both per rule: a dataplane plan over 1000 rules made
+/// about 3000 netlink requests, on every rule write. Open it around one
+/// pass over the rules, not longer: the lookups are not refreshed.
+#[must_use = "the scope ends when dropped"]
+pub struct KernelSupportScope {
+    outer: bool,
+}
+
+/// Opens a [`KernelSupportScope`]; nested scopes share the outer one.
+pub fn kernel_support_scope() -> KernelSupportScope {
+    KERNEL_SUPPORT_SCOPE.with(|scope| {
+        let mut scope = scope.borrow_mut();
+        let outer = scope.is_none();
+        if outer {
+            *scope = Some(HashMap::new());
+        }
+        KernelSupportScope { outer }
+    })
+}
+
+impl Drop for KernelSupportScope {
+    fn drop(&mut self) {
+        if self.outer {
+            KERNEL_SUPPORT_SCOPE.with(|scope| *scope.borrow_mut() = None);
+        }
     }
 }
 
@@ -1538,6 +1630,8 @@ impl TcRuntimeState {
             // host stack.
             record_prepared_kernel_reply_targets(&mut prep.reply_if_rules, &mut prep.parent_if_map, &item.rule, item.rule.rule.id);
         }
+        // Egress targets need the reply hook on their exits too.
+        self.prepare_egress_targets_locked(&mut prep.reply_if_rules, &mut prep.parent_if_map);
         let mut attachment_rule_sets = kernel_attachment_rule_sets_for_prepared(&prep.forward_if_rules, &prep.reply_if_rules);
         metrics.prepare_duration = GoTime::since(&prepare_started_at);
         metrics.prepared_entries = prep.prepared.len() as i64;
@@ -2153,6 +2247,11 @@ impl TcRuntimeState {
             let msg = format!("sync kernel rule maps: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane rule map sync failed: {err:#}"));
         }
+        // Before the programs attach, so flows kept across a restart find
+        // their targets.
+        if let Err(err) = crate::kernel_policy_linux::sync_kernel_egress_targets_map(pieces.egress_targets_v4, &self.egress_target_prepared) {
+            log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
+        }
         if let Err(err) = sync_kernel_if_parent_map(coll_map(coll, KERNEL_IF_PARENT_MAP_NAME), Some(plan.parent_if_map)) {
             let msg = format!("sync kernel reply parent map: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane reply parent map sync failed: {err:#}"));
@@ -2160,7 +2259,7 @@ impl TcRuntimeState {
         self.sync_kernel_hairpin_locked(coll, prepared);
         // The hints map starts out unknown, which makes every lookup, so a
         // failure here leaves the programs correct.
-        if let Err(err) = narrow_kernel_tc_ifindex_hints(coll, prepared) {
+        if let Err(err) = narrow_kernel_tc_ifindex_hints(coll, prepared, &mut self.tc_ifindex_hints_written) {
             log::printf!("kernel dataplane reconcile: sync tc ifindex hints failed: {err:#}");
         }
         if let Err(err) = sync_kernel_egress_nat_local_maps(
@@ -2568,7 +2667,7 @@ impl TcRuntimeState {
         ) {
             return fail(self, &created_attachments, err.context("sync kernel nat config map"));
         }
-        if let Err(err) = widen_kernel_tc_ifindex_hints(&coll, &self.prepared_rules, prepared, parent_if_map) {
+        if let Err(err) = widen_kernel_tc_ifindex_hints(&coll, &self.prepared_rules, prepared, parent_if_map, &mut self.tc_ifindex_hints_written) {
             return fail(self, &created_attachments, err.context("widen tc ifindex hints"));
         }
         if let Err(err) = apply_kernel_dual_stack_rule_map_diff(&pieces, &diff) {
@@ -2578,7 +2677,7 @@ impl TcRuntimeState {
             return fail(self, &created_attachments, err.context("sync kernel reply parent map"));
         }
         self.sync_kernel_hairpin_locked(&coll, prepared);
-        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, prepared) {
+        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, prepared, &mut self.tc_ifindex_hints_written) {
             log::printf!("kernel dataplane reconcile: narrow tc ifindex hints failed: {err:#}");
         }
         if local.empty() {
@@ -2943,7 +3042,7 @@ impl TcRuntimeState {
                 }
             }
         }
-        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, &kept) {
+        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, &kept, &mut self.tc_ifindex_hints_written) {
             log::printf!("kernel dataplane reconcile: narrow tc ifindex hints after retaining rules failed: {err:#}");
         }
         self.prepared_rules = kept;
@@ -3029,7 +3128,7 @@ impl TcRuntimeState {
         for item in &self.prepared_rules {
             delete_prepared_kernel_rule_map_entry(&pieces, item).map_err(|err| err.context("clear kernel rule key during drain"))?;
         }
-        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, &[]) {
+        if let Err(err) = narrow_kernel_tc_ifindex_hints(&coll, &[], &mut self.tc_ifindex_hints_written) {
             log::printf!("kernel dataplane reconcile: narrow tc ifindex hints during drain failed: {err:#}");
         }
         sync_kernel_egress_nat_local_maps(
@@ -3737,7 +3836,7 @@ pub fn kernel_flow_matches_interface_scoped_purge_target(ifindex: u32, value: &T
 }
 
 /// Reads every IPv4 flow of a TC or XDP flow map as a TC value.
-fn iterate_flows_v4(flows_map: &Map, xdp: bool, mut visit: impl FnMut(TcFlowKeyV4, TcFlowValueV4)) -> Option<veer_ebpf::Error> {
+pub(crate) fn iterate_flows_v4(flows_map: &Map, xdp: bool, mut visit: impl FnMut(TcFlowKeyV4, TcFlowValueV4)) -> Option<veer_ebpf::Error> {
     let mut iter = flows_map.iterate();
     if xdp {
         while let Some((key, raw)) = iter.next::<TcFlowKeyV4, XdpFlowValueV4>() {
@@ -3807,7 +3906,7 @@ pub fn purge_kernel_flows_for_targets_v4(
 
 /// Reads every IPv6 flow of a TC (168-byte) or XDP (112-byte) flow map as
 /// a TC value (Go's tcFlowValueV6.UnmarshalBinary).
-fn iterate_flows_v6(flows_map: &Map, mut visit: impl FnMut(TcFlowKeyV6, TcFlowValueV6)) -> Option<anyhow::Error> {
+pub(crate) fn iterate_flows_v6(flows_map: &Map, mut visit: impl FnMut(TcFlowKeyV6, TcFlowValueV6)) -> Option<anyhow::Error> {
     let mut iter = flows_map.iterate();
     let mut key = TcFlowKeyV6::default();
     let mut raw = vec![0u8; flows_map.value_size() as usize];
@@ -4406,6 +4505,9 @@ pub fn lookup_kernel_collection_pieces(coll: Option<&Collection>) -> Result<Kern
         packet_metadata_generation_v6: map(KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6),
         packet_metadata_v4: map(KERNEL_TC_PACKET_METADATA_MAP_NAME_V4),
         packet_metadata_v6: map(KERNEL_TC_PACKET_METADATA_MAP_NAME_V6),
+        policy: map(KERNEL_TC_POLICY_MAP_NAME),
+        policy_accounting: map(KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
+        egress_targets_v4: map(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
         rules_v4: map(names::RULES_V4),
         rules_v6: map(names::RULES_V6),
         flows_v4: map(names::FLOWS_V4),
@@ -5981,6 +6083,34 @@ mod tests {
     fn an_empty_embedded_object_reports_like_go() {
         let err = load_kernel_collection_spec_from_bytes(&[], false).unwrap_err();
         assert_eq!(format!("{err:#}"), "embedded tc eBPF object is empty; build internal/app/ebpf/forward-tc-bpf.o before compiling");
+    }
+
+    #[test]
+    fn support_scope_shares_lookups_until_the_outer_scope_ends() {
+        let runtime = new_tc_kernel_rule_runtime(None);
+        let options = (runtime.conf.enable_traffic_stats, runtime.conf.enable_prepared_l2, runtime.conf.enable_reply_l2_cache);
+        let rule = Rule { id: 7, in_interface: "vscope0".into(), in_port: 80, out_port: 80, ..Default::default() };
+        let seeded = || {
+            let mut ctx = new_kernel_prepare_context(options.0, options.1, options.2);
+            ctx.links.insert("vscope0".into(), CachedKernelLink { link: None, err: Some("seeded lookup".into()) });
+            KERNEL_SUPPORT_SCOPE.with(|scope| {
+                scope.borrow_mut().as_mut().unwrap().insert(options, KernelSupportScopeEntry { ctx: Some(ctx), ipv6: None });
+            });
+        };
+
+        let outer = kernel_support_scope();
+        seeded();
+        let inner = kernel_support_scope();
+        let (ok, reason) = runtime.supports_rule(&rule);
+        assert!(!ok && reason.contains("seeded lookup"), "{reason}");
+        drop(inner);
+        // The inner scope leaves the outer one's lookups in place.
+        let (_, reason) = runtime.supports_rule(&rule);
+        assert!(reason.contains("seeded lookup"), "{reason}");
+        drop(outer);
+        KERNEL_SUPPORT_SCOPE.with(|scope| assert!(scope.borrow().is_none()));
+        let (ok, reason) = runtime.supports_rule(&rule);
+        assert!(!ok && !reason.contains("seeded lookup"), "{reason}");
     }
 
     #[test]

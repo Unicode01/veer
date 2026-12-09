@@ -545,7 +545,7 @@ impl IPv6DHCPv6Server {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::iface_events::InterfaceCheckGate;
+    use crate::iface_events::{interface_reopen_delay, InterfaceCheckGate, InterfaceWatch};
     use crate::packet::{open_packet_listener_socket, resolve_ipv6_control_identity};
     use crate::router_advertisement::is_link_gone_or_down_error;
     use crate::{iface_lookup, sys};
@@ -564,6 +564,8 @@ mod linux {
         }
 
         fn run(&self) {
+            let watch = InterfaceWatch::new();
+            let mut failures = 0u32;
             while !self.runner.stop.is_stopped() {
                 let config = self.snapshot();
                 let (state, fd) = match open_ipv6_dhcpv6_socket(&config) {
@@ -574,28 +576,31 @@ mod linux {
                         } else {
                             self.log_issue(&format!("open socket: {err:#}"));
                         }
-                        if self.runner.stop.wait_timeout(Duration::from_secs(2)) {
+                        failures = failures.saturating_add(1);
+                        if self.runner.wait_reopen(&watch, interface_reopen_delay(failures)) {
                             return;
                         }
                         continue;
                     }
                 };
+                failures = 0;
                 {
                     let mut guard = self.lock();
                     guard.current_fd = Some(fd.as_raw_fd());
                     guard.listening_since = Some(Instant::now());
                 }
-                self.serve(state, &fd);
+                self.serve(state, &fd, &watch);
                 self.lock().current_fd = None;
                 drop(fd);
             }
         }
 
-        fn serve(&self, mut state: DHCPv6State, fd: &OwnedFd) {
+        fn serve(&self, mut state: DHCPv6State, fd: &OwnedFd, watch: &InterfaceWatch) {
             let raw = fd.as_raw_fd();
             let mut interfaces = InterfaceCheckGate::default();
             while !self.runner.stop.is_stopped() {
-                let result = match self.runner.wake.wait_readable(raw, Duration::from_secs(2)) {
+                let timeout = interfaces.wait_timeout(Instant::now());
+                let result = match self.runner.wake.wait_readable_or_interface_change(raw, watch, timeout) {
                     Ok((_, true)) => return,
                     Ok((false, false)) => Err(anyhow::Error::new(Errno(libc::EAGAIN))),
                     Ok((true, false)) => read_ipv6_dhcpv6_frame(raw),

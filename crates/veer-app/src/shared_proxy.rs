@@ -35,6 +35,7 @@ use crate::shared_site_domain::normalize_shared_site_domain;
 use crate::shared_proxy_tls::{peek_shared_proxy_client_hello, PeekReader};
 use crate::userspace_accept::{accept_userspace_tcp, TcpBudgetPermit};
 use crate::userspace_transparent_dial::configure_transparent_tcp_dialer;
+use crate::worker::engine::drain_ticker;
 use crate::worker::gonet::{go_dial_tcp, go_listen_tcp, join_host_port, set_go_tcp_conn_options};
 use crate::worker::ipc::{run_ipc_loop, signal_context, IpcClient, IpcDialer, IpcFlow, IpcHandler, UnixSocketDialer};
 use crate::worker::tcp_relay::proxy_tcp_bidirectional;
@@ -723,11 +724,20 @@ pub struct SharedProxyProcess {
     pub hash: String,
     pub ctx: Ctx,
     pending_upgrade: AtomicBool,
+    /// Signalled once `pending_upgrade` turns true.
+    upgrade_started: tokio::sync::Notify,
 }
 
 impl SharedProxyProcess {
     pub fn new(ctx: Ctx, hash: String) -> Arc<SharedProxyProcess> {
-        Arc::new(SharedProxyProcess { engine: SharedProxyEngine::new(SharedProxyState::default()), ipc: IpcClient::default(), hash, ctx, pending_upgrade: AtomicBool::new(false) })
+        Arc::new(SharedProxyProcess {
+            engine: SharedProxyEngine::new(SharedProxyState::default()),
+            ipc: IpcClient::default(),
+            hash,
+            ctx,
+            pending_upgrade: AtomicBool::new(false),
+            upgrade_started: tokio::sync::Notify::new(),
+        })
     }
 
     async fn send_status(&self, generation: u64, status: &str, error: &str, failed: Vec<i64>) {
@@ -776,17 +786,13 @@ impl SharedProxyProcess {
         }
     }
 
-    /// Go's drain checker.
+    /// Go's drain checker, ticking only once an upgrade is pending.
     async fn drain_loop(&self, exit: bool) {
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_secs(2));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let Some(mut ticker) = drain_ticker(&self.ctx, &self.pending_upgrade, &self.upgrade_started).await else { return };
         loop {
             tokio::select! {
                 _ = self.ctx.done() => return,
                 _ = ticker.tick() => {}
-            }
-            if !self.pending_upgrade.load(Ordering::SeqCst) {
-                continue;
             }
             let total: i64 = self.engine.state.read().domain_stats.values().map(|ss| ss.active_conns.load(Ordering::Relaxed)).sum();
             if total == 0 {
@@ -812,6 +818,7 @@ impl IpcHandler for SharedProxyProcess {
             match msg.r#type.as_str() {
                 "sites_config" => {
                     if !msg.binary_hash.is_empty() && msg.binary_hash != self.hash && !self.pending_upgrade.swap(true, Ordering::SeqCst) {
+                        self.upgrade_started.notify_one();
                         log::printf!("shared proxy: binary update detected, closing listeners for new proxy");
                         self.engine.close_all().await;
                     }

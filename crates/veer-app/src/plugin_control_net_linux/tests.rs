@@ -46,6 +46,42 @@ fn integration_link_name(prefix: &str) -> String {
 
 /// Go TestPluginControlNetLinkInfoTUNMetadata: address lookup is read-only;
 /// the real loopback index with each decoded TUN attribute combination.
+/// A request for a default route has no destination; the kernel dumps one
+/// with a zero destination. The slot must hold it, or the snapshot never
+/// finds the default route a plugin installed.
+#[test]
+fn a_default_route_occupies_its_slot() {
+    let zero4 = IpNet::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+    let zero6 = IpNet::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
+    let net = IpNet::new("198.51.100.0".parse().unwrap(), 24);
+    assert!(plugin_control_net_route_dst_equal(Some(&zero4), None));
+    assert!(plugin_control_net_route_dst_equal(Some(&zero6), None));
+    assert!(plugin_control_net_route_dst_equal(None, None));
+    assert!(!plugin_control_net_route_dst_equal(Some(&net), None));
+    assert!(!plugin_control_net_route_dst_equal(None, Some(&net)));
+    assert!(plugin_control_net_route_dst_equal(Some(&net), Some(&net.clone())));
+
+    let req = PluginControlNetRouteRequest { dst: "0.0.0.0/0".into(), dev: "lo".into(), table: 100, ..Default::default() };
+    let desired = plugin_control_net_route(&req).unwrap();
+    let dumped = Route { dst: Some(zero4), ..desired.clone() };
+    assert!(plugin_control_net_route_occupies_slot(&dumped, &desired, &req));
+}
+
+/// The kernel keeps an IPv6 route asked for with metric 0 at 1024 and at
+/// universe scope whatever scope it was asked for: the request asks for that.
+#[test]
+fn an_ipv6_route_asks_for_what_the_kernel_keeps() {
+    let req = PluginControlNetRouteRequest { dst: "2001:db8:5::/64".into(), dev: "lo".into(), table: 100, scope: 253, ..Default::default() };
+    let route = plugin_control_net_route(&req).unwrap();
+    assert_eq!((route.priority, route.scope), (IP6_RT_PRIO_USER, 0));
+    let dumped = Route { scope: 0, priority: 1024, ..route.clone() };
+    assert!(plugin_control_net_route_occupies_slot(&dumped, &route, &req));
+    let route = plugin_control_net_route(&PluginControlNetRouteRequest { metric: 300, ..req.clone() }).unwrap();
+    assert_eq!(route.priority, 300);
+    let v4 = plugin_control_net_route(&PluginControlNetRouteRequest { dst: "198.51.100.0/24".into(), dev: "lo".into(), scope: 253, ..Default::default() }).unwrap();
+    assert_eq!((v4.priority, v4.scope), (0, 253));
+}
+
 #[test]
 fn link_info_tun_metadata() {
     let lo = netlink::link_by_name("lo").expect("lo");

@@ -247,3 +247,74 @@ fn remote_cidrs_follow_netip() {
         assert_eq!(err_text(normalize(&[bad])), format!("CIDR {} is invalid or non-canonical", quote(bad)), "{bad}");
     }
 }
+
+fn ui_with(navigate: &[&str], widgets: Vec<crate::model::PluginUIDashboardWidget>) -> PluginUI {
+    PluginUI {
+        static_dir: "web".into(),
+        entry: "index.html".into(),
+        page: "steer".into(),
+        resources: GoSlice::appended(vec![crate::model::PluginUIResourceAccess {
+            resource: "status".into(),
+            methods: GoSlice::appended(vec!["get".to_string()]),
+        }]),
+        actions: GoSlice::appended(vec!["summary".to_string()]),
+        navigate: GoSlice::appended(navigate.iter().map(|item| item.to_string()).collect()),
+        dashboard_widgets: GoSlice::appended(widgets),
+        ..Default::default()
+    }
+}
+
+fn widget(id: &str, resource: &str, key: &str, action: &str, refresh: i64) -> crate::model::PluginUIDashboardWidget {
+    crate::model::PluginUIDashboardWidget {
+        id: id.into(),
+        title: format!(" {id} "),
+        source: crate::model::PluginUIDashboardWidgetSource { resource: resource.into(), key: key.into(), action: action.into() },
+        refresh_seconds: refresh,
+    }
+}
+
+#[test]
+fn normalize_plugin_ui_navigate_targets() {
+    let mut ui = ui_with(&["Plugin:Firewall", "core:egress-nats", "core:egress-nats", "plugin:wan_core"], Vec::new());
+    normalize_plugin_ui(&mut ui).unwrap();
+    assert_eq!(ui.navigate.to_vec(), vec!["core:egress-nats", "plugin:firewall", "plugin:wan_core"]);
+    for bad in ["core:settings", "plugin:", "https://example.com", "plugin:a/b", "core"] {
+        let mut ui = ui_with(&[bad], Vec::new());
+        let err = format!("{:#}", normalize_plugin_ui(&mut ui).unwrap_err());
+        assert!(err.starts_with("navigate: [0]"), "{bad}: {err}");
+    }
+    let many: Vec<String> = (0..33).map(|i| format!("plugin:p{i}")).collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert!(normalize_plugin_ui(&mut ui_with(&refs, Vec::new())).is_err());
+}
+
+#[test]
+fn normalize_plugin_ui_dashboard_widgets() {
+    let mut ui = ui_with(&[], vec![widget("Exits", "status", "summary", "", 0), widget("top", "", "", "summary", 60)]);
+    normalize_plugin_ui(&mut ui).unwrap();
+    let widgets = ui.dashboard_widgets.to_vec();
+    assert_eq!(widgets[0].id, "exits");
+    assert_eq!(widgets[0].title, "Exits");
+    assert_eq!(widgets[0].refresh_seconds, 30);
+    assert_eq!(widgets[1].refresh_seconds, 60);
+
+    let cases: Vec<(Vec<crate::model::PluginUIDashboardWidget>, &str)> = vec![
+        (vec![widget("a", "status", "summary", "summary", 30)], "needs either resource and key, or action"),
+        (vec![widget("a", "", "", "", 30)], "needs either resource and key, or action"),
+        (vec![widget("a", "other", "summary", "", 30)], "needs get in ui.resources"),
+        (vec![widget("a", "status", "", "", 30)], "source.key is required"),
+        (vec![widget("a", "", "", "apply", 30)], "must be listed in ui.actions"),
+        (vec![widget("a", "", "k", "summary", 30)], "only for resource sources"),
+        (vec![widget("a", "status", "summary", "", 5)], "refresh_seconds must be between 10 and 300"),
+        (vec![widget("a", "status", "summary", "", 301)], "refresh_seconds must be between 10 and 300"),
+        (vec![widget("a", "status", "x", "", 30), widget("a", "status", "y", "", 30)], "duplicate widget a"),
+        ((0..5).map(|i| widget(&format!("w{i}"), "status", "summary", "", 30)).collect(), "at most 4 widgets"),
+    ];
+    for (widgets, want) in cases {
+        let err = format!("{:#}", normalize_plugin_ui(&mut ui_with(&[], widgets)).unwrap_err());
+        assert!(err.starts_with("dashboard_widgets: ") && err.contains(want), "want {want}: {err}");
+    }
+    let mut pageless = ui_with(&[], vec![widget("a", "status", "summary", "", 30)]);
+    pageless.page = String::new();
+    assert!(format!("{:#}", normalize_plugin_ui(&mut pageless).unwrap_err()).contains("need a plugin page"));
+}

@@ -180,6 +180,10 @@ pub struct Latch {
     lock: Mutex<()>,
     cond: Condvar,
     notify: Notify,
+    /// An eventfd that turns readable when the latch closes, made for the
+    /// first thread that waits in poll(2) (see [`Latch::poll_fd`]).
+    #[cfg(target_os = "linux")]
+    fd: OnceLock<Option<std::os::fd::OwnedFd>>,
 }
 
 impl Latch {
@@ -197,11 +201,32 @@ impl Latch {
         drop(guard);
         self.cond.notify_all();
         self.notify.notify_waiters();
+        #[cfg(target_os = "linux")]
+        if let Some(Some(fd)) = self.fd.get() {
+            signal_latch_fd(fd);
+        }
         true
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// A descriptor that is readable once the latch is closed, for a thread
+    /// that waits in poll(2) on its own descriptors too: it can wait without
+    /// a timeout. None when no eventfd could be made.
+    #[cfg(target_os = "linux")]
+    pub fn poll_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        let fd = self
+            .fd
+            .get_or_init(|| rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK).ok())
+            .as_ref()?;
+        // A close that ran before the eventfd existed did not signal it.
+        if self.is_closed() {
+            signal_latch_fd(fd);
+        }
+        Some(fd.as_fd())
     }
 
     /// Waits until the latch is closed (Go `<-ch`).
@@ -240,6 +265,12 @@ impl Latch {
         }
         true
     }
+}
+
+/// Makes a latch's eventfd readable; it is never read, so it stays so.
+#[cfg(target_os = "linux")]
+fn signal_latch_fd(fd: &std::os::fd::OwnedFd) {
+    let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
 }
 
 // ---- workers ----
@@ -470,6 +501,10 @@ pub struct PluginCatalogState {
 #[derive(Default)]
 pub struct PluginReconcileState {
     pub plugin_probation_check_at: GoTime,
+    /// Not in Go: the package state generation and the time of the last
+    /// probation check that found no probation (see
+    /// `plugin_package_probation_check_idle`).
+    pub plugin_probation_idle: Option<(u64, GoTime)>,
     pub plugin_reconcile_last_error: String,
     pub plugin_reconcile_retry_count: i64,
     pub plugin_reconcile_next_retry_at: GoTime,

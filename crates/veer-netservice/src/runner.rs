@@ -4,7 +4,9 @@
 
 use std::sync::Mutex;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
+use crate::iface_events::{InterfaceWatch, INTERFACE_POLL_EVERY};
 use crate::service_waker::ServiceWaker;
 use crate::stop_signal::StopSignal;
 
@@ -27,6 +29,17 @@ impl Runner {
             .spawn(f)
             .unwrap_or_else(|err| panic!("spawn {name} thread: {err}"));
         self.threads.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+    }
+
+    /// The wait before a service opens its sockets again after a failure:
+    /// `delay`, ended early by `stop` or an interface change. True once
+    /// stopped. (Go waited 2 s on stopCh.)
+    pub(crate) fn wait_reopen(&self, watch: &InterfaceWatch, delay: Duration) -> bool {
+        match self.wake.wait_or_interface_change(&mut [], watch, delay) {
+            Ok((_, woken)) => woken || self.stop.is_stopped(),
+            // Not in a busy loop: poll itself failed.
+            Err(_) => self.stop.wait_timeout(INTERFACE_POLL_EVERY),
+        }
     }
 
     /// Go `stop`: closes stopCh, wakes every wait, waits for the threads to

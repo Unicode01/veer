@@ -49,6 +49,9 @@
     "process.binaryRemove",
     "net.link.ensureHelperWAN",
     "plugin.attachments",
-    "ebpf.monotonicMs"
+    "ebpf.monotonicMs",
+    "dataplane.flows.evict",
+    "dataplane.accounting.read",
+    "dataplane.egressTargets.list"
   ]
 }

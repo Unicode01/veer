@@ -1941,3 +1941,163 @@ test('local plugin mode hides reload selection and keeps plugin controls', async
   await app.applyPluginUpdate();
   assert.deepEqual(calls, []);
 });
+
+function pluginUIHTMLFetch() {
+  return async function fetch() {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? 'text/html' : ''; } },
+      text: async () => '<!doctype html><title>Plugin</title>'
+    };
+  };
+}
+
+test('plugin pages navigate only to allowlisted targets and hand params to the target page', async () => {
+  const app = createHarness();
+  const firewall = {
+    id: 'firewall',
+    name: 'Firewall',
+    status: 'active',
+    asset_base_path: '/api/plugins/firewall/assets/',
+    ui: { entry: 'index.html', page: 'firewall' }
+  };
+  app.state.plugins.data = [
+    {
+      id: 'steer',
+      name: 'Steer',
+      status: 'active',
+      asset_base_path: '/api/plugins/steer/assets/',
+      ui: { entry: 'index.html', page: 'steer', navigate: ['core:egress-nats', 'plugin:firewall', 'plugin:gone'] }
+    },
+    firewall
+  ];
+  app.__context.fetch = pluginUIHTMLFetch();
+  const tabs = [];
+  app.activateTab = (tab) => { tabs.push(tab); app.state.activeTab = tab; };
+  const contextDate = vm.runInContext('Date', app.__context);
+  let now = 1000000;
+  contextDate.now = () => now;
+
+  await app.openPluginUI('steer');
+  const host = attachPluginHostChildFrame(app);
+  assert.equal(await host.navigate('core:egress-nats'), true);
+  assert.deepEqual(tabs, ['egress-nats']);
+
+  await assert.rejects(host.navigate('core:rules'), (error) => error.status === 403 && error.payload.code === 'plugin_ui_capability_denied');
+  await assert.rejects(host.navigate('core:egress-nats'), (error) => error.status === 429 && error.payload.code === 'plugin_ui_busy');
+  now += 1000;
+  await assert.rejects(host.navigate('plugin:other'), (error) => error.status === 403 && error.payload.code === 'plugin_ui_capability_denied');
+  await assert.rejects(host.navigate('https://example.com'), (error) => error.status === 400 && error.payload.code === 'plugin_ui_invalid');
+  await assert.rejects(host.navigate('plugin:firewall', { params: { 'bad key': 'x' } }), (error) => error.status === 400);
+  await assert.rejects(host.navigate('plugin:firewall', { params: { client: 7 } }), (error) => error.status === 400);
+  await assert.rejects(host.navigate('plugin:gone'), (error) => error.status === 404 && error.payload.code === 'plugin_ui_navigate_unavailable');
+
+  assert.equal(await host.navigate('plugin:firewall', { params: { client: '192.168.1.20' } }), true);
+  assert.deepEqual(tabs, ['egress-nats', 'plugin-firewall']);
+  // The target page is not loaded yet: it reads the params once, when it loads.
+  const firstLoad = app.__decoratePluginHTMLForTest('<html><head></head><body></body></html>', firewall);
+  assert.match(firstLoad, /"navigation":\{"params":\{"client":"192\.168\.1\.20"\}\}/);
+  const secondLoad = app.__decoratePluginHTMLForTest('<html><head></head><body></body></html>', firewall);
+  assert.match(secondLoad, /"navigation":\{"params":\{\}\}/);
+
+  now += 1000;
+  app.el.pluginUIPanel.hidden = true;
+  await assert.rejects(host.navigate('core:egress-nats'), (error) => error.status === 409 && error.payload.code === 'plugin_ui_hidden');
+});
+
+test('plugin pages receive navigation params through onNavigate and VeerPluginHost.navigation', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('steer');
+  const host = attachPluginHostChildFrame(app);
+  assert.deepEqual(JSON.parse(JSON.stringify(host.navigation.params)), {});
+  const seen = [];
+  const unsubscribe = host.onNavigate((params) => seen.push(params));
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-navigate', pluginId: 'other', params: { a: 'x' } });
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-navigate', pluginId: 'steer', params: { client: '10.0.0.2' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(seen)), [{ client: '10.0.0.2' }]);
+  assert.equal(host.navigation.params.client, '10.0.0.2');
+  unsubscribe();
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-navigate', pluginId: 'steer', params: {} });
+  assert.equal(seen.length, 1);
+});
+
+test('overview widgets show active plugin summaries as text and refresh on their own schedule', async () => {
+  const app = createHarness();
+  const container = makeNode('div');
+  container.hidden = true;
+  const translate = app.t;
+  app.t = (key, params) => (key === 'overview.pluginWidgetFailed' ? 'Read failed: ' + params.message : translate.call(app, key, params));
+  app.__context.document.getElementById = (id) => (id === 'overviewPluginWidgets' ? container : null);
+  const tabs = [];
+  app.activateTab = (tab) => tabs.push(tab);
+  const contextDate = vm.runInContext('Date', app.__context);
+  let now = 5000000;
+  contextDate.now = () => now;
+  const widgets = [
+    { id: 'exits', title: 'Exits', source: { resource: 'status', key: 'summary' }, refresh_seconds: 15 },
+    { id: 'top', title: 'Top', source: { action: 'summary' }, refresh_seconds: 60 },
+    { id: 'bad', title: 'Bad', source: { action: 'apply' } }
+  ];
+  app.state.plugins.data = [
+    {
+      id: 'steer',
+      name: 'Steer',
+      status: 'active',
+      asset_base_path: '/api/plugins/steer/assets/',
+      ui: { entry: 'index.html', page: 'steer', page_title: 'Steer', dashboard_widgets: widgets },
+      actions: [{ id: 'summary', runtime_update: 'runtime_query' }, { id: 'apply', runtime_update: 'runtime_apply' }]
+    },
+    {
+      id: 'idle',
+      name: 'Idle',
+      status: 'disabled',
+      asset_base_path: '/api/plugins/idle/assets/',
+      ui: { entry: 'index.html', page: 'idle', dashboard_widgets: [{ id: 'x', source: { resource: 'status', key: 'summary' } }] }
+    }
+  ];
+  const calls = [];
+  app.apiCall = async (method, url) => {
+    calls.push(method + ' ' + url);
+    if (url === '/api/plugins/steer/resources/status/summary') {
+      return { key: 'summary', data: { items: [{ label: 'Online', value: '2/3', tone: 'ok' }, { label: '<b>WAN</b>', value: 5, tone: 'weird' }], note: 'all good' } };
+    }
+    if (url === '/api/plugins/steer/actions/summary') return { status: 'completed', result: { items: [{ label: 'Top', value: '1 GB' }] } };
+    throw new Error('unexpected ' + url);
+  };
+
+  app.__renderPluginDashboardWidgetsForTest();
+  assert.equal(container.hidden, false);
+  assert.equal(container.childNodes.length, 3);
+  await app.__runPluginWidgetRefreshForTest();
+  assert.deepEqual(calls, ['GET /api/plugins/steer/resources/status/summary', 'POST /api/plugins/steer/actions/summary']);
+  const [exits, top, bad] = container.childNodes;
+  assert.match(collectText(exits), /Steer · Exits/);
+  assert.match(collectText(exits), /Online 2\/3/);
+  assert.match(collectText(exits), /<b>WAN<\/b> 5/);
+  assert.match(collectText(exits), /all good/);
+  const items = findNodes(exits, (node) => node.tagName === 'LI');
+  assert.equal(items[0].className, 'overview-plugin-widget-item tone-ok');
+  assert.equal(items[1].className, 'overview-plugin-widget-item');
+  assert.match(collectText(top), /Top 1 GB/);
+  assert.match(collectText(bad), /not a runtime query/);
+
+  now += 14000;
+  await app.__runPluginWidgetRefreshForTest();
+  assert.equal(calls.length, 2, 'nothing is due before refresh_seconds');
+  now += 2000;
+  await app.__runPluginWidgetRefreshForTest();
+  assert.deepEqual(calls.slice(2), ['GET /api/plugins/steer/resources/status/summary']);
+
+  now += 60000;
+  app.state.pageVisible = false;
+  await app.__runPluginWidgetRefreshForTest();
+  assert.equal(calls.length, 3, 'a hidden page does not refresh widgets');
+
+  app.state.plugins.data[0].status = 'error';
+  app.__renderPluginDashboardWidgetsForTest();
+  assert.equal(container.hidden, true);
+  assert.equal(container.childNodes.length, 0);
+});

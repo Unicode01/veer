@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::engine::{run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
+use super::engine::{drain_ticker, run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
 use super::ipc::{encode_ipc_line, IpcDialer, IpcRead, IpcWrite};
 use super::*;
 use crate::model::PortRange;
@@ -561,4 +561,34 @@ mod root {
         let _ = veer_sys::tproxysetup::cleanup_routing();
         sh_quiet(&format!("ip netns del {cli}; ip netns del {back}; ip link del rva; ip link del rwa"));
     }
+}
+
+#[tokio::test]
+async fn drain_ticker_waits_for_the_upgrade_and_keeps_the_grid() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ctx = Ctx::background();
+    let pending = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let waiter = {
+        let (ctx, pending, started) = (ctx.clone(), pending.clone(), started.clone());
+        tokio::spawn(async move { drain_ticker(&ctx, &pending, &started).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "no ticker before an upgrade");
+    pending.store(true, Ordering::SeqCst);
+    started.notify_one();
+    let mut ticker = tokio::time::timeout(Duration::from_secs(1), waiter).await.expect("ticker once pending").unwrap().expect("a ticker");
+    ticker.tick().await;
+    let first = start.elapsed();
+    assert!(first >= Duration::from_millis(1900) && first < Duration::from_millis(2900), "first tick on the 2 s grid: {first:?}");
+
+    // A cancelled context ends the wait without a ticker.
+    let ctx = Ctx::background();
+    let idle = {
+        let (ctx, pending, started) = (ctx.clone(), Arc::new(AtomicBool::new(false)), started.clone());
+        tokio::spawn(async move { drain_ticker(&ctx, &pending, &started).await.is_none() })
+    };
+    ctx.cancel();
+    assert!(tokio::time::timeout(Duration::from_secs(1), idle).await.expect("ends on cancel").unwrap());
 }

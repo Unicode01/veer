@@ -1444,6 +1444,39 @@ fn health_automatic_probes_are_opt_in_and_respect_cadence() {
     assert_eq!(h.links(), 0);
 }
 
+#[test]
+fn health_wakes_only_when_a_probe_is_due_or_done() {
+    let mut h = fixture(profile(json!({})));
+    h.fake().adapter("net.http.request", |_| Ok(json!({"status_code": 204})));
+    h.apply();
+    assert!(!h.timers().contains_key("vpn_health"), "nothing is due without automatic probes");
+    // Turning probes on makes one due at once.
+    h.act("health_settings", json!({"settings": {"enabled": true, "interval_seconds": 60}}));
+    let timer = h.timers()["vpn_health"].clone();
+    assert_eq!(timer["kind"], "timeout", "{timer}");
+    assert!(js::number(&timer["delay_ms"]) <= 250.0, "{timer}");
+    // The probe runs on the worker, which wakes the main instance when it is done.
+    h.st().hold_dispatch = true;
+    health_tick(&mut h);
+    assert_eq!(health_state(&mut h)["state"], "checking");
+    let deadline = h.timers()["vpn_health"].clone();
+    assert_eq!(deadline["kind"], "timeout");
+    assert!(js::number(&deadline["delay_ms"]) > 5000.0, "a running probe waits for its deadline, not a poll: {deadline}");
+    h.fake().remove_timer("vpn_health_done");
+    h.st().hold_dispatch = false;
+    h.drain();
+    assert_eq!(h.timers()["vpn_health_done"]["kind"], "timeout");
+    h.timer("vpn_health_done");
+    assert_eq!(health_state(&mut h)["state"], "healthy");
+    // The next wakeup is the next automatic probe.
+    let next = h.timers()["vpn_health"].clone();
+    assert_eq!(next["kind"], "timeout");
+    let delay = js::number(&next["delay_ms"]);
+    assert!(delay > 55_000.0 && delay <= 60_000.0, "{next}");
+    // Health adds no interval: those left are the exit checks.
+    assert!(h.timers().values().all(|t| t["kind"] != "interval" || t["name"] == "tunnel_repair" || t["name"] == "tunnel_maps"), "{:?}", h.timers());
+}
+
 // ------------------------------------------------------------ proxy cores
 
 #[test]

@@ -20,6 +20,7 @@
 //! [`crate::gohttp`]), so they call the store and other blocking code
 //! directly.
 
+pub mod dataplane;
 pub mod egress_nats;
 pub mod ipv6;
 pub mod managed_networks;
@@ -599,6 +600,15 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
     get_only(&mut mux, "/api/egress-nats/stats", &d, |w, r, d| stats::handle_list_egress_nat_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/sites/stats", &d, |w, r, d| stats::handle_list_site_stats(w, r, d.pm.as_ref()));
     get_only(&mut mux, "/api/stats/current-conns", &d, |w, r, d| stats::handle_list_current_conns(w, r, d.db.as_ref(), d.pm.as_ref()));
+    get_only(&mut mux, "/api/egress-targets", &d, |w, r, d| dataplane::handle_list_egress_targets(w, r, d.pm.as_ref()));
+    get_only(&mut mux, "/api/dataplane/accounting", &d, |w, r, d| dataplane::handle_dataplane_accounting(w, r, d.pm.as_ref()));
+    auth_route(&mut mux, "/api/dataplane/flows/evict", &d, |w, r, d| {
+        if r.method != "POST" {
+            method_not_allowed(w);
+            return;
+        }
+        dataplane::handle_dataplane_flows_evict(w, r, d.pm.as_ref())
+    });
     let mux: BoxHandler = Arc::new(mux);
     security_headers_middleware(auth.middleware(plugin_installation_policy_middleware(&cfg, mux)))
 }

@@ -1,6 +1,46 @@
 --- a/internal/app/churn_soak_integration_linux_test.go
 +++ b/internal/app/churn_soak_integration_linux_test.go
-@@ -395,6 +395,13 @@
+@@ -156,11 +156,11 @@
+ }
+ 
+ type churnSoakSample struct {
+-	fds, goroutines, threads int
++	fds, dbFds, goroutines, threads int
+ }
+ 
+ func (s churnSoakSample) String() string {
+-	return fmt.Sprintf("%d fds, %d goroutines, %d threads", s.fds, s.goroutines, s.threads)
++	return fmt.Sprintf("%d fds (+%d on the database), %d goroutines, %d threads", s.fds, s.dbFds, s.goroutines, s.threads)
+ }
+ 
+ // cycle runs one round of churn and leaves the setup as it found it.
+@@ -385,16 +385,37 @@
+ 	c.t.Helper()
+ 	pid := c.harness.Cmd.Process.Pid
+ 	var sample churnSoakSample
+-	if entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err != nil {
++	// RIIR black-box driver: descriptors on the database files are counted
++	// apart and only logged. In WAL mode every SQLite connection holds a shared
++	// lock on the database file, so the unix VFS keeps the descriptor of each
++	// closed connection for reuse while any connection is open; their number is
++	// the high-water mark of concurrent connections (13-28 at the same point in
++	// both daemons, depending on API polling), not a leak.
++	dir := fmt.Sprintf("/proc/%d/fd", pid)
++	if entries, err := os.ReadDir(dir); err != nil {
+ 		c.t.Fatalf("list daemon descriptors: %v", err)
+ 	} else {
+-		sample.fds = len(entries)
++		for _, entry := range entries {
++			target, _ := os.Readlink(dir + "/" + entry.Name())
++			if base := target[strings.LastIndex(target, "/")+1:]; strings.HasPrefix(base, "forward.db") {
++				sample.dbFds++
++			} else {
++				sample.fds++
++			}
++		}
+ 	}
+ 	if entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid)); err != nil {
+ 		c.t.Fatalf("list daemon threads: %v", err)
  	} else {
  		sample.threads = len(entries)
  	}

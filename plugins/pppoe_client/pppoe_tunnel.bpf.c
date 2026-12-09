@@ -15,6 +15,14 @@
 #define BPF_FUNC_skb_load_bytes 26
 #endif
 
+#ifndef BPF_FUNC_ringbuf_output
+#define BPF_FUNC_ringbuf_output 130
+#endif
+
+#ifndef BPF_MAP_TYPE_RINGBUF
+#define BPF_MAP_TYPE_RINGBUF 27
+#endif
+
 #ifndef BPF_F_ADJ_ROOM_FIXED_GSO
 #define BPF_F_ADJ_ROOM_FIXED_GSO (1ULL << 0)
 #endif
@@ -167,12 +175,22 @@ struct pppoe_tunnel_config {
 };
 
 /* What the AC of the installed session sent, for the control plane to
- * poll: it cannot keep a socket open between its timers. Zeroed with each
- * tunnel install. */
+ * read: it cannot keep a socket open between its timers. Zeroed with each
+ * tunnel install. A PADT or Terminate-Request also goes into
+ * pppoe_session_end, which wakes the control plane. */
 struct pppoe_session_events {
 	__u64 control_rx;
 	__u64 terminate;
 	__u64 padt;
+};
+
+#define PPPOE_SESSION_END_PADT 1
+#define PPPOE_SESSION_END_TERMINATE 2
+
+/* One pppoe_session_end record: why the session ended. */
+struct pppoe_session_end {
+	__u32 kind;
+	__u32 session_id;
 };
 
 struct pppoe_traffic_stats {
@@ -207,6 +225,7 @@ static int (*const bpf_redirect)(__u32 ifindex, __u64 flags) = (void *)BPF_FUNC_
 static int (*const bpf_skb_change_tail)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *)BPF_FUNC_skb_change_tail;
 static int (*const bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) = (void *)BPF_FUNC_skb_pull_data;
 static int (*const bpf_skb_adjust_room)(struct __sk_buff *skb, __s32 len_diff, __u32 mode, __u64 flags) = (void *)BPF_FUNC_skb_adjust_room;
+static long (*const pppoe_ringbuf_output)(void *ringbuf, void *data, __u64 size, __u64 flags) = (void *)BPF_FUNC_ringbuf_output;
 
 VEER_DECLARE_PROG_CHAIN_V4();
 
@@ -229,6 +248,13 @@ struct bpf_map_def SEC("maps") pppoe_session_events = {
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(struct pppoe_session_events),
 	.max_entries = 1,
+};
+
+/* 64 KiB: the smallest ring that is a page multiple on 4, 16 and 64 KiB
+ * pages; an AC ends a session a few times at most. */
+struct bpf_map_def SEC("maps") pppoe_session_end = {
+	.type = BPF_MAP_TYPE_RINGBUF,
+	.max_entries = 64 * 1024,
 };
 
 /* Scratch for clamp_tcp_mss_options, per CPU. */
@@ -893,6 +919,15 @@ static __always_inline struct pppoe_session_events *session_events(void)
 	return bpf_map_lookup_elem(&pppoe_session_events, &key);
 }
 
+/* Wakes the control plane after the count went up. A full ring loses the
+ * wake, not the count, which the control plane still reads. */
+static __always_inline void note_session_end(__u32 kind, __u16 session_id)
+{
+	struct pppoe_session_end end = { .kind = kind, .session_id = session_id };
+
+	pppoe_ringbuf_output(&pppoe_session_end, &end, sizeof(end), 0);
+}
+
 /* Counts a PADT that ends this session and comes from its AC; the frame
  * goes on to the stack. A PADT for another session or from another sender
  * is not counted. */
@@ -908,8 +943,10 @@ static __always_inline void note_pppoe_padt(struct __sk_buff *skb, struct pppoe_
 	if (hdr.ver_type != 0x11 || hdr.code != PPPOE_CODE_PADT || ntohs16(hdr.session_id) != cfg->session_id)
 		return;
 	events = session_events();
-	if (events)
-		__sync_fetch_and_add(&events->padt, 1);
+	if (!events)
+		return;
+	__sync_fetch_and_add(&events->padt, 1);
+	note_session_end(PPPOE_SESSION_END_PADT, cfg->session_id);
 }
 
 /* LCP of this session from its AC. Echo-Requests are answered here, as is
@@ -931,8 +968,10 @@ static __always_inline int handle_lcp_from_ac(struct __sk_buff *skb, struct pppo
 		return reply_lcp_echo_request(skb, cfg, hdr);
 	if (code != LCP_TERMINATE_REQUEST)
 		return TC_ACT_UNSPEC;
-	if (events)
+	if (events) {
 		__sync_fetch_and_add(&events->terminate, 1);
+		note_session_end(PPPOE_SESSION_END_TERMINATE, cfg->session_id);
+	}
 	if (bpf_skb_store_bytes(skb, 14 + sizeof(*hdr), &ack, sizeof(ack), 0) < 0)
 		return TC_ACT_SHOT;
 	if (store_eth(skb, cfg->wan_dst_mac, cfg->wan_src_mac, ETH_P_PPP_SES) < 0)

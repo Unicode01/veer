@@ -466,3 +466,43 @@ fn cleanup_priorities_follow_go() {
     let refs: Vec<String> = refs.iter().map(|r| format!("{}={}", r.resource_type, r.resource_key)).collect();
     assert_eq!(refs, vec!["net.namespace=ns1", "net.link=ns1/eth0", "net.link=ns1/eth1", "net.link=ns1/br0"]);
 }
+
+/// The kernel keeps an IPv6 route asked for with metric 0 at metric 1024 and
+/// every IPv6 route at universe scope: the route a request installed must
+/// match its own state, or every repair rewrites it (and its event triggers
+/// the next repair).
+#[test]
+fn an_ipv6_route_matches_the_state_the_kernel_keeps() {
+    let state = |dst: &str, metric: i64, scope: i64| crate::model::PluginControlNetRouteState {
+        dst: dst.into(),
+        dev: "veerlocal0".into(),
+        gateway: if dst == "::/0" { "fe80::1".into() } else { String::new() },
+        table: 12000,
+        metric,
+        scope,
+        ..Default::default()
+    };
+    let default_route = PluginControlNetRouteRequest { dst: "::/0".into(), dev: "veerlocal0".into(), gateway: "fe80::1".into(), table: 12000, ..Default::default() };
+    assert!(plugin_control_route_request_matches_state(&default_route, &state("::/0", 1024, 0)), "metric 0 is kept at 1024");
+    assert!(!plugin_control_route_request_matches_state(&default_route, &state("::/0", 100, 0)), "another metric is another route");
+    let metric = PluginControlNetRouteRequest { metric: 100, ..default_route.clone() };
+    assert!(plugin_control_route_request_matches_state(&metric, &state("::/0", 100, 0)));
+    assert!(!plugin_control_route_request_matches_state(&metric, &state("::/0", 1024, 0)));
+
+    let link_route = PluginControlNetRouteRequest { dst: "2001:db8:5::/64".into(), dev: "veerlocal0".into(), table: 12000, scope: 253, ..Default::default() };
+    assert!(plugin_control_route_request_matches_state(&link_route, &state("2001:db8:5::/64", 1024, 0)), "an IPv6 route has universe scope");
+
+    // IPv4 keeps the metric and scope it was asked for.
+    let v4 = |metric: i64, scope: i64| crate::model::PluginControlNetRouteState {
+        dst: "198.51.100.0/24".into(),
+        dev: "veerlocal0".into(),
+        table: 12000,
+        metric,
+        scope,
+        ..Default::default()
+    };
+    let v4_route = PluginControlNetRouteRequest { dst: "198.51.100.0/24".into(), dev: "veerlocal0".into(), table: 12000, scope: 253, ..Default::default() };
+    assert!(plugin_control_route_request_matches_state(&v4_route, &v4(0, 253)));
+    assert!(!plugin_control_route_request_matches_state(&v4_route, &v4(0, 0)));
+    assert!(!plugin_control_route_request_matches_state(&v4_route, &v4(1024, 253)));
+}

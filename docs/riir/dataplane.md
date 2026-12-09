@@ -23,12 +23,12 @@ Conventions used below:
 
 | Item | Count | Source |
 | --- | --- | --- |
-| BPF programs, TC core object | 34 | `internal/app/ebpf/forward-tc-bpf.c:7922-8589` |
-| BPF programs, XDP core object | 8 | `internal/app/ebpf/forward-xdp-bpf.c:3985-4033` |
+| BPF programs, TC core object | 34 | `internal/app/ebpf/forward-tc-bpf.c:7969-8636` |
+| BPF programs, XDP core object | 8 | `internal/app/ebpf/forward-xdp-bpf.c:4033-4081` |
 | BPF programs, XDP plugin dispatcher | 2 | `internal/app/ebpf/plugin-xdp-dispatcher-bpf.c:194,227` |
 | BPF programs, kfunc probes | 3 objects x 1 (`veer_kfuncs_probe`) | `internal/app/ebpf/veer-kfuncs-*.c` |
-| Maps declared, TC object | 57 (+ `.rodata`) | `forward-tc-bpf.c:761-1319` |
-| Maps declared, XDP object | 35 (+ `.rodata`) | `forward-xdp-bpf.c:447-703` |
+| Maps declared, TC object | 59 (+ `.rodata`) | `forward-tc-bpf.c:761-1335` |
+| Maps declared, XDP object | 37 (+ `.rodata`) | `forward-xdp-bpf.c:447-719` |
 | Maps declared, dispatcher | 6 | `plugin-xdp-dispatcher-bpf.c:61-100` |
 | Load-time `.rodata` settings | 1 (`forward_load_traffic_stats`) | `forward-tc-bpf.c:404`, `forward-xdp-bpf.c:307` |
 | Load-time instruction rewrites | 2 (setting fold, coarse clock) | `internal/app/kernel_load_settings_linux.go:53`, `internal/app/kernel_tc_clock_linux.go:27` |
@@ -55,7 +55,7 @@ Shared headers (`internal/app/ebpf/include/`):
   (5 x u32 = 20 bytes) and helper pointers by `BPF_FUNC_*` id
   (`include/bpf_helpers.h:6-47`). No libbpf headers, no BTF-defined maps.
 - `forward_common.h`: helpers shared by TC and XDP, including the flow
-  copy/session protocol (`include/forward_common.h:715-912`), NAT peer
+  copy/session protocol (`include/forward_common.h:815-1012`), NAT peer
   reservation (`:560-640`), occupancy counters (`:474-523`), NAT port window
   from `nat_config_v4` (`:341-356`).
 - `forward_flow_time.h`: `forward_flow_idle_expired` (`include/forward_flow_time.h:9-12`).
@@ -91,7 +91,7 @@ three core objects; `scripts/build-kfuncs-probes.sh` compiles the probes.
 "5.10 rejects its atomics, and the code it emits for the larger programs no
 longer passes the 5.15.0-25 verifier" (`scripts/build-ebpf.sh:7-10`). The
 `forward_common.h` NAT reservation relies on BPF v1 semantics (no CAS, only
-`BPF_NOEXIST` inserts order mappings; `include/forward_common.h:572-575`).
+`BPF_NOEXIST` inserts order mappings; `include/forward_common.h:672-675`).
 
 Clang versions: CI installs the distro `clang` on `ubuntu-latest`
 (`.github/workflows/release.yml:22,34`; `plugin-release.yml:30,70,86,...`), so
@@ -178,10 +178,10 @@ suffix (`kernel_runtime_linux.go:26-54`, `kernel_tc_icmp_error_linux.go:14-16`,
 | 33 | `fragment_forward_v4` | 8583 | `tc_fragment_chain_v4[0]` |
 | 34 | `fragment_reply_v4` | 8589 | `tc_fragment_chain_v4[1]` |
 
-License section `"GPL"` (`forward-tc-bpf.c:8595`).
+License section `"GPL"` (`forward-tc-bpf.c:8642`).
 
 XDP object: all eight programs are in `SEC("xdp")` (one ELF section, several
-functions), type `BPF_PROG_TYPE_XDP` (`forward-xdp-bpf.c:3985-4033`); names in
+functions), type `BPF_PROG_TYPE_XDP` (`forward-xdp-bpf.c:4033-4081`); names in
 `kernel_runtime_xdp_linux.go:32-39`:
 
 | Program | Line | `xdp_prog_chain` slot |
@@ -195,7 +195,7 @@ functions), type `BPF_PROG_TYPE_XDP` (`forward-xdp-bpf.c:3985-4033`); names in
 | `forward_xdp_v6_fullnat_forward` | 4027 | 5 |
 | `forward_xdp_v6_fullnat_reply` | 4033 | 6 |
 
-Slot enum: `forward-xdp-bpf.c:706-714`; Go: `kernel_runtime_xdp_linux.go:52-58`.
+Slot enum: `forward-xdp-bpf.c:722-730`; Go: `kernel_runtime_xdp_linux.go:52-58`.
 
 Dispatcher: `veer_xdp_plugin_continue` in `SEC("xdp/veer_plugin_continue")`
 (`plugin-xdp-dispatcher-bpf.c:194`) and `veer_xdp_plugin_dispatch` in
@@ -209,10 +209,10 @@ kfunc probes: one program `veer_kfuncs_probe` in `SEC("tc")` per object
 
 ### 1.5 Tail-call (prog-array) layout
 
-`tc_prog_chain_v4` — `PROG_ARRAY`, 111 entries (`forward-tc-bpf.c:954-959`;
+`tc_prog_chain_v4` — `PROG_ARRAY`, 111 entries (`forward-tc-bpf.c:970-975`;
 `pluginTCPipelineProgramArrayEntries = 111`, `internal/app/plugin_runtime.go:49`).
 The 111-entry layout is plugin ABI v2: plugin objects receive this map by
-replacement and tail-call its continue slots (`forward-tc-bpf.c:938-946`).
+replacement and tail-call its continue slots (`forward-tc-bpf.c:954-962`).
 
 | Slot | Program | Installed when |
 | --- | --- | --- |
@@ -235,24 +235,24 @@ replacement and tail-call its continue slots (`forward-tc-bpf.c:938-946`).
 | 78 | `reply_ingress_v4_plugin_post_apply_continue` | pipeline only |
 | 79-110 | reserved | never |
 
-Enum `forward-tc-bpf.c:1321-1340`; Go constants `kernel_runtime_linux.go:103-139`;
+Enum `forward-tc-bpf.c:1337-1356`; Go constants `kernel_runtime_linux.go:103-139`;
 installed by `configureTCKernelProgramChain` (`kernel_runtime_linux.go:3750-3813`).
 
 Other TC chains (separate so plugins keep the 111-slot layout):
 
 | Map | Entries | Slot -> program | Installer |
 | --- | --- | --- | --- |
-| `tc_icmp_error_chain_v4` | 2 (`forward-tc-bpf.c:967-972`) | 0 `icmp_error_forward_v4`, 1 `icmp_error_reply_v4` | `kernel_tc_icmp_error_linux.go:24-34` (skipped if absent) |
+| `tc_icmp_error_chain_v4` | 2 (`forward-tc-bpf.c:983-988`) | 0 `icmp_error_forward_v4`, 1 `icmp_error_reply_v4` | `kernel_tc_icmp_error_linux.go:24-34` (skipped if absent) |
 | `tc_fragment_chain_v4` | 2 (`:1021-1026`) | 0 `fragment_forward_v4`, 1 `fragment_reply_v4` | `kernel_tc_fragment_linux.go:45-57` (skipped if absent) |
 | `tc_egress_nat_new_chain_v4` | 1 (`:980-985`) | 0 `forward_ingress_v4_egress_nat_new` | `kernel_tc_egress_nat_new_linux.go:21-29` (required) |
 | `tc_plugin_hooks_v4` | 384 = 2 banks x 6 stages x 32 (`:947-952,1028-1033`) | `slot = bank*192 + stage*32 + position`; stages: pre_forward 0, post_lookup 1, post_apply 2, pre_reply 3, post_reply 4, reply_apply 5 (`:1342-1349`) | plugin pipeline reconcile (`kernel_plugin_pipeline_linux.go`) |
 
 Per-interface hook limit is 8 per stage (`FORWARD_TC_PLUGIN_STAGE_INTERFACE_MAX`,
-`forward-tc-bpf.c:948`), bounded by the kernel's 33 tail-call limit on the
+`forward-tc-bpf.c:964`), bounded by the kernel's 33 tail-call limit on the
 plugin path (project note: the plugin path uses exactly 33 tail calls; do not
 add hops).
 
-XDP core `xdp_prog_chain`: 7 entries (`forward-xdp-bpf.c:587-592`), installed
+XDP core `xdp_prog_chain`: 7 entries (`forward-xdp-bpf.c:603-608`), installed
 by `configureXDPProgramChain` (`kernel_runtime_xdp_linux.go:1874-1907`).
 
 XDP dispatcher `xdp_prog_chain`: 24 entries (plugin ABI), only slot 7 =
@@ -284,15 +284,15 @@ inside a BPF subprogram; Veer only tail-calls from the program body
 - **IPv4 addresses in rule/flow/NAT/hairpin/local-ip maps are host-order
   `u32`** (`a<<24|b<<16|c<<8|d`), e.g. `kernelPreparedAddr.ipv4Uint32`
   (`internal/app/kernel_prepared_rule.go:46-51`); BPF compares against
-  `bpf_ntohl(ctx->dst_addr)` (`forward-tc-bpf.c:2779-2786`).
-- **Ports are host-order `u16`** (`bpf_ntohs`, `forward-tc-bpf.c:2436-2437`).
+  `bpf_ntohl(ctx->dst_addr)` (`forward-tc-bpf.c:2795-2802`).
+- **Ports are host-order `u16`** (`bpf_ntohs`, `forward-tc-bpf.c:2452-2453`).
   ICMP echo uses `id` as `src_port` and `dst_port = 0` (`:2477-2478`).
 - **IPv6 addresses are 16-byte arrays in network order**
   (`kernel_prepared_rule.go:20-31`).
 - Exceptions: `local_net_key_v4.addr` is network order (LPM trie;
-  `forward-tc-bpf.c:1259-1263`, `internal/app/kernel_local_nets_linux.go:14-19`);
+  `forward-tc-bpf.c:1275-1279`, `internal/app/kernel_local_nets_linux.go:14-19`);
   `tc_fragment_key_v4` addresses and IP id are network order, its value
-  addresses host order (`forward-tc-bpf.c:987-1009`,
+  addresses host order (`forward-tc-bpf.c:1003-1025`,
   `internal/app/kernel_tc_fragment_linux.go:21-41`).
 - Protocol numbers: TCP 6 (default), UDP 17, ICMP 1
   (`kernelRuleProtocol`, `kernel_runtime_linux.go:5282-5291`).
@@ -311,52 +311,54 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `nat_ports_old_v4` | 794 | HASH | -> 1 or adopted | same | same | if old bank |
 | `nat_peers_v4` | 805 | HASH | 131072 -> nat cap | `nat_peer_key_v4`(20) / `nat_peer_value`(16) | BPF; Go deletes orphans | yes (if present) |
 | `nat_peers_old_v4` | 812 | HASH | -> 1 or adopted | same | same | if old bank |
-| `reply_l2_cache_v4` | 819 | LRU_HASH | 131072 | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
-| `tc_l2_cache_v4` | 833 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(20) | BPF only | no |
-| `tc_l2_cache_v6` | 851 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(20) | BPF only | no |
-| `tc_flow_cache_state_v4` | 867 | ARRAY | 1 | u32 / `tc_flow_cache_state_v4`(8) | Go -> BPF | no |
-| `tc_ifindex_hints` | 896 | ARRAY | 65536 | u32 ifindex / u32 hints | Go -> BPF | no |
-| `scratch_flow_v4` | 903 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
-| `scratch_flow_aux_v4` | 910 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
-| `scratch_ctx_v4` | 917 | PERCPU_ARRAY | 1 | u32 / `packet_ctx` | BPF scratch | no |
-| `scratch_fib_v4` | 924 | PERCPU_ARRAY | 1 | u32 / `bpf_fib_lookup`(64) | BPF scratch | no |
-| `scratch_flow_key_v4` | 931 | PERCPU_ARRAY | 1 | u32 / `flow_key_v4` | BPF scratch | no |
-| `tc_prog_chain_v4` | 954 | PROG_ARRAY | 111 | u32 / prog fd | Go (+plugins share) -> BPF | pinned as tail-call holder |
-| `tc_icmp_error_chain_v4` | 967 | PROG_ARRAY | 2 | u32 / prog fd | Go | pinned as tail-call holder |
-| `tc_egress_nat_new_chain_v4` | 980 | PROG_ARRAY | 1 | u32 / prog fd | Go | pinned as tail-call holder |
-| `tc_fragments_v4` | 1011 | LRU_HASH | 4096 | `tc_fragment_key_v4`(16) / `tc_fragment_value_v4`(24) | BPF only | no |
-| `tc_fragment_chain_v4` | 1021 | PROG_ARRAY | 2 | u32 / prog fd | Go | pinned as tail-call holder |
-| `tc_plugin_hooks_v4` | 1028 | PROG_ARRAY | 384 | u32 / prog fd | Go (plugin pipeline) | pinned as tail-call holder |
-| `tc_dispatch_scratch_v4` | 1035 | PERCPU_ARRAY | 1 | u32 / `tc_dispatch_ctx_v4` | BPF | no |
-| `tc_plugin_config_v4` | 1052 | ARRAY | 3 | u32 / `tc_plugin_config_v4`(108) | Go -> BPF | no |
-| `tc_plugin_interfaces_v4` | 1059 | HASH | 4096 | `tc_plugin_if_key_v4`(12) / `tc_plugin_if_value_v4`(24) | Go -> BPF | no |
-| `tc_plugin_ctx_v4` | 1066 | PERCPU_ARRAY | 1 | u32 / `tc_plugin_ctx_v4`(64) | BPF (core + plugins, shared) | no |
-| `tc_dispatch_scratch_v6` | 1073 | PERCPU_ARRAY | 1 | u32 / `tc_dispatch_ctx_v6` | BPF | no |
-| `tc_plugin_ctx_v6` | 1080 | PERCPU_ARRAY | 1 | u32 / `tc_plugin_ctx_v6` | BPF (shared with plugins) | no |
-| `tc_packet_meta_generation_v4` | 1087 | PERCPU_ARRAY | 1 | u32 / u64 | BPF (shared with plugins) | no |
-| `tc_packet_meta_generation_v6` | 1094 | PERCPU_ARRAY | 1 | u32 / u64 | BPF | no |
-| `tc_packet_meta_v4` | 1101 | PERCPU_ARRAY | 32 | u32 / `tc_packet_metadata_value_v1`(80) | BPF | no |
-| `tc_packet_meta_v6` | 1108 | PERCPU_ARRAY | 32 | u32 / same | BPF | no |
-| `tc_plugin_metrics` | 1115 | PERCPU_ARRAY | 192 | u32 / `tc_plugin_metric_value`(64) | BPF -> Go | no |
-| `rules_v6` | 1122 | HASH | 16384 -> rules cap | `rule_key_v6`(24) / `rule_value_v6`(64) | Go -> BPF | no |
-| `flows_v6` | 1129 | HASH | 131072 -> flows cap | `flow_key_v6`(44) / `flow_value_v6`(168) | as `flows_v4` | yes (if present) |
-| `flows_old_v6` | 1136 | HASH | -> 1 or adopted | same | old bank | if non-empty |
-| `nat_ports_v6` | 1143 | HASH | -> nat cap | `nat_port_key_v6`(24) / `nat_port_value_v6`(16) | as v4 | yes (if present) |
-| `nat_ports_old_v6` | 1150 | HASH | -> 1 or adopted | same | | if old bank |
-| `nat_peers_v6` | 1157 | HASH | -> nat cap | `nat_peer_key_v6`(44) / `nat_peer_value`(16) | | yes (if present) |
-| `nat_peers_old_v6` | 1164 | HASH | -> 1 or adopted | same | | if old bank |
+| `nat_port_cursor` | 820 | ARRAY | 1 | u32 / u64 | BPF only (where shared NAT reservations start probing; `forward_common.h`; also in the XDP object) | no |
+| `nat_port_retry` | 828 | LRU_HASH | 8192 | u32 (flow hash) / u32 (port, time) | BPF only (the port a shared NAT reservation took, for its SYN sent again after a reset; `forward_common.h`; also in the XDP object) | no |
+| `reply_l2_cache_v4` | 835 | LRU_HASH | 131072 | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
+| `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(20) | BPF only | no |
+| `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(20) | BPF only | no |
+| `tc_flow_cache_state_v4` | 883 | ARRAY | 1 | u32 / `tc_flow_cache_state_v4`(8) | Go -> BPF | no |
+| `tc_ifindex_hints` | 912 | ARRAY | 65536 | u32 ifindex / u32 hints | Go -> BPF | no |
+| `scratch_flow_v4` | 919 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
+| `scratch_flow_aux_v4` | 926 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
+| `scratch_ctx_v4` | 933 | PERCPU_ARRAY | 1 | u32 / `packet_ctx` | BPF scratch | no |
+| `scratch_fib_v4` | 940 | PERCPU_ARRAY | 1 | u32 / `bpf_fib_lookup`(64) | BPF scratch | no |
+| `scratch_flow_key_v4` | 947 | PERCPU_ARRAY | 1 | u32 / `flow_key_v4` | BPF scratch | no |
+| `tc_prog_chain_v4` | 970 | PROG_ARRAY | 111 | u32 / prog fd | Go (+plugins share) -> BPF | pinned as tail-call holder |
+| `tc_icmp_error_chain_v4` | 983 | PROG_ARRAY | 2 | u32 / prog fd | Go | pinned as tail-call holder |
+| `tc_egress_nat_new_chain_v4` | 996 | PROG_ARRAY | 1 | u32 / prog fd | Go | pinned as tail-call holder |
+| `tc_fragments_v4` | 1027 | LRU_HASH | 4096 | `tc_fragment_key_v4`(16) / `tc_fragment_value_v4`(24) | BPF only | no |
+| `tc_fragment_chain_v4` | 1037 | PROG_ARRAY | 2 | u32 / prog fd | Go | pinned as tail-call holder |
+| `tc_plugin_hooks_v4` | 1044 | PROG_ARRAY | 384 | u32 / prog fd | Go (plugin pipeline) | pinned as tail-call holder |
+| `tc_dispatch_scratch_v4` | 1051 | PERCPU_ARRAY | 1 | u32 / `tc_dispatch_ctx_v4` | BPF | no |
+| `tc_plugin_config_v4` | 1068 | ARRAY | 3 | u32 / `tc_plugin_config_v4`(108) | Go -> BPF | no |
+| `tc_plugin_interfaces_v4` | 1075 | HASH | 4096 | `tc_plugin_if_key_v4`(12) / `tc_plugin_if_value_v4`(24) | Go -> BPF | no |
+| `tc_plugin_ctx_v4` | 1082 | PERCPU_ARRAY | 1 | u32 / `tc_plugin_ctx_v4`(64) | BPF (core + plugins, shared) | no |
+| `tc_dispatch_scratch_v6` | 1089 | PERCPU_ARRAY | 1 | u32 / `tc_dispatch_ctx_v6` | BPF | no |
+| `tc_plugin_ctx_v6` | 1096 | PERCPU_ARRAY | 1 | u32 / `tc_plugin_ctx_v6` | BPF (shared with plugins) | no |
+| `tc_packet_meta_generation_v4` | 1103 | PERCPU_ARRAY | 1 | u32 / u64 | BPF (shared with plugins) | no |
+| `tc_packet_meta_generation_v6` | 1110 | PERCPU_ARRAY | 1 | u32 / u64 | BPF | no |
+| `tc_packet_meta_v4` | 1117 | PERCPU_ARRAY | 32 | u32 / `tc_packet_metadata_value_v1`(80) | BPF | no |
+| `tc_packet_meta_v6` | 1124 | PERCPU_ARRAY | 32 | u32 / same | BPF | no |
+| `tc_plugin_metrics` | 1131 | PERCPU_ARRAY | 192 | u32 / `tc_plugin_metric_value`(64) | BPF -> Go | no |
+| `rules_v6` | 1138 | HASH | 16384 -> rules cap | `rule_key_v6`(24) / `rule_value_v6`(64) | Go -> BPF | no |
+| `flows_v6` | 1145 | HASH | 131072 -> flows cap | `flow_key_v6`(44) / `flow_value_v6`(168) | as `flows_v4` | yes (if present) |
+| `flows_old_v6` | 1152 | HASH | -> 1 or adopted | same | old bank | if non-empty |
+| `nat_ports_v6` | 1159 | HASH | -> nat cap | `nat_port_key_v6`(24) / `nat_port_value_v6`(16) | as v4 | yes (if present) |
+| `nat_ports_old_v6` | 1166 | HASH | -> 1 or adopted | same | | if old bank |
+| `nat_peers_v6` | 1173 | HASH | -> nat cap | `nat_peer_key_v6`(44) / `nat_peer_value`(16) | | yes (if present) |
+| `nat_peers_old_v6` | 1180 | HASH | -> 1 or adopted | same | | if old bank |
 | `scratch_flow_v6` .. `scratch_flow_key_v6` | 1171-1204 | PERCPU_ARRAY | 1 | u32 / v6 equivalents (`fib` = `bpf_fib_lookup`) | BPF | no |
-| `if_parent_v4` | 1206 | HASH | 4096 | u32 child ifindex / u32 parent (bridge) ifindex | Go -> BPF | no |
-| `local_ipv4s_v4` | 1213 | HASH | 4096 | u32 host-order addr / u8 | Go -> BPF | no |
-| `hairpin_v4` | 1244 | HASH, `BPF_F_NO_PREALLOC` | 65536 | `hairpin_key_v4`(8) / `rule_value_v4`(56) | Go -> BPF | no |
-| `hairpin_addrs_v4` | 1252 | ARRAY | 1 | u32 / `hairpin_addrs_v4`(36) | Go -> BPF | no |
-| `local_nets_v4` | 1271 | LPM_TRIE, `BPF_F_NO_PREALLOC` | 1024 | `local_net_key_v4`(8) / u8 | Go -> BPF | no |
-| `local_macs` | 1279 | HASH | 4096 | u32 ifindex / `local_mac_value`(8) | Go -> BPF | no |
-| `nat_config_v4` | 1286 | ARRAY | 1 | u32 / `kernel_nat_config_value_v4`(16) | Go -> BPF | no |
-| `stats_v4` | 1293 | PERCPU_HASH | 16384 -> rules cap | u32 rule_id / `rule_stats_value_v4`(48) | BPF -> Go | yes (unless skip-stats) |
-| `diag_v4` | 1300 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(192) | BPF -> Go | no |
-| `occupancy_v4` | 1307 | ARRAY | 1 | u32 / `kernel_occupancy_value_v4`(32) | both (BPF atomic +-1; Go writes exact counts/capacities) | no |
-| `tc_flow_migration_state` | 1314 | ARRAY | 1 | u32 / u32 flags | Go -> BPF | no |
+| `if_parent_v4` | 1222 | HASH | 4096 | u32 child ifindex / u32 parent (bridge) ifindex | Go -> BPF | no |
+| `local_ipv4s_v4` | 1229 | HASH | 4096 | u32 host-order addr / u8 | Go -> BPF | no |
+| `hairpin_v4` | 1260 | HASH, `BPF_F_NO_PREALLOC` | 65536 | `hairpin_key_v4`(8) / `rule_value_v4`(56) | Go -> BPF | no |
+| `hairpin_addrs_v4` | 1268 | ARRAY | 1 | u32 / `hairpin_addrs_v4`(36) | Go -> BPF | no |
+| `local_nets_v4` | 1287 | LPM_TRIE, `BPF_F_NO_PREALLOC` | 1024 | `local_net_key_v4`(8) / u8 | Go -> BPF | no |
+| `local_macs` | 1295 | HASH | 4096 | u32 ifindex / `local_mac_value`(8) | Go -> BPF | no |
+| `nat_config_v4` | 1302 | ARRAY | 1 | u32 / `kernel_nat_config_value_v4`(16) | Go -> BPF | no |
+| `stats_v4` | 1309 | PERCPU_HASH | 16384 -> rules cap | u32 rule_id / `rule_stats_value_v4`(48) | BPF -> Go | yes (unless skip-stats) |
+| `diag_v4` | 1316 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(192) | BPF -> Go | no |
+| `occupancy_v4` | 1323 | ARRAY | 1 | u32 / `kernel_occupancy_value_v4`(32) | both (BPF atomic +-1; Go writes exact counts/capacities) | no |
+| `tc_flow_migration_state` | 1330 | ARRAY | 1 | u32 / u32 flags | Go -> BPF | no |
 | `.rodata` | - | ARRAY (frozen) | 1 | `forward_load_traffic_stats` u32 | Go at load | no |
 
 Maps the core object shares with TC plugin objects by `MapReplacements`
@@ -518,7 +520,7 @@ NAT port `mode` (`forward-tc-bpf.c:709-711`; Go `kernel_runtime_linux.go:163-167
 `nat_config_v4.pad0` flags (`forward-tc-bpf.c:714-715`; Go `kernel_runtime_linux.go:185-188`,
 written at `:5545-5564`): `TC_REDIRECT_NEIGH_FAST 0x1`
 (`kernel_tc_redirect_neigh_fast`), `TC_REPLY_L2_CACHE 0x2` (`kernel_tc_reply_l2_cache`).
-BPF reads `cfg->pad0` (`forward-tc-bpf.c:3747-3754`).
+BPF reads `cfg->pad0` (`forward-tc-bpf.c:3763-3770`).
 
 Migration flags (`tc_flow_migration_state`, `xdp_flow_migration_state`):
 `V4_OLD 0x1, V6_OLD 0x2` (`forward-tc-bpf.c:718-719`, `forward-xdp-bpf.c:422-423`;
@@ -526,14 +528,21 @@ Go `kernel_runtime_linux.go:180-183`, `kernel_runtime_xdp_linux.go:76-79`).
 Bank ids `ACTIVE 0, OLD 1`; `FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT 0x80`
 is an internal marker (`forward-tc-bpf.c:712-717`).
 
-`tc_ifindex_hints` bits (`forward-tc-bpf.c:882-894`; Go
+`tc_ifindex_hints` bits (`forward-tc-bpf.c:898-910`; Go
 `internal/app/kernel_tc_ifindex_hints_linux.go:12-24`): v4 rule forms
 `EXACT 0x1, ANY_ADDR 0x2, ANY_PORT 0x4, ANY 0x8` (v6 forms shifted by 4),
 `HAS_PARENT 0x100, FULL_CONE 0x200, HAIRPIN 0x400, KNOWN 0x80000000`. An entry
 without `KNOWN` (fresh map, ifindex >= 65536) makes BPF try every form
-(`forward-tc-bpf.c:2696-2715`). Go writes all 65536 entries each sync
+(`forward-tc-bpf.c:2712-2731`). Go writes all 65536 entries each sync
 (`kernel_tc_ifindex_hints_linux.go:100-116`), widening before map changes and
-narrowing after (`:118-158`).
+narrowing after (`:118-158`). Rust writes all of a map once, then only the
+entries whose hints change (keyed by the map's kernel ID; a failed write
+forgets the record, so the next sync writes all again). It also clears an
+inactive plugin hook chain once per hook map instead of on every reconcile,
+and while the planner runs over the rules, supports_rule shares one prepare
+context (interface, address and route lookups) between rules. With 1000
+kernel rules this took a rule write through the API from about 205 ms
+(210 ms daemon CPU) to about 78 ms (80-100 ms).
 
 ### 2.5 Map sizing (map_profile)
 
@@ -584,7 +593,7 @@ Code: `internal/kernelcap/capacity.go`, `capacity_linux.go`; wrappers
 - Declared `volatile const __u32 forward_load_traffic_stats = 0;` in both core
   objects (`forward-tc-bpf.c:404-405`, `forward-xdp-bpf.c:307-308`). Gates
   byte counting and the `TRAFFIC_STATS` flag tests (`forward-tc-bpf.c:737-759`;
-  `include/forward_common.h:459-461`).
+  `include/forward_common.h:559-561`).
 - Go sets it via `CollectionSpec.Variables[...].Set(u32)` and refuses to load
   if the variable is missing or not constant (`internal/app/kernel_load_settings_linux.go:18-39`).
   cilium/ebpf freezes `.rodata` (`BPF_MAP_FREEZE`) after load, so the verifier
@@ -668,15 +677,15 @@ instructions (plus only the rewrites in 3.1/3.2):
 
 - No BPF-to-BPF calls on forwarding paths: before 6.x precision tracking at a
   call boundary defeats pruning and `forward_ingress_v4_egress_nat` exceeds
-  1M insns on 5.15.0-25 (`forward-tc-bpf.c:3990-3997`).
+  1M insns on 5.15.0-25 (`forward-tc-bpf.c:4037-4044`).
 - New egress-NAT flows are a separate program/chain so NAT port probes do not
-  multiply the verifier walk (`forward-tc-bpf.c:7841-7848`;
+  multiply the verifier walk (`forward-tc-bpf.c:7888-7895`;
   `kernel_tc_egress_nat_new_linux.go:5-11`).
 - NAT peer probe rounds limited to 1 to keep inlined probe code in budget
   (`forward-tc-bpf.c:693-701`); XDP manually unrolls 32 probe attempts
   (`forward-xdp-bpf.c:396-408`).
 - `asm volatile("" : "+r"(ptr))` barriers to hide condition-picked pointers
-  before null tests for 5.10/5.15/<6.10 verifiers (e.g. `forward-tc-bpf.c:2824-2826,
+  before null tests for 5.10/5.15/<6.10 verifiers (e.g. `forward-tc-bpf.c:2840-2842,
   4800-4808, 6635`).
 
 ### 3.7 Map-side runtime state written right after load (TC rebuild)
@@ -809,7 +818,7 @@ ahead of the core's priority 10.
 - Detach: `LinkSetXdpFdWithFlags(link, -1, flags)` (`detachXDPAttachment`, `:2541-2547`).
 - Health: `IFLA_XDP` attached + mode + prog id, else `QueryPrograms`
   (`xdpAttachmentExists`, `:2494-2539`).
-- `xdp_redirect_map` (DEVMAP_HASH, `forward-xdp-bpf.c:580-585`) holds
+- `xdp_redirect_map` (DEVMAP_HASH, `forward-xdp-bpf.c:596-601`) holds
   `ifindex -> ifindex` for every required egress interface (`syncXDPRedirectMap`,
   `kernel_runtime_xdp_linux.go:2097-2137`).
 - veth NAT redirect requires kernel >= 5.11 (`:72-73,3038-3052`).
@@ -822,7 +831,7 @@ ahead of the core's priority 10.
 - `xdp_plugin_config` key 0 = header (active bank), keys 1/2 = bank configs;
   Go writes the inactive bank then flips the header
   (`plugin-xdp-dispatcher-bpf.c:20-29`; `kernel_plugin_xdp_linux.go:46-50`).
-  Same two-bank scheme for `tc_plugin_config_v4` (`forward-tc-bpf.c:1042-1057`;
+  Same two-bank scheme for `tc_plugin_config_v4` (`forward-tc-bpf.c:1058-1073`;
   `kernel_plugin_pipeline_linux.go:33-37`), with a 25 ms update grace
   (`kernelPluginPipelineUpdateGrace`, `kernel_plugin_pipeline_linux.go:29`).
 - Hot-restart takeover uses a raw `RTM_SETLINK` with `IFLA_XDP_FD`,
@@ -911,9 +920,9 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
 
 - BPF looks a flow up in the active bank, then in the old bank only if the
   family's migration flag is set (`lookup_flow_v4_active_or_old`,
-  `forward-tc-bpf.c:1997-2012`). New flows always go to the active bank; NAT
+  `forward-tc-bpf.c:2013-2028`). New flows always go to the active bank; NAT
   ports and peers live in the bank of their flow; a port the old bank holds
-  exclusively is skipped by new reservations (`include/forward_common.h:560-608`).
+  exclusively is skipped by new reservations (`include/forward_common.h:660-708`).
 - Flags are written only at rebuild (`configureTCFlowMigrationState`,
   `kernel_runtime_linux.go:3815-3824`, `configureXDPFlowMigrationState`,
   `kernel_runtime_xdp_linux.go:1909-1918`) and never cleared in between; an
@@ -931,7 +940,7 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
 
 | Mechanism | Value | Source |
 | --- | --- | --- |
-| Monitor tick | 2 s | `procmgr.go:5057` |
+| Monitor tick | 2 s (Rust: on its own `veer-monitor` thread, not a runtime timer plus a blocking task) | `procmgr.go:5057` |
 | Kernel maintenance | 10 s, env `VEER_KERNEL_MAINTENANCE_INTERVAL_MS` (legacy `FORWARD_...`) | `procmgr.go:85,110-111,224-233` |
 | Stats refresh | 5 s (demand window 15 s) | `procmgr.go:81-82` |
 | Attachment check / heal backoff | 15 s / 30 s | `procmgr.go:88-89` |
@@ -1004,10 +1013,15 @@ was not inventoried.
   `KernelNATPortWindow`, `internal/netutil/nat.go:38-62`).
 - Written to `nat_config_v4 {port_min, port_max, pad0=flags, 0}`; BPF uses
   `port_min` if in [1024, 65535] and `port_max` if in [port_min, 65535], else
-  20000/65535 (`include/forward_common.h:341-356`).
-- BPF reservation: randomized start, stride from `nat_probe_stride`, 3 rounds
-  x 64-port window for exclusive ports, 1 round for shared-port peers
-  (`forward-tc-bpf.c:688-711`; `include/forward_nat_probe.h`); XDP 32 attempts.
+  20000/65535 (`include/forward_common.h:441-456`).
+- BPF reservation: exclusive (full cone) ports from a hashed start with a
+  stride from `nat_probe_stride`, 3 rounds x 64-port window
+  (`include/forward_nat_probe.h`). Shared ports (symmetric egress NAT, full
+  NAT forwards) keep the client's port if it is in the window, else give a
+  SYN sent again within 1 s the port its flow took (`nat_port_retry`), else
+  probe upwards from `nat_port_cursor`, which moves past each port taken, so
+  ports are taken in turn (`include/forward_common.h`, the comment before
+  `lookup_nat_port_cursor`). XDP 32 attempts.
 
 ### 5.7 Flow cache
 
@@ -1030,7 +1044,7 @@ For each IPv4 port forward, when any egress NAT rule exists, Go writes
 under every IPv4 address of the inbound interface. `hairpin_addrs_v4` lists up
 to 8 addresses (count > 8 means "always look up"). Entries are added before
 the address list and stale ones removed after
-(`internal/app/kernel_hairpin_linux.go:37-158`; BPF `forward-tc-bpf.c:1220-1257,2716-2777`).
+(`internal/app/kernel_hairpin_linux.go:37-158`; BPF `forward-tc-bpf.c:1236-1273,2716-2777`).
 Best effort: failures are logged only (`:199-219`).
 
 ### 5.9 Other per-reconcile maps

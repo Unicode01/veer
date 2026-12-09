@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -75,6 +75,10 @@
       "control.sockets",
       "control.workers",
       "dataplane.packet_metadata.v1",
+      "dataplane.policy.v1",
+      "dataplane.egress_targets.v1",
+      "dataplane.flow_evict.v1",
+      "dataplane.accounting.v1",
       "dataplane.kfuncs.handoff.v1",
       "dataplane.kfuncs.handoff_ingress.v1",
       "dataplane.kfuncs.wan.v1",
@@ -97,7 +101,9 @@
       "plans.core.v1",
       "ui.assets.v1",
       "ui.bridge.v1",
-      "ui.capabilities.v1"
+      "ui.capabilities.v1",
+      "ui.navigate.v1",
+      "ui.dashboard_widgets.v1"
     ]
   },
   "tc_pipeline": {
@@ -433,6 +439,52 @@
         ],
         "phases": [
           "registration",
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "dataplane.accounting.read",
+        "permissions": [
+          "dataplane.accounting_read"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "dataplane.egressTargets.list",
+        "any_permissions": [
+          "dataplane.flow_evict",
+          "dataplane.accounting_read"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "dataplane.flows.evict",
+        "permissions": [
+          "dataplane.flow_evict"
+        ],
+        "phases": [
           "runtime"
         ],
         "contexts": [
@@ -3097,6 +3149,9 @@
     "crypto.md5",
     "crypto.randomBytes",
     "crypto.sha256File",
+    "dataplane.accounting.read",
+    "dataplane.egressTargets.list",
+    "dataplane.flows.evict",
     "ebpf.loadObject",
     "ebpf.mapClear",
     "ebpf.mapDelete",
@@ -3281,7 +3336,8 @@
     "host_methods": [
       "notify",
       "notifyError",
-      "headerActions"
+      "headerActions",
+      "navigate"
     ],
     "max_header_actions": 2,
     "max_primary_actions": 1,

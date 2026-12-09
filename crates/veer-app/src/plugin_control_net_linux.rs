@@ -1160,7 +1160,7 @@ pub fn plugin_control_net_route_occupies_slot(route: &Route, desired: &Route, re
     if route.table != desired.table || route.priority != desired.priority || route.tos != desired.tos {
         return false;
     }
-    if !plugin_control_net_ip_net_equal(route.dst.as_ref(), desired.dst.as_ref()) {
+    if !plugin_control_net_route_dst_equal(route.dst.as_ref(), desired.dst.as_ref()) {
         return false;
     }
     if desired.multi_path.is_empty() && desired.link_index != 0 && route.link_index != desired.link_index {
@@ -1170,6 +1170,18 @@ pub fn plugin_control_net_route_occupies_slot(route: &Route, desired: &Route, re
         return false;
     }
     true
+}
+
+/// A route's destination as the slot sees it: a request for a default
+/// route carries none, while the kernel dumps one with a zero destination
+/// (as iproute2 shows it). Go compared them as they were, so a snapshot never
+/// found a default route, and every replace of one rewrote it.
+pub fn plugin_control_net_route_dst_equal(route: Option<&IpNet>, desired: Option<&IpNet>) -> bool {
+    let default = |dst: Option<&IpNet>| !matches!(dst, Some(dst) if dst.prefix_len > 0);
+    if default(route) || default(desired) {
+        return default(route) && default(desired);
+    }
+    plugin_control_net_ip_net_equal(route, desired)
 }
 
 /// Go `pluginControlNetIPNetEqual` (also `pluginControlNetOptionalIPNetEqual`).
@@ -1384,6 +1396,9 @@ pub fn plugin_control_net_link_info_with(link: &Link, addrs: &[netlink::Addr], l
     info
 }
 
+/// The metric the kernel gives an IPv6 route added without one.
+pub const IP6_RT_PRIO_USER: i32 = 1024;
+
 /// Go `pluginControlNetRoute`: the netlink route of a request.
 pub fn plugin_control_net_route(req: &PluginControlNetRouteRequest) -> Result<Route> {
     let req = validate_plugin_control_route_request(req)?;
@@ -1435,7 +1450,14 @@ pub fn plugin_control_net_route(req: &PluginControlNetRouteRequest) -> Result<Ro
         Ok((_, network)) if is_v6(&network.ip) => netlink::FAMILY_V6,
         _ => netlink::FAMILY_V4,
     };
-    if req.scope != 0 {
+    if route.family == netlink::FAMILY_V6 {
+        // The kernel keeps an IPv6 route asked for with metric 0 at 1024 and
+        // every IPv6 route at universe scope. Ask for what it keeps, so a
+        // snapshot of the slot finds the route this request installs.
+        if route.priority == 0 {
+            route.priority = IP6_RT_PRIO_USER;
+        }
+    } else if req.scope != 0 {
         route.scope = req.scope as u8;
     }
     Ok(route)

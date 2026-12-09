@@ -992,7 +992,7 @@ pub use self::linux::DHCPv4Manager;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::iface_events::InterfaceCheckGate;
+    use crate::iface_events::{interface_reopen_delay, InterfaceCheckGate, InterfaceWatch};
     use crate::router_advertisement::is_link_gone_or_down_error;
     use crate::{iface_lookup, sys};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -1034,6 +1034,8 @@ mod linux {
         }
 
         fn run(&self) {
+            let watch = InterfaceWatch::new();
+            let mut failures = 0u32;
             while !self.runner.stop.is_stopped() {
                 let config = self.snapshot();
                 let sticky = self.lock().sticky_ifaces.clone();
@@ -1041,12 +1043,14 @@ mod linux {
                     Ok(sockets) => sockets,
                     Err(err) => {
                         self.log_issue(&format!("open socket: {err:#}"));
-                        if self.runner.stop.wait_timeout(Duration::from_secs(2)) {
+                        failures = failures.saturating_add(1);
+                        if self.runner.wait_reopen(&watch, interface_reopen_delay(failures)) {
                             return;
                         }
                         continue;
                     }
                 };
+                failures = 0;
                 {
                     let states: Vec<&DHCPv4State> = sockets.iter().map(|s| &s.state).collect();
                     let sticky = managed_network_dhcpv4_sticky_interfaces_from_states(&states);
@@ -1055,14 +1059,14 @@ mod linux {
                     state.current_fds = sockets.iter().map(|s| s.fd.as_raw_fd()).collect();
                     state.listening_since = Some(Instant::now());
                 }
-                self.serve(&config, &sockets);
+                self.serve(&config, &sockets, &watch);
                 self.lock().current_fds.clear();
                 drop(sockets);
             }
         }
 
         /// One socket set's receive loop; returns to reopen or stop.
-        fn serve(&self, config: &DHCPv4Config, sockets: &[Socket]) {
+        fn serve(&self, config: &DHCPv4Config, sockets: &[Socket], watch: &InterfaceWatch) {
             let mut poll_fds: Vec<libc::pollfd> = sockets
                 .iter()
                 .map(|s| libc::pollfd {
@@ -1073,13 +1077,14 @@ mod linux {
                 .collect();
             let states: Vec<&DHCPv4State> = sockets.iter().map(|s| &s.state).collect();
             let mut interfaces = InterfaceCheckGate::default();
-            let mut sockets_need_reopen = || {
+            let sockets_need_reopen = |interfaces: &mut InterfaceCheckGate| {
                 interfaces.run(Instant::now(), || {
                     managed_network_dhcpv4_sockets_need_reopen(config, &states, self.host.as_ref())
                 })
             };
             while !self.runner.stop.is_stopped() {
-                let ready = match self.runner.wake.wait(&mut poll_fds, Duration::from_secs(2)) {
+                let timeout = interfaces.wait_timeout(Instant::now());
+                let ready = match self.runner.wake.wait_or_interface_change(&mut poll_fds, watch, timeout) {
                     Ok((_, true)) => return,
                     Ok((ready, false)) => ready,
                     Err(err) => {
@@ -1091,7 +1096,7 @@ mod linux {
                     }
                 };
                 if ready == 0 {
-                    if sockets_need_reopen() {
+                    if sockets_need_reopen(&mut interfaces) {
                         return;
                     }
                     continue;
@@ -1152,7 +1157,7 @@ mod linux {
                         Err(err) => self.log_issue(&format!("{err:#}")),
                     }
                 }
-                if reopen || sockets_need_reopen() {
+                if reopen || sockets_need_reopen(&mut interfaces) {
                     return;
                 }
             }

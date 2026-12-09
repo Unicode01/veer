@@ -9,7 +9,7 @@ use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{js, json, MsgKind, Outcome, Value};
 
 use crate::codec::*;
-use crate::{decode_tunnel_config_hex, PppoeClient, ETH_P_PPP_DISC as DISC, ETH_P_PPP_SESS as SESS};
+use crate::{decode_tunnel_config_hex, lease, PppoeClient, ETH_P_PPP_DISC as DISC, ETH_P_PPP_SESS as SESS};
 
 const SESSION_ID: u64 = 0x0010;
 const PEER_LCP_ID: u64 = 0x31;
@@ -1517,6 +1517,92 @@ fn chap_dial_keepalive_and_secret_boundary() {
     assert_eq!(keepalive["session_id"], SESSION_ID);
 }
 
+/// The keepalive records written since the calls were cleared.
+fn keepalive_writes(t: &T) -> usize {
+    t.h.fake.calls_to("resources.set").iter().filter(|args| js::text(&args[0]) == "sessions" && js::text(&args[1]) == "keepalive").count()
+}
+
+#[test]
+fn a_healthy_keepalive_is_written_on_change_and_then_every_minute() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.seed_up_session(json!({}));
+    t.h.fake.clear_calls();
+    t.timer("lcp_echo", echo_payload(json!({"keepalive_adaptive": false})));
+    assert_eq!(keepalive_writes(&t), 1, "the first success is written");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    for _ in 0..3 {
+        t.refire("lcp_echo");
+    }
+    assert_eq!(keepalive_writes(&t), 1, "an unchanged healthy session is not written again within the refresh");
+
+    // A missed echo is written at once, and so is the recovery after it.
+    t.w().o.echo_replies = false;
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 2);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_timeout");
+    t.w().o.echo_replies = true;
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 3, "the recovery replaces the failure record at once");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 3);
+
+    // Past the refresh the healthy record is written again.
+    let mut payload = t.timer_payload("lcp_echo");
+    payload["keepalive_recorded_ms"] = js::num(now() - lease::KEEPALIVE_RECORD_REFRESH_MS - 1.0);
+    t.timer("lcp_echo", payload);
+    assert_eq!(keepalive_writes(&t), 4);
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 4);
+}
+
+#[test]
+fn a_keepalive_stores_the_profile_password_only_when_it_changes() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.seed_up_session(json!({}));
+    t.set("profiles", "default", json!({"interface": "eth0", "username": "user", "password": "first-pass"}));
+    t.h.fake.clear_calls();
+    let secret_sets = |t: &T| t.h.fake.calls_to("secret.set").len();
+    t.timer("lcp_echo", echo_payload(json!({})));
+    assert_eq!(secret_sets(&t), 1, "the first load stores the password");
+    assert_eq!(t.w().secrets.get("pppoe-password-default"), Some(&json!("first-pass")));
+    for _ in 0..5 {
+        t.refire("lcp_echo");
+    }
+    assert_eq!(secret_sets(&t), 1, "an unchanged password is not stored again on every echo");
+
+    t.set("profiles", "default", json!({"interface": "eth0", "username": "user", "password": "second-pass"}));
+    t.refire("lcp_echo");
+    assert_eq!(secret_sets(&t), 2, "a changed password is stored");
+    assert_eq!(t.w().secrets.get("pppoe-password-default"), Some(&json!("second-pass")));
+    t.refire("lcp_echo");
+    assert_eq!(secret_sets(&t), 2);
+}
+
+#[test]
+fn keepalive_record_plan_skips_only_a_fresh_unchanged_success() {
+    let ok = json!({"phase": "keepalive_ok", "session_id": 7, "ac_mac": "02:00:00:00:00:01", "keepalive_failures": 0});
+    let (write, first) = lease::keepalive_record_plan(&json!({"session_id": 7}), &ok, 1000.0);
+    assert!(write);
+    assert_eq!(first["keepalive_recorded"], "ok:7:02:00:00:00:00:01:");
+    assert_eq!(first["keepalive_recorded_ms"], 1000.0);
+    let (write, again) = lease::keepalive_record_plan(&first, &ok, 2000.0);
+    assert!(!write);
+    assert_eq!(again["keepalive_recorded_ms"], 1000.0, "a skipped write keeps the time of the last one");
+    assert!(lease::keepalive_record_plan(&first, &ok, 1000.0 + lease::KEEPALIVE_RECORD_REFRESH_MS).0, "the refresh is due");
+    assert!(lease::keepalive_record_plan(&first, &ok, 500.0).0, "a clock that went back writes");
+    let other_peer = js::merge(&ok, &json!({"ac_mac": "02:00:00:00:00:02"}));
+    assert!(lease::keepalive_record_plan(&first, &other_peer, 2000.0).0, "another peer writes");
+    let peer_traffic = js::merge(&ok, &json!({"liveness": "peer_traffic"}));
+    assert!(lease::keepalive_record_plan(&first, &peer_traffic, 2000.0).0, "a liveness switch writes");
+    let recovered = js::merge(&ok, &json!({"keepalive_confirmation": "recovered"}));
+    let (write, dropped) = lease::keepalive_record_plan(&first, &recovered, 2000.0);
+    assert!(write);
+    assert!(dropped.get("keepalive_recorded").is_none(), "a recovery drops the note");
+    let failed = js::merge(&ok, &json!({"keepalive_failures": 1}));
+    assert!(lease::keepalive_record_plan(&first, &failed, 2000.0).0);
+}
+
 #[test]
 fn keepalive_failure_threshold_recovers_without_redial() {
     let mut t = T::new(auth("none"));
@@ -2191,6 +2277,61 @@ fn tunnel_repair_follows_the_current_interfaces() {
     t.w().link_mut("eth0")["mac"] = json!("02:00:00:00:99:01");
     t.repair();
     assert!(js::text(&t.data("tunnel_configs", "active")["last_repair_error"]).contains("WAN identity changed"));
+}
+
+#[test]
+fn the_tunnel_wakes_the_plugin_when_the_ac_ends_the_session() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+    let repair = t.h.fake.timer("tunnel_repair").unwrap();
+    assert_eq!(repair["delay_ms"], 300000, "only the fallback check is armed: {repair}");
+    t.h.ring("session_end", &["0100000034120000".to_string()]).unwrap();
+    assert!(!t.has_timer("redial_retry"), "a wake without a count changes nothing");
+    t.set_session_events(1, 1, 0);
+    t.h.ring("session_end", &["0200000034120000".to_string()]).unwrap();
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "redial_wait", "{keepalive}");
+    assert_eq!(keepalive["redial_trigger"], "ac_terminate");
+    assert!(t.has_timer("redial_retry"));
+    assert_eq!(t.session_events(), (0, 0, 0), "an event is handled once");
+    assert!(!t.has_timer("tunnel_repair"), "the ended session's tunnel needs no checks");
+}
+
+#[test]
+fn link_events_of_the_tunnel_interfaces_repair_it() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+    let installed = t.last_put();
+    assert_ne!(installed, zero());
+    assert_eq!(t.h.emit("net.link", json!({"operation": "update", "name": "eth9", "ifindex": 99})).unwrap(), 1);
+    assert!(!t.has_timer("tunnel_event"), "another interface needs no repair");
+
+    t.w().link_mut("veerlocal0")["up"] = json!(false);
+    t.h.emit("net.link", json!({"operation": "update", "name": "veerlocal0", "admin_up": false})).unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_event").unwrap()["delay_ms"], 250);
+    t.h.fake.edit_timer("tunnel_event", |timer| timer["delay_ms"] = json!(1234));
+    t.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_event").unwrap()["delay_ms"], 1234, "a pending repair is not pushed back");
+    t.h.fire_timer("tunnel_event").unwrap();
+    assert_eq!(t.last_put(), zero(), "a down endpoint must deactivate the tunnel");
+    // A failed repair retries with backoff until it works.
+    assert_eq!(t.h.fake.timer("tunnel_retry").unwrap()["delay_ms"], 2000);
+    t.h.fire_timer("tunnel_retry").unwrap();
+    assert_eq!(t.h.fake.timer("tunnel_retry").unwrap()["delay_ms"], 4000);
+    t.w().link_mut("veerlocal0")["up"] = json!(true);
+    t.h.fire_timer("tunnel_retry").unwrap();
+    assert_eq!(t.last_put(), installed, "the endpoint is back");
+    assert!(!t.has_timer("tunnel_retry"), "a working tunnel needs no retry");
+
+    // A resync stands for events that may be lost, of any interface.
+    t.h.emit("net.link", json!({"operation": "resync", "reason": "test"})).unwrap();
+    assert!(t.has_timer("tunnel_event"));
+    t.run("disconnect", json!({"interface": "eth0", "profile_key": "default"}));
+    for timer in ["tunnel_event", "tunnel_retry", "tunnel_repair"] {
+        assert!(!t.has_timer(timer), "disconnect clears {timer}");
+    }
+    t.h.emit("net.link", json!({"operation": "update", "name": "veerlocal0"})).unwrap();
+    assert!(!t.has_timer("tunnel_event"), "no tunnel, nothing to repair");
 }
 
 #[test]

@@ -400,7 +400,8 @@ pub fn clone_plugin_map_in_refs(refs: &[LoadedPluginObjectRef], plugin_id: &str,
 }
 
 /// Go `readPluginRingBuffer`: records until the limits, the first wait up
-/// to the timeout, the rest without waiting.
+/// to the timeout (or, with a wake latch, until records or the latch), the
+/// rest without waiting.
 pub fn read_plugin_ring_buffer(m: &Map, map_name: &str, request: &PluginEBPFRingReadRequest) -> Result<PluginEBPFRingReadResult> {
     if request.max_records < 1 || request.max_records > PLUGIN_CONTROL_RING_MAX_RECORDS {
         return Err(anyhow!("ring read record limit must be between 1 and {PLUGIN_CONTROL_RING_MAX_RECORDS}"));
@@ -412,7 +413,10 @@ pub fn read_plugin_ring_buffer(m: &Map, map_name: &str, request: &PluginEBPFRing
         return Err(anyhow!("ring read timeout must be between 1 and 15000 ms"));
     }
     let mut reader = veer_ebpf::ringbuf::Reader::new(m).map_err(|err| anyhow!("open ring buffer map {map_name}: {err}"))?;
-    reader.set_deadline(Some(Instant::now() + Duration::from_millis(request.timeout_ms as u64)));
+    match request.wake.as_ref().and_then(|latch| latch.poll_fd()) {
+        Some(fd) => reader.add_wake_fd(fd).map_err(|err| anyhow!("open ring buffer map {map_name}: {err}"))?,
+        None => reader.set_deadline(Some(Instant::now() + Duration::from_millis(request.timeout_ms as u64))),
+    }
     let mut result = PluginEBPFRingReadResult::default();
     while (result.records.len() as i64) < request.max_records {
         let record = match reader.read() {

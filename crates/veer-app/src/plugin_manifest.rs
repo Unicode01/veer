@@ -1204,6 +1204,16 @@ pub fn normalize_plugin_hook(hook: &mut PluginHook) -> Result<()> {
         return Err(anyhow!("packet_metadata is only available to tc hooks"));
     }
     hook.packet_metadata = packet_metadata;
+    let policy = normalize_plugin_tokens(&hook.policy, "policy")?;
+    for item in policy.iter() {
+        if item != PLUGIN_HOOK_POLICY_EGRESS && item != PLUGIN_HOOK_POLICY_ACCOUNTING {
+            return Err(anyhow!("policy {} must be one of {PLUGIN_HOOK_POLICY_ACCOUNTING}, {PLUGIN_HOOK_POLICY_EGRESS}", quote(item)));
+        }
+    }
+    if !policy.is_empty() && hook.engine != KERNEL_ENGINE_TC {
+        return Err(anyhow!("policy is only available to tc hooks"));
+    }
+    hook.policy = policy;
     hook.interfaces = normalize_plugin_interface_names(&hook.interfaces)?;
     if hook.binding_required && hook.engine != KERNEL_ENGINE_TC && hook.engine != KERNEL_ENGINE_XDP {
         return Err(anyhow!("binding_required is only available to tc/xdp hooks"));
@@ -1246,6 +1256,12 @@ pub fn normalize_plugin_netfilter_placement(hook: &mut PluginHook) -> Result<()>
     hook.namespace = validate_plugin_control_namespace_name(&hook.namespace, true).map_err(|err| wrap("namespace", err))?;
     Ok(())
 }
+
+/// A TC hook's policy declaration (dataplane.policy.v1): it chooses the
+/// packet's egress target.
+pub const PLUGIN_HOOK_POLICY_EGRESS: &str = "egress";
+/// A TC hook's policy declaration: it counts the packet in an accounting group.
+pub const PLUGIN_HOOK_POLICY_ACCOUNTING: &str = "accounting";
 
 /// Go `normalizePluginPacketMetadataBindings`.
 pub fn normalize_plugin_packet_metadata_bindings(values: &[PluginPacketMetadataBinding]) -> Result<GoSlice<PluginPacketMetadataBinding>> {
@@ -1329,7 +1345,103 @@ pub fn normalize_plugin_ui(ui: &mut PluginUI) -> Result<()> {
             return Err(anyhow!("resource_access[{i}].methods: cross-plugin UI access supports only list and get"));
         }
     }
+    ui.navigate = normalize_plugin_ui_navigate(&ui.navigate).map_err(|err| wrap("navigate", err))?;
+    normalize_plugin_ui_dashboard_widgets(ui).map_err(|err| wrap("dashboard_widgets", err))?;
     ui.resolved_sha256 = String::new();
+    Ok(())
+}
+
+/// The core pages a plugin page may link to (ui.navigate.v1).
+pub const PLUGIN_UI_NAVIGATE_CORE_PAGES: &[&str] =
+    &["rules", "sites", "ranges", "managed-networks", "egress-nats", "ipv6-assignments", "plugins", "diagnostics"];
+pub const PLUGIN_UI_NAVIGATE_MAX_TARGETS: usize = 32;
+pub const PLUGIN_UI_DASHBOARD_WIDGETS_MAX: usize = 4;
+
+/// `ui.navigate`: `core:<page>` or `plugin:<id>` targets, de-duplicated
+/// and sorted.
+pub fn normalize_plugin_ui_navigate(values: &[String]) -> Result<GoSlice<String>> {
+    if values.is_empty() {
+        return Ok(GoSlice::nil());
+    }
+    if values.len() > PLUGIN_UI_NAVIGATE_MAX_TARGETS {
+        return Err(anyhow!("at most {PLUGIN_UI_NAVIGATE_MAX_TARGETS} targets are allowed"));
+    }
+    let mut out = BTreeSet::new();
+    for (i, value) in values.iter().enumerate() {
+        let value = trim_lower(value);
+        let valid = match value.split_once(':') {
+            Some(("core", page)) => PLUGIN_UI_NAVIGATE_CORE_PAGES.contains(&page),
+            Some(("plugin", id)) => plugin_id_matches(id),
+            _ => false,
+        };
+        if !valid {
+            return Err(anyhow!("[{i}] {} must be core:<page> or plugin:<id>", quote(&value)));
+        }
+        out.insert(value);
+    }
+    Ok(GoSlice::appended(out.into_iter().collect()))
+}
+
+/// `ui.dashboard_widgets`: at most four, each reading a record the UI may
+/// get or an action the UI may call.
+pub fn normalize_plugin_ui_dashboard_widgets(ui: &mut PluginUI) -> Result<()> {
+    if ui.dashboard_widgets.is_empty() {
+        return Ok(());
+    }
+    if ui.dashboard_widgets.len() > PLUGIN_UI_DASHBOARD_WIDGETS_MAX {
+        return Err(anyhow!("at most {PLUGIN_UI_DASHBOARD_WIDGETS_MAX} widgets are allowed"));
+    }
+    if ui.page.is_empty() || ui.entry.is_empty() {
+        return Err(anyhow!("widgets need a plugin page (page and entry)"));
+    }
+    let readable: HashSet<String> =
+        ui.resources.iter().filter(|access| access.methods.iter().any(|method| method == "get")).map(|access| access.resource.clone()).collect();
+    let callable: HashSet<String> = ui.actions.iter().cloned().collect();
+    let mut seen = HashSet::new();
+    let mut widgets = ui.dashboard_widgets.to_vec();
+    for (i, widget) in widgets.iter_mut().enumerate() {
+        widget.id = trim_lower(&widget.id);
+        if !plugin_token_matches(&widget.id) {
+            return Err(anyhow!("[{i}].id must match {PLUGIN_TOKEN_PATTERN}"));
+        }
+        if !seen.insert(widget.id.clone()) {
+            return Err(anyhow!("[{i}]: duplicate widget {}", widget.id));
+        }
+        widget.title = go_trim_space(&widget.title).to_string();
+        if widget.title.contains('\0') || widget.title.chars().count() > 64 {
+            return Err(anyhow!("[{i}].title must be at most 64 characters"));
+        }
+        let source = &mut widget.source;
+        source.resource = trim_lower(&source.resource);
+        source.key = go_trim_space(&source.key).to_string();
+        source.action = trim_lower(&source.action);
+        match (source.resource.is_empty(), source.action.is_empty()) {
+            (false, true) => {
+                if !readable.contains(&source.resource) {
+                    return Err(anyhow!("[{i}].source.resource {} needs get in ui.resources", quote(&source.resource)));
+                }
+                if source.key.is_empty() || source.key.len() > 256 || source.key.contains('\0') {
+                    return Err(anyhow!("[{i}].source.key is required"));
+                }
+            }
+            (true, false) => {
+                if !callable.contains(&source.action) {
+                    return Err(anyhow!("[{i}].source.action {} must be listed in ui.actions", quote(&source.action)));
+                }
+                if !source.key.is_empty() {
+                    return Err(anyhow!("[{i}].source.key is only for resource sources"));
+                }
+            }
+            _ => return Err(anyhow!("[{i}].source needs either resource and key, or action")),
+        }
+        if widget.refresh_seconds == 0 {
+            widget.refresh_seconds = 30;
+        }
+        if !(10..=300).contains(&widget.refresh_seconds) {
+            return Err(anyhow!("[{i}].refresh_seconds must be between 10 and 300"));
+        }
+    }
+    ui.dashboard_widgets = GoSlice::appended(widgets);
     Ok(())
 }
 
@@ -1447,6 +1559,8 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
         value,
         "blob"
             | "crypto"
+            | "dataplane.accounting_read"
+            | "dataplane.flow_evict"
             | "ebpf.load"
             | "ebpf.map_read"
             | "ebpf.map_write"

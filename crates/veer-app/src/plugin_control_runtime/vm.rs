@@ -149,12 +149,38 @@ pub enum ReplyWait {
 pub struct Latch {
     set: Mutex<bool>,
     cond: Condvar,
+    /// Callbacks for waiters that block on something else (see `on_set`).
+    wakers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 
 impl Latch {
     pub fn set(&self) {
         *self.set.lock() = true;
         self.cond.notify_all();
+        self.wake_all();
+    }
+
+    /// Calls `wake` once the latch is set, or dropped, for as long as the
+    /// caller keeps `wake`; at once when it already is set.
+    pub fn on_set(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        {
+            let mut wakers = self.wakers.lock();
+            // `set` stores the flag before it takes the callbacks: either
+            // it finds this one or this call sees the flag.
+            if !*self.set.lock() {
+                wakers.retain(|waker| waker.strong_count() > 0);
+                wakers.push(Arc::downgrade(wake));
+                return;
+            }
+        }
+        wake();
+    }
+
+    fn wake_all(&self) {
+        let wakers = std::mem::take(&mut *self.wakers.lock());
+        for wake in wakers.iter().filter_map(Weak::upgrade) {
+            wake();
+        }
     }
 
     pub fn is_set(&self) -> bool {
@@ -173,6 +199,13 @@ impl Latch {
             }
         }
         true
+    }
+}
+
+impl Drop for Latch {
+    /// A latch that goes away is never set: its waiters look again.
+    fn drop(&mut self) {
+        self.wake_all();
     }
 }
 
@@ -470,7 +503,10 @@ impl PluginControlVM {
                 self.queue_cond.notify_all();
                 return Some(req);
             }
-            queue = self.queue_cond.wait_timeout(queue, Duration::from_millis(50)).0;
+            // An idle VM sleeps until a request or stop_vm, which notifies
+            // with the queue lock taken, so its wakeup cannot fall between
+            // the stop check above and this wait.
+            queue = self.queue_cond.wait(queue);
         }
     }
 
@@ -672,6 +708,7 @@ impl PluginControlVM {
         self.stop_once.call_once(|| {
             self.stop_accepting_worker_requests();
             self.stop.set();
+            drop(self.queue.lock());
             self.queue_cond.notify_all();
             self.interrupt_current_runtime("plugin control VM stopped");
             // The VM's own thread cannot wait for itself (a handler that
@@ -692,6 +729,11 @@ impl PluginControlVM {
     /// Go `stopped`.
     pub fn stopped(&self) -> bool {
         self.stop.is_set()
+    }
+
+    /// Calls `wake` when the VM stops or goes away (see `Latch::on_set`).
+    pub fn on_stop(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        self.stop.on_set(wake);
     }
 
     /// Go `setExecuting`.

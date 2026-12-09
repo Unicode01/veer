@@ -287,6 +287,7 @@ impl PluginControlHost {
             context: veer_gocompat::json::GoSlice::appended(spec.context.to_vec()),
             interfaces: veer_gocompat::json::GoSlice::appended(spec.interfaces.to_vec()),
             binding_required: spec.binding_required,
+            policy: veer_gocompat::json::GoSlice::appended(spec.policy.to_vec()),
             ..Default::default()
         };
         if hook.engine.is_empty() {
@@ -329,6 +330,8 @@ impl PluginControlHost {
             resources: spec.resources.clone(),
             actions: spec.actions.clone(),
             resource_access: spec.resource_access.clone(),
+            navigate: spec.navigate.clone(),
+            dashboard_widgets: spec.dashboard_widgets.clone(),
             ..Default::default()
         };
         if let Err(err) = normalize_plugin_ui(&mut ui) {
@@ -1015,6 +1018,7 @@ impl PluginControlHost {
             max_records: options.max_records,
             max_bytes: options.max_bytes,
             timeout_ms: (timeout.as_millis() as i64).max(1),
+            wake: None,
         };
         let result = match controller.read_plugin_ring_buffer(self.plugin().id(), &object_id, &map_name, &request) {
             Ok(result) => result,

@@ -485,6 +485,10 @@ impl PluginControlHost {
             ("verify", Self::blob_verify),
         ])?;
         let log = object(&[("info", Self::log_info), ("error", Self::log_error), ("warn", Self::log_warn), ("debug", Self::log_debug)])?;
+        let dataplane = vm.new_object();
+        set(&dataplane, "flows", object(&[("evict", Self::dataplane_flows_evict)])?)?;
+        set(&dataplane, "accounting", object(&[("read", Self::dataplane_accounting_read)])?)?;
+        set(&dataplane, "egressTargets", object(&[("list", Self::dataplane_egress_targets_list)])?)?;
 
         vm.set("process", process);
         vm.set("plugin", plugin);
@@ -505,6 +509,7 @@ impl PluginControlHost {
         vm.set("secret", secret);
         vm.set("blob", blob);
         vm.set("log", log);
+        vm.set("dataplane", dataplane);
         Ok(())
     }
 

@@ -27,7 +27,7 @@ pub const PLUGIN_HOST_MAX_JSON_DEPTH: i64 = crate::plugin_json::PLUGIN_JSON_MAX_
 /// The API roots Go's discovery walks, in its order.
 const PLUGIN_HOST_API_ROOTS: &[&str] = &[
     "plugin", "pipeline", "kv", "resources", "plugins", "ebpf", "hooks", "ui", "net", "timer", "worker", "events", "operations", "metrics",
-    "crypto", "secret", "blob", "log", "process",
+    "crypto", "secret", "blob", "log", "process", "dataplane",
 ];
 
 struct MethodSet {
@@ -193,8 +193,11 @@ mod tests {
     /// The installed bindings are exactly the declared table (Go's init).
     #[test]
     fn method_set_matches_capability_table() {
-        assert_eq!(plugin_host_control_methods().len(), 176);
+        assert_eq!(plugin_host_control_methods().len(), 179);
         assert!(plugin_host_method_allowed("kv.get"));
+        assert!(plugin_host_method_allowed("dataplane.flows.evict"));
+        assert!(plugin_host_method_allowed("dataplane.accounting.read"));
+        assert!(plugin_host_method_allowed("dataplane.egressTargets.list"));
         assert!(plugin_host_method_allowed("net.bridge.fdb.list"));
         assert!(!plugin_host_method_allowed("kv"));
         assert!(!plugin_host_method_allowed("kv.get.x"));

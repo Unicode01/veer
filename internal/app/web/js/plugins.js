@@ -1768,6 +1768,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       version: 'v1',
       pluginId: plugin && plugin.id || '',
       pluginName: plugin && plugin.name || '',
+      navigation: { params: takePendingPluginNavigationParams(plugin && plugin.id) },
       locale: app.state.locale || 'zh-CN',
       theme: pluginHostTheme(),
       rpcLimits: {
@@ -1837,6 +1838,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   var resizeTimer = 0;
   var currentLocale = normalizeLocale(host.locale);
   var localeListeners = [];
+  var navigationParams = host.navigation && host.navigation.params && typeof host.navigation.params === 'object' ? host.navigation.params : {};
+  var navigationListeners = [];
+  function copyNavigationParams() {
+    var out = {};
+    Object.keys(navigationParams).forEach(function (key) { out[key] = String(navigationParams[key]); });
+    return out;
+  }
   function applyHostTheme(theme) {
     if (!theme || !theme.variables || typeof theme.variables !== 'object') return;
     Object.keys(theme.variables).forEach(function (name) {
@@ -2024,6 +2032,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       updateLocale(data.locale);
       applyHostTheme(data.theme);
       if (headerButtons.length) syncHeaderActions();
+      return;
+    }
+    if (data && data.type === 'veer-plugin-navigate' && data.pluginId === host.pluginId) {
+      navigationParams = data.params && typeof data.params === 'object' ? data.params : {};
+      navigationListeners.slice().forEach(function (callback) {
+        try {
+          callback(copyNavigationParams());
+        } catch (error) {
+          if (window.console && typeof window.console.error === 'function') window.console.error(error);
+        }
+      });
       return;
     }
     if (data && data.type === 'veer-plugin-header-action' && data.pluginId === host.pluginId && data.epoch === rpcEpoch + ':' + headerRevision) {
@@ -2532,6 +2551,22 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }).then(function (confirmed) { return confirmed === true; });
   };
   host.requestResize = scheduleHeight;
+  delete host.navigation;
+  Object.defineProperty(host, 'navigation', {
+    enumerable: true,
+    get: function () { return Object.freeze({ params: Object.freeze(copyNavigationParams()) }); }
+  });
+  host.navigate = function (target, options) {
+    var params = options && options.params != null ? options.params : {};
+    return rpc('ui.navigate', { target: String(target == null ? '' : target), params: params }).then(function (result) { return result === true; });
+  };
+  host.onNavigate = function (callback) {
+    if (typeof callback !== 'function') return function () {};
+    navigationListeners.push(callback);
+    return function unsubscribe() {
+      navigationListeners = navigationListeners.filter(function (item) { return item !== callback; });
+    };
+  };
   window.VeerPluginHost = Object.freeze(host);
   if (document && document.documentElement) document.documentElement.lang = currentLocale;
   document.addEventListener('DOMContentLoaded', function () {
@@ -3008,10 +3043,76 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     });
   }
 
+  // ui.navigate.v1: deep links to core pages and plugin pages the source
+  // page lists in ui.navigate; parameters reach the target page only.
+  const pluginNavigateCorePages = new Set(['rules', 'sites', 'ranges', 'managed-networks', 'egress-nats', 'ipv6-assignments', 'plugins', 'diagnostics']);
+  const pluginNavigateTargetPattern = /^(core|plugin):([a-z0-9][a-z0-9_-]{0,63})$/;
+  const pluginNavigateParamKeyPattern = /^[A-Za-z0-9_-]{1,64}$/;
+  const pluginNavigateIntervalMS = 1000;
+  const pluginFrameNavigateTimes = new WeakMap();
+  const pendingPluginNavigationParams = new Map();
+
+  function takePendingPluginNavigationParams(pluginID) {
+    const params = pendingPluginNavigationParams.get(pluginID) || {};
+    pendingPluginNavigationParams.delete(pluginID);
+    return params;
+  }
+
+  function pluginNavigateParams(params) {
+    if (params == null) return {};
+    if (typeof params !== 'object' || Array.isArray(params)) throw pluginRPCFailure('navigation params must be an object', 400, 'plugin_ui_invalid');
+    const keys = Object.keys(params);
+    if (keys.length > 16) throw pluginRPCFailure('navigation params have more than 16 keys', 400, 'plugin_ui_invalid');
+    const out = {};
+    keys.forEach((key) => {
+      const value = params[key];
+      if (!pluginNavigateParamKeyPattern.test(key) || typeof value !== 'string' || value.length > 256) {
+        throw pluginRPCFailure('invalid navigation param ' + key.slice(0, 64), 400, 'plugin_ui_invalid');
+      }
+      out[key] = value;
+    });
+    return out;
+  }
+
+  function navigatePluginUI(pluginId, frame, payload) {
+    if (!pluginFrameCanPrompt(frame)) throw pluginRPCFailure('plugin UI requires a visible page', 409, 'plugin_ui_hidden');
+    const target = typeof payload.target === 'string' ? payload.target.trim() : '';
+    const match = pluginNavigateTargetPattern.exec(target);
+    if (!match) throw pluginRPCFailure('invalid navigation target', 400, 'plugin_ui_invalid');
+    const params = pluginNavigateParams(payload.params);
+    const source = pluginUIByID(pluginId);
+    const allowed = target === 'plugin:' + pluginId || !!(source && source.ui && Array.isArray(source.ui.navigate) && source.ui.navigate.includes(target));
+    if (!allowed) throw pluginRPCFailure('plugin UI navigation target is not allowed', 403, 'plugin_ui_capability_denied');
+    const now = Date.now();
+    const last = pluginFrameNavigateTimes.get(frame) || 0;
+    if (last && now - last < pluginNavigateIntervalMS) throw pluginRPCFailure('plugin UI navigation is rate limited', 429, 'plugin_ui_busy');
+    if (match[1] === 'core') {
+      if (!pluginNavigateCorePages.has(match[2])) throw pluginRPCFailure('navigation target is unavailable', 404, 'plugin_ui_navigate_unavailable');
+      pluginFrameNavigateTimes.set(frame, now);
+      app.activateTab(match[2]);
+      return true;
+    }
+    const page = pluginPages().find((item) => item.pluginID === match[2] && String(item.plugin && item.plugin.status || '').toLowerCase() === 'active');
+    if (!page) throw pluginRPCFailure('navigation target is unavailable', 404, 'plugin_ui_navigate_unavailable');
+    pluginFrameNavigateTimes.set(frame, now);
+    pendingPluginNavigationParams.set(page.pluginID, params);
+    if (app.state.activeTab !== page.tabID) app.activateTab(page.tabID);
+    const panel = typeof document.getElementById === 'function' ? document.getElementById('tab-' + page.tabID) : null;
+    const targetFrame = panel && typeof panel.querySelector === 'function' ? panel.querySelector('.plugin-page-frame') : null;
+    // A loaded page gets the parameters now; one still to load reads them
+    // from VeerPluginHost.navigation.
+    if (panel && panel.dataset && panel.dataset.loaded === '1' && targetFrame && targetFrame.contentWindow) {
+      pendingPluginNavigationParams.delete(page.pluginID);
+      targetFrame.contentWindow.postMessage({ type: 'veer-plugin-navigate', pluginId: page.pluginID, params }, '*');
+    }
+    return true;
+  }
+
   async function callPluginRPCAPI(pluginId, op, payload, frame) {
     payload = payload && typeof payload === 'object' ? payload : {};
     const id = encodeURIComponent(pluginRPCString(pluginId, 'plugin id'));
     if (op === 'ui.confirm') return showPluginUIConfirm(pluginId, frame, payload);
+    if (op === 'ui.navigate') return navigatePluginUI(pluginId, frame, payload);
     if (op === 'ui.toast' || op === 'ui.header') {
       if (!pluginFrameCanPrompt(frame)) throw pluginRPCFailure('plugin UI requires a visible page', 409, 'plugin_ui_hidden');
       if (op === 'ui.toast') {
@@ -3279,6 +3380,157 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       app.activateTab(app.state.activeTab, { persist: false, skipLoad: true });
       app.loadPluginPageForTab(app.state.activeTab);
     }
+    renderPluginDashboardWidgets();
+  }
+
+  // ui.dashboard_widgets.v1: summaries of active plugin pages on the
+  // overview. The host reads them (a record or a runtime query action),
+  // renders text only and refreshes while the page is visible.
+  const pluginWidgetTones = new Set(['ok', 'warn', 'error', 'off']);
+  const pluginWidgetTickMS = 5000;
+  const pluginWidgetMaxTotal = 16;
+  const pluginWidgetStates = new Map();
+  let pluginWidgetTimer = 0;
+
+  function pluginDashboardWidgetItems() {
+    const out = [];
+    pluginPages().forEach((page) => {
+      const plugin = page.plugin || {};
+      if (String(plugin.status || '').toLowerCase() !== 'active') return;
+      const widgets = Array.isArray(plugin.ui && plugin.ui.dashboard_widgets) ? plugin.ui.dashboard_widgets.slice(0, 4) : [];
+      widgets.forEach((widget) => {
+        if (!widget || typeof widget.id !== 'string' || !widget.id || !widget.source || typeof widget.source !== 'object') return;
+        out.push({ key: page.pluginID + ':' + widget.id, page, widget });
+      });
+    });
+    return out.slice(0, pluginWidgetMaxTotal);
+  }
+
+  function pluginWidgetText(value, maxLength) {
+    if (value == null) return '';
+    const text = typeof value === 'string' ? value : (typeof value === 'number' || typeof value === 'boolean' ? String(value) : '');
+    return text.length > maxLength ? text.slice(0, maxLength - 1) + '…' : text;
+  }
+
+  function normalizePluginWidgetData(data) {
+    const source = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    const items = Array.isArray(source.items) ? source.items.slice(0, 6).map((item) => {
+      const value = item && typeof item === 'object' ? item : {};
+      return {
+        label: pluginWidgetText(value.label, 48),
+        value: pluginWidgetText(value.value, 48),
+        tone: pluginWidgetTones.has(value.tone) ? value.tone : ''
+      };
+    }).filter((item) => item.label || item.value) : [];
+    return { items, note: pluginWidgetText(source.note, 200) };
+  }
+
+  function pluginWidgetRefreshMS(widget) {
+    const seconds = Number(widget && widget.refresh_seconds) || 30;
+    return Math.min(300, Math.max(10, seconds)) * 1000;
+  }
+
+  async function refreshPluginWidget(item) {
+    const state = pluginWidgetStates.get(item.key) || {};
+    state.inflight = true;
+    pluginWidgetStates.set(item.key, state);
+    const source = item.widget.source;
+    const id = encodeURIComponent(item.page.pluginID);
+    try {
+      let data;
+      if (source.action) {
+        const actions = Array.isArray(item.page.plugin && item.page.plugin.actions) ? item.page.plugin.actions : [];
+        const action = actions.find((entry) => entry && entry.id === source.action);
+        if (!action || action.runtime_update !== 'runtime_query') throw new Error('action ' + source.action + ' is not a runtime query');
+        const resp = await app.apiCall('POST', '/api/plugins/' + id + '/actions/' + encodeURIComponent(source.action), { payload: {} });
+        data = resp && resp.result;
+      } else {
+        const resp = await app.apiCall('GET', '/api/plugins/' + id + '/resources/' + encodeURIComponent(String(source.resource || '')) + '/' + encodeURIComponent(String(source.key || '')));
+        data = resp && resp.data;
+      }
+      state.data = normalizePluginWidgetData(data);
+      state.error = '';
+    } catch (e) {
+      state.error = e && e.message ? e.message : String(e);
+    } finally {
+      state.inflight = false;
+      state.nextAt = Date.now() + pluginWidgetRefreshMS(item.widget);
+    }
+  }
+
+  function createPluginWidgetCard(item) {
+    const state = pluginWidgetStates.get(item.key) || {};
+    const title = pluginWidgetText(item.widget.title || item.widget.id, 64);
+    const children = [app.createNode('p', { className: 'overview-label', text: item.page.title + ' · ' + title })];
+    if (state.data && state.data.items.length) {
+      children.push(app.createNode('ul', {
+        className: 'overview-plugin-widget-items',
+        children: state.data.items.map((entry) => app.createNode('li', {
+          className: 'overview-plugin-widget-item' + (entry.tone ? ' tone-' + entry.tone : ''),
+          children: [app.createNode('span', { text: entry.label }), app.createNode('span', { text: entry.value })]
+        }))
+      }));
+    }
+    if (state.data && state.data.note) children.push(app.createNode('p', { className: 'overview-plugin-widget-note', text: state.data.note }));
+    if (state.error) {
+      children.push(app.createNode('p', { className: 'overview-plugin-widget-status is-error', text: app.t('overview.pluginWidgetFailed', { message: pluginWidgetText(state.error, 160) }) }));
+    } else if (!state.data) {
+      children.push(app.createNode('p', { className: 'overview-plugin-widget-status', text: app.t('overview.pluginWidgetLoading') }));
+    } else if (!state.data.items.length && !state.data.note) {
+      children.push(app.createNode('p', { className: 'overview-plugin-widget-status', text: app.t('overview.pluginWidgetEmpty') }));
+    }
+    const card = app.createNode('button', {
+      className: 'overview-card overview-plugin-widget',
+      attrs: { type: 'button', 'data-plugin-widget': item.key, title: app.t('overview.pluginWidgetOpen', { name: item.page.title }) },
+      children
+    });
+    card.addEventListener('click', () => app.activateTab(item.page.tabID));
+    return card;
+  }
+
+  function paintPluginDashboardWidgets(items) {
+    const container = typeof document.getElementById === 'function' ? document.getElementById('overviewPluginWidgets') : null;
+    if (!container) return;
+    app.clearNode(container);
+    container.hidden = items.length === 0;
+    items.forEach((item) => container.appendChild(createPluginWidgetCard(item)));
+  }
+
+  function pluginWidgetsVisible() {
+    if (typeof document !== 'undefined' && document && document.hidden) return false;
+    if (app.state.pageVisible === false) return false;
+    return typeof app.isAuthenticated !== 'function' || app.isAuthenticated();
+  }
+
+  async function runPluginWidgetRefresh() {
+    pluginWidgetTimer = 0;
+    const items = pluginDashboardWidgetItems();
+    if (!items.length) return;
+    if (pluginWidgetsVisible()) {
+      const now = Date.now();
+      const due = items.filter((item) => {
+        const state = pluginWidgetStates.get(item.key);
+        return !state || (!state.inflight && (state.nextAt || 0) <= now);
+      });
+      if (due.length) {
+        await Promise.all(due.map(refreshPluginWidget));
+        paintPluginDashboardWidgets(pluginDashboardWidgetItems());
+      }
+    }
+    if (!pluginWidgetTimer && typeof setTimeout === 'function') pluginWidgetTimer = setTimeout(runPluginWidgetRefresh, pluginWidgetTickMS);
+  }
+
+  function renderPluginDashboardWidgets() {
+    const items = pluginDashboardWidgetItems();
+    const keys = new Set(items.map((item) => item.key));
+    Array.from(pluginWidgetStates.keys()).forEach((key) => { if (!keys.has(key)) pluginWidgetStates.delete(key); });
+    paintPluginDashboardWidgets(items);
+    if (!items.length) {
+      if (pluginWidgetTimer && typeof clearTimeout === 'function') clearTimeout(pluginWidgetTimer);
+      pluginWidgetTimer = 0;
+      return;
+    }
+    if (!pluginWidgetTimer && typeof setTimeout === 'function') pluginWidgetTimer = setTimeout(runPluginWidgetRefresh, 0);
   }
 
   function renderPluginCatalogMeta() {
@@ -3867,6 +4119,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     app.__createPluginTabPanelForTest = createPluginTabPanel;
     app.__decoratePluginHTMLForTest = decoratePluginHTML;
     app.__pluginDetailsPlainTextForTest = pluginDetailsPlainText;
+    app.__runPluginWidgetRefreshForTest = runPluginWidgetRefresh;
+    app.__renderPluginDashboardWidgetsForTest = renderPluginDashboardWidgets;
+    app.__normalizePluginWidgetDataForTest = normalizePluginWidgetData;
   }
 
   app.refreshLocalizedUI = (function wrapPluginLocalizedUI(original) {

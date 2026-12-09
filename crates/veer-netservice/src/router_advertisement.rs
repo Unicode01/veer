@@ -556,7 +556,7 @@ pub(crate) use self::linux::is_link_gone_or_down_error;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::iface_events::InterfaceCheckGate;
+    use crate::iface_events::{interface_reopen_delay, InterfaceCheckGate, InterfaceWatch};
     use crate::packet::{net_interface_by_name, open_packet_listener_socket, resolve_ipv6_control_identity};
     use crate::{iface_lookup, sys};
     use std::os::fd::AsRawFd;
@@ -721,6 +721,8 @@ mod linux {
         /// Go `listenForRouterSolicitations`.
         fn listen_for_router_solicitations(&self) {
             let mut buf = vec![0u8; 2048];
+            let watch = InterfaceWatch::new();
+            let mut failures = 0u32;
             while !self.runner.stop.is_stopped() {
                 let config = self.snapshot();
                 let filter = build_ipv6_router_solicitation_socket_filter();
@@ -732,12 +734,14 @@ mod linux {
                         } else {
                             self.log_router_solicitation_issue(&format!("open socket: {err:#}"));
                         }
-                        if self.runner.stop.wait_timeout(Duration::from_secs(2)) {
+                        failures = failures.saturating_add(1);
+                        if self.runner.wait_reopen(&watch, interface_reopen_delay(failures)) {
                             return;
                         }
                         continue;
                     }
                 };
+                failures = 0;
                 let raw = fd.as_raw_fd();
                 {
                     let mut state = self.lock();
@@ -750,7 +754,8 @@ mod linux {
                 while !self.runner.stop.is_stopped() {
                     // Wait here, not in a blocking recvfrom, so that stop()
                     // can end the wait without closing the socket.
-                    let result = match self.runner.wake.wait_readable(raw, Duration::from_secs(2)) {
+                    let timeout = interfaces.wait_timeout(Instant::now());
+                    let result = match self.runner.wake.wait_readable_or_interface_change(raw, &watch, timeout) {
                         Ok((_, true)) => break,
                         Ok((false, false)) => Err(anyhow::Error::new(Errno(libc::EAGAIN))),
                         Ok((true, false)) => sys::recv_dontwait(raw, &mut buf),

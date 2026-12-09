@@ -1167,3 +1167,51 @@ fn normalize_plugin_hook_allows_physical_pipeline_stages() {
 }
 
 mod root;
+
+#[test]
+fn policy_declarations_are_limited_to_the_stages_the_core_reads() {
+    let policy = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+    validate_kernel_plugin_pipeline_hook_policy(&policy(&["accounting", "egress"]), KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, "ingress").unwrap();
+    validate_kernel_plugin_pipeline_hook_policy(&policy(&["accounting"]), KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY, "ingress").unwrap();
+    validate_kernel_plugin_pipeline_hook_policy(&policy(&["accounting"]), KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY, "ingress").unwrap();
+    validate_kernel_plugin_pipeline_hook_policy(&[], KERNEL_PLUGIN_PIPELINE_STAGE_POST_APPLY, "ingress").unwrap();
+    for (items, stage, attach, want) in [
+        (&["egress"][..], KERNEL_PLUGIN_PIPELINE_STAGE_POST_LOOKUP, "ingress", "policy egress needs a forward hook before Veer Core"),
+        (&["egress"][..], KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY, "ingress", "policy egress needs a forward hook before Veer Core"),
+        (&["egress"][..], KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, "egress", "policy egress needs a forward hook before Veer Core"),
+        (&["accounting"][..], KERNEL_PLUGIN_PIPELINE_STAGE_POST_APPLY, "ingress", "policy accounting needs"),
+        (&["accounting"][..], KERNEL_PLUGIN_PIPELINE_STAGE_REPLY_APPLY, "ingress", "policy accounting needs"),
+    ] {
+        let err = validate_kernel_plugin_pipeline_hook_policy(&policy(items), stage, attach).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{items:?} {stage} {attach}: {err:#}");
+    }
+}
+
+/// An object whose hooks write the policy record loads apart, and the
+/// list of loaded objects finds it under the same key (it once used the
+/// metadata key alone and dropped such objects from the list).
+#[test]
+fn policy_objects_load_under_their_own_key() {
+    let plain = kernel_plugin_pipeline_object_load_key("p", "o", "/p/o.o", true, false, &[]);
+    assert_eq!(plain, kernel_plugin_pipeline_object_cache_key_with_metadata("p", "o", "/p/o.o", true, &[]));
+    let policy = kernel_plugin_pipeline_object_load_key("p", "o", "/p/o.o", true, true, &[]);
+    assert_ne!(policy, plain);
+    assert!(policy.starts_with(&plain));
+}
+
+#[test]
+fn policy_plans_report_what_the_hook_writes() {
+    let plan = |stage: &str, policy: &[&str]| KernelPluginPipelineHookPlan {
+        stage: stage.to_string(),
+        policy: policy.iter().map(|item| item.to_string()).collect(),
+        ..Default::default()
+    };
+    let plans = [
+        plan(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, &[]),
+        plan(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, &["accounting"]),
+        plan(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, &["accounting", "egress"]),
+    ];
+    assert!(!plans[0].writes_policy() && !plans[0].selects_egress());
+    assert!(plans[1].writes_policy() && !plans[1].selects_egress());
+    assert!(plans[2].writes_policy() && plans[2].selects_egress());
+}

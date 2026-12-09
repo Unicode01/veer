@@ -163,7 +163,53 @@ pub fn keepalive_timer_payload(profile: &Value, session: &Value, failures: f64, 
         out.insert("lcp_magic".into(), value.clone());
     }
     out.insert("session_generation".into(), json!(timer_generation(g(session, "session_generation"))));
+    for key in [KEEPALIVE_RECORDED, KEEPALIVE_RECORDED_MS] {
+        if let Some(value) = session.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
     Value::Object(out)
+}
+
+/// A healthy session's keepalive record is written again only this often:
+/// each write is a database commit (and a resource.changed event to WAN
+/// and LAN Core), and a write every echo was one every 10 s for as long as
+/// the session lived. Any other outcome is written at once.
+pub const KEEPALIVE_RECORD_REFRESH_MS: f64 = 60000.0;
+/// The lcp_echo timer payload's note of the last healthy record written:
+/// its signature and when.
+const KEEPALIVE_RECORDED: &str = "keepalive_recorded";
+const KEEPALIVE_RECORDED_MS: &str = "keepalive_recorded_ms";
+
+/// Whether the keepalive `result` of a tick needs writing, and the timer
+/// payload (`payload` with the record note) to arm the next tick with.
+/// Only a plain success can be skipped, while the last record written
+/// says the same and is younger than [`KEEPALIVE_RECORD_REFRESH_MS`];
+/// anything else is written and drops the note, so the first success
+/// after it is written too.
+pub fn keepalive_record_plan(payload: &Value, result: &Value, now_ms: f64) -> (bool, Value) {
+    let mut session = payload.clone();
+    let steady = s(result, "phase") == "keepalive_ok"
+        && js::number(g(result, "keepalive_failures")) == 0.0
+        && result.get("keepalive_confirmation").is_none_or(|v| v.is_null());
+    if let Some(map) = session.as_object_mut() {
+        if !steady {
+            map.remove(KEEPALIVE_RECORDED);
+            map.remove(KEEPALIVE_RECORDED_MS);
+            return (true, session);
+        }
+        // How the link was seen alive (an echo reply or the peer's own
+        // traffic) is shown, so a switch between the two is written.
+        let signature = format!("ok:{}:{}:{}", js::text(g(result, "session_id")), s(result, "ac_mac"), s(result, "liveness"));
+        let recorded_ms = js::number(g(payload, KEEPALIVE_RECORDED_MS));
+        let fresh = s(payload, KEEPALIVE_RECORDED) == signature && recorded_ms > 0.0 && now_ms >= recorded_ms && now_ms - recorded_ms < KEEPALIVE_RECORD_REFRESH_MS;
+        if fresh {
+            return (false, session);
+        }
+        map.insert(KEEPALIVE_RECORDED.into(), json!(signature));
+        map.insert(KEEPALIVE_RECORDED_MS.into(), js::num(now_ms));
+    }
+    (true, session)
 }
 
 /// A session that lasted less than this before the AC ended it again
@@ -661,8 +707,9 @@ impl<'a> Ctx<'a> {
                     let result = crate::base_result(&profile, "keepalive_ok", json!({"session_id": session_id, "ac_mac": peer,
                         "liveness": "peer_traffic", "keepalive_failures": 0, "keepalive_failure_threshold": profile["keepalive_failure_threshold"],
                         "keepalive_failure_grace_ms": profile["keepalive_failure_grace_ms"]}));
-                    self.arm_keepalive_marked(&profile, payload, 0.0, 0.0, &mark)?;
-                    return self.res_set("sessions", "keepalive", &result);
+                    let (write, session) = keepalive_record_plan(payload, &result, now());
+                    self.arm_keepalive_marked(&profile, &session, 0.0, 0.0, &mark)?;
+                    return if write { self.res_set("sessions", "keepalive", &result) } else { Ok(()) };
                 }
             }
         }
@@ -679,12 +726,19 @@ impl<'a> Ctx<'a> {
         let mut failures = clamp_int(g(payload, "keepalive_failures"), 0.0, 1000000.0, 0.0);
         let threshold = num(&profile, "keepalive_failure_threshold");
         let grace = num(&profile, "keepalive_failure_grace_ms");
+        // The failure paths write every outcome and drop the record note.
+        let (_, unnoted) = keepalive_record_plan(payload, &Value::Null, 0.0);
         if s(&result, "phase") == "keepalive_ok" {
             result["keepalive_failures"] = json!(0);
             result["keepalive_failure_threshold"] = profile["keepalive_failure_threshold"].clone();
             result["keepalive_failure_grace_ms"] = profile["keepalive_failure_grace_ms"].clone();
-            self.arm_keepalive_marked(&profile, payload, 0.0, 0.0, &mark)?;
+            let (write, session) = keepalive_record_plan(payload, &result, now());
+            self.arm_keepalive_marked(&profile, &session, 0.0, 0.0, &mark)?;
+            if !write {
+                return Ok(());
+            }
         } else {
+            let payload = &unnoted;
             let now_ms = now();
             let started = keepalive_failure_started_ms(payload, now_ms);
             failures += 1.0;

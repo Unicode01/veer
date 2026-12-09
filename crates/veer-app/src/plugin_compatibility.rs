@@ -63,6 +63,10 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.sockets",
     "control.workers",
     "dataplane.packet_metadata.v1",
+    "dataplane.policy.v1",
+    "dataplane.egress_targets.v1",
+    "dataplane.flow_evict.v1",
+    "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",
     "dataplane.kfuncs.handoff_ingress.v1",
     "dataplane.kfuncs.wan.v1",
@@ -86,6 +90,8 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "ui.assets.v1",
     "ui.bridge.v1",
     "ui.capabilities.v1",
+    "ui.navigate.v1",
+    "ui.dashboard_widgets.v1",
 ];
 
 /// Go `pluginHostEnvironment`.

@@ -1339,6 +1339,48 @@ fn a_reconcile_over_kept_maps_fixes_a_1_0_binding_and_leaves_a_pending_prune_alo
 }
 
 #[test]
+fn prune_sleeps_until_the_next_element_can_expire() {
+    let mut env = Env::new(json!({
+        "policies": {"ssh": policy(json!({"name": "SSH", "ports": ["22"], "add_to_set": {"set": "scanners", "timeout_seconds": 7200}}))},
+        "sets": {"scanners": set_record(json!([]))},
+        "settings": {"default": settings()},
+    }));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 60000, "an apply prunes once soon");
+    env.fire("set_prune");
+    // An empty set: what the policy adds next expires in two hours at the soonest.
+    assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 7_200_000);
+    env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.1"], "timeout_seconds": 600}));
+    assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 600_000, "a sooner element brings the prune forward");
+    env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.2"], "timeout_seconds": 3000}));
+    assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 600_000, "a later one does not push it back");
+    env.fire("set_prune");
+    let delay = js::number(&env.timer("set_prune").unwrap()["delay_ms"]);
+    assert!((599_000.0..=600_000.0).contains(&delay), "the earliest element is due: {delay}");
+}
+
+#[test]
+fn nothing_that_can_expire_leaves_no_prune_timer() {
+    let mut env = Env::new(json!({
+        "policies": {"ssh": policy(json!({"name": "SSH", "ports": ["22"], "add_to_set": {"set": "scanners", "timeout_seconds": 0}}))},
+        "sets": {"scanners": set_record(json!([]))},
+        "settings": {"default": settings()},
+    }));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert!(env.timer("set_prune").is_none(), "elements that never expire need no prune");
+    env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.1"]}));
+    env.reconcile();
+    assert!(env.timer("set_prune").is_none());
+    env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.2"], "timeout_seconds": 60}));
+    assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 60000);
+    env.act("set_del", json!({"set": "scanners", "elements": ["198.51.100.2"]}));
+    env.fire("set_prune");
+    assert!(env.timer("set_prune").is_none(), "the last timed element is gone");
+}
+
+#[test]
 fn baseline_settings_set_generation_flags_and_write_the_bogon_prefixes() {
     let mut env = Env::new(json!({
         "policies": {"ssh": ssh()},

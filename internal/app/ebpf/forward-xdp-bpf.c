@@ -499,6 +499,22 @@ struct bpf_map_def SEC("maps") nat_peers_old_v4 = {
 	.max_entries = 131072,
 };
 
+/* Where shared reservations of both families start probing (forward_common.h). */
+struct bpf_map_def SEC("maps") nat_port_cursor = {
+	.type = BPF_MAP_TYPE_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u64),
+	.max_entries = 1,
+};
+
+/* The ports shared reservations took lately, for SYNs sent again (forward_common.h). */
+struct bpf_map_def SEC("maps") nat_port_retry = {
+	.type = BPF_MAP_TYPE_LRU_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u32),
+	.max_entries = 8192,
+};
+
 struct bpf_map_def SEC("maps") rules_v6 = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(struct rule_key_v6),
@@ -1802,7 +1818,9 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
  * Reserves a NAT port for a symmetric egress NAT flow or a full NAT port
  * forward, shared with the mappings of other peers (try_reserve_nat_peer):
  * peer_addr and peer_port name the flow's destination or backend. The
- * client's own source port is tried first. Fills peer_key with the mapping.
+ * client's own source port is tried first, then the port this flow took
+ * before when its SYN comes again, then the ports from the cursor on
+ * (forward_common.h). Fills peer_key with the mapping.
  */
 static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
 {
@@ -1815,11 +1833,13 @@ static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, co
 		.rule_id = rule->rule_id,
 		.mode = FORWARD_NAT_PORT_SHARED,
 	};
-	__u32 seed;
 	__u32 port_min = 0;
 	__u32 port_range = 0;
 	__u32 start;
-	__u32 stride;
+	__u64 *cursor;
+	__u32 retry_key;
+	__u16 retry_port;
+	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V4();
 
 	peer_key->port.ifindex = rule->out_ifindex;
@@ -1840,21 +1860,34 @@ static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, co
 	    try_reserve_nat_peer((__u32)ctx->src_port, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
 
-	seed = mix_nat_probe_seed(fullnat_seed(rule, ctx) ^ ((__u32)rule->out_ifindex << 1));
-	start = seed % port_range;
-	stride = nat_probe_stride(seed ^ 0x9e3779b9U, port_range);
+	cursor = lookup_nat_port_cursor();
+	if (!cursor)
+		return -1;
+	now = bpf_ktime_get_ns();
+	retry_key = fullnat_seed(rule, ctx) ^ ((__u32)rule->out_ifindex << 1);
+	retry_port = lookup_nat_port_retry(retry_key, now);
+	if (retry_port) {
+		skip_nat_port_cursor(cursor, port_range);
+		if ((__u32)retry_port - port_min < port_range &&
+		    try_reserve_nat_peer((__u32)retry_port, peer_key, &peer_value, &shared, old_bank) == 0)
+			goto reserved;
+	}
+	start = nat_port_cursor_start(cursor, port_range);
 
 #define FORWARD_XDP_NAT_PEER_ATTEMPT(idx) \
 	do { \
-		__u32 candidate = port_min + ((start + ((__u32)(idx) * stride)) % port_range); \
+		__u32 candidate = port_min + ((start + (__u32)(idx)) % port_range); \
 		if (try_reserve_nat_peer(candidate, peer_key, &peer_value, &shared, old_bank) == 0) \
-			goto reserved; \
+			goto advance; \
 	} while (0)
 	FORWARD_UNROLL_32(FORWARD_XDP_NAT_PEER_ATTEMPT);
 #undef FORWARD_XDP_NAT_PEER_ATTEMPT
 
 	return -1;
 
+advance:
+	advance_nat_port_cursor(cursor, peer_key->port.nat_port, port_min, port_range, start);
+	remember_nat_port_retry(retry_key, peer_key->port.nat_port, now);
 reserved:
 	*nat_port = peer_key->port.nat_port;
 	bump_kernel_nat_occupancy();
@@ -1872,11 +1905,13 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 		.rule_id = rule->rule_id,
 		.mode = FORWARD_NAT_PORT_SHARED,
 	};
-	__u32 seed;
 	__u32 port_min = 0;
 	__u32 port_range = 0;
 	__u32 start;
-	__u32 stride;
+	__u64 *cursor;
+	__u32 retry_key;
+	__u16 retry_port;
+	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V6();
 
 	peer_key->port.ifindex = rule->out_ifindex;
@@ -1897,21 +1932,34 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	    try_reserve_nat_peer_v6((__u32)ctx->src_port, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
 
-	seed = mix_nat_probe_seed(fullnat_seed_v6(rule, ctx) ^ ((__u32)rule->out_ifindex << 1));
-	start = seed % port_range;
-	stride = nat_probe_stride(seed ^ 0x9e3779b9U, port_range);
+	cursor = lookup_nat_port_cursor();
+	if (!cursor)
+		return -1;
+	now = bpf_ktime_get_ns();
+	retry_key = fullnat_seed_v6(rule, ctx) ^ ((__u32)rule->out_ifindex << 1);
+	retry_port = lookup_nat_port_retry(retry_key, now);
+	if (retry_port) {
+		skip_nat_port_cursor(cursor, port_range);
+		if ((__u32)retry_port - port_min < port_range &&
+		    try_reserve_nat_peer_v6((__u32)retry_port, peer_key, &peer_value, &shared, old_bank) == 0)
+			goto reserved;
+	}
+	start = nat_port_cursor_start(cursor, port_range);
 
 #define FORWARD_XDP_NAT_PEER_V6_ATTEMPT(idx) \
 	do { \
-		__u32 candidate = port_min + ((start + ((__u32)(idx) * stride)) % port_range); \
+		__u32 candidate = port_min + ((start + (__u32)(idx)) % port_range); \
 		if (try_reserve_nat_peer_v6(candidate, peer_key, &peer_value, &shared, old_bank) == 0) \
-			goto reserved; \
+			goto advance; \
 	} while (0)
 	FORWARD_UNROLL_32(FORWARD_XDP_NAT_PEER_V6_ATTEMPT);
 #undef FORWARD_XDP_NAT_PEER_V6_ATTEMPT
 
 	return -1;
 
+advance:
+	advance_nat_port_cursor(cursor, peer_key->port.nat_port, port_min, port_range, start);
+	remember_nat_port_retry(retry_key, peer_key->port.nat_port, now);
 reserved:
 	*nat_port = peer_key->port.nat_port;
 	bump_kernel_nat_occupancy();

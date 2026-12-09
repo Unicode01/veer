@@ -838,6 +838,11 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
         Some(self)
     }
 
+    /// The impl is in kernel_policy_linux.rs.
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        Some(self)
+    }
+
     fn as_engine_view(&self) -> Option<&dyn KernelEngineRuntimeViewer> {
         Some(self)
     }

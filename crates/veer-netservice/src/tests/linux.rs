@@ -86,6 +86,151 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     manager.close().unwrap();
 }
 
+/// The context switches of this process's threads with these names.
+fn thread_switches(names: &[&str]) -> u64 {
+    let mut total = 0;
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        if !names.contains(&comm.trim()) {
+            continue;
+        }
+        let status = std::fs::read_to_string(task.path().join("status")).unwrap_or_default();
+        for line in status.lines() {
+            if let Some(count) = line.strip_prefix("voluntary_ctxt_switches:").or_else(|| line.strip_prefix("nonvoluntary_ctxt_switches:")) {
+                total += count.trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+/// While interface changes are reported (as the daemon's netlink monitor
+/// does), the DHCPv4, DHCPv6 and RS listener threads sleep on their sockets:
+/// none of them wakes while nothing happens, a change wakes them at once to
+/// reopen on the new interfaces, and one that brings a missing interface
+/// back ends the wait between failed opens rather than the backoff.
+#[test]
+#[ignore = "needs root in a scratch network namespace (unshare --net); VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1"]
+fn servers_sleep_until_an_interface_changes() {
+    if std::env::var("VEER_RUN_NETSERVICE_PRIVILEGED_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let _events = crate::iface_events::tests::EVENTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::set_interface_events_available(true);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::set_interface_events_available(false);
+        }
+    }
+    let _reset = Reset;
+    let (target, bridge, port) = ("veerwk0", "veerwkbr0", "veerwkp0");
+    let ip = |args: &[&str]| live::run("ip", args);
+    let cleanup = || {
+        for name in [target, port, bridge] {
+            let _ = std::process::Command::new("ip").args(["link", "del", name]).output();
+        }
+    };
+    cleanup();
+    ip(&["link", "add", target, "type", "dummy"]);
+    ip(&["link", "add", bridge, "type", "bridge"]);
+    ip(&["link", "set", bridge, "address", "02:00:5e:10:00:02"]);
+    for name in [target, bridge] {
+        ip(&["link", "set", name, "up"]);
+    }
+    let ipv6 = IPv6Manager::new();
+    let dhcpv4 = crate::DHCPv4Manager::new();
+    ipv6.ensure_ra(&RAConfig { target_interface: target.into(), ..Default::default() }).unwrap();
+    ipv6.ensure_dhcpv6(&DHCPv6Config { target_interface: target.into(), ..Default::default() }).unwrap();
+    dhcpv4
+        .ensure(&DHCPv4Config {
+            bridge: bridge.into(),
+            server_cidr: "192.0.2.1/24".into(),
+            server_ip: "192.0.2.1".into(),
+            gateway: "192.0.2.1".into(),
+            pool_start: "192.0.2.100".into(),
+            pool_end: "192.0.2.200".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let adv = ipv6.advertiser(target).unwrap();
+    let srv6 = ipv6.dhcpv6_server(target).unwrap();
+    let srv4 = dhcpv4.server(bridge).unwrap();
+    // One lock per read: the state locks are not reentrant.
+    let rs_since = || {
+        let st = adv.lock();
+        st.rs_listening_since.filter(|_| st.current_rs_fd.is_some())
+    };
+    let v6_since = || {
+        let st = srv6.lock();
+        st.listening_since.filter(|_| st.current_fd.is_some())
+    };
+    let v4_since = || {
+        let st = srv4.lock();
+        st.listening_since.filter(|_| !st.current_fds.is_empty())
+    };
+    let wait_open = |what: &str, since: &dyn Fn() -> Option<Instant>, after: Option<Instant>, within: Duration| -> Instant {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(at) = since().filter(|at| after.is_none_or(|after| *at > after)) {
+                return at;
+            }
+            assert!(Instant::now() < deadline, "{what} did not open its socket(s) within {within:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let five = Duration::from_secs(5);
+    let rs_opened = wait_open("RS listener", &rs_since, None, five);
+    let v6_opened = wait_open("dhcpv6", &v6_since, None, five);
+    let v4_opened = wait_open("dhcpv4", &v4_since, None, five);
+    let names = ["veer-dhcpv4", "veer-dhcpv6", "veer-ra-rs"];
+
+    // The first lookup comes 2 s after the sockets open; then nothing.
+    std::thread::sleep(Duration::from_secs(3));
+    let before = thread_switches(&names);
+    std::thread::sleep(Duration::from_secs(6));
+    let woke = thread_switches(&names) - before;
+    assert!(woke <= 1, "the server threads woke {woke} times in 6 s without a change");
+    assert_eq!((rs_since(), v6_since(), v4_since()), (Some(rs_opened), Some(v6_opened), Some(v4_opened)), "a socket was reopened");
+
+    // The bridge's first port: DHCPv4 listens on the ports, not the bridge.
+    ip(&["link", "add", port, "type", "dummy"]);
+    ip(&["link", "set", port, "master", bridge]);
+    ip(&["link", "set", port, "up"]);
+    let changed = Instant::now();
+    crate::note_interface_change();
+    let reopened = wait_open("dhcpv4 on the new port", &v4_since, Some(v4_opened), Duration::from_millis(1500));
+    eprintln!("dhcpv4 reopened {:?} after the change", reopened.saturating_duration_since(changed));
+
+    // The target goes away: RA and DHCPv6 fail to open it until it is back.
+    ip(&["link", "del", target]);
+    crate::note_interface_change();
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(adv.lock().current_rs_fd.is_none() && srv6.lock().current_fd.is_none(), "the sockets of a deleted link are open");
+    ip(&["link", "add", target, "type", "dummy"]);
+    ip(&["link", "set", target, "up"]);
+    let back = Instant::now();
+    crate::note_interface_change();
+    let rs_back = wait_open("RS listener after the link came back", &rs_since, Some(rs_opened), Duration::from_millis(1500));
+    let v6_back = wait_open("dhcpv6 after the link came back", &v6_since, Some(v6_opened), Duration::from_millis(1500));
+    eprintln!(
+        "RS listener and dhcpv6 reopened {:?} and {:?} after the link came back",
+        rs_back.saturating_duration_since(back),
+        v6_back.saturating_duration_since(back)
+    );
+
+    for (name, stop) in [
+        ("router advertisement", Box::new(|| ipv6.delete_ra(target)) as Box<dyn Fn() -> anyhow::Result<()>>),
+        ("dhcpv6", Box::new(|| ipv6.delete_dhcpv6(target))),
+        ("dhcpv4", Box::new(|| dhcpv4.delete(bridge))),
+    ] {
+        let begin = Instant::now();
+        stop().unwrap();
+        assert!(begin.elapsed() < Duration::from_secs(1), "stopping {name} took {:?}", begin.elapsed());
+    }
+    cleanup();
+}
+
 /// Stopping a service ends its wait at once (not at the 2 s receive
 /// timeout) and never closes a descriptor it does not own. Go's
 /// TestNetworkServicesStopWithoutClosingForeignDescriptors, reduced to the

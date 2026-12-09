@@ -202,7 +202,8 @@ pub fn plugin_resource_affects_active_core_plans(plugin: &LoadedPlugin, resource
     (pending::plugin_resource_affects_core_egress_nat(resource)
         || pending::plugin_resource_affects_core_forward_rules(resource)
         || pending::plugin_resource_affects_core_ipv6_assignments(resource)
-        || pending::plugin_resource_affects_core_dhcpv4(resource))
+        || pending::plugin_resource_affects_core_dhcpv4(resource)
+        || crate::dataplane_policy::plugin_resource_affects_egress_targets(resource))
         && pending::plugin_core_resource_stability_allowed(plugin, cfg)
 }
 
@@ -211,7 +212,8 @@ pub fn plugin_may_affect_active_core_plans(plugin: &LoadedPlugin, cfg: Option<&C
     (pending::plugin_has_egress_nat_plans_resource(plugin)
         || pending::plugin_has_forward_rule_plans_resource(plugin)
         || pending::plugin_has_ipv6_assignment_plans_resource(plugin)
-        || pending::plugin_has_dhcpv4_plans_resource(plugin))
+        || pending::plugin_has_dhcpv4_plans_resource(plugin)
+        || crate::dataplane_policy::plugin_has_egress_target_plans_resource(plugin))
         && pending::plugin_core_resource_stability_allowed(plugin, cfg)
 }
 
