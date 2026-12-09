@@ -406,6 +406,115 @@ fn root_egress_nat_tc_full_cone_syn_retry_keeps_nat_port() {
     assert_eq!(peer.port(), observations[0].source_port, "established connection source port, want the retransmitted SYN port");
 }
 
+// Symmetric egress NAT takes shared ports in turn (forward_common.h): each
+// new mapping gets the port after the last one taken, so a port whose old
+// tuple the server may still hold in TIME_WAIT comes round again only after
+// the whole window has. The client's own ports (the namespace's ephemeral
+// range) lie outside the window, so none is kept.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_symmetric_ports_take_turns() {
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let (rt, _rule) = tc_with_egress_nat(&topology, EGRESS_NAT_TYPE_SYMMETRIC, "symmetric egress NAT result");
+    let (port_min, port_max) = (rt.0.conf.nat_port_min as u16, rt.0.conf.nat_port_max as u16);
+
+    let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{EGRESS_NAT_PROBE_PORT}");
+    let mut ports = Vec::new();
+    for round in 0..4 {
+        let backend = start_egress_nat_backend_helper_in_namespace(&topology.backend_ns, "tcp", &target, ObservedFormat::HostPort, 0);
+        let client_target = target.clone();
+        if let Err(err) = in_named_netns(&topology.client_ns, move || run_egress_nat_client_helper("tcp", &client_target, None, 0)) {
+            panic!("connection {round}: {err}\nbackend logs:\n{}", backend.logs());
+        }
+        let observed = backend.wait_labeled("symmetric port turn");
+        let peer: SocketAddr = observed.parse().unwrap_or_else(|err| panic!("parse observed peer {observed:?}: {err}"));
+        assert_eq!(peer.ip().to_string(), EGRESS_NAT_UPLINK_ADDR, "connection {round}: backend observed source IP");
+        assert!((port_min..=port_max).contains(&peer.port()), "connection {round}: NAT port {} outside {port_min}-{port_max}", peer.port());
+        ports.push(peer.port());
+    }
+    for pair in ports.windows(2) {
+        let want = if pair[0] == port_max { port_min } else { pair[0] + 1 };
+        assert_eq!(pair[1], want, "NAT ports {ports:?} in {port_min}-{port_max}: each new mapping should take the port after the last one");
+    }
+}
+
+/// One echo exchange with the probe target from a fixed client port,
+/// ended with a reset, so that neither side keeps the tuple in TIME_WAIT
+/// and the same tuple can connect again at once.
+fn tcp_echo_from_port_then_reset(port: u16, target: &str) -> Result<(), String> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).map_err(|err| err.to_string())?;
+    sock.set_reuse_address(true).map_err(|err| err.to_string())?;
+    sock.set_linger(Some(Duration::ZERO)).map_err(|err| err.to_string())?;
+    let local = SocketAddr::from(([0, 0, 0, 0], port));
+    sock.bind(&SockAddr::from(local)).map_err(|err| format!("bind {local}: {err}"))?;
+    let remote: SocketAddr = target.parse().map_err(|err| format!("parse {target}: {err}"))?;
+    sock.connect_timeout(&SockAddr::from(remote), Duration::from_secs(5)).map_err(|err| format!("dial tcp4 {target} from port {port}: {err}"))?;
+    let mut conn: TcpStream = sock.into();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).map_err(|err| err.to_string())?;
+    conn.write_all(EGRESS_NAT_PROBE_PAYLOAD).map_err(|err| format!("write: {err}"))?;
+    let mut buf = vec![0u8; EGRESS_NAT_PROBE_PAYLOAD.len()];
+    conn.read_exact(&mut buf).map_err(|err| format!("read: {err}"))?;
+    if buf != EGRESS_NAT_PROBE_PAYLOAD {
+        return Err(format!("tcp echo mismatch: got {:?}", String::from_utf8_lossy(&buf)));
+    }
+    Ok(())
+}
+
+// A client whose SYN met the peer's TIME_WAIT resets the peer's answer and
+// sends the SYN again on the same tuple; it must come out on the same NAT
+// port, whose TIME_WAIT the reset ended, not on the next one in turn
+// (forward_common.h). Here the first connection ends with the client's
+// reset, which removes its mapping, and the same tuple connects again right
+// after, so only the port kept for the tuple can give it the same port.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_symmetric_syn_again_keeps_nat_port() {
+    // Outside the NAT window, so the client's port is not kept as it is.
+    const CLIENT_PORT: u16 = 45001;
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let (rt, rule) = tc_with_egress_nat(&topology, EGRESS_NAT_TYPE_SYMMETRIC, "symmetric egress NAT result");
+    let coll = rt.coll();
+    let pieces = lookup_kernel_collection_pieces(Some(&coll)).unwrap_or_else(|err| panic!("lookupKernelCollectionPieces() error = {err:#}"));
+    let flows = pieces.flows_v4.expect("TC flows_v4 map is unavailable");
+    let live_entries = || {
+        let mut count = 0;
+        let mut iter = flows.iterate();
+        while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+            if value.rule_id == rule.id as u32 && value.flags & KERNEL_FLOW_FLAG_EGRESS_NAT != 0 && key.proto == IPPROTO_TCP {
+                count += 1;
+            }
+        }
+        if let Some(err) = iter.into_err() {
+            panic!("read egress NAT flows: {err}");
+        }
+        count
+    };
+
+    let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{EGRESS_NAT_PROBE_PORT}");
+    let mut ports = Vec::new();
+    for round in 0..2 {
+        let backend = start_egress_nat_backend_helper_in_namespace(&topology.backend_ns, "tcp", &target, ObservedFormat::HostPort, 0);
+        let client_target = target.clone();
+        if let Err(err) = in_named_netns(&topology.client_ns, move || tcp_echo_from_port_then_reset(CLIENT_PORT, &client_target)) {
+            panic!("connection {round}: {err}\nbackend logs:\n{}", backend.logs());
+        }
+        let observed = backend.wait_labeled("same tuple again");
+        let peer: SocketAddr = observed.parse().unwrap_or_else(|err| panic!("parse observed peer {observed:?}: {err}"));
+        assert_eq!(peer.ip().to_string(), EGRESS_NAT_UPLINK_ADDR, "connection {round}: backend observed source IP");
+        assert_ne!(peer.port(), CLIENT_PORT, "connection {round}: the client's port outside the NAT window was kept");
+        ports.push(peer.port());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while live_entries() > 0 {
+            assert!(Instant::now() < deadline, "connection {round}: its flow entries stayed after the reset");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(ports[1], ports[0], "the same tuple connecting again got NAT port {} after {}", ports[1], ports[0]);
+}
+
 // ---- kernel_egress_transparent_proxy_integration_linux_test.go ----
 
 /// Go `transparentProxyIntegrationClientAddr`, the table and the port.

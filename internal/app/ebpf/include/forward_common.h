@@ -331,6 +331,106 @@ static __always_inline __u32 fullnat_seed_v6(const struct rule_value_v6 *rule, c
 	return x;
 }
 
+/*
+ * Shared reservations (reserve_nat_peer: symmetric egress NAT and full NAT
+ * port forwards) take ports in turn. They probe upwards from a cursor that
+ * moves past every port they take, so a port comes round again only after
+ * the whole window has: in the default window (20000-32767 next to Linux's
+ * default ephemeral range, 12768 ports) at 200 new mappings a second, about
+ * once a minute.
+ *
+ * A peer that closed a connection first keeps its tuple in TIME_WAIT (60 s
+ * on Linux, 120 s on Windows). A new mapping to that peer on the same port
+ * meets it there: unless the SYN's timestamp or sequence number is above the
+ * old connection's, the peer answers with an ACK, the client resets and sends
+ * the SYN again, after 2 ms on Linux and after its retransmission timeout
+ * (1 s or more) elsewhere. Ports picked by a hash of the mapping land on such
+ * tuples in proportion to how many are in TIME_WAIT, from the lowest rates
+ * on; ports taken in turn do not while the window lasts that long.
+ *
+ * The client's reset also ends the peer's TIME_WAIT (Linux, unless
+ * tcp_rfc1337 is set), so its SYN gets through when it comes again on the
+ * same tuple: the retry must get the same port, not the next one, which is as
+ * likely to be in TIME_WAIT. nat_port_retry keeps the port each reservation
+ * from the cursor took for FORWARD_NAT_RETRY_TTL, by a hash of the flow (a
+ * collision of the hash costs one probe). One second covers Linux, which
+ * sends the SYN again a round trip and 2 ms later; other systems wait 1 s or
+ * more and take the next port. It must stay short: a client that opens a
+ * new connection from the same port to the same peer (Linux did so 1.5 s
+ * after the last one, at 100 and at 500 connections a second) gets the old
+ * port too, as a hash would give it, and meets the old connection's
+ * TIME_WAIT if the peer closed first.
+ *
+ * A retry also tells that the ports ahead of the cursor are likely in the
+ * peer's TIME_WAIT, so the cursor skips an eighth of the window. Above the
+ * rate the window covers that changes nothing, but a peer whose TIME_WAIT
+ * table is full holds the oldest of those tuples, in one run of ports, which
+ * a few skips leave behind. Skipping forward keeps to the ports used longest
+ * ago; a random start lands on ports just used, and every collision there
+ * moved it again.
+ *
+ * The cursor counts the ports passed: its value modulo the window is the
+ * offset of the next port to try. Reservations add their steps atomically
+ * (a 64-bit add, which 5.10's v1 instructions have), so it only moves on:
+ * reservations racing on two CPUs start at the same port, one of them probes
+ * on, and both add. The first reservation (0) starts anywhere.
+ */
+#define FORWARD_NAT_RETRY_TIME_SHIFT 26 /* units of 67 ms */
+#define FORWARD_NAT_RETRY_TTL 15 /* 1 s */
+
+static __always_inline __u64 *lookup_nat_port_cursor(void)
+{
+	__u32 key = 0;
+
+	return bpf_map_lookup_elem(&nat_port_cursor, &key);
+}
+
+static __always_inline void skip_nat_port_cursor(__u64 *cursor, __u32 port_range)
+{
+	__sync_fetch_and_add(cursor, (__u64)(port_range / 8U) + 1U);
+}
+
+/* The offset into the window where probing starts. */
+static __always_inline __u32 nat_port_cursor_start(__u64 *cursor, __u32 port_range)
+{
+	__u64 next = *cursor;
+
+	if (next == 0) {
+		next = bpf_get_prandom_u32();
+		*cursor = next;
+	}
+	return (__u32)(next % port_range);
+}
+
+/* Moves the cursor past the port taken by probes from start. */
+static __always_inline void advance_nat_port_cursor(__u64 *cursor, __u16 nat_port, __u32 port_min, __u32 port_range, __u32 start)
+{
+	__u64 step = (((__u32)nat_port - port_min) + port_range - start) % port_range + 1U;
+
+	__sync_fetch_and_add(cursor, step);
+}
+
+/* The port a reservation of this flow took within FORWARD_NAT_RETRY_TTL, or 0. */
+static __always_inline __u16 lookup_nat_port_retry(__u32 key, __u64 now)
+{
+	__u32 *value = bpf_map_lookup_elem(&nat_port_retry, &key);
+	__u32 kept;
+
+	if (!value)
+		return 0;
+	kept = *value;
+	if ((((__u32)(now >> FORWARD_NAT_RETRY_TIME_SHIFT) - (kept >> 16)) & 0xffffU) > FORWARD_NAT_RETRY_TTL)
+		return 0;
+	return (__u16)kept;
+}
+
+static __always_inline void remember_nat_port_retry(__u32 key, __u16 nat_port, __u64 now)
+{
+	__u32 value = ((__u32)(now >> FORWARD_NAT_RETRY_TIME_SHIFT) << 16) | nat_port;
+
+	bpf_map_update_elem(&nat_port_retry, &key, &value, BPF_ANY);
+}
+
 static __always_inline struct kernel_nat_config_value_v4 *lookup_kernel_nat_config(void)
 {
 	__u32 key = 0;
