@@ -610,8 +610,14 @@ impl<'a> Ctx<'a> {
         let key = format!("pppoe-password-{}", token(js::or(g(profile, "profile_key"), &json!("default"))));
         let password = s(profile, "password");
         if !password.is_empty() {
-            // A transient secret-store failure must not break the current dial.
-            let _ = self.host.call("secret.set", json!([key, password]));
+            // Every keepalive and lease timer loads the profile, so store the
+            // password only when it differs from the stored one: each store
+            // is an encrypted database write. A transient secret-store
+            // failure must not break the current dial.
+            let stored = self.host.call("secret.get", json!([key]));
+            if !matches!(&stored, Ok(Value::String(stored)) if *stored == password) {
+                let _ = self.host.call("secret.set", json!([key, password]));
+            }
             return password;
         }
         match self.host.call("secret.get", json!([key])) {

@@ -1557,6 +1557,29 @@ fn a_healthy_keepalive_is_written_on_change_and_then_every_minute() {
 }
 
 #[test]
+fn a_keepalive_stores_the_profile_password_only_when_it_changes() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.seed_up_session(json!({}));
+    t.set("profiles", "default", json!({"interface": "eth0", "username": "user", "password": "first-pass"}));
+    t.h.fake.clear_calls();
+    let secret_sets = |t: &T| t.h.fake.calls_to("secret.set").len();
+    t.timer("lcp_echo", echo_payload(json!({})));
+    assert_eq!(secret_sets(&t), 1, "the first load stores the password");
+    assert_eq!(t.w().secrets.get("pppoe-password-default"), Some(&json!("first-pass")));
+    for _ in 0..5 {
+        t.refire("lcp_echo");
+    }
+    assert_eq!(secret_sets(&t), 1, "an unchanged password is not stored again on every echo");
+
+    t.set("profiles", "default", json!({"interface": "eth0", "username": "user", "password": "second-pass"}));
+    t.refire("lcp_echo");
+    assert_eq!(secret_sets(&t), 2, "a changed password is stored");
+    assert_eq!(t.w().secrets.get("pppoe-password-default"), Some(&json!("second-pass")));
+    t.refire("lcp_echo");
+    assert_eq!(secret_sets(&t), 2);
+}
+
+#[test]
 fn keepalive_record_plan_skips_only_a_fresh_unchanged_success() {
     let ok = json!({"phase": "keepalive_ok", "session_id": 7, "ac_mac": "02:00:00:00:00:01", "keepalive_failures": 0});
     let (write, first) = lease::keepalive_record_plan(&json!({"session_id": 7}), &ok, 1000.0);
