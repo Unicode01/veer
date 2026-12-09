@@ -423,6 +423,9 @@ pub struct PluginControlControllers {
     /// Go `mapController.(pluginAttachmentStatusProvider)`
     /// (plugin_control_attachments.go).
     pub attachment_status: Option<Arc<dyn crate::plugin_control_attachments::PluginAttachmentStatusProvider>>,
+    /// Flow eviction, policy accounting and egress targets
+    /// (crate::dataplane_policy).
+    pub dataplane_policy: Option<Arc<dyn crate::dataplane_policy::DataplanePolicyController>>,
 }
 
 // ---- the manager ----

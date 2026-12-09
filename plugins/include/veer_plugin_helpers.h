@@ -573,6 +573,76 @@ static __always_inline int veer_skb_pull_data(struct __sk_buff *skb, __u32 len)
 	return veer_bpf_skb_pull_data(skb, len);
 }
 
+/*
+ * Policy record ABI v1 (dataplane.policy.v1): a pre_forward hook declared with
+ * "policy": ["egress"] chooses an egress target for the packet, and a hook
+ * declared with "accounting" counts it in a group. Veer Core clears the record
+ * before the chain and reads it once after; see docs/PLUGIN.md.
+ */
+#define VEER_POLICY_F_REBIND 0x1
+#define VEER_POLICY_EGRESS_MAX 65535
+#define VEER_POLICY_ACCOUNTING_GROUPS 1024
+
+struct veer_tc_policy_v1 {
+	__u32 egress_id;
+	__u32 accounting_group;
+	__u16 flags;
+	__u16 reserved0;
+	__u32 reserved1;
+};
+
+#define VEER_DECLARE_POLICY() \
+	struct bpf_map_def SEC("maps") tc_policy_v1 = { \
+		.type = BPF_MAP_TYPE_PERCPU_ARRAY, \
+		.key_size = sizeof(__u32), \
+		.value_size = sizeof(struct veer_tc_policy_v1), \
+		.max_entries = 1, \
+	}
+
+static __always_inline struct veer_tc_policy_v1 *veer_policy_lookup_map(void *map)
+{
+	__u32 key = 0;
+
+	return veer_bpf_map_lookup_elem(map, &key);
+}
+
+#define veer_policy_lookup() veer_policy_lookup_map(&tc_policy_v1)
+
+/* Chooses egress target egress_id (1..65535; 0 keeps the matched Egress NAT's
+ * exit). flags is 0 or VEER_POLICY_F_REBIND. The last write wins. */
+#define veer_policy_select_egress(egress_id, flags) \
+	veer_policy_select_egress_map(&tc_policy_v1, (egress_id), (flags))
+
+static __always_inline int veer_policy_select_egress_map(void *map, __u32 egress_id, __u16 flags)
+{
+	struct veer_tc_policy_v1 *policy;
+
+	if (egress_id > VEER_POLICY_EGRESS_MAX)
+		return -1;
+	policy = veer_policy_lookup_map(map);
+	if (!policy)
+		return -1;
+	policy->egress_id = egress_id;
+	policy->flags = flags;
+	return 0;
+}
+
+/* Counts the packet in accounting group 1..1023 (0 counts nothing). */
+#define veer_policy_account(group) veer_policy_account_map(&tc_policy_v1, (group))
+
+static __always_inline int veer_policy_account_map(void *map, __u32 group)
+{
+	struct veer_tc_policy_v1 *policy;
+
+	if (group >= VEER_POLICY_ACCOUNTING_GROUPS)
+		return -1;
+	policy = veer_policy_lookup_map(map);
+	if (!policy)
+		return -1;
+	policy->accounting_group = group;
+	return 0;
+}
+
 static __always_inline int veer_skb_store_bytes(struct __sk_buff *skb, __u32 offset, const void *from, __u32 len, __u64 flags)
 {
 	return veer_bpf_skb_store_bytes(skb, offset, from, len, flags);

@@ -19,6 +19,7 @@ pub mod config;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
+pub mod dataplane_policy;
 pub mod effective_network_plan;
 pub mod egress_nat;
 pub mod db;
@@ -89,6 +90,8 @@ pub mod kernel_runtime_handoff_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_runtime_hotrestart_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_policy_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_runtime_linux;
 pub mod kernel_runtime_log;
 #[cfg(target_os = "linux")]
@@ -157,6 +160,7 @@ pub mod plugin_control_exec;
 pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
+pub mod plugin_control_dataplane_policy;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;

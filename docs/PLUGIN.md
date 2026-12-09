@@ -558,6 +558,53 @@ async function saveProfile() {
 
 `headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用和隐藏状态自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
 
+#### 深链跳转（`ui.navigate`）
+
+插件页面可以跳到宿主页面或其他插件页面，目标必须在 `ui.register()` 参数的 `navigate` 白名单里：
+
+```json
+"ui": {
+  "entry": "index.html",
+  "page": "steer",
+  "navigate": ["core:egress-nats", "plugin:wan_core", "plugin:firewall"]
+}
+```
+
+```js
+VeerPluginHost.navigate("plugin:firewall", { params: { client: "192.168.1.20" } });
+VeerPluginHost.onNavigate(function (params) { /* 被别的页面带参数打开 */ });
+```
+
+- 目标写成 `core:<页面>` 或 `plugin:<插件 ID>`。`<页面>` 取 `rules`、`sites`、`ranges`、`managed-networks`、`egress-nats`、`ipv6-assignments`、`plugins`、`diagnostics`。跳到自己的页面不需要声明。目标插件必须已启用并注册了页面，否则跳转失败。
+- `params` 是最多 16 个键的扁平对象，键为字母、数字、`_` 或 `-`（最长 64），值为不超过 256 个字符的字符串。宿主把它交给目标插件页面的 `onNavigate` 回调，页面刚加载时也能从 `VeerPluginHost.navigation.params` 读到；跳到宿主页面时忽略 `params`。
+- 只有当前可见的插件页面可以发起跳转，每个 iframe 每秒最多一次；跳转不开放宿主 URL、DOM 或认证信息。
+
+对应 feature 为 `ui.navigate.v1`。
+
+#### 首页总览小组件（`ui.dashboard_widgets`）
+
+插件可以在首页总览注册最多 4 个摘要小组件，宿主负责渲染和刷新：
+
+```json
+"ui": {
+  "entry": "index.html",
+  "page": "steer",
+  "resources": [{"resource": "status", "methods": ["get"]}],
+  "actions": ["summary"],
+  "dashboard_widgets": [
+    {"id": "exits", "title": "出口", "source": {"resource": "status", "key": "summary"}, "refresh_seconds": 15},
+    {"id": "top", "title": "流量", "source": {"action": "summary"}, "refresh_seconds": 30}
+  ]
+}
+```
+
+- `source` 二选一：`{"resource", "key"}` 读本插件的一条记录（推荐：插件在状态变化时维护摘要记录，刷新不唤醒插件），或 `{"action"}` 调用一个 `runtime_query` action。两者都必须在 `ui.resources` 或 `ui.actions` 的授权范围内。
+- 数据形如 `{"items": [{"label": "在线", "value": "2/3", "tone": "ok"}], "note": "..."}`（读记录时取记录的 `data`），最多显示 6 项；`tone` 为 `ok`、`warn`、`error` 或 `off`。宿主只把文本渲染为文本，不接受 HTML。
+- `refresh_seconds` 取 `10..300`，默认 30。总览不可见时不刷新。点击小组件打开插件页面。
+- 插件停用、出错或没有页面时小组件不显示；单个小组件读取失败只在该卡片上显示错误。
+
+对应 feature 为 `ui.dashboard_widgets.v1`。
+
 删除记录、拆除链路、断开会话等破坏性操作应先调用 `confirm()`。确认框由父 WebUI 的统一浮层渲染；只有当前可见的插件页面可以请求，且同一时刻最多打开一个。插件仍不能创建浏览器原生弹窗或向宿主注入 HTML。
 
 跨插件 UI 读取只开放 `list/get`，并同时检查 `ui.register().resource_access` 与调用方 manifest 的 `control.resource_access` 白名单。iframe 不能借此访问未授权插件资源，也不开放跨插件写入；编排写操作仍由控制面通过 `plugins.resources` / `plugins.actions` 完成。
@@ -693,6 +740,99 @@ PPPoE 路径出站使用 `local0 -> pipeline peer TC ingress -> PPPoE stage -> p
 - 只有当前接口实际命中 metadata Hook 时，core 才增加一次 generation map lookup。未声明 metadata 的插件链和插件关闭路径不承担该开销。
 
 packet metadata 的 namespace 防止可信插件之间误用 ABI，不是恶意 eBPF 的安全沙箱；允许进入数据面的 object 本身仍可改包、丢包或直接访问其声明的共享 map。跨插件顺序应同时用 `before/after` 明确声明。对应 feature 为 `dataplane.packet_metadata.v1`。
+
+### 策略记录 ABI v1：出口选择与分组记账
+
+分流、负载均衡、记账类插件只负责分类，把结论写进宿主共享的 per-CPU 策略记录 `tc_policy_v1`，由 Veer Core 执行。core 只认识两个抽象编号：出口目标 ID 和记账分组，不知道插件按 MAC、GeoIP 还是哈希分类。
+
+```c
+struct veer_tc_policy_v1 {
+	__u32 egress_id;        /* 出口目标 ID 1..65535；0 = 沿用命中的 Egress NAT 出口 */
+	__u32 accounting_group; /* 记账分组 1..1023；0 = 不记账 */
+	__u16 flags;            /* VEER_POLICY_F_* */
+	__u16 reserved0;        /* 写 0 */
+	__u32 reserved1;        /* 写 0 */
+};
+```
+
+在 `pipeline_attach` 条目里用 `policy` 声明 Hook 要写哪些字段：
+
+```json
+"pipeline_attach": [{
+  "id": "steer",
+  "direction": "forward",
+  "priority": 120,
+  "program": "steer:tc_steer",
+  "interfaces": ["br-lan"],
+  "policy": ["egress", "accounting"]
+}]
+```
+
+object 调用 `VEER_DECLARE_POLICY()` 声明共享 map，再用 `veer_policy_select_egress(id, flags)` 和 `veer_policy_account(group)` 写记录，然后照常 tail-call 回 continue slot：
+
+```c
+VEER_DECLARE_PROG_CHAIN_V4();
+VEER_DECLARE_POLICY();
+
+SEC("classifier/veer/steer")
+int tc_steer(struct __sk_buff *skb)
+{
+	__u32 *exit = lookup_exit_for_source(skb);   /* 插件自己的分类 map */
+
+	if (exit)
+		veer_policy_select_egress(*exit, 0);
+	veer_policy_account(client_group(skb));
+	veer_continue_pre_forward(skb);
+	return TC_ACT_UNSPEC;
+}
+```
+
+规则：
+
+- 声明了 `policy` 的 Hook 在当前接口、当前方向的链里时，core 在进链前清零策略记录，在固定位置读取一次：forward 方向在 `pre_forward` 链结束后、查规则前读取，reply 方向在 `post_reply` 链结束后、回包改写前读取。reply 方向只有进入回包 core 的包（命中 flow 的回包）会被读取和记账，没进入回包 core 的包写的分组被丢弃。没有这类 Hook 的接口和插件链不增加 lookup，没有插件链的接口路径不变。
+- `egress` 只能声明在 `pre_forward`（forward 方向、`priority < 1000`、不是 `after_apply`）。`accounting` 可以声明在 `pre_forward`、`pre_reply` 和 `post_reply`，分别计入 forward 和 reply 计数。写了未声明的字段，或写在不会被读取的 stage 上，core 都会忽略。`post_reply` Hook 能从 `tc_plugin_ctx_v4/v6` 读到回包对应的 LAN 客户端地址，按客户端分组记回程流量时应挂在这里。
+- 出口选择只作用于命中 Egress NAT 的 IPv4 包。端口转发、透明规则、发往本机或本地网络的包，以及没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
+- 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
+- fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
+- 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
+- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
+
+记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
+
+对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.accounting.v1`。
+
+#### 出口目标：`egress_target_plans`
+
+出口目标由插件通过约定资源 `egress_target_plans` 声明。lab、preview 和 stable 插件在启用状态下声明的记录会生效：
+
+```json
+{"egress_id": 2, "out_interface": "wan2", "out_source_ip": "", "redirect_mode": "", "enabled": true, "remark": "备用线路"}
+```
+
+- `egress_id` 取 `1..65535`，全机唯一。重复时按插件 ID、记录 key 排序，先出现的生效，其余记录报错并跳过。
+- `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
+- 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
+- 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
+- 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。
+- 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。
+
+一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。
+
+### 活跃 flow 驱逐
+
+切换出口或拉黑客户端后，要让已建立的长连接立即生效，插件可以按条件驱逐活跃 flow：
+
+```rust
+host.call("dataplane.flows.evict", json!([{"client_mac": "aa:bb:cc:dd:ee:ff"}]))?;
+host.call("dataplane.flows.evict", json!([{"client_ip": "192.168.1.20", "egress_id": 2}]))?;
+```
+
+- 需要 `dataplane.flow_evict` 权限。过滤条件至少一项，多项同时满足才匹配：`client_ip`（IPv4/IPv6 地址或 CIDR）、`client_mac`（按内核邻居表解析成该 MAC 当前的 IPv4/IPv6 地址）、`rule_id`（内核规则 ID）、`egress_id`（等价于对应出口目标的规则 ID）、`in_interface` 或 `in_ifindex`（flow 的入口接口）。
+- 驱逐 `flows_v4/flows_v6`（含旧 bank）中匹配的 flow 的去程和回程条目，以及它们独占的 `nat_ports` 和 `nat_peers` 映射，并修正占用计数和规则统计。返回 `{"flows": n}`，`n` 为删除的 flow 条目数（一个 NAT 会话通常是去程和回程两条）。`client_mac` 在邻居表里查不到地址时什么也不驱逐。
+- 被驱逐的连接下一个包按当前策略重新建 flow，或被插件的过滤规则丢弃；对 TCP 而言，远端会看到新的 NAT 端口，连接通常会断开重连。
+- HTTP 用 `POST /api/dataplane/flows/evict`，请求体与上面的过滤条件相同，需要管理员权限。
+
+对应 feature 为 `dataplane.flow_evict.v1`。
 
 `hooks.attach()` 仍支持显式 `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply`，用于底层测试或精确指定 concrete stage；新插件应优先用 `pipeline.attach()`。
 

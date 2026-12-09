@@ -42,6 +42,21 @@ pub fn valid_kernel_dataplane_rule_id(id: i64) -> bool {
     id > 0 && id <= u32::MAX as i64
 }
 
+/// The first kernel rule ID of the egress targets (dataplane.egress_targets.v1):
+/// a target's rule ID is this with its egress_id in the low 16 bits.
+pub const KERNEL_EGRESS_TARGET_RULE_ID_BASE: u32 = 0xffff_0000;
+
+/// Whether a kernel rule ID belongs to the egress targets' range, which no
+/// rule, range or Egress NAT entry is given.
+pub fn kernel_rule_id_reserved_for_egress_targets(id: i64) -> bool {
+    id >= KERNEL_EGRESS_TARGET_RULE_ID_BASE as i64 && id <= u32::MAX as i64
+}
+
+/// A kernel rule ID a candidate may hold.
+fn assignable_kernel_rule_id(id: i64) -> bool {
+    valid_kernel_dataplane_rule_id(id) && !kernel_rule_id_reserved_for_egress_targets(id)
+}
+
 /// Go `kernelRuleStableOwnerMatches`.
 pub fn kernel_rule_stable_owner_matches(a: &Rule, b: &Rule) -> bool {
     let left = a.kernel_owner_key.trim();
@@ -106,7 +121,7 @@ pub fn stabilize_kernel_candidate_rule_ids(candidates: &mut [KernelCandidateRule
     let mut reserved: BTreeSet<u32> = BTreeSet::new();
     let mut previous_by_id: BTreeMap<u32, KernelCandidateIdentity> = BTreeMap::new();
     for rule in previous {
-        if !valid_kernel_dataplane_rule_id(rule.id) {
+        if !assignable_kernel_rule_id(rule.id) {
             continue;
         }
         let id = rule.id as u32;
@@ -131,7 +146,7 @@ pub fn stabilize_kernel_candidate_rule_ids(candidates: &mut [KernelCandidateRule
                 && candidate.owner.kind == WORKER_KIND_RULE
                 && candidate.rule.kernel_owner_key.trim().is_empty()
                 && candidate.rule.id == candidate.owner.id
-                && valid_kernel_dataplane_rule_id(candidate.owner.id)
+                && assignable_kernel_rule_id(candidate.owner.id)
         })
         .collect();
     primary.sort_by_key(|&idx| candidates[idx].owner.id);
@@ -146,7 +161,7 @@ pub fn stabilize_kernel_candidate_rule_ids(candidates: &mut [KernelCandidateRule
 
     if previous_by_id.is_empty() {
         for (idx, candidate) in candidates.iter().enumerate() {
-            if assigned[idx] || !valid_kernel_dataplane_rule_id(candidate.rule.id) {
+            if assigned[idx] || !assignable_kernel_rule_id(candidate.rule.id) {
                 continue;
             }
             if reserved.insert(candidate.rule.id as u32) {
@@ -203,7 +218,7 @@ pub fn allocate_stable_kernel_candidate_rule_id(identity: &KernelCandidateIdenti
     }
     let step = ((sum >> 32) as u32) | 1;
     for _ in 0..u32::MAX as u64 {
-        if !occupied.contains(&id) {
+        if !occupied.contains(&id) && id < KERNEL_EGRESS_TARGET_RULE_ID_BASE {
             return Ok(id);
         }
         id = id.wrapping_add(step);

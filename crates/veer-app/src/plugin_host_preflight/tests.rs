@@ -326,3 +326,45 @@ fn root_plugin_host_feature_availability_matches_go() {
     let got: GoValue = veer_gocompat::json::from_slice(&veer_gocompat::json::marshal(&got).unwrap()).unwrap();
     assert_eq!(got, want);
 }
+
+/// The dataplane policy features follow from permissions, the egress
+/// target resource, hook policy declarations and the plugin UI.
+#[test]
+fn required_host_features_of_dataplane_policy_and_ui() {
+    let mut steer = plugin("steer");
+    assert!(!plugin_required_host_features(&steer).iter().any(|item| item.starts_with("dataplane.") || item.starts_with("ui.")));
+    steer.plugin_manifest__control = Some(Box::new(PluginControl {
+        permissions: vec!["dataplane.flow_evict".to_string(), "dataplane.accounting_read".to_string()].into(),
+        ..Default::default()
+    }));
+    steer.resources = vec![crate::model::PluginResource { id: "egress_target_plans".into(), ..Default::default() }].into();
+    let mut select = hook("select", "tc", "pre_forward", "steer:select");
+    select.policy = vec!["egress".to_string()].into();
+    steer.hooks = vec![select].into();
+    steer.ui = Some(Box::new(crate::model::PluginUI {
+        navigate: vec!["core:egress-nats".to_string()].into(),
+        dashboard_widgets: vec![crate::model::PluginUIDashboardWidget { id: "exits".into(), ..Default::default() }].into(),
+        ..Default::default()
+    }));
+    let features = plugin_required_host_features(&steer);
+    for feature in [
+        "dataplane.accounting.v1",
+        "dataplane.egress_targets.v1",
+        "dataplane.flow_evict.v1",
+        "dataplane.policy.v1",
+        "ui.dashboard_widgets.v1",
+        "ui.navigate.v1",
+    ] {
+        assert!(features.contains(&feature.to_string()), "{feature}: {features:?}");
+        assert!(PLUGIN_RUNTIME_FEATURES.contains(&feature), "{feature} is not a runtime feature");
+    }
+
+    // An accounting declaration alone needs the accounting map.
+    let mut counter = plugin("counter");
+    let mut count = hook("count", "tc", "post_reply", "counter:count");
+    count.policy = vec!["accounting".to_string()].into();
+    counter.hooks = vec![count].into();
+    let features = plugin_required_host_features(&counter);
+    assert!(features.contains(&"dataplane.policy.v1".to_string()) && features.contains(&"dataplane.accounting.v1".to_string()), "{features:?}");
+    assert!(!features.contains(&"dataplane.egress_targets.v1".to_string()), "{features:?}");
+}

@@ -150,8 +150,14 @@ pub fn tc_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {
         C::of::<u32, u64>(KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V4),
         C::of::<u32, u64>(KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6),
         C::of::<u32, TcFlowCacheStateV4>(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME),
+        C::of::<u32, TcRuleValueV4>(crate::kernel_runtime_linux::KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
+        C::sized(crate::kernel_runtime_linux::KERNEL_TC_POLICY_MAP_NAME, 4, KERNEL_TC_POLICY_VALUE_V1_SIZE),
+        C::of::<u32, crate::kernel_policy_linux::TcPolicyAccountingValue>(crate::kernel_runtime_linux::KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
     ]
 }
+
+/// struct tc_policy_v1: egress_id, accounting_group, flags, two reserved.
+pub const KERNEL_TC_POLICY_VALUE_V1_SIZE: u32 = 16;
 
 /// Go `xdpKernelMapABIContracts`.
 pub fn xdp_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {

@@ -1,0 +1,669 @@
+//! The TC engine's side of the plugin dataplane policy features: egress
+//! targets (the egress_targets_v4 map), flow eviction and the policy
+//! accounting groups. See crate::dataplane_policy.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+
+use anyhow::{anyhow, Result};
+use veer_ebpf::Map;
+use veer_gocompat::log;
+
+use crate::dataplane_policy::{
+    egress_target_id_for_rule_id, EgressTarget, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime, PolicyAccountingGroup,
+    EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_PENDING, EGRESS_TARGET_STATUS_RUNNING, POLICY_ACCOUNTING_GROUPS,
+};
+use crate::egress_nat::{normalize_egress_nat_redirect_mode, EGRESS_NAT_REDIRECT_MODE_PREPARED_L2};
+use crate::kernel_dualstack_maps_linux::{kernel_rule_flow_revision_v4, TcFlowKeyV6, TcFlowValueV6};
+use crate::kernel_egress_nat_redirect_linux::{kernel_egress_nat_exit_without_arp, resolve_kernel_egress_nat_prepared_l2_redirect};
+use crate::kernel_prepared_rule::kernel_prepared_addr_from_ipv4_uint32;
+use crate::kernel_runtime::KernelRuleStats;
+use crate::kernel_runtime_linux::{
+    iterate_flows_v4, iterate_flows_v6, new_kernel_prepare_context, order_kernel_flow_purge_candidates, KernelIfParentMapping, KernelPrepareContext,
+    LinuxKernelRuleRuntime, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4, TcRuleKeyV4, TcRuleValueV4, TcRuntimeState, KERNEL_FLOW_FLAG_FRONT_ENTRY,
+    KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_RULE_FLAG_DROP, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PREPARED_L2,
+    KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4, KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME,
+};
+use crate::kernel_runtime_occupancy_linux::sync_kernel_occupancy_map_from_collection_exact;
+use crate::kernel_runtime_stats_linux::{
+    delete_kernel_flow_session_v6_with_error, delete_kernel_flow_session_with_error, merge_kernel_stats_corrections, StaleKernelFlow, StaleKernelFlowV6,
+};
+use crate::kernel_runtime_tc_bridge_linux::resolve_tc_reply_attachments;
+use crate::kernel_runtime_view_linux::{kernel_runtime_map_refs_from_collection, KernelRuntimeMapRefs};
+use crate::kernel_tc_flow_cache_linux::{settle_kernel_tc_flow_cache, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME};
+use crate::model::Rule;
+
+veer_ebpf::pod! {
+    /// struct tc_policy_accounting_v1 (per CPU, 32 bytes).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TcPolicyAccountingValue {
+        pub forward_packets: u64,
+        pub forward_bytes: u64,
+        pub reply_packets: u64,
+        pub reply_bytes: u64,
+    }
+}
+
+/// Sums the per-CPU counters of the groups (every group with traffic when
+/// `groups` is None).
+pub fn read_kernel_policy_accounting(map: &Map, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>> {
+    // Asked-for groups are always returned; of all groups, those with traffic.
+    let skip_zero = groups.is_none();
+    let all: Vec<u32>;
+    let groups = match groups {
+        Some(groups) => groups,
+        None => {
+            all = (1..POLICY_ACCOUNTING_GROUPS).collect();
+            &all
+        }
+    };
+    let mut out = Vec::new();
+    for &group in groups {
+        if group == 0 || group >= POLICY_ACCOUNTING_GROUPS {
+            continue;
+        }
+        let per_cpu = map
+            .lookup_per_cpu::<u32, TcPolicyAccountingValue>(&group)
+            .map_err(|err| anyhow!("read policy accounting group {group}: {err}"))?;
+        let mut item = PolicyAccountingGroup { group, ..Default::default() };
+        for value in &per_cpu {
+            item.forward_packets = item.forward_packets.wrapping_add(value.forward_packets);
+            item.forward_bytes = item.forward_bytes.wrapping_add(value.forward_bytes);
+            item.reply_packets = item.reply_packets.wrapping_add(value.reply_packets);
+            item.reply_bytes = item.reply_bytes.wrapping_add(value.reply_bytes);
+        }
+        if skip_zero && item.is_zero() {
+            continue;
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// The client, inbound interface and rule of an IPv4 flow entry: a front
+/// entry's key is the client's own packet; a reply entry carries them in
+/// its value.
+fn flow_v4_identity(key: &TcFlowKeyV4, value: &TcFlowValueV4) -> (u32, u32, u32) {
+    if value.flags & KERNEL_FLOW_FLAG_FRONT_ENTRY != 0 || value.flags & KERNEL_FLOW_FLAG_FULL_NAT == 0 {
+        let client = if value.client_addr != 0 { value.client_addr } else { key.src_addr };
+        return (client, key.if_index, value.rule_id);
+    }
+    (value.client_addr, value.in_if_index, value.rule_id)
+}
+
+fn flow_v6_identity<'a>(key: &'a TcFlowKeyV6, value: &'a TcFlowValueV6) -> (&'a [u8; 16], u32, u32) {
+    if value.flags & KERNEL_FLOW_FLAG_FRONT_ENTRY != 0 || value.flags & KERNEL_FLOW_FLAG_FULL_NAT == 0 {
+        let client = if value.client_addr != [0u8; 16] { &value.client_addr } else { &key.src_addr };
+        return (client, key.if_index, value.rule_id);
+    }
+    (&value.client_addr, value.in_if_index, value.rule_id)
+}
+
+/// Deletes the IPv4 and IPv6 flows (both banks) the tests pick, with the
+/// other entry of each full-NAT session and the session's NAT port or
+/// peer. Returns the stats corrections, the entries deleted and the joined
+/// errors.
+pub fn evict_kernel_flows_where(
+    refs: &KernelRuntimeMapRefs<'_>,
+    xdp: bool,
+    pick_v4: &dyn Fn(&TcFlowKeyV4, &TcFlowValueV4) -> bool,
+    pick_v6: &dyn Fn(&TcFlowKeyV6, &TcFlowValueV6) -> bool,
+) -> (BTreeMap<u32, KernelRuleStats>, i64, Result<()>) {
+    let mut corrections = BTreeMap::new();
+    let mut deleted = 0;
+    let mut errs: Vec<String> = Vec::new();
+    for (flows, nat) in [(refs.flows_v4, refs.nat_bank_v4()), (refs.flows_old_v4, refs.nat_old_bank_v4())] {
+        let Some(flows) = flows else { continue };
+        let mut stale: Vec<StaleKernelFlow> = Vec::new();
+        let mut sessions: BTreeSet<(u64, u8)> = BTreeSet::new();
+        if let Some(err) = iterate_flows_v4(flows, xdp, |key, value| {
+            if value.rule_id != 0 && pick_v4(&key, &value) {
+                if value.flags & KERNEL_FLOW_FLAG_FULL_NAT != 0 && value.session_id != 0 {
+                    sessions.insert((value.session_id, key.proto));
+                }
+                stale.push(StaleKernelFlow { key, value });
+            }
+        }) {
+            errs.push(format!("iterate IPv4 flows for eviction: {err}"));
+            continue;
+        }
+        if !sessions.is_empty() {
+            let picked: BTreeSet<TcFlowKeyV4> = stale.iter().map(|item| item.key).collect();
+            if let Some(err) = iterate_flows_v4(flows, xdp, |key, value| {
+                if !picked.contains(&key) && value.flags & KERNEL_FLOW_FLAG_FULL_NAT != 0 && sessions.contains(&(value.session_id, key.proto)) {
+                    stale.push(StaleKernelFlow { key, value });
+                }
+            }) {
+                errs.push(format!("iterate IPv4 flows for evicted sessions: {err}"));
+            }
+        }
+        for item in order_kernel_flow_purge_candidates(stale) {
+            let (count, result) = delete_kernel_flow_session_with_error(flows, nat, &item, &mut corrections, false);
+            deleted += count;
+            if let Err(err) = result {
+                errs.push(format!("{err:#}"));
+            }
+        }
+    }
+    for (flows, nat) in [(refs.flows_v6, refs.nat_bank_v6()), (refs.flows_old_v6, refs.nat_old_bank_v6())] {
+        let Some(flows) = flows else { continue };
+        let mut stale: Vec<StaleKernelFlowV6> = Vec::new();
+        let mut sessions: BTreeSet<(u64, u8)> = BTreeSet::new();
+        if let Some(err) = iterate_flows_v6(flows, |key, value| {
+            if value.rule_id != 0 && pick_v6(&key, &value) {
+                if value.flags & KERNEL_FLOW_FLAG_FULL_NAT != 0 && value.session_id != 0 {
+                    sessions.insert((value.session_id, key.proto));
+                }
+                stale.push(StaleKernelFlowV6 { key, value });
+            }
+        }) {
+            errs.push(format!("iterate IPv6 flows for eviction: {err:#}"));
+            continue;
+        }
+        if !sessions.is_empty() {
+            let picked: BTreeSet<TcFlowKeyV6> = stale.iter().map(|item| item.key).collect();
+            if let Some(err) = iterate_flows_v6(flows, |key, value| {
+                if !picked.contains(&key) && value.flags & KERNEL_FLOW_FLAG_FULL_NAT != 0 && sessions.contains(&(value.session_id, key.proto)) {
+                    stale.push(StaleKernelFlowV6 { key, value });
+                }
+            }) {
+                errs.push(format!("iterate IPv6 flows for evicted sessions: {err:#}"));
+            }
+        }
+        // Reply entries first: deleting one releases its NAT and front.
+        for front in [false, true] {
+            for item in stale.iter().filter(|item| (item.value.flags & KERNEL_FLOW_FLAG_FRONT_ENTRY != 0) == front) {
+                let (count, result) = delete_kernel_flow_session_v6_with_error(flows, nat, item, &mut corrections, false);
+                deleted += count;
+                if let Err(err) = result {
+                    errs.push(format!("{err:#}"));
+                }
+            }
+        }
+    }
+    let result = if errs.is_empty() { Ok(()) } else { Err(anyhow!("{}", errs.join("\n"))) };
+    (corrections, deleted, result)
+}
+
+/// Evicts the flows a `dataplane.flows.evict` filter matches.
+pub fn evict_kernel_flows_for_filter(
+    refs: &KernelRuntimeMapRefs<'_>,
+    xdp: bool,
+    filter: &FlowEvictFilter,
+) -> (BTreeMap<u32, KernelRuleStats>, i64, Result<()>) {
+    if filter.matches_nothing() {
+        return (BTreeMap::new(), 0, Ok(()));
+    }
+    evict_kernel_flows_where(
+        refs,
+        xdp,
+        &|key, value| {
+            let (client, in_ifindex, rule_id) = flow_v4_identity(key, value);
+            filter.matches_v4(rule_id, in_ifindex, client)
+        },
+        &|key, value| {
+            let (client, in_ifindex, rule_id) = flow_v6_identity(key, value);
+            filter.matches_v6(rule_id, in_ifindex, client)
+        },
+    )
+}
+
+/// The neighbour table and links of the host's network namespace.
+pub struct NetlinkFlowEvictResolver;
+
+impl crate::dataplane_policy::FlowEvictResolver for NetlinkFlowEvictResolver {
+    fn addresses_for_mac(&self, mac: &[u8; 6]) -> Result<Vec<std::net::IpAddr>> {
+        let mut out = Vec::new();
+        for family in [veer_sys::netlink::AF_INET, veer_sys::netlink::AF_INET6] {
+            let neighbors = veer_sys::nlretry::neigh_list(0, family).map_err(|err| anyhow!("list neighbours: {err:#}"))?;
+            for neigh in neighbors {
+                if neigh.hardware_addr.as_deref() == Some(&mac[..]) {
+                    if let Some(ip) = neigh.ip {
+                        if !ip.is_unspecified() && !matches!(ip, std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80) {
+                            out.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn interface_index(&self, name: &str) -> Result<u32> {
+        let link = veer_sys::nlretry::link_by_name(name).map_err(|err| anyhow!("interface {name:?}: {err:#}"))?;
+        Ok(link.attrs().index as u32)
+    }
+}
+
+// ---- egress targets ----
+
+/// An egress target as this reconcile prepared it.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedEgressTarget {
+    pub target: EgressTarget,
+    /// The egress_targets_v4 entry.
+    pub value: TcRuleValueV4,
+    /// The reply side of a target that is up, for the reply attachments.
+    pub reply: Option<PreparedKernelRule>,
+    pub error: String,
+}
+
+impl PreparedEgressTarget {
+    pub fn up(&self) -> bool {
+        self.value.flags & KERNEL_RULE_FLAG_DROP == 0
+    }
+
+    pub fn status(&self) -> EgressTargetStatus {
+        EgressTargetStatus {
+            target: self.target.clone(),
+            out_ifindex: if self.up() { self.value.out_if_index } else { 0 },
+            nat_addr: if self.up() { Ipv4Addr::from(self.value.nat_addr).to_string() } else { String::new() },
+            status: if self.up() { EGRESS_TARGET_STATUS_RUNNING } else { EGRESS_TARGET_STATUS_DOWN }.to_string(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// The map entry of a target whose exit is unusable: it drops what it
+/// would carry.
+fn down_egress_target(target: &EgressTarget, error: String) -> PreparedEgressTarget {
+    PreparedEgressTarget {
+        target: target.clone(),
+        value: TcRuleValueV4 {
+            rule_id: target.rule_id(),
+            flags: KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT | KERNEL_RULE_FLAG_DROP,
+            ..Default::default()
+        },
+        reply: None,
+        error,
+    }
+}
+
+/// Prepares a target like the exit of an Egress NAT entry: the SNAT
+/// address, the L2 next hop for exits without ARP and the reply side.
+pub fn prepare_kernel_egress_target(ctx: &mut KernelPrepareContext, target: &EgressTarget) -> PreparedEgressTarget {
+    let out_link = match ctx.link_by_name(&target.out_interface) {
+        Ok(link) if link.attrs().index > 0 => link,
+        Ok(_) => return down_egress_target(target, format!("resolve outbound interface {:?}: invalid link", target.out_interface)),
+        Err(err) => return down_egress_target(target, format!("resolve outbound interface {:?}: {err:#}", target.out_interface)),
+    };
+    let nat_addr = match ctx.resolve_egress_snat_ipv4(&out_link, &target.out_source_ip) {
+        Ok(addr) => addr,
+        Err(err) => return down_egress_target(target, format!("resolve outbound nat ip on {:?}: {err:#}", target.out_interface)),
+    };
+    let out_index = out_link.attrs().index as i64;
+    let (reply_if_indexes, reply_if_parents): (Vec<i64>, Vec<KernelIfParentMapping>) = match resolve_tc_reply_attachments(&out_link, out_index) {
+        Ok(found) => found,
+        Err(err) => return down_egress_target(target, format!("resolve reply interfaces on {:?}: {err:#}", target.out_interface)),
+    };
+    let mut flags = KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT;
+    if ctx.enable_traffic_stats {
+        flags |= KERNEL_RULE_FLAG_TRAFFIC_STATS;
+    }
+    let (mut egress_src_mac, mut egress_dst_mac) = ([0u8; 6], [0u8; 6]);
+    let redirect_mode = normalize_egress_nat_redirect_mode(&target.redirect_mode);
+    if redirect_mode == EGRESS_NAT_REDIRECT_MODE_PREPARED_L2 {
+        match resolve_kernel_egress_nat_prepared_l2_redirect(&out_link) {
+            Ok(macs) => (egress_src_mac, egress_dst_mac) = macs,
+            Err(err) => return down_egress_target(target, format!("resolve prepared_l2 redirect on {:?}: {err:#}", target.out_interface)),
+        }
+        flags |= KERNEL_RULE_FLAG_PREPARED_L2;
+    } else if redirect_mode.is_empty() {
+        if let Some(mac) = kernel_egress_nat_exit_without_arp(&out_link) {
+            (egress_src_mac, egress_dst_mac) = (mac, mac);
+            flags |= KERNEL_RULE_FLAG_PREPARED_L2;
+        }
+    }
+    let rule_id = target.rule_id();
+    // The contract of the target alone: no inbound key, so every Egress NAT
+    // selector that picks the target shares its flows' revision.
+    let revision = match kernel_rule_flow_revision_v4(&TcRuleKeyV4::default(), 0, 0, flags, out_index as u32, nat_addr) {
+        Ok(revision) => revision,
+        Err(err) => return down_egress_target(target, format!("egress target revision: {err:#}")),
+    };
+    let value = TcRuleValueV4 {
+        rule_id,
+        flags,
+        out_if_index: out_index as u32,
+        nat_addr,
+        egress_src_mac,
+        egress_dst_mac,
+        revision,
+        ..Default::default()
+    };
+    let reply = PreparedKernelRule {
+        rule: Rule {
+            id: rule_id as i64,
+            out_interface: target.out_interface.clone(),
+            out_source_ip: target.out_source_ip.clone(),
+            protocol: "tcp+udp".into(),
+            ..Default::default()
+        },
+        in_if_index: 0,
+        out_if_index: out_index,
+        reply_if_indexes,
+        reply_if_parents,
+        spec: crate::kernel_prepared_rule::KernelPreparedRuleSpec {
+            family: crate::ip_family::IP_FAMILY_IPV4.to_string(),
+            nat_addr: kernel_prepared_addr_from_ipv4_uint32(nat_addr),
+            ..Default::default()
+        },
+        value,
+        ..Default::default()
+    };
+    PreparedEgressTarget { target: target.clone(), value, reply: Some(reply), error: String::new() }
+}
+
+/// Prepares every target.
+pub fn prepare_kernel_egress_targets(
+    targets: &[EgressTarget],
+    enable_traffic_stats: bool,
+    enable_prepared_l2: bool,
+    enable_reply_l2_cache: bool,
+) -> Vec<PreparedEgressTarget> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut ctx = new_kernel_prepare_context(enable_traffic_stats, enable_prepared_l2, enable_reply_l2_cache);
+    targets.iter().map(|target| prepare_kernel_egress_target(&mut ctx, target)).collect()
+}
+
+/// Writes the prepared targets into egress_targets_v4 and deletes the
+/// entries of targets that are gone.
+pub fn sync_kernel_egress_targets_map(map: Option<&Map>, prepared: &[PreparedEgressTarget]) -> Result<()> {
+    let Some(map) = map else {
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        return Err(anyhow!("kernel object is missing map {KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4}"));
+    };
+    let desired: BTreeMap<u32, TcRuleValueV4> = prepared.iter().map(|item| (item.target.egress_id, item.value)).collect();
+    let mut stale = Vec::new();
+    let mut iter = map.iterate();
+    while let Some((key, _)) = iter.next::<u32, TcRuleValueV4>() {
+        if !desired.contains_key(&key) {
+            stale.push(key);
+        }
+    }
+    if let Some(err) = iter.into_err() {
+        return Err(anyhow!("iterate {KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4}: {err}"));
+    }
+    for (egress_id, value) in &desired {
+        match map.lookup::<u32, TcRuleValueV4>(egress_id) {
+            Ok(current) if current == *value => continue,
+            _ => {}
+        }
+        map.put(egress_id, value).map_err(|err| anyhow!("write egress target {egress_id}: {err}"))?;
+    }
+    for egress_id in stale {
+        if let Err(err) = map.delete(&egress_id) {
+            if !err.is_key_not_exist() {
+                return Err(anyhow!("delete egress target {egress_id}: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The flows of egress targets to drop: those of targets that are gone, and
+/// those of a target that is up again with another exit. A target that is
+/// down keeps its flows, whose packets it drops, so a short outage of the
+/// same exit does not cut them.
+pub fn egress_target_flows_to_purge(previous: &BTreeMap<u32, u64>, prepared: &[PreparedEgressTarget]) -> (BTreeSet<u32>, BTreeMap<u32, u64>) {
+    let mut purge = BTreeSet::new();
+    let mut next = BTreeMap::new();
+    let by_id: BTreeMap<u32, &PreparedEgressTarget> = prepared.iter().map(|item| (item.target.egress_id, item)).collect();
+    for (&egress_id, &revision) in previous {
+        match by_id.get(&egress_id) {
+            None => {
+                purge.insert(egress_id);
+            }
+            Some(item) if item.up() && item.value.revision != revision => {
+                purge.insert(egress_id);
+            }
+            Some(_) => {}
+        }
+    }
+    for item in prepared {
+        let revision = if item.up() { item.value.revision } else { previous.get(&item.target.egress_id).copied().unwrap_or(0) };
+        if revision != 0 {
+            next.insert(item.target.egress_id, revision);
+        }
+    }
+    (purge, next)
+}
+
+/// Whether an IPv4 flow belongs to an egress target in a way the targets
+/// no longer allow: a target that is gone, or one that is up with another
+/// revision.
+fn stale_egress_target_flow(value: &TcFlowValueV4, current: &BTreeMap<u32, (bool, u64)>) -> bool {
+    let Some(egress_id) = egress_target_id_for_rule_id(value.rule_id) else { return false };
+    match current.get(&egress_id) {
+        None => true,
+        Some(&(up, revision)) => up && value.rule_revision != revision,
+    }
+}
+
+impl TcRuntimeState {
+    /// Prepares the egress targets for a reconcile, adding the reply
+    /// attachments of the targets that are up.
+    pub fn prepare_egress_targets_locked(&mut self, reply_if_rules: &mut BTreeMap<i64, Vec<i64>>, parent_if_map: &mut BTreeMap<u32, u32>) {
+        let conf = self.conf.clone();
+        self.egress_target_prepared =
+            prepare_kernel_egress_targets(&self.egress_targets, conf.enable_traffic_stats, conf.enable_prepared_l2, conf.enable_reply_l2_cache);
+        for item in &self.egress_target_prepared {
+            if let Some(reply) = &item.reply {
+                crate::kernel_runtime_linux::record_prepared_kernel_reply_targets(reply_if_rules, parent_if_map, reply, reply.rule.id);
+            }
+        }
+        let lines: BTreeSet<String> = self
+            .egress_target_prepared
+            .iter()
+            .filter(|item| !item.error.is_empty())
+            .map(|item| format!("kernel dataplane egress target {}: {}", item.target.egress_id, item.error))
+            .collect();
+        if lines != self.egress_target_error_log {
+            for line in lines.difference(&self.egress_target_error_log) {
+                log::output(line);
+            }
+            self.egress_target_error_log = lines;
+        }
+    }
+
+    /// After a reconcile: the current collection's map holds the prepared
+    /// targets, and the flows they no longer carry are gone.
+    pub fn finish_egress_targets_locked(&mut self) {
+        let Some(coll) = self.coll.clone() else { return };
+        let map = coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4);
+        if let Err(err) = sync_kernel_egress_targets_map(map, &self.egress_target_prepared) {
+            log::printf!("kernel dataplane reconcile: sync egress targets failed: {err:#}");
+            return;
+        }
+        let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
+        let (purge, next) = egress_target_flows_to_purge(&self.egress_target_revisions, &self.egress_target_prepared);
+        let (corrections, deleted, result) = if !self.egress_target_flows_checked {
+            // The first time after a start: flows kept across a restart may
+            // belong to targets that changed meanwhile.
+            let current: BTreeMap<u32, (bool, u64)> =
+                self.egress_target_prepared.iter().map(|item| (item.target.egress_id, (item.up(), item.value.revision))).collect();
+            evict_kernel_flows_where(&refs, false, &|_, value| stale_egress_target_flow(value, &current), &|_, _| false)
+        } else if purge.is_empty() {
+            (BTreeMap::new(), 0, Ok(()))
+        } else {
+            let rule_ids: BTreeSet<u32> = purge.iter().map(|&id| crate::dataplane_policy::egress_target_rule_id(id)).collect();
+            evict_kernel_flows_where(&refs, false, &|_, value| rule_ids.contains(&value.rule_id), &|_, _| false)
+        };
+        merge_kernel_stats_corrections(&mut self.stats_correction, &corrections);
+        if deleted > 0 {
+            settle_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME));
+            if let Err(err) = sync_kernel_occupancy_map_from_collection_exact(&coll, true) {
+                log::printf!("kernel dataplane reconcile: sync tc occupancy counters after egress target purge failed: {err:#}");
+            }
+            self.invalidate_runtime_map_count_cache_locked();
+            log::printf!("kernel dataplane reconcile: removed {deleted} flow entr(ies) of changed egress targets");
+        }
+        match result {
+            Ok(()) => {
+                self.egress_target_flows_checked = true;
+                self.egress_target_revisions = next;
+            }
+            Err(err) => log::printf!("kernel dataplane reconcile: purge egress target flows failed: {err:#}"),
+        }
+    }
+
+    /// Evicts flows under the lock, keeping the stats in step.
+    pub fn evict_flows_locked(&mut self, filter: &FlowEvictFilter) -> Result<FlowEvictResult> {
+        let Some(coll) = self.coll.clone() else { return Ok(FlowEvictResult::default()) };
+        let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
+        let (corrections, deleted, result) = evict_kernel_flows_for_filter(&refs, false, filter);
+        merge_kernel_stats_corrections(&mut self.stats_correction, &corrections);
+        if deleted > 0 {
+            settle_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME));
+            if let Err(err) = sync_kernel_occupancy_map_from_collection_exact(&coll, true) {
+                log::printf!("kernel dataplane: sync tc occupancy counters after flow eviction failed: {err:#}");
+            }
+            self.invalidate_runtime_map_count_cache_locked();
+        }
+        result.map(|()| FlowEvictResult { flows: deleted })
+    }
+}
+
+impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
+    fn set_egress_targets(&self, targets: Vec<EgressTarget>) -> bool {
+        let mut st = self.state.lock();
+        if st.egress_targets == targets {
+            return false;
+        }
+        st.egress_targets = targets;
+        true
+    }
+
+    fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
+        let st = self.state.lock();
+        let prepared: BTreeMap<u32, &PreparedEgressTarget> = st.egress_target_prepared.iter().map(|item| (item.target.egress_id, item)).collect();
+        st.egress_targets
+            .iter()
+            .map(|target| match prepared.get(&target.egress_id) {
+                Some(item) if item.target == *target => item.status(),
+                _ => EgressTargetStatus { target: target.clone(), status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() },
+            })
+            .collect()
+    }
+
+    fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult> {
+        self.state.lock().evict_flows_locked(filter)
+    }
+
+    fn read_policy_accounting(&self, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>> {
+        let coll = self.state.lock().coll.clone();
+        let Some(coll) = coll else { return Ok(Vec::new()) };
+        let Some(map) = coll.maps.get(KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME) else {
+            return Err(anyhow!("kernel object is missing map {KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME}"));
+        };
+        read_kernel_policy_accounting(map, groups)
+    }
+}
+
+#[cfg(test)]
+mod root_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prepared(egress_id: u32, up: bool, revision: u64) -> PreparedEgressTarget {
+        let target = EgressTarget { egress_id, out_interface: "wan".into(), ..Default::default() };
+        let mut item = if up { PreparedEgressTarget { target: target.clone(), ..Default::default() } } else { down_egress_target(&target, "down".into()) };
+        if up {
+            item.value.flags = KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT;
+            item.value.revision = revision;
+        }
+        item
+    }
+
+    #[test]
+    fn egress_target_flows_to_purge_keeps_flows_of_targets_that_are_down() {
+        let previous = BTreeMap::from([(1, 11), (2, 22), (3, 33), (4, 44)]);
+        let next_targets = vec![prepared(1, true, 11), prepared(2, true, 99), prepared(3, false, 0), prepared(5, true, 55)];
+        let (purge, next) = egress_target_flows_to_purge(&previous, &next_targets);
+        assert_eq!(purge, BTreeSet::from([2, 4]));
+        assert_eq!(next, BTreeMap::from([(1, 11), (2, 99), (3, 33), (5, 55)]));
+        // Back up with the old exit: nothing to purge.
+        let (purge, _) = egress_target_flows_to_purge(&next, &[prepared(3, true, 33)]);
+        assert_eq!(purge, BTreeSet::from([1, 2, 5]));
+    }
+
+    #[test]
+    fn stale_egress_target_flow_checks_target_and_revision() {
+        let current = BTreeMap::from([(1, (true, 11)), (2, (false, 0))]);
+        let flow = |rule_id: u32, revision: u64| TcFlowValueV4 { rule_id, rule_revision: revision, ..Default::default() };
+        assert!(!stale_egress_target_flow(&flow(0xffff_0001, 11), &current));
+        assert!(stale_egress_target_flow(&flow(0xffff_0001, 12), &current));
+        assert!(!stale_egress_target_flow(&flow(0xffff_0002, 5), &current));
+        assert!(stale_egress_target_flow(&flow(0xffff_0003, 5), &current));
+        assert!(!stale_egress_target_flow(&flow(42, 5), &current));
+    }
+}
+
+impl KernelPolicyRuntime for crate::kernel_runtime_xdp_linux::XdpKernelRuleRuntime {
+    /// The XDP engine keeps its own flows; it has no policy hooks, so it
+    /// only evicts.
+    fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult> {
+        let mut st = self.state.lock();
+        let Some(coll) = st.coll.clone() else { return Ok(FlowEvictResult::default()) };
+        let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
+        let (corrections, deleted, result) = evict_kernel_flows_for_filter(&refs, true, filter);
+        merge_kernel_stats_corrections(&mut st.stats_correction, &corrections);
+        if deleted > 0 {
+            if let Err(err) = sync_kernel_occupancy_map_from_collection_exact(&coll, refs.has_nat()) {
+                log::printf!("xdp dataplane: sync occupancy counters after flow eviction failed: {err:#}");
+            }
+        }
+        result.map(|()| FlowEvictResult { flows: deleted })
+    }
+}
+
+impl KernelPolicyRuntime for crate::kernel_runtime_chain_linux::OrderedKernelRuleRuntime {
+    fn set_egress_targets(&self, targets: Vec<EgressTarget>) -> bool {
+        let mut changed = false;
+        for entry in &self.entries {
+            if let Some(policy) = entry.rt.as_policy() {
+                changed |= policy.set_egress_targets(targets.clone());
+            }
+        }
+        changed
+    }
+
+    fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
+        self.entries.iter().filter_map(|entry| entry.rt.as_policy()).map(|policy| policy.egress_target_statuses()).find(|items| !items.is_empty()).unwrap_or_default()
+    }
+
+    fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult> {
+        let mut total = FlowEvictResult::default();
+        let mut errs = Vec::new();
+        for entry in &self.entries {
+            let Some(policy) = entry.rt.as_policy() else { continue };
+            match policy.evict_flows(filter) {
+                Ok(result) => total.flows += result.flows,
+                Err(err) => errs.push(format!("{}: {err:#}", entry.name)),
+            }
+        }
+        if errs.is_empty() {
+            Ok(total)
+        } else {
+            Err(anyhow!("evict flows: {}", errs.join("; ")))
+        }
+    }
+
+    fn read_policy_accounting(&self, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>> {
+        let mut last_err = None;
+        for entry in &self.entries {
+            let Some(policy) = entry.rt.as_policy() else { continue };
+            match policy.read_policy_accounting(groups) {
+                Ok(items) => return Ok(items),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("policy accounting is unavailable")))
+    }
+}

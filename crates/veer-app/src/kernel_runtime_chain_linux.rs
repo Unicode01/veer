@@ -716,6 +716,11 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         Some(self)
     }
 
+    /// The impl is in kernel_policy_linux.rs.
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        Some(self)
+    }
+
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         Some(self)
     }

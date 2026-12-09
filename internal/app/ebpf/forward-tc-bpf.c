@@ -478,7 +478,11 @@ struct tc_dispatch_ctx_v4 {
 	__u8 have_flow;
 	__u8 have_rule;
 	__u8 flow_bank;
-	__u8 pad0;
+	/* FORWARD_TC_POLICY_ACTIVE_*: a policy hook runs on this packet's chain. */
+	__u8 policy_active;
+	/* The egress the pre_forward chain chose (forward direction only). */
+	__u32 policy_egress;
+	__u32 policy_flags;
 };
 
 struct tc_plugin_config_v4 {
@@ -509,6 +513,11 @@ struct tc_plugin_config_v4 {
 	__u32 pre_reply_metadata_mask;
 	__u32 post_reply_metadata_mask;
 	__u32 reply_apply_metadata_mask;
+	/* The hooks that write the policy record (tc_policy_v1), per stage. */
+	__u32 pre_forward_policy_mask;
+	__u32 pre_forward_egress_mask;
+	__u32 pre_reply_policy_mask;
+	__u32 post_reply_policy_mask;
 };
 
 struct tc_plugin_if_key_v4 {
@@ -573,7 +582,9 @@ struct tc_dispatch_ctx_v6 {
 	__u8 have_flow;
 	__u8 have_rule;
 	__u8 flow_bank;
-	__u8 pad0;
+	__u8 policy_active;
+	__u32 policy_egress;
+	__u32 policy_flags;
 };
 
 struct tc_plugin_ctx_v6 {
@@ -612,6 +623,26 @@ struct tc_packet_metadata_value_v1 {
 	__u16 payload_len;
 	__u16 capacity;
 	__u8 payload[FORWARD_TC_PACKET_METADATA_PAYLOAD_BYTES];
+};
+
+/*
+ * The per-packet policy record of plugin ABI dataplane.policy.v1, shared with
+ * the plugin objects (VEER_DECLARE_POLICY in veer_plugin_helpers.h). The core
+ * clears it before a chain with a policy hook runs and reads it once after.
+ */
+struct tc_policy_v1 {
+	__u32 egress_id;
+	__u32 accounting_group;
+	__u16 flags;
+	__u16 reserved0;
+	__u32 reserved1;
+};
+
+struct tc_policy_accounting_v1 {
+	__u64 forward_packets;
+	__u64 forward_bytes;
+	__u64 reply_packets;
+	__u64 reply_bytes;
 };
 
 struct tc_plugin_metric_value {
@@ -757,6 +788,19 @@ static __always_inline int transparent_flow_matches_rule_v4(const struct flow_va
 			(ctx)->payload_len = (total) > (hdr) ? (__u16)((total) - (hdr)) : 0; \
 	} while (0)
 #define FORWARD_GET_PAYLOAD_LEN(ctx) ((__u64)(ctx)->payload_len)
+
+/* tc_dispatch_ctx_v4/v6.policy_active */
+#define FORWARD_TC_POLICY_ACTIVE_RECORD 0x1
+#define FORWARD_TC_POLICY_ACTIVE_EGRESS 0x2
+/* tc_policy_v1.flags: the choice applies to established flows too. */
+#define FORWARD_POLICY_F_REBIND 0x1
+#define FORWARD_POLICY_ACCOUNTING_GROUPS 1024
+#define FORWARD_EGRESS_TARGETS_MAX 1024
+/* An egress target's rule ID: the base with the target's egress_id. */
+#define FORWARD_EGRESS_TARGET_RULE_ID_BASE 0xffff0000U
+#define FORWARD_EGRESS_TARGET_ID_MASK 0xffffU
+/* The rule flags an egress target replaces in the Egress NAT it overrides. */
+#define FORWARD_EGRESS_TARGET_EXIT_FLAGS (FORWARD_RULE_FLAG_PREPARED_L2 | FORWARD_RULE_FLAG_DROP | FORWARD_RULE_FLAG_TRAFFIC_STATS)
 
 struct bpf_map_def SEC("maps") rules_v4 = {
 	.type = BPF_MAP_TYPE_HASH,
@@ -1133,6 +1177,32 @@ struct bpf_map_def SEC("maps") tc_plugin_metrics = {
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(struct tc_plugin_metric_value),
 	.max_entries = FORWARD_TC_PLUGIN_METRIC_ENTRIES,
+};
+
+struct bpf_map_def SEC("maps") tc_policy_v1 = {
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct tc_policy_v1),
+	.max_entries = 1,
+};
+
+struct bpf_map_def SEC("maps") tc_policy_accounting_v1 = {
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct tc_policy_accounting_v1),
+	.max_entries = FORWARD_POLICY_ACCOUNTING_GROUPS,
+};
+
+/*
+ * Egress targets by egress_id: the exit half of an Egress NAT rule (out
+ * interface, NAT address, L2 next hop, rule ID and revision) that a policy
+ * hook can put in place of the exit of the Egress NAT a packet matched.
+ */
+struct bpf_map_def SEC("maps") egress_targets_v4 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct rule_value_v4),
+	.max_entries = FORWARD_EGRESS_TARGETS_MAX,
 };
 
 struct bpf_map_def SEC("maps") rules_v6 = {
@@ -1630,6 +1700,36 @@ static __always_inline void tc_plugin_run_stage(struct __sk_buff *skb, __u32 *ch
 #define FORWARD_TC_PLUGIN_ATTACH_INGRESS 0
 #define FORWARD_TC_PLUGIN_ATTACH_EGRESS 1
 
+/*
+ * FORWARD_TC_POLICY_ACTIVE_* for a packet whose chain runs the hooks in the
+ * masks: whether one of them writes the policy record (tc_policy_v1), and
+ * whether one may choose an egress. When one does, the record is cleared
+ * here, before the chain, so nothing an earlier packet left reaches the core.
+ * A chain without such a hook pays no lookup.
+ */
+static __always_inline __u8 activate_tc_policy(const struct tc_plugin_config_v4 *config, __u32 pre_mask, __u32 post_mask, int reply)
+{
+	struct tc_policy_v1 *policy;
+	__u32 key = 0;
+	__u8 active = 0;
+
+	if (reply) {
+		if (((pre_mask & config->pre_reply_policy_mask) | (post_mask & config->post_reply_policy_mask)) != 0)
+			active = FORWARD_TC_POLICY_ACTIVE_RECORD;
+	} else {
+		if ((pre_mask & config->pre_forward_policy_mask) != 0)
+			active = FORWARD_TC_POLICY_ACTIVE_RECORD;
+		if ((pre_mask & config->pre_forward_egress_mask) != 0)
+			active = FORWARD_TC_POLICY_ACTIVE_RECORD | FORWARD_TC_POLICY_ACTIVE_EGRESS;
+	}
+	if (!active)
+		return 0;
+	policy = bpf_map_lookup_elem(&tc_policy_v1, &key);
+	if (policy)
+		__builtin_memset(policy, 0, sizeof(*policy));
+	return active;
+}
+
 static __always_inline void activate_tc_packet_metadata_v4(struct tc_dispatch_ctx_v4 *dispatch, const struct tc_plugin_config_v4 *config, int reply)
 {
 	__u32 key = 0;
@@ -1638,6 +1738,7 @@ static __always_inline void activate_tc_packet_metadata_v4(struct tc_dispatch_ct
 
 	if (!dispatch || !config)
 		return;
+	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply);
 	if (reply)
 		selected = (dispatch->plugin_pre_mask & config->pre_reply_metadata_mask) |
 			(dispatch->plugin_post_mask & config->post_reply_metadata_mask) |
@@ -1665,6 +1766,7 @@ static __always_inline void activate_tc_packet_metadata_v6(struct tc_dispatch_ct
 
 	if (!dispatch || !config)
 		return;
+	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply);
 	if (reply)
 		selected = (dispatch->plugin_pre_mask & config->pre_reply_metadata_mask) |
 			(dispatch->plugin_post_mask & config->post_reply_metadata_mask) |
@@ -1706,6 +1808,9 @@ static __always_inline void capture_tc_plugin_dispatch_v4(struct __sk_buff *skb,
 	dispatch->plugin_final_action = TC_ACT_UNSPEC;
 	dispatch->plugin_pipeline_active = 1;
 	dispatch->plugin_metadata_enable = 0;
+	dispatch->policy_active = 0;
+	dispatch->policy_egress = 0;
+	dispatch->policy_flags = 0;
 	if (!config)
 		return;
 
@@ -1746,27 +1851,29 @@ static __always_inline void capture_tc_plugin_dispatch_v4(struct __sk_buff *skb,
 	dispatch->plugin_pre_mask &= pre_full;
 	dispatch->plugin_post_mask &= post_full;
 	dispatch->plugin_apply_mask &= apply_full;
-	if (dispatch->plugin_pre_mask == pre_full && dispatch->plugin_post_mask == post_full && dispatch->plugin_apply_mask == apply_full) {
-		activate_tc_packet_metadata_v4(dispatch, config, reply);
-		return;
+	/*
+	 * Every path reaches the one activation at the end: 5.15 verified each
+	 * inlined copy of it, with its policy branches, on its own (about 180k
+	 * more instructions in each pipeline entry program with clang 14).
+	 */
+	if (dispatch->plugin_pre_mask != pre_full || dispatch->plugin_post_mask != post_full || dispatch->plugin_apply_mask != apply_full) {
+		key.ifindex = skb->ifindex;
+		key.bank = dispatch->plugin_chain_bank;
+		key.attach = attach;
+		scoped = bpf_map_lookup_elem(&tc_plugin_interfaces_v4, &key);
 	}
-
-	key.ifindex = skb->ifindex;
-	key.bank = dispatch->plugin_chain_bank;
-	key.attach = attach;
-	scoped = bpf_map_lookup_elem(&tc_plugin_interfaces_v4, &key);
-	if (!scoped) {
-		activate_tc_packet_metadata_v4(dispatch, config, reply);
-		return;
-	}
-	if (reply) {
-		dispatch->plugin_pre_mask |= scoped->pre_reply_mask & pre_full;
-		dispatch->plugin_post_mask |= scoped->post_reply_mask & post_full;
-		dispatch->plugin_apply_mask |= scoped->reply_apply_mask & apply_full;
-	} else {
-		dispatch->plugin_pre_mask |= scoped->pre_forward_mask & pre_full;
-		dispatch->plugin_post_mask |= scoped->post_lookup_mask & post_full;
-		dispatch->plugin_apply_mask |= scoped->post_apply_mask & apply_full;
+	/* Chosen by a condition: hide it before its null test. */
+	asm volatile("" : "+r"(scoped));
+	if (scoped) {
+		if (reply) {
+			dispatch->plugin_pre_mask |= scoped->pre_reply_mask & pre_full;
+			dispatch->plugin_post_mask |= scoped->post_reply_mask & post_full;
+			dispatch->plugin_apply_mask |= scoped->reply_apply_mask & apply_full;
+		} else {
+			dispatch->plugin_pre_mask |= scoped->pre_forward_mask & pre_full;
+			dispatch->plugin_post_mask |= scoped->post_lookup_mask & post_full;
+			dispatch->plugin_apply_mask |= scoped->post_apply_mask & apply_full;
+		}
 	}
 	activate_tc_packet_metadata_v4(dispatch, config, reply);
 }
@@ -1793,6 +1900,9 @@ static __always_inline void capture_tc_plugin_dispatch_v6(struct __sk_buff *skb,
 	dispatch->plugin_final_action = TC_ACT_UNSPEC;
 	dispatch->plugin_pipeline_active = 1;
 	dispatch->plugin_metadata_enable = 0;
+	dispatch->policy_active = 0;
+	dispatch->policy_egress = 0;
+	dispatch->policy_flags = 0;
 	if (!config)
 		return;
 
@@ -1833,27 +1943,25 @@ static __always_inline void capture_tc_plugin_dispatch_v6(struct __sk_buff *skb,
 	dispatch->plugin_pre_mask &= pre_full;
 	dispatch->plugin_post_mask &= post_full;
 	dispatch->plugin_apply_mask &= apply_full;
-	if (dispatch->plugin_pre_mask == pre_full && dispatch->plugin_post_mask == post_full && dispatch->plugin_apply_mask == apply_full) {
-		activate_tc_packet_metadata_v6(dispatch, config, reply);
-		return;
+	/* One activation, as in capture_tc_plugin_dispatch_v4. */
+	if (dispatch->plugin_pre_mask != pre_full || dispatch->plugin_post_mask != post_full || dispatch->plugin_apply_mask != apply_full) {
+		key.ifindex = skb->ifindex;
+		key.bank = dispatch->plugin_chain_bank;
+		key.attach = attach;
+		scoped = bpf_map_lookup_elem(&tc_plugin_interfaces_v4, &key);
 	}
-
-	key.ifindex = skb->ifindex;
-	key.bank = dispatch->plugin_chain_bank;
-	key.attach = attach;
-	scoped = bpf_map_lookup_elem(&tc_plugin_interfaces_v4, &key);
-	if (!scoped) {
-		activate_tc_packet_metadata_v6(dispatch, config, reply);
-		return;
-	}
-	if (reply) {
-		dispatch->plugin_pre_mask |= scoped->pre_reply_mask & pre_full;
-		dispatch->plugin_post_mask |= scoped->post_reply_mask & post_full;
-		dispatch->plugin_apply_mask |= scoped->reply_apply_mask & apply_full;
-	} else {
-		dispatch->plugin_pre_mask |= scoped->pre_forward_mask & pre_full;
-		dispatch->plugin_post_mask |= scoped->post_lookup_mask & post_full;
-		dispatch->plugin_apply_mask |= scoped->post_apply_mask & apply_full;
+	/* Chosen by a condition: hide it before its null test. */
+	asm volatile("" : "+r"(scoped));
+	if (scoped) {
+		if (reply) {
+			dispatch->plugin_pre_mask |= scoped->pre_reply_mask & pre_full;
+			dispatch->plugin_post_mask |= scoped->post_reply_mask & post_full;
+			dispatch->plugin_apply_mask |= scoped->reply_apply_mask & apply_full;
+		} else {
+			dispatch->plugin_pre_mask |= scoped->pre_forward_mask & pre_full;
+			dispatch->plugin_post_mask |= scoped->post_lookup_mask & post_full;
+			dispatch->plugin_apply_mask |= scoped->post_apply_mask & apply_full;
+		}
 	}
 	activate_tc_packet_metadata_v6(dispatch, config, reply);
 }
@@ -2244,6 +2352,13 @@ static __always_inline __u32 tc_skb_ifindex(struct __sk_buff *skb)
 {
 	asm volatile("" : "+r"(skb));
 	return skb->ifindex;
+}
+
+/* skb->len, read the way tc_skb_ifindex reads skb->ifindex. */
+static __always_inline __u32 tc_skb_len(struct __sk_buff *skb)
+{
+	asm volatile("" : "+r"(skb));
+	return skb->len;
 }
 
 /* An IPv4 fragment other than the first, which has no L4 header to parse. */
@@ -6430,8 +6545,10 @@ static __always_inline int handle_forward_ingress_v4(struct __sk_buff *skb)
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 	struct rule_value_v4 *rule;
 
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	/* Non-matches must fall through so sibling family filters can run. */
 	if (!ctx)
 		return TC_ACT_UNSPEC;
@@ -6480,8 +6597,10 @@ static __always_inline int handle_reply_ingress_v4(struct __sk_buff *skb)
 	__u8 flow_bank = FORWARD_TC_FLOW_BANK_ACTIVE;
 
 	/* Non-matches must fall through so sibling family filters can run. */
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	if (!ctx || !flow_key)
 		return TC_ACT_UNSPEC;
 	__builtin_memset(ctx, 0, sizeof(*ctx));
@@ -6610,6 +6729,105 @@ static __always_inline int finish_reply_pipeline_v4(struct __sk_buff *skb, int a
 		plugin_ctx->final_action = action;
 	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_REPLY_APPLY_CONTINUE);
 	return action;
+}
+
+/*
+ * Reads the policy record once, after the hooks that may write it have run,
+ * clears it, and counts the packet in its accounting group (bytes as TC sees
+ * skb->len). egress and flags take the forward direction's egress choice.
+ */
+static __always_inline void take_tc_policy(struct __sk_buff *skb, __u32 *egress, __u32 *flags, int reply)
+{
+	struct tc_policy_accounting_v1 *account;
+	struct tc_policy_v1 *policy;
+	__u32 key = 0;
+	__u32 group;
+	__u64 len;
+
+	policy = bpf_map_lookup_elem(&tc_policy_v1, &key);
+	if (!policy)
+		return;
+	group = policy->accounting_group;
+	if (egress)
+		*egress = policy->egress_id;
+	if (flags)
+		*flags = policy->flags;
+	__builtin_memset(policy, 0, sizeof(*policy));
+	if (group == 0 || group >= FORWARD_POLICY_ACCOUNTING_GROUPS)
+		return;
+	account = bpf_map_lookup_elem(&tc_policy_accounting_v1, &group);
+	if (!account)
+		return;
+	len = tc_skb_len(skb);
+	if (reply) {
+		account->reply_packets++;
+		account->reply_bytes += len;
+	} else {
+		account->forward_packets++;
+		account->forward_bytes += len;
+	}
+}
+
+/*
+ * Puts an egress target in place of the exit of the Egress NAT the packet
+ * matched (dataplane.policy.v1): for an established flow the target that
+ * opened it, else the one the pre_forward chain chose. The NAT type and the
+ * LAN-side checks stay the matched rule's. A target that is missing leaves
+ * the rule marked to drop, and one that is down carries its own drop flag:
+ * the packet never falls back to the matched rule's exit, and the core still
+ * lets traffic for this host and its networks through, as for any exit that
+ * is down. A flow of the matched rule keeps that rule, unless the choice
+ * asks to rebind.
+ */
+static __always_inline void apply_tc_policy_egress_v4(struct __sk_buff *skb, struct tc_dispatch_ctx_v4 *dispatch, struct tc_plugin_ctx_v4 *plugin_ctx)
+{
+	struct rule_value_v4 *rule = &dispatch->rule_value;
+	struct rule_value_v4 *target;
+	struct flow_value_v4 *flow;
+	struct flow_key_v4 key = {};
+	__u32 egress_id = dispatch->policy_egress;
+	__u32 rule_id;
+
+	if ((dispatch->policy_flags & FORWARD_POLICY_F_REBIND) == 0) {
+		if (is_full_cone_egress_nat_rule(rule))
+			build_full_cone_front_flow_key(skb, &dispatch->ctx, &key);
+		else
+			build_front_flow_key(skb, &dispatch->ctx, &key);
+		flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &key);
+		if (!flow && tc_flow_old_bank_enabled_v4())
+			flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_OLD, &key);
+		/* Chosen by a condition: hide it before its null test (see
+		 * flow_fast_live_v4). */
+		asm volatile("" : "+r"(flow));
+		if (flow) {
+			rule_id = flow->rule_id;
+			if ((rule_id & ~FORWARD_EGRESS_TARGET_ID_MASK) != FORWARD_EGRESS_TARGET_RULE_ID_BASE)
+				return;
+			egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
+		}
+	}
+	if (egress_id == 0)
+		return;
+	target = 0;
+	if (egress_id <= FORWARD_EGRESS_TARGET_ID_MASK)
+		target = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
+	if (!target) {
+		rule->flags |= FORWARD_RULE_FLAG_DROP;
+		return;
+	}
+	rule->rule_id = target->rule_id;
+	rule->revision = target->revision;
+	rule->out_ifindex = target->out_ifindex;
+	rule->nat_addr = target->nat_addr;
+	__builtin_memcpy(rule->egress_src_mac, target->egress_src_mac, ETH_ALEN);
+	__builtin_memcpy(rule->egress_dst_mac, target->egress_dst_mac, ETH_ALEN);
+	rule->flags = (rule->flags & ~FORWARD_EGRESS_TARGET_EXIT_FLAGS) | (target->flags & FORWARD_EGRESS_TARGET_EXIT_FLAGS);
+	if (plugin_ctx) {
+		plugin_ctx->rule_id = rule->rule_id;
+		plugin_ctx->out_ifindex = rule->out_ifindex;
+		plugin_ctx->nat_addr = rule->nat_addr;
+		plugin_ctx->rule_flags = rule->flags;
+	}
 }
 
 static __always_inline int prepare_dispatch_forward_ingress_v4(struct __sk_buff *skb, struct tc_dispatch_ctx_v4 *dispatch, struct tc_plugin_ctx_v4 *plugin_ctx)
@@ -7121,18 +7339,29 @@ static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
 	dispatch = lookup_tc_dispatch_scratch_v4();
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	if (prepare_dispatch_forward_ingress_v4(skb, dispatch, 0) != 0)
 		return TC_ACT_UNSPEC;
 	return dispatch_forward_ingress_v4_core_prepared(skb);
 }
 
-static __always_inline int dispatch_forward_ingress_pipeline_core_v4(struct __sk_buff *skb)
+/*
+ * with_policy is a constant: the pipeline entry programs reach this inline
+ * only when no pre_forward hook ran (none is attached, or its tail call
+ * missed), so nothing wrote the policy record their capture cleared, and
+ * they leave the policy code out (about 40k fewer instructions to verify
+ * in each on 5.15 with clang 14).
+ */
+static __always_inline int dispatch_forward_ingress_pipeline_core_v4(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 	struct tc_plugin_ctx_v4 *plugin_ctx = 0;
 
+	if (with_policy && dispatch && dispatch->policy_active)
+		take_tc_policy(skb, &dispatch->policy_egress, &dispatch->policy_flags, 0);
 	if (dispatch && (dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0))
 		plugin_ctx = lookup_tc_plugin_ctx_v4();
 	if (dispatch && dispatch->plugin_core_enable == 0) {
@@ -7149,6 +7378,8 @@ static __always_inline int dispatch_forward_ingress_pipeline_core_v4(struct __sk
 	}
 	if (prepare_dispatch_forward_ingress_v4(skb, dispatch, plugin_ctx) != 0)
 		return finish_forward_pipeline_v4(skb, TC_ACT_UNSPEC);
+	if (with_policy && (dispatch->policy_active & FORWARD_TC_POLICY_ACTIVE_EGRESS) != 0 && is_egress_nat_rule(&dispatch->rule_value))
+		apply_tc_policy_egress_v4(skb, dispatch, plugin_ctx);
 	if (dispatch->plugin_post_mask != 0) {
 		dispatch->plugin_chain_index = 0;
 		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_POST_LOOKUP_CONTINUE);
@@ -7200,7 +7431,7 @@ static __always_inline int dispatch_forward_pipeline_v4(struct __sk_buff *skb, _
 		    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_FORWARD)) {
 			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_FORWARD_CONTINUE);
 		}
-		return dispatch_forward_ingress_pipeline_core_v4(skb);
+		return dispatch_forward_ingress_pipeline_core_v4(skb, 0);
 	}
 	if (dispatch && dispatch->plugin_core_enable == 0)
 		return TC_ACT_UNSPEC;
@@ -7217,7 +7448,7 @@ static __always_inline int dispatch_plugin_pre_forward_continue_v4(struct __sk_b
 			dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_PRE_FORWARD, 0);
 	}
 	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_FORWARD_CORE);
-	return dispatch_forward_ingress_pipeline_core_v4(skb);
+	return dispatch_forward_ingress_pipeline_core_v4(skb, 1);
 }
 
 static __always_inline int dispatch_plugin_post_lookup_continue_v4(struct __sk_buff *skb)
@@ -7283,11 +7514,19 @@ static __always_inline int prepare_dispatch_reply_ingress_v4(struct __sk_buff *s
 	return 0;
 }
 
-static __always_inline int dispatch_reply_ingress_v4_core_prepared(struct __sk_buff *skb)
+/*
+ * with_policy: as dispatch_forward_ingress_pipeline_core_v4. The pre_reply
+ * hooks reach this through the reply core program, the post_reply hooks
+ * through their continuation; the entry programs and the plain path leave
+ * the policy code out.
+ */
+static __always_inline int dispatch_reply_ingress_v4_core_prepared(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 	struct flow_value_v4 *flow;
 
+	if (with_policy && dispatch && dispatch->policy_active)
+		take_tc_policy(skb, 0, 0, 1);
 	if (!dispatch || !dispatch->have_flow)
 		return finish_reply_pipeline_v4(skb, TC_ACT_UNSPEC);
 	flow = &dispatch->flow_value;
@@ -7312,14 +7551,16 @@ static __always_inline int dispatch_reply_ingress_v4(struct __sk_buff *skb)
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
 	dispatch = lookup_tc_dispatch_scratch_v4();
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	if (prepare_dispatch_reply_ingress_v4(skb, dispatch, 0) != 0)
 		return TC_ACT_UNSPEC;
-	return dispatch_reply_ingress_v4_core_prepared(skb);
+	return dispatch_reply_ingress_v4_core_prepared(skb, 0);
 }
 
-static __always_inline int dispatch_reply_ingress_pipeline_core_v4(struct __sk_buff *skb)
+static __always_inline int dispatch_reply_ingress_pipeline_core_v4(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 	struct tc_plugin_ctx_v4 *plugin_ctx = 0;
@@ -7344,7 +7585,7 @@ static __always_inline int dispatch_reply_ingress_pipeline_core_v4(struct __sk_b
 		dispatch->plugin_chain_index = 0;
 		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_POST_REPLY_CONTINUE);
 	}
-	return dispatch_reply_ingress_v4_core_prepared(skb);
+	return dispatch_reply_ingress_v4_core_prepared(skb, with_policy);
 }
 
 static __always_inline int dispatch_reply_pipeline_v4(struct __sk_buff *skb, __u32 attach)
@@ -7362,7 +7603,7 @@ static __always_inline int dispatch_reply_pipeline_v4(struct __sk_buff *skb, __u
 		    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY)) {
 			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
 		}
-		return dispatch_reply_ingress_pipeline_core_v4(skb);
+		return dispatch_reply_ingress_pipeline_core_v4(skb, 0);
 	}
 	if (dispatch && dispatch->plugin_core_enable == 0)
 		return TC_ACT_UNSPEC;
@@ -7379,7 +7620,7 @@ static __always_inline int dispatch_plugin_pre_reply_continue_v4(struct __sk_buf
 			dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY, 0);
 	}
 	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_REPLY_CORE);
-	return dispatch_reply_ingress_pipeline_core_v4(skb);
+	return dispatch_reply_ingress_pipeline_core_v4(skb, 1);
 }
 
 static __always_inline int dispatch_plugin_post_reply_continue_v4(struct __sk_buff *skb)
@@ -7391,7 +7632,7 @@ static __always_inline int dispatch_plugin_post_reply_continue_v4(struct __sk_bu
 		tc_plugin_run_stage(skb, &dispatch->plugin_chain_index, dispatch->plugin_post_mask,
 			dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_POST_REPLY, 0);
 	}
-	return dispatch_reply_ingress_v4_core_prepared(skb);
+	return dispatch_reply_ingress_v4_core_prepared(skb, 1);
 }
 
 static __always_inline int dispatch_plugin_reply_apply_continue_v4(struct __sk_buff *skb)
@@ -7550,18 +7791,23 @@ static __always_inline int prepare_forward_ingress_v6(struct __sk_buff *skb)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	if (prepare_dispatch_forward_ingress_v6(skb, dispatch, 0) != 0)
 		return TC_ACT_UNSPEC;
 	return FORWARD_TC_RUN_CORE_V6;
 }
 
-static __always_inline int prepare_forward_ingress_pipeline_core_v6(struct __sk_buff *skb)
+/* with_policy: as dispatch_forward_ingress_pipeline_core_v4. */
+static __always_inline int prepare_forward_ingress_pipeline_core_v6(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 	struct tc_plugin_ctx_v6 *plugin_ctx = 0;
 
+	if (with_policy && dispatch && dispatch->policy_active)
+		take_tc_policy(skb, 0, 0, 0);
 	if (dispatch && (dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0))
 		plugin_ctx = lookup_tc_plugin_ctx_v6();
 	if (dispatch && dispatch->plugin_core_enable == 0) {
@@ -7585,7 +7831,7 @@ static __always_inline int prepare_forward_ingress_pipeline_core_v6(struct __sk_
 
 static __always_inline int dispatch_forward_ingress_pipeline_core_v6(struct __sk_buff *skb)
 {
-	int action = prepare_forward_ingress_pipeline_core_v6(skb);
+	int action = prepare_forward_ingress_pipeline_core_v6(skb, 1);
 
 	if (action != FORWARD_TC_RUN_CORE_V6)
 		return action;
@@ -7613,7 +7859,7 @@ static __always_inline int dispatch_forward_pipeline_v6(struct __sk_buff *skb, _
 		if (dispatch->plugin_pre_mask != 0 &&
 		    !try_tail_call_single_pre_plugin_v6(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_FORWARD))
 			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_FORWARD_CONTINUE);
-		action = prepare_forward_ingress_pipeline_core_v6(skb);
+		action = prepare_forward_ingress_pipeline_core_v6(skb, 0);
 	} else {
 		if (dispatch && dispatch->plugin_core_enable == 0)
 			return TC_ACT_UNSPEC;
@@ -7694,10 +7940,12 @@ static __always_inline int prepare_dispatch_reply_ingress_v6(struct __sk_buff *s
 	return 0;
 }
 
-static __always_inline int dispatch_reply_ingress_v6_core_prepared(struct __sk_buff *skb)
+static __always_inline int dispatch_reply_ingress_v6_core_prepared(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 
+	if (with_policy && dispatch && dispatch->policy_active)
+		take_tc_policy(skb, 0, 0, 1);
 	if (!dispatch || !dispatch->have_flow)
 		return finish_reply_pipeline_v6(skb, TC_ACT_UNSPEC);
 	if (!is_fullnat_reply_flow_v6(&dispatch->flow_value))
@@ -7715,14 +7963,16 @@ static __always_inline int dispatch_reply_ingress_v6(struct __sk_buff *skb)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 
-	if (dispatch)
+	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
+		dispatch->policy_active = 0;
+	}
 	if (prepare_dispatch_reply_ingress_v6(skb, dispatch, 0) != 0)
 		return TC_ACT_UNSPEC;
-	return dispatch_reply_ingress_v6_core_prepared(skb);
+	return dispatch_reply_ingress_v6_core_prepared(skb, 0);
 }
 
-static __always_inline int dispatch_reply_ingress_pipeline_core_v6(struct __sk_buff *skb)
+static __always_inline int dispatch_reply_ingress_pipeline_core_v6(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 	struct tc_plugin_ctx_v6 *plugin_ctx = 0;
@@ -7745,7 +7995,7 @@ static __always_inline int dispatch_reply_ingress_pipeline_core_v6(struct __sk_b
 		dispatch->plugin_chain_index = 0;
 		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_POST_REPLY_CONTINUE);
 	}
-	return dispatch_reply_ingress_v6_core_prepared(skb);
+	return dispatch_reply_ingress_v6_core_prepared(skb, with_policy);
 }
 
 static __always_inline int dispatch_reply_pipeline_v6(struct __sk_buff *skb, __u32 attach)
@@ -7761,7 +8011,7 @@ static __always_inline int dispatch_reply_pipeline_v6(struct __sk_buff *skb, __u
 		if (dispatch->plugin_pre_mask != 0 &&
 		    !try_tail_call_single_pre_plugin_v6(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY))
 			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
-		return dispatch_reply_ingress_pipeline_core_v6(skb);
+		return dispatch_reply_ingress_pipeline_core_v6(skb, 0);
 	}
 	if (dispatch && dispatch->plugin_core_enable == 0)
 		return TC_ACT_UNSPEC;
@@ -7784,7 +8034,7 @@ static __always_inline int dispatch_plugin_pre_reply_continue_v6(struct __sk_buf
 			dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY, 1);
 	}
 	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_REPLY_CORE);
-	return dispatch_reply_ingress_pipeline_core_v6(skb);
+	return dispatch_reply_ingress_pipeline_core_v6(skb, 1);
 }
 
 static __always_inline int dispatch_plugin_post_reply_continue_v6(struct __sk_buff *skb)
@@ -7796,7 +8046,7 @@ static __always_inline int dispatch_plugin_post_reply_continue_v6(struct __sk_bu
 		tc_plugin_run_stage(skb, &dispatch->plugin_chain_index, dispatch->plugin_post_mask,
 			dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_POST_REPLY, 1);
 	}
-	return dispatch_reply_ingress_v6_core_prepared(skb);
+	return dispatch_reply_ingress_v6_core_prepared(skb, 1);
 }
 
 static __always_inline int dispatch_plugin_reply_apply_continue_v6(struct __sk_buff *skb)
@@ -8015,7 +8265,7 @@ int forward_ingress_v4_core(struct __sk_buff *skb)
 {
 	if (tc_packet_is_ipv6(skb))
 		return dispatch_forward_ingress_pipeline_core_v6(skb);
-	return dispatch_forward_ingress_pipeline_core_v4(skb);
+	return dispatch_forward_ingress_pipeline_core_v4(skb, 1);
 }
 
 SEC("classifier/forward_ingress_v4_plugin_continue")
@@ -8078,8 +8328,8 @@ SEC("classifier/reply_ingress_v4_core")
 int reply_ingress_v4_core(struct __sk_buff *skb)
 {
 	if (tc_packet_is_ipv6(skb))
-		return dispatch_reply_ingress_pipeline_core_v6(skb);
-	return dispatch_reply_ingress_pipeline_core_v4(skb);
+		return dispatch_reply_ingress_pipeline_core_v6(skb, 1);
+	return dispatch_reply_ingress_pipeline_core_v4(skb, 1);
 }
 
 SEC("classifier/reply_ingress_v4_plugin_continue")
@@ -8549,9 +8799,19 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
 	flow_ctx.dst_port = err.inner_sport;
 	flow_ctx.proto = err.inner_proto;
 	rule = lookup_rule_v4(skb, &flow_ctx);
-	if (!is_egress_nat_rule(rule) || rule->rule_id != rule_id || !rule->out_ifindex)
+	if (!is_egress_nat_rule(rule))
 		return TC_ACT_UNSPEC;
 	if (egress_nat_dst_mac_mismatch(skb, rule))
+		return TC_ACT_UNSPEC;
+	/* A flow an egress target opened leaves by that target's uplink. */
+	if ((rule_id & ~FORWARD_EGRESS_TARGET_ID_MASK) == FORWARD_EGRESS_TARGET_RULE_ID_BASE) {
+		__u32 egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
+
+		rule = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
+		if (!rule)
+			return TC_ACT_UNSPEC;
+	}
+	if (rule->rule_id != rule_id || !rule->out_ifindex)
 		return TC_ACT_UNSPEC;
 	target.ifindex = rule->out_ifindex;
 	target.src_addr = nat_addr;

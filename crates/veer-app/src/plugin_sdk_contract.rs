@@ -15,7 +15,10 @@ use crate::plugin_resource_limits::plugin_resource_limits_from_config;
 use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 
 /// 19: native plugins only; the goja and module features are gone.
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 20;
+/// 20: worker_methods. 21: dataplane policy (egress targets, flow
+/// eviction, accounting groups) and the WebUI navigate allowlist and
+/// dashboard widgets.
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 21;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -27,7 +30,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
         version: PLUGIN_SDK_CONTRACT_VERSION,
         web_ui: PluginSDKWebUIContract {
             version: 1,
-            host_methods: strings(&["notify", "notifyError", "headerActions"]),
+            host_methods: strings(&["notify", "notifyError", "headerActions", "navigate"]),
             max_header_actions: 2,
             max_primary_actions: 1,
             max_notification_chars: 2000,
@@ -180,7 +183,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 176);
+        assert_eq!(decoded.control.capabilities.len(), 179);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

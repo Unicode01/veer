@@ -131,6 +131,12 @@ pub const KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V4: &str = "tc_packet_me
 pub const KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6: &str = "tc_packet_meta_generation_v6";
 pub const KERNEL_TC_PACKET_METADATA_MAP_NAME_V4: &str = "tc_packet_meta_v4";
 pub const KERNEL_TC_PACKET_METADATA_MAP_NAME_V6: &str = "tc_packet_meta_v6";
+/// The per-packet policy record of dataplane.policy.v1 (struct tc_policy_v1).
+pub const KERNEL_TC_POLICY_MAP_NAME: &str = "tc_policy_v1";
+/// Per-CPU accounting groups of dataplane.policy.v1 (struct tc_policy_accounting_v1).
+pub const KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME: &str = "tc_policy_accounting_v1";
+/// Egress targets by egress_id (struct rule_value_v4).
+pub const KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4: &str = "egress_targets_v4";
 pub const KERNEL_TC_FLOWS_OLD_MAP_NAME_V4: &str = names::FLOWS_OLD_V4;
 pub const KERNEL_TC_FLOWS_OLD_MAP_NAME_V6: &str = names::FLOWS_OLD_V6;
 pub const KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4: &str = names::NAT_PORTS_OLD_V4;
@@ -572,6 +578,9 @@ pub struct KernelCollectionPieces<'a> {
     pub packet_metadata_generation_v6: Option<&'a Map>,
     pub packet_metadata_v4: Option<&'a Map>,
     pub packet_metadata_v6: Option<&'a Map>,
+    pub policy: Option<&'a Map>,
+    pub policy_accounting: Option<&'a Map>,
+    pub egress_targets_v4: Option<&'a Map>,
     pub rules_v4: Option<&'a Map>,
     pub rules_v6: Option<&'a Map>,
     pub flows_v4: Option<&'a Map>,
@@ -882,6 +891,17 @@ pub struct TcRuntimeState {
     /// the entries that change (not in Go, which rewrote all 65536 twice
     /// per reconcile).
     pub tc_ifindex_hints_written: crate::kernel_tc_ifindex_hints_linux::KernelTCIfindexHintsWritten,
+    /// The egress targets the plugins declared (crate::dataplane_policy).
+    pub egress_targets: Vec<crate::dataplane_policy::EgressTarget>,
+    /// The targets as the last reconcile prepared them.
+    pub egress_target_prepared: Vec<crate::kernel_policy_linux::PreparedEgressTarget>,
+    /// The revision each target's flows were last made with (kept while a
+    /// target is down).
+    pub egress_target_revisions: BTreeMap<u32, u64>,
+    /// Whether the flows kept from before a start were checked against the
+    /// targets.
+    pub egress_target_flows_checked: bool,
+    pub egress_target_error_log: BTreeSet<String>,
 }
 
 /// Go `linuxKernelRuleRuntime`, the TC engine.
@@ -1074,6 +1094,7 @@ impl LinuxKernelRuleRuntime {
         let started_at = GoTime::now();
         let mut metrics = KernelReconcileMetrics { request_entries: rules.len() as i64, ..Default::default() };
         let results = st.reconcile_locked(rules, plugin_catalog_override, &mut metrics);
+        st.finish_egress_targets_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
         results
     }
@@ -1347,6 +1368,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         Some(self)
     }
 
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        Some(self)
+    }
+
     fn as_engine_view(&self) -> Option<&dyn crate::kernel_runtime_view::KernelEngineRuntimeViewer> {
         Some(self)
     }
@@ -1605,6 +1630,8 @@ impl TcRuntimeState {
             // host stack.
             record_prepared_kernel_reply_targets(&mut prep.reply_if_rules, &mut prep.parent_if_map, &item.rule, item.rule.rule.id);
         }
+        // Egress targets need the reply hook on their exits too.
+        self.prepare_egress_targets_locked(&mut prep.reply_if_rules, &mut prep.parent_if_map);
         let mut attachment_rule_sets = kernel_attachment_rule_sets_for_prepared(&prep.forward_if_rules, &prep.reply_if_rules);
         metrics.prepare_duration = GoTime::since(&prepare_started_at);
         metrics.prepared_entries = prep.prepared.len() as i64;
@@ -2219,6 +2246,11 @@ impl TcRuntimeState {
         if let Err(err) = sync_prepared_kernel_rule_maps(pieces, prepared) {
             let msg = format!("sync kernel rule maps: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane rule map sync failed: {err:#}"));
+        }
+        // Before the programs attach, so flows kept across a restart find
+        // their targets.
+        if let Err(err) = crate::kernel_policy_linux::sync_kernel_egress_targets_map(pieces.egress_targets_v4, &self.egress_target_prepared) {
+            log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
         }
         if let Err(err) = sync_kernel_if_parent_map(coll_map(coll, KERNEL_IF_PARENT_MAP_NAME), Some(plan.parent_if_map)) {
             let msg = format!("sync kernel reply parent map: {err:#}");
@@ -3804,7 +3836,7 @@ pub fn kernel_flow_matches_interface_scoped_purge_target(ifindex: u32, value: &T
 }
 
 /// Reads every IPv4 flow of a TC or XDP flow map as a TC value.
-fn iterate_flows_v4(flows_map: &Map, xdp: bool, mut visit: impl FnMut(TcFlowKeyV4, TcFlowValueV4)) -> Option<veer_ebpf::Error> {
+pub(crate) fn iterate_flows_v4(flows_map: &Map, xdp: bool, mut visit: impl FnMut(TcFlowKeyV4, TcFlowValueV4)) -> Option<veer_ebpf::Error> {
     let mut iter = flows_map.iterate();
     if xdp {
         while let Some((key, raw)) = iter.next::<TcFlowKeyV4, XdpFlowValueV4>() {
@@ -3874,7 +3906,7 @@ pub fn purge_kernel_flows_for_targets_v4(
 
 /// Reads every IPv6 flow of a TC (168-byte) or XDP (112-byte) flow map as
 /// a TC value (Go's tcFlowValueV6.UnmarshalBinary).
-fn iterate_flows_v6(flows_map: &Map, mut visit: impl FnMut(TcFlowKeyV6, TcFlowValueV6)) -> Option<anyhow::Error> {
+pub(crate) fn iterate_flows_v6(flows_map: &Map, mut visit: impl FnMut(TcFlowKeyV6, TcFlowValueV6)) -> Option<anyhow::Error> {
     let mut iter = flows_map.iterate();
     let mut key = TcFlowKeyV6::default();
     let mut raw = vec![0u8; flows_map.value_size() as usize];
@@ -4473,6 +4505,9 @@ pub fn lookup_kernel_collection_pieces(coll: Option<&Collection>) -> Result<Kern
         packet_metadata_generation_v6: map(KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6),
         packet_metadata_v4: map(KERNEL_TC_PACKET_METADATA_MAP_NAME_V4),
         packet_metadata_v6: map(KERNEL_TC_PACKET_METADATA_MAP_NAME_V6),
+        policy: map(KERNEL_TC_POLICY_MAP_NAME),
+        policy_accounting: map(KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
+        egress_targets_v4: map(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
         rules_v4: map(names::RULES_V4),
         rules_v6: map(names::RULES_V6),
         flows_v4: map(names::FLOWS_V4),

@@ -287,6 +287,7 @@ impl PluginControlHost {
             context: veer_gocompat::json::GoSlice::appended(spec.context.to_vec()),
             interfaces: veer_gocompat::json::GoSlice::appended(spec.interfaces.to_vec()),
             binding_required: spec.binding_required,
+            policy: veer_gocompat::json::GoSlice::appended(spec.policy.to_vec()),
             ..Default::default()
         };
         if hook.engine.is_empty() {
@@ -329,6 +330,8 @@ impl PluginControlHost {
             resources: spec.resources.clone(),
             actions: spec.actions.clone(),
             resource_access: spec.resource_access.clone(),
+            navigate: spec.navigate.clone(),
+            dashboard_widgets: spec.dashboard_widgets.clone(),
             ..Default::default()
         };
         if let Err(err) = normalize_plugin_ui(&mut ui) {

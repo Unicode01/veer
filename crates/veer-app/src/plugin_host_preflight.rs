@@ -64,6 +64,10 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "control.sockets",
     "control.tuntap_provider.v1",
     "dataplane.tc_pipeline.v2",
+    "dataplane.policy.v1",
+    "dataplane.egress_targets.v1",
+    "dataplane.flow_evict.v1",
+    "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",
     "dataplane.kfuncs.handoff_ingress.v1",
     "dataplane.kfuncs.wan.v1",
@@ -107,6 +111,13 @@ pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailabili
 
     let nl = &caps.netlink;
     status.insert("dataplane.tc_pipeline.v2".into(), plugin_host_feature_status_from_checks("TC pipeline", &[&caps.tc]));
+    for (feature, name) in [
+        ("dataplane.policy.v1", "TC policy record"),
+        ("dataplane.egress_targets.v1", "TC egress targets"),
+        ("dataplane.accounting.v1", "TC policy accounting"),
+    ] {
+        status.insert(feature.into(), plugin_host_feature_status_from_checks(name, &[&caps.tc, &caps.bpf_map_per_cpu_array]));
+    }
     status.insert(
         "dataplane.xdp_pipeline.v1".into(),
         plugin_host_feature_status_from_checks("XDP plugin pipeline", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list]),
@@ -212,6 +223,12 @@ pub fn plugin_required_host_features(plugin: &LoadedPlugin) -> Vec<String> {
                 "ebpf.map_read" | "ebpf.map_write" => {
                     required.insert("ebpf.private_maps");
                 }
+                "dataplane.flow_evict" => {
+                    required.insert("dataplane.flow_evict.v1");
+                }
+                "dataplane.accounting_read" => {
+                    required.insert("dataplane.accounting.v1");
+                }
                 "net.admin" => {
                     required.insert("control.net_admin");
                     required.insert("control.net_leases.v1");
@@ -249,7 +266,24 @@ pub fn plugin_required_host_features(plugin: &LoadedPlugin) -> Vec<String> {
             required.insert("ebpf.map_migration.v1");
         }
     }
+    if crate::dataplane_policy::plugin_has_egress_target_plans_resource(plugin) {
+        required.insert("dataplane.egress_targets.v1");
+    }
+    if let Some(ui) = plugin.ui.as_deref() {
+        if !ui.navigate.is_empty() {
+            required.insert("ui.navigate.v1");
+        }
+        if !ui.dashboard_widgets.is_empty() {
+            required.insert("ui.dashboard_widgets.v1");
+        }
+    }
     for hook in plugin.hooks.iter() {
+        if !hook.policy.is_empty() {
+            required.insert("dataplane.policy.v1");
+        }
+        if hook.policy.iter().any(|item| item == crate::plugin_manifest::PLUGIN_HOOK_POLICY_ACCOUNTING) {
+            required.insert("dataplane.accounting.v1");
+        }
         if hook.binding_required {
             required.insert("dataplane.hook_bindings.v1");
         }

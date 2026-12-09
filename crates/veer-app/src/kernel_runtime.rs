@@ -158,6 +158,11 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn as_with_plugin_catalog(&self) -> Option<&dyn KernelRuleRuntimeWithPluginCatalog> {
         None
     }
+    /// The egress targets, flow eviction and policy accounting of the
+    /// engine (crate::dataplane_policy).
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        None
+    }
     /// `rt.(kernelRuleSupportRuntime)`.
     fn as_rule_support(&self) -> Option<&dyn KernelRuleSupportRuntime> {
         None

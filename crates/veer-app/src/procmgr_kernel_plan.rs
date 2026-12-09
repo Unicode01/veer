@@ -60,7 +60,8 @@ pub fn kernel_protocol_variants(protocol: &str) -> &'static [&'static str] {
 
 /// Go `allocateSyntheticKernelRuleID`: the next free uint32 rule id.
 pub fn allocate_synthetic_kernel_rule_id(next_id: &mut i64) -> Result<i64> {
-    let limit = u32::MAX as i64;
+    // The top of the range belongs to the egress targets.
+    let limit = crate::kernel_rule_id::KERNEL_EGRESS_TARGET_RULE_ID_BASE as i64 - 1;
     if *next_id <= 0 {
         *next_id = 1;
     }

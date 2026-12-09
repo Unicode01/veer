@@ -132,6 +132,9 @@ impl ProcessManager {
         for warning in &network_plan.warnings.egress_nat {
             log::printf!("plugin egress nat: {warning}");
         }
+        for warning in &network_plan.warnings.egress_target {
+            log::printf!("plugin egress target: {warning}");
+        }
         for warning in &network_plan.warnings.i_pv6_assignment {
             log::printf!("plugin ipv6 assignment: {warning}");
         }
@@ -208,6 +211,11 @@ impl ProcessManager {
                     &stable_egress_nat_snapshot.infos,
                 );
             }
+        }
+
+        // The kernel reconcile below applies them.
+        if let Some(policy) = self.kernel_runtime.as_deref().and_then(|runtime| runtime.as_policy()) {
+            policy.set_egress_targets(network_plan.egress_targets.clone());
         }
 
         let planner = new_rule_dataplane_planner(self.kernel_runtime.clone(), &cfg.default_engine);

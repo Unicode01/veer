@@ -292,7 +292,9 @@ fn egress_case(g: &mut Lcg) -> GoValue {
     }
     let limit = [0i64, 2, 5][g.pick(3)];
     let reserved = [0i64, 1, 3][g.pick(3)];
-    let mut next_id = [1i64, 0, 4294967295][g.pick(3)];
+    // The top of the range the synthetic IDs may take: the Go fixtures used
+    // u32::MAX, which now belongs to the egress targets (outputs shifted).
+    let mut next_id = [1i64, 0, 4294901759][g.pick(3)];
     let runtime: Arc<dyn KernelRuleRuntime> = Arc::new(R7Runtime { available: g.pick(5) != 0 });
     let planner = new_rule_dataplane_planner_with_addrs(Some(runtime), RULE_ENGINE_KERNEL, HostInterfaceAddrs::new(), String::new());
 
