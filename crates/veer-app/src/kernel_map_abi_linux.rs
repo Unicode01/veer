@@ -305,7 +305,7 @@ mod tests {
             let c = contracts.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no contract for {name}"));
             (c.key_size, c.value_size)
         };
-        assert_eq!(tc.len(), 44);
+        assert_eq!(tc.len(), 47);
         assert_eq!(get(&tc, "rules_v4"), (12, 56));
         assert_eq!(get(&tc, "flows_v6"), (44, 168));
         assert_eq!(get(&tc, "nat_peers_v6"), (44, 16));
@@ -315,6 +315,9 @@ mod tests {
         assert_eq!(get(&tc, "occupancy_v4"), (4, 32));
         assert_eq!(get(&tc, "tc_fragments_v4"), (16, 24));
         assert_eq!(get(&tc, "tc_flow_cache_state_v4"), (4, 8));
+        assert_eq!(get(&tc, "egress_targets_v4"), (4, 56));
+        assert_eq!(get(&tc, "tc_policy_v1"), (4, 16));
+        assert_eq!(get(&tc, "tc_policy_accounting_v1"), (4, 32));
         let xdp = xdp_kernel_map_abi_contracts();
         assert_eq!(xdp.len(), 31);
         assert_eq!(get(&xdp, "rules_v4"), (12, 40));

@@ -1705,12 +1705,12 @@ static __always_inline void tc_plugin_run_stage(struct __sk_buff *skb, __u32 *ch
  * masks: whether one of them writes the policy record (tc_policy_v1), and
  * whether one may choose an egress. When one does, the record is cleared
  * here, before the chain, so nothing an earlier packet left reaches the core.
- * A chain without such a hook pays no lookup.
+ * A chain without such a hook pays no lookup. key is the caller's zero key,
+ * written on every path (see activate_tc_packet_metadata_v4).
  */
-static __always_inline __u8 activate_tc_policy(const struct tc_plugin_config_v4 *config, __u32 pre_mask, __u32 post_mask, int reply)
+static __always_inline __u8 activate_tc_policy(const struct tc_plugin_config_v4 *config, __u32 pre_mask, __u32 post_mask, int reply, __u32 *key)
 {
 	struct tc_policy_v1 *policy;
-	__u32 key = 0;
 	__u8 active = 0;
 
 	if (reply) {
@@ -1724,7 +1724,7 @@ static __always_inline __u8 activate_tc_policy(const struct tc_plugin_config_v4 
 	}
 	if (!active)
 		return 0;
-	policy = bpf_map_lookup_elem(&tc_policy_v1, &key);
+	policy = bpf_map_lookup_elem(&tc_policy_v1, key);
 	if (policy)
 		__builtin_memset(policy, 0, sizeof(*policy));
 	return active;
@@ -1738,7 +1738,14 @@ static __always_inline void activate_tc_packet_metadata_v4(struct tc_dispatch_ct
 
 	if (!dispatch || !config)
 		return;
-	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply);
+	/*
+	 * One zero key for both lookups, written on every path: with a key
+	 * only some paths write, 5.15 kept the paths apart in all the code
+	 * after (clang 21: 597k -> 803k instructions in each pipeline entry
+	 * program on 5.15.0-203).
+	 */
+	asm volatile("" : : "r"(&key) : "memory");
+	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply, &key);
 	if (reply)
 		selected = (dispatch->plugin_pre_mask & config->pre_reply_metadata_mask) |
 			(dispatch->plugin_post_mask & config->post_reply_metadata_mask) |
@@ -1766,7 +1773,9 @@ static __always_inline void activate_tc_packet_metadata_v6(struct tc_dispatch_ct
 
 	if (!dispatch || !config)
 		return;
-	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply);
+	/* As in activate_tc_packet_metadata_v4. */
+	asm volatile("" : : "r"(&key) : "memory");
+	dispatch->policy_active = activate_tc_policy(config, dispatch->plugin_pre_mask, dispatch->plugin_post_mask, reply, &key);
 	if (reply)
 		selected = (dispatch->plugin_pre_mask & config->pre_reply_metadata_mask) |
 			(dispatch->plugin_post_mask & config->post_reply_metadata_mask) |
@@ -6782,20 +6791,25 @@ static __always_inline void take_tc_policy(struct __sk_buff *skb, __u32 *egress,
 static __always_inline void apply_tc_policy_egress_v4(struct __sk_buff *skb, struct tc_dispatch_ctx_v4 *dispatch, struct tc_plugin_ctx_v4 *plugin_ctx)
 {
 	struct rule_value_v4 *rule = &dispatch->rule_value;
+	struct flow_key_v4 *key = &dispatch->flow_key;
 	struct rule_value_v4 *target;
 	struct flow_value_v4 *flow;
-	struct flow_key_v4 key = {};
 	__u32 egress_id = dispatch->policy_egress;
 	__u32 rule_id;
 
 	if ((dispatch->policy_flags & FORWARD_POLICY_F_REBIND) == 0) {
+		/* The key goes where the core builds its own (it rebuilds it):
+		 * on the stack it took slots the core's key, written a byte at a
+		 * time, uses later, and 5.15 then verified much of the core again
+		 * for each way through here (over 1M instructions on 5.15.0-203). */
+		__builtin_memset(key, 0, sizeof(*key));
 		if (is_full_cone_egress_nat_rule(rule))
-			build_full_cone_front_flow_key(skb, &dispatch->ctx, &key);
+			build_full_cone_front_flow_key(skb, &dispatch->ctx, key);
 		else
-			build_front_flow_key(skb, &dispatch->ctx, &key);
-		flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &key);
+			build_front_flow_key(skb, &dispatch->ctx, key);
+		flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, key);
 		if (!flow && tc_flow_old_bank_enabled_v4())
-			flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_OLD, &key);
+			flow = lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_OLD, key);
 		/* Chosen by a condition: hide it before its null test (see
 		 * flow_fast_live_v4). */
 		asm volatile("" : "+r"(flow));
