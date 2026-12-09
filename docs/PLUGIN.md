@@ -1139,6 +1139,8 @@ PPPoE 的 TC Hook 都设置了 `binding_required`：拨号成功后插件写入 
 
 PPPoE Client 1.11.0 起会话期间不再轮询：AC 发来 PADT 或 LCP Terminate-Request 时，隧道除了计数还写入 `pppoe_session_end` ring，插件经 ring 订阅立即收到并重拨；物理口和本地边界的链路事件（含 `resync`）约 250 ms 后触发隧道自愈；另有每 5 分钟一次的核对兜底丢失的事件，自愈失败时从 2 秒起加倍重试到 5 分钟。为此新增 `event` 权限（升级需重新批准），内核要求 5.10 以上（ring buffer）。旧版每 2 秒的巡检和 profile 里未公开的 `tunnel_repair_interval_ms` 不再使用。
 
+PPPoE Client 1.11.1 起，会话正常时 keepalive 记录（`sessions/keepalive`）不再每次 echo 都写：内容不变（仍是成功、同一会话和对端、同一种存活判据）时最多每 60 秒刷新一次；失败、恢复、确认和判据切换仍立即写入。旧版每 10 秒一次数据库提交（含 fsync）和发给 WAN/LAN Core 的 `resource.changed` 事件，会话期间一直持续。页面上“更新于”因此最多落后约 60 秒。
+
 PPPoE tunnel 自愈按接口名重新解析 ifindex，并核对 veth 配对、接口启用状态和已保存的 WAN MAC。同名 handoff 接口重建可更新 map，同时保留当前 PPP 会话的 MAC 身份和接口准备参数；接口缺失或身份不匹配时停用 map、记录 `last_repair_error`，保留配置以便重试。WAN MAC 变化需要重新拨号；旧 tunnel 记录若没有接口名，或接口变化但缺少恢复参数，也需要重新拨号。IPv4/IPv6 MSS clamp 都对双向 SYN/SYN-ACK 生效；IPv6 支持至多 6 层 Hop-by-Hop、Routing、Destination Options 扩展头，不改写分片、AH 或 ESP 报文。
 
 `release.sh` 和 `scripts/package-plugins.sh` 默认只把 stable 插件放入 `veer-plugins.tar.gz`。

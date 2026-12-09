@@ -9,7 +9,7 @@ use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{js, json, MsgKind, Outcome, Value};
 
 use crate::codec::*;
-use crate::{decode_tunnel_config_hex, PppoeClient, ETH_P_PPP_DISC as DISC, ETH_P_PPP_SESS as SESS};
+use crate::{decode_tunnel_config_hex, lease, PppoeClient, ETH_P_PPP_DISC as DISC, ETH_P_PPP_SESS as SESS};
 
 const SESSION_ID: u64 = 0x0010;
 const PEER_LCP_ID: u64 = 0x31;
@@ -1515,6 +1515,69 @@ fn chap_dial_keepalive_and_secret_boundary() {
     let keepalive = t.data("sessions", "keepalive");
     assert_eq!(keepalive["phase"], "keepalive_ok");
     assert_eq!(keepalive["session_id"], SESSION_ID);
+}
+
+/// The keepalive records written since the calls were cleared.
+fn keepalive_writes(t: &T) -> usize {
+    t.h.fake.calls_to("resources.set").iter().filter(|args| js::text(&args[0]) == "sessions" && js::text(&args[1]) == "keepalive").count()
+}
+
+#[test]
+fn a_healthy_keepalive_is_written_on_change_and_then_every_minute() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.seed_up_session(json!({}));
+    t.h.fake.clear_calls();
+    t.timer("lcp_echo", echo_payload(json!({"keepalive_adaptive": false})));
+    assert_eq!(keepalive_writes(&t), 1, "the first success is written");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    for _ in 0..3 {
+        t.refire("lcp_echo");
+    }
+    assert_eq!(keepalive_writes(&t), 1, "an unchanged healthy session is not written again within the refresh");
+
+    // A missed echo is written at once, and so is the recovery after it.
+    t.w().o.echo_replies = false;
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 2);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_timeout");
+    t.w().o.echo_replies = true;
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 3, "the recovery replaces the failure record at once");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 3);
+
+    // Past the refresh the healthy record is written again.
+    let mut payload = t.timer_payload("lcp_echo");
+    payload["keepalive_recorded_ms"] = js::num(now() - lease::KEEPALIVE_RECORD_REFRESH_MS - 1.0);
+    t.timer("lcp_echo", payload);
+    assert_eq!(keepalive_writes(&t), 4);
+    t.refire("lcp_echo");
+    assert_eq!(keepalive_writes(&t), 4);
+}
+
+#[test]
+fn keepalive_record_plan_skips_only_a_fresh_unchanged_success() {
+    let ok = json!({"phase": "keepalive_ok", "session_id": 7, "ac_mac": "02:00:00:00:00:01", "keepalive_failures": 0});
+    let (write, first) = lease::keepalive_record_plan(&json!({"session_id": 7}), &ok, 1000.0);
+    assert!(write);
+    assert_eq!(first["keepalive_recorded"], "ok:7:02:00:00:00:00:01:");
+    assert_eq!(first["keepalive_recorded_ms"], 1000.0);
+    let (write, again) = lease::keepalive_record_plan(&first, &ok, 2000.0);
+    assert!(!write);
+    assert_eq!(again["keepalive_recorded_ms"], 1000.0, "a skipped write keeps the time of the last one");
+    assert!(lease::keepalive_record_plan(&first, &ok, 1000.0 + lease::KEEPALIVE_RECORD_REFRESH_MS).0, "the refresh is due");
+    assert!(lease::keepalive_record_plan(&first, &ok, 500.0).0, "a clock that went back writes");
+    let other_peer = js::merge(&ok, &json!({"ac_mac": "02:00:00:00:00:02"}));
+    assert!(lease::keepalive_record_plan(&first, &other_peer, 2000.0).0, "another peer writes");
+    let peer_traffic = js::merge(&ok, &json!({"liveness": "peer_traffic"}));
+    assert!(lease::keepalive_record_plan(&first, &peer_traffic, 2000.0).0, "a liveness switch writes");
+    let recovered = js::merge(&ok, &json!({"keepalive_confirmation": "recovered"}));
+    let (write, dropped) = lease::keepalive_record_plan(&first, &recovered, 2000.0);
+    assert!(write);
+    assert!(dropped.get("keepalive_recorded").is_none(), "a recovery drops the note");
+    let failed = js::merge(&ok, &json!({"keepalive_failures": 1}));
+    assert!(lease::keepalive_record_plan(&first, &failed, 2000.0).0);
 }
 
 #[test]
