@@ -250,6 +250,32 @@ fn a_wan_status_change_arms_one_repair_and_own_records_do_not() {
     assert!(h.fake.timer(EVENT_TIMER).is_none());
 }
 
+#[test]
+fn only_events_that_can_move_the_bridge_arm_a_repair() {
+    let (_, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0"})).unwrap();
+    // The LAN's clients come and go on the bridge; routes are not ours.
+    for (topic, payload) in [
+        ("net.neigh", json!({"operation": "update", "interface": "brlan0", "address": "192.0.2.20", "state": 2})),
+        ("net.neigh", json!({"operation": "delete", "interface": "brlan0", "address": "192.0.2.20"})),
+        ("net.route", json!({"operation": "update", "interface": "brlan0", "dst": "192.0.2.0/24"})),
+    ] {
+        assert_eq!(h.emit(topic, payload).unwrap(), 1, "{topic} is delivered");
+        assert!(h.fake.timer(EVENT_TIMER).is_none(), "{topic} arms nothing");
+    }
+    for (topic, payload) in [
+        ("net.link", json!({"operation": "update", "interface": "brlan0"})),
+        ("net.addr", json!({"operation": "delete", "interface": "brlan0", "address": "192.0.2.1/24"})),
+        ("net.offload", json!({"operation": "update", "interface": "brlan0"})),
+        ("net.neigh", json!({"operation": "resync", "reason": "overrun"})),
+    ] {
+        h.emit(topic, payload).unwrap();
+        assert!(h.fake.timer(EVENT_TIMER).is_some(), "{topic} arms a repair");
+        h.fire_timer(EVENT_TIMER).unwrap();
+        assert!(h.fake.timer(EVENT_TIMER).is_none());
+    }
+}
+
 /// Makes the host refuse an enabled DHCPv4 plan while `fail` is set, as it
 /// does when the plan cannot be served (port 67 taken, a bad pool).
 fn fail_dhcpv4_plans(h: &Harness<LanCore>) -> Arc<Mutex<bool>> {

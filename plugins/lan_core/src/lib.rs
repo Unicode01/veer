@@ -1,9 +1,11 @@
 //! LAN Core: a Linux bridge with member ports and gateway addresses, and the
 //! plans the host turns into outbound NAT, DHCPv4 and routed IPv6 for it.
 //!
-//! Repairs follow events: a link or address event on the bridge or its
-//! ports, or a change to the WAN Core status the plans derive from, arms one
-//! full apply; REPAIR_TIMER replays everything every SAFETY_REPAIR_MS in
+//! Repairs follow events: a link, address or offload event on the bridge or
+//! its ports (or a resync), or a change to the WAN Core status the plans
+//! derive from, arms one full apply. Route and neighbour events are not news:
+//! this plugin owns neither, and the LAN's clients change their neighbour
+//! entries on the bridge all the time; REPAIR_TIMER replays everything every SAFETY_REPAIR_MS in
 //! case an event was lost. Nothing polls.
 
 #![recursion_limit = "512"]
@@ -68,7 +70,7 @@ impl Plugin for LanCore {
                 Ok(Outcome::Done)
             }
             "onNetEvent" => {
-                if events(ctx).iter().any(|event| js::text(g(event, "topic")).starts_with("net.")) && has_enabled_profiles(host)? {
+                if events(ctx).iter().any(net_event_needs_repair) && has_enabled_profiles(host)? {
                     arm_once(host, EVENT_TIMER, EVENT_REPAIR_DELAY_MS)?;
                 }
                 Ok(Outcome::Done)
@@ -319,6 +321,16 @@ fn mark_apply_error(host: &Host, key: &Value, error: &Error) -> Result<()> {
 
 /// The status fields a teardown reads to tell what this plugin owns: the
 /// bridge it created, the ports it attached and the addresses it added.
+/// Whether a network event can have changed what this plugin applies:
+/// bridges, their ports, addresses and offloads. A resync may hide any of
+/// them.
+fn net_event_needs_repair(event: &Value) -> bool {
+    if js::text(g(g(event, "payload"), "operation")) == "resync" {
+        return true;
+    }
+    matches!(js::text(g(event, "topic")).as_str(), "net.link" | "net.addr" | "net.offload")
+}
+
 const OWNERSHIP_FIELDS: [&str; 9] =
     ["bridge", "bridge_ifindex", "bridge_created", "bridge_existing", "bridge_addresses", "preserve_bridge", "configured_ports", "managed_ports", "retired_bridges"];
 

@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "veer-plugin",
 ]
