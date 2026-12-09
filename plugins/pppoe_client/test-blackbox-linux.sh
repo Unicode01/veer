@@ -24,6 +24,16 @@ fi
 : "${VEER_PPPOE_BLACKBOX_DECAP_MODE:=auto}"
 : "${VEER_PPPOE_BLACKBOX_LAN_TRAFFIC:=1}"
 : "${VEER_PPPOE_BLACKBOX_FLOW_CACHE:=0}"
+# Steady state: with STEADY_SECONDS > 0 the WAN profile also carries what a
+# router installs on its PPPoE boundary (default routes, IPv6 routes with
+# metric 0 and a link scope, policy rules, a permanent IPv6 neighbour), the
+# PPPoE profile a password and a 2 s keepalive, and once the session and the
+# LAN are up an idle window of that many seconds must not write a network
+# transaction or the stored password, and must stay under the CPU and disk
+# write limits (Veer and its plugin worker processes together).
+: "${VEER_PPPOE_BLACKBOX_STEADY_SECONDS:=0}"
+: "${VEER_PPPOE_BLACKBOX_STEADY_MAX_CPU_PCT:=2}"
+: "${VEER_PPPOE_BLACKBOX_STEADY_MAX_WRITE_KBPS:=16}"
 
 missing=
 for tool in ip tc clang pppd pppoe-server curl sed grep timeout ss ethtool pkill; do
@@ -130,6 +140,22 @@ case "$VEER_PPPOE_BLACKBOX_FLOW_CACHE" in
 		exit 1
 		;;
 esac
+case "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" in
+	''|*[!0-9]*)
+		echo "VEER_PPPOE_BLACKBOX_STEADY_SECONDS must be a non-negative integer" >&2
+		exit 1
+		;;
+esac
+if [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
+	if ! command -v python3 >/dev/null 2>&1; then
+		echo "the steady-state check needs python3" >&2
+		exit 1
+	fi
+	if [ "$VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE" = "1" ] || [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ]; then
+		echo "the steady-state check is a separate test; disable timer-fence and auto-redial" >&2
+		exit 1
+	fi
+fi
 if [ "$VEER_PPPOE_BLACKBOX_FLOW_CACHE" = "1" ] && { [ "$VEER_PPPOE_BLACKBOX_LAN_TRAFFIC" != "1" ] || [ "$VEER_PPPOE_BLACKBOX_RUN_IPERF" != "1" ]; }; then
 	echo "VEER_PPPOE_BLACKBOX_FLOW_CACHE=1 needs VEER_PPPOE_BLACKBOX_LAN_TRAFFIC=1 and VEER_PPPOE_BLACKBOX_RUN_IPERF=1: only forwarded LAN traffic uses the flow cache" >&2
 	exit 1
@@ -971,6 +997,158 @@ run_lan_traffic() {
 	done
 }
 
+# An idle window with the session, its WAN boundary and the LAN up: no
+# network transaction (each is a few fsynced SQLite writes, and a replace
+# that changes nothing still sends a netlink event that starts the next
+# repair), no write of the stored password, and CPU and disk writes of Veer
+# and its plugin worker processes under the limits.
+check_steady_state() {
+	if ! ip -4 route show dev "$local_if" | grep -q '^default' || ! ip -6 route show table 13000 | grep -q '^default via fe80::1'; then
+		echo "steady state: the WAN default routes are missing" >&2
+		ip route show table all >&2
+		ip -6 route show table all >&2
+		exit 1
+	fi
+	# The password saved with the profile, as the page saves it (an update
+	# keeps the session): every keepalive loads the profile with it.
+	api_get_plugin_resource pppoe_client profiles blackbox >"$work_dir/steady-profile.json"
+	python3 - "$work_dir/steady-profile.json" >"$work_dir/steady-profile-put.json" <<'EOF'
+import json
+import sys
+
+record = json.load(open(sys.argv[1]))
+record = record.get("record", record)
+data = dict(record["data"])
+data["password"] = "blackbox-steady-password"
+print(json.dumps({"data": data, "enabled": record.get("enabled", True)}))
+EOF
+	curl -sS --fail-with-body -X PUT \
+		-H "Authorization: Bearer $VEER_PPPOE_BLACKBOX_TOKEN" \
+		-H "Content-Type: application/json" \
+		--data-binary "@$work_dir/steady-profile-put.json" \
+		"http://127.0.0.1:$VEER_PPPOE_BLACKBOX_PORT/api/plugins/pppoe_client/resources/profiles/blackbox" >"$work_dir/steady-profile-saved.json"
+	# Let the post-session control window (5 s) and the repairs the
+	# boundary's own changes started run out.
+	sleep 8
+	# A LAN's clients: their neighbour entries on the bridge change state all
+	# the time (here 5 a second), and none of that is anything to repair.
+	# The loop ends on its own a little after the window.
+	(
+		i=0
+		while [ "$i" -lt $(((VEER_PPPOE_BLACKBOX_STEADY_SECONDS + 10) * 5)) ]; do
+			state=reachable
+			[ $((i / 10 % 2)) = 0 ] || state=stale
+			ip neigh replace "192.0.2.$((200 + i % 10))" lladdr "02:00:00:00:01:0$((i % 10))" dev "$lan_bridge" nud "$state" 2>/dev/null || true
+			i=$((i + 1))
+			sleep 0.2
+		done
+	) &
+	steady_churn=$!
+	steady_rc=0
+	python3 - "$work_dir/forward.db" "$veer_pid" "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" \
+		"$VEER_PPPOE_BLACKBOX_STEADY_MAX_CPU_PCT" "$VEER_PPPOE_BLACKBOX_STEADY_MAX_WRITE_KBPS" <<'EOF' || steady_rc=$?
+import os
+import sqlite3
+import sys
+import time
+
+db_path, root, seconds, max_cpu, max_kbps = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+
+
+def tree():
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+    pids, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        pids.append(pid)
+        todo.extend(children.get(pid, []))
+    return pids
+
+
+def sample():
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    journal = (db.execute("SELECT MAX(seq) FROM sqlite_sequence WHERE name = 'plugin_net_transactions'").fetchone() or [0])[0] or 0
+    revisions = {"/".join(row[:3]): row[3] for row in db.execute("SELECT plugin_id, resource_id, record_key, revision FROM plugin_records")}
+    db.close()
+    ticks = written = 0
+    for pid in tree():
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            ticks += int(fields[11]) + int(fields[12])
+            with open(f"/proc/{pid}/io") as f:
+                io = dict(line.split(": ") for line in f.read().splitlines())
+            written += int(io["write_bytes"])
+        except (OSError, KeyError, ValueError):
+            continue
+    return {"journal": journal, "revisions": revisions, "ticks": ticks, "written": written, "time": time.monotonic()}
+
+
+def filesystem(path):
+    best, kind = "", ""
+    with open("/proc/mounts") as f:
+        for line in f:
+            fields = line.split()
+            mount = fields[1]
+            if (path == mount or path.startswith(mount.rstrip("/") + "/")) and len(mount) >= len(best):
+                best, kind = mount, fields[2]
+    return kind
+
+
+before = sample()
+time.sleep(seconds)
+after = sample()
+elapsed = after["time"] - before["time"]
+journal = after["journal"] - before["journal"]
+changed = {key: after["revisions"][key] - before["revisions"].get(key, 0) for key in after["revisions"]}
+changed = {key: count for key, count in changed.items() if count}
+secret = sum(count for key, count in changed.items() if key.startswith("pppoe_client/__secret/"))
+keepalive = changed.get("pppoe_client/sessions/keepalive", 0)
+cpu = 100.0 * (after["ticks"] - before["ticks"]) / os.sysconf("SC_CLK_TCK") / elapsed
+kbps = (after["written"] - before["written"]) / 1024.0 / elapsed
+# Writes to a tmpfs never reach the block layer: write_bytes stays 0 there.
+on_tmpfs = filesystem(os.path.realpath(db_path)) in ("tmpfs", "ramfs")
+disk = f"{kbps:.1f} KiB/s" + (" (database on tmpfs: not measured)" if on_tmpfs else "")
+print(f"steady state over {elapsed:.1f} s: network transactions {journal}, password writes {secret}, "
+      f"keepalive record writes {keepalive}, record writes {sum(changed.values())}, CPU {cpu:.2f}%, disk writes {disk}")
+for key, count in sorted(changed.items(), key=lambda item: -item[1]):
+    print(f"steady state: record {key} written {count} times")
+failures = []
+if journal:
+    failures.append(f"{journal} network transactions while nothing changed")
+if secret:
+    failures.append(f"the stored password was written {secret} times while it did not change")
+# Once a minute, plus a missed echo and its recovery on a loaded runner.
+if keepalive > seconds // 60 + 3:
+    failures.append(f"the healthy keepalive record was written {keepalive} times")
+others = sum(changed.values()) - keepalive - secret
+if others > 2:
+    failures.append(f"{others} other record writes while nothing changed")
+if cpu > max_cpu:
+    failures.append(f"CPU {cpu:.2f}% > {max_cpu}%")
+if not on_tmpfs and kbps > max_kbps:
+    failures.append(f"disk writes {kbps:.1f} KiB/s > {max_kbps} KiB/s")
+for failure in failures:
+    print(f"steady state: {failure}", file=sys.stderr)
+sys.exit(1 if failures else 0)
+EOF
+	kill "$steady_churn" 2>/dev/null || true
+	wait "$steady_churn" 2>/dev/null || true
+	ip neigh flush dev "$lan_bridge" 2>/dev/null || true
+	if [ "$steady_rc" != "0" ]; then
+		exit 1
+	fi
+}
+
 run_blackbox() {
 	sh "$PLUGIN_DIR/build.sh"
 	copy_plugin
@@ -978,6 +1156,25 @@ run_blackbox() {
 	start_pppoe_server
 	build_veer_binary
 	start_veer
+
+	wan_boundary_fields="\"routes\": [{\"dst\":\"8.8.8.8/32\",\"dev\":$(json_string "$local_if"),\"src\":\"198.18.0.2\"}]"
+	if [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
+		wan_boundary_fields=$(cat <<EOF
+"install_default_route": true,
+  "routes": [
+    {"dst":"8.8.8.8/32","dev":$(json_string "$local_if"),"src":"198.18.0.2"},
+    {"dst":"::/0","dev":$(json_string "$local_if"),"gateway":"fe80::1","table":13000},
+    {"dst":"2001:db8:fffe::/64","dev":$(json_string "$local_if")}
+  ],
+  "rules": [
+    {"family":"ipv4","priority":13000,"table":13000,"src":"198.18.0.2/32","dst":"203.0.113.1/32"},
+    {"family":"ipv6","priority":13000,"table":254,"dst":"2001:db8:fff0::/56"},
+    {"family":"ipv6","priority":13001,"table":13000,"src":"2001:db8:fff0::/56"}
+  ],
+  "neighbors": [{"interface":$(json_string "$local_if"),"ip":"fe80::1","mac":"02:00:00:00:00:fe","state":"permanent"}]
+EOF
+)
+	fi
 
 	wan_payload=$(cat <<EOF
 {
@@ -993,7 +1190,7 @@ run_blackbox() {
   "handoff_mode": "segmented_veth",
   "mtu": 1492,
   "addresses": ["198.18.0.2/32"],
-  "routes": [{"dst":"8.8.8.8/32","dev":$(json_string "$local_if"),"src":"198.18.0.2"}]
+  $wan_boundary_fields
 }
 EOF
 )
@@ -1019,6 +1216,15 @@ EOF
   "redial_retry_initial_ms": 250,
   "redial_retry_max_ms": 1000,
   "disconnect_drain_ms": 500,
+EOF
+)
+	elif [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
+		# The server asks for no authentication; the stored password is
+		# what each keepalive must leave alone.
+		keepalive_test_fields=$(cat <<'EOF'
+  "username": "blackbox",
+  "password": "blackbox-steady-password",
+  "keepalive_interval_ms": 2000,
 EOF
 )
 	elif [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ]; then
@@ -1118,6 +1324,9 @@ EOF
 	assert_gro_enabled "$lan_host"
 	if [ "$VEER_PPPOE_BLACKBOX_SETTLE_SECONDS" != "0" ]; then
 		sleep "$VEER_PPPOE_BLACKBOX_SETTLE_SECONDS"
+	fi
+	if [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
+		check_steady_state
 	fi
 	start_capture "$work_dir/wan-data.pcap"
 	if ! ping -I "$local_if" -c 3 -W 2 8.8.8.8; then
