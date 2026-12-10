@@ -246,6 +246,7 @@
 
   const ICON_EDIT = 'M4 20h4L19 9l-4-4L4 16v4Z M13.5 6.5l4 4';
   const ICON_REFRESH = 'M20 12a8 8 0 1 1-2.34-5.66 M20 4v4.5h-4.5';
+  const ICON_LOCK = 'M7 11h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z M8.5 11V8a3.5 3.5 0 0 1 7 0v3 M12 14.5v2';
 
   function iconOnly(button, path, label) {
     button.replaceChildren(icon(path, '16'));
@@ -274,7 +275,7 @@
     shell.localeButton.textContent = app.state.locale === 'en-US' ? '中文' : 'EN';
     shell.localeButton.title = app.state.locale === 'en-US' ? '切换为简体中文' : 'Switch to English';
     shell.localeButton.setAttribute('aria-label', shell.localeButton.title);
-    shell.readOnlyBadge.textContent = text('readonly.badge');
+    shell.readOnlyBadge.setAttribute('aria-label', text('readonly.badge'));
     shell.readOnlyBadge.title = text('readonly.title');
     renderReadOnly();
     if (app.el.refreshNowBtn) iconOnly(app.el.refreshNowBtn, ICON_REFRESH, text('common.refresh'));
@@ -333,8 +334,9 @@
     const logout = actions.querySelector('#logoutBtn');
     logout.className = 'sidebar-tool sidebar-logout';
     logout.addEventListener('click', () => closeThemeMenu(false));
-    // Read-only mode: a badge at the end of the row, nothing otherwise.
-    shell.readOnlyBadge = node('span', { className: 'badge badge-warning sidebar-readonly', attrs: { id: 'readOnlyBadge', hidden: '' } });
+    // Read-only mode: a lock at the end of the row, drawn like the tools
+    // beside it; nothing otherwise.
+    shell.readOnlyBadge = node('span', { className: 'sidebar-readonly', attrs: { id: 'readOnlyBadge', role: 'img', hidden: '' }, children: [icon(ICON_LOCK, '16')] });
     const tools = node('div', { className: 'sidebar-tools', children: [shell.themeButton, shell.localeButton, shell.readOnlyBadge] });
     const account = node('div', { className: 'sidebar-account', children: [actions.querySelector('#sessionIdentity'), logout] });
     actions.append(shell.themeMenu, tools, account);

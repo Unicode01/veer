@@ -975,7 +975,7 @@ test('sidebar tools preserve theme, language and logout behavior with keyboard a
   await expect(page.locator('#tokenModal')).toBeHidden();
 });
 
-test('read-only mode shows only a badge beside the theme and language tools', async ({ page }, testInfo) => {
+test('read-only mode shows only a lock beside the theme and language tools', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   if (page.viewportSize().width < 860) await page.locator('#sidebarToggle').click();
   const badge = page.locator('#readOnlyBadge');
@@ -984,16 +984,33 @@ test('read-only mode shows only a badge beside the theme and language tools', as
   await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '1' } }));
   await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
   await expect(badge).toBeVisible();
-  await expect(badge).toHaveText(testInfo.project.name.startsWith('mobile') ? 'Read-only' : '只读');
+  // Icon only, named for assistive technology and explained on hover.
+  await expect(badge).toHaveText('');
+  await expect(badge.locator('svg')).toHaveCount(1);
+  await expect(badge).toHaveAttribute('role', 'img');
+  await expect(badge).toHaveAttribute('aria-label', testInfo.project.name.startsWith('mobile') ? 'Read-only' : '只读');
+  expect(await badge.getAttribute('title')).toContain('veer readonly off');
   const row = await page.locator('.sidebar-tools').boundingBox();
   const box = await badge.boundingBox();
   const locale = await page.locator('#localeToggle').boundingBox();
   expect(box.x).toBeGreaterThan(locale.x + locale.width);
   expect(box.x + box.width).toBeLessThanOrEqual(row.x + row.width + 1);
   expect(Math.abs((box.y + box.height / 2) - (locale.y + locale.height / 2))).toBeLessThanOrEqual(2);
+  // Drawn like the tools beside it: their size and ink, no fill of its own.
+  expect(Math.round(box.width)).toBe(28);
+  expect(Math.round(box.height)).toBe(Math.round(locale.height));
+  const look = await page.evaluate(() => {
+    const style = (id) => getComputedStyle(document.getElementById(id));
+    return { color: style('readOnlyBadge').color, toolColor: style('localeToggle').color, background: style('readOnlyBadge').backgroundColor };
+  });
+  expect(look.color).toBe(look.toolColor);
+  expect(look.background).toBe('rgba(0, 0, 0, 0)');
   await expectReadableThemes(page, page.locator('.sidebar-settings'));
   await page.evaluate(() => window.VeerApp.setTheme('light'));
   await page.locator('.sidebar-settings').screenshot({ path: testInfo.outputPath('sidebar-read-only.png') });
+  await page.evaluate(() => window.VeerApp.setTheme('dark'));
+  await page.locator('.sidebar-settings').screenshot({ path: testInfo.outputPath('sidebar-read-only-dark.png') });
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
   await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
   await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
   await expect(badge).toBeHidden();
