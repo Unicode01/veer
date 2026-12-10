@@ -474,6 +474,20 @@ pub trait KernelPolicyRuntime {
         Vec::new()
     }
 
+    /// The interfaces the targets leave by, each with whether every target
+    /// on it is running. A netlink event on one of them refreshes its
+    /// targets (crate::procmgr_kernel_netlink). It does not wait for a
+    /// reconcile.
+    fn egress_target_exits(&self) -> BTreeMap<String, bool> {
+        BTreeMap::new()
+    }
+
+    /// Prepares the targets on these exits again and applies what changed.
+    fn refresh_egress_targets(&self, exits: &BTreeSet<String>) -> EgressTargetRefresh {
+        let _ = exits;
+        EgressTargetRefresh::default()
+    }
+
     /// Evicts the flows the filter matches.
     fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult>;
 
@@ -481,6 +495,27 @@ pub trait KernelPolicyRuntime {
     fn read_policy_accounting(&self, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>> {
         let _ = groups;
         Err(anyhow!("policy accounting is unavailable"))
+    }
+}
+
+/// What a refresh of the egress targets on some exits did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressTargetRefresh {
+    /// The targets prepared again.
+    pub checked: usize,
+    /// One line per target whose entry changed: now running (and by which
+    /// address), or down (and why).
+    pub changed: Vec<String>,
+    /// A target can run again only on reply attachments the last reconcile
+    /// did not make. It stays as it was until a reconcile attaches them.
+    pub needs_reconcile: bool,
+}
+
+impl EgressTargetRefresh {
+    pub fn merge(&mut self, other: EgressTargetRefresh) {
+        self.checked += other.checked;
+        self.changed.extend(other.changed);
+        self.needs_reconcile |= other.needs_reconcile;
     }
 }
 

@@ -580,3 +580,206 @@ fn link_change_with_unrelated_active_kernel_owners_skips_full_redistribute() {
     assert_eq!(st.kernel_retry.kernel_incremental_retry_count, 0, "no active owner matched the link change");
     assert_eq!(st.kernel_retry.last_kernel_incremental_retry_result, "");
 }
+
+// ---- egress targets (not in Go) ----
+
+/// A runtime with egress targets: their exits, and the refreshes the
+/// recovery asks for.
+#[derive(Default)]
+struct StubEgressTargetRuntime {
+    exits: Mutex<BTreeMap<String, bool>>,
+    refreshes: Mutex<Vec<BTreeSet<String>>>,
+    outcome: Mutex<crate::dataplane_policy::EgressTargetRefresh>,
+}
+
+impl KernelRuleRuntime for StubEgressTargetRuntime {
+    fn available(&self) -> (bool, String) {
+        (true, "ready".into())
+    }
+    fn reconcile(&self, _rules: &[Rule]) -> Result<KernelRuleApplyResults> {
+        Ok(KernelRuleApplyResults::new())
+    }
+    fn snapshot_stats(&self) -> Result<KernelRuleStatsSnapshot> {
+        Ok(empty_kernel_rule_stats_snapshot())
+    }
+    fn maintain(&self) -> Result<()> {
+        Ok(())
+    }
+    fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
+        BTreeMap::new()
+    }
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+        Some(self)
+    }
+}
+
+impl crate::dataplane_policy::KernelPolicyRuntime for StubEgressTargetRuntime {
+    fn egress_target_exits(&self) -> BTreeMap<String, bool> {
+        self.exits.lock().clone()
+    }
+    fn refresh_egress_targets(&self, exits: &BTreeSet<String>) -> crate::dataplane_policy::EgressTargetRefresh {
+        self.refreshes.lock().push(exits.clone());
+        self.outcome.lock().clone()
+    }
+    fn evict_flows(&self, _filter: &crate::dataplane_policy::FlowEvictFilter) -> Result<crate::dataplane_policy::FlowEvictResult> {
+        Ok(Default::default())
+    }
+}
+
+/// A manager whose only kernel state is egress targets leaving by these
+/// exits (no rule or Egress NAT uses them).
+fn pm_with_egress_targets(exits: &[(&str, bool)]) -> (ProcessManager, Arc<StubEgressTargetRuntime>) {
+    let rt = Arc::new(StubEgressTargetRuntime::default());
+    *rt.exits.lock() = exits.iter().map(|(name, running)| (name.to_string(), *running)).collect();
+    (ProcessManager { kernel_runtime: Some(rt.clone()), ..pm_with_runtime() }, rt)
+}
+
+fn link_trigger(name: &str, index: i64) -> KernelNetlinkRecoveryTrigger {
+    let mut trigger = new_kernel_netlink_recovery_trigger("link");
+    trigger.add_link_index(index);
+    trigger.add_link_neighbor_interface(name);
+    trigger.add_link_neighbor_index(index);
+    trigger
+}
+
+fn addr_trigger(family: &str, names: &[&str]) -> KernelNetlinkRecoveryTrigger {
+    let mut trigger = new_kernel_netlink_recovery_trigger("addr");
+    trigger.add_addr_family(family);
+    for name in names {
+        trigger.add_interface_name(name);
+    }
+    trigger
+}
+
+/// A neighbour event as normalization leaves it: the index and its name.
+fn neighbor_trigger(name: &str, index: i64) -> KernelNetlinkRecoveryTrigger {
+    let mut trigger = new_kernel_netlink_recovery_trigger("neighbor");
+    trigger.add_link_index(index);
+    trigger.add_interface_name(name);
+    trigger.add_backend_ip("198.20.0.2");
+    trigger
+}
+
+#[test]
+fn egress_target_exits_match_links_ipv4_addresses_and_neighbours_of_stopped_targets() {
+    assert!(trigger_matches_egress_target_exit(&link_trigger("wan2", 7), "wan2", true));
+    assert!(!trigger_matches_egress_target_exit(&link_trigger("eth9", 8), "wan2", false));
+    // A link event without attributes names nothing: every exit.
+    let mut bare = new_kernel_netlink_recovery_trigger("link");
+    bare.add_link_neighbor_index(9);
+    let named = {
+        let mut named = bare.clone();
+        named.add_interface_name("wan2");
+        named
+    };
+    assert!(trigger_matches_egress_target_exit(&named, "wan2", true));
+    assert!(trigger_matches_egress_target_exit(&addr_trigger(IP_FAMILY_IPV4, &["wan2"]), "wan2", true));
+    assert!(!trigger_matches_egress_target_exit(&addr_trigger(IP_FAMILY_IPV6, &["wan2"]), "wan2", false), "targets are IPv4");
+    assert!(!trigger_matches_egress_target_exit(&addr_trigger(IP_FAMILY_IPV4, &["lan0"]), "wan2", false));
+    // Neighbours: only an exit whose targets do not all run.
+    assert!(!trigger_matches_egress_target_exit(&neighbor_trigger("wan2", 7), "wan2", true));
+    assert!(trigger_matches_egress_target_exit(&neighbor_trigger("wan2", 7), "wan2", false));
+    assert!(!trigger_matches_egress_target_exit(&neighbor_trigger("lan0", 3), "wan2", false));
+    // A retry of everything.
+    assert!(trigger_matches_egress_target_exit(&KernelNetlinkRecoveryTrigger::default(), "wan2", true));
+    assert!(trigger_matches_egress_target_exit(&new_kernel_netlink_recovery_trigger("netlink"), "wan2", true));
+
+    let exits = BTreeMap::from([("wan2".to_string(), true), ("ppp0".to_string(), false)]);
+    assert_eq!(kernel_netlink_trigger_egress_target_exits(&addr_trigger(IP_FAMILY_IPV4, &["wan2", "ppp0"]), &exits), set(&["ppp0", "wan2"]));
+    assert_eq!(kernel_netlink_trigger_egress_target_exits(&neighbor_trigger("wan2", 7), &exits), set(&[]));
+
+    // Index lookups only where they can matter.
+    let mut neighbor_by_index = new_kernel_netlink_recovery_trigger("neighbor");
+    neighbor_by_index.add_link_index(7);
+    assert!(!egress_target_exits_need_link_names(&neighbor_by_index, &BTreeMap::from([("wan2".to_string(), true)])));
+    assert!(egress_target_exits_need_link_names(&neighbor_by_index, &exits));
+    assert!(egress_target_exits_need_link_names(&link_trigger("wan2", 7), &exits));
+    assert!(!egress_target_exits_need_link_names(&addr_trigger(IP_FAMILY_IPV4, &["wan2"]), &exits));
+    assert!(!egress_target_exits_need_link_names(&link_trigger("wan2", 7), &BTreeMap::new()));
+}
+
+// The exit of an egress target that no rule or Egress NAT uses: a link
+// change refreshes its targets in place, again within the debounce window.
+#[test]
+fn link_change_on_an_egress_target_exit_refreshes_its_targets() {
+    let (pm, rt) = pm_with_egress_targets(&[("wan2", true), ("ppp0", false)]);
+    pm.handle_kernel_netlink_recovery_trigger(link_trigger("wan2", 7));
+    assert_eq!(*rt.refreshes.lock(), vec![set(&["wan2"])]);
+    {
+        let st = pm.state.lock();
+        assert!(!st.redistribute.redistribute_pending, "a refresh in place needs no full redistribute");
+        assert_eq!(st.kernel_retry.kernel_retry_count, 1);
+        assert_eq!(st.kernel_retry.last_kernel_retry_reason, "egress_target_exits=wan2");
+    }
+    pm.handle_kernel_netlink_recovery_trigger(link_trigger("wan2", 7));
+    assert_eq!(rt.refreshes.lock().len(), 2, "the second change within the debounce window was dropped");
+}
+
+#[test]
+fn address_and_neighbour_events_refresh_the_exits_they_concern() {
+    let (pm, rt) = pm_with_egress_targets(&[("wan2", true), ("ppp0", false)]);
+    // An IPv4 address that went away or changed on the exit.
+    pm.handle_kernel_netlink_recovery_trigger(addr_trigger(IP_FAMILY_IPV4, &["wan2"]));
+    assert_eq!(*rt.refreshes.lock(), vec![set(&["wan2"])]);
+    assert_eq!(pm.state.lock().kernel_retry.last_kernel_retry_reason, "egress_target_exits=wan2");
+    // A neighbour on an exit whose target is down retries it; on one whose
+    // targets run, nothing happens.
+    pm.handle_kernel_netlink_recovery_trigger(neighbor_trigger("ppp0", 11));
+    pm.handle_kernel_netlink_recovery_trigger(neighbor_trigger("wan2", 7));
+    assert_eq!(*rt.refreshes.lock(), vec![set(&["wan2"]), set(&["ppp0"])]);
+    assert_eq!(pm.state.lock().kernel_retry.kernel_retry_count, 2);
+}
+
+#[test]
+fn events_on_other_interfaces_leave_egress_targets_alone() {
+    let (pm, rt) = pm_with_egress_targets(&[("wan2", false)]);
+    pm.handle_kernel_netlink_recovery_trigger(link_trigger("eth9", 8));
+    pm.handle_kernel_netlink_recovery_trigger(addr_trigger(IP_FAMILY_IPV6, &["wan2"]));
+    pm.handle_kernel_netlink_recovery_trigger(addr_trigger(IP_FAMILY_IPV4, &["lan0"]));
+    pm.handle_kernel_netlink_recovery_trigger(neighbor_trigger("lan0", 3));
+    assert!(rt.refreshes.lock().is_empty(), "refreshes = {:?}", rt.refreshes.lock());
+    let st = pm.state.lock();
+    assert_eq!(st.kernel_retry.kernel_retry_count, 0);
+    assert!(!st.redistribute.redistribute_pending);
+}
+
+// A target that can run again only on new reply attachments (its exit was
+// created again) waits for a full reconcile, which the refresh asks for.
+#[test]
+fn egress_target_needing_new_attachments_falls_back_to_full_redistribute() {
+    let (pm, rt) = pm_with_egress_targets(&[("ppp0", false)]);
+    rt.outcome.lock().needs_reconcile = true;
+    pm.handle_kernel_netlink_recovery_trigger(link_trigger("ppp0", 12));
+    assert_eq!(*rt.refreshes.lock(), vec![set(&["ppp0"])]);
+    assert!(pm.state.lock().redistribute.redistribute_pending);
+}
+
+// Through the recovery loop: the queued refresh runs there.
+#[test]
+fn egress_target_refresh_runs_in_the_recovery_loop() {
+    let (pm, rt) = pm_with_egress_targets(&[("wan2", true)]);
+    let pm = Arc::new(pm);
+    let stop = Arc::new(Latch::new());
+    let wake = Arc::new(Notify::new());
+    {
+        let mut st = pm.state.lock();
+        st.kernel_netlink.kernel_netlink_stop = Some(stop.clone());
+        st.kernel_netlink.kernel_netlink_recover_wake = Some(wake.clone());
+    }
+    pm.handle_kernel_netlink_recovery_trigger(addr_trigger(IP_FAMILY_IPV4, &["wan2"]));
+    assert!(rt.refreshes.lock().is_empty(), "the refresh ran before the loop did");
+    assert!(pm.state.lock().kernel_netlink.kernel_netlink_recover_pending);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let task = runtime.spawn(pm.clone().run_kernel_netlink_recovery_loop(stop.clone(), wake));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while rt.refreshes.lock().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the recovery loop did not refresh the egress targets in time");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(*rt.refreshes.lock(), vec![set(&["wan2"])]);
+    stop.close();
+    runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(1), task).await }).expect("the loop did not exit").unwrap();
+}

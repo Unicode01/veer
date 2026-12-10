@@ -996,6 +996,38 @@ struct bpf_map_def SEC("maps") scratch_flow_key_v4 = {
 };
 
 /*
+ * Keys and values the NAT paths and the next-hop cache build for map calls.
+ * They live here rather than on the stack: 5.15 verifiers do not count a
+ * store narrower than 8 bytes as a write of its stack slot, so paths that
+ * leave differently built keys behind cannot be pruned against each other,
+ * and each walks all the code after them again. clang 14 objects went past
+ * the 1M-instruction limit that way on Ubuntu's 5.15.0-203. The verifier
+ * does not track map memory.
+ *
+ * Each field has one user at a time: l2_key and l2_value are the next-hop
+ * cache's (lookup_tc_l2_v4, remember_tc_l2_v4, egress_nat_check_mtu_v4),
+ * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
+ * nat_key handle_egress_nat_forward_existing's, which it holds across the
+ * fast path and the redirect, and reply_or_nat_v6 handle_fullnat_forward_v6's.
+ */
+struct tc_scratch_keys {
+	struct tc_l2_key_v4 l2_key;
+	struct tc_l2_value_v4 l2_value;
+	struct flow_key_v4 fast_reply_key;
+	struct flow_key_v4 front_key;
+	struct flow_key_v4 reply_key;
+	struct nat_peer_key_v4 nat_key;
+	union flow_nat_key_v6 reply_or_nat_v6;
+};
+
+struct bpf_map_def SEC("maps") scratch_keys = {
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct tc_scratch_keys),
+	.max_entries = 1,
+};
+
+/*
  * Plugins share tc_prog_chain_v4 and only tail-call its continue slots, so
  * its 111-entry layout stays part of plugin ABI v2. Plugin hooks themselves
  * live in tc_plugin_hooks_v4, which plugins never reference:
@@ -1533,6 +1565,13 @@ static __always_inline struct flow_key_v4 *lookup_scratch_flow_key_v4(void)
 	__u32 key = 0;
 
 	return bpf_map_lookup_elem(&scratch_flow_key_v4, &key);
+}
+
+static __always_inline struct tc_scratch_keys *lookup_scratch_keys(void)
+{
+	__u32 key = 0;
+
+	return bpf_map_lookup_elem(&scratch_keys, &key);
 }
 
 static __always_inline struct tc_dispatch_ctx_v4 *lookup_tc_dispatch_scratch_v4(void)
@@ -3159,24 +3198,32 @@ static __always_inline void build_tc_l2_key_v4(__u32 ifindex, __u32 src_addr, __
 	key->dst_addr = dst_addr;
 }
 
-static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+/* Records the next hop fib resolved for the path keys->l2_key names. */
+static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
 {
-	struct tc_l2_key_v4 key = {};
-	struct tc_l2_value_v4 value = {};
 	struct tc_l2_value_v4 *current;
 
-	build_tc_l2_key_v4(target->ifindex, target->src_addr, target->dst_addr, &key);
-	current = bpf_map_lookup_elem(&tc_l2_cache_v4, &key);
+	current = bpf_map_lookup_elem(&tc_l2_cache_v4, &keys->l2_key);
 	if (current && current->out_ifindex == out_ifindex && mac_equal(current->dmac, fib->dmac) && mac_equal(current->smac, fib->smac)) {
 		if (tot_len > current->max_len)
 			current->max_len = tot_len;
 		return;
 	}
-	__builtin_memcpy(value.dmac, fib->dmac, ETH_ALEN);
-	__builtin_memcpy(value.smac, fib->smac, ETH_ALEN);
-	value.out_ifindex = out_ifindex;
-	value.max_len = tot_len;
-	bpf_map_update_elem(&tc_l2_cache_v4, &key, &value, BPF_ANY);
+	__builtin_memcpy(keys->l2_value.dmac, fib->dmac, ETH_ALEN);
+	__builtin_memcpy(keys->l2_value.smac, fib->smac, ETH_ALEN);
+	keys->l2_value.out_ifindex = out_ifindex;
+	keys->l2_value.max_len = tot_len;
+	bpf_map_update_elem(&tc_l2_cache_v4, &keys->l2_key, &keys->l2_value, BPF_ANY);
+}
+
+static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+
+	if (!keys)
+		return;
+	build_tc_l2_key_v4(target->ifindex, target->src_addr, target->dst_addr, &keys->l2_key);
+	remember_tc_l2_key_v4(keys, fib, out_ifindex, tot_len);
 }
 
 static __always_inline void forget_tc_l2_v4(const struct redirect_target_v4 *target)
@@ -3232,13 +3279,13 @@ static __always_inline void remember_ipv4_fragment(struct __sk_buff *skb, const 
 /* The next hop a slow path resolved for this target, if this packet fits it. */
 static __always_inline const struct tc_l2_value_v4 *lookup_tc_l2_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 ifindex, __u32 src_addr, __u32 dst_addr)
 {
-	struct tc_l2_key_v4 key = {};
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
 	struct tc_l2_value_v4 *value;
 
-	if (!ctx || ctx->l3_off == 0)
+	if (!ctx || ctx->l3_off == 0 || !keys)
 		return 0;
-	build_tc_l2_key_v4(ifindex, src_addr, dst_addr, &key);
-	value = bpf_map_lookup_elem(&tc_l2_cache_v4, &key);
+	build_tc_l2_key_v4(ifindex, src_addr, dst_addr, &keys->l2_key);
+	value = bpf_map_lookup_elem(&tc_l2_cache_v4, &keys->l2_key);
 	if (!value || !value->out_ifindex)
 		return 0;
 	/* max_len is the largest wire length the FIB accepted for this path. */
@@ -3384,8 +3431,7 @@ static __always_inline int redirect_ifindex(struct __sk_buff *skb, const struct 
  */
 static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, __u32 nat_addr, __u16 nat_port, __u32 dst_addr, __u16 dst_port, __u32 *fits, int recheck)
 {
-	struct redirect_target_v4 target = {};
-	struct tc_l2_key_v4 key = {};
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
 	const struct tc_l2_value_v4 *known;
 	struct bpf_fib_lookup *fib;
 	__u32 wire = tc_wire_len_v4(skb, ctx);
@@ -3393,10 +3439,10 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 
 	if (fits)
 		*fits = FORWARD_TC_MIN_PATH_MTU;
-	if (wire <= FORWARD_TC_MIN_PATH_MTU || !rule->out_ifindex)
+	if (wire <= FORWARD_TC_MIN_PATH_MTU || !rule->out_ifindex || !keys)
 		return FORWARD_TC_MTU_FITS;
-	build_tc_l2_key_v4(rule->out_ifindex, nat_addr, dst_addr, &key);
-	known = bpf_map_lookup_elem(&tc_l2_cache_v4, &key);
+	build_tc_l2_key_v4(rule->out_ifindex, nat_addr, dst_addr, &keys->l2_key);
+	known = bpf_map_lookup_elem(&tc_l2_cache_v4, &keys->l2_key);
 	if (known && known->out_ifindex && wire <= known->max_len) {
 		if (fits)
 			*fits = known->max_len;
@@ -3424,10 +3470,7 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	fib->ifindex = rule->out_ifindex;
 	act = bpf_fib_lookup(skb, fib, sizeof(*fib), BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_OUTPUT);
 	if (act == BPF_FIB_LKUP_RET_SUCCESS) {
-		target.ifindex = rule->out_ifindex;
-		target.src_addr = nat_addr;
-		target.dst_addr = dst_addr;
-		remember_tc_l2_v4(&target, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire);
+		remember_tc_l2_key_v4(keys, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire);
 		return FORWARD_TC_MTU_FITS;
 	}
 	if (act != BPF_FIB_LKUP_RET_FRAG_NEEDED) {
@@ -3435,15 +3478,14 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 			*fits = FORWARD_TC_PATH_UNCHECKED;
 		/* No route by the uplink at all, rather than one still resolving. */
 		if (act == BPF_FIB_LKUP_RET_NOT_FWDED && (!known || known->out_ifindex)) {
-			struct tc_l2_value_v4 unchecked = {};
-
-			unchecked.max_len = FORWARD_TC_PATH_UNCHECKED;
-			bpf_map_update_elem(&tc_l2_cache_v4, &key, &unchecked, BPF_ANY);
+			__builtin_memset(&keys->l2_value, 0, sizeof(keys->l2_value));
+			keys->l2_value.max_len = FORWARD_TC_PATH_UNCHECKED;
+			bpf_map_update_elem(&tc_l2_cache_v4, &keys->l2_key, &keys->l2_value, BPF_ANY);
 		}
 		return FORWARD_TC_MTU_FITS;
 	}
 	if (known && !known->out_ifindex)
-		bpf_map_delete_elem(&tc_l2_cache_v4, &key);
+		bpf_map_delete_elem(&tc_l2_cache_v4, &keys->l2_key);
 	if ((ctx->ip_flags & FORWARD_IP_FLAG_DF) != 0) {
 		tc_diag_pmtu_to_stack();
 		return TC_ACT_OK;
@@ -5239,18 +5281,23 @@ static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, co
 		return FORWARD_TC_SLOW_PATH;
 	nat_addr = front_flow->nat_addr ? front_flow->nat_addr : rule->nat_addr;
 	if (tcp_packet_changes_state(ctx)) {
-		struct flow_key_v4 reply_key = {};
+		struct tc_scratch_keys *keys = lookup_scratch_keys();
+		struct flow_key_v4 *reply_key;
 
+		if (!keys)
+			return FORWARD_TC_SLOW_PATH;
+		reply_key = &keys->fast_reply_key;
+		__builtin_memset(reply_key, 0, sizeof(*reply_key));
 		/* The reply entry is keyed by the reply interface; a full-cone one serves any remote. */
-		reply_key.ifindex = rule->out_ifindex;
+		reply_key->ifindex = rule->out_ifindex;
 		if (!is_full_cone_flow(front_flow)) {
-			reply_key.src_addr = bpf_ntohl(ctx->dst_addr);
-			reply_key.src_port = ctx->dst_port;
+			reply_key->src_addr = bpf_ntohl(ctx->dst_addr);
+			reply_key->src_port = ctx->dst_port;
 		}
-		reply_key.dst_addr = nat_addr;
-		reply_key.dst_port = front_flow->nat_port;
-		reply_key.proto = ctx->proto;
-		forget_flow_fast_v4(live, &reply_key);
+		reply_key->dst_addr = nat_addr;
+		reply_key->dst_port = front_flow->nat_port;
+		reply_key->proto = ctx->proto;
+		forget_flow_fast_v4(live, reply_key);
 		return FORWARD_TC_SLOW_PATH;
 	}
 	if (!flow_within_fast_path_window(front_flow, now))
@@ -5316,8 +5363,9 @@ static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, co
 
 static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, struct flow_value_v4 *front_flow, __u8 flow_bank, int try_fast)
 {
-	struct flow_key_v4 front_key = {};
-	struct flow_key_v4 reply_key = {};
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	struct flow_key_v4 *front_key;
+	struct flow_key_v4 *reply_key;
 	struct flow_value_v4 *front_value;
 	struct flow_value_v4 *reply_value;
 	struct flow_value_v4 *reply_flow = 0;
@@ -5333,10 +5381,14 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 
 	front_value = lookup_scratch_flow_v4();
 	reply_value = lookup_scratch_flow_aux_v4();
-	if (!front_value || !reply_value || !front_flow)
+	if (!front_value || !reply_value || !front_flow || !keys)
 		return TC_ACT_SHOT;
-	build_front_flow_key(skb, ctx, &front_key);
-	if (copy_flow_v4(front_flow, &front_key, front_value) < 0)
+	front_key = &keys->front_key;
+	reply_key = &keys->reply_key;
+	__builtin_memset(front_key, 0, sizeof(*front_key));
+	__builtin_memset(reply_key, 0, sizeof(*reply_key));
+	build_front_flow_key(skb, ctx, front_key);
+	if (copy_flow_v4(front_flow, front_key, front_value) < 0)
 		return TC_ACT_SHOT;
 	if (try_fast) {
 		fast = try_egress_nat_forward_fast(skb, ctx, rule, front_value,
@@ -5345,7 +5397,7 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 			return fast;
 	}
 	if (!flow_matches_rule_v4(front_value, rule)) {
-		if (delete_flow_v4_session_in_bank(flow_bank, &front_key, front_value->session_id) == 0)
+		if (delete_flow_v4_session_in_bank(flow_bank, front_key, front_value->session_id) == 0)
 			drop_kernel_flow_occupancy();
 		return TC_ACT_SHOT;
 	}
@@ -5354,8 +5406,8 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	if (front_value->nat_addr == 0)
 		front_value->nat_addr = rule->nat_addr;
 
-	build_reply_flow_key_from_front(rule, front_value, ctx->proto, &reply_key);
-	reply_flow = lookup_flow_v4_in_bank(flow_bank, &reply_key);
+	build_reply_flow_key_from_front(rule, front_value, ctx->proto, reply_key);
+	reply_flow = lookup_flow_v4_in_bank(flow_bank, reply_key);
 	if (copy_flow_v4_session(reply_flow, front_value->session_id, reply_value) == 0 && is_fullnat_reply_flow(reply_value)) {
 		/* reply_value holds the flow's reply entry. */
 	} else {
@@ -5364,7 +5416,7 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			count_udp_now = 1;
 		}
-		if (update_flow_v4_in_bank(flow_bank, &reply_key, reply_value, BPF_NOEXIST) < 0)
+		if (update_flow_v4_in_bank(flow_bank, reply_key, reply_value, BPF_NOEXIST) < 0)
 			return TC_ACT_SHOT;
 		created_reply = 1;
 		bump_kernel_flow_occupancy();
@@ -5406,8 +5458,8 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 		if (!created_reply) {
 			write_flow_v4(front_flow, front_value);
 		} else {
-			build_front_flow_key(skb, ctx, &front_key);
-			if (store_flow_v4_in_bank(flow_bank, &front_key, front_value) < 0)
+			build_front_flow_key(skb, ctx, front_key);
+			if (store_flow_v4_in_bank(flow_bank, front_key, front_value) < 0)
 				return TC_ACT_SHOT;
 		}
 	} else if (touch_front) {
@@ -5416,27 +5468,26 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	if (update_reply) {
 		if (!created_reply) {
 			write_flow_v4(reply_flow, reply_value);
-		} else if (store_flow_v4_in_bank(flow_bank, &reply_key, reply_value) < 0) {
+		} else if (store_flow_v4_in_bank(flow_bank, reply_key, reply_value) < 0) {
 			return TC_ACT_SHOT;
 		}
 	}
 	if (created_reply || update_front || update_reply) {
-		struct nat_peer_key_v4 nat_key = {};
-
-		build_nat_peer_key_from_reply(&reply_key, &nat_key);
-		ensure_flow_nat_owner_v4(flow_bank, &nat_key, front_value->flags, rule->rule_id, front_value->session_id);
+		__builtin_memset(&keys->nat_key, 0, sizeof(keys->nat_key));
+		build_nat_peer_key_from_reply(reply_key, &keys->nat_key);
+		ensure_flow_nat_owner_v4(flow_bank, &keys->nat_key, front_value->flags, rule->rule_id, front_value->session_id);
 	}
 	if (count_udp_now)
 		bump_rule_datagram_nat(rule->rule_id, ctx->proto);
 	if (FORWARD_RULE_TRAFFIC_ENABLED(rule))
 		add_rule_traffic_bytes(rule->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
-	update_reply_l2_cache_v4(skb, &reply_key, nat_cfg_flags);
+	update_reply_l2_cache_v4(skb, reply_key, nat_cfg_flags);
 
 	{
 		int action = redirect_egress_nat_forward(skb, ctx, rule, front_value, nat_cfg_flags);
 
 		if (close_complete && action == TC_ACT_REDIRECT)
-			delete_fullnat_state(flow_bank, &reply_key, reply_value, ctx->proto);
+			delete_fullnat_state(flow_bank, reply_key, reply_value, ctx->proto);
 		return action;
 	}
 }
@@ -6189,7 +6240,8 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 
 static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, const struct packet_ctx_v6 *ctx, const struct rule_value_v6 *rule)
 {
-	union flow_nat_key_v6 reply_or_nat = {};
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	union flow_nat_key_v6 *reply_or_nat;
 	struct flow_key_v6 *close_reply_key = lookup_scratch_flow_key_v6();
 	struct flow_value_v6 *front_value = lookup_scratch_flow_v6();
 	struct flow_value_v6 *reply_value = lookup_scratch_flow_aux_v6();
@@ -6209,27 +6261,29 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 	const struct tc_l2_value_v4 *l2 = 0;
 	int close_complete = 0;
 
-	if (!close_reply_key || !front_value || !reply_value)
+	if (!keys || !close_reply_key || !front_value || !reply_value)
 		return TC_ACT_SHOT;
+	reply_or_nat = &keys->reply_or_nat_v6;
+	__builtin_memset(reply_or_nat, 0, sizeof(*reply_or_nat));
 	__builtin_memset(front_value, 0, sizeof(*front_value));
 	__builtin_memset(reply_value, 0, sizeof(*reply_value));
 
-	build_front_flow_key_v6(skb, ctx, &reply_or_nat.flow);
-	front_flow = lookup_flow_v6_active_or_old(&reply_or_nat.flow, &flow_bank);
+	build_front_flow_key_v6(skb, ctx, &reply_or_nat->flow);
+	front_flow = lookup_flow_v6_active_or_old(&reply_or_nat->flow, &flow_bank);
 	if (is_fullnat_front_flow_v6(front_flow) && !flow_matches_rule_v6(front_flow, rule)) {
-		if (delete_flow_v6_session_in_bank(flow_bank, &reply_or_nat.flow, front_flow->session_id) == 0)
+		if (delete_flow_v6_session_in_bank(flow_bank, &reply_or_nat->flow, front_flow->session_id) == 0)
 			drop_kernel_flow_occupancy();
 		return TC_ACT_SHOT;
 	}
 	if (is_fullnat_front_flow_v6(front_flow)) {
 		/* See copy_flow_v6. */
-		if (copy_flow_v6(front_flow, &reply_or_nat.flow, front_value) < 0)
+		if (copy_flow_v6(front_flow, &reply_or_nat->flow, front_value) < 0)
 			return TC_ACT_SHOT;
 		if (ipv6_addr_is_zero(front_value->nat_addr))
 			copy_ipv6_addr(front_value->nat_addr, rule->nat_addr);
 
-		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat.flow);
-		reply_flow = lookup_flow_v6_in_bank(flow_bank, &reply_or_nat.flow);
+		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat->flow);
+		reply_flow = lookup_flow_v6_in_bank(flow_bank, &reply_or_nat->flow);
 		if (is_fullnat_reply_flow_v6(reply_flow) && copy_flow_v6_session(reply_flow, front_value->session_id, reply_value) == 0) {
 			/* reply_value holds the flow's reply entry. */
 		} else {
@@ -6238,20 +6292,20 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 				reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 				count_udp_now = 1;
 			}
-			if (update_flow_v6_in_bank(flow_bank, &reply_or_nat.flow, reply_value, BPF_NOEXIST) < 0)
+			if (update_flow_v6_in_bank(flow_bank, &reply_or_nat->flow, reply_value, BPF_NOEXIST) < 0)
 				return TC_ACT_SHOT;
 			created_reply = 1;
 			bump_kernel_flow_occupancy();
 		}
 
 		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, close_reply_key);
-		build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat.peer);
-		if (!flow_nat_owner_present_v6(flow_bank, &reply_or_nat.peer, front_value->flags))
-			ensure_flow_nat_owner_v6(flow_bank, &reply_or_nat.peer, front_value->flags, rule->rule_id, front_value->session_id);
+		build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat->peer);
+		if (!flow_nat_owner_present_v6(flow_bank, &reply_or_nat->peer, front_value->flags))
+			ensure_flow_nat_owner_v6(flow_bank, &reply_or_nat->peer, front_value->flags, rule->rule_id, front_value->session_id);
 	} else {
 		if (ctx->proto == IPPROTO_TCP && !is_initial_tcp_syn_v6(ctx))
 			return TC_ACT_SHOT;
-		if (reserve_nat_peer_v6(rule, ctx, &reply_or_nat.peer, &nat_port, session_id) < 0)
+		if (reserve_nat_peer_v6(rule, ctx, &reply_or_nat->peer, &nat_port, session_id) < 0)
 			return TC_ACT_SHOT;
 
 		init_fullnat_front_value_v6(front_value, rule, ctx, (__u32)skb->ifindex, nat_port, session_id);
@@ -6263,18 +6317,18 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 			front_value->front_close_seen_ns = now;
 		}
 		front_value->last_seen_ns = now;
-		build_front_flow_key_v6(skb, ctx, &reply_or_nat.flow);
-		if (update_flow_v6_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat.flow, front_value, BPF_NOEXIST) < 0) {
+		build_front_flow_key_v6(skb, ctx, &reply_or_nat->flow);
+		if (update_flow_v6_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat->flow, front_value, BPF_NOEXIST) < 0) {
 			build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, close_reply_key);
-			build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat.peer);
-			if (delete_nat_peer_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat.peer, session_id) == 0)
+			build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat->peer);
+			if (delete_nat_peer_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat->peer, session_id) == 0)
 				drop_kernel_nat_occupancy();
 
-			build_front_flow_key_v6(skb, ctx, &reply_or_nat.flow);
-			front_flow = lookup_flow_v6_active_or_old(&reply_or_nat.flow, &flow_bank);
+			build_front_flow_key_v6(skb, ctx, &reply_or_nat->flow);
+			front_flow = lookup_flow_v6_active_or_old(&reply_or_nat->flow, &flow_bank);
 			if (!is_fullnat_front_flow_v6(front_flow) || !flow_matches_rule_v6(front_flow, rule))
 				return TC_ACT_SHOT;
-			if (copy_flow_v6(front_flow, &reply_or_nat.flow, front_value) < 0)
+			if (copy_flow_v6(front_flow, &reply_or_nat->flow, front_value) < 0)
 				return TC_ACT_SHOT;
 			if (ipv6_addr_is_zero(front_value->nat_addr))
 				copy_ipv6_addr(front_value->nat_addr, rule->nat_addr);
@@ -6284,8 +6338,8 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 			bump_kernel_flow_occupancy();
 		}
 
-		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat.flow);
-		reply_flow = lookup_flow_v6_in_bank(flow_bank, &reply_or_nat.flow);
+		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat->flow);
+		reply_flow = lookup_flow_v6_in_bank(flow_bank, &reply_or_nat->flow);
 		if (is_fullnat_reply_flow_v6(reply_flow) && copy_flow_v6_session(reply_flow, front_value->session_id, reply_value) == 0) {
 			/* reply_value holds the flow's reply entry. */
 		} else {
@@ -6294,14 +6348,14 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 				reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 				count_udp_now = 1;
 			}
-			if (update_flow_v6_in_bank(flow_bank, &reply_or_nat.flow, reply_value, BPF_NOEXIST) < 0) {
+			if (update_flow_v6_in_bank(flow_bank, &reply_or_nat->flow, reply_value, BPF_NOEXIST) < 0) {
 				if (created_front) {
-					build_front_flow_key_v6(skb, ctx, &reply_or_nat.flow);
-					if (delete_flow_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat.flow, session_id) == 0)
+					build_front_flow_key_v6(skb, ctx, &reply_or_nat->flow);
+					if (delete_flow_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat->flow, session_id) == 0)
 						drop_kernel_flow_occupancy();
 					build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, close_reply_key);
-					build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat.peer);
-					if (delete_nat_peer_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat.peer, session_id) == 0)
+					build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat->peer);
+					if (delete_nat_peer_v6_session_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &reply_or_nat->peer, session_id) == 0)
 						drop_kernel_nat_occupancy();
 				}
 				return TC_ACT_SHOT;
@@ -6347,8 +6401,8 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 		if (!created_front && !created_reply && front_flow) {
 			write_flow_v6(front_flow, front_value);
 		} else {
-			build_front_flow_key_v6(skb, ctx, &reply_or_nat.flow);
-			if (store_flow_v6_in_bank(flow_bank, &reply_or_nat.flow, front_value) < 0)
+			build_front_flow_key_v6(skb, ctx, &reply_or_nat->flow);
+			if (store_flow_v6_in_bank(flow_bank, &reply_or_nat->flow, front_value) < 0)
 				return TC_ACT_SHOT;
 		}
 	} else if (touch_front) {
@@ -6361,15 +6415,15 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 		if (!created_front && !created_reply && reply_flow) {
 			write_flow_v6(reply_flow, reply_value);
 		} else {
-			build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat.flow);
-			if (store_flow_v6_in_bank(flow_bank, &reply_or_nat.flow, reply_value) < 0)
+			build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, &reply_or_nat->flow);
+			if (store_flow_v6_in_bank(flow_bank, &reply_or_nat->flow, reply_value) < 0)
 				return TC_ACT_SHOT;
 		}
 	}
 	if (!created_front && (created_reply || update_front || update_reply)) {
 		build_reply_flow_key_from_front_v6(rule, front_value, ctx->proto, close_reply_key);
-		build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat.peer);
-		ensure_flow_nat_owner_v6(flow_bank, &reply_or_nat.peer, front_value->flags, rule->rule_id, front_value->session_id);
+		build_nat_peer_key_from_reply_v6(close_reply_key, &reply_or_nat->peer);
+		ensure_flow_nat_owner_v6(flow_bank, &reply_or_nat->peer, front_value->flags, rule->rule_id, front_value->session_id);
 	}
 	if (new_session)
 		bump_rule_total_conns(rule->rule_id);
@@ -6393,13 +6447,13 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 			delete_fullnat_state_v6(flow_bank, close_reply_key, reply_value, ctx->proto);
 		return action;
 	}
-	reply_or_nat.flow.ifindex = rule->out_ifindex;
-	copy_ipv6_addr(reply_or_nat.flow.src_addr, front_value->nat_addr);
-	copy_ipv6_addr(reply_or_nat.flow.dst_addr, rule->backend_addr);
-	reply_or_nat.flow.src_port = front_value->nat_port;
-	reply_or_nat.flow.dst_port = rule->backend_port;
+	reply_or_nat->flow.ifindex = rule->out_ifindex;
+	copy_ipv6_addr(reply_or_nat->flow.src_addr, front_value->nat_addr);
+	copy_ipv6_addr(reply_or_nat->flow.dst_addr, rule->backend_addr);
+	reply_or_nat->flow.src_port = front_value->nat_port;
+	reply_or_nat->flow.dst_port = rule->backend_port;
 	{
-		int action = redirect_ifindex_v6(skb, ctx, (const struct redirect_target_v6 *)&reply_or_nat.flow, 1);
+		int action = redirect_ifindex_v6(skb, ctx, (const struct redirect_target_v6 *)&reply_or_nat->flow, 1);
 
 		if (close_complete && action == TC_ACT_REDIRECT)
 			delete_fullnat_state_v6(flow_bank, close_reply_key, reply_value, ctx->proto);
@@ -8817,13 +8871,16 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	if (egress_nat_dst_mac_mismatch(skb, rule))
 		return TC_ACT_UNSPEC;
-	/* A flow an egress target opened leaves by that target's uplink. */
+	/* A flow an egress target opened leaves by that target's uplink, or
+	 * not at all: while the target is gone or down, the flow's packets are
+	 * dropped (apply_tc_policy_egress_v4), and so is an error about
+	 * them. The stack would send it by its own routes. */
 	if ((rule_id & ~FORWARD_EGRESS_TARGET_ID_MASK) == FORWARD_EGRESS_TARGET_RULE_ID_BASE) {
 		__u32 egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
 
 		rule = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
-		if (!rule)
-			return TC_ACT_UNSPEC;
+		if (!rule || (rule->flags & FORWARD_RULE_FLAG_DROP) || !rule->out_ifindex || rule->rule_id != rule_id)
+			return TC_ACT_SHOT;
 	}
 	if (rule->rule_id != rule_id || !rule->out_ifindex)
 		return TC_ACT_UNSPEC;

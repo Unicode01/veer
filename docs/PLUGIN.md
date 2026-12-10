@@ -813,7 +813,8 @@ int tc_steer(struct __sk_buff *skb)
 - `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
 - 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
 - 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
-- 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。
+- 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。这些 flow 的 LAN 主机发出的 ICMP 差错（端口不可达等）同样丢弃，不会经内核默认路由发出。
+- 宿主跟随出口接口的 netlink 事件刷新目标，即使没有任何规则或 Egress NAT 使用这个接口：接口的 IPv4 地址变化后目标改用新 SNAT 地址（旧地址上的 flow 被清理），地址或接口消失时目标立即失效，恢复后自动回到 `running`。接口被删除后重建（例如 PPPoE 重拨）时，目标要先在新接口上挂回包程序，宿主会为此做一次完整 reconcile，之前目标保持失效。邻居表变化不影响目标的准备，只用来重试尚未运行的目标。
 - 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。
 
 一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。

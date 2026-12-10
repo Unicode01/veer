@@ -9,8 +9,9 @@ use anyhow::{anyhow, Result};
 use veer_ebpf::Map;
 use veer_gocompat::log;
 
+use crate::dataplane::normalize_kernel_transient_fallback_interface;
 use crate::dataplane_policy::{
-    egress_target_id_for_rule_id, EgressTarget, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime, PolicyAccountingGroup,
+    egress_target_id_for_rule_id, EgressTarget, EgressTargetRefresh, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime, PolicyAccountingGroup,
     EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_PENDING, EGRESS_TARGET_STATUS_RUNNING, POLICY_ACCOUNTING_GROUPS,
 };
 use crate::egress_nat::{normalize_egress_nat_redirect_mode, EGRESS_NAT_REDIRECT_MODE_PREPARED_L2};
@@ -264,6 +265,83 @@ impl PreparedEgressTarget {
     }
 }
 
+/// The reply attachments of a target that is up: the exit and its reply
+/// interfaces (crate::kernel_runtime_tc_bridge_linux).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressTargetReplyAttachments {
+    pub if_indexes: Vec<i64>,
+    pub parents: Vec<KernelIfParentMapping>,
+}
+
+impl PreparedEgressTarget {
+    /// The reply attachments the target needs; None while it is down.
+    pub fn reply_attachments(&self) -> Option<EgressTargetReplyAttachments> {
+        if !self.up() {
+            return None;
+        }
+        let reply = self.reply.as_ref()?;
+        Some(EgressTargetReplyAttachments { if_indexes: reply.reply_if_indexes.clone(), parents: reply.reply_if_parents.clone() })
+    }
+
+    /// The line a refresh logs for the target.
+    fn describe(&self) -> String {
+        if self.up() {
+            format!(
+                "egress target {}: running on {:?} as {}",
+                self.target.egress_id,
+                self.target.out_interface,
+                Ipv4Addr::from(self.value.nat_addr)
+            )
+        } else {
+            format!("egress target {}: down: {}", self.target.egress_id, self.error)
+        }
+    }
+}
+
+/// What a netlink refresh does with a target it prepared again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressTargetRefreshStep {
+    /// Nothing changed.
+    Keep,
+    /// The new entry replaces the current one: the target went down, came
+    /// back on its reconciled attachments, or has another address.
+    Apply,
+    /// The target would run on reply attachments the last reconcile did not
+    /// make: its replies would reach no hook. It stays as it is until a
+    /// reconcile attaches them.
+    AwaitReconcile,
+}
+
+pub fn egress_target_refresh_step(
+    current: &PreparedEgressTarget,
+    next: &PreparedEgressTarget,
+    reconciled: Option<&EgressTargetReplyAttachments>,
+) -> EgressTargetRefreshStep {
+    if next.up() && next.reply_attachments().as_ref() != reconciled {
+        return EgressTargetRefreshStep::AwaitReconcile;
+    }
+    if next.value == current.value && next.error == current.error {
+        return EgressTargetRefreshStep::Keep;
+    }
+    EgressTargetRefreshStep::Apply
+}
+
+/// The exits of the targets (normalized names), each with whether every
+/// target on it is running as `prepared` has it.
+pub fn egress_target_exits(targets: &[EgressTarget], prepared: &[PreparedEgressTarget]) -> BTreeMap<String, bool> {
+    let by_id: BTreeMap<u32, &PreparedEgressTarget> = prepared.iter().map(|item| (item.target.egress_id, item)).collect();
+    let mut exits = BTreeMap::new();
+    for target in targets {
+        let name = normalize_kernel_transient_fallback_interface(&target.out_interface);
+        if name.is_empty() {
+            continue;
+        }
+        let running = by_id.get(&target.egress_id).is_some_and(|item| item.target == *target && item.up());
+        *exits.entry(name).or_insert(true) &= running;
+    }
+    exits
+}
+
 /// The map entry of a target whose exit is unusable: it drops what it
 /// would carry.
 fn down_egress_target(target: &EgressTarget, error: String) -> PreparedEgressTarget {
@@ -456,6 +534,16 @@ impl TcRuntimeState {
                 crate::kernel_runtime_linux::record_prepared_kernel_reply_targets(reply_if_rules, parent_if_map, reply, reply.rule.id);
             }
         }
+        self.egress_target_reconciled_replies = self
+            .egress_target_prepared
+            .iter()
+            .filter_map(|item| item.reply_attachments().map(|reply| (item.target.egress_id, reply)))
+            .collect();
+        self.log_egress_target_errors_locked();
+    }
+
+    /// Logs the target errors that are new since the last time.
+    fn log_egress_target_errors_locked(&mut self) {
         let lines: BTreeSet<String> = self
             .egress_target_prepared
             .iter()
@@ -468,6 +556,52 @@ impl TcRuntimeState {
             }
             self.egress_target_error_log = lines;
         }
+    }
+
+    /// The exits of the targets (KernelPolicyRuntime::egress_target_exits).
+    pub fn egress_target_exits_locked(&self) -> BTreeMap<String, bool> {
+        egress_target_exits(&self.egress_targets, &self.egress_target_prepared)
+    }
+
+    /// A netlink event on these exits: prepares their targets again and
+    /// writes what changed, without a reconcile. A target that would run on
+    /// reply attachments the last reconcile did not make (an exit that was
+    /// created again, say) stays as it is and asks for a reconcile.
+    pub fn refresh_egress_targets_locked(&mut self, exits: &BTreeSet<String>) -> EgressTargetRefresh {
+        let mut refresh = EgressTargetRefresh::default();
+        if exits.is_empty() || self.egress_target_prepared.is_empty() {
+            return refresh;
+        }
+        let conf = self.conf.clone();
+        let mut ctx = new_kernel_prepare_context(conf.enable_traffic_stats, conf.enable_prepared_l2, conf.enable_reply_l2_cache);
+        let mut changed = false;
+        for index in 0..self.egress_target_prepared.len() {
+            let current = &self.egress_target_prepared[index];
+            // A target the plugins changed since waits for the reconcile
+            // that applies it.
+            if !self.egress_targets.contains(&current.target) {
+                continue;
+            }
+            if !exits.contains(&normalize_kernel_transient_fallback_interface(&current.target.out_interface)) {
+                continue;
+            }
+            refresh.checked += 1;
+            let next = prepare_kernel_egress_target(&mut ctx, &current.target);
+            match egress_target_refresh_step(current, &next, self.egress_target_reconciled_replies.get(&current.target.egress_id)) {
+                EgressTargetRefreshStep::Keep => {}
+                EgressTargetRefreshStep::AwaitReconcile => refresh.needs_reconcile = true,
+                EgressTargetRefreshStep::Apply => {
+                    refresh.changed.push(next.describe());
+                    self.egress_target_prepared[index] = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.log_egress_target_errors_locked();
+            self.finish_egress_targets_locked();
+        }
+        refresh
     }
 
     /// After a reconcile: the current collection's map holds the prepared
@@ -535,7 +669,19 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
             return false;
         }
         st.egress_targets = targets;
+        *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         true
+    }
+
+    fn egress_target_exits(&self) -> BTreeMap<String, bool> {
+        self.egress_target_exits.lock().clone()
+    }
+
+    fn refresh_egress_targets(&self, exits: &BTreeSet<String>) -> EgressTargetRefresh {
+        let mut st = self.state.lock();
+        let refresh = st.refresh_egress_targets_locked(exits);
+        *self.egress_target_exits.lock() = st.egress_target_exits_locked();
+        refresh
     }
 
     fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
@@ -603,6 +749,53 @@ mod tests {
         assert!(stale_egress_target_flow(&flow(0xffff_0003, 5), &current));
         assert!(!stale_egress_target_flow(&flow(42, 5), &current));
     }
+
+    fn with_reply(mut item: PreparedEgressTarget, if_indexes: &[i64]) -> PreparedEgressTarget {
+        item.reply = Some(PreparedKernelRule { reply_if_indexes: if_indexes.to_vec(), ..Default::default() });
+        item
+    }
+
+    #[test]
+    fn egress_target_refresh_step_brings_targets_back_only_on_reconciled_attachments() {
+        let up = with_reply(prepared(1, true, 11), &[7]);
+        let down = prepared(1, false, 0);
+        let reconciled = up.reply_attachments();
+        assert_eq!(down.reply_attachments(), None);
+        // Unchanged: nothing to write.
+        assert_eq!(egress_target_refresh_step(&up, &up.clone(), reconciled.as_ref()), EgressTargetRefreshStep::Keep);
+        // Down (the exit lost its address or went away): applied at once.
+        assert_eq!(egress_target_refresh_step(&up, &down, reconciled.as_ref()), EgressTargetRefreshStep::Apply);
+        // Back on the same exit, or with another address there: applied.
+        assert_eq!(egress_target_refresh_step(&down, &up, reconciled.as_ref()), EgressTargetRefreshStep::Apply);
+        let readdressed = with_reply(prepared(1, true, 12), &[7]);
+        assert_eq!(egress_target_refresh_step(&up, &readdressed, reconciled.as_ref()), EgressTargetRefreshStep::Apply);
+        // An exit created again (another ifindex), or a target that was down
+        // at the reconcile: its replies need a reconcile first.
+        let recreated = with_reply(prepared(1, true, 13), &[9]);
+        assert_eq!(egress_target_refresh_step(&down, &recreated, reconciled.as_ref()), EgressTargetRefreshStep::AwaitReconcile);
+        assert_eq!(egress_target_refresh_step(&down, &up, None), EgressTargetRefreshStep::AwaitReconcile);
+        // Still down for another reason: the new reason is applied.
+        let mut other = prepared(1, false, 0);
+        other.error = "another reason".into();
+        assert_eq!(egress_target_refresh_step(&down, &other, None), EgressTargetRefreshStep::Apply);
+        assert_eq!(egress_target_refresh_step(&down, &down.clone(), None), EgressTargetRefreshStep::Keep);
+    }
+
+    #[test]
+    fn egress_target_exits_report_whether_every_target_on_an_exit_runs() {
+        let target = |egress_id: u32, out: &str| EgressTarget { egress_id, out_interface: out.into(), ..Default::default() };
+        let targets = vec![target(1, "wan"), target(2, " WAN2 "), target(3, "wan2"), target(4, "ppp0"), target(5, "")];
+        let up = |egress_id: u32, out: &str| {
+            let mut item = prepared(egress_id, true, 1);
+            item.target = target(egress_id, out);
+            item
+        };
+        let items = vec![up(1, "wan"), up(2, " WAN2 "), down_egress_target(&target(3, "wan2"), "no address".into()), up(4, "ppp1")];
+        let exits = egress_target_exits(&targets, &items);
+        // Target 4 was prepared for another exit: pending, not running.
+        assert_eq!(exits, BTreeMap::from([("wan".to_string(), true), ("wan2".to_string(), false), ("ppp0".to_string(), false)]));
+        assert!(egress_target_exits(&[], &items).is_empty());
+    }
 }
 
 impl KernelPolicyRuntime for crate::kernel_runtime_xdp_linux::XdpKernelRuleRuntime {
@@ -636,6 +829,18 @@ impl KernelPolicyRuntime for crate::kernel_runtime_chain_linux::OrderedKernelRul
 
     fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
         self.entries.iter().filter_map(|entry| entry.rt.as_policy()).map(|policy| policy.egress_target_statuses()).find(|items| !items.is_empty()).unwrap_or_default()
+    }
+
+    fn egress_target_exits(&self) -> BTreeMap<String, bool> {
+        self.entries.iter().filter_map(|entry| entry.rt.as_policy()).map(|policy| policy.egress_target_exits()).find(|exits| !exits.is_empty()).unwrap_or_default()
+    }
+
+    fn refresh_egress_targets(&self, exits: &BTreeSet<String>) -> EgressTargetRefresh {
+        let mut total = EgressTargetRefresh::default();
+        for policy in self.entries.iter().filter_map(|entry| entry.rt.as_policy()) {
+            total.merge(policy.refresh_egress_targets(exits));
+        }
+        total
     }
 
     fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult> {

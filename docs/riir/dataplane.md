@@ -323,6 +323,7 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `scratch_ctx_v4` | 933 | PERCPU_ARRAY | 1 | u32 / `packet_ctx` | BPF scratch | no |
 | `scratch_fib_v4` | 940 | PERCPU_ARRAY | 1 | u32 / `bpf_fib_lookup`(64) | BPF scratch | no |
 | `scratch_flow_key_v4` | 947 | PERCPU_ARRAY | 1 | u32 / `flow_key_v4` | BPF scratch | no |
+| `scratch_keys` | 1023 | PERCPU_ARRAY | 1 | u32 / `tc_scratch_keys` | BPF scratch: map keys the NAT paths and the next-hop cache keep off the stack for 5.15 verifiers | no |
 | `tc_prog_chain_v4` | 970 | PROG_ARRAY | 111 | u32 / prog fd | Go (+plugins share) -> BPF | pinned as tail-call holder |
 | `tc_icmp_error_chain_v4` | 983 | PROG_ARRAY | 2 | u32 / prog fd | Go | pinned as tail-call holder |
 | `tc_egress_nat_new_chain_v4` | 996 | PROG_ARRAY | 1 | u32 / prog fd | Go | pinned as tail-call holder |
