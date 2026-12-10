@@ -8871,13 +8871,16 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	if (egress_nat_dst_mac_mismatch(skb, rule))
 		return TC_ACT_UNSPEC;
-	/* A flow an egress target opened leaves by that target's uplink. */
+	/* A flow an egress target opened leaves by that target's uplink, or
+	 * not at all: while the target is gone or down, the flow's packets are
+	 * dropped (apply_tc_policy_egress_v4), and so is an error about
+	 * them. The stack would send it by its own routes. */
 	if ((rule_id & ~FORWARD_EGRESS_TARGET_ID_MASK) == FORWARD_EGRESS_TARGET_RULE_ID_BASE) {
 		__u32 egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
 
 		rule = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
-		if (!rule)
-			return TC_ACT_UNSPEC;
+		if (!rule || (rule->flags & FORWARD_RULE_FLAG_DROP) || !rule->out_ifindex || rule->rule_id != rule_id)
+			return TC_ACT_SHOT;
 	}
 	if (rule->rule_id != rule_id || !rule->out_ifindex)
 		return TC_ACT_UNSPEC;

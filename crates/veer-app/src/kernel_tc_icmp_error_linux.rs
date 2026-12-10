@@ -49,7 +49,8 @@ mod tests {
     use super::*;
     use crate::kernel_runtime_linux::{
         TcFlowKeyV4, TcFlowValueV4, TcRuleKeyV4, TcRuleValueV4, KERNEL_FLOWS_MAP_NAME, KERNEL_FLOW_FLAG_EGRESS_NAT, KERNEL_FLOW_FLAG_FRONT_ENTRY,
-        KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_REPLY_SEEN, KERNEL_RULES_MAP_NAME, KERNEL_RULE_FLAG_EGRESS_NAT,
+        KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_REPLY_SEEN, KERNEL_RULES_MAP_NAME, KERNEL_RULE_FLAG_DROP,
+        KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_NAT, KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4,
     };
     use crate::kernel_tc_flow_cache_linux::prog_test_support::*;
 
@@ -333,5 +334,57 @@ mod tests {
         let _ = flows.delete(&front_key);
         assert_eq!(ret, TC_ACT_UNSPEC, "no rule: verdict");
         assert_eq!(out, frame, "no rule: the error was changed");
+
+        // A flow an egress target opened: the error leaves by the target,
+        // and is dropped while the target is gone or down, like the flow's
+        // own packets; never by the stack's routes.
+        let targets = &coll.maps[KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4];
+        let egress_id: u32 = 5;
+        let target_rule_id = crate::dataplane_policy::egress_target_rule_id(egress_id);
+        let target_flow = TcFlowValueV4 {
+            rule_id: target_rule_id,
+            front_addr: u32::from(REMOTE),
+            client_addr: u32::from(CLIENT),
+            nat_addr: u32::from(NAT),
+            in_if_index: IFINDEX,
+            front_port: REMOTE_PORT,
+            client_port: CLIENT_PORT,
+            nat_port: NAT_PORT,
+            flags: front_flags,
+            ..Default::default()
+        };
+        let up = TcRuleValueV4 {
+            rule_id: target_rule_id,
+            flags: KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT,
+            out_if_index: IFINDEX,
+            nat_addr: u32::from(NAT),
+            ..Default::default()
+        };
+        let down = TcRuleValueV4 { rule_id: target_rule_id, flags: KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT | KERNEL_RULE_FLAG_DROP, ..Default::default() };
+        let without_exit = TcRuleValueV4 { out_if_index: 0, ..up };
+        for (name, entry, want) in [
+            ("target up", Some(up), TC_ACT_REDIRECT),
+            ("target down", Some(down), TC_ACT_SHOT),
+            ("target without an exit", Some(without_exit), TC_ACT_SHOT),
+            ("target gone", None, TC_ACT_SHOT),
+        ] {
+            rules.put(&rule_key, &rule).expect("write rule");
+            flows.put(&front_key, &target_flow).expect("write flow");
+            match entry {
+                Some(value) => targets.put(&egress_id, &value).expect("write egress target"),
+                None => {
+                    let _ = targets.delete(&egress_id);
+                }
+            }
+            let (ret, out) = run(prog, &error_frame());
+            let _ = flows.delete(&front_key);
+            let _ = rules.delete(&rule_key);
+            let _ = targets.delete(&egress_id);
+            assert_eq!(ret, want, "{name}: verdict");
+            if want == TC_ACT_REDIRECT {
+                let got = check_translated_icmp_error(&out, NAT, REMOTE);
+                assert_eq!((ip_at(&got[12..16]), ip_at(&got[16..20])), (REMOTE, NAT), "{name}: quoted addresses");
+            }
+        }
     }
 }
