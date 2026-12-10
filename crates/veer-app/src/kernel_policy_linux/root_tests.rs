@@ -5,16 +5,22 @@
 //! the choice changes, the rebind flag, fail-closed drops for a missing and
 //! a failed target, a failed target keeping its flows until it recovers,
 //! the purge of a removed target's flows, flow eviction by egress, client
-//! MAC and address, and the accounting groups of both directions.
+//! MAC and address, and the accounting groups of both directions. One more
+//! runs the process manager's netlink monitor over a target whose exit no
+//! rule uses: the target follows that exit's address changes, loss and
+//! re-creation by itself.
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`),
 //! with clang on PATH and VEER_TEST_PLUGINS_DIR naming a plugins directory
 //! that has `include/veer_plugin_helpers.h`.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -32,6 +38,7 @@ use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KERNEL_EN
 use crate::kernel_runtime_linux::{KernelTCAttachmentProgramMode, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_FRONT_ENTRY};
 use crate::model::{EgressNAT, Rule};
 use crate::plugin_integration_test_support::{bundled_plugins_source_dir, copy_dir_for_test};
+use crate::procmgr::ProcessManager;
 
 /// The ports the plugin classifies: 24100 + slot, one steer_ports entry each.
 const STEER_PORT_BASE: u16 = 24100;
@@ -40,6 +47,8 @@ const POLICY_F_REBIND: u32 = 0x1;
 /// The second uplink.
 const WAN2_HOST_ADDR: &str = "198.20.0.1";
 const WAN2_PEER_ADDR: &str = "198.20.0.2";
+/// The address the second uplink changes to.
+const WAN2_NEW_HOST_ADDR: &str = "198.20.0.3";
 
 const STEER_SOURCE: &str = r#"#include "../include/veer_plugin_helpers.h"
 
@@ -140,31 +149,47 @@ impl SecondUplink {
     fn add(t: &EgressNATIntegrationTopology) -> SecondUplink {
         let suffix = (std::process::id() % 100000).to_string();
         let wan = SecondUplink { host_if: truncate_if_name(format!("fwvb{suffix}")), ns_if: truncate_if_name(format!("fwvn{suffix}")) };
-        run_dataplane_perf_cmd(&["ip", "link", "del", &wan.host_if]);
-        must_run_dataplane_perf_cmd(&["ip", "link", "add", &wan.host_if, "type", "veth", "peer", "name", &wan.ns_if]);
-        must_run_dataplane_perf_cmd(&["ip", "link", "set", &wan.ns_if, "netns", &t.backend_ns]);
-        must_run_dataplane_perf_cmd(&["ip", "link", "set", &wan.host_if, "up"]);
-        must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "ip", "addr", "add", &format!("{WAN2_PEER_ADDR}/24"), "dev", &wan.ns_if]);
-        must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "ip", "link", "set", &wan.ns_if, "up"]);
-        wan.address_up(t);
+        wan.create(t);
         wan
+    }
+
+    /// The veth pair, the peer's address and the host side's address.
+    fn create(&self, t: &EgressNATIntegrationTopology) {
+        run_dataplane_perf_cmd(&["ip", "link", "del", &self.host_if]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "add", &self.host_if, "type", "veth", "peer", "name", &self.ns_if]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "set", &self.ns_if, "netns", &t.backend_ns]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "set", &self.host_if, "up"]);
+        must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "ip", "addr", "add", &format!("{WAN2_PEER_ADDR}/24"), "dev", &self.ns_if]);
+        must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "ip", "link", "set", &self.ns_if, "up"]);
+        self.address_up(t);
     }
 
     /// The host address, the route and both neighbours (again after the
     /// address went away).
     fn address_up(&self, t: &EgressNATIntegrationTopology) {
-        must_run_dataplane_perf_cmd(&["ip", "addr", "replace", &format!("{WAN2_HOST_ADDR}/24"), "dev", &self.host_if]);
+        self.address_up_as(t, WAN2_HOST_ADDR);
+    }
+
+    fn address_up_as(&self, t: &EgressNATIntegrationTopology, addr: &str) {
+        must_run_dataplane_perf_cmd(&["ip", "addr", "replace", &format!("{addr}/24"), "dev", &self.host_if]);
         must_run_dataplane_perf_cmd(&["ip", "route", "replace", "default", "via", WAN2_PEER_ADDR, "dev", &self.host_if, "metric", "900"]);
         let host_mac = must_read_host_interface_mac(&self.host_if);
         let peer_mac = must_read_dataplane_perf_netns_mac(&t.backend_ns, &self.ns_if);
         must_run_dataplane_perf_cmd(&["ip", "neigh", "replace", WAN2_PEER_ADDR, "lladdr", &peer_mac, "dev", &self.host_if, "nud", "permanent"]);
-        must_run_dataplane_perf_cmd(&[
-            "ip", "netns", "exec", &t.backend_ns, "ip", "neigh", "replace", WAN2_HOST_ADDR, "lladdr", &host_mac, "dev", &self.ns_if, "nud", "permanent",
-        ]);
+        must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "ip", "neigh", "replace", addr, "lladdr", &host_mac, "dev", &self.ns_if, "nud", "permanent"]);
     }
 
     fn address_down(&self) {
-        must_run_dataplane_perf_cmd(&["ip", "addr", "del", &format!("{WAN2_HOST_ADDR}/24"), "dev", &self.host_if]);
+        self.address_down_as(WAN2_HOST_ADDR);
+    }
+
+    fn address_down_as(&self, addr: &str) {
+        must_run_dataplane_perf_cmd(&["ip", "addr", "del", &format!("{addr}/24"), "dev", &self.host_if]);
+    }
+
+    /// The exit goes away, as a PPP link does when its session ends.
+    fn delete(&self) {
+        must_run_dataplane_perf_cmd(&["ip", "link", "del", &self.host_if]);
     }
 }
 
@@ -532,4 +557,137 @@ fn root_policy_egress_targets_select_exits_fail_closed_and_evict() {
     assert!(wait_until(Duration::from_secs(2), || target_flows(&rt, 2) == 0), "flows of a removed target remain: {}", target_flows(&rt, 2));
     assert_dropped(t, listener(p_wan2), p_wan2, "removed target 2");
     drop(recover);
+}
+
+/// The test's TC runtime as the process manager holds it.
+struct SharedTc(Arc<Tc>);
+
+impl KernelRuleRuntime for SharedTc {
+    fn available(&self) -> (bool, String) {
+        KernelRuleRuntime::available(&self.0 .0)
+    }
+    fn reconcile(&self, rules: &[Rule]) -> anyhow::Result<KernelRuleApplyResults> {
+        KernelRuleRuntime::reconcile(&self.0 .0, rules)
+    }
+    fn snapshot_stats(&self) -> anyhow::Result<crate::kernel_runtime::KernelRuleStatsSnapshot> {
+        KernelRuleRuntime::snapshot_stats(&self.0 .0)
+    }
+    fn maintain(&self) -> anyhow::Result<()> {
+        KernelRuleRuntime::maintain(&self.0 .0)
+    }
+    fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
+        KernelRuleRuntime::snapshot_assignments(&self.0 .0)
+    }
+    /// The test closes the runtime (Tc's drop).
+    fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn as_policy(&self) -> Option<&dyn KernelPolicyRuntime> {
+        Some(&self.0 .0)
+    }
+}
+
+/// The target's state and address once it settles, or what it has at the
+/// deadline.
+fn wait_for_target(rt: &Tc, egress_id: u32, status: &str, nat_addr: &str) -> Result<(), String> {
+    let matches = || status_of(rt, egress_id).is_some_and(|got| got.status == status && (nat_addr.is_empty() || got.nat_addr == nat_addr));
+    if wait_until(Duration::from_secs(10), matches) {
+        return Ok(());
+    }
+    Err(format!("target {egress_id} = {:?}, want {status} {nat_addr}", status_of(rt, egress_id)))
+}
+
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_egress_target_follows_its_exit_through_netlink() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if) {
+        return;
+    }
+    let cfg = pipeline_cfg(&plugins_root.0);
+    let rt = Arc::new(Tc::new(&cfg));
+    let rule = egress_nat_rule(t);
+    // Target 2 leaves by the second uplink, which no rule or Egress NAT
+    // uses: only the target ties the dataplane to it.
+    let targets = vec![target(2, &wan2.host_if)];
+    reconcile(&rt, &rule, targets.clone(), "initial");
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_RUNNING, WAN2_HOST_ADDR).unwrap();
+    let ports: Vec<u16> = (0..4).map(|slot| STEER_PORT_BASE + slot).collect();
+    let listeners: Vec<TcpListener> = ports.iter().map(|&port| backend_listen(t, port)).collect();
+    for &port in &ports {
+        steer(&rt, port, 2, 0, 0, 0);
+    }
+    let conn = Conn::open(t, &listeners[0], ports[0]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR, "target 2 before any change");
+    drop(conn);
+
+    // The manager's netlink monitor and recovery loop, as the daemon runs
+    // them; no reconcile of the test's own from here until the exit is
+    // created again.
+    let pm = Arc::new(ProcessManager { kernel_runtime: Some(Arc::new(SharedTc(rt.clone()))), ..ProcessManager::bare() });
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    {
+        let _enter = tokio_rt.enter();
+        pm.start_kernel_netlink_monitor();
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || pm.netlink_inventory_watched.load(Ordering::SeqCst)),
+        "the monitor did not open its link and address subscriptions"
+    );
+
+    // The exit changes its address (a new DHCP lease): the target follows.
+    wan2.address_up_as(t, WAN2_NEW_HOST_ADDR);
+    wan2.address_down_as(WAN2_HOST_ADDR);
+    wan2.address_up_as(t, WAN2_NEW_HOST_ADDR);
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_RUNNING, WAN2_NEW_HOST_ADDR).unwrap_or_else(|err| panic!("after the address changed: {err}"));
+    let mut conn = Conn::open(t, &listeners[1], ports[1]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_NEW_HOST_ADDR, "a new flow after the address changed");
+    conn.echo(Duration::from_secs(3)).unwrap();
+    drop(conn);
+
+    // The exit loses its address: the target goes down and fails closed;
+    // the address comes back: it runs again.
+    wan2.address_down_as(WAN2_NEW_HOST_ADDR);
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_DOWN, "").unwrap_or_else(|err| panic!("after the address went away: {err}"));
+    assert_dropped(t, &listeners[2], ports[2], "target 2 without an address");
+    wan2.address_up_as(t, WAN2_NEW_HOST_ADDR);
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_RUNNING, WAN2_NEW_HOST_ADDR).unwrap_or_else(|err| panic!("after the address came back: {err}"));
+    let mut conn = Conn::open(t, &listeners[2], ports[2]);
+    conn.echo(Duration::from_secs(3)).unwrap();
+    drop(conn);
+    assert!(!pm.state.lock().redistribute.redistribute_pending, "address changes on the exit asked for a full redistribute");
+
+    // The exit goes away (a PPP session that ended): down at once. It is
+    // created again with another ifindex: the target needs a reply hook
+    // there, so it stays down and the manager asks for the full reconcile
+    // that attaches one.
+    wan2.delete();
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_DOWN, "").unwrap_or_else(|err| panic!("after the exit went away: {err}"));
+    wan2.create(t);
+    assert!(
+        wait_until(Duration::from_secs(10), || pm.state.lock().redistribute.redistribute_pending),
+        "the manager did not ask for a reconcile after the exit came back; target 2 = {:?}",
+        status_of(&rt, 2)
+    );
+    assert_eq!(status_of(&rt, 2).map(|status| status.status), Some(EGRESS_TARGET_STATUS_DOWN.to_string()), "running before its reply hook");
+    assert_dropped(t, &listeners[3], ports[3], "target 2 before the reconcile");
+    // The reconcile the manager's redistribute runs.
+    reconcile(&rt, &rule, targets.clone(), "the reconcile after the exit came back");
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_RUNNING, WAN2_HOST_ADDR).unwrap_or_else(|err| panic!("after the reconcile: {err}"));
+    let mut conn = Conn::open(t, &listeners[3], ports[3]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR, "a new flow on the re-created exit");
+    conn.echo(Duration::from_secs(3)).unwrap();
+    drop(conn);
+
+    pm.stop_kernel_netlink_monitor();
+    drop(pm);
+    tokio_rt.shutdown_timeout(Duration::from_secs(5));
 }

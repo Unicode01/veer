@@ -893,8 +893,12 @@ pub struct TcRuntimeState {
     pub tc_ifindex_hints_written: crate::kernel_tc_ifindex_hints_linux::KernelTCIfindexHintsWritten,
     /// The egress targets the plugins declared (crate::dataplane_policy).
     pub egress_targets: Vec<crate::dataplane_policy::EgressTarget>,
-    /// The targets as the last reconcile prepared them.
+    /// The targets as the last reconcile prepared them, and as netlink
+    /// refreshes changed them since.
     pub egress_target_prepared: Vec<crate::kernel_policy_linux::PreparedEgressTarget>,
+    /// The reply attachments the last reconcile made for each target that
+    /// was up: a refresh may bring a target up again only on these.
+    pub egress_target_reconciled_replies: BTreeMap<u32, crate::kernel_policy_linux::EgressTargetReplyAttachments>,
     /// The revision each target's flows were last made with (kept while a
     /// target is down).
     pub egress_target_revisions: BTreeMap<u32, u64>,
@@ -916,6 +920,11 @@ pub struct LinuxKernelRuleRuntime {
     pub last_plugin_snapshot: Mutex<Option<Arc<PluginRuntimeSnapshot>>>,
     /// Go `mu` and the fields it guards.
     pub state: Mutex<TcRuntimeState>,
+    /// The exits of the egress targets as `state` last had them (see
+    /// KernelPolicyRuntime::egress_target_exits): the netlink handler reads
+    /// them without waiting for a reconcile. Locked after `state`, never
+    /// before it.
+    pub egress_target_exits: Mutex<BTreeMap<String, bool>>,
 }
 
 /// Go `newTCKernelRuleRuntime`.
@@ -963,6 +972,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         bridge_neighbors: BridgeNeighborKeepalive::default(),
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
+        egress_target_exits: Mutex::new(BTreeMap::new()),
     }
 }
 
@@ -1095,6 +1105,7 @@ impl LinuxKernelRuleRuntime {
         let mut metrics = KernelReconcileMetrics { request_entries: rules.len() as i64, ..Default::default() };
         let results = st.reconcile_locked(rules, plugin_catalog_override, &mut metrics);
         st.finish_egress_targets_locked();
+        *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
         results
     }

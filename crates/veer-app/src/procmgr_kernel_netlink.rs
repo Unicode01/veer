@@ -16,6 +16,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::GoTime;
 
 use crate::config::go_trim_space;
+use crate::dataplane_policy::EgressTargetRefresh;
 use crate::dataplane::{
     normalize_kernel_transient_fallback_backend_ip, normalize_kernel_transient_fallback_backend_mac, normalize_kernel_transient_fallback_interface,
     normalize_transient_kernel_fallback_reason, RuleDataplanePlan, RULE_ENGINE_KERNEL,
@@ -537,6 +538,46 @@ pub fn kernel_netlink_trigger_has_link_hints(trigger: &KernelNetlinkRecoveryTrig
         || !trigger.link_fdb_indexes.is_empty()
 }
 
+/// Whether the event concerns the egress targets that leave by `exit` (a
+/// normalized interface name; `running`: every target on it runs). A link
+/// and its IPv4 addresses decide whether a target can run and with which
+/// address. Preparing a target reads no neighbour or FDB entry (the program
+/// looks the next hop up per packet), so those events only retry an exit
+/// whose targets do not all run.
+pub fn trigger_matches_egress_target_exit(trigger: &KernelNetlinkRecoveryTrigger, exit: &str, running: bool) -> bool {
+    if trigger.sources.is_empty() || trigger.has_source("netlink") {
+        return true;
+    }
+    if trigger.has_source("link")
+        && (!kernel_netlink_trigger_has_link_hints(trigger)
+            || trigger.matches_out_interface(exit)
+            || trigger.matches_link_neighbor_interface(exit)
+            || trigger.matches_link_fdb_interface(exit))
+    {
+        return true;
+    }
+    if trigger.has_source("addr") && trigger.matches_addr_family(IP_FAMILY_IPV4) && trigger.matches_out_interface(exit) {
+        return true;
+    }
+    !running && (trigger.has_source("neighbor") || trigger.has_source("fdb")) && trigger.matches_out_interface(exit)
+}
+
+/// The exits of egress targets the event concerns.
+pub fn kernel_netlink_trigger_egress_target_exits(trigger: &KernelNetlinkRecoveryTrigger, exits: &BTreeMap<String, bool>) -> BTreeSet<String> {
+    exits.iter().filter(|(exit, running)| trigger_matches_egress_target_exit(trigger, exit, **running)).map(|(exit, _)| exit.clone()).collect()
+}
+
+/// Whether matching the event against these exits needs the names of the
+/// links it gives by index (a netlink lookup each): neighbour and FDB
+/// events give only an index, and concern only exits that are not all
+/// running.
+pub fn egress_target_exits_need_link_names(trigger: &KernelNetlinkRecoveryTrigger, exits: &BTreeMap<String, bool>) -> bool {
+    if exits.is_empty() || (trigger.link_indexes.is_empty() && trigger.link_neighbor_indexes.is_empty() && trigger.link_fdb_indexes.is_empty()) {
+        return false;
+    }
+    trigger.has_source("link") || ((trigger.has_source("neighbor") || trigger.has_source("fdb")) && exits.values().any(|running| !running))
+}
+
 /// Go `kernelNetlinkTriggerMatchesDynamicEgressNATParents`: the parents of
 /// parent-scope egress NATs a link event may concern. It resolves link
 /// indexes (netlink on Linux).
@@ -700,12 +741,26 @@ impl ProcessManager {
             source = "netlink".to_string();
         }
         let summary = go_trim_space(summary);
+        let summary_suffix = if summary.is_empty() { String::new() } else { format!(" ({summary})") };
+        let targets = self.refresh_kernel_egress_targets_for_trigger(&trigger);
+        if !targets.changed.is_empty() {
+            log::printf!("kernel dataplane retry: {source} change observed, {}{summary_suffix}", targets.changed.join("; "));
+        }
         let result = self.retry_netlink_triggered_kernel_fallback_owners_for_trigger(trigger);
         self.observe_kernel_incremental_retry(requested_at, &result);
-        let summary_suffix = if summary.is_empty() { String::new() } else { format!(" ({summary})") };
         if result.handled {
             if !result.detail.is_empty() && should_log_kernel_netlink_recovery_result(&result) {
                 log::printf!("kernel dataplane retry: {source} change observed, {}{summary_suffix}", result.detail);
+            }
+            if targets.needs_reconcile {
+                // Every event on the exit until the redistribute runs asks
+                // again; say it once.
+                if !self.state.lock().redistribute.redistribute_pending {
+                    log::printf!(
+                        "kernel dataplane retry: {source} change observed, an egress target needs new reply attachments; falling back to full re-evaluation{summary_suffix}"
+                    );
+                }
+                self.request_redistribute_workers(veer_gocompat::time::GoDuration(0));
             }
             return;
         }
@@ -732,9 +787,11 @@ impl ProcessManager {
     pub fn handle_kernel_netlink_recovery_trigger(&self, trigger: KernelNetlinkRecoveryTrigger) {
         let now = GoTime::now();
         let source = trigger_source_label(&trigger);
+        let egress_target_exits = self.kernel_egress_target_exits();
         // Go resolved the link indexes under its lock; they are netlink
         // lookups, done before taking it here.
-        let normalized = (trigger.has_source("link") && !self.state.lock().plans.dynamic_egress_nat_parents.is_empty())
+        let normalized = ((trigger.has_source("link") && !self.state.lock().plans.dynamic_egress_nat_parents.is_empty())
+            || egress_target_exits_need_link_names(&trigger, &egress_target_exits))
             .then(|| normalize_kernel_netlink_recovery_trigger(trigger.clone()));
         let mut summary = String::new();
         let mut should_retry = false;
@@ -780,6 +837,17 @@ impl ProcessManager {
                         summary = merge_kernel_netlink_recovery_summaries(&[&summary, &active_summary]);
                     }
                 }
+                // Egress targets: an exit that only targets use has no owner
+                // above. Its refresh bypasses the debounce like the address
+                // transitions: a lost and a restored exit often come within
+                // the window, and dropping the second would strand the
+                // target down.
+                let target_exits = kernel_netlink_trigger_egress_target_exits(normalized.as_ref().unwrap_or(&trigger), &egress_target_exits);
+                let target_summary = summarize_kernel_netlink_recovery_string_hints("egress_target_exits", &target_exits);
+                if !target_summary.is_empty() {
+                    summary = merge_kernel_netlink_recovery_summaries(&[&summary, &target_summary]);
+                    force_retry = true;
+                }
                 let retry_at;
                 (should_retry, retry_at) = next_kernel_netlink_retry_state(&st.kernel_netlink.kernel_netlink_retry_at, &now, &summary);
                 st.kernel_netlink.kernel_netlink_retry_at = retry_at;
@@ -804,6 +872,35 @@ impl ProcessManager {
             }
             self.run_kernel_netlink_recovery(&source, &summary, trigger, now);
         }
+    }
+
+    /// The exits of the kernel runtime's egress targets
+    /// (KernelPolicyRuntime::egress_target_exits).
+    pub fn kernel_egress_target_exits(&self) -> BTreeMap<String, bool> {
+        self.kernel_runtime.as_deref().and_then(|runtime| runtime.as_policy()).map(|policy| policy.egress_target_exits()).unwrap_or_default()
+    }
+
+    /// Prepares again the egress targets whose exits the event concerns
+    /// and writes what changed (not in Go). It blocks (netlink, bpf).
+    pub fn refresh_kernel_egress_targets_for_trigger(&self, trigger: &KernelNetlinkRecoveryTrigger) -> EgressTargetRefresh {
+        let Some(policy) = self.kernel_runtime.as_deref().and_then(|runtime| runtime.as_policy()) else {
+            return EgressTargetRefresh::default();
+        };
+        let exits = policy.egress_target_exits();
+        let named;
+        let trigger = if egress_target_exits_need_link_names(trigger, &exits) {
+            named = normalize_kernel_netlink_recovery_trigger(trigger.clone());
+            &named
+        } else {
+            trigger
+        };
+        let matched = kernel_netlink_trigger_egress_target_exits(trigger, &exits);
+        if matched.is_empty() {
+            return EgressTargetRefresh::default();
+        }
+        // Not while a reconcile sets and applies new targets.
+        let _redistribute = self.redistribute_mu.lock();
+        policy.refresh_egress_targets(&matched)
     }
 
     /// Go `observeKernelIncrementalRetry`: records an attempted incremental
