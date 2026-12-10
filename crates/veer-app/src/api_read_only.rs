@@ -94,7 +94,11 @@ pub fn record_active(record: &ReadOnlyRecord, now: i64) -> bool {
 
 /// The time as `2006-01-02 15:04:05 MST` in local time.
 pub fn unix_time_text(unix: i64) -> String {
-    veer_gocompat::time::GoTime::unix(unix, 0).format("2006-01-02 15:04:05 MST")
+    // gocompat's format writes "MST" literally: the zone comes from zone().
+    let t = veer_gocompat::time::GoTime::unix(unix, 0);
+    let (name, _) = t.zone();
+    let zone = if name.is_empty() { t.format("-07:00") } else { name };
+    format!("{} {zone}", t.format("2006-01-02 15:04:05"))
 }
 
 fn now_unix() -> i64 {

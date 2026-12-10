@@ -443,3 +443,21 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/dataplane/accounting",
     "/api/dataplane/flows/evict",
 ];
+
+/// Times carry the local zone's name (gocompat's format writes a literal
+/// "MST" for the layout's zone).
+#[test]
+fn times_name_the_local_zone() {
+    let unix = 1_765_400_000;
+    let text = unix_time_text(unix);
+    let t = veer_gocompat::time::GoTime::unix(unix, 0);
+    let (name, _) = t.zone();
+    let zone = if name.is_empty() { t.format("-07:00") } else { name };
+    assert_eq!(text, format!("{} {zone}", t.format("2006-01-02 15:04:05")));
+    let parts: Vec<&str> = text.split(' ').collect();
+    assert_eq!(parts.len(), 3, "{text}");
+    assert!(parts[0].len() == 10 && parts[1].len() == 8, "{text}");
+    if zone != "MST" {
+        assert!(!text.contains("MST"), "{text}");
+    }
+}
