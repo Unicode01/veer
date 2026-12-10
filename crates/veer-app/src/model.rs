@@ -3812,6 +3812,10 @@ veer_gocompat::go_json_struct! {
         pub response_schema_version: i64 => "response_schema_version" [omitempty] as "int",
         pub response_schema: RawJson => "response_schema" [omitempty],
         pub response_schema_digest: String => "response_schema_digest" [omitempty],
+        /// In read-only mode (not in Go): "" (the host refuses the action
+        /// unless it is a runtime query) or "plugin" (a runtime_apply action
+        /// the plugin runs with `ctx.request.read_only` and decides itself).
+        pub read_only: String => "read_only" [omitempty],
     }
 }
 
@@ -4984,6 +4988,9 @@ veer_gocompat::go_json_struct! {
         pub refused: String => "refused" [omitempty],
         pub methods: WebAuthMethodsView => "methods",
         pub transport: WebTransportView => "transport",
+        /// The panel and the API cannot change anything (read-only mode;
+        /// not in Go).
+        pub read_only: bool => "read_only" [omitempty],
     }
 }
 

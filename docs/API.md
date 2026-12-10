@@ -28,6 +28,8 @@ Veer 当前不只是规则转发 API，还包含：
 - 探活端点: `/healthz`、`/readyz` 不使用 `/api` 前缀
 - Prometheus 端点: `/metrics` 不使用 `/api` 前缀，但仍需要 Bearer Token
 - 性能剖析端点: `/debug/pprof/` 不使用 `/api` 前缀，但仍需要 Bearer Token
+- 本机 API socket: 安装目录下的 `api.sock`，只服务本机 root，`veer` 命令用它，见[本机 API socket 与命令行](#本机-api-socket-与命令行)
+- 只读模式: 开启后经网络的所有写操作返回 `423`，见[只读模式](#只读模式)
 
 `web_token` 来自 `config.json`：
 
@@ -78,6 +80,7 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 - `403 Forbidden`: 插件管理员 Token 缺失、错误或该 API 未配置启用；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
 - `404 Not Found`: 资源不存在
 - `405 Method Not Allowed`: 请求方法不支持
+- `423 Locked`: 只读模式下的写操作（`code` 为 `read_only`），见[只读模式](#只读模式)
 - `429 Too Many Requests`: 同一客户端的认证失败次数超过限制
 - `500 Internal Server Error`: 服务端内部错误
 
@@ -164,6 +167,7 @@ WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个�
 - 未登录时 `authenticated` 为 `false`，没有 `identity`、`csrf_token`、`session`；带着失效 Cookie 访问时 `refused` 给出上面的原因。
 - `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
 - 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。
+- 已登录且处于[只读模式](#只读模式)时多一项 `"read_only": true`；未登录时不返回。
 
 ### `POST /api/auth/login`
 
@@ -214,6 +218,47 @@ failregex = auth: (?:login failed|bearer token rejected) client=<HOST>\b
 ```
 
 经 `web_trusted_proxies` 中的代理访问时，`client=` 是代理报告的客户端地址；fail2ban 需要在代理所在主机上封禁。
+
+## 只读模式
+
+只读模式让面板和经网络的 API 只能读、不能改。在主机上用 root 开关：
+
+```bash
+veer readonly on              # 开启
+veer readonly off --for 30m   # 临时放开 30 分钟，到时自动恢复只读（s/m/h/d，最长 7d）
+veer readonly off             # 关闭
+veer readonly                 # 查看状态
+```
+
+- 默认关闭，关闭时面板和 API 与以前完全一样。状态保存在安装目录的 `read-only.json`（root 所有，0600），daemon 每秒至多读一次，改动 1 秒内生效，不用重启，重启和升级后保持。文件存在但无法使用（格式错误、不是 root 所有、其他用户可写）时按开启处理并写日志。
+- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）。未登录的请求照旧返回 `401`，不透露是否只读。
+- 已登录请求的 `/api/*` 响应都带 `X-Veer-Read-Only: 1` 或 `0`，`GET /api/auth/session` 带 `read_only`。面板据此在左下角显示“只读”标记，写操作的报错来自服务端。
+- 插件动作（`POST /api/plugins/<id>/actions/<action>`）：`runtime_query` 照常执行；manifest 里声明 `"read_only": "plugin"` 的 `runtime_apply` 动作照常转给插件，由插件根据 `ctx.request.read_only` 自己决定；其余动作返回 `423`。插件资源的增删改是宿主写操作，返回 `423`。插件页面通过 `VeerPluginHost.readOnly` 得知状态，见 [PLUGIN.md](PLUGIN.md#只读模式)。
+- 不受影响：本机 API socket 上的 `veer` 命令，daemon 和插件自己的运行（重连、续租、定时任务等）。
+- 它防的是面板会话或 API 令牌被盗用、误操作，以及“需要修改时才放开”的运维习惯；拿到主机 root 的人可以随时关掉它。
+
+## 本机 API socket 与命令行
+
+daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式和 `plugins_remote_install_enabled` 限制，插件管理员路由也不需要 `X-Veer-Plugin-Admin`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
+
+`veer` 命令通过它调用 API（需要 root；`--install-dir`、`--socket` 可指定位置，`--json` 输出原始 JSON）：
+
+```bash
+veer rule list                                   # 也有 site、range、egress-nat、network、reservation、ipv6
+veer rule add --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
+veer rule update 3 --set remark=web              # 只改给出的字段
+veer rule disable 3                              # enable、toggle、delete、show 同理
+veer site add --file site.json                   # 或 --data '{...}'，- 读标准输入
+veer network repair                              # network status / reload / persist-bridge ID
+veer plugin list                                 # show、enable、disable、logs
+veer plugin action wan_core refresh --data '{}'
+veer plugin records wan_core profiles            # record-set、record-delete
+veer show workers                                # interfaces、runtime、egress-targets、stats rules ...
+veer flows evict --client-ip 192.168.1.0/24
+veer api POST /api/rules/toggle?id=3             # 任意路由
+```
+
+`--set 字段=值` 对文本字段按原样取值，其他字段按 JSON 解析（`true`、`false`、数字）；`veer <命令> help` 列出每类对象的字段。错误信息和状态码来自服务端，与 API 一致。
 
 ## 接口总览
 

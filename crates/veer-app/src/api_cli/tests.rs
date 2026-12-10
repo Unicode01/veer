@@ -1,0 +1,381 @@
+//! The daemon commands against the real routes, served in-process through
+//! the local socket's chain.
+
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::api::build_api_handlers;
+use crate::api_read_only::ReadOnlyMode;
+use crate::db::test_support::{open_test_db, TempDir, TestDb};
+use crate::gohttp::server::UnixPeer;
+use crate::gohttp::{BoxHandler, Request, ResponseWriter};
+use crate::model::Config;
+use crate::procmgr::ProcessManager;
+use crate::web_auth::{new_web_auth, WebAuthOptions};
+
+/// Calls the local chain like the socket does, as root.
+struct InProcess {
+    handler: BoxHandler,
+}
+
+impl ApiTransport for InProcess {
+    fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<ApiResponse> {
+        let mut req = Request::new(method, path, body.unwrap_or_default().to_vec());
+        req.remote_addr = "unix".into();
+        if body.is_some() {
+            req.header.set("Content-Type", "application/json");
+        }
+        req.ctx = req.ctx.with_value(Arc::new(UnixPeer { uid: 0, gid: 0, pid: Some(1) }));
+        let mut w = ResponseWriter::for_request(&req);
+        self.handler.serve_http(&mut w, &mut req);
+        let mut headers = Vec::new();
+        let flag = w.result_header().get(READ_ONLY_HEADER).to_string();
+        if !flag.is_empty() {
+            headers.push((READ_ONLY_HEADER.to_string(), flag));
+        }
+        Ok(ApiResponse { status: w.code(), headers, body: w.body().to_vec() })
+    }
+}
+
+struct Fixture {
+    _dir: TempDir,
+    transport: InProcess,
+    _db: TestDb,
+}
+
+fn fixture() -> Fixture {
+    let dir = TempDir::new();
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: "cli-test-token".into(), ..Default::default() });
+    let db = open_test_db();
+    let pm = Arc::new(ProcessManager::bare());
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
+    let mode = ReadOnlyMode::in_dir(&dir.0.to_string_lossy());
+    let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(pm), auth, Some(mode));
+    Fixture { _dir: dir, transport: InProcess { handler: handlers.local }, _db: db }
+}
+
+fn strings(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| w.to_string()).collect()
+}
+
+fn run_on(transport: &dyn ApiTransport, words: &[&str]) -> Result<String> {
+    let args = CliArgs::parse(&strings(&words[1..]))?;
+    let mut out = Vec::new();
+    if words[0] == "plugin" {
+        let sub = args.positional.first().cloned().unwrap_or_default();
+        let rest = CliArgs::parse(&strings(&words[2..]))?;
+        run_plugin_api_command_with(&sub, &rest, transport, &mut std::io::empty(), &mut out)?;
+    } else {
+        run_api_command_with(words[0], &args, transport, &mut std::io::empty(), &mut out)?;
+    }
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn run(f: &Fixture, words: &[&str]) -> Result<String> {
+    run_on(&f.transport, words)
+}
+
+fn err(result: Result<String>) -> String {
+    format!("{:#}", result.expect_err("an error"))
+}
+
+#[test]
+fn flags_go_anywhere() {
+    let args = CliArgs::parse(&strings(&["update", "--set", "a=1", "7", "--set=b=x y", "-d", "{}", "--json", "--", "--not-a-flag"])).unwrap();
+    assert_eq!(args.positional, vec!["update", "7", "--not-a-flag"]);
+    assert_eq!(args.values("set"), vec!["a=1", "b=x y"]);
+    assert_eq!(args.value("data"), Some("{}"));
+    assert!(args.switch("json") && !args.switch("help"));
+    assert_eq!(format!("{:#}", CliArgs::parse(&strings(&["--bogus"])).unwrap_err()), "unknown flag \"--bogus\"");
+    assert_eq!(format!("{:#}", CliArgs::parse(&strings(&["--set"])).unwrap_err()), "flag --set needs a value");
+    assert_eq!(format!("{:#}", CliArgs::parse(&strings(&["--json=1"])).unwrap_err()), "flag --json takes no value");
+    // A lone dash is an argument (standard input).
+    assert_eq!(CliArgs::parse(&strings(&["-"])).unwrap().positional, vec!["-"]);
+}
+
+#[test]
+fn a_rule_goes_through_its_whole_life() {
+    let f = fixture();
+    assert_eq!(run(&f, &["rule", "list"]).unwrap(), "ID  ON  PROTO  IN  OUT  TAG  STATUS  REMARK\n");
+    let added = run(&f, &["rule", "add", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80", "--set", "remark=123"]).unwrap();
+    assert_eq!(added, "added rule 1\n");
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1"]).unwrap()).unwrap();
+    assert_eq!((shown["in_port"].as_i64(), shown["remark"].as_str(), shown["enabled"].as_bool()), (Some(8080), Some("123"), Some(true)), "{shown}");
+    let list = run(&f, &["rule"]).unwrap();
+    assert!(list.lines().nth(1).unwrap().starts_with("1   on  tcp    0.0.0.0:8080  192.0.2.10:80"), "{list}");
+
+    // update changes only what it is given.
+    assert_eq!(run(&f, &["rule", "update", "1", "--set", "out_port=81", "--set", "tag=web"]).unwrap(), "updated rule 1\n");
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1"]).unwrap()).unwrap();
+    assert_eq!((shown["in_port"].as_i64(), shown["out_port"].as_i64(), shown["tag"].as_str(), shown["remark"].as_str()), (Some(8080), Some(81), Some("web"), Some("123")));
+
+    assert_eq!(run(&f, &["rule", "disable", "1"]).unwrap(), "disabled rule 1\n");
+    assert_eq!(run(&f, &["rule", "disable", "1"]).unwrap(), "disabled rule 1\n");
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1"]).unwrap()).unwrap();
+    assert_eq!(shown["enabled"], Value::Bool(false));
+    run(&f, &["rule", "toggle", "1"]).unwrap();
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1", "--json"]).unwrap()).unwrap();
+    assert_eq!(shown["enabled"], Value::Bool(true));
+
+    // The daemon's own checks answer.
+    let conflict = err(run(&f, &["rule", "add", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.11", "--set", "out_port=81"]));
+    assert!(conflict.starts_with("POST /api/rules: create[1] in_port: listener conflicts with rule #1") && conflict.ends_with("(HTTP 400)"), "{conflict}");
+    assert!(err(run(&f, &["rule", "update", "1", "--set", "bogus=1"])).starts_with("rule has no field \"bogus\" (fields: in_interface, in_ip"));
+    assert_eq!(err(run(&f, &["rule", "update", "1", "--set", "in_port=http"])), "--set in_port: \"http\" is not a JSON value (true, false, a number)");
+    assert_eq!(err(run(&f, &["rule", "update", "1"])), "nothing to change: give --set field=value or --file");
+    assert_eq!(err(run(&f, &["rule", "show", "9"])), "rule 9 not found");
+    assert_eq!(err(run(&f, &["rule", "show", "x"])), "invalid rule id \"x\"");
+    assert_eq!(err(run(&f, &["rule", "list", "--set", "a=b"])), "flag --set does not apply here");
+    assert_eq!(err(run(&f, &["rule", "frob"])), "unknown rule command \"frob\" (see veer rule help)");
+
+    let validated = run(&f, &["rule", "validate", "--set", "in_ip=0.0.0.0", "--set", "in_port=9090", "--set", "out_ip=192.0.2.12", "--set", "out_port=90"]).unwrap();
+    assert!(validated.contains("\"valid\": true"), "{validated}");
+    assert_eq!(run(&f, &["rule", "delete", "1"]).unwrap(), "deleted rule 1\n");
+    assert_eq!(run(&f, &["rule", "list"]).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
+    let f = fixture();
+    let added = run(
+        &f,
+        &["range", "add", "--data", r#"{"in_ip":"0.0.0.0","start_port":10000,"end_port":10010,"out_ip":"192.0.2.20","out_start_port":20000,"protocol":"tcp"}"#],
+    )
+    .unwrap();
+    assert_eq!(added, "added range 1\n");
+    let enabled = |f: &Fixture| -> bool { serde_json::from_str::<Value>(&run(f, &["range", "show", "1"]).unwrap()).unwrap()["enabled"].as_bool().unwrap() };
+    assert!(enabled(&f));
+    run(&f, &["range", "disable", "1"]).unwrap();
+    run(&f, &["range", "disable", "1"]).unwrap();
+    assert!(!enabled(&f));
+    run(&f, &["range", "enable", "1"]).unwrap();
+    assert!(enabled(&f));
+    let list = run(&f, &["range"]).unwrap();
+    assert!(list.contains("0.0.0.0:10000-10010") && list.contains("192.0.2.20:20000"), "{list}");
+}
+
+#[test]
+fn api_calls_any_route_and_show_prints_views() {
+    let f = fixture();
+    assert_eq!(run(&f, &["api", "/api/rules"]).unwrap(), "[]\n");
+    let created = run(&f, &["api", "post", "/api/rules", "-d", r#"{"in_ip":"0.0.0.0","in_port":8443,"out_ip":"192.0.2.30","out_port":443}"#]).unwrap();
+    assert!(created.contains("\"in_port\": 8443"), "{created}");
+    assert_eq!(err(run(&f, &["api", "DELETE", "/api/rules?id=77"])), "DELETE /api/rules?id=77: delete#77 id: rule not found (HTTP 404)");
+    assert_eq!(err(run(&f, &["api", "rules"])), "the path must start with /, as in /api/rules");
+    assert!(run(&f, &["show", "tags"]).unwrap().starts_with('['));
+    assert!(run(&f, &["show", "stats", "rules"]).is_ok());
+    assert_eq!(err(run(&f, &["show", "stats", "bogus"])), "no stats for \"bogus\"");
+    assert_eq!(err(run(&f, &["show", "bogus"])), "unknown thing to show \"bogus\" (see veer show help)");
+}
+
+/// Answers scripted per request and records what was asked.
+#[derive(Default)]
+struct Scripted {
+    calls: Mutex<Vec<(String, String, String)>>,
+    answers: Mutex<Vec<(u16, &'static str)>>,
+}
+
+impl ApiTransport for Scripted {
+    fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<ApiResponse> {
+        self.calls.lock().unwrap().push((method.to_string(), path.to_string(), String::from_utf8_lossy(body.unwrap_or_default()).into_owned()));
+        let (status, body) = self.answers.lock().unwrap().remove(0);
+        Ok(ApiResponse { status, headers: Vec::new(), body: body.as_bytes().to_vec() })
+    }
+}
+
+fn scripted(answers: &[(u16, &'static str)]) -> Scripted {
+    Scripted { calls: Mutex::new(Vec::new()), answers: Mutex::new(answers.to_vec()) }
+}
+
+#[test]
+fn plugin_commands_call_the_plugin_routes() {
+    let t = scripted(&[(200, r#"{"plugins":[{"id":"wan_core","name":"WAN Core","version":"1.8.1","enabled":true,"status":"active"},{"id":"firewall","name":"Firewall","version":"1.0.0","enabled":false,"status":"disabled"}]}"#)]);
+    let list = run_on(&t, &["plugin", "list"]).unwrap();
+    assert_eq!(list, "ID        VERSION  ON   STATUS    NAME      ERROR\nwan_core  1.8.1    on   active    WAN Core  \nfirewall  1.0.0    off  disabled  Firewall  \n");
+
+    let t = scripted(&[(200, r#"{"status":"completed","result":{"rx":1}}"#)]);
+    let result = run_on(&t, &["plugin", "action", "wan_core", "stats", "-d", r#"{"profile":"a"}"#]).unwrap();
+    assert_eq!(result, "{\n  \"rx\": 1\n}\n");
+    assert_eq!(t.calls.lock().unwrap()[0], ("POST".to_string(), "/api/plugins/wan_core/actions/stats".to_string(), r#"{"payload":{"profile":"a"}}"#.to_string()));
+
+    // record-set updates, or creates on 404.
+    let t = scripted(&[(404, r#"{"error":"record not found"}"#), (201, r#"{"key":"main"}"#)]);
+    assert_eq!(run_on(&t, &["plugin", "record-set", "wan_core", "settings", "main", "-d", r#"{"a":1}"#]).unwrap(), "saved settings/main of plugin wan_core\n");
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].0, "PUT");
+    assert_eq!(calls[0].1, "/api/plugins/wan_core/resources/settings/main");
+    assert_eq!(calls[1], ("POST".to_string(), "/api/plugins/wan_core/resources/settings".to_string(), r#"{"data":{"a":1},"key":"main"}"#.to_string()));
+
+    let t = scripted(&[(200, r#"{"logs":[{"sequence":2,"level":"info","message":"second","created_at":"t2"},{"sequence":1,"level":"warn","message":"first","fields":{"k":"v"},"created_at":"t1"}]}"#)]);
+    assert_eq!(run_on(&t, &["plugin", "logs", "wan_core", "--level", "info", "--limit", "2"]).unwrap(), "t1 warn  first {\"k\":\"v\"}\nt2 info  second\n");
+    assert_eq!(t.calls.lock().unwrap()[0].1, "/api/plugins/wan_core/logs?level=info&limit=2");
+
+    let t = scripted(&[(200, r#"{"enabled":false}"#)]);
+    assert_eq!(run_on(&t, &["plugin", "disable", "firewall"]).unwrap(), "disabled plugin firewall\n");
+    assert_eq!(t.calls.lock().unwrap()[0].2, r#"{"enabled":false}"#);
+    assert_eq!(err(run_on(&scripted(&[]), &["plugin", "show", "../x"])), "invalid plugin id \"../x\"");
+}
+
+#[test]
+fn flows_evict_sends_the_selectors() {
+    let t = scripted(&[(200, r#"{"flows":3}"#)]);
+    assert_eq!(run_on(&t, &["flows", "evict", "--client-ip", "192.168.1.0/24", "--egress-id", "2"]).unwrap(), "evicted 3 flows\n");
+    assert_eq!(t.calls.lock().unwrap()[0].2, r#"{"client_ip":"192.168.1.0/24","egress_id":2}"#);
+    assert!(err(run_on(&scripted(&[]), &["flows", "evict"])).starts_with("say which flows to evict"));
+    assert_eq!(err(run_on(&scripted(&[]), &["flows", "evict", "--rule-id", "x"])), "--rule-id wants a number");
+}
+
+#[test]
+fn http_responses_are_parsed() {
+    let r = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Veer-Read-Only: 1\r\nContent-Length: 2\r\n\r\n[]extra").unwrap();
+    assert_eq!((r.status, r.body.as_slice(), r.header("x-veer-read-only")), (200, b"[]".as_slice(), Some("1")));
+    let r = parse_http_response(b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnot \r\n5\r\nfound\r\n0\r\n\r\n").unwrap();
+    assert_eq!((r.status, r.body.as_slice()), (404, b"not found".as_slice()));
+    assert!(parse_http_response(b"HTTP/1.1 200 OK\r\n").is_err());
+    assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_err());
+}
+
+#[test]
+fn durations_take_units() {
+    assert_eq!(parse_cli_duration("90s").unwrap(), 90);
+    assert_eq!(parse_cli_duration("30m").unwrap(), 1800);
+    assert_eq!(parse_cli_duration("1h30m").unwrap(), 5400);
+    assert_eq!(parse_cli_duration("2d").unwrap(), 172800);
+    for bad in ["", "30", "m", "0m", "5x", "1.5h"] {
+        assert!(parse_cli_duration(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn readonly_writes_the_file_and_status_reads_it() {
+    #[cfg(target_os = "linux")]
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("needs root");
+        return;
+    }
+    let dir = TempDir::new();
+    let path = dir.0.join(READ_ONLY_FILE_NAME).to_string_lossy().into_owned();
+    let now = 1_800_000_000;
+    let readonly = |words: &[&str], daemon: Option<&dyn ApiTransport>| -> Result<String> {
+        let mut out = Vec::new();
+        run_readonly(&CliArgs::parse(&strings(words))?, &path, now, daemon, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+    assert_eq!(readonly(&[], None).unwrap(), "read-only mode: off\n");
+    assert!(readonly(&["on"], None).unwrap().starts_with("read-only mode on"));
+    let record = read_read_only_file(&path).unwrap().unwrap();
+    assert!(record.enabled && record.paused_until == 0 && record.changed_at == now && !record.changed_by.is_empty(), "{record:?}");
+    let status = readonly(&["status"], None).unwrap();
+    assert!(status.starts_with("read-only mode: on\nchanged "), "{status}");
+    // The daemon has not reread the file yet.
+    let daemon = Scripted { answers: Mutex::new(vec![(200, "{}")]), ..Default::default() };
+    struct Flag(Scripted);
+    impl ApiTransport for Flag {
+        fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<ApiResponse> {
+            let mut response = self.0.call(method, path, body)?;
+            response.headers.push((READ_ONLY_HEADER.to_string(), "0".to_string()));
+            Ok(response)
+        }
+    }
+    let status = readonly(&[], Some(&Flag(daemon))).unwrap();
+    assert!(status.ends_with("the daemon still has it off; it rereads the file within a second\n"), "{status}");
+    let old_daemon = scripted(&[(200, "{}")]);
+    assert!(readonly(&[], Some(&old_daemon)).unwrap().ends_with("the running daemon does not know read-only mode (an older version)\n"));
+
+    assert!(readonly(&["off", "--for", "30m"], None).unwrap().starts_with("read-only mode paused: changes are allowed until "));
+    let record = read_read_only_file(&path).unwrap().unwrap();
+    assert!(record.enabled && record.paused_until == now + 1800, "{record:?}");
+    assert!(readonly(&[], None).unwrap().starts_with("read-only mode: paused until "));
+    assert_eq!(format!("{:#}", readonly(&["off", "--for", "8d"], None).unwrap_err()), "--for is at most 7d");
+    assert_eq!(format!("{:#}", readonly(&["on", "--for", "1h"], None).unwrap_err()), "--for goes with veer readonly off");
+    assert!(readonly(&["off"], None).unwrap().starts_with("read-only mode off"));
+    assert!(!read_read_only_file(&path).unwrap().unwrap().enabled);
+    let json_status: Value = serde_json::from_str(&readonly(&["--json"], None).unwrap()).unwrap();
+    assert_eq!((json_status["active"].as_bool(), json_status["state"].as_str()), (Some(false), Some("off")));
+    assert_eq!(format!("{:#}", readonly(&["frob"], None).unwrap_err()), "unknown readonly command \"frob\" (status, on or off)");
+}
+
+/// The socket itself: mode 0600, a stale socket replaced, another file
+/// left alone, and a request served end to end.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_local_socket_serves_the_cli() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let f_dir = TempDir::new();
+    let path = local_api_socket_path(&f_dir.0.to_string_lossy());
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let _enter = runtime.enter();
+    std::fs::write(&path, b"not a socket").unwrap();
+    // The fixture keeps the database open.
+    let fx = fixture();
+    let handler = Arc::clone(&fx.transport.handler);
+    let refused = crate::api_local::start_local_api(&path, Arc::clone(&handler), crate::api_local::local_api_server_params());
+    assert_eq!(format!("{:#}", refused.err().unwrap()), format!("{path} exists and is not a socket"));
+    std::fs::remove_file(&path).unwrap();
+    let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(stale);
+    let server = crate::api_local::start_local_api(&path, handler, crate::api_local::local_api_server_params()).unwrap();
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let transport = UnixSocketTransport { path: path.clone() };
+    let response = transport.call("GET", "/api/rules", None).unwrap();
+    assert_eq!((response.status, String::from_utf8_lossy(&response.body).trim()), (200, "[]"));
+    assert_eq!(response.header(READ_ONLY_HEADER), Some("0"));
+    let added = run_on(&transport, &["rule", "add", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80"]).unwrap();
+    assert_eq!(added, "added rule 1\n");
+    runtime.block_on(server.shutdown(std::time::Duration::from_secs(5))).unwrap();
+    assert!(transport.call("GET", "/api/rules", None).is_err());
+}
+
+/// The daemon's API server: TCP gated by read-only mode, the socket not,
+/// and shutdown closing both.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
+    let dir = TempDir::new();
+    let base = dir.0.to_string_lossy().into_owned();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let _enter = runtime.enter();
+    let db = open_test_db();
+    // Port 0 means the default 8080: take a free one.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64;
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "e2e-token-0123456789abcdef".into(), ..Default::default() });
+    let server = crate::api::start_api_in(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), &base).unwrap();
+    assert!(server.serves_local());
+    let addr = server.local_addr();
+    let tcp = |method: &str, path: &str, body: &str| -> ApiResponse {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer e2e-token-0123456789abcdef\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        parse_http_response(&raw).unwrap()
+    };
+    let socket = UnixSocketTransport { path: local_api_socket_path(&base) };
+    let rule = r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#;
+    let response = tcp("GET", "/api/rules", "");
+    assert_eq!((response.status, response.header(READ_ONLY_HEADER)), (200, Some("0")));
+
+    write_read_only_file(&veer_gocompat::filepath::join(&[&base, READ_ONLY_FILE_NAME]), &ReadOnlyRecord { enabled: true, ..Default::default() }).unwrap();
+    // The daemon rereads the file within a second; reads tell when.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tcp("GET", "/api/rules", "").header(READ_ONLY_HEADER) != Some("1") {
+        assert!(std::time::Instant::now() < deadline, "the daemon never saw read-only mode");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let refused = tcp("POST", "/api/rules", rule);
+    assert_eq!(refused.status, 423, "{}", String::from_utf8_lossy(&refused.body));
+    assert_eq!(refused.header(READ_ONLY_HEADER), Some("1"));
+    assert_eq!(tcp("GET", "/api/rules", "").status, 200);
+    let added = run_on(&socket, &["rule", "add", "--data", rule]).unwrap();
+    assert_eq!(added, "added rule 1\n");
+    let mut out = Vec::new();
+    run_readonly(&CliArgs::parse(&[]).unwrap(), &veer_gocompat::filepath::join(&[&base, READ_ONLY_FILE_NAME]), veer_gocompat::time::GoTime::now().unix_sec(), Some(&socket), &mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap().lines().next(), Some("read-only mode: on"));
+
+    runtime.block_on(server.shutdown(std::time::Duration::from_secs(5))).unwrap();
+    assert!(std::net::TcpStream::connect(addr).is_err());
+    assert!(socket.call("GET", "/api/rules", None).is_err());
+}

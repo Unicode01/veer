@@ -975,6 +975,30 @@ test('sidebar tools preserve theme, language and logout behavior with keyboard a
   await expect(page.locator('#tokenModal')).toBeHidden();
 });
 
+test('read-only mode shows only a badge beside the theme and language tools', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  if (page.viewportSize().width < 860) await page.locator('#sidebarToggle').click();
+  const badge = page.locator('#readOnlyBadge');
+  await expect(badge).toBeHidden();
+  // An API response says read-only mode is on.
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '1' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveText(testInfo.project.name.startsWith('mobile') ? 'Read-only' : '只读');
+  const row = await page.locator('.sidebar-tools').boundingBox();
+  const box = await badge.boundingBox();
+  const locale = await page.locator('#localeToggle').boundingBox();
+  expect(box.x).toBeGreaterThan(locale.x + locale.width);
+  expect(box.x + box.width).toBeLessThanOrEqual(row.x + row.width + 1);
+  expect(Math.abs((box.y + box.height / 2) - (locale.y + locale.height / 2))).toBeLessThanOrEqual(2);
+  await expectReadableThemes(page, page.locator('.sidebar-settings'));
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  await page.locator('.sidebar-settings').screenshot({ path: testInfo.outputPath('sidebar-read-only.png') });
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect(badge).toBeHidden();
+});
+
 test('dashboard shell localizes cleanly and plugin details stay usable', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugins');

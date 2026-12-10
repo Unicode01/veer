@@ -17,8 +17,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// 19: native plugins only; the goja and module features are gone.
 /// 20: worker_methods. 21: dataplane policy (egress targets, flow
 /// eviction, accounting groups) and the WebUI navigate allowlist and
-/// dashboard widgets.
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 21;
+/// dashboard widgets. 22: read-only mode (`ctx.request` of actions, the
+/// action `read_only` field, `VeerPluginHost.readOnly` and
+/// `onReadOnlyChange`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 22;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -30,7 +32,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
         version: PLUGIN_SDK_CONTRACT_VERSION,
         web_ui: PluginSDKWebUIContract {
             version: 1,
-            host_methods: strings(&["notify", "notifyError", "headerActions", "navigate"]),
+            host_methods: strings(&["notify", "notifyError", "headerActions", "navigate", "onReadOnlyChange"]),
             max_header_actions: 2,
             max_primary_actions: 1,
             max_notification_chars: 2000,

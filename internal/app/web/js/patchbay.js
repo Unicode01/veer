@@ -274,8 +274,16 @@
     shell.localeButton.textContent = app.state.locale === 'en-US' ? '中文' : 'EN';
     shell.localeButton.title = app.state.locale === 'en-US' ? '切换为简体中文' : 'Switch to English';
     shell.localeButton.setAttribute('aria-label', shell.localeButton.title);
+    shell.readOnlyBadge.textContent = text('readonly.badge');
+    shell.readOnlyBadge.title = text('readonly.title');
+    renderReadOnly();
     if (app.el.refreshNowBtn) iconOnly(app.el.refreshNowBtn, ICON_REFRESH, text('common.refresh'));
   }
+
+  function renderReadOnly() {
+    if (shell.readOnlyBadge) shell.readOnlyBadge.hidden = app.state.readOnly !== true;
+  }
+  app.renderReadOnly = renderReadOnly;
 
   function buildSettings(actions) {
     actions.className = 'sidebar-settings';
@@ -325,7 +333,9 @@
     const logout = actions.querySelector('#logoutBtn');
     logout.className = 'sidebar-tool sidebar-logout';
     logout.addEventListener('click', () => closeThemeMenu(false));
-    const tools = node('div', { className: 'sidebar-tools', children: [shell.themeButton, shell.localeButton] });
+    // Read-only mode: a badge at the end of the row, nothing otherwise.
+    shell.readOnlyBadge = node('span', { className: 'badge badge-warning sidebar-readonly', attrs: { id: 'readOnlyBadge', hidden: '' } });
+    const tools = node('div', { className: 'sidebar-tools', children: [shell.themeButton, shell.localeButton, shell.readOnlyBadge] });
     const account = node('div', { className: 'sidebar-account', children: [actions.querySelector('#sessionIdentity'), logout] });
     actions.append(shell.themeMenu, tools, account);
     document.addEventListener('pointerdown', (event) => { if (!actions.contains(event.target)) closeThemeMenu(false); });

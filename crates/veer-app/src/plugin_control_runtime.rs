@@ -228,6 +228,44 @@ pub struct PluginControlEvent {
     pub bypass_upgrade_gate: bool,
     pub inherit_upgrade_gate: bool,
     pub resource_mutation_transaction: String,
+    /// Who asked for an action (not in Go): `ctx.request` of `onAction`.
+    pub request: Option<PluginCallRequest>,
+}
+
+/// Who asked for a plugin action (not in Go), passed to `onAction` as
+/// `ctx.request`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginCallRequest {
+    /// "api" (the panel or an API client over the network), "cli" (the
+    /// local API socket) or "internal" (the daemon or another plugin).
+    pub source: String,
+    /// Read-only mode applies to this call: the plugin must not change
+    /// anything.
+    pub read_only: bool,
+}
+
+thread_local! {
+    static PLUGIN_CALL_REQUEST: std::cell::RefCell<Option<PluginCallRequest>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `request` as the request of the plugin actions it starts
+/// on this thread (the API handlers call the runtime synchronously).
+pub fn with_plugin_call_request<R>(request: PluginCallRequest, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PluginCallRequest>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            PLUGIN_CALL_REQUEST.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+    let previous = PLUGIN_CALL_REQUEST.with(|cell| cell.borrow_mut().replace(request));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The request [`with_plugin_call_request`] set on this thread.
+pub fn current_plugin_call_request() -> Option<PluginCallRequest> {
+    PLUGIN_CALL_REQUEST.with(|cell| cell.borrow().clone())
 }
 
 impl PluginControlEvent {
@@ -902,7 +940,7 @@ impl PluginControlManager {
         pending::validate_plugin_action_request(action, &payload)?;
         self.run_plugin_control(
             &plugin,
-            PluginControlEvent { action: Some(action.clone()), payload, ..PluginControlEvent::kind("action") },
+            PluginControlEvent { action: Some(action.clone()), payload, request: current_plugin_call_request(), ..PluginControlEvent::kind("action") },
             false,
         )
     }
@@ -922,7 +960,7 @@ impl PluginControlManager {
         pending::validate_plugin_action_request(action, &payload)?;
         let result = self.run_plugin_control_result(
             &plugin,
-            PluginControlEvent { action: Some(action.clone()), payload, ..PluginControlEvent::kind("action") },
+            PluginControlEvent { action: Some(action.clone()), payload, request: current_plugin_call_request(), ..PluginControlEvent::kind("action") },
             false,
         )?;
         pending::validate_plugin_action_response(action, &result.value)?;
@@ -1601,6 +1639,9 @@ pub fn plugin_control_context_with(plugin: &LoadedPlugin, event: &PluginControlE
             ]),
         );
         ctx.insert("payload".into(), decode(&event.payload));
+        let request = event.request.clone().unwrap_or_default();
+        let source = if request.source.is_empty() { "internal" } else { request.source.as_str() };
+        ctx.insert("request".into(), object(vec![("source", s(source)), ("read_only", GoValue::Bool(request.read_only))]));
     }
     if let Some(timer) = &event.timer {
         ctx.insert(

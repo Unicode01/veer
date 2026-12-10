@@ -93,6 +93,8 @@
     const request = Object.assign({ credentials: 'same-origin' }, init || {});
     request.headers = app.authHeaders(request.method || 'GET', request.headers, options);
     const response = await fetch(path, request);
+    const readOnly = response && response.headers && typeof response.headers.get === 'function' ? response.headers.get('X-Veer-Read-Only') : null;
+    if (readOnly === '1' || readOnly === '0') app.setReadOnly(readOnly === '1');
     if (response.status === 401) {
       app.handleUnauthorized(response);
       throw new Error('unauthorized');
@@ -105,6 +107,17 @@
       }
     }
     return response;
+  };
+
+  // Read-only mode (veer readonly on): the session view and the API
+  // responses of a signed-in panel say whether it can change anything; the
+  // sidebar shows a badge and plugin pages get VeerPluginHost.readOnly.
+  app.setReadOnly = function setReadOnly(value) {
+    const next = value === true;
+    if ((app.state.readOnly === true) === next) return;
+    app.state.readOnly = next;
+    if (typeof app.renderReadOnly === 'function') app.renderReadOnly();
+    if (typeof app.syncPluginTheme === 'function') app.syncPluginTheme();
   };
 
   app.handleUnauthorized = function handleUnauthorized(response) {
@@ -128,6 +141,7 @@
     } else {
       app.state.session = null;
     }
+    app.setReadOnly(!!(view && view.authenticated && view.read_only));
     app.renderSessionIdentity();
     return app.state.session;
   }

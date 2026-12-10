@@ -333,6 +333,10 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 - 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露令牌。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
 - v0.4.2 及以前的版本不认识这两项，会因 `web_token` 为空拒绝启动。降级前先把 `web_token_sha256`、`plugin_admin_token_sha256` 改回 `web_token`、`plugin_admin_token`，填入令牌本身。
 
+**只读模式：** `veer readonly on` 让面板和经网络的 API 只能读、不能改（写操作返回 `423`，面板左下角显示“只读”），需要修改时 `veer readonly off`，或 `veer readonly off --for 30m` 临时放开、到时自动恢复。主机上的 `veer` 命令不受影响。详见 [API.md](API.md#只读模式)。
+
+**本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.md#本机-api-socket-与命令行)。
+
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.md#日志)。
 
 ## Dataplane

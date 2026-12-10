@@ -266,6 +266,21 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 - `runtime_apply`：触发资源级运行时应用，进入插件的 `onResourceApply` handler 或宿主 runtime update。
 - 动作可使用 `runtime_query`：执行 `onAction` handler 并把 JSON 返回值放进 HTTP 响应的 `result`，不写 action runtime status、不触发 core 重分发，适合流量、链路和设备状态快照。返回值最大 64 KiB。
 
+#### 只读模式
+
+宿主开启[只读模式](API.md#只读模式)（`veer readonly on`）后，面板和经网络的 API 不能修改宿主的任何东西；插件自己的数据和行为由插件决定，宿主只传状态：
+
+- `onAction` 的 `ctx.request` 是 `{"source": "api" | "cli" | "internal", "read_only": bool}`：`api` 来自面板或 API 客户端，`cli` 来自主机上的 `veer` 命令，`internal` 来自 daemon 或其他插件。`read_only` 为 `true` 时插件不应做任何修改。Rust SDK 用 `msg.request_source()`、`msg.request_read_only()` 读取。
+- 只读时宿主照常执行 `runtime_query` 动作（带 `read_only: true`）；`runtime_apply` 动作默认返回 `423`，不进入插件。动作声明 `"read_only": "plugin"` 后宿主照常转给插件，由插件判断，适合“改的是外部系统或只是触发一次探测”的动作。`read_only: "plugin"` 只能用于 `runtime_apply`。
+- 插件资源的增删改（`/api/plugins/<id>/resources/...`）是宿主写操作，只读时返回 `423`。
+- 插件页面：`VeerPluginHost.readOnly` 为当前状态，`VeerPluginHost.onReadOnlyChange(cb)` 在切换时回调；只读时应禁用编辑控件。动作清单（`VeerPluginHost.actions`）带有每个动作的 `read_only`。
+
+```json
+"actions": [{"id": "probe", "runtime_update": "runtime_apply", "read_only": "plugin"}]
+```
+
+对应 feature 为 `control.read_only.v1`，SDK 契约版本 22。
+
 需要复用核心网络能力时，使用约定资源而不是直接修改 Veer 全局配置表：`forward_rule_plans` 编排端口转发，`egress_nat_plans` 编排 Egress NAT，`dhcpv4_plans` 在已有 LAN bridge 上启用 DHCPv4，`ipv6_assignment_plans` 编排 IPv6 路由、网关地址、RA 与 DHCPv6。这些记录只生成带稳定负数 ID 的 synthetic runtime，不复制到核心业务表；插件禁用或记录失活后会随下一次 runtime apply 撤销。
 
 `egress_nat_plans` 与手工出向 NAT、托管网络自动 NAT 统一按接口范围和协议编排：`parent_interface` 不带 `child_interface` 时提供默认出口；指定子接口的启用规则覆盖该子接口上相交的协议，其余子接口和协议继续使用默认出口。同一范围上的协议重叠仍视为冲突。覆盖规则暂时缺少接口或出口、或运行失败时，不会自动恢复父接口默认出口；只有禁用或删除覆盖规则才恢复继承。接口增删会重新计算实际子集，所有子接口及协议均已覆盖的默认规则显示为 `overridden`。
@@ -580,6 +595,8 @@ VeerPluginHost.onNavigate(function (params) { /* 被别的页面带参数打开 
 - 只有当前可见的插件页面可以发起跳转，每个 iframe 每秒最多一次；跳转不开放宿主 URL、DOM 或认证信息。
 
 对应 feature 为 `ui.navigate.v1`。
+
+只读模式下页面可读 `VeerPluginHost.readOnly`、用 `VeerPluginHost.onReadOnlyChange(function (readOnly) {})` 跟随切换，见上文“只读模式”。
 
 #### 首页总览小组件（`ui.dashboard_widgets`）
 

@@ -258,9 +258,13 @@ pub fn start_api_in(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMana
     });
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), panel_relay.clone(), WebAuthOptions { key: session_key, ..Default::default() }));
     log_web_auth_startup(&cfg, &auth);
-    let handler = build_api_handler_with_auth(Arc::clone(&cfg), db, pm, auth);
+    let read_only = crate::api_read_only::ReadOnlyMode::in_dir(base_dir);
+    // Logs the mode at startup when it is on.
+    let _ = read_only.status();
+    let handlers = build_api_handlers(Arc::clone(&cfg), db, pm, auth, Some(read_only));
     let listener = listen_tcp(&addr)?;
-    let server = serve_api_listener(listener, handler, panel.clone(), panel_relay, api_server_params())?;
+    let server = serve_api_listener(listener, handlers.tcp, panel.clone(), panel_relay, api_server_params())?;
+    let server = server.with_local(start_local_api_logged(base_dir, handlers.local));
     match &panel {
         Some(panel) => veer_gocompat::log::printf!(
             "web server listening on {addr} over HTTPS (certificate sha256 {}); plain HTTP only from this host",
@@ -269,6 +273,31 @@ pub fn start_api_in(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMana
         None => veer_gocompat::log::printf!("web server listening on {addr}"),
     }
     Ok(server)
+}
+
+/// Starts the local API socket in `base_dir`; a failure is logged and
+/// leaves the daemon without it (the panel and the API over TCP work).
+fn start_local_api_logged(base_dir: &str, handler: BoxHandler) -> Option<gohttp::server::Server> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = crate::api_local::local_api_socket_path(base_dir);
+        match crate::api_local::start_local_api(&path, handler, crate::api_local::local_api_server_params()) {
+            Ok(server) => {
+                let shown = veer_gocompat::filepath::abs(&path).unwrap_or_else(|_| path.clone());
+                veer_gocompat::log::printf!("local api listening on {shown}");
+                Some(server)
+            }
+            Err(err) => {
+                veer_gocompat::log::printf!("local api unavailable: {err:#}");
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (base_dir, handler);
+        None
+    }
 }
 
 /// Go `net.Listen("tcp", addr)`: SO_REUSEADDR (std sets it on Unix), IPv6
@@ -317,6 +346,35 @@ fn method_not_allowed(w: &mut ResponseWriter) {
 /// securityHeadersMiddleware -> webAuth.middleware ->
 /// pluginInstallationPolicyMiddleware -> ServeMux.
 pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>) -> BoxHandler {
+    build_api_handlers(cfg, db, pm, auth, None).tcp
+}
+
+/// The two ways into one route table (not in Go).
+pub struct ApiHandlers {
+    /// The panel and API over TCP: security headers -> web login ->
+    /// read-only mode (with `read_only`) -> plugin installation policy ->
+    /// routes.
+    pub tcp: BoxHandler,
+    /// The local socket (crate::api_local): its peer is root on this host,
+    /// signed in as such, never read-only, and not bound by the remote
+    /// plugin installation policy.
+    pub local: BoxHandler,
+}
+
+/// The route table and its two chains.
+pub fn build_api_handlers(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>, read_only: Option<Arc<crate::api_read_only::ReadOnlyMode>>) -> ApiHandlers {
+    let mux = build_api_mux(Arc::clone(&cfg), db, pm, &auth);
+    let routes: BoxHandler = Arc::new(mux);
+    let policy = plugin_installation_policy_middleware(&cfg, Arc::clone(&routes));
+    let gated = match &read_only {
+        Some(mode) => crate::api_read_only::read_only_gate_middleware(Arc::clone(mode), policy),
+        None => policy,
+    };
+    ApiHandlers { tcp: security_headers_middleware(auth.middleware(gated)), local: crate::api_local::local_api_middleware(read_only, routes) }
+}
+
+/// The routes of [`build_api_handlers`].
+pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: &Arc<WebAuth>) -> ServeMux {
     use managed_networks as mn;
     use plugin_packages as pkg;
     use plugin_repositories as repo;
@@ -609,8 +667,7 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
         }
         dataplane::handle_dataplane_flows_evict(w, r, d.pm.as_ref())
     });
-    let mux: BoxHandler = Arc::new(mux);
-    security_headers_middleware(auth.middleware(plugin_installation_policy_middleware(&cfg, mux)))
+    mux
 }
 
 /// The `/readyz` body (Go's map: keys sorted).
@@ -781,8 +838,12 @@ pub fn plugin_admin_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandle
     )
 }
 
-/// Go `requirePluginAdminRequest`.
+/// Go `requirePluginAdminRequest`. A request on the local API socket is
+/// root on this host and passes without a plugin administrator token.
 pub fn require_plugin_admin_request(w: &mut ResponseWriter, r: &Request, cfg: Option<&Config>) -> bool {
+    if crate::api_local::local_api_request(r).is_some() {
+        return true;
+    }
     if !cfg.map(|c| c.plugin_admin_api_enabled()).unwrap_or(false) {
         write_json(w, 403, &string_map(&[("error", "plugin administration API is disabled; configure plugin_admin_token")]));
         return false;
@@ -794,8 +855,12 @@ pub fn require_plugin_admin_request(w: &mut ResponseWriter, r: &Request, cfg: Op
     true
 }
 
-/// Go `authorizedPluginAdminRequest`.
+/// Go `authorizedPluginAdminRequest`; also a request on the local API
+/// socket.
 pub fn authorized_plugin_admin_request(cfg: Option<&Config>, r: Option<&Request>) -> bool {
+    if r.is_some_and(|r| crate::api_local::local_api_request(r).is_some()) {
+        return true;
+    }
     let (Some(cfg), Some(r)) = (cfg, r) else { return false };
     let provided = go_trim_space(r.header.get(PLUGIN_ADMIN_TOKEN_HEADER));
     management_token_matches(cfg.plugin_admin_token_digest().as_ref(), provided)

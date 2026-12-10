@@ -264,6 +264,11 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
+    let (handled, result) = crate::api_cli::run_api_cli(rest, &mut stdout, &mut stderr);
+    if handled {
+        exit_on_veer_cli_error(&rest[0], result);
+        return;
+    }
     let clis: [(&str, Cli); 5] = [
         ("plugin", crate::plugin_package_cli::run_plugin_package_cli),
         ("kfuncs", crate::kernel_module_cli::run_kernel_helper_cli),

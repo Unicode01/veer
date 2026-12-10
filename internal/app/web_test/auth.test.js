@@ -225,6 +225,34 @@ test('writes carry the CSRF token and background polls do not keep the session a
   assert.equal(h.app.authHeaders('GET', {}, { background: true })['X-Veer-Background'], '1');
 });
 
+test('read-only mode follows the session view and the API response header', async () => {
+  let readOnly = '0';
+  const h = createHarness({
+    respond(request) {
+      if (request.url === '/api/auth/session') return jsonResponse(200, Object.assign(signedIn('root@system', 'system'), { read_only: true }));
+      return jsonResponse(200, [], { 'X-Veer-Read-Only': readOnly });
+    }
+  });
+  const rendered = [];
+  h.app.renderReadOnly = () => rendered.push(h.app.state.readOnly);
+  await h.app.restoreSession();
+  assert.equal(h.app.state.readOnly, true);
+  await h.app.authFetch('/api/rules', { method: 'GET' });
+  assert.equal(h.app.state.readOnly, false);
+  readOnly = '1';
+  await h.app.authFetch('/api/rules', { method: 'GET' });
+  await h.app.authFetch('/api/rules', { method: 'GET' });
+  assert.equal(h.app.state.readOnly, true);
+  // Rendered once per change, not per response.
+  assert.deepEqual(rendered, [true, false, true]);
+});
+
+test('a signed-out session view never shows read-only mode', async () => {
+  const h = createHarness({ respond: () => jsonResponse(200, sessionView({ read_only: true })) });
+  await h.app.restoreSession();
+  assert.notEqual(h.app.state.readOnly, true);
+});
+
 test('an expired session returns to the sign-in form with the reason', async () => {
   let session = true;
   const h = createHarness({

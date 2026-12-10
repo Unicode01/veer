@@ -452,7 +452,7 @@
             "--architecture",
             "x86_64"
           ],
-          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
+          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
         },
         {
           "args": [
@@ -466,7 +466,7 @@
             "--format",
             "text"
           ],
-          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/arm64\nRuntime surface: not evaluated (run plugin test)\nControl API ABI: 1\nContract SHA-256: 935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\n"
+          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/arm64\nRuntime surface: not evaluated (run plugin test)\nControl API ABI: 1\nContract SHA-256: ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\n"
         },
         {
           "args": [
@@ -478,7 +478,7 @@
             "--architecture",
             "amd64"
           ],
-          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
+          "output": "{\n  \"plugin_id\": \"cli_lint\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"preview\",\n  \"control\": false,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
         },
         {
           "args": [
@@ -492,7 +492,7 @@
             "--format",
             "TEXT"
           ],
-          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: 935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\n"
+          "output": "Plugin: cli_lint 1.0.0 (ui, preview)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\n"
         },
         {
           "args": [
@@ -558,7 +558,7 @@
           "args": [
             "contract"
           ],
-          "output": "sha256:57dc30c7bfd71ac9b33e3af69e30ff998d506d0f1c4bcb3211544e46fd24f9f1"
+          "output": "sha256:9ca964ddb5d494e1757c72127a01c1f2f6ccd9d0b1dcdddd235e77778dd31e38"
         },
         {
           "args": [
@@ -566,7 +566,7 @@
             "--output",
             "$ROOT/api-contract.json"
           ],
-          "output": "{\n  \"status\": \"written\",\n  \"version\": 21,\n  \"control_api_abi\": 1,\n  \"sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+          "output": "{\n  \"status\": \"written\",\n  \"version\": 22,\n  \"control_api_abi\": 1,\n  \"sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
         },
         {
           "args": [
@@ -574,7 +574,7 @@
             "--check",
             "$ROOT/api-contract.json"
           ],
-          "output": "{\n  \"status\": \"compatible\",\n  \"version\": 21,\n  \"control_api_abi\": 1,\n  \"sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+          "output": "{\n  \"status\": \"compatible\",\n  \"version\": 22,\n  \"control_api_abi\": 1,\n  \"sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
         },
         {
           "args": [
@@ -592,7 +592,7 @@
             "$ROOT/api-contract.json",
             "--force"
           ],
-          "output": "{\n  \"status\": \"written\",\n  \"version\": 21,\n  \"control_api_abi\": 1,\n  \"sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
+          "output": "{\n  \"status\": \"written\",\n  \"version\": 22,\n  \"control_api_abi\": 1,\n  \"sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"control_methods\": 179,\n  \"path\": \"$ROOT/api-contract.json\"\n}\n"
         },
         {
           "args": [
@@ -742,7 +742,7 @@
             "--architecture",
             "amd64"
           ],
-          "output": "{\n  \"plugin_id\": \"sample_pipeline\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"pipeline\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
+          "output": "{\n  \"plugin_id\": \"sample_pipeline\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"pipeline\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    }\n  ]\n}\n"
         },
         {
           "args": [
@@ -756,7 +756,7 @@
             "--format",
             "text"
           ],
-          "output": "Plugin: sample_control 0.1.0 (control, lab)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: 935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\n"
+          "output": "Plugin: sample_control 0.1.0 (control, lab)\nPASS   manifest\nPASS   compatibility - linux/amd64\nPASS   abi\nPASS   registration\nPASS   registration_determinism - 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\nPASS   package_round_trip\nSurface: 0 object(s), 0 hook(s), 0 resource(s), 0 action(s)\nControl API ABI: 1\nContract SHA-256: ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\n"
         },
         {
           "args": [
@@ -768,7 +768,7 @@
             "--architecture",
             "amd64"
           ],
-          "output": "{\n  \"plugin_id\": \"sample_ui\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"935d9b168f95882617dbe5df2011c9640038e1e697269e8e216e6350ea1d97ee\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
+          "output": "{\n  \"plugin_id\": \"sample_ui\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"ui\",\n  \"stability\": \"lab\",\n  \"control\": true,\n  \"compatible\": true,\n  \"registration_tested\": true,\n  \"registration_digest\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\",\n  \"registration_deterministic\": true,\n  \"package_round_trip\": true,\n  \"control_api_abi\": 1,\n  \"contract_sha256\": \"ba05ded1f472006401c7cf7c2424750f003f23497b4c795a3bfe4ef1cedd0e3f\",\n  \"checks\": [\n    {\n      \"id\": \"manifest\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"compatibility\",\n      \"status\": \"passed\",\n      \"detail\": \"linux/amd64\"\n    },\n    {\n      \"id\": \"abi\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration\",\n      \"status\": \"passed\"\n    },\n    {\n      \"id\": \"registration_determinism\",\n      \"status\": \"passed\",\n      \"detail\": \"81596199dc9fb8d88aa1cf05843110fa478c8575bef3114d76595d22fd1e0946\"\n    },\n    {\n      \"id\": \"package_round_trip\",\n      \"status\": \"passed\"\n    }\n  ]\n}\n"
         }
       ],
       "files": {

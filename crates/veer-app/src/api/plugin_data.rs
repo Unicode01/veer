@@ -711,6 +711,17 @@ fn handle_plugin_action_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Confi
         return crate::gohttp::error(w, "method not allowed", 405);
     }
     let Some((plugin, action)) = plugin_action_for_request(w, cfg, db, pm, &parts[0], &parts[2]) else { return };
+    // Read-only mode: a runtime query runs; an action the plugin decides
+    // itself runs with the flag; anything else is refused before it is
+    // recorded.
+    let read_only = crate::api_read_only::api_request_read_only(r);
+    if read_only && action.runtime_update != "runtime_query" && action.read_only != crate::plugin_manifest::PLUGIN_ACTION_READ_ONLY_PLUGIN {
+        return crate::api_read_only::write_read_only_refusal(w);
+    }
+    let call = crate::plugin_control_runtime::PluginCallRequest {
+        source: crate::api_read_only::api_call_source(r).map(|source| source.source.clone()).unwrap_or_else(|| "api".to_string()),
+        read_only,
+    };
     let mut req = PluginActionRequest::default();
     if decode_json_request_body(w, r, &mut req, API_JSON_BODY_MAX_BYTES).is_err() {
         return write_invalid_request_body(w);
@@ -727,7 +738,7 @@ fn handle_plugin_action_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Confi
         ..Default::default()
     };
     if action.runtime_update == "runtime_query" {
-        return match query_plugin_action_runtime(pm, &plugin, &action, &payload) {
+        return match crate::plugin_control_runtime::with_plugin_call_request(call, || query_plugin_action_runtime(pm, &plugin, &action, &payload)) {
             Ok(result) => write_json(w, 200, &PluginActionResponse { result, ..response("completed") }),
             Err(err) => {
                 let message = format!("{err:#}");
@@ -750,7 +761,7 @@ fn handle_plugin_action_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Confi
     ) {
         return write_internal_error(w, &err);
     }
-    if let Err(err) = apply_plugin_action_runtime_update(db, pm, &plugin, &action, &payload) {
+    if let Err(err) = crate::plugin_control_runtime::with_plugin_call_request(call, || apply_plugin_action_runtime_update(db, pm, &plugin, &action, &payload)) {
         let _ = mark_plugin_runtime_error(db, plugin.id(), "action", &action.id, &err);
         let status = match runtime_status(db, plugin.id(), "action", &action.id) {
             Ok(status) => status,

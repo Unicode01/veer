@@ -146,6 +146,15 @@ declare global {
     onNavigate(callback: (params: Record<string, string>) => void): () => void;
     /** The params of the navigation that opened or last reached this page. */
     readonly navigation: { readonly params: Readonly<Record<string, string>> };
+    /**
+     * Read-only mode (contract 22): the panel cannot change anything, so
+     * writes through `data`, `plugins.resources` and actions answer 423
+     * unless the action is a runtime query or declares `read_only: "plugin"`.
+     * Disable editing controls while it is true.
+     */
+    readonly readOnly: boolean;
+    /** Called when read-only mode turns on or off. */
+    onReadOnlyChange(callback: (readOnly: boolean) => void): () => void;
     data: {
       list<T = unknown>(resource: string, options?: { limit?: number; offset?: number }): Promise<{ records: VeerPluginUIRecord<T>[]; runtime_status?: unknown }>;
       get<T = unknown>(resource: string, key: string): Promise<VeerPluginUIRecord<T>>;

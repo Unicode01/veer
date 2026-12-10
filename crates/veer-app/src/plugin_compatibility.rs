@@ -55,6 +55,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process_events.v1",
     "control.process_binaries.v1",
     "control.raw_l2",
+    "control.read_only.v1",
     "control.resource_schema.v1",
     "control.resource_limits.v1",
     "control.resource_transactions.v1",

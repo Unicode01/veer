@@ -1770,6 +1770,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       pluginName: plugin && plugin.name || '',
       navigation: { params: takePendingPluginNavigationParams(plugin && plugin.id) },
       locale: app.state.locale || 'zh-CN',
+      readOnly: !!app.state.readOnly,
       theme: pluginHostTheme(),
       rpcLimits: {
         max_inflight: pluginUIRPCMaxInflight,
@@ -1803,7 +1804,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           request_schema_digest: action && action.request_schema_digest || '',
           response_schema_version: action && action.response_schema_version || 1,
           response_schema: action && action.response_schema || null,
-          response_schema_digest: action && action.response_schema_digest || ''
+          response_schema_digest: action && action.response_schema_digest || '',
+          read_only: action && action.read_only || ''
         };
       }) : [],
       classes: {
@@ -1840,6 +1842,20 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   var localeListeners = [];
   var navigationParams = host.navigation && host.navigation.params && typeof host.navigation.params === 'object' ? host.navigation.params : {};
   var navigationListeners = [];
+  var currentReadOnly = host.readOnly === true;
+  var readOnlyListeners = [];
+  function updateReadOnly(value) {
+    var next = value === true;
+    if (next === currentReadOnly) return;
+    currentReadOnly = next;
+    readOnlyListeners.slice().forEach(function (listener) {
+      try {
+        listener(currentReadOnly);
+      } catch (e) {
+        console.error('plugin read-only listener failed:', e);
+      }
+    });
+  }
   function copyNavigationParams() {
     var out = {};
     Object.keys(navigationParams).forEach(function (key) { out[key] = String(navigationParams[key]); });
@@ -2031,6 +2047,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (data && data.type === 'veer-plugin-locale' && data.pluginId === host.pluginId) {
       updateLocale(data.locale);
       applyHostTheme(data.theme);
+      if (typeof data.readOnly === 'boolean') updateReadOnly(data.readOnly);
       if (headerButtons.length) syncHeaderActions();
       return;
     }
@@ -2551,6 +2568,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }).then(function (confirmed) { return confirmed === true; });
   };
   host.requestResize = scheduleHeight;
+  delete host.readOnly;
+  Object.defineProperty(host, 'readOnly', {
+    enumerable: true,
+    get: function () { return currentReadOnly; }
+  });
+  host.onReadOnlyChange = function (callback) {
+    if (typeof callback !== 'function') return function () {};
+    readOnlyListeners.push(callback);
+    return function unsubscribe() {
+      readOnlyListeners = readOnlyListeners.filter(function (item) { return item !== callback; });
+    };
+  };
   delete host.navigation;
   Object.defineProperty(host, 'navigation', {
     enumerable: true,
@@ -2744,6 +2773,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         type: 'veer-plugin-locale',
         pluginId,
         locale: currentPluginLocale(),
+        readOnly: !!(app.state && app.state.readOnly),
         theme: pluginHostTheme()
       }, '*');
     } catch (e) {

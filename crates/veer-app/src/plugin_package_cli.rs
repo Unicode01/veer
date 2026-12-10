@@ -71,6 +71,7 @@ pub fn run_plugin_package_cli(args: &[String], stdout: &mut dyn Write, stderr: &
         "verify" => run_plugin_package_verify_cli(rest, stdout, stderr),
         "repository" => crate::plugin_repository_cli::run_plugin_repository_cli(rest, stdout, stderr),
         "preflight" => crate::plugin_preflight::run_plugin_preflight_cli(rest, stdout, stderr),
+        sub if crate::api_cli::PLUGIN_API_COMMANDS.contains(&sub) => crate::api_cli::run_plugin_api_cli(sub, rest, stdout),
         "help" | "-h" | "--help" => {
             write_plugin_package_cli_usage(stdout);
             Ok(())
@@ -83,10 +84,9 @@ pub fn run_plugin_package_cli(args: &[String], stdout: &mut dyn Write, stderr: &
     (true, result)
 }
 
-/// Go `writePluginPackageCLIUsage`.
-pub fn write_plugin_package_cli_usage(w: &mut dyn Write) {
-    let _ = w.write_all(
-        concat!(
+/// Go `writePluginPackageCLIUsage`'s text; [`write_plugin_package_cli_usage`]
+/// adds the commands that go through the daemon.
+pub const PLUGIN_PACKAGE_CLI_USAGE: &str = concat!(
             "Veer plugin tools:\n",
             "  veer plugin init --id ID [--name NAME] [--kind control|pipeline|ui] [--directory DIR]\n",
             "  veer plugin lint --source DIR [--format json|text]\n",
@@ -106,9 +106,20 @@ pub fn write_plugin_package_cli_usage(w: &mut dyn Write) {
             "directory has no forward.db they use the Veer install beside this binary and its plugins_dir.\n",
             "preflight tells, before an upgrade, which installed plugins this binary cannot run\n",
             "(old JavaScript plugins, no library for this host, no plugin worker); it changes nothing.\n",
-        )
-        .as_bytes(),
-    );
+);
+
+/// The `veer plugin` usage: Go's text, then the commands that go through the
+/// daemon.
+pub fn plugin_cli_usage() -> String {
+    format!(
+        "{PLUGIN_PACKAGE_CLI_USAGE}\nWith the daemon running (as root on the host, through its local API socket;\n--install-dir DIR, --socket PATH and --json apply to all of them):\n{}",
+        crate::api_cli::PLUGIN_API_USAGE
+    )
+}
+
+/// Go `writePluginPackageCLIUsage`, with the daemon commands.
+pub fn write_plugin_package_cli_usage(w: &mut dyn Write) {
+    let _ = w.write_all(plugin_cli_usage().as_bytes());
 }
 
 /// Go `runPluginPackagePackCLI`.

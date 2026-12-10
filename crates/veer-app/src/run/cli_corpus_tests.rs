@@ -153,6 +153,9 @@ Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
 fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
     for text in [&mut want.stdout, &mut want.stderr] {
         *text = text.replace(GO_VEER_USAGE, crate::cli_main::VEER_USAGE);
+        // `veer plugin`'s usage now also lists the commands that go through
+        // the daemon.
+        *text = text.replace(crate::plugin_package_cli::PLUGIN_PACKAGE_CLI_USAGE, &crate::plugin_package_cli::plugin_cli_usage());
     }
     if case["go_panics"].as_bool() == Some(true) {
         // A Go bug fixed on purpose: `veer tls fingerprint -h` and `tls

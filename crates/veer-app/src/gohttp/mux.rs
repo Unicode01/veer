@@ -82,6 +82,20 @@ impl ServeMux {
         self.routes.push(Route { segments, subtree, handler });
     }
 
+    /// The registered patterns, in registration order (not in Go).
+    pub fn patterns(&self) -> Vec<String> {
+        self.routes
+            .iter()
+            .map(|r| {
+                let mut pattern = format!("/{}", r.segments.join("/"));
+                if r.subtree && !r.segments.is_empty() {
+                    pattern.push('/');
+                }
+                pattern
+            })
+            .collect()
+    }
+
     /// Go `mux.HandleFunc`.
     pub fn handle_func<F>(&mut self, pattern: &str, f: F)
     where

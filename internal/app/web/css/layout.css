@@ -665,6 +665,7 @@ strong, b { font-weight: 600; }
 .sidebar-tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 4px 8px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 400; cursor: pointer; }
 .sidebar-tool:hover, .sidebar-tool[aria-expanded='true'] { background: var(--surface-2); color: var(--ink); }
 .locale-tool { font-family: var(--font-mono); }
+.sidebar-readonly { margin-left: auto; min-height: 22px; padding: 0 8px; font-size: var(--fs-xs); cursor: default; }
 /* Who is signed in: the counterpart of the host card at the top. */
 .sidebar-account { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 6px 8px 8px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); }
 .session-identity { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; }

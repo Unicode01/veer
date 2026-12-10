@@ -2024,6 +2024,28 @@ test('plugin pages receive navigation params through onNavigate and VeerPluginHo
   assert.equal(seen.length, 1);
 });
 
+test('plugin pages see read-only mode through VeerPluginHost.readOnly and onReadOnlyChange', async () => {
+  const app = createHarness();
+  app.state.readOnly = true;
+  app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('steer');
+  const host = attachPluginHostChildFrame(app);
+  assert.equal(host.readOnly, true);
+  const seen = [];
+  const unsubscribe = host.onReadOnlyChange((value) => seen.push(value));
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'other', locale: 'zh-CN', readOnly: false });
+  assert.equal(host.readOnly, true);
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: false });
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: false });
+  assert.equal(host.readOnly, false);
+  assert.deepEqual(seen, [false]);
+  unsubscribe();
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: true });
+  assert.equal(host.readOnly, true);
+  assert.deepEqual(seen, [false]);
+});
+
 test('overview widgets show active plugin summaries as text and refresh on their own schedule', async () => {
   const app = createHarness();
   const container = makeNode('div');

@@ -870,6 +870,10 @@ pub fn normalize_plugin_resource_methods_explicit(values: &[String], label: &str
     Ok(GoSlice::from_vec(out))
 }
 
+/// An action's `read_only`: the plugin runs it in read-only mode with the
+/// flag set (not in Go).
+pub const PLUGIN_ACTION_READ_ONLY_PLUGIN: &str = "plugin";
+
 /// Go `normalizePluginAction`.
 pub fn normalize_plugin_action(action: &mut PluginAction) -> Result<()> {
     action.id = trim_lower(&action.id);
@@ -883,6 +887,13 @@ pub fn normalize_plugin_action(action: &mut PluginAction) -> Result<()> {
     }
     if !valid_plugin_action_runtime_update(&action.runtime_update) {
         return Err(anyhow!("runtime_update must be one of none, plugin_reconcile, runtime_apply, runtime_query"));
+    }
+    action.read_only = trim_lower(&action.read_only);
+    match action.read_only.as_str() {
+        "" => {}
+        PLUGIN_ACTION_READ_ONLY_PLUGIN if action.runtime_update == "runtime_apply" => {}
+        PLUGIN_ACTION_READ_ONLY_PLUGIN => return Err(anyhow!("read_only \"plugin\" requires runtime_update runtime_apply (a runtime query always runs)")),
+        _ => return Err(anyhow!("read_only must be empty or \"plugin\"")),
     }
     if action.max_payload_bytes <= 0 {
         action.max_payload_bytes = PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES;
