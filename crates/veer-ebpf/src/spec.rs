@@ -681,7 +681,7 @@ mod tests {
     fn tc_object_folds_and_switches_like_go() {
         let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
         let spec = CollectionSpec::from_bytes(&data).unwrap();
-        assert_eq!(counts(&spec), (34, 63));
+        assert_eq!(counts(&spec), (34, 64));
         let rodata = &spec.maps[".rodata"];
         assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
@@ -690,9 +690,12 @@ mod tests {
             // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
             // 212 switched clock calls over the TC object; the shared NAT
             // reservations' retry memory (forward_common.h) added 8 calls.
+            // Since the NAT keys moved to scratch memory (scratch_keys),
+            // clang 14, 18 and 21 all merge two of the egress NAT program's
+            // inlined fragment records (remember_ipv4_fragment): 218.
             assert_eq!(spec.set_kernel_load_settings(stats).unwrap(), 356);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 220);
+            assert_eq!(spec.use_coarse_clock(), 218);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read is left.
             let variable = spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().clone();
             let map_ref = spec.map_placeholder(&variable.section_name).unwrap();
