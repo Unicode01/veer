@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "router_wizard",
   "name": "Router Wizard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "kind": "control",
   "stability": "lab",
   "description": "Single WAN/LAN router configuration page. It owns no dataplane program and only calls explicitly granted plugin resources/actions.",
@@ -13,6 +13,7 @@
       "control.durable_operations.v1",
       "control.native.v1",
       "control.plugin_interop",
+      "control.read_only.v1",
       "control.typed_services.v1",
       "ui.bridge.v1",
       "ui.capabilities.v1"
@@ -208,6 +209,7 @@
           "id": "refresh_status",
           "description": "Refresh the wizard status snapshot without applying network changes.",
           "runtime_update": "runtime_apply",
+          "read_only": "plugin",
           "max_payload_bytes": 8192
         }
       ],

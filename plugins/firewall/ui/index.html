@@ -80,6 +80,7 @@
   var messages = {
     'zh-CN': {
       title: '防火墙',
+      readOnly: '只读模式：需要修改时在主机上运行 veer readonly off',
       desc: '按端口、ICMP 类型或协议限制来源，可开连接跟踪做"默认拒绝入站"。规则在 XDP 中执行，排在 Veer 转发之前；保存的是草稿，点"应用"后生效。应用后页面会自动确认；如果新规则挡住了这个页面，截止时间一到就回滚到上一次确认的规则。',
       apply: '应用', confirm: '确认保留', rollback: '立即回滚', refresh: '刷新',
       pendingTitle: '已应用，等待确认', pendingBody: '剩余 {{seconds}} 秒；不确认会回滚到上一次确认的规则。',
@@ -135,6 +136,7 @@
     },
     'en-US': {
       title: 'Firewall',
+      readOnly: 'Read-only mode: run veer readonly off on the host to make changes',
       desc: 'Limits sources per port, ICMP type or protocol; with connection tracking it can deny inbound by default. Rules run in XDP ahead of Veer forwarding. Edits are drafts until you apply them. The page confirms an apply by itself; if the new rules cut this page off, the deadline restores the last confirmed rules.',
       apply: 'Apply', confirm: 'Keep', rollback: 'Roll back now', refresh: 'Refresh',
       pendingTitle: 'Applied, waiting for confirmation', pendingBody: '{{seconds}} s left; without confirmation the last confirmed rules come back.',
@@ -190,6 +192,20 @@
     }
   };
   function t(key, params) { return F.t(messages, key, params); }
+
+  // Read-only mode (VeerPluginHost.readOnly): the host refuses every change
+  // from the panel, so the buttons that make one (or only start one) are
+  // off; refreshing, viewing, editing a draft without saving and paging
+  // still work. The page is rendered again when the mode changes.
+  function readOnly() { return F.readOnly === true; }
+  function writeButton(label, handler, secondary) {
+    var button = F.button(label, handler, secondary);
+    if (readOnly()) {
+      button.disabled = true;
+      button.title = t('readOnly');
+    }
+    return button;
+  }
 
   var root = F.h('div', {className: C.page});
   document.body.appendChild(root);
@@ -317,7 +333,7 @@
     var children = [];
     var toolbar = F.h('div', {className: 'fw-row fw-actions'}, [
       F.button(t('refresh'), load, true),
-      F.button(t('apply'), apply, !!(state.status && state.status.pending))
+      writeButton(t('apply'), apply, !!(state.status && state.status.pending))
     ]);
     children.push(F.h('div', {className: C.toolbar}, [
       F.h('div', null, [
@@ -344,7 +360,7 @@
         children.push(F.h('div', {className: 'fw-banner'}, [
           F.h('strong', {text: t('pendingTitle')}),
           F.h('p', {text: t('pendingBody', {seconds: st.pending.remaining_seconds})}),
-          F.h('div', {className: 'fw-row'}, [F.button(t('confirm'), confirmNow), F.button(t('rollback'), rollbackNow, true)])
+          F.h('div', {className: 'fw-row'}, [writeButton(t('confirm'), confirmNow), writeButton(t('rollback'), rollbackNow, true)])
         ]));
       } else if (st.rolled_back_at && (!st.confirmed_at || st.rolled_back_at > st.confirmed_at)) {
         children.push(F.h('p', {className: C.muted, text: t('rolledBack', {time: new Date(st.rolled_back_at).toLocaleString(), reason: t('reason_' + (st.rollback_reason || 'manual'))})}));
@@ -418,7 +434,7 @@
     var urpf = select([['off', t('urpfOff')], ['loose', t('urpfLoose')], ['strict', t('urpfStrict')]], base.urpf || 'off');
     var badFlags = checkbox(base.invalid_tcp_flags === true);
     var dropFrags = checkbox(base.drop_fragments === true);
-    var save = F.button(t('saveSettings'), async function () {
+    var save = writeButton(t('saveSettings'), async function () {
       var data = {
         interfaces: Object.keys(chosen).filter(function (n) { return chosen[n]; }),
         trusted_sources: lines(trusted.value),
@@ -494,7 +510,7 @@
       F.h('span', {className: 'fw-state' + (record.enabled === false ? ' is-off' : ''), text: record.enabled === false ? t('off') : t('on')}),
       F.h('div', {className: 'fw-row fw-row-actions'}, [
         F.button(t('edit'), function () { state.editing = record; render(); }, true),
-        F.button(t('remove'), async function () {
+        writeButton(t('remove'), async function () {
           if (!(await F.confirm({title: t('remove'), message: t('deleteConfirm', {name: d.name || record.key}), danger: true}))) return;
           try { await F.data.delete('policies', record.key); await load(); } catch (e) { F.toastError(e); }
         }, true)
@@ -561,7 +577,7 @@
     }
     protocol.addEventListener('change', showFor);
     var error = F.h('p', {className: 'fw-error'});
-    var save = F.button(t('save'), async function () {
+    var save = writeButton(t('save'), async function () {
       var p = protocol.value;
       var tcp = p === 'tcp' || p === 'tcp+udp' || p === 'any';
       var data = {
@@ -652,7 +668,7 @@
     return F.card([
       F.h('div', {className: C.toolbar}, [
         F.h('h3', {className: C.title, text: t('policies')}),
-        F.button(t('newPolicy'), function () { state.editing = {key: '', data: {protocol: 'tcp', default_action: 'drop'}, enabled: true}; render(); }, true)
+        writeButton(t('newPolicy'), function () { state.editing = {key: '', data: {protocol: 'tcp', default_action: 'drop'}, enabled: true}; render(); }, true)
       ]),
       body
     ]);
@@ -692,7 +708,7 @@
         setUsers(record.key),
         F.h('div', {className: 'fw-row fw-row-actions'}, [
           F.button(t('edit'), function () { state.editingSet = record; if (setApplied(record.key)) loadRuntime(record.key); else render(); }, true),
-          F.button(t('remove'), async function () {
+          writeButton(t('remove'), async function () {
             if (!(await F.confirm({title: t('remove'), message: t('deleteSetConfirm', {name: record.key}), danger: true}))) return;
             try { await F.data.delete('sets', record.key); await load(); } catch (e) { F.toastError(e); }
           }, true)
@@ -705,7 +721,7 @@
     return F.card([
       F.h('div', {className: C.toolbar}, [
         F.h('h3', {className: C.title, text: t('sets')}),
-        F.button(t('newSet'), function () { state.editingSet = {key: '', data: {elements: []}, enabled: true}; render(); }, true)
+        writeButton(t('newSet'), function () { state.editingSet = {key: '', data: {elements: []}, enabled: true}; render(); }, true)
       ]),
       body
     ]);
@@ -718,7 +734,7 @@
     key.disabled = !!record.key;
     var elements = textarea((d.elements || []).join('\n'));
     var error = F.h('p', {className: 'fw-error'});
-    var save = F.button(t('save'), async function () {
+    var save = writeButton(t('save'), async function () {
       var data = {elements: lines(elements.value)};
       try {
         if (record.key) await F.data.update('sets', record.key, data, {enabled: true});
@@ -757,7 +773,7 @@
           F.h('span', {className: 'fw-mono', text: i.cidr}),
           t('kind_' + i.kind),
           i.remaining_seconds === null ? '—' : t('remaining', {seconds: i.remaining_seconds}),
-          F.button(t('setDel'), async function () {
+          writeButton(t('setDel'), async function () {
             try { await F.action('set_del', {set: name, elements: [i.cidr]}); } catch (e) { F.toastError(e); }
             await loadRuntime(name);
           }, true)
@@ -768,12 +784,12 @@
     var addTimeout = input(0, {type: 'number', min: 0, max: 2592000});
     parts.push(F.h('div', {className: 'fw-grid'}, [field(t('setAddElements'), addElements), field(t('setAddTimeout'), addTimeout)]));
     parts.push(F.h('div', {className: C.toolbar}, [
-      F.button(t('setFlush'), async function () {
+      writeButton(t('setFlush'), async function () {
         if (!(await F.confirm({title: t('setFlush'), message: t('setFlushConfirm', {name: name}), danger: true}))) return;
         try { await F.action('set_flush', {set: name}); } catch (e) { F.toastError(e); }
         await loadRuntime(name);
       }, true),
-      F.button(t('setAdd'), async function () {
+      writeButton(t('setAdd'), async function () {
         try {
           await F.action('set_add', {set: name, elements: list(addElements.value), timeout_seconds: Math.floor(Number(addTimeout.value) || 0)});
         } catch (e) { F.toastError(e); }
@@ -801,14 +817,14 @@
     var bans = state.bans;
     var items = bans && bans.items ? bans.items : [];
     var head = F.h('div', {className: C.toolbar}, [F.h('h3', {className: C.title, text: t('bans')})]);
-    if (items.length) head.appendChild(F.button(t('unbanAll'), function () { unban({all: true}, t('unbanAllConfirm')); }, true));
+    if (items.length) head.appendChild(writeButton(t('unbanAll'), function () { unban({all: true}, t('unbanAllConfirm')); }, true));
     var body = items.length
       ? nodeTable([t('colSource'), t('colPolicy'), t('colRemaining'), ''], items.map(function (b) {
         return [
           F.h('span', {className: 'fw-mono', text: b.source}),
           b.policy_name || b.policy || '—',
           b.remaining_seconds === null ? t('remainingUnknown') : t('remaining', {seconds: b.remaining_seconds}),
-          F.button(t('unban'), function () { unban({key: b.key}); }, true)
+          writeButton(t('unban'), function () { unban({key: b.key}); }, true)
         ];
       }), [null, null, null, 'actions'])
       : F.h('p', {className: C.muted + ' fw-empty', text: t('bansNone')});
@@ -861,6 +877,7 @@
   }
 
   F.onLocaleChange(render);
+  if (F.onReadOnlyChange) F.onReadOnlyChange(render);
   load().catch(function (e) { F.toastError(e); });
 })();
 </script>

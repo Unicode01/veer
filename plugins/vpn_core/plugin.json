@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -26,7 +26,8 @@
       "control.process_binaries.v1",
       "control.http_client.v1",
       "control.durable_operations.v1",
-      "control.workers"
+      "control.workers",
+      "control.read_only.v1"
     ],
     "tc_pipeline_abi": 2
   },
@@ -377,6 +378,7 @@
           "id": "health_check",
           "description": "Queue a bounded asynchronous request through the applied VPN WAN.",
           "runtime_update": "runtime_apply",
+          "read_only": "plugin",
           "max_payload_bytes": 2048
         },
         {

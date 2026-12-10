@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "pppoe_client",
   "name": "PPPoE Client",
-  "version": "1.11.2",
+  "version": "1.12.0",
   "kind": "pipeline",
   "stability": "stable",
   "description": "PPPoE WAN control and bidirectional TC pipeline integration.",
@@ -17,6 +17,7 @@
       "control.net_events.v1",
       "control.net_offloads.v1",
       "control.raw_l2",
+      "control.read_only.v1",
       "control.typed_services.v1",
       "dataplane.hook_bindings.v1",
       "dataplane.tc_pipeline.v2",
@@ -344,6 +345,7 @@
           "id": "debug_stats",
           "description": "Read PPPoE tunnel dataplane counters and build-mode diagnostics.",
           "runtime_update": "runtime_apply",
+          "read_only": "plugin",
           "max_payload_bytes": 1024
         },
         {

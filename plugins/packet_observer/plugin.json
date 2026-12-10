@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "packet_observer",
   "name": "Packet Observer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Example runtime plugin. Its manifest declares resources, actions, UI, eBPF objects and hooks; a small native control side records apply requests.",

@@ -161,6 +161,9 @@
 .patchbay .plugin-header-actions button { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 14px; border-radius: var(--r-md); font-size: var(--fs-md); font-weight: 500; }
 .patchbay .plugin-header-actions .mini-btn { border-color: var(--line-strong); background: var(--surface); color: var(--ink); }
 .patchbay .plugin-header-actions .mini-btn:hover { background: var(--surface-2); color: var(--ink); }
+/* Mirrored plugin buttons look disabled the way they do inside the page. */
+.patchbay .plugin-header-actions button:disabled { opacity: .52; cursor: not-allowed; }
+.patchbay .plugin-header-actions .mini-btn:disabled:hover { background: var(--surface); }
 .patchbay .plugin-header-meta { gap: 8px; color: var(--ink-2); }
 .patchbay .plugin-header-meta .badge { display: inline-flex; align-items: center; gap: 6px; min-height: 0; padding: 0; border: 0; background: transparent; font: 500 var(--fs-sm) var(--font-ui); }
 .patchbay .plugin-header-meta > span + span::before { content: '·'; margin-right: 8px; color: var(--ink-3); }

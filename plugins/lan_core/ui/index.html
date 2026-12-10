@@ -148,6 +148,7 @@
           'action.cancel': '取消',
           'action.refresh': '刷新状态',
           'hint.noRuntime': '当前 LAN 尚未应用，无需拆除。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除 LAN 网络',
           'confirm.teardownMessage': '将停止 LAN 地址服务、移除插件托管的端口和转发配置，是否继续？',
           'empty.status': '还没有已应用的 LAN 状态。',
@@ -284,6 +285,7 @@
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh Status',
           'hint.noRuntime': 'This LAN is not applied, so there is nothing to tear down.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown LAN network?',
           'confirm.teardownMessage': 'This stops LAN address services and removes plugin-managed ports and forwarding configuration.',
           'empty.status': 'No applied LAN status yet.',
@@ -458,6 +460,7 @@
         F.h('label', null, [protocolICMP, F.h('span', { text: 'ICMP' })])
       ]);
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
       function input(value, placeholder, type) {
         return F.h('input', {
@@ -543,29 +546,35 @@
         syncActionButtons();
       }
 
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so the buttons that make one are off.
+      function readOnly() { return F.readOnly === true; }
       function syncActionButtons() {
         if (!applyButton) return;
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
         const removable = !!lastStatusData && !['disabled', 'deleted'].includes(phase);
         [saveButton, loadButton, refreshButton].forEach(function (button) {
+          const writes = button === saveButton;
           F.setButtonState(button, {
             label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
             busy: button === pendingButton,
-            disabled: !!pendingButton && button !== pendingButton
+            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+            title: writes && readOnly() ? T('hint.readOnly') : ''
           });
         });
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
-          disabled: !!pendingButton && applyButton !== pendingButton
+          disabled: readOnly() || (!!pendingButton && applyButton !== pendingButton),
+          title: readOnly() ? T('hint.readOnly') : ''
         });
         F.setButtonState(teardownButton, {
           label: teardownButton === pendingButton ? pendingLabel : T('action.teardown'),
           busy: teardownButton === pendingButton,
-          disabled: !removable || (!!pendingButton && teardownButton !== pendingButton),
+          disabled: readOnly() || !removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
-          title: removable ? '' : T('hint.noRuntime')
+          title: readOnly() ? T('hint.readOnly') : (removable ? '' : T('hint.noRuntime'))
         });
       }
 

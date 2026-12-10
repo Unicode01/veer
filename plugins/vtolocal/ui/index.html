@@ -83,6 +83,7 @@
           'action.cancel': '取消',
           'action.refresh': '刷新',
           'hint.noRuntime': '当前本地接口尚未应用，无需拆除。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除本地边界',
           'confirm.teardownMessage': '将移除插件托管的本地接口、地址和路由，是否继续？',
           'toast.applied': '本地边界配置已保存并应用。',
@@ -151,6 +152,7 @@
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh',
           'hint.noRuntime': 'The local interface is not applied, so there is nothing to tear down.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown local boundary?',
           'confirm.teardownMessage': 'This removes the plugin-managed local interface, addresses, and routes.',
           'toast.applied': 'Local boundary saved and applied.',
@@ -237,6 +239,9 @@
         pendingLabel = busy && text ? text : '';
         syncActionButtons();
       }
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so the buttons that make one are off.
+      function readOnly() { return F.readOnly === true; }
       function syncActionButtons() {
         if (!applyButton) return;
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
@@ -245,14 +250,15 @@
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
-          disabled: !!pendingButton && applyButton !== pendingButton
+          disabled: readOnly() || (!!pendingButton && applyButton !== pendingButton),
+          title: readOnly() ? T('hint.readOnly') : ''
         });
         F.setButtonState(teardownButton, {
           label: teardownButton === pendingButton ? pendingLabel : T('action.teardown'),
           busy: teardownButton === pendingButton,
-          disabled: !removable || (!!pendingButton && teardownButton !== pendingButton),
+          disabled: readOnly() || !removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
-          title: removable ? '' : T('hint.noRuntime')
+          title: readOnly() ? T('hint.readOnly') : (removable ? '' : T('hint.noRuntime'))
         });
         [loadButton, refreshButton].forEach(function (button) {
           F.setButtonState(button, {
@@ -319,6 +325,7 @@
         F.requestResize();
       }
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
       function payload() {
         const routes = routeEditor.values();

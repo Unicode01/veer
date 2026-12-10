@@ -78,7 +78,8 @@
           'records.kv': 'key={{key}} value={{value}}',
           'toast.deleted': '记录已删除。',
           'toast.applied': 'Goja 控制动作已完成。',
-          'toast.created': '记录已写入宿主 SQLite。'
+          'toast.created': '记录已写入宿主 SQLite。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off'
         },
         'en-US': {
           'status.idle': 'Idle',
@@ -132,7 +133,8 @@
           'records.kv': 'key={{key}} value={{value}}',
           'toast.deleted': 'Record deleted.',
           'toast.applied': 'Goja control action completed.',
-          'toast.created': 'Record created in host-side SQLite storage.'
+          'toast.created': 'Record created in host-side SQLite storage.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes'
         }
       };
 
@@ -198,6 +200,7 @@
           item.node.setAttribute(item.attr, T(item.key, item.params));
         });
         status.textContent = T(statusKey);
+        syncWriteButtons();
         setListStatus(listStatusMode, listStatusCount);
         renderContract();
         renderRecords(recordsCache);
@@ -230,9 +233,27 @@
       }), 'placeholder', 'placeholder.value');
       F.onLocaleChange(refreshI18n);
 
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so the buttons that make one are off.
+      const writeButtons = new Set();
+      let rowWriteButtons = [];
+      function readOnly() { return F.readOnly === true; }
+      function writeButton(button) {
+        writeButtons.add(button);
+        setBusy(button, false);
+        return button;
+      }
+      function syncWriteButtons() {
+        writeButtons.forEach(function (button) {
+          if (button.dataset.state !== 'busy') setBusy(button, false);
+        });
+      }
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncWriteButtons);
+
       function setBusy(button, busy, text) {
         if (!button) return;
-        F.setButtonState(button, { busy: !!busy, label: text || button.textContent });
+        const locked = !busy && writeButtons.has(button) && readOnly();
+        F.setButtonState(button, { busy: !!busy, label: text || button.textContent, disabled: locked, title: locked ? T('hint.readOnly') : '' });
       }
 
       function i18nStat(labelKey, value, detailKey, valueIsKey) {
@@ -248,6 +269,8 @@
 
       function renderRecords(records) {
         recordsCache = Array.isArray(records) ? records : [];
+        rowWriteButtons.forEach(function (button) { writeButtons.delete(button); });
+        rowWriteButtons = [];
         recordsBody.replaceChildren();
         if (!recordsCache.length) {
           recordsBody.appendChild(F.h('p', {
@@ -259,7 +282,7 @@
         }
         recordsCache.forEach(function (record) {
           const data = record.data || {};
-          const removeButton = i18nButton('action.delete', async function () {
+          const removeButton = writeButton(i18nButton('action.delete', async function () {
             try {
               const confirmed = await F.confirm({
                 title: T('confirm.deleteTitle'),
@@ -283,7 +306,8 @@
             } finally {
               setBusy(removeButton, false, T('action.delete'));
             }
-          }, true);
+          }, true));
+          rowWriteButtons.push(removeButton);
           recordsBody.appendChild(F.card([
             F.h('div', { className: F.classes.toolbar }, [
               F.h('div', null, [
@@ -316,7 +340,7 @@
         }
       }
 
-      const applyButton = i18nButton('action.apply', async function () {
+      const applyButton = writeButton(i18nButton('action.apply', async function () {
         setBusy(applyButton, true, T('status.applying'));
         setStatus('status.applying');
         try {
@@ -330,8 +354,8 @@
           setBusy(applyButton, false, T('action.apply'));
           F.requestResize();
         }
-      }, false);
-      const createButton = i18nButton('action.create', async function () {
+      }, false));
+      const createButton = writeButton(i18nButton('action.create', async function () {
         setBusy(createButton, true, T('status.creating'));
         try {
           await F.data.create('bindings', {
@@ -347,7 +371,7 @@
         } finally {
           setBusy(createButton, false, T('action.create'));
         }
-      }, true);
+      }, true));
 
       const page = F.h('main', { className: F.classes.page }, [
         F.stack([

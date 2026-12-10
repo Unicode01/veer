@@ -127,6 +127,7 @@
           'busy.load': '加载中',
           'busy.refresh': '刷新中',
           'hint.connectedLock': '请先断开当前 PPPoE 会话，再修改配置或执行探测。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'hint.redialingLock': '自动重拨正在进行，当前操作暂不可用。',
           'hint.noSession': '当前没有可断开的 PPPoE 会话。',
           'hint.profileLoading': '正在加载当前会话对应的配置，请稍候。',
@@ -261,6 +262,7 @@
           'busy.load': 'Loading',
           'busy.refresh': 'Refreshing',
           'hint.connectedLock': 'Disconnect the active PPPoE session before changing the profile or running probes.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'hint.redialingLock': 'Automatic redial is in progress, so this action is temporarily unavailable.',
           'hint.noSession': 'There is no active PPPoE session to disconnect.',
           'hint.profileLoading': 'Loading the profile associated with the active session.',
@@ -422,6 +424,7 @@
       const wanCoreSync = checkbox(true);
       const wanCoreApply = checkbox(true);
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
       function input(value, placeholder, type) {
         return F.h('input', {
@@ -577,8 +580,14 @@
         updateMACFields();
       }
 
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so saving, probes, dialing and disconnecting
+      // are off; loading and refreshing still work.
+      function readOnly() { return F.readOnly === true; }
       function syncActionButtons() {
         if (!connectionButton) return;
+        const locked = readOnly();
+        const readOnlyHint = T('hint.readOnly');
         const data = lastStateRecord && lastStateRecord.data ? lastStateRecord.data : null;
         const active = hasActiveSession(data);
         const redialing = runtimeConnectionState === 'redialing';
@@ -591,8 +600,8 @@
         F.setButtonState(saveButton, {
           label: T(pendingAction === 'save' ? 'busy.save' : 'action.save'),
           busy: pendingAction === 'save',
-          disabled: active || redialing || (pending && pendingAction !== 'save'),
-          title: active || redialing ? lockHint : ''
+          disabled: locked || active || redialing || (pending && pendingAction !== 'save'),
+          title: locked ? readOnlyHint : (active || redialing ? lockHint : '')
         });
         F.setButtonState(loadButton, {
           label: T(pendingAction === 'load' ? 'busy.load' : 'action.load'),
@@ -608,8 +617,8 @@
           F.setButtonState(item[0], {
             label: T(pendingAction === item[1] ? item[3] : item[2]),
             busy: pendingAction === item[1],
-            disabled: active || redialing || (pending && pendingAction !== item[1]),
-            title: active || redialing ? lockHint : ''
+            disabled: locked || active || redialing || (pending && pendingAction !== item[1]),
+            title: locked ? readOnlyHint : (active || redialing ? lockHint : '')
           });
         });
 
@@ -622,10 +631,10 @@
         F.setButtonState(connectionButton, {
           label: connectionLabel,
           busy: connectionBusy || (!pending && redialing),
-          disabled: (!active && runtimeConnectionState === 'unknown') || (active && !activeProfileReady) || (pending && !connectionBusy),
+          disabled: locked || (!active && runtimeConnectionState === 'unknown') || (active && !activeProfileReady) || (pending && !connectionBusy),
           tone: active ? 'danger' : '',
           state: connectionAction,
-          title: active && !activeProfileReady ? T('hint.profileLoading') : (redialing && !active ? T('hint.redialingLock') : '')
+          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (redialing && !active ? T('hint.redialingLock') : ''))
         });
         F.setButtonState(refreshButton, {
           label: T(pendingAction === 'refresh' ? 'busy.refresh' : 'action.refresh'),

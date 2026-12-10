@@ -929,6 +929,97 @@ test('bundled plugin pages share host actions and themes at desktop and 375px', 
   await page.screenshot({ path: testInfo.outputPath('sidebar-short.png'), fullPage: true });
 });
 
+test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
+  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core'];
+  // What the host still runs in read-only mode: runtime queries and actions
+  // that declare read_only "plugin". Anything else is a refused write.
+  const allowed = {};
+  const plugins = ids.map((id) => {
+    const root = path.resolve(__dirname, '../../../plugins', id);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+    const ui = manifest.control.register.ui;
+    const actions = manifest.control.register.actions || [];
+    allowed[id] = new Set(actions.filter((action) => action.runtime_update === 'runtime_query' || action.read_only === 'plugin').map((action) => action.id));
+    const byId = new Map(actions.map((action) => [action.id, action]));
+    return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((actionId) => ({ id: actionId, runtime_update: (byId.get(actionId) || {}).runtime_update || '', read_only: (byId.get(actionId) || {}).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + id + '/assets/', runtime: { mode: 'control' } };
+  });
+  expect([...allowed.router_wizard]).toContain('refresh_status');
+  expect([...allowed.vpn_core]).toContain('health_check');
+  expect([...allowed.pppoe_client]).toContain('debug_stats');
+  let flag = '1';
+  const refused = [];
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins }, headers: { 'X-Veer-Read-Only': flag } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const parts = url.pathname.split('/');
+    if (parts[4] === 'assets') {
+      const file = path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5));
+      return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
+    }
+    if (request.method() !== 'GET' && !(parts[4] === 'actions' && allowed[parts[3]] && allowed[parts[3]].has(parts[5]))) {
+      refused.push(request.method() + ' ' + url.pathname);
+      return route.fulfill({ status: 423, json: { code: 'read_only', error: 'read-only' }, headers: { 'X-Veer-Read-Only': flag } });
+    }
+    // The firewall page reads list results (interfaces, events): no result at all suits it.
+    const result = parts[3] === 'firewall' ? null : {};
+    return route.fulfill({ json: parts.length > 6 ? { key: parts[6], data: {}, enabled: true } : { records: [], result, status: 'completed' }, headers: { 'X-Veer-Read-Only': flag } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const hint = /veer readonly off/;
+  const disabledOn = {};
+  for (const plugin of plugins) {
+    const tab = 'plugin-' + plugin.ui.page;
+    await navigatePage(page, tab);
+    const panel = page.locator('#tab-' + tab);
+    const iframe = page.frameLocator('#tab-' + tab + ' iframe');
+    await expect(iframe.locator('button:visible').first()).toBeVisible();
+    // Each page turns off at least one write button and says why.
+    await expect.poll(() => iframe.locator('button:disabled[title*="veer readonly off"]').count(), plugin.id).toBeGreaterThan(0);
+    // The page header mirrors the disabled write action with its hint.
+    const header = panel.locator('.plugin-header-actions button');
+    if (plugin.id !== 'firewall') await expect(header.filter({ hasText: /./ }).and(page.locator('[title*="veer readonly off"]')).first(), plugin.id).toBeDisabled();
+    for (let i = 0; i < await header.count(); i++) {
+      const title = await header.nth(i).getAttribute('title') || '';
+      if (hint.test(title)) await expect(header.nth(i), plugin.id).toBeDisabled();
+    }
+    disabledOn[plugin.id] = await iframe.locator('button:disabled').count();
+    // Every button still enabled reads or edits a draft: clicking each one
+    // sends nothing the host would refuse.
+    const buttons = iframe.locator('button:enabled');
+    const count = await buttons.count();
+    for (let i = 0; i < count; i++) {
+      const button = buttons.nth(i);
+      if (!await button.isVisible().catch(() => false) || !await button.isEnabled().catch(() => false)) continue;
+      await button.click({ timeout: 2000 }).catch(() => {});
+      if (await page.locator('#confirmModal').isVisible()) await page.locator('#confirmCancelBtn').click();
+    }
+    for (let i = 0; i < await header.count(); i++) {
+      if (await header.nth(i).isEnabled() && await header.nth(i).isVisible()) await header.nth(i).click();
+      if (await page.locator('#confirmModal').isVisible()) await page.locator('#confirmCancelBtn').click();
+    }
+    await page.waitForTimeout(300);
+    expect(refused, plugin.id).toEqual([]);
+    if (plugin.id === 'vtolocal' || plugin.id === 'vpn_core') await page.screenshot({ path: testInfo.outputPath(plugin.id + '-read-only.png'), fullPage: true });
+  }
+  // Turning read-only mode off gives the buttons back without a reload.
+  flag = '0';
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(false);
+  for (const plugin of plugins) {
+    const tab = 'plugin-' + plugin.ui.page;
+    await navigatePage(page, tab);
+    const panel = page.locator('#tab-' + tab);
+    const iframe = page.frameLocator('#tab-' + tab + ' iframe');
+    await expect.poll(() => iframe.locator('[title*="veer readonly off"]').count(), plugin.id).toBe(0);
+    await expect(panel.locator('.plugin-header-actions button[title*="veer readonly off"]')).toHaveCount(0);
+    expect(await iframe.locator('button:disabled').count(), plugin.id).toBeLessThan(disabledOn[plugin.id]);
+  }
+});
+
 test('sidebar tools preserve theme, language and logout behavior with keyboard and system changes', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.emulateMedia({ reducedMotion: 'no-preference', colorScheme: 'light' });

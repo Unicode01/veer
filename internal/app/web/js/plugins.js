@@ -1958,7 +1958,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     headerTimer = window.setTimeout(function () {
       headerTimer = 0;
       var actions = headerButtons.map(function (button, index) {
-        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), disabled: button.disabled, hidden: button.hidden };
+        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), disabled: button.disabled, hidden: button.hidden, title: String(button.title || '').slice(0, 300) };
       });
       var signature = JSON.stringify(actions);
       if (signature === headerSignature) return;
@@ -2244,7 +2244,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     headerSignature = '';
     if (window.MutationObserver) {
       headerObserver = new MutationObserver(syncHeaderActions);
-      headerButtons.forEach(function (button) { headerObserver.observe(button, { attributes: true, attributeFilter: ['disabled', 'hidden', 'class'], childList: true, characterData: true, subtree: true }); });
+      headerButtons.forEach(function (button) { headerObserver.observe(button, { attributes: true, attributeFilter: ['disabled', 'hidden', 'class', 'title'], childList: true, characterData: true, subtree: true }); });
     }
     syncHeaderActions();
   };
@@ -3153,7 +3153,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         return true;
       }
       const actions = payload.actions;
-      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean') || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
+      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean' || (action.title != null && (typeof action.title !== 'string' || action.title.length > 300))) || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
       const panel = frame.closest && frame.closest('.plugin-page-tab-content');
       const container = panel && panel.querySelector('.plugin-header-actions');
       if (!container) throw pluginRPCFailure('plugin header is unavailable', 409, 'plugin_ui_unavailable');
@@ -3161,6 +3161,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         const button = app.createNode('button', { className: action.primary ? 'primary-button' : 'mini-btn', text: action.label, attrs: { type: 'button' } });
         button.disabled = action.disabled;
         button.hidden = action.hidden;
+        if (action.title) button.title = action.title;
         button.addEventListener('click', () => {
           if (pluginFrameCanPrompt(frame)) frame.contentWindow.postMessage({ type: 'veer-plugin-header-action', pluginId, epoch: payload.epoch, id: action.id }, '*');
         });

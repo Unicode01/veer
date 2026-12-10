@@ -168,6 +168,7 @@
           'action.cancel': '取消',
           'action.refresh': '刷新',
           'hint.noRuntime': '当前路由器配置尚未应用，无需拆除。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除路由器',
           'confirm.teardownMessage': '将按编排顺序停止 LAN、WAN 和关联转发配置，期间网络会中断，是否继续？',
           'toast.saved': '配置已保存。',
@@ -273,6 +274,7 @@
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh',
           'hint.noRuntime': 'The router configuration is not applied, so there is nothing to tear down.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown router?',
           'confirm.teardownMessage': 'This stops LAN, WAN, and related forwarding configuration in orchestration order and interrupts connectivity.',
           'toast.saved': 'Config saved.',
@@ -377,6 +379,7 @@
       const natType = select([['symmetric', 'value.symmetric'], ['full_cone', 'value.fullCone']]);
       const redirectMode = input('', 'blank / prepared_l2');
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
       function mono(node) {
         node.classList.add('veer-mono');
@@ -542,27 +545,35 @@
           removable: !!lastStatus && !['', 'not_configured', 'deleted'].includes(phase)
         };
       }
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so saving, applying and tearing down are off.
+      // Refreshing the status still works: refresh_status is a
+      // read_only "plugin" action that changes no network state.
+      function readOnly() { return F.readOnly === true; }
       function syncActionButtons() {
         if (!applyButton) return;
         const runtime = routerRuntimeState();
         [saveButton, loadButton, refreshButton].forEach(function (button) {
+          const writes = button === saveButton;
           F.setButtonState(button, {
             label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
             busy: button === pendingButton,
-            disabled: !!pendingButton && button !== pendingButton
+            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+            title: writes && readOnly() ? T('hint.readOnly') : ''
           });
         });
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(runtime.applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
-          disabled: !!pendingButton && applyButton !== pendingButton
+          disabled: readOnly() || (!!pendingButton && applyButton !== pendingButton),
+          title: readOnly() ? T('hint.readOnly') : ''
         });
         F.setButtonState(teardownButton, {
           label: teardownButton === pendingButton ? pendingLabel : T('action.teardown'),
           busy: teardownButton === pendingButton,
-          disabled: !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
+          disabled: readOnly() || !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
-          title: runtime.removable ? '' : T('hint.noRuntime')
+          title: readOnly() ? T('hint.readOnly') : (runtime.removable ? '' : T('hint.noRuntime'))
         });
       }
       async function runButtonTask(button, busyText, task) {

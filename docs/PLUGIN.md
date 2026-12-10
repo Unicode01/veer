@@ -281,6 +281,8 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 
 对应 feature 为 `control.read_only.v1`，SDK 契约版本 22。
 
+自带插件的做法：页面在只读时禁用会修改东西的按钮（保存、应用、拆除、拨号/断开、探测、删除、内核安装与切换等，以及只用来新建的按钮），提示里写明用 `veer readonly off` 关闭只读；加载、刷新、查看详情、日志和翻页照常可用，表单仍可编辑但不能保存。以下动作声明了 `"read_only": "plugin"`，只读时照常执行：PPPoE Client 的 `debug_stats`（读隧道计数，写一条诊断记录）、Router Wizard 的 `refresh_status`（刷新状态快照，不改网络）、VPN WAN 的 `health_check`（发起一次路径探测）。防火墙的“确认”只读时同样被拒，若开启只读时正有一套规则等待确认，到期后按设计恢复上一次确认的规则。
+
 需要复用核心网络能力时，使用约定资源而不是直接修改 Veer 全局配置表：`forward_rule_plans` 编排端口转发，`egress_nat_plans` 编排 Egress NAT，`dhcpv4_plans` 在已有 LAN bridge 上启用 DHCPv4，`ipv6_assignment_plans` 编排 IPv6 路由、网关地址、RA 与 DHCPv6。这些记录只生成带稳定负数 ID 的 synthetic runtime，不复制到核心业务表；插件禁用或记录失活后会随下一次 runtime apply 撤销。
 
 `egress_nat_plans` 与手工出向 NAT、托管网络自动 NAT 统一按接口范围和协议编排：`parent_interface` 不带 `child_interface` 时提供默认出口；指定子接口的启用规则覆盖该子接口上相交的协议，其余子接口和协议继续使用默认出口。同一范围上的协议重叠仍视为冲突。覆盖规则暂时缺少接口或出口、或运行失败时，不会自动恢复父接口默认出口；只有禁用或删除覆盖规则才恢复继承。接口增删会重新计算实际子集，所有子接口及协议均已覆盖的默认规则显示为 `overridden`。
@@ -571,7 +573,7 @@ async function saveProfile() {
 
 新页面优先使用 `notify` / `notifyError`，通知由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。旧 `toast` / `toastError` 仍返回 iframe 内的元素，兼容已有插件。
 
-`headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用和隐藏状态自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
+`headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用、隐藏状态和提示（`title`，最多 300 字符）自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
 
 #### 深链跳转（`ui.navigate`）
 

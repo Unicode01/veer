@@ -56,9 +56,19 @@
     busy=true; controlNodes().forEach(el => {el.disabled=true;});
     try { await task(); }
     catch (error) { showError(F.errorText(error)); }
-    finally { busy=false;controlNodes().forEach(el => {el.disabled=false;});keyInput.readOnly=editing;renderProxyMode();F.requestResize(); }
+    finally { busy=false;controlNodes().forEach(el => {el.disabled=false;});lockWrites();keyInput.readOnly=editing;renderProxyMode();F.requestResize(); }
   }
   function button(text,task,secondary) { return bind(F.button('',() => run(task),secondary),'text',text); }
+  // Read-only mode (VeerPluginHost.readOnly): the host refuses every change from
+  // the panel, so the buttons that make one (or only start one) are off. Viewing,
+  // editing a draft without saving, details, logs and health checks still work.
+  const readOnly=() => F.readOnly===true;
+  function lockWrite(el) {
+    const locked=readOnly();el.disabled=locked || busy;
+    if(locked)el.title=T('hint.readOnly');else if(el.title===T('hint.readOnly'))el.title='';
+  }
+  function lockWrites() { document.querySelectorAll('[data-vpn-write]').forEach(lockWrite); }
+  function writeButton(text,task,secondary) { const el=button(text,task,secondary);el.dataset.vpnWrite='1';lockWrite(el);return el; }
   function actions(children) { return h('div',{className:'vpn-actions'},children); }
   const count=node('span','vpn-count','0'), list=h('div',{className:'vpn-list'});
   const kpis=h('div',{className:F.classes.grid+' vpn-kpis'});
@@ -364,7 +374,7 @@
     },true)]),types,
     h('div',{className:'vpn-fields'},[field(L('field.key'),keyInput,L('field.key.help'))]),
     driverSpecific,advanced,
-    h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',L('editor.saveHint')),actions([button(L('editor.saveDraft'),()=>save(false),true),button(L('editor.saveApply'),()=>save(true))])])
+    h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',L('editor.saveHint')),actions([writeButton(L('editor.saveDraft'),()=>save(false),true),writeButton(L('editor.saveApply'),()=>save(true))])])
   );
   editor.addEventListener('input',()=>{dirty=true;});
   const detailPanel=h('section',{className:F.classes.card+' vpn-panel vpn-details',attrs:{hidden:true}}), detailOutput=h('pre',{className:'vpn-raw'}), detailBody=h('div',{className:'vpn-detail-body'});
@@ -531,7 +541,7 @@
   function renderList() {
     count.textContent=String(records.length);list.replaceChildren();slots.clear();renderKpis();list.className=records.length?'vpn-list':'';list.hidden=!records.length && !editor.hidden;
     if (!records.length) {list.appendChild(h('div',{className:'veer-empty vpn-empty'},[
-      node('div','vpn-icon','↗'),node('h2','',T('list.emptyTitle')),node('p','',T('list.emptyBody')),button(T('list.create'),()=>openEditor(),true)
+      node('div','vpn-icon','↗'),node('h2','',T('list.emptyTitle')),node('p','',T('list.emptyBody')),writeButton(T('list.create'),()=>openEditor(),true)
     ]));return;}
     records.forEach(record=>{
       const profile=record.data, driver=M.drivers[profile.driver || 'wireguard'] || {name:profile.driver,short:'?'}, status=statuses[record.key] || {};
@@ -547,13 +557,13 @@
       const metadata=h('dl',{className:'vpn-metadata'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1]])])));
       const slot={facts:h('p',{className:'vpn-facts'}),health:h('div',{className:'vpn-health-line'}),handshake:wg?rows[3][1]:null,path:!wg && !proxy?rows[3][1]:null};
       const stale=pending(record,status), applied=['applied','configured','starting'].includes(status.phase);
-      const remove=button(T('list.delete'),async()=>{
+      const remove=writeButton(T('list.delete'),async()=>{
         if (!await F.confirm({title:T('confirm.delete.title',{key:record.key}),message:T('confirm.delete.message'),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
         await F.action('delete_profile',{key:record.key});
         if(editing && keyInput.value===record.key) {editor.hidden=true;editing=false;dirty=false;original={};}
         detailPanel.hidden=true;detailKey='';await reload();say('list.deleted',{key:record.key});
       },true);
-      const teardown=applied || status.phase==='error' || status.phase==='failed'?button(T('list.teardown'),async()=>{
+      const teardown=applied || status.phase==='error' || status.phase==='failed'?writeButton(T('list.teardown'),async()=>{
         if (!await F.confirm({title:T('confirm.teardown.title',{key:record.key}),message:T('confirm.teardown.message'),confirmText:T('list.teardown'),cancelText:T('action.cancel'),danger:true}))return;
         await F.action('teardown',{key:record.key});await reload();
       },true):null;
@@ -576,7 +586,7 @@
         slot.health,
         h('div',{className:'vpn-card-footer'},[
           button(T('list.edit'),()=>openEditor(record),true),
-          stale || !applied?button(T('list.apply'),()=>applyOutlet(record.key),true):null,
+          stale || !applied?writeButton(T('list.apply'),()=>applyOutlet(record.key),true):null,
           applied?button(T('list.healthCheck'),async()=>{await F.action('health_check',{key:record.key});await refreshHealth();},true):null,
           applied || status.phase==='failed' || status.phase==='error'?button(T('list.details'),()=>showDetails(record.key,false),true):null,
           more
@@ -622,10 +632,10 @@
   coreDetails.append(coreName,coreVersion,coreInfo,coreProgress,h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.installedVersions'),installed)]),
     h('details',{className:'vpn-advanced'},[node('summary',null,L('core.digest')),field('SHA256',installDigest,L('core.digest.help'))]),
     h('div',{className:'vpn-savebar'},[actions([
-      button(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',{driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()});await refreshCore();}),
-      button(L('core.refresh'),refreshCore,true),button(L('core.select'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));await F.action('core_select',{driver:coreDriver,version:installed.value});await refreshCore();},true),
-      button(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true),
-      button(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true)
+      writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',{driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()});await refreshCore();}),
+      button(L('core.refresh'),refreshCore,true),writeButton(L('core.select'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));await F.action('core_select',{driver:coreDriver,version:installed.value});await refreshCore();},true),
+      writeButton(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true),
+      writeButton(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true)
     ])]),node('p','vpn-subtle',L('core.selectHint')));
   corePanel.appendChild(h('div',{className:'vpn-core-layout'},[
     h('div',{className:'vpn-core-options'},['mihomo','sing_box'].map(id=>{
@@ -644,7 +654,7 @@
   outletTab.addEventListener('click',()=>switchTab(false));coreTab.addEventListener('click',()=>switchTab(true));
   outletPanel.append(editor,detailPanel);
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
-  const createOutletButton=button(L('action.newOutlet'),async()=>{switchTab(false);await openEditor();});
+  const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab(false);await openEditor();});
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
     actions([refreshOutletButton, createOutletButton]),kpis,
     bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,coreTab]),'aria-label',L('page.nav')),notice,outletPanel,corePanel
@@ -659,9 +669,11 @@
     if(!nodeNames.length)nodeOptions([],0);
     renderList();
     if(coreStatus) {const chosen=installed.value;setCoreStatus(coreStatus);installed.value=chosen;}
+    lockWrites();
     F.requestResize();
   }
   if (F.onLocaleChange) F.onLocaleChange(relocalize);
+  if (F.onReadOnlyChange) F.onReadOnlyChange(lockWrites);
   window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);privateKey.value='';coreConfig.value='';shareLinks.value='';importConfig.value='';});
   document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([refreshOutletButton, createOutletButton]);reload().catch(error=>message(F.errorText(error),true));
