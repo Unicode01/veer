@@ -84,9 +84,12 @@ test('VPN form and share errors follow the page locale and default to Chinese', 
 });
 
 test('VPN page explains every error code the plugin runtime raises', () => {
-  // Error codes of the native control side (src/lib.rs, src/drivers.rs).
-  const runtime = ['lib.rs', 'drivers.rs'].map((name) => fs.readFileSync(path.join(uiDir, '..', 'src', name), 'utf8')).join('\n');
+  // Error codes of the native control side; share.rs has its own node-error keys.
+  const runtime = ['lib.rs', 'drivers.rs', 'coreconf.rs', 'inbounds.rs', 'service.rs', 'steer.rs', 'wgserver.rs']
+    .map((name) => fs.readFileSync(path.join(uiDir, '..', 'src', name), 'utf8')).join('\n');
   const codes = new Set([...runtime.matchAll(/fail\("([a-z_]+)"/g)].map((m) => m[1]));
+  for (const match of runtime.matchAll(/"\[([a-z_]+)\] /g)) codes.add(match[1]);
+  for (const code of ['core_format_unsupported', 'steer_limit', 'inbound_open_proxy', 'core_api_failed', 'listen_port_reserved']) assert.ok(codes.has(code), code);
   for (const match of runtime.matchAll(/\["error_code"\] = json!\("([a-z_]+)"\)/g)) codes.add(match[1]);
   assert.ok(codes.size >= 25, [...codes].join(','));
   assert.ok(codes.has('core_exited'));

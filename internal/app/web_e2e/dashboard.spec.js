@@ -232,16 +232,16 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   let installationPolls=0;
   const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.6.1', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}],
-    actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs',...coreActions,...healthActions].map(id => ({id})),
+    actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','steering_get',...coreActions,...healthActions].map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}],
-      actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs',...coreActions,...healthActions]}, asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+      actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','steering_get',...coreActions,...healthActions]}, asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
   await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
   await page.route('**/api/plugins/vpn_core/**', async route => {
     const url = new URL(route.request().url());
     const endpoint = url.pathname.split('/vpn_core/')[1];
     if (endpoint.startsWith('assets/')) {
       const asset=endpoint.slice('assets/'.length);
-      if (!['index.html','app.js','i18n.js','model.js','share.js','style.css'].includes(asset)) return route.fulfill({status:404});
+      if (!['index.html','app.js','i18n.js','model.js','share.js','qr.js','style.css'].includes(asset)) return route.fulfill({status:404});
       return route.fulfill({contentType:asset.endsWith('.css')?'text/css':asset.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(path.resolve(__dirname, '../../../plugins/vpn_core/ui',asset), 'utf8')});
     }
     // The saved outlet is applied: its card shows runtime facts and offers a health check.
@@ -261,6 +261,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
       if(id==='upstream_interfaces') return route.fulfill({json:{result:{items:[{name:'vmbr0',kind:'bridge',up:true,addresses:['192.168.10.1/24']},
         {name:'ppp0',kind:'ppp',up:true,addresses:['192.0.2.9/32','2001:db8::9/128']},
         {name:'veerwg2',kind:'vpn',up:true,addresses:['10.77.0.1/32'],exit:'saved',driver:'wireguard'}]}}});
+      // The applied exit is an egress target of the dataplane: its card shows the target's state.
+      if(id==='steering_get') return route.fulfill({json:{result:{plan:{interfaces:[],bypass:[],rules:[]},exits:savedApplied?[{key:'saved',egress_id:64002,interface:'veerwg2'}]:[],
+        targets:savedApplied?[{egress_id:64002,record_key:'saved',out_interface:'veerwg2',status:'running',bytes_in:0,bytes_out:0,active_flows:3}]:[],interfaces:[],missing:[],active:false,steer_interfaces:[]}}});
       if(id==='inspect') return route.fulfill({json:{result:payload.key==='saved'?{phase:'configured', driver:'wireguard', interface:'vwgsaved', local_interface:'veerwg2',
         wan_id:'wg_saved', handoff_mode:'segmented_veth', dataplane:'bpf', boundary_gso:true, traffic:{rx_bytes:3221225472, tx_bytes:1048576, rx_packets:1, tx_packets:1},
         public_key:profile.peers[0].public_key, peers:[{public_key:profile.peers[0].public_key, endpoint:'192.0.2.7:51820', latest_handshake:Math.floor(Date.now()/1000)-30, rx_bytes:3221225472, tx_bytes:1048576}]}:{phase:'down'}}});
@@ -321,6 +324,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   // The card reads runtime facts, not just the saved draft.
   await expect(frame.locator('.vpn-outlet')).toContainText('发送 1.0 MiB · 接收 3.0 GiB');
   await expect(frame.locator('.vpn-outlet')).toContainText(/\d+秒钟前/);
+  await expect(frame.locator('.vpn-target-line')).toContainText('出口目标运行中3 个活动连接');
   await frame.getByRole('button',{name:'详情',exact:true}).click();
   await expect(frame.locator('.vpn-details')).toContainText('192.0.2.7:51820');
   await expect(frame.locator('.vpn-details pre')).toBeHidden();
@@ -368,7 +372,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('WireGuard 私钥', {exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址', {exact:true})).toBeHidden();
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeVisible();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true})).toBeHidden();
   // The uplink field suggests the host's interfaces but still accepts any name.
   // The applied exits are offered too, but never the exit being edited.
   await expect(frame.getByLabel('实际出站接口', {exact:true})).toHaveAttribute('list','vpn-upstreams');
@@ -379,9 +383,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByLabel('核心配置方式').selectOption('native');
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeHidden();
   const coreJSON=JSON.stringify({proxies:[{password:'core-secret'}],rules:['MATCH,DIRECT']});
-  await frame.getByLabel('Mihomo 配置（JSON）', {exact:true}).fill(coreJSON);
+  await frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true}).fill(coreJSON);
   await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）', {exact:true})).toHaveValue('');
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true})).toHaveValue('');
   expect(actions.at(-1)).toEqual({id:'set_core_config',payload:{key:'saved',name:'core_mihomo_saved',value:coreJSON}});
   await expect.poll(()=>records.saved.data.driver).toBe('mihomo');
   expect(records.saved.data.upstream_interface).toBe('vmbr0');
@@ -436,7 +440,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByRole('button',{name:'sing-box',exact:true}).click();
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址',{exact:true})).toBeHidden();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）',{exact:true})).toHaveCount(0);
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）',{exact:true})).toHaveCount(0);
   // Another applied exit is offered last: picking it chains this exit behind it.
   await expect(frame.locator('#vpn-upstreams option')).toHaveCount(3);
   await expect(frame.locator('#vpn-upstreams option').last()).toHaveAttribute('label','veerwg2 · VPN 出口 saved · 10.77.0.1/32 · 已启用');
@@ -555,11 +559,347 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await page.screenshot({path:testInfo.outputPath('vpn-chained-card.png'),fullPage:true});
 });
 
+test('VPN page edits listeners, drives the control API, serves WireGuard clients and steers devices', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const vpnQR = require('../../../plugins/vpn_core/ui/qr');
+  const key = (n) => Buffer.alloc(32, n).toString('base64');
+  const records = {
+    hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:true}},
+    srv:{key:'srv', revision:1, enabled:true, data:{driver:'wireguard', role:'server', listen_port:51820, mtu:1420, addresses:['10.66.0.1/24'], endpoint_host:'vpn.example.com',
+      client_dns:[], client_allowed_ips:['0.0.0.0/0','::/0'], masquerade:true, peers:[]}},
+    svc:{key:'svc', revision:1, enabled:true, data:{driver:'sing_box', role:'service', config_secret:'core_sing_box_svc', controller:false}}
+  };
+  const statuses = {hk:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true},
+    srv:{phase:'applied', role:'server', driver:'wireguard', interface:'vwgsrv', listen_port:51820, profile_revision:1},
+    svc:{phase:'applied', role:'service', driver:'sing_box', controller:false, profile_revision:1}};
+  // What core_form returns: listeners come back without their credentials, which only show as has_*.
+  const forms = {};
+  forms.hk = {mode:'links', driver:'mihomo', nodes:[{name:'hk-1', type:'ss'}, {name:'hk-2', type:'trojan'}], selected:0, via:[], options:{},
+    inbounds:[{tag:'socks-in-1', type:'socks', listen:'192.168.1.1', port:1080, users:[{name:'alice', has_password:true}], udp:true}], overlay_bytes:0};
+  const redact = (list) => list.map((item) => {
+    const out = JSON.parse(JSON.stringify(item));
+    if (out.password) {delete out.password;out.has_password = true;}
+    (out.users || []).forEach((u) => ['uuid','password'].forEach((f) => {if (u[f]) {delete u[f];u['has_' + f] = true;}}));
+    // A blank credential keeps the saved one, as the plugin does.
+    (out.users || []).forEach((u) => {if (u.name === 'alice') u.has_password = true;});
+    ['tls','wireguard'].forEach((section) => ['key','private_key'].forEach((f) => {if (out[section] && out[section][f]) {delete out[section][f];out[section]['has_' + f] = true;}}));
+    return out;
+  });
+  let groups = [{name:'PROXY', type:'Selector', now:'hk-1', all:['hk-1','hk-2']}, {name:'AUTO', type:'URLTest', now:'hk-2', all:['hk-1','hk-2']}];
+  let connections = [{id:'c1', upload:100, download:200, chains:['hk-1','PROXY'], metadata:{network:'tcp', sourceIP:'192.168.1.20', sourcePort:'50000', host:'example.com', destinationPort:'443'}},
+    {id:'c2', upload:300, download:400, chains:['hk-2','PROXY'], metadata:{network:'udp', sourceIP:'192.168.1.21', sourcePort:'50001', destinationIP:'1.1.1.1', destinationPort:'53'}}];
+  let plan = {interfaces:[], bypass:[], rules:[]};
+  const target = {egress_id:64001, record_key:'hk', out_interface:'veervpn1', status:'running', bytes_in:2048, bytes_out:4096, active_flows:3};
+  const steeringView = () => ({plan, exits:[{key:'hk', egress_id:64001, interface:'veervpn1'}], targets:[target], interfaces:[{name:'br-lan', kind:'bridge', up:true}, {name:'eth1', kind:'ether', up:false}],
+    missing:[], active:plan.rules.length>0, steer_interfaces:plan.interfaces});
+  const clientKey = key(9), clientConfig = '[Interface]\nPrivateKey = ' + key(8) + '\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = ' + key(7) + '\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:51820\n';
+  let readOnly = '0';
+  const actions = [];
+  const ids = ['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','health_status','health_check',
+    'wg_peer_add','wg_peer_remove','wg_peer_config','wg_peer_forget_key','steering_get','steering_apply','steering_stats','core_check','core_api','core_api_call','core_status','core_install'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.14.0', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const url = new URL(route.request().url()), endpoint = url.pathname.split('/vpn_core/')[1], headers = {'X-Veer-Read-Only':readOnly};
+    const reply = (json) => route.fulfill({json, headers});
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/status') return reply({records:Object.keys(statuses).map(key => ({key, data:statuses[key]}))});
+    if (endpoint === 'resources/profiles') return reply({records:Object.values(records)});
+    if (endpoint.startsWith('resources/profiles/')) {
+      const k = endpoint.split('/').pop();
+      if (route.request().method() === 'PUT') {
+        actions.push({id:'put', key:k});records[k] = {key:k, revision:(records[k]?.revision || 0) + 1, ...route.request().postDataJSON()};
+        if (statuses[k]) statuses[k].profile_revision = records[k].revision;
+      }
+      return reply(records[k]);
+    }
+    const id = endpoint.split('/').pop(), payload = route.request().postDataJSON().payload;
+    const reads = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_api','wg_peer_config','core_status'];
+    if (!reads.includes(id)) actions.push({id, payload});
+    // Like the host, return the plugin's result for runtime_query actions only.
+    const queries = [...reads, 'core_check', 'core_logs'], answer = (json) => reply(queries.includes(id) ? json : {...json, result:undefined});
+    switch (id) {
+      case 'health_status': return answer({result:{items:[]}});
+      case 'upstream_interfaces': return answer({result:{items:[{name:'eth0', kind:'ether', up:true, addresses:['192.0.2.9/24']}]}});
+      case 'core_status': return answer({result:{versions:[]}});
+      // A host without zip core packages cannot install Xray.
+      case 'core_install': return route.fulfill({status:400, json:{error:'[core_format_unsupported] This host cannot unpack zip core packages; update Veer'}, headers});
+      case 'core_form': return answer({result:forms[payload.key] || {mode:'empty'}});
+      case 'set_core_config': {
+        const before = forms[payload.key] || {mode:'links', driver:payload.driver, nodes:[], selected:0, via:[], options:{}, inbounds:[], overlay_bytes:0};
+        forms[payload.key] = {...before, inbounds:redact(payload.inbounds || before.inbounds), overlay_bytes:payload.overlay == null ? before.overlay_bytes : payload.overlay.length};
+        return answer({result:{stored:true, form:forms[payload.key]}});
+      }
+      case 'core_check': return answer({result:{checked:true, ok:false, driver:'mihomo', message:'proxy hk-1: unsupported cipher', checked_at:Date.now()}});
+      case 'inspect':
+        if (payload.key === 'srv') return answer({result:{role:'server', driver:'wireguard', interface:'vwgsrv', listen_port:51820, addresses:['10.66.0.1/24'], masquerade:true,
+          endpoint_host:'vpn.example.com', phase:'applied', public_key:key(7), traffic:{rx_bytes:4096, tx_bytes:8192},
+          peers:records.srv.data.peers.map(p => ({public_key:p.public_key, endpoint:'198.51.100.7:40000', latest_handshake:Math.floor(Date.now()/1000) - 20, rx_bytes:1024, tx_bytes:2048, name:p.name, allowed_ips:p.allowed_ips, has_key:!!p.key_secret}))}});
+        if (payload.key === 'svc') return answer({result:{phase:'applied', role:'service', driver:'sing_box', controller:false, process:{state:'running', pid:4242, starts:1, started_at:Date.now() - 60000}}});
+        return answer({result:{phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', handoff_mode:'direct', dataplane:'bpf', boundary_gso:true, process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}}});
+      case 'core_api': case 'core_api_call': {
+        const route = payload.path.join('/');
+        if (payload.method === 'GET' && route === 'version') return answer({result:{status:200, data:{version:'v1.19.33', meta:true}, truncated:false}});
+        if (payload.method === 'GET' && route === 'group') return answer({result:{status:200, data:{proxies:groups}, truncated:false}});
+        if (payload.method === 'GET' && route === 'connections') return answer({result:{status:200, data:{downloadTotal:1048576, uploadTotal:2048, connections}, truncated:false}});
+        if (payload.method === 'GET' && /^proxies\/[^/]+\/delay$/.test(route)) return answer({result:{status:200, data:{delay:87}, truncated:false}});
+        if (payload.method === 'PUT' && route === 'proxies/PROXY') {groups = groups.map(g => g.name === 'PROXY' ? {...g, now:payload.body.name} : g);return answer({result:{status:204, data:null, truncated:false}});}
+        if (payload.method === 'DELETE' && route.startsWith('connections')) {connections = route === 'connections' ? [] : connections.filter(c => 'connections/' + c.id !== route);return answer({result:{status:204, data:null, truncated:false}});}
+        // A change the core refuses comes back as an error, as the plugin reports it.
+        if (id === 'core_api_call') return route.fulfill({status:500, json:{error:'[core_api_failed] Control API answered HTTP 404'}, headers});
+        return answer({result:{status:404, data:null, truncated:false}});
+      }
+      case 'wg_peer_add': {
+        const peer = {name:payload.name, public_key:clientKey, allowed_ips:['10.66.0.2/32'], keepalive:0, preshared_key_secret:'', key_secret:'wgc_srv_1'};
+        records.srv.data.peers.push(peer);records.srv.revision++;statuses.srv.profile_revision = records.srv.revision;
+        return answer({result:{peer:{name:peer.name, public_key:peer.public_key, allowed_ips:peer.allowed_ips, has_key:true}, applied:true}});
+      }
+      case 'wg_peer_config': return answer({result:{name:'phone', config:clientConfig, has_private_key:true, complete:true}});
+      case 'wg_peer_forget_key': records.srv.data.peers.forEach(p => {if (p.public_key === payload.public_key) p.key_secret = '';});return answer({result:{forgotten:true, applied:true}});
+      case 'wg_peer_remove': records.srv.data.peers = records.srv.data.peers.filter(p => p.public_key !== payload.public_key);return answer({result:{removed:true, applied:true}});
+      case 'steering_get': return answer({result:steeringView()});
+      case 'steering_apply':
+        plan = {...payload.plan, rules:payload.plan.rules.map((r, i) => ({...r, id:r.id || 'r' + (i + 1), group:i + 1, remark:r.remark || ''})), next_group:payload.plan.rules.length + 1};
+        return answer({result:steeringView()});
+      case 'steering_stats': return answer({result:{rules:plan.rules.map(r => ({id:r.id, group:r.group, forward_packets:10, forward_bytes:1500, reply_packets:8, reply_bytes:9000})), targets:[target], at:Date.now()}});
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  const card = (name) => frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading', {name, exact:true})});
+  await expect(frame.locator('.vpn-outlet')).toHaveCount(3);
+  // An applied exit shows the dataplane's egress target; a service and a server show their own facts.
+  await expect(card('hk').locator('.vpn-target-line')).toHaveText('出口目标运行中3 个活动连接');
+  await expect(card('svc')).toContainText('sing-box · 仅服务');
+  await expect(card('svc')).toContainText('按本机路由');
+  await expect(card('svc').locator('.vpn-target-line')).toHaveCount(0);
+  await expect(card('srv')).toContainText('vwgsrv');
+  await expect(card('srv')).toContainText('51820');
+  await expect(card('svc').getByRole('button', {name:'控制 API', exact:true})).toHaveCount(0);
+
+  // Listeners: saved credentials stay blank and are kept; a new VLESS REALITY listener gets generated keys.
+  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'Xray', exact:true})).toBeVisible();
+  await expect(frame.getByRole('button', {name:'仅服务', exact:true})).toHaveAttribute('aria-pressed', 'false');
+  await expect(frame.getByLabel('控制 API', {exact:true})).toBeChecked();
+  const listeners = frame.locator('.vpn-inbound');
+  await expect(listeners).toHaveCount(1);
+  await expect(listeners.first().getByLabel('用户名', {exact:true})).toHaveValue('alice');
+  await expect(listeners.first().getByLabel('密码', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  await expect(listeners.first().getByLabel('密码', {exact:true})).toHaveValue('');
+  await frame.getByRole('button', {name:'添加监听', exact:true}).click();
+  const vless = listeners.nth(1);
+  await vless.getByLabel('协议', {exact:true}).selectOption('vless');
+  await vless.getByLabel('端口', {exact:true}).fill('8443');
+  await vless.locator('.vpn-user').getByRole('button', {name:'生成', exact:true}).click();
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  await vless.getByLabel('传输加密', {exact:true}).selectOption('reality');
+  await expect(vless.getByLabel('传输方式', {exact:true})).toHaveCount(0);
+  await vless.getByLabel('服务器名（SNI）', {exact:true}).fill('www.example.com');
+  await vless.getByLabel('REALITY 私钥', {exact:true}).locator('..').getByRole('button', {name:'生成', exact:true}).click();
+  await expect(vless.getByLabel('REALITY 私钥', {exact:true})).toHaveValue(/^[A-Za-z0-9_-]{43}$/);
+  await expect(vless.locator('.vpn-public')).toContainText(/公钥（填入客户端）：[A-Za-z0-9_-]{43}$/);
+  const uuid = await vless.getByLabel('UUID', {exact:true}).inputValue(), realityKey = await vless.getByLabel('REALITY 私钥', {exact:true}).inputValue();
+  const publicKey = await vless.locator('.vpn-public').textContent();
+  await frame.getByText('分流与高级配置', {exact:true}).click();
+  const overlay = '{"log":{"level":"warning"}}';
+  await frame.getByLabel('专家覆盖（JSON）', {exact:true}).fill(overlay);
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'set_core_config').length).toBe(1);
+  const saved = actions.find(a => a.id === 'set_core_config').payload;
+  expect(saved).toEqual({key:'hk', name:'core_mihomo_hk', format:'links', driver:'mihomo', value:'', selected:0, via:[], options:saved.options, overlay,
+    inbounds:[{type:'socks', listen:'192.168.1.1', port:1080, tag:'socks-in-1', users:[{name:'alice'}], udp:true},
+      {type:'vless', listen:'', port:8443, users:[{name:'user1', uuid}], tls:{mode:'reality', server_name:'www.example.com', handshake:'', short_ids:[], private_key:realityKey}}]});
+  await expect.poll(() => records.hk.data.controller).toBe(true);
+  // The saved form comes back redacted: the new credentials are kept too.
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue('');
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  await expect(vless.getByLabel('REALITY 私钥', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  // The public key shown at generation stays for the clients until the page closes.
+  await expect(vless.locator('.vpn-public')).toHaveText(publicKey);
+  // Skipped optional parts leave nothing behind.
+  await expect(frame.locator('.vpn-page')).not.toContainText('null');
+  await expect(frame.locator('.vpn-proxy-advanced')).toContainText('已保存 ' + overlay.length + ' 字节的覆盖');
+  await expect(frame.locator('body')).not.toContainText(realityKey);
+  // The core's own check runs on the saved configuration.
+  await frame.getByRole('button', {name:'检查配置', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('配置检查未通过：proxy hk-1: unsupported cipher');
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-listeners.png')});
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+
+  // Control API: groups with their choice, switching a selector, a delay test and connections.
+  await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
+  const api = frame.locator('.vpn-api');
+  await expect(api).toContainText('v1.19.33');
+  const proxy = api.locator('.vpn-api-group').filter({hasText:'PROXY'}), auto = api.locator('.vpn-api-group').filter({hasText:'AUTO'});
+  await expect(proxy).toContainText('Selector · 当前 hk-1');
+  await expect(auto.getByRole('button', {name:'切换', exact:true})).toBeHidden();
+  await expect(api).toContainText('2 个连接 · 累计上传 2.0 KiB · 下载 1.0 MiB');
+  await proxy.getByLabel('PROXY 的节点', {exact:true}).selectOption('hk-2');
+  await proxy.getByRole('button', {name:'切换', exact:true}).click();
+  await expect(proxy).toContainText('Selector · 当前 hk-2');
+  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'PUT', path:['proxies','PROXY'], body:{name:'hk-2'}}});
+  await proxy.getByRole('button', {name:'测延迟', exact:true}).click();
+  await expect(proxy.locator('.vpn-api-delay')).toHaveText('87 ms');
+  await api.locator('.vpn-api-conn').filter({hasText:'example.com:443'}).getByRole('button', {name:'断开', exact:true}).click();
+  await expect(api).toContainText('1 个连接');
+  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'DELETE', path:['connections','c1']}});
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await api.screenshot({path:testInfo.outputPath('vpn-control-api.png')});
+
+  // WireGuard server clients: add one, show its configuration and QR code, forget its key, remove it.
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
+  const details = frame.locator('.vpn-details').filter({hasText:'srv 的客户端'});
+  await expect(details).toContainText('还没有客户端。');
+  await details.getByLabel('客户端名称', {exact:true}).fill('phone');
+  await details.getByRole('button', {name:'添加客户端', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'wg_peer_add').map(a => a.payload)).toEqual([{key:'srv', name:'phone'}]);
+  const shown = details.locator('.vpn-client-config');
+  await expect(shown.locator('pre')).toHaveText(clientConfig);
+  await expect(shown).toContainText('配置包含客户端私钥');
+  await expect(details).not.toContainText('null');
+  // The QR code is the symbol qr.js encodes for this configuration.
+  await expect(shown.locator('svg.vpn-qr path')).toHaveAttribute('d', vpnQR.path(vpnQR.encode(clientConfig).modules));
+  const qrBox = await shown.locator('svg.vpn-qr').boundingBox();
+  expect(qrBox.width).toBeGreaterThan(150);
+  const phone = details.locator('.vpn-client').filter({hasText:'phone'});
+  await expect(phone).toContainText('10.66.0.2/32');
+  await expect(phone).toContainText('私钥由本机保存');
+  await expect(card('srv')).toContainText('1 个');
+  // The server's editor shows only server fields and keeps the clients its actions added.
+  await card('srv').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'WireGuard 服务端', exact:true})).toHaveAttribute('aria-pressed', 'true');
+  await expect(frame.getByLabel('监听端口（UDP）', {exact:true})).toHaveValue('51820');
+  await expect(frame.getByLabel('服务端地址', {exact:true})).toHaveValue('10.66.0.1/24');
+  await expect(frame.getByLabel('客户端连接地址', {exact:true})).toHaveValue('vpn.example.com');
+  await expect(frame.getByLabel('出口位置', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('本机 WireGuard 地址', {exact:true})).toHaveCount(0);
+  await frame.getByLabel('客户端 DNS', {exact:true}).fill('1.1.1.1, 2606:4700:4700::1111');
+  const beforeServer = actions.length;
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => records.srv.data.client_dns).toEqual(['1.1.1.1','2606:4700:4700::1111']);
+  expect(actions.slice(beforeServer).map(a => a.id)).toEqual(['put']);
+  expect(records.srv.data).toMatchObject({role:'server', listen_port:51820, masquerade:true, peers:[{name:'phone', public_key:clientKey, key_secret:'wgc_srv_1'}]});
+  expect(records.srv.data.slot).toBeUndefined();
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await details.screenshot({path:testInfo.outputPath('vpn-wireguard-clients.png')});
+  await phone.getByRole('button', {name:'忘记私钥', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(phone).toContainText('客户端自带私钥');
+  await expect(shown).toBeHidden();
+  expect(actions.at(-1)).toEqual({id:'wg_peer_forget_key', payload:{key:'srv', public_key:clientKey}});
+  await phone.getByRole('button', {name:'删除客户端', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(details).toContainText('还没有客户端。');
+  expect(actions.at(-1)).toEqual({id:'wg_peer_remove', payload:{key:'srv', public_key:clientKey}});
+
+  // Steering: LAN interfaces, a MAC rule to the exit, bypass destinations, then per-rule and per-exit counters.
+  await frame.getByRole('tab', {name:'分流', exact:true}).click();
+  await expect(frame.getByRole('checkbox', {name:'eth1', exact:true})).not.toBeChecked();
+  await frame.getByRole('checkbox', {name:'br-lan', exact:true}).check();
+  await frame.getByRole('button', {name:'添加规则', exact:true}).click();
+  const rule = frame.locator('.vpn-steer-rule').first();
+  await expect(rule.getByLabel('出口', {exact:true})).toHaveValue('hk');
+  await rule.getByLabel('值', {exact:true}).fill('aa:bb:cc:dd:ee:ff');
+  await rule.getByLabel('备注', {exact:true}).fill('laptop');
+  await frame.getByLabel('直连目标', {exact:true}).fill('192.168.0.0/16\n10.0.0.0/8');
+  await frame.getByRole('button', {name:'应用分流', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'steering_apply').map(a => a.payload)).toEqual([{plan:{interfaces:['br-lan'], bypass:['192.168.0.0/16','10.0.0.0/8'],
+    rules:[{match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', enabled:true, exit:'hk', ipv6:'block', remark:'laptop'}]}}]);
+  const stats = frame.locator('.vpn-stats');
+  await expect(stats.locator('table').first()).toContainText('laptop · aa:bb:cc:dd:ee:ff');
+  await expect(stats.locator('table').first()).toContainText('1.5 KiB · 10 包');
+  await expect(stats.locator('table').last()).toContainText('hk');
+  await expect(stats.locator('table').last()).toContainText('4.0 KiB');
+  await expect(frame.locator('.vpn-page')).toContainText('分流在这些接口上生效：br-lan');
+  await expect(frame.locator('.vpn-page')).not.toContainText('null');
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await frame.locator('.vpn-flow').first().screenshot({path:testInfo.outputPath('vpn-steering.png')});
+  await stats.screenshot({path:testInfo.outputPath('vpn-steering-stats.png')});
+
+  // Xray is offered in the core panel; an old host explains why it cannot install it.
+  await frame.getByRole('tab', {name:'核心管理', exact:true}).click();
+  await frame.locator('.vpn-core-options .vpn-type').filter({hasText:'Xray'}).click();
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('Xray');
+  await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('主机不支持安装此核心');
+  await expect(frame.locator('.vpn-notice')).toContainText('更新 Veer 后再安装 Xray');
+  expect(actions.at(-1)).toEqual({id:'core_install', payload:{driver:'xray', version:'', sha256:''}});
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
+
+  // A new Xray service: listeners only, no slot, no WAN and no control API.
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await page.locator('#tab-plugin-vpn .plugin-header-actions').getByRole('button', {name:'新建出口', exact:true}).click();
+  await frame.getByRole('button', {name:'Xray', exact:true}).click();
+  await frame.getByRole('button', {name:'仅服务', exact:true}).click();
+  await expect(frame.getByLabel('出口位置', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('控制 API', {exact:true})).toHaveCount(0);
+  await expect(frame.locator('.vpn-editor')).toContainText('实际出站接口（可选）');
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('请导入节点或添加至少一个监听');
+  await frame.getByRole('button', {name:'添加监听', exact:true}).click();
+  const mixed = frame.locator('.vpn-inbound').first();
+  await expect(mixed.getByLabel('协议', {exact:true})).toHaveValue('mixed');
+  await expect(mixed.getByLabel('协议', {exact:true}).locator('option')).toHaveText(['SOCKS5','HTTP','Mixed (SOCKS5 + HTTP)','Shadowsocks','VMess','VLESS','Trojan','WireGuard']);
+  await mixed.getByLabel('端口', {exact:true}).fill('1080');
+  const password = await mixed.getByLabel('密码', {exact:true}).inputValue();
+  expect(password).toMatch(/^[A-Za-z0-9_-]{24}$/);
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => records.vpn2?.data).toEqual({driver:'xray', role:'service', config_secret:'core_xray_vpn2'});
+  expect(actions.filter(a => a.id === 'set_core_config').at(-1).payload).toMatchObject({key:'vpn2', name:'core_xray_vpn2', format:'links', driver:'xray', value:'',
+    inbounds:[{type:'mixed', listen:'', port:1080, users:[{name:'user1', password}], udp:true}]});
+  await expect(card('vpn2')).toContainText('Xray · 仅服务');
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+
+  // Read-only mode: every write control locks with the hint; reads, checks and control API reads stay.
+  readOnly = '1';
+  await page.route('**/api/tags', route => route.fulfill({json:[], headers:{'X-Veer-Read-Only':'1'}}));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const writes = actions.length;
+  await frame.getByRole('tab', {name:'分流', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'应用分流', exact:true})).toBeDisabled();
+  await expect(frame.getByRole('button', {name:'应用分流', exact:true})).toHaveAttribute('title', /veer readonly off/);
+  await expect(frame.getByRole('button', {name:'添加规则', exact:true})).toBeEnabled();
+  await frame.getByRole('button', {name:'刷新统计', exact:true}).click();
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await expect(proxy.getByRole('button', {name:'切换', exact:true})).toBeDisabled();
+  await expect(api.getByRole('button', {name:'断开全部连接', exact:true})).toBeDisabled();
+  await expect(api.getByRole('button', {name:'断开', exact:true})).toBeDisabled();
+  await expect(proxy.getByRole('button', {name:'测延迟', exact:true})).toBeEnabled();
+  await expect(details.getByRole('button', {name:'添加客户端', exact:true})).toBeDisabled();
+  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
+  await expect(frame.getByRole('button', {name:'添加监听', exact:true})).toBeEnabled();
+  await frame.getByRole('button', {name:'检查配置', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('配置检查未通过');
+  // Only the configuration check went out, and the host lets it through in read-only mode.
+  expect(actions.slice(writes).map(a => a.id)).toEqual(['core_check']);
+  await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-read-only-editor.png')});
+});
+
 
 test('VPN page follows the host locale without losing edits', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.evaluate(() => window.VeerApp.setLocale('en-US'));
-  const methods = ['list','get','create','update'], actions = ['core_form','health_status','health_check','core_status'];
+  const methods = ['list','get','create','update'], actions = ['core_form','health_status','health_check','core_status','steering_get','steering_stats'];
   const profile = {slot:1, addresses:['10.77.0.1/32'], peers:[{public_key:Buffer.alloc(32,2).toString('base64'), allowed_ips:['0.0.0.0/0']}], remote_routes:[]};
   const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.9.0', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:actions.map(id => ({id})),
@@ -578,6 +918,10 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
     if (endpoint === 'actions/health_status') return route.fulfill({json:{result:{items:[{key:'home', settings:{enabled:false}, state:'unhealthy',
       result:{reason:'http_status', status_code:503, message:'检测目标返回 HTTP 503', latency_ms:12, checked_at:Date.now(), consecutive_failures:2}}]}}});
     if (endpoint === 'actions/core_status') return route.fulfill({json:{result:{versions:[]}}});
+    if (endpoint === 'actions/steering_get') return route.fulfill({json:{result:{plan:{interfaces:['br-lan'], bypass:[], rules:[{id:'r1', match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', exit:'home', ipv6:'block', enabled:true, group:1}]},
+      exits:[{key:'home', egress_id:64001, interface:'veerwg1'}], targets:[{egress_id:64001, record_key:'home', status:'pending', bytes_in:0, bytes_out:0, active_flows:0}],
+      interfaces:[{name:'br-lan', kind:'bridge', up:true}], missing:['lan9'], active:true, steer_interfaces:['br-lan']}}});
+    if (endpoint === 'actions/steering_stats') return route.fulfill({json:{result:{rules:[{id:'r1', group:1, forward_packets:2, forward_bytes:100, reply_packets:1, reply_bytes:60}], targets:[], at:Date.now()}}});
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
   await page.evaluate(() => window.VeerApp.loadPlugins());
@@ -628,6 +972,32 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
   await expect(frame.getByRole('tab', {name:'核心管理', exact:true})).toBeVisible();
+
+  // The new panels speak English too: server role, listeners, steering and the egress target.
+  await page.evaluate(() => window.VeerApp.setLocale('en-US'));
+  await frame.getByRole('tab', {name:/^Outlets/}).click();
+  await expect(frame.locator('.vpn-target-line')).toHaveText('Egress targetPending0 active flows');
+  // An applied exit changes its role only after a teardown.
+  await frame.getByRole('button', {name:'WireGuard server', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('Tear down');
+  await header.getByRole('button', {name:'New outlet', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await frame.getByRole('button', {name:'WireGuard server', exact:true}).click();
+  await expect(frame.getByLabel('Listen port (UDP)', {exact:true})).toHaveValue('51820');
+  expect(await chinese()).toEqual([]);
+  await frame.getByRole('button', {name:'Mihomo', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await frame.getByRole('button', {name:'Add listener', exact:true}).click();
+  await frame.locator('.vpn-inbound').getByLabel('Protocol', {exact:true}).selectOption('trojan');
+  await expect(frame.locator('.vpn-inbound')).toContainText('Server name (SNI)');
+  expect(await chinese()).toEqual([]);
+  await frame.getByRole('tab', {name:'Steering', exact:true}).click();
+  await expect(frame.locator('.vpn-flow').first()).toContainText('These interfaces do not exist: lan9');
+  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 packets');
+  expect(await chinese()).toEqual([]);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 包');
+  await expect(frame.locator('.vpn-inbound')).toContainText('服务器名（SNI）');
 });
 
 test('plugin installation controls follow the host policy while plugin pages remain accessible', async ({ page }, testInfo) => {

@@ -15,6 +15,7 @@ const samples=[ss,
   'anytls://p%40ss%3Aword%2B%E5%AF%86%E7%A0%81@node.example/?sni=example.com&alpn=h2,http%2F1.1&fp=chrome#AnyTLS'
 ];
 
+const XRAY_EXPECTED="{\"log\":{\"loglevel\":\"warning\"},\"outbounds\":[{\"tag\":\"veer-node\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"node.example\",\"port\":443,\"users\":[{\"id\":\"ID\",\"encryption\":\"none\",\"flow\":\"xtls-rprx-vision\"}]}]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"example.com\",\"fingerprint\":\"chrome\",\"publicKey\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"shortId\":\"ab12\"},\"sockopt\":{\"dialerProxy\":\"veer-hop-2\"}}},{\"tag\":\"direct\",\"protocol\":\"freedom\"},{\"tag\":\"veer-hop-1\",\"protocol\":\"shadowsocks\",\"settings\":{\"servers\":[{\"address\":\"192.0.2.2\",\"port\":8388,\"method\":\"aes-128-gcm\",\"password\":\"p@ss:word\"}]},\"streamSettings\":{\"network\":\"tcp\"}},{\"tag\":\"veer-hop-2\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"2001:db8::1\",\"port\":443,\"password\":\"p@ss:word\"}]},\"streamSettings\":{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"proxy\"},\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"example.com\"},\"sockopt\":{\"dialerProxy\":\"veer-hop-1\"}}},{\"tag\":\"dns-out\",\"protocol\":\"dns\"}],\"dns\":{\"servers\":[\"1.1.1.1\"],\"queryStrategy\":\"UseIPv4\",\"tag\":\"veer-dns\"},\"inbounds\":[{\"tag\":\"veer-vpn\",\"protocol\":\"tun\",\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":true}}],\"routing\":{\"domainStrategy\":\"AsIs\",\"rules\":[{\"inboundTag\":[\"veer-dns\"],\"outboundTag\":\"veer-node\"},{\"port\":\"53\",\"outboundTag\":\"dns-out\"},{\"ip\":[\"10.0.0.0/8\"],\"outboundTag\":\"direct\"},{\"domain\":[\"domain:example.com\"],\"outboundTag\":\"direct\"}]}}";
 for(const driver of ['mihomo','sing_box']) {
   test(driver+' parses plain, URL-safe Base64 and wrapped lists without losing UTF-8 or credentials',()=>{
     const nodes=S.parse(samples.join('\r\n'),driver);
@@ -122,3 +123,18 @@ for(const driver of ['mihomo','sing_box']) {
     assert.throws(()=>S.create(driver,Array(128).fill(ss.split('#')[0]+'#'+'<'.repeat(128)).join('\n')),/摘要过大/);
   });
 }
+
+test('xray imports share links as outbounds with chains, direct rules and the DNS hijack',()=>{
+  const source=samples.slice(0,4).join('\n');
+  assert.equal(S.parse(source,'xray').length,4);
+  for(const bad of [samples[4],samples[5],'vless://'+id+'@node.example:443?security=tls&type=h2&sni=example.com','ss://'+b64('aes-192-gcm:private-password')+'@host:443'])
+    assert.throws(()=>S.parse(bad,'xray'),e=>/Xray/.test(e.message) && !e.message.includes('private-password'));
+  // The same expectation as src/tests.rs: both sides generate the same configuration.
+  const want=JSON.parse(XRAY_EXPECTED.replace(/ID/g,id));
+  assert.deepEqual(S.generate(S.create('xray',source,2,{dns_hijack:true,direct_domains:'example.com',direct_cidrs:['10.0.0.0/8']},[0,3])),want);
+  const plain=S.generate(S.create('xray',samples[1]));
+  assert.deepEqual(plain.outbounds,[{tag:'veer-node',protocol:'vmess',settings:{vnext:[{address:'node.example',port:443,users:[{id,security:'auto'}]}]},
+    streamSettings:{network:'ws',wsSettings:{path:'/proxy',host:'cdn.example'},security:'tls',tlsSettings:{serverName:'cdn.example',alpn:['h2','http/1.1'],fingerprint:'chrome'}}},{tag:'direct',protocol:'freedom'}]);
+  assert.deepEqual(plain.dns.servers,['223.5.5.5']);assert.deepEqual(plain.routing.rules,[{inboundTag:['veer-dns'],outboundTag:'direct'}]);
+  assert.equal(plain.inbounds,undefined);
+});

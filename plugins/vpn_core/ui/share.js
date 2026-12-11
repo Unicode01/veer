@@ -42,6 +42,9 @@
       'ssCredentials':'Shadowsocks 凭据无效',
       'ssCipher':'此 Shadowsocks 加密方式暂不支持链接导入',
       'ssCipherSingBox':'sing-box 不支持此 Shadowsocks 加密方式',
+      'ssCipherXray':'Xray 不支持此 Shadowsocks 加密方式',
+      'xrayProtocol':'Xray 不支持 Hysteria2 和 AnyTLS 分享链接，请改用 Mihomo 或 sing-box',
+      'xrayH2':'Xray 已移除 HTTP/2 传输，请使用原生 JSON 配置 XHTTP 或改用其他传输',
       'vlessEncryption':'VLESS encryption 暂不支持',
       'vlessFlow':'此 VLESS flow 暂不支持',
       'vmessFlow':'VMess 不接受 VLESS flow',
@@ -56,7 +59,7 @@
       'protocol':'支持 ss、vmess、vless、trojan、hysteria2 / hy2、anytls 分享链接；其他协议请使用原生 JSON',
       'portMissing':'分享链接缺少节点端口',
       'vmessCipher':'VMess 加密方式无效',
-      'driver':'请选择 Mihomo 或 sing-box',
+      'driver':'请选择 Mihomo、sing-box 或 Xray',
       'size':'分享内容不能为空，且不能超过 256 KiB',
       'count':'一次可导入 1–128 个节点',
       'options':'高级设置必须是对象',
@@ -114,6 +117,9 @@
       'ssCredentials':'Invalid Shadowsocks credentials',
       'ssCipher':'This Shadowsocks cipher cannot be imported from a link yet',
       'ssCipherSingBox':'sing-box does not support this Shadowsocks cipher',
+      'ssCipherXray':'Xray does not support this Shadowsocks cipher',
+      'xrayProtocol':'Xray does not support Hysteria2 or AnyTLS share links; use Mihomo or sing-box',
+      'xrayH2':'Xray removed the HTTP/2 transport; configure XHTTP in native JSON or use another transport',
       'vlessEncryption':'VLESS encryption is not supported yet',
       'vlessFlow':'This VLESS flow is not supported yet',
       'vmessFlow':'VMess does not accept a VLESS flow',
@@ -128,7 +134,7 @@
       'protocol':'Supported share links: ss, vmess, vless, trojan, hysteria2 / hy2 and anytls; use native JSON for other protocols',
       'portMissing':'The share link has no node port',
       'vmessCipher':'Invalid VMess cipher',
-      'driver':'Choose Mihomo or sing-box',
+      'driver':'Choose Mihomo, sing-box or Xray',
       'size':'Share content must not be empty or exceed 256 KiB',
       'count':'Import 1–128 nodes at a time',
       'options':'Advanced settings must be an object',
@@ -231,6 +237,7 @@
     if(n.transport.type==='grpc' && !n.transport.service)fail(msg('grpcServiceMissing'));
     // The driver's protocol mapping is deliberately explicit, never silently TCP.
     if(driver==='mihomo' && n.type==='trojan' && n.transport.type==='h2')fail(msg('mihomoTrojan'));
+    if(driver==='xray' && n.transport.type==='h2')fail(msg('xrayH2'));
   }
   function tls(n,q,defaultSecurity) {
     const security=q.security || defaultSecurity || 'none';
@@ -278,6 +285,7 @@
         n.method=auth.slice(0,i);n.password=text(auth.slice(i+1),msg('label.ssPassword'));
         if(!['aes-128-gcm','aes-192-gcm','aes-256-gcm','chacha20-ietf-poly1305','xchacha20-ietf-poly1305','2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305'].includes(n.method))fail(msg('ssCipher'));
         if(driver==='sing_box' && n.method==='aes-192-gcm')fail(msg('ssCipherSingBox'));
+        if(driver==='xray' && n.method==='aes-192-gcm')fail(msg('ssCipherXray'));
       } else if(['vless','vmess','trojan'].includes(n.type)) {
         allowed(q,common);
         if(n.type==='trojan')n.password=text(u.auth,msg('label.trojanPassword'));else n.uuid=uuid(u.auth);
@@ -290,6 +298,8 @@
         transport(n,q,driver);tls(n,q,n.type==='trojan'?'tls':'none');
         if(n.type==='trojan' && !n.tls)fail(msg('trojanTLS'));
         if(n.flow && (!n.tls || n.transport.type!=='tcp'))fail(msg('vision'));
+      } else if(driver==='xray' && ['anytls','hysteria2'].includes(n.type)) {
+        fail(msg('xrayProtocol'));
       } else if(n.type==='anytls') {
         allowed(q,['sni','insecure','allowInsecure','alpn','fp','security','type','headerType']);
         if(q.security && q.security!=='tls')fail(msg('anytlsSecurity'));
@@ -310,7 +320,7 @@
     return n;
   }
   function parse(value,driver) {
-    if(!['mihomo','sing_box'].includes(driver))fail(msg('driver'));
+    if(!['mihomo','sing_box','xray'].includes(driver))fail(msg('driver'));
     let source=String(value||'').trim();
     if(!source || source.length>LIMIT || byteSize(source)>LIMIT)fail(msg('size'));
     if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(source))source=base64(source).trim();
@@ -364,7 +374,34 @@
     return {mode:'links',driver:value.driver,nodes:nodes.map(n=>({name:n.name,type:n.type})),selected:value.selected,
       via:via(value.via,nodes.length,value.selected),options:options(value.options)};
   }
+  // An Xray outbound. Chains dial through streamSettings.sockopt.dialerProxy.
+  function xrayOutbound(n,tag) {
+    let protocol=n.type, settings;
+    if(n.type==='ss') {protocol='shadowsocks';settings={servers:[{address:n.server,port:n.port,method:n.method,password:n.password}]};}
+    else if(n.type==='trojan')settings={servers:[{address:n.server,port:n.port,password:n.password}]};
+    else if(n.type==='vmess')settings={vnext:[{address:n.server,port:n.port,users:[{id:n.uuid,security:n.cipher}]}]};
+    else {
+      protocol='vless';const user={id:n.uuid,encryption:'none'};if(n.flow)user.flow=n.flow;
+      settings={vnext:[{address:n.server,port:n.port,users:[user]}]};
+    }
+    const t=n.transport, stream={network:t?t.type:'tcp'};
+    if(stream.network==='ws') {stream.wsSettings={path:t.path};if(t.host)stream.wsSettings.host=t.host;}
+    else if(stream.network==='grpc')stream.grpcSettings={serviceName:t.service};
+    if(n.tls) {
+      const s=n.tls;
+      if(s.reality) {
+        stream.security='reality';
+        stream.realitySettings={serverName:s.server_name,fingerprint:s.fingerprint,publicKey:s.reality.public_key,shortId:s.reality.short_id};
+      } else {
+        stream.security='tls';stream.tlsSettings={serverName:s.server_name};
+        if(s.insecure)stream.tlsSettings.allowInsecure=true;
+        if(s.alpn)stream.tlsSettings.alpn=s.alpn;if(s.fingerprint)stream.tlsSettings.fingerprint=s.fingerprint;
+      }
+    }
+    return {tag,protocol,settings,streamSettings:stream};
+  }
   function proxy(n,driver,tag) {
+    if(driver==='xray')return xrayOutbound(n,tag||'veer-node');
     const m=driver==='mihomo';
     tag=tag||'veer-node';
     const p=m?{name:tag,type:n.type,server:n.server,port:n.port,udp:true}:{tag,type:n.type==='ss'?'shadowsocks':n.type,server:n.server,server_port:n.port};
@@ -403,17 +440,40 @@
     if(n.obfs) {if(m) {p.obfs=n.obfs.type;p['obfs-password']=n.obfs.password;}else p.obfs=n.obfs;}
     return p;
   }
-  // A chain dials veer-hop-1 from the uplink; each later hop and finally
-  // veer-node connect through the previous hop (sing-box detour, Mihomo dialer-proxy).
+  // A chain dials veer-hop-1 from the uplink; each later hop and finally veer-node
+  // connect through the previous hop (sing-box detour, Mihomo dialer-proxy, Xray sockopt.dialerProxy).
   function chain(nodes,v) {
-    const m=v.driver==='mihomo', key=m?'dialer-proxy':'detour', hops=(v.via||[]).map((index,i)=>{
+    const through=(p,front)=>{
+      if(v.driver==='mihomo')p['dialer-proxy']=front;
+      else if(v.driver==='xray')p.streamSettings.sockopt={dialerProxy:front};
+      else p.detour=front;
+    };
+    const hops=(v.via||[]).map((index,i)=>{
       const p=proxy(nodes[index],v.driver,'veer-hop-'+(i+1));
-      if(i)p[key]='veer-hop-'+i;
+      if(i)through(p,'veer-hop-'+i);
       return p;
     });
     const main=proxy(nodes[v.selected],v.driver);
-    if(hops.length)main[key]='veer-hop-'+hops.length;
+    if(hops.length)through(main,'veer-hop-'+hops.length);
     return {main,hops};
+  }
+  // Xray routes to its first outbound (veer-node) unless a rule matches. Its own
+  // resolver (tag veer-dns) asks the bootstrap server directly, or with the DNS
+  // hijack the proxy DNS through the node; clients' DNS then goes to that resolver.
+  // Domain rules need sniffing on Veer's TUN: the placeholder inbound carries it
+  // and the driver moves it onto the TUN it creates.
+  function xrayConfig(ch,o) {
+    const outbounds=[ch.main,{tag:'direct',protocol:'freedom'},...ch.hops];
+    const rules=[{inboundTag:['veer-dns'],outboundTag:o.dns_hijack?'veer-node':'direct'}];
+    if(o.dns_hijack) {outbounds.push({tag:'dns-out',protocol:'dns'});rules.push({port:'53',outboundTag:'dns-out'});}
+    if(o.direct_cidrs.length)rules.push({ip:o.direct_cidrs,outboundTag:'direct'});
+    const c={log:{loglevel:'warning'},outbounds,dns:{servers:[o.dns_hijack?o.proxy_dns:o.bootstrap_dns],queryStrategy:'UseIPv4',tag:'veer-dns'}};
+    if(o.direct_domains.length) {
+      rules.push({domain:o.direct_domains.map(v=>'domain:'+v),outboundTag:'direct'});
+      c.inbounds=[{tag:'veer-vpn',protocol:'tun',sniffing:{enabled:true,destOverride:['http','tls','quic'],routeOnly:true}}];
+    }
+    c.routing={domainStrategy:'AsIs',rules};
+    return c;
   }
   function generate(value) {
     const v=create(value.driver,value.links,value.selected,value.options,value.via), nodes=parse(v.links,v.driver), o=v.options, ch=chain(nodes,v);
@@ -425,6 +485,7 @@
       c.rules.push('MATCH,veer-node');if(o.dns_hijack)c.tun={'dns-hijack':['any:53','tcp://any:53']};
       return c;
     }
+    if(v.driver==='xray')return xrayConfig(ch,o);
     const c={log:{level:'warn'},outbounds:[ch.main,{type:'direct',tag:'direct'},...ch.hops],dns:{servers:[{type:'udp',tag:'bootstrap',server:o.bootstrap_dns}],final:'bootstrap',strategy:'ipv4_only'},route:{default_domain_resolver:'bootstrap',final:'veer-node',rules:[]}};
     if(o.direct_domains.length)c.route.rules.push({action:'sniff',sniffer:['http','tls','quic'],timeout:'300ms'});
     if(o.dns_hijack) {

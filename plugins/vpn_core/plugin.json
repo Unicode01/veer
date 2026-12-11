@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -27,7 +27,11 @@
       "control.http_client.v1",
       "control.durable_operations.v1",
       "control.workers",
-      "control.read_only.v1"
+      "control.read_only.v1",
+      "dataplane.policy.v1",
+      "dataplane.egress_targets.v1",
+      "dataplane.flow_evict.v1",
+      "dataplane.accounting.v1"
     ],
     "tc_pipeline_abi": 2
   },
@@ -65,8 +69,11 @@
       "resource",
       "kv",
       "secret",
+      "crypto",
       "timer",
-      "ui"
+      "ui",
+      "dataplane.flow_evict",
+      "dataplane.accounting_read"
     ],
     "net_access": [
       {
@@ -89,6 +96,51 @@
         "remote_cidrs": [
           "0.0.0.0/0",
           "::/0"
+        ]
+      },
+      {
+        "interfaces": [
+          "lo"
+        ],
+        "operations": [
+          "http"
+        ],
+        "remote_cidrs": [
+          "127.0.0.1/32"
+        ],
+        "remote_ports": [
+          39090,
+          39091,
+          39092,
+          39093,
+          39094,
+          39095,
+          39096,
+          39097,
+          39098,
+          39099,
+          39100,
+          39101,
+          39102,
+          39103,
+          39104,
+          39105,
+          39106,
+          39107,
+          39108,
+          39109,
+          39110,
+          39111,
+          39112,
+          39113,
+          39114,
+          39115,
+          39116,
+          39117,
+          39118,
+          39119,
+          39120,
+          39121
         ]
       }
     ],
@@ -178,6 +230,22 @@
           "when": {
             "feature": "dataplane.kfuncs.handoff_ingress.v1"
           }
+        },
+        {
+          "id": "vpn_steer",
+          "path": "vpn_steer.o",
+          "programs": [
+            {
+              "id": "tc_steer",
+              "section": "tc/veer/pre_forward",
+              "type": "tc"
+            },
+            {
+              "id": "tc_steer_reply",
+              "section": "tc/veer/post_reply",
+              "type": "tc"
+            }
+          ]
         }
       ],
       "pipeline_attach": [
@@ -198,6 +266,34 @@
           "program": "tunnel_adapter:tc_adapter",
           "mode": "rewrite",
           "binding_required": true
+        },
+        {
+          "id": "steer",
+          "direction": "forward",
+          "attach": "ingress",
+          "priority": 150,
+          "program": "vpn_steer:tc_steer",
+          "mode": "drop",
+          "binding_required": true,
+          "policy": [
+            "egress",
+            "accounting"
+          ]
+        },
+        {
+          "id": "steer-reply",
+          "direction": "reply",
+          "attach": "ingress",
+          "priority": 1100,
+          "program": "vpn_steer:tc_steer_reply",
+          "mode": "observe",
+          "binding_required": true,
+          "context": [
+            "tc_plugin_ctx_v4"
+          ],
+          "policy": [
+            "accounting"
+          ]
         }
       ],
       "resources": [
@@ -215,7 +311,7 @@
             "delete"
           ],
           "runtime_update": "plugin_reconcile",
-          "max_records": 2,
+          "max_records": 4,
           "max_record_bytes": 4096
         },
         {
@@ -235,7 +331,7 @@
             "delete"
           ],
           "runtime_update": "manual",
-          "max_records": 8,
+          "max_records": 16,
           "max_record_bytes": 16384,
           "schema": {
             "type": "object",
@@ -247,8 +343,20 @@
                   "wireguard",
                   "mihomo",
                   "sing_box",
+                  "xray",
                   "tun"
                 ]
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "exit",
+                  "service",
+                  "server"
+                ]
+              },
+              "controller": {
+                "type": "boolean"
               },
               "core_path": {
                 "type": "string"
@@ -301,6 +409,9 @@
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
+                    "name": {
+                      "type": "string"
+                    },
                     "public_key": {
                       "type": "string"
                     },
@@ -318,9 +429,30 @@
                     },
                     "preshared_key_secret": {
                       "type": "string"
+                    },
+                    "key_secret": {
+                      "type": "string"
                     }
                   }
                 }
+              },
+              "endpoint_host": {
+                "type": "string"
+              },
+              "client_dns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "client_allowed_ips": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "masquerade": {
+                "type": "boolean"
               }
             }
           }
@@ -339,8 +471,44 @@
             "delete"
           ],
           "runtime_update": "manual",
-          "max_records": 8,
+          "max_records": 16,
           "max_record_bytes": 32768
+        },
+        {
+          "id": "steering",
+          "description": "Steering plan: LAN interfaces, bypassed destinations and rules that pull devices into VPN exits.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 131072
+        },
+        {
+          "id": "egress_target_plans",
+          "description": "One Veer egress target per applied VPN exit (egress_id 64000 + slot).",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 8,
+          "max_record_bytes": 4096
         }
       ],
       "actions": [
@@ -406,8 +574,50 @@
           "max_payload_bytes": 2048
         },
         {
+          "id": "wg_peer_add",
+          "description": "Add a client to a WireGuard server, generating its key pair unless a public key is given, and apply the server.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "wg_peer_remove",
+          "description": "Remove a client from a WireGuard server and delete its stored key.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "wg_peer_config",
+          "description": "Explicitly read a client's configuration; it contains the client's private key when the plugin keeps it.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "wg_peer_forget_key",
+          "description": "Delete the stored private key of a client.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
           "id": "upstream_interfaces",
           "description": "List interfaces a proxy core can use as its uplink.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "steering_get",
+          "description": "Read the steering plan, the exits' egress targets and the interfaces rules can use.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "steering_apply",
+          "description": "Validate and apply the steering plan; moves the connections of devices whose exit changed.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 131072
+        },
+        {
+          "id": "steering_stats",
+          "description": "Read per-rule and per-exit traffic counters.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
         },
@@ -416,6 +626,25 @@
           "description": "Explicitly read managed core logs; output may contain credentials.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
+        },
+        {
+          "id": "core_check",
+          "description": "Run the installed core's own check on the configuration an apply would start; changes nothing.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "core_api",
+          "description": "Read the core's control API (whitelisted GET requests and delay tests) over loopback.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "core_api_call",
+          "description": "Change the core's selection or connections through its control API; read-only mode allows reads and delay tests only.",
+          "runtime_update": "runtime_apply",
+          "read_only": "plugin",
+          "max_payload_bytes": 4096
         },
         {
           "id": "core_status",
@@ -498,8 +727,18 @@
           "teardown",
           "delete_profile",
           "inspect",
+          "wg_peer_add",
+          "wg_peer_remove",
+          "wg_peer_config",
+          "wg_peer_forget_key",
           "upstream_interfaces",
+          "steering_get",
+          "steering_apply",
+          "steering_stats",
           "core_logs",
+          "core_check",
+          "core_api",
+          "core_api_call",
           "core_status",
           "core_install",
           "core_select",

@@ -49,6 +49,9 @@ fn msg(key: &str) -> String {
         "ssCredentials" => "Shadowsocks 凭据无效",
         "ssCipher" => "此 Shadowsocks 加密方式暂不支持链接导入",
         "ssCipherSingBox" => "sing-box 不支持此 Shadowsocks 加密方式",
+        "ssCipherXray" => "Xray 不支持此 Shadowsocks 加密方式",
+        "xrayProtocol" => "Xray 不支持 Hysteria2 和 AnyTLS 分享链接，请改用 Mihomo 或 sing-box",
+        "xrayH2" => "Xray 已移除 HTTP/2 传输，请使用原生 JSON 配置 XHTTP 或改用其他传输",
         "vlessEncryption" => "VLESS encryption 暂不支持",
         "vlessFlow" => "此 VLESS flow 暂不支持",
         "vmessFlow" => "VMess 不接受 VLESS flow",
@@ -63,7 +66,7 @@ fn msg(key: &str) -> String {
         "protocol" => "支持 ss、vmess、vless、trojan、hysteria2 / hy2、anytls 分享链接；其他协议请使用原生 JSON",
         "portMissing" => "分享链接缺少节点端口",
         "vmessCipher" => "VMess 加密方式无效",
-        "driver" => "请选择 Mihomo 或 sing-box",
+        "driver" => "请选择 Mihomo、sing-box 或 Xray",
         "size" => "分享内容不能为空，且不能超过 256 KiB",
         "count" => "一次可导入 1–128 个节点",
         "options" => "高级设置必须是对象",
@@ -434,6 +437,9 @@ fn transport(n: &mut Map<String, Value>, q: &Map<String, Value>, driver: &str) -
     if driver == "mihomo" && is(&n["type"], "trojan") && is(&ty, "h2") {
         return fail("mihomoTrojan");
     }
+    if driver == "xray" && is(&ty, "h2") {
+        return fail("xrayH2");
+    }
     n.insert("transport".into(), json!({"type": ty, "path": path, "host": host, "service": service}));
     Ok(())
 }
@@ -592,6 +598,9 @@ fn parse_one(line: &str, driver: &str) -> Result<Map<String, Value>> {
                 if driver == "sing_box" && method == "aes-192-gcm" {
                     return fail("ssCipherSingBox");
                 }
+                if driver == "xray" && method == "aes-192-gcm" {
+                    return fail("ssCipherXray");
+                }
             }
             "vless" | "vmess" | "trojan" => {
                 allowed(q, &COMMON)?;
@@ -629,6 +638,7 @@ fn parse_one(line: &str, driver: &str) -> Result<Map<String, Value>> {
                     return fail("vision");
                 }
             }
+            "anytls" | "hysteria2" if driver == "xray" => return fail("xrayProtocol"),
             "anytls" => {
                 allowed(q, &["sni", "insecure", "allowInsecure", "alpn", "fp", "security", "type", "headerType"])?;
                 let security = qv(q, "security");
@@ -695,7 +705,7 @@ fn starts_like_uri(source: &str) -> bool {
 
 /// Every node of a share text (links, or Base64 of them).
 pub fn parse(value: &Value, driver: &str) -> Result<Vec<Map<String, Value>>> {
-    if driver != "mihomo" && driver != "sing_box" {
+    if !matches!(driver, "mihomo" | "sing_box" | "xray") {
         return fail("driver");
     }
     let raw = js::string(js::or(value, &json!("")));
@@ -847,7 +857,61 @@ pub fn metadata(value: &Value) -> Result<Value> {
     }))
 }
 
+/// An Xray outbound. Chains dial through `streamSettings.sockopt.dialerProxy`.
+fn xray_outbound(n: &Map<String, Value>, tag: &str) -> Value {
+    let get = |key: &str| n.get(key).cloned().unwrap_or(Value::Null);
+    let ty = js::string(&get("type"));
+    let (protocol, settings) = match ty.as_str() {
+        "ss" => ("shadowsocks", json!({"servers": [{"address": get("server"), "port": get("port"), "method": get("method"), "password": get("password")}]})),
+        "trojan" => ("trojan", json!({"servers": [{"address": get("server"), "port": get("port"), "password": get("password")}]})),
+        "vmess" => ("vmess", json!({"vnext": [{"address": get("server"), "port": get("port"), "users": [{"id": get("uuid"), "security": get("cipher")}]}]})),
+        _ => {
+            let mut user = json!({"id": get("uuid"), "encryption": "none"});
+            if truthy(&get("flow")) {
+                user["flow"] = get("flow");
+            }
+            ("vless", json!({"vnext": [{"address": get("server"), "port": get("port"), "users": [user]}]}))
+        }
+    };
+    let t = get("transport");
+    let network = if truthy(&t) { js::string(&t["type"]) } else { "tcp".to_string() };
+    let mut stream = json!({"network": network});
+    if network == "ws" {
+        stream["wsSettings"] = json!({"path": t["path"]});
+        if truthy(&t["host"]) {
+            stream["wsSettings"]["host"] = t["host"].clone();
+        }
+    } else if network == "grpc" {
+        stream["grpcSettings"] = json!({"serviceName": t["service"]});
+    }
+    let tls = get("tls");
+    if truthy(&tls) {
+        if truthy(g(&tls, "reality")) {
+            stream["security"] = json!("reality");
+            stream["realitySettings"] = json!({"serverName": tls["server_name"], "fingerprint": tls["fingerprint"],
+                "publicKey": tls["reality"]["public_key"], "shortId": tls["reality"]["short_id"]});
+        } else {
+            stream["security"] = json!("tls");
+            let mut s = json!({"serverName": tls["server_name"]});
+            if js::is_true(&tls["insecure"]) {
+                s["allowInsecure"] = json!(true);
+            }
+            if truthy(g(&tls, "alpn")) {
+                s["alpn"] = tls["alpn"].clone();
+            }
+            if truthy(g(&tls, "fingerprint")) {
+                s["fingerprint"] = tls["fingerprint"].clone();
+            }
+            stream["tlsSettings"] = s;
+        }
+    }
+    json!({"tag": tag, "protocol": protocol, "settings": settings, "streamSettings": stream})
+}
+
 fn proxy(n: &Map<String, Value>, driver: &str, tag: &str) -> Value {
+    if driver == "xray" {
+        return xray_outbound(n, tag);
+    }
     let m = driver == "mihomo";
     let get = |key: &str| n.get(key).cloned().unwrap_or(Value::Null);
     let ty = js::string(&get("type"));
@@ -968,21 +1032,25 @@ fn proxy(n: &Map<String, Value>, driver: &str, tag: &str) -> Value {
 
 /// A chain dials veer-hop-1 from the uplink; each later hop and finally
 /// veer-node connect through the previous hop (sing-box detour, Mihomo
-/// dialer-proxy).
+/// dialer-proxy, Xray sockopt.dialerProxy).
 fn chain(nodes: &[Map<String, Value>], v: &Value) -> (Value, Vec<Value>) {
     let driver = js::string(&v["driver"]);
-    let key = if driver == "mihomo" { "dialer-proxy" } else { "detour" };
+    let through = |p: &mut Value, front: String| match driver.as_str() {
+        "mihomo" => p["dialer-proxy"] = json!(front),
+        "xray" => p["streamSettings"]["sockopt"] = json!({"dialerProxy": front}),
+        _ => p["detour"] = json!(front),
+    };
     let mut hops = Vec::new();
     for (i, index) in js::array(g(v, "via")).iter().enumerate() {
         let mut p = proxy(&nodes[js::number(index) as usize], &driver, &format!("veer-hop-{}", i + 1));
         if i > 0 {
-            p[key] = json!(format!("veer-hop-{i}"));
+            through(&mut p, format!("veer-hop-{i}"));
         }
         hops.push(p);
     }
     let mut main = proxy(&nodes[js::number(&v["selected"]) as usize], &driver, "veer-node");
     if !hops.is_empty() {
-        main[key] = json!(format!("veer-hop-{}", hops.len()));
+        through(&mut main, format!("veer-hop-{}", hops.len()));
     }
     (main, hops)
 }
@@ -1023,6 +1091,9 @@ pub fn generate(value: &Value) -> Result<Value> {
         }
         return Ok(c);
     }
+    if driver == "xray" {
+        return Ok(xray_config(main, hops, o));
+    }
     let mut outbounds = vec![main, json!({"type": "direct", "tag": "direct"})];
     outbounds.extend(hops);
     let mut c = json!({"log": {"level": "warn"}, "outbounds": outbounds,
@@ -1045,4 +1116,35 @@ pub fn generate(value: &Value) -> Result<Value> {
     }
     c["route"]["rules"] = Value::Array(rules);
     Ok(c)
+}
+
+/// Xray routes to its first outbound (veer-node) unless a rule matches. Its
+/// own resolver (tag veer-dns) asks the bootstrap server directly, or with
+/// the DNS hijack the proxy DNS through the node; clients' DNS then goes to
+/// that resolver. Domain rules need sniffing on Veer's TUN: the placeholder
+/// inbound carries it and the driver moves it onto the TUN it creates.
+fn xray_config(main: Value, hops: Vec<Value>, o: &Value) -> Value {
+    let cidrs = js::array(&o["direct_cidrs"]);
+    let domains = js::array(&o["direct_domains"]);
+    let dns_hijack = js::is_true(&o["dns_hijack"]);
+    let mut outbounds = vec![main, json!({"tag": "direct", "protocol": "freedom"})];
+    outbounds.extend(hops);
+    let server = if dns_hijack { &o["proxy_dns"] } else { &o["bootstrap_dns"] };
+    let mut rules = vec![json!({"inboundTag": ["veer-dns"], "outboundTag": if dns_hijack { "veer-node" } else { "direct" }})];
+    if dns_hijack {
+        outbounds.push(json!({"tag": "dns-out", "protocol": "dns"}));
+        rules.push(json!({"port": "53", "outboundTag": "dns-out"}));
+    }
+    if !cidrs.is_empty() {
+        rules.push(json!({"ip": cidrs, "outboundTag": "direct"}));
+    }
+    let mut c = json!({"log": {"loglevel": "warning"}, "outbounds": outbounds,
+        "dns": {"servers": [server], "queryStrategy": "UseIPv4", "tag": "veer-dns"}});
+    if !domains.is_empty() {
+        let list: Vec<Value> = domains.iter().map(|d| json!(format!("domain:{}", js::string(d)))).collect();
+        rules.push(json!({"domain": list, "outboundTag": "direct"}));
+        c["inbounds"] = json!([{"tag": "veer-vpn", "protocol": "tun", "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}}]);
+    }
+    c["routing"] = json!({"domainStrategy": "AsIs", "rules": rules});
+    c
 }

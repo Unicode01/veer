@@ -14,12 +14,22 @@
 //! entries have no event: MAP_TIMER reads them every MAP_CHECK_MS and puts
 //! back what the last check or install wrote (two map reads per exit, no
 //! link or record reads).
+//!
+//! steer.rs declares every applied exit as an egress target and steers LAN
+//! devices into exits with the vpn_steer hook. A profile with role
+//! "service" runs a core for its listeners only (service.rs); coreconf.rs
+//! and inbounds.rs build every managed core's configuration.
 
 #![recursion_limit = "256"]
 
+pub mod coreconf;
 pub mod drivers;
 pub mod health;
+pub mod inbounds;
+pub mod service;
 pub mod share;
+pub mod steer;
+pub mod wgserver;
 
 use std::collections::BTreeMap;
 
@@ -48,6 +58,7 @@ const MAP_CHECK_MS: u64 = 5000;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60000;
 const KFUNCS_FEATURE: &str = "dataplane.kfuncs.handoff.v1";
+const CONFIG_JSON_FEATURE: &str = "control.process.config_json.v1";
 const DIRECT_FEATURE: &str = "dataplane.kfuncs.handoff_ingress.v1";
 
 /// Errors the page can explain start with a stable [code]; the WebUI
@@ -72,11 +83,29 @@ pub struct VpnCore {
     expected_maps: BTreeMap<String, Expected>,
     /// Retry delay per exit key whose last repair failed.
     retry_delays: BTreeMap<String, u64>,
+    /// The vpn_steer entries last written or found, or None when unknown.
+    steer_written: Option<BTreeMap<(String, String), String>>,
+    /// The generation written to steer_config with them.
+    steer_generation: u64,
+    /// Whether the steer hook is bound.
+    steer_active: bool,
+    /// Set while a reconcile or repair applies several exits: they sync the
+    /// steering once at the end.
+    steer_batch: bool,
 }
 
 impl Plugin for VpnCore {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(VpnCore { features: None, changing: false, expected_maps: BTreeMap::new(), retry_delays: BTreeMap::new() })
+        Ok(VpnCore {
+            features: None,
+            changing: false,
+            expected_maps: BTreeMap::new(),
+            retry_delays: BTreeMap::new(),
+            steer_written: None,
+            steer_generation: 0,
+            steer_active: false,
+            steer_batch: false,
+        })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
@@ -194,6 +223,11 @@ fn driver_of(p: &Value) -> &str {
 
 fn is_wireguard(p: &Value) -> bool {
     driver_of(p) == "wireguard"
+}
+
+/// An exit: a WAN with a slot, as opposed to a service core or a WireGuard server.
+fn is_exit_plan(p: &Value) -> bool {
+    !service::is_service(p) && !wgserver::is_server(p)
 }
 
 fn is_legacy(lease: &Value) -> bool {
@@ -606,6 +640,18 @@ impl<'a> Ctx<'a> {
         let key = profile_key(g(&payload, "key"))?;
         let id = js::string(g(g(c, "action"), "id"));
         match id.as_str() {
+            "steering_get" => return self.steering_get(),
+            "steering_apply" => return self.steering_apply(&payload),
+            "steering_stats" => return self.steering_stats(),
+            "core_check" => return self.core_check(&key),
+            "wg_peer_add" => return self.wg_peer_add(&key, &payload),
+            "wg_peer_remove" => return self.wg_peer_remove(&key, &payload),
+            "wg_peer_config" => return self.wg_peer_config(&key, &payload),
+            "wg_peer_forget_key" => return self.wg_peer_forget_key(&key, &payload),
+            "core_api" | "core_api_call" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return self.core_api(&key, &payload, id == "core_api_call", read_only);
+            }
             "health_status" => return self.health_all(),
             "health_settings" | "health_check" => {
                 if self.host.resources_get("profiles", &key)?.is_none() {
@@ -652,15 +698,18 @@ impl<'a> Ctx<'a> {
                     return Ok(json!({"mode": "empty"}));
                 };
                 let driver = text(g(&record, "data"), "driver").to_string();
-                if driver != "mihomo" && driver != "sing_box" {
+                if !matches!(driver.as_str(), "mihomo" | "sing_box" | "xray") {
                     return Ok(json!({"mode": "empty"}));
                 }
                 let name = js::string(js::or(g(g(&record, "data"), "config_secret"), &json!(format!("core_{key}"))));
                 let Some(saved) = self.secret_get(&name)?.filter(|s| !s.is_empty()) else {
                     return Ok(json!({"mode": "empty"}));
                 };
-                let parsed: Value = serde_json::from_str(&saved).map_err(|err| Error::msg(err.to_string()))?;
-                let form = share::metadata(&parsed)?;
+                // A native Mihomo configuration may be YAML.
+                let Ok(parsed) = serde_json::from_str::<Value>(&saved) else {
+                    return Ok(json!({"mode": "native"}));
+                };
+                let form = coreconf::metadata(&parsed)?;
                 if truthy(g(&form, "driver")) && text(&form, "driver") != driver {
                     return Err(fail("core_config_invalid", "Saved node configuration belongs to another core"));
                 }
@@ -671,7 +720,7 @@ impl<'a> Ctx<'a> {
             "core_logs" => {
                 let leases = self.all_leases()?;
                 let driver = leases.get(&key).filter(|lease| truthy(lease)).map(|lease| text(g(lease, "plan"), "driver").to_string()).unwrap_or_default();
-                if driver != "mihomo" && driver != "sing_box" {
+                if !matches!(driver.as_str(), "mihomo" | "sing_box" | "xray") {
                     bail!("No managed proxy core for this profile");
                 }
                 let logs = self.host.call("process.logs", json!([format!("vpn_{key}")]))?;
@@ -711,38 +760,79 @@ impl<'a> Ctx<'a> {
         let name = if truthy(g(payload, "name")) { token(g(payload, "name"))? } else { format!("core_{key}") };
         let format = g(payload, "format");
         if is_str(format, "links") {
-            let driver = text(payload, "driver").to_string();
+            let driver = drivers::driver(g(payload, "driver"))?;
+            // A missing Secret parses as null, an unreadable one fails.
+            let previous = match self.secret_get(&name)? {
+                None => Value::Null,
+                Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+            };
+            let same = coreconf::is_managed(&previous) && eq(g(&previous, "driver"), &json!(driver));
             let mut source = js::string(js::or(g(payload, "value"), &json!(""))).trim().to_string();
-            if source.is_empty() {
-                // A missing Secret parses as null, an unreadable one fails.
-                let previous = match self.secret_get(&name)? {
-                    None => Value::Null,
-                    Some(text) => serde_json::from_str::<Value>(&text).map_err(|_| fail("links_required", "请先导入分享链接"))?,
-                };
-                if !truthy(&previous) || !eq(g(&previous, "veer_proxy"), &json!(1)) || !eq(g(&previous, "driver"), g(payload, "driver")) {
+            if source.is_empty() && !js::is_true(g(payload, "clear_links")) && same {
+                source = js::string(js::or(g(&previous, "links"), &json!(""))).trim().to_string();
+            }
+            let old_inbounds = if same { g(&previous, "inbounds").clone() } else { Value::Null };
+            let listeners = if js::has_own(payload, "inbounds") {
+                inbounds::normalize(g(payload, "inbounds"), &old_inbounds, &driver)?
+            } else {
+                // Listeners of another core are not carried over.
+                inbounds::normalize(&old_inbounds, &old_inbounds, &driver)?
+            };
+            let overlay = if js::has_own(payload, "overlay") {
+                js::string(js::or(g(payload, "overlay"), &json!(""))).trim().to_string()
+            } else if same {
+                js::string(js::or(g(&previous, "overlay"), &json!("")))
+            } else {
+                String::new()
+            };
+            coreconf::overlay(&overlay)?;
+            if source.is_empty() && listeners.is_empty() {
+                if truthy(&previous) && !same {
                     return Err(fail("links_required", "请为当前核心重新导入分享链接"));
                 }
-                source = js::string(g(&previous, "links"));
+                return Err(fail("links_required", "请导入分享链接，或添加至少一个入站"));
             }
-            let imported = share::create(&driver, &json!(source), g(payload, "selected"), g(payload, "options"), g(payload, "via"))?;
-            // Validate both parsing and generation before replacing any saved Secret.
-            share::generate(&imported)?;
+            let mut imported = if source.is_empty() {
+                json!({"veer_proxy": 1, "driver": driver, "links": "", "options": share::options(g(payload, "options"))?})
+            } else {
+                share::create(&driver, &json!(source), g(payload, "selected"), g(payload, "options"), g(payload, "via"))?
+            };
+            if !listeners.is_empty() {
+                imported["inbounds"] = json!(listeners);
+            }
+            if !overlay.is_empty() {
+                imported["overlay"] = json!(overlay);
+            }
+            // Validate parsing, listeners and the merged result before replacing any saved Secret.
+            coreconf::generate(&imported)?;
             self.secret_set(&name, &imported.to_string())?;
-            return Ok(json!({"stored": true, "form": share::metadata(&imported)?}));
+            return Ok(json!({"stored": true, "form": coreconf::metadata(&imported)?}));
         }
         if truthy(format) && !is_str(format, "native") {
             return Err(fail("core_config_invalid", "Unsupported core configuration format"));
         }
         let config = js::string(js::or(g(payload, "value"), &json!("")));
-        let parsed = serde_json::from_str::<Value>(&config).ok().filter(Value::is_object);
-        let Some(parsed) = parsed else {
-            return Err(fail("core_config_invalid", "Core configuration must be a JSON object"));
-        };
-        if !g(&parsed, "veer_proxy").is_null() {
-            return Err(fail("core_config_invalid", "Use the sharing-link import format for managed node configurations"));
-        }
-        if config.len() > 768 * 1024 {
+        if config.len() > coreconf::CONFIG_MAX {
             return Err(fail("core_config_invalid", "Core configuration exceeds 768 KiB"));
+        }
+        let parsed = serde_json::from_str::<Value>(&config).ok().filter(Value::is_object);
+        match parsed {
+            Some(parsed) => {
+                if !g(&parsed, "veer_proxy").is_null() {
+                    return Err(fail("core_config_invalid", "Use the sharing-link import format for managed node configurations"));
+                }
+            }
+            None => {
+                let driver = if truthy(g(payload, "driver")) {
+                    js::string(g(payload, "driver"))
+                } else {
+                    self.host.resources_get("profiles", key)?.map(|r| text(g(&r, "data"), "driver").to_string()).unwrap_or_default()
+                };
+                if driver != "mihomo" {
+                    return Err(fail("core_config_invalid", "Core configuration must be a JSON object"));
+                }
+                coreconf::mihomo_yaml(&config, &[], &Map::new())?;
+            }
         }
         self.secret_set(&name, &config)?;
         Ok(json!({"stored": true}))
@@ -752,6 +842,25 @@ impl<'a> Ctx<'a> {
         if self.st.changing {
             return Ok(());
         }
+        self.st.steer_batch = true;
+        let outcome = self.reconcile_exits();
+        self.st.steer_batch = false;
+        self.sync_steering();
+        self.arm_steer_check()?;
+        outcome
+    }
+
+    /// Steering without an applied exit still blackholes its devices, so its
+    /// maps are checked even when arm_repair stopped MAP_TIMER.
+    fn arm_steer_check(&mut self) -> Result<()> {
+        if self.st.steer_active && !self.host.timer_pending(MAP_TIMER)? {
+            self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
+        }
+        Ok(())
+    }
+
+    /// Applies every active exit again; steering syncs once afterwards.
+    fn reconcile_exits(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         let mut failed = Vec::new();
         let leases = self.all_leases()?;
@@ -780,12 +889,25 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// Steering follows the applied exits; its failure never fails the exit
+    /// change that caused it, and the map check or next change retries it.
+    fn sync_steering(&mut self) {
+        if self.st.steer_batch {
+            return;
+        }
+        if let Err(err) = self.steer_sync() {
+            self.st.steer_written = None;
+            self.host.error(&format!("Steering sync failed: {err}"));
+        }
+    }
+
     fn on_timer(&mut self, name: &str) -> Result<()> {
         if name == health::HEALTH_TIMER || name == health::HEALTH_DONE_TIMER {
             return self.health_tick();
         }
         if name == MAP_TIMER {
-            return self.check_maps();
+            self.check_maps()?;
+            return self.steer_check();
         }
         // Stop timers this version no longer arms, such as wg_repair from 0.9.0.
         if name != REPAIR_TIMER && name != EVENT_TIMER && name != RETRY_TIMER {
@@ -794,6 +916,14 @@ impl<'a> Ctx<'a> {
             }
             return Ok(());
         }
+        self.st.steer_batch = true;
+        let outcome = self.repair_exits();
+        self.st.steer_batch = false;
+        self.sync_steering();
+        outcome
+    }
+
+    fn repair_exits(&mut self) -> Result<()> {
         let mut failed = Vec::new();
         let leases = self.all_leases()?;
         for key in chain_order(&leases) {
@@ -802,6 +932,13 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let p = g(&lease, "plan").clone();
+            if service::is_service(&p) || wgserver::is_server(&p) {
+                let repaired = if service::is_service(&p) { self.repair_service(&key, &lease)? } else { self.repair_server(&key, &lease)? };
+                if !repaired {
+                    failed.push(key.clone());
+                }
+                continue;
+            }
             if !is_wireguard(&p) {
                 if !self.repair_tun(&key, &lease)? {
                     failed.push(key.clone());
@@ -911,11 +1048,14 @@ impl<'a> Ctx<'a> {
         let mut failures = Vec::new();
         // Chained exits first, so no core keeps dialing through a removed front.
         let leases = self.all_leases()?;
+        self.st.steer_batch = true;
         for key in chain_order(&leases).into_iter().rev() {
             if let Err(err) = self.teardown(&key) {
                 failures.push(format!("{key}: {err}"));
             }
         }
+        self.st.steer_batch = false;
+        self.sync_steering();
         if !failures.is_empty() {
             bail!("VPN cleanup incomplete: {}", failures.join("; "));
         }
@@ -928,7 +1068,12 @@ impl<'a> Ctx<'a> {
         self.st.expected_maps.retain(|k, _| leases.get(k).map(|lease| flag(lease, "active")).unwrap_or(false));
         if leases.values().any(|lease| flag(lease, "active")) {
             self.host.timer_set_interval(REPAIR_TIMER, SAFETY_REPAIR_MS, &json!({}))?;
-            self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
+            // A service has no TC map entries; steering re-arms the check itself.
+            if leases.values().any(|lease| flag(lease, "active") && is_exit_plan(g(lease, "plan"))) {
+                self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
+            } else if !self.st.steer_active {
+                self.host.timer_clear(MAP_TIMER)?;
+            }
             // Whatever was just applied gets one check soon: a TUN that is
             // still negotiating or an apply that failed is then retried from there.
             if leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending")) {
@@ -1032,6 +1177,9 @@ impl<'a> Ctx<'a> {
 
     fn normalize(&self, key: &str, raw: &Value) -> Result<Value> {
         let raw = if truthy(raw) { raw.clone() } else { json!({}) };
+        if truthy(g(&raw, "role")) && !is_str(g(&raw, "role"), "exit") {
+            return Err(fail("role_invalid", "A WireGuard profile is an exit"));
+        }
         if truthy(g(&raw, "upstream_ip")) && !is_str(g(&raw, "driver"), "sing_box") {
             return Err(fail("upstream_ip_singbox_only", "出站 IP 仅支持 sing-box"));
         }
@@ -1140,8 +1288,11 @@ impl<'a> Ctx<'a> {
     /// TUN drivers share the same WAN and TC adapter as kernel WireGuard.
     fn normalize_tun(&self, key: &str, raw: &Value) -> Result<Value> {
         let driver = js::string(g(raw, "driver"));
-        if !["mihomo", "sing_box", "tun"].contains(&driver.as_str()) {
+        if !["mihomo", "sing_box", "xray", "tun"].contains(&driver.as_str()) {
             bail!("Unsupported VPN driver");
+        }
+        if truthy(g(raw, "role")) && !is_str(g(raw, "role"), "exit") {
+            return Err(fail("role_invalid", "Unknown profile role"));
         }
         if truthy(g(raw, "upstream_ip")) && driver != "sing_box" {
             return Err(fail("upstream_ip_singbox_only", "出站 IP 仅支持 sing-box"));
@@ -1188,26 +1339,7 @@ impl<'a> Ctx<'a> {
         if !external && (!truthy(g(raw, "upstream_interface")) || [&interface, &local, &pipeline].contains(&&upstream)) {
             return Err(fail("upstream_invalid", "Select a separate physical or PPPoE upstream_interface"));
         }
-        let mut upstream_ip = js::string(js::or(g(raw, "upstream_ip"), &json!(""))).trim().to_string();
-        if !upstream_ip.is_empty() {
-            // Bind an address already owned by the selected uplink; never create
-            // an address, route or NAT rule to make a source binding appear to work.
-            upstream_ip = address_text(&address(&json!(upstream_ip))?);
-            let link = self.host.call("net.link.get", json!([upstream]))?;
-            let mut owned = false;
-            for value in js::array(g(&link, "addresses")) {
-                let text = js::string(&value);
-                if address(&json!(text.split('/').next().unwrap_or(""))).map(|bytes| address_text(&bytes) == upstream_ip).unwrap_or(false) {
-                    owned = true;
-                    break;
-                }
-                // A malformed address in the list throws in the script too.
-                address(&json!(text.split('/').next().unwrap_or("")))?;
-            }
-            if !owned {
-                return Err(fail("upstream_ip_not_owned", "出站 IP 不属于所选出站接口"));
-            }
-        }
+        let upstream_ip = if truthy(g(raw, "upstream_ip")) { self.owned_upstream_ip(&upstream, g(raw, "upstream_ip"))? } else { String::new() };
         let managed = if !external && !truthy(g(raw, "core_path")) { self.host.call("process.binaryStatus", json!([driver]))? } else { Value::Null };
         let core_path = if external {
             String::new()
@@ -1218,10 +1350,14 @@ impl<'a> Ctx<'a> {
         let config_secret = if truthy(g(raw, "config_secret")) { token(g(raw, "config_secret"))? } else { format!("core_{key}") };
         let max_restarts = integer(g(raw, "max_restarts"), 0.0, 10.0, Some(3.0))? as i64;
         let startup_timeout = integer(g(raw, "startup_timeout_seconds"), 1.0, 300.0, Some(30.0))? as i64;
+        let controller = matches!(driver.as_str(), "mihomo" | "sing_box") && !js::is_false(g(raw, "controller"));
         let mut settings = json!({"driver": driver, "slot": slot, "mtu": mtu, "addresses": addresses, "upstream_interface": upstream,
             "core_path": core_path, "config_secret": config_secret, "max_restarts": max_restarts, "startup_timeout_seconds": startup_timeout});
         if !upstream_ip.is_empty() {
             settings["upstream_ip"] = json!(upstream_ip);
+        }
+        if !controller && !external && driver != "xray" {
+            settings["controller"] = json!(false);
         }
         if external {
             settings["tun_interface"] = json!(interface);
@@ -1232,7 +1368,24 @@ impl<'a> Ctx<'a> {
             "handoff_mode": if self.direct { "direct" } else { "segmented_veth" },
             "addresses": addresses, "remote_routes": [], "upstream_interface": upstream, "upstream_ip": upstream_ip,
             "core_path": core_path, "config_secret": config_secret, "max_restarts": max_restarts,
-            "startup_timeout_seconds": startup_timeout, "settings": settings}))
+            "startup_timeout_seconds": startup_timeout, "controller": controller, "settings": settings}))
+    }
+
+    /// An outbound source address already owned by the selected uplink;
+    /// never create an address, route or NAT rule to make a source binding
+    /// appear to work.
+    fn owned_upstream_ip(&self, upstream: &str, raw: &Value) -> Result<String> {
+        let upstream_ip = address_text(&address(&json!(js::string(raw).trim()))?);
+        let link = self.host.call("net.link.get", json!([upstream]))?;
+        for value in js::array(g(&link, "addresses")) {
+            let text = js::string(&value);
+            if address(&json!(text.split('/').next().unwrap_or(""))).map(|bytes| address_text(&bytes) == upstream_ip).unwrap_or(false) {
+                return Ok(upstream_ip);
+            }
+            // A malformed address in the list throws in the script too.
+            address(&json!(text.split('/').next().unwrap_or("")))?;
+        }
+        Err(fail("upstream_ip_not_owned", "出站 IP 不属于所选出站接口"))
     }
 
     // -------------------------------------------------------- links
@@ -1411,7 +1564,7 @@ impl<'a> Ctx<'a> {
         let mut names = Vec::new();
         let mut outgoing = Vec::new();
         for (key, lease) in &self.all_leases()? {
-            if Some(key.as_str()) != exclude && flag(lease, "active") && !is_legacy(lease) {
+            if Some(key.as_str()) != exclude && flag(lease, "active") && !is_legacy(lease) && is_exit_plan(g(lease, "plan")) {
                 let plan = g(lease, "plan");
                 names.push(plan["interface"].clone());
                 if text(plan, "handoff_mode") == "direct" {
@@ -1425,7 +1578,7 @@ impl<'a> Ctx<'a> {
         // hooks before 0.9.1, would otherwise fill the two-record resource.
         for record in js::array(&self.host.call("resources.list", json!(["hook_bindings", {"limit": 8}]))?) {
             let key = js::string(g(&record, "key"));
-            if key != HOOK_IN && key != HOOK_DIRECT_OUT {
+            if key != HOOK_IN && key != HOOK_DIRECT_OUT && key != steer::HOOK && key != steer::HOOK_REPLY {
                 self.host.resources_delete("hook_bindings", &key)?;
             }
         }
@@ -1514,7 +1667,15 @@ impl<'a> Ctx<'a> {
         self.st.changing = true;
         let outcome = (|| -> Result<Value> {
             let tun = truthy(raw) && truthy(g(raw, "driver")) && !is_str(g(raw, "driver"), "wireguard");
-            let result = if tun { self.apply_tun_profile(key, raw, explicit)? } else { self.apply_profile(key, raw, explicit)? };
+            let result = if truthy(raw) && is_str(g(raw, "role"), "service") {
+                self.apply_service(key, raw, explicit)?
+            } else if truthy(raw) && is_str(g(raw, "role"), "server") {
+                self.apply_server(key, raw, explicit)?
+            } else if tun {
+                self.apply_tun_profile(key, raw, explicit)?
+            } else {
+                self.apply_profile(key, raw, explicit)?
+            };
             if explicit {
                 self.record_applied(key, raw, revision)?;
             }
@@ -1522,6 +1683,10 @@ impl<'a> Ctx<'a> {
             Ok(result)
         })();
         self.st.changing = before;
+        if !before {
+            self.sync_steering();
+            self.arm_steer_check()?;
+        }
         outcome
     }
 
@@ -1531,14 +1696,14 @@ impl<'a> Ctx<'a> {
     fn record_applied(&self, key: &str, raw: &Value, revision: &Value) -> Result<()> {
         let mut applied = json!({"profile_revision": if revision.is_number() { revision.clone() } else { json!(0) }, "node": null});
         let driver = text(raw, "driver");
-        if driver == "mihomo" || driver == "sing_box" {
+        if matches!(driver, "mihomo" | "sing_box" | "xray") {
             let summary = (|| -> Option<Value> {
                 let name = js::string(js::or(g(raw, "config_secret"), &json!(format!("core_{key}"))));
                 let saved: Value = serde_json::from_str(&self.secret_get(&name).ok()??).ok()?;
                 if !eq(g(&saved, "veer_proxy"), &json!(1)) {
                     return None;
                 }
-                let form = share::metadata(&saved).ok()?;
+                let form = coreconf::metadata(&saved).ok()?;
                 let nodes = js::array(g(&form, "nodes"));
                 let node = nodes.get(js::number(js::or(g(&form, "selected"), &json!(0))) as usize)?;
                 let summary = |n: &Value| json!({"name": js::string(js::or(g(n, "name"), &json!(""))), "type": js::string(js::or(g(n, "type"), &json!("")))});
@@ -1788,7 +1953,7 @@ impl<'a> Ctx<'a> {
                     reserve(vec![dst.clone()])?;
                 }
             }
-            for r in js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 8}]))?) {
+            for r in js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 16}]))?) {
                 if text(&r, "key") != text(p, "key") {
                     reserve(js::array(g(g(&r, "data"), "addresses")))?;
                 }
@@ -1853,6 +2018,12 @@ impl<'a> Ctx<'a> {
     }
 
     fn start_core(&self, key: &str, p: &Value, spec: &Value) -> Result<Value> {
+        if js::array(&spec["args"]).iter().any(|a| js::string(a).contains("{config.json}")) {
+            let info = self.host.call("plugin.host", json!([]))?;
+            if !js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(CONFIG_JSON_FEATURE)) {
+                return Err(fail("core_format_unsupported", "此 Veer 版本不能为 Xray 提供 config.json 配置文件，请先升级 Veer"));
+            }
+        }
         self.host.call("process.start", json!([{"id": format!("vpn_{key}"), "command": spec["command"], "args": spec["args"], "config": spec["config"],
             "restart": "on-failure", "max_restarts": p["max_restarts"], "stop_timeout_ms": 1000}]))
     }
@@ -1897,15 +2068,15 @@ impl<'a> Ctx<'a> {
         // Build and validate before changing any network state. Active core
         // configs are encrypted separately so draft edits do not change recovery.
         let mut spec = Value::Null;
+        let mut controller_port = Value::Null;
+        let mut ctl = None;
         if managed {
-            let active = if !explicit && truthy(&old) { self.secret_get(&format!("active_{key}"))?.unwrap_or_default() } else { String::new() };
-            spec = if !active.is_empty() {
-                let args = if text(&p, "driver") == "mihomo" { json!(["-d", ".", "-f", "{config}"]) } else { json!(["run", "-c", "{config}"]) };
-                json!({"command": p["core_path"], "args": args, "config": active})
-            } else {
-                let saved = self.secret_get(text(&p, "config_secret"))?;
-                drivers::build(&p, saved.as_deref())?
-            };
+            (spec, controller_port, ctl) = self.core_spec(key, &p, &old, &leases, explicit)?;
+            if !explicit {
+                if let Some(s) = &ctl {
+                    self.secret_set(&service::ctl_secret(key), s)?;
+                }
+            }
         }
         // Reconciliation of a healthy WAN must not withdraw it or reprepare
         // the boundary: that would disturb unrelated live flows on every
@@ -1943,6 +2114,7 @@ impl<'a> Ctx<'a> {
             ("local_ifindex", g(&old, "local_ifindex").clone()), ("process_started_at", g(&old, "process_started_at").clone()),
         ]);
         lease["upstream_ifindex"] = front_link.as_ref().filter(|_| front.is_some()).map(|l| l["ifindex"].clone()).unwrap_or(Value::Null);
+        lease["controller_port"] = controller_port.clone();
         self.set_lease(key, &lease)?;
         let outcome = (|| -> Result<Value> {
             self.suspend_tun(&p, &old)?;
@@ -1956,7 +2128,7 @@ impl<'a> Ctx<'a> {
                     if self.link(&interface)?.is_some() {
                         return Err(fail("tun_external_remains", "TUN remains after core stop; refusing to take over an external interface"));
                     }
-                    self.secret_set(&format!("active_{key}"), &js::string(&spec["config"]))?;
+                    self.store_active(key, &spec, &ctl)?;
                 }
                 // A rebuilt front boundary has a new ifindex: restart the
                 // chained core so no socket stays bound to the old one.
@@ -2153,6 +2325,10 @@ impl<'a> Ctx<'a> {
         self.st.changing = true;
         let outcome = self.teardown_profile(key);
         self.st.changing = before;
+        if !before {
+            self.sync_steering();
+            self.arm_steer_check()?;
+        }
         outcome
     }
 
@@ -2161,6 +2337,12 @@ impl<'a> Ctx<'a> {
             return Ok(());
         };
         let p = g(&lease, "plan").clone();
+        if service::is_service(&p) {
+            return self.teardown_service(key, &lease);
+        }
+        if wgserver::is_server(&p) {
+            return self.teardown_server(key, &lease);
+        }
         if !is_wireguard(&p) {
             return self.teardown_tun(key, &lease);
         }
@@ -2228,7 +2410,7 @@ impl<'a> Ctx<'a> {
         let mut names = profile_secrets(key, record.as_ref().map(|r| g(r, "data")).unwrap_or(&Value::Null));
         names.extend(profile_secrets(key, g(&lease, "settings")));
         let mut retained = Vec::new();
-        for r in js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 8}]))?) {
+        for r in js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 16}]))?) {
             if text(&r, "key") != key {
                 retained.extend(profile_secrets(text(&r, "key"), g(&r, "data")));
             }
@@ -2271,6 +2453,12 @@ impl<'a> Ctx<'a> {
             return Ok(json!({"phase": "down"}));
         };
         let p = g(&lease, "plan").clone();
+        if service::is_service(&p) {
+            return self.inspect_service(key, &lease);
+        }
+        if wgserver::is_server(&p) {
+            return self.inspect_server(key, &lease);
+        }
         let applied = self.host.kv_get(&format!("applied_{key}"))?;
         let mut base = json!({"driver": driver_of(&p), "interface": p["interface"], "wan_id": p["wan_id"], "local_interface": p["local"],
             "handoff_mode": js::or(g(&p, "handoff_mode"), &json!("segmented_veth")), "dataplane": self.dataplane(), "traffic": self.traffic(text(&p, "interface"))});
@@ -2402,6 +2590,9 @@ impl<'a> Ctx<'a> {
     pub fn health_path(&mut self, key: &str, worker_read: bool) -> Result<Value> {
         let leases = self.all_leases()?;
         let lease = leases.get(key).cloned().unwrap_or(Value::Null);
+        if !is_exit_plan(g(&lease, "plan")) {
+            return Ok(Value::Null);
+        }
         let status = self.status_record(key)?;
         let applied = status.as_ref().map(|s| text(g(s, "data"), "phase") == "applied").unwrap_or(false);
         if !truthy(&lease) || !flag(&lease, "active") || flag(&lease, "pending") || is_legacy(&lease) || !applied {
@@ -2631,20 +2822,23 @@ fn dependents(key: &str, leases: &Leases) -> Vec<String> {
 }
 
 fn profile_secrets(key: &str, data: &Value) -> Vec<String> {
-    let mut names = vec![format!("private_{key}"), format!("active_{key}"), format!("core_{key}"), format!("core_mihomo_{key}"), format!("core_sing_box_{key}")];
+    let mut names = vec![format!("private_{key}"), format!("active_{key}"), format!("ctl_{key}"), format!("core_{key}"), format!("core_mihomo_{key}"), format!("core_sing_box_{key}"), format!("core_xray_{key}")];
     if truthy(data) {
         if truthy(g(data, "config_secret")) {
             names.push(js::string(&data["config_secret"]));
         }
         for peer in js::array(g(data, "peers")) {
-            if truthy(g(&peer, "preshared_key_secret")) {
-                names.push(js::string(&peer["preshared_key_secret"]));
+            for field in ["preshared_key_secret", "key_secret"] {
+                if truthy(g(&peer, field)) {
+                    names.push(js::string(&peer[field]));
+                }
             }
         }
     }
     for i in 0..8 {
         names.push(format!("psk_{key}_{i}"));
     }
+    names.extend(wgserver::peer_secrets(key));
     names.retain(|name| token(&json!(name)).is_ok());
     names
 }

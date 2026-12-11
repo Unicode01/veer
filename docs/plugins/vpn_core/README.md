@@ -1,4 +1,4 @@
-# VPN WAN 插件
+# VPN 插件
 
 显式安装的 `lab` 插件，不默认打包。目录和插件 ID 为 `vpn_core`，WebUI 页面为 VPN。核心按管理员操作安装，不在启动时自动下载；已有 WG 的 WAN ID 和接口名保持不变。
 
@@ -27,6 +27,22 @@ WireGuard 地址须来自实际连接配置，页面不虚构默认地址。代�
 出口卡片显示运行信息：WireGuard 显示对端和最近握手，代理出口显示上次应用的节点和核心运行时长，所有出口显示隧道收发字节和数据路径（是否保留 GSO、veth 或单口边界、eBPF 或内核扩展）。页面打开时每 15 秒读取一次 `inspect`，只原地更新这些数值，不重建卡片。“详情”列出各对端的 endpoint、最近握手和收发字节；`inspect` 返回结构化的 `peers`、`traffic`、`process`、`node`，不再返回 `wg show` 的原始文本，也从不执行会输出私钥的 `wg show dump`。应用时记录资源修订号 `profile_revision`，草稿保存后尚未应用的出口在卡片上提示“有未应用的修改”并提供“应用”；拆除、删除和核心日志收在“更多”中。
 
 页面使用宿主的公共组件：顶部 KPI 条显示出口总数、就绪数、需处理数和隧道总流量，状态用宿主状态胶囊，接口和地址用等宽字体。代理出口的“实际出站接口”会列出本机接口作为候选（`upstream_interfaces` 查询，不含环回、VPN 隧道与边界、dummy 和虚拟机网卡），其后列出已应用出口的 WAN 边界（见下文“出口串联”，不列出正在编辑的出口自己），sing-box 的出站 IP 按所选接口给出地址候选；两者仍可手动填写，应用时照常校验。应用成功后提示应在出向 NAT 中选择的出口接口和源地址，“详情”中也列出这两项；插件页面目前不能直接跳转到出向 NAT 页面。
+
+## 分流、入站与服务端（0.15.0）
+
+0.15.0 起插件不只是出口适配器，设计与分期见 [VPN 插件 2.0](DESIGN-V2.md)。需要 Veer 提供 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.flow_evict.v1` 和 `dataplane.accounting.v1`。
+
+- **原生分流**：每个已应用的出口自动声明为 Veer 的出口目标（`egress_id` = 64000 + slot）。“分流”页签按入口接口、源 MAC 或源 IPv4/IPv6 地址把设备拉进某个出口，也可以设为 direct 排除；目的地址绕过名单走原来的出口。规则只改变命中出向 NAT 的 IPv4 包的出口，所以设备仍需要一条普通出向 NAT（例如 LAN 网桥 → 物理 WAN），不必再为每个出口另建出向 NAT。改规则时插件按 MAC / IP / 入口接口驱逐受影响的 flow，已建立的长连接立即换出口。有成员口的 LAN 网桥在成员口上分流（Veer 在成员口上做网桥的出向 NAT），只处理发往路由器的帧，网桥内设备之间的互访不受影响；页面上“分流接口”显示的就是这些成员口。
+- **fail-closed**：规则指向的出口未应用或已删除时包被丢弃（黑洞目标 64999），出口暂停、边界消失或核心崩溃时同样丢包，从不回落到默认 WAN。被拉进出口的设备默认阻断公网 IPv6（2000::/3，绕过名单除外），可按规则改为放行；IPv6 包按 MAC、IPv6 源前缀和接口匹配，只写 IPv4 源地址规则的设备，IPv6 不受影响。
+- **统计**：每条规则（设备）有去程 / 回程字节与包数，每个出口目标有收发字节和活跃 flow。计数随 Veer 重启归零。启用分流的入口接口不再走 flow cache（宿主规则），没有启用的规则时 Hook 不挂载，数据路径不变。
+- **角色**：profile 的 `role` 为 `exit`（默认，原有出口）、`service`（只运行 Mihomo / sing-box / Xray 核心和入站监听，不占 slot，可选上联接口）或 `server`（WireGuard 服务端）。
+- **入站监听**：socks、http、mixed、shadowsocks、vmess、vless、trojan、anytls、hysteria2、tuic、wireguard，按核心支持情况校验；入站凭据只存加密 Secret，不回填。没有用户的 socks / http / mixed 只能监听私网或环回地址。
+- **完整核心配置**：表单（分享链接 + 叠加配置）或原生模式（sing-box / Xray 为 JSON，Mihomo 为 JSON 或 YAML），dns、rules、providers、route 等原样生效，只有 TUN、出站接口和控制 API 由 Veer 覆盖。“检查配置”用已安装的核心执行它自己的检查。
+- **控制 API**：Mihomo / sing-box 的控制 API 只监听 127.0.0.1（39090..39121），secret 每次应用轮换、只存 Secret；页面经 vpn_core 的鉴权动作访问白名单路径，只读模式下只允许读取和测速。Xray 第一期不开放控制 API。
+- **WireGuard 服务端**：接口 `vwg<标识>`，多 Peer，插件生成客户端密钥并分配地址，客户端配置可复制或在页面生成二维码（本地生成，不经网络）；可选 masquerade 由插件自己的 nftables 表 `inet veer_vpn_<标识>` 完成。宿主防火墙需放行监听的 UDP 端口。
+- **Xray**：官方 Release（zip，需要 Veer 声明 `control.process_binaries.zip.v1`；启动需要 `control.process.config_json.v1`，同属 SDK 契约 23）安装、校验、切换与回滚，支持出口、服务和入站；分享链接支持 vless / vmess / trojan / shadowsocks（tcp / ws / grpc，tls / reality）。Xray 出口需要带 TUN 入站的版本（v26 起）。包内的 geoip / geosite 数据不安装。经 Xray 的 VLESS / VMess / Trojan / Shadowsocks / WireGuard 入站进来的连接，Xray 默认不允许访问私网和保留地址（它自己的安全策略）；需要远程访问局域网时，在原生配置里为 direct 出站加允许规则。
+
+所有新写操作（分流应用、服务端 Peer 增删、核心配置与控制 API 写调用）都遵守只读模式。
 
 ## 链路健康检测（0.8.0）
 

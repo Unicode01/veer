@@ -48,3 +48,52 @@ test('WG import separates credentials from profile data and reports unsupported 
 test('WG import rejects executable hooks, malformed sections and oversize input',()=>{
   for(const text of ['[Interface]\nPostUp = ip route add default dev wg0','[Interface]\nTable = 123','[Interface]\n[Interface]','Endpoint = 1.2.3.4:5','x'.repeat(131073)]) assert.throws(()=>M.importWG(text));
 });
+
+test('Xray is a core driver with exit and service roles but no control API',()=>{
+  assert.deepEqual(M.cores,['mihomo','sing_box','xray']);assert.deepEqual(M.controllers,['mihomo','sing_box']);
+  assert.deepEqual(M.roles('xray'),['exit','service']);assert.deepEqual(M.roles('wireguard'),['exit','server']);assert.deepEqual(M.roles('tun'),['exit']);
+  const p=M.profile({driver:'xray',slot:1,mtu:1420,upstream_interface:'eth0',upstream_ip:'192.0.2.9',controller:true},{config_secret:'core_xray_home'},[],'home');
+  assert.deepEqual(p,{config_secret:'core_xray_home',driver:'xray',slot:1,mtu:1420,upstream_interface:'eth0'});
+  for(const driver of ['mihomo','sing_box']) {
+    assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0'},{},[],'home').controller,true);
+    assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',controller:false},{},[],'home').controller,false);
+  }
+  assert.throws(()=>M.profile({driver:'tun',role:'service'},{},[],'home'),/角色/);
+  assert.throws(()=>M.profile({driver:'wireguard',role:'service'},{},[],'home'),/角色/);
+});
+
+test('service profiles keep only core fields and take an optional uplink',()=>{
+  const original={slot:3,mtu:1500,addresses:['10.78.0.3/32'],config_secret:'core_mihomo_svc',max_restarts:4,peers:[{}]};
+  const p=M.profile({driver:'mihomo',role:'service',slot:3,mtu:1500,upstream_interface:'',controller:false},original,[],'svc');
+  assert.deepEqual(p,{config_secret:'core_mihomo_svc',max_restarts:4,driver:'mihomo',role:'service',controller:false});
+  assert.equal(M.profile({driver:'xray',role:'service',upstream_interface:' eth0 '},{},[],'svc').upstream_interface,'eth0');
+  assert.equal(M.profile({driver:'sing_box',role:'service',upstream_interface:'eth0',upstream_ip:'192.0.2.9'},{},[],'svc').upstream_ip,'192.0.2.9');
+  assert.throws(()=>M.profile({driver:'sing_box',role:'service',upstream_ip:'192.0.2.9'},{},[],'svc'),/出站接口/);
+  // A service holds no slot: exits may reuse it, and new exits are allocated around exits only.
+  const records=[{key:'svc',data:{driver:'mihomo',role:'service',slot:1}},{key:'srv',data:{driver:'wireguard',role:'server'}}];
+  assert.equal(M.profile({driver:'sing_box',slot:1,mtu:1420,upstream_interface:'eth0'},{},records,'home').slot,1);
+  assert.deepEqual(M.allocation(records),{key:'vpn1',slot:1});
+  // Back to an exit: the role goes, the exit fields come back.
+  const exit=M.profile({driver:'mihomo',slot:2,mtu:1420,upstream_interface:'eth0'},p,[],'svc');
+  assert.equal(Object.hasOwn(exit,'role'),false);assert.equal(exit.slot,2);
+});
+
+test('WireGuard server profiles validate their fields and keep their clients',()=>{
+  const fields={driver:'wireguard',role:'server',listen_port:'51820',mtu:'1420',addresses:'10.66.0.1/24, fd66::1/64',endpoint_host:'vpn.example.com',client_dns:'1.1.1.1',client_allowed_ips:'',masquerade:true};
+  const clients=[{name:'phone',public_key:key,allowed_ips:['10.66.0.2/32'],key_secret:'wgc_home_1'}];
+  const original={driver:'wireguard',role:'server',peers:clients,slot:1,remote_routes:['10.0.0.0/8']};
+  const p=M.profile(fields,original,[],'home');
+  assert.deepEqual(p,{driver:'wireguard',role:'server',peers:clients,listen_port:51820,mtu:1420,addresses:['10.66.0.1/24','fd66::1/64'],
+    endpoint_host:'vpn.example.com',client_dns:['1.1.1.1'],client_allowed_ips:['0.0.0.0/0','::/0'],masquerade:true});
+  // The page passes the clients it read last, newer than the editor's copy.
+  assert.deepEqual(M.profile({...fields,server_peers:[]},original,[],'home').peers,[]);
+  // An exit turned into a server starts without clients.
+  assert.deepEqual(M.profile(fields,{driver:'wireguard',peers:[{public_key:key}]},[],'home').peers,[]);
+  assert.equal(M.profile({...fields,endpoint_host:'[2001:db8::1]'},original,[],'home').endpoint_host,'2001:db8::1');
+  assert.throws(()=>M.profile({...fields,listen_port:'0'},original,[],'home'),/监听端口/);
+  for(const addresses of ['','10.66.0.1/32','fd66::1/127','10.66.0.1/24,10.67.0.1/24,10.68.0.1/24,10.69.0.1/24,10.70.0.1/24'])
+    assert.throws(()=>M.profile({...fields,addresses},original,[],'home'),/服务端地址/);
+  assert.throws(()=>M.profile({...fields,endpoint_host:'bad host'},original,[],'home'),/客户端连接地址/);
+  assert.throws(()=>M.profile({...fields,client_dns:'dns.example'},original,[],'home'),/DNS/);
+  assert.throws(()=>M.profile({...fields,client_allowed_ips:'10.0.0.0/33'},original,[],'home'),/客户端路由/);
+});

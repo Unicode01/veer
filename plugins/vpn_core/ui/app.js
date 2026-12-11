@@ -1,12 +1,13 @@
 (function () {
   'use strict';
-  const F=window.VeerPluginHost, M=window.VPNConfig, S=window.VPNShare, I=window.VPNI18n, h=F.h;
+  const F=window.VeerPluginHost, M=window.VPNConfig, S=window.VPNShare, I=window.VPNI18n, Q=window.VPNQR, h=F.h;
       const notify = F.notify || F.toast;
       const notifyError = F.notifyError || F.toastError;
-  let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', savedDriver='', editing=false;
+  let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', currentRole='exit', savedDriver='', editing=false;
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
-  let storedMode='empty', nodeNames=[];
+  let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
   let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='';
+  let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, shownConfig=null;
   // Per-card runtime cells, updated in place so a poll never rebuilds buttons under the pointer.
   const slots=new Map(), expanded=new Set();
   // Locale: text built once is bound to its message (L) and refreshed when the host locale
@@ -23,6 +24,8 @@
   function setMessage(el,key,params) { dynamic.set(el,{key,params});el.textContent=T(key,params);return el; }
   function setRaw(el,text) { dynamic.delete(el);el.textContent=text;return el; }
   const controlNodes=() => document.querySelectorAll('.vpn-page button,.vpn-page input,.vpn-page select,.vpn-page textarea');
+  // Native replaceChildren would print a skipped (null) child as text.
+  function refill(el,...list) { el.replaceChildren(...list.filter(x=>x!=null));return el; }
   function node(tag, className, text) { return bind(h(tag,{className}),'text',text); }
   function input(label,value,type) {
     const el=h('input',{className:F.classes.input,attrs:{value:value == null ? '' : value,type:type || 'text',autocomplete:type==='password'?'new-password':'off'}});
@@ -31,6 +34,30 @@
   function area(label) { return bind(h('textarea',{className:F.classes.input+' vpn-json',attrs:{spellcheck:'false'}}),'aria-label',label); }
   function option(value,label) { return bind(h('option',{attrs:{value}}),'text',label); }
   function field(label,el,help,wide) { return h('label',{className:F.classes.field+(wide?' vpn-wide':'')},[node('span','',label),el,help?node('span','vpn-field-help',help):null]); }
+  function checkbox(label,checked) { const el=h('input',{attrs:{type:'checkbox'}});el.checked=!!checked;return bind(el,'aria-label',label); }
+  function checkField(label,el,help) { return h('div',{className:F.classes.field+' vpn-check'},[h('label',{className:'vpn-check-row'},[el,node('span','',label)]),help?node('span','vpn-field-help',help):null]); }
+  // A select whose options are rebuilt with the text of the current locale.
+  function choice(label,options,value,change) {
+    const el=h('select',{className:F.classes.input},options.map(([v,text])=>h('option',{attrs:{value:v},text})));
+    el.value=value;el.setAttribute('aria-label',label);el.addEventListener('change',()=>change(el.value));
+    return el;
+  }
+  // Generated credentials: crypto.getRandomValues also works on a plain-HTTP panel.
+  const random=n => crypto.getRandomValues(new Uint8Array(n)), base64=bytes => btoa(String.fromCharCode(...bytes));
+  function uuid() {
+    const b=random(16);b[6]=(b[6]&0x0f)|0x40;b[8]=(b[8]&0x3f)|0x80;
+    const x=Array.from(b,v=>v.toString(16).padStart(2,'0')).join('');
+    return [x.slice(0,8),x.slice(8,12),x.slice(12,16),x.slice(16,20),x.slice(20)].join('-');
+  }
+  const password=() => base64(random(18)).replace(/\+/g,'-').replace(/\//g,'_');
+  // A key pair for a WireGuard or REALITY listener; the public key is shown once, for the clients.
+  async function x25519(url) {
+    let pair;
+    try {pair=await crypto.subtle.generateKey({name:'X25519'},true,['deriveBits']);} catch (_) {throw new Error(T('inbound.keyUnsupported'));}
+    const raw=new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey)), pkcs8=new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey));
+    const encode=bytes => url?base64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''):base64(bytes);
+    return {private:encode(pkcs8.slice(-32)),public:encode(raw)};
+  }
   function showNotice(error) { notice.hidden=!notice.textContent;notice.dataset.tone=error?'error':'';F.requestResize(); }
   function message(text,error) { setRaw(notice,text || '');showNotice(error); }
   function say(key,params) { setMessage(notice,key,params);showNotice(false); }
@@ -61,7 +88,8 @@
   function button(text,task,secondary) { return bind(F.button('',() => run(task),secondary),'text',text); }
   // Read-only mode (VeerPluginHost.readOnly): the host refuses every change from
   // the panel, so the buttons that make one (or only start one) are off. Viewing,
-  // editing a draft without saving, details, logs and health checks still work.
+  // editing a draft without saving, details, logs, health and configuration
+  // checks, the core's control API reads and client configurations still work.
   const readOnly=() => F.readOnly===true;
   function lockWrite(el) {
     const locked=readOnly();el.disabled=locked || busy;
@@ -69,6 +97,7 @@
   }
   function lockWrites() { document.querySelectorAll('[data-vpn-write]').forEach(lockWrite); }
   function writeButton(text,task,secondary) { const el=button(text,task,secondary);el.dataset.vpnWrite='1';lockWrite(el);return el; }
+  function danger(el) { el.classList.add('is-danger');return el; }
   function actions(children) { return h('div',{className:'vpn-actions'},children); }
   const count=node('span','vpn-count','0'), list=h('div',{className:'vpn-list'});
   const kpis=h('div',{className:F.classes.grid+' vpn-kpis'});
@@ -84,6 +113,7 @@
   const notice=h('div',{className:'vpn-notice',attrs:{role:'status','aria-live':'polite',hidden:true}});
   const outletPanel=h('section',{},[list]);
   const corePanel=h('section',{attrs:{hidden:true}});
+  const steerPanel=h('section',{className:F.classes.stack,attrs:{hidden:true}});
   const editor=h('section',{className:F.classes.card+' vpn-panel vpn-editor',attrs:{hidden:true}});
   const editorTitle=setMessage(h('h2'),'editor.new');
   const keyInput=input(L('field.key'),''), addressInput=input(L('field.wgAddress'),''), wanAddressInput=input(L('field.wanAddress'),''), slotInput=input(L('field.slot'),1,'number');
@@ -93,6 +123,13 @@
   const upstreamList=h('datalist',{attrs:{id:'vpn-upstreams'}}), upstreamIPList=h('datalist',{attrs:{id:'vpn-upstream-ips'}});
   upstream.setAttribute('list','vpn-upstreams');upstreamIP.setAttribute('list','vpn-upstream-ips');
   upstream.classList.add(F.classes.mono);upstreamIP.classList.add(F.classes.mono);
+  // A core with a control API (Mihomo, sing-box) and the fields of a WireGuard server.
+  const controllerBox=checkbox(L('field.controller'),true);
+  const serverPort=input(L('field.serverPort'),51820,'number'), serverAddresses=input(L('field.serverAddresses'),''), endpointHost=input(L('field.endpointHost'),'');
+  const clientDNS=input(L('field.clientDNS'),''), clientAllowed=input(L('field.clientAllowed'),''), masquerade=checkbox(L('field.masquerade'),true);
+  bind(serverAddresses,'placeholder',L('field.serverAddresses.placeholder'));bind(endpointHost,'placeholder',L('field.endpointHost.placeholder'));
+  bind(clientAllowed,'placeholder',L('field.clientAllowed.placeholder'));clientDNS.placeholder='1.1.1.1';
+  [serverAddresses,endpointHost,clientDNS,clientAllowed].forEach(el=>el.classList.add(F.classes.mono));
   let upstreams=[], upstreamsAt=0;
   function fillUpstreamIPs() {
     const chosen=upstreams.find(item=>item.name===upstream.value.trim());
@@ -157,7 +194,11 @@
   const hijackDNS=bind(h('select',{className:F.classes.input},[
     option('off',L('field.hijackDNS.off')),option('on',L('field.hijackDNS.on'))
   ]),'aria-label',L('field.hijackDNS'));
-  const linksPanel=h('div',{}), nativePanel=h('div',{}), routingPanel=h('div',{});
+  const linksPanel=h('div',{className:'vpn-links-panel'}), nativePanel=h('div',{}), routingPanel=h('div',{}), inboundPanel=h('div',{className:'vpn-subsection'}), overlayPanel=h('div',{});
+  // The expert overlay is merged into the generated configuration; the saved one never comes back.
+  const overlayInput=area(L('field.overlay')), clearOverlay=checkbox(L('field.overlay.clear')), clearLinks=checkbox(L('field.clearLinks'));
+  overlayInput.classList.add('vpn-rule-input');overlayInput.placeholder='{ }';
+  const checkButton=button(L('proxy.check'),checkCore,true);
   function nodeOptions(nodes,selected,via) {
     nodeNames=nodes.map(n=>({name:n.name,type:n.type}));
     nodeSelect.replaceChildren(...nodeNames.map((n,i)=>h('option',{attrs:{value:String(i)},text:(i+1)+'. '+n.name+' · '+n.type})));
@@ -168,20 +209,212 @@
   function proxyOptions() {return S.options({direct_cidrs:directCIDRs.value,direct_domains:directDomains.value,dns_hijack:hijackDNS.value==='on',bootstrap_dns:bootstrapDNS.value.trim(),proxy_dns:proxyDNS.value.trim()});}
   function proxyForm(form) {
     storedMode=form.mode||'empty';configMode.value=storedMode==='native'?'native':'links';
+    storedNodes=storedMode==='links'?(form.nodes || []).length:0;
     nodeOptions(form.nodes||[],form.selected,form.via);
     const o=S.options(form.options);
     directCIDRs.value=o.direct_cidrs.join('\n');directDomains.value=o.direct_domains.join('\n');
     bootstrapDNS.value=o.bootstrap_dns;proxyDNS.value=o.proxy_dns;hijackDNS.value=o.dns_hijack?'on':'off';
-    renderProxyMode();
+    storedInbounds=form.inbounds || [];inbounds=storedInbounds.map(item=>inboundRow(inboundState(item)));inboundsTouched=false;
+    overlayBytes=form.overlay_bytes || 0;overlayInput.value='';clearOverlay.checked=false;clearLinks.checked=false;
+    renderLinks();renderInbounds();renderOverlay();renderProxyMode();
   }
   function renderProxyMode() {
     const native=configMode.value==='native';linksPanel.hidden=native;nativePanel.hidden=!native;routingPanel.hidden=native;
+    inboundPanel.hidden=native;overlayPanel.hidden=native;
     proxyDNS.disabled=hijackDNS.value!=='on';F.requestResize();
   }
   configMode.addEventListener('change',()=>{dirty=true;renderProxyMode();});
   hijackDNS.addEventListener('change',renderProxyMode);
   shareLinks.addEventListener('input',()=>nodeOptions([],0));
-  const peerList=h('div',{}), driverButtons={}, driverSpecific=h('div',{});
+  function renderLinks() {
+    const service=currentRole==='service';
+    refill(linksPanel,
+      field(T('field.shareLinks'),shareLinks,T(service?'field.shareLinks.serviceHelp':'field.shareLinks.help')),
+      actions([button(T('proxy.detect'),async()=>{
+        nodeOptions(S.parse(shareLinks.value,currentDriver),0);dirty=true;
+        say('proxy.detected',{count:nodeNames.length});
+      },true)]),
+      storedNodes?checkField(T('field.clearLinks'),clearLinks,T('field.clearLinks.help')):null,
+      field(T('field.node'),nodeSelect,T('field.node.help')),viaPanel
+    );
+    renderVia();
+  }
+  function renderOverlay() {
+    refill(overlayPanel,field(T('field.overlay'),overlayInput,overlayBytes?T('field.overlay.saved',{bytes:overlayBytes}):T('field.overlay.help')),
+      overlayBytes?checkField(T('field.overlay.clear'),clearOverlay):null);
+  }
+
+  // Listeners (inbounds) of a managed core. Saved credentials never come back:
+  // a blank field keeps the saved value of the listener with the same tag and
+  // type (users by name), which the page shows as kept.
+  const inboundTypes={socks:'SOCKS5',http:'HTTP',mixed:'Mixed (SOCKS5 + HTTP)',shadowsocks:'Shadowsocks',vmess:'VMess',vless:'VLESS',trojan:'Trojan',
+    hysteria2:'Hysteria2',tuic:'TUIC',anytls:'AnyTLS',wireguard:'WireGuard'};
+  const ssMethods=['2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305','aes-128-gcm','aes-256-gcm','chacha20-ietf-poly1305','xchacha20-ietf-poly1305'];
+  const kinds={uuid:['vmess','vless','tuic'],password:['socks','http','mixed','trojan','hysteria2','tuic','anytls'],users:['socks','http','mixed','vmess','vless','trojan','hysteria2','tuic','anytls'],
+    tls:['http','vmess','vless','trojan','hysteria2','tuic','anytls'],tlsRequired:['trojan','hysteria2','tuic','anytls'],reality:['vless','trojan'],ws:['vmess','vless','trojan'],udp:['socks','mixed','shadowsocks']};
+  const supports=(driver,type)=>driver==='sing_box' || (driver==='mihomo'?type!=='wireguard':driver==='xray' && !['hysteria2','tuic','anytls'].includes(type));
+  // Shadowsocks 2022 takes a base64 key of the cipher's size.
+  const ssKey=method=>method.startsWith('2022-')?base64(random(method.includes('128')?16:32)):password();
+  const inboundList=h('div',{});
+  inboundList.addEventListener('input',()=>{inboundsTouched=true;});
+  function inboundState(item) {
+    const tls=item.tls || {}, wg=item.wireguard || {}, transport=item.transport || {};
+    return {type:item.type || 'socks',tag:item.tag || '',listen:item.listen || '',port:item.port == null?'':String(item.port),remark:item.remark || '',
+      method:item.method || ssMethods[0],password:'',udp:item.udp!==false,
+      users:(item.users || []).map(u=>({name:u.name || '',uuid:'',password:'',flow:u.flow || '',has_uuid:!!u.has_uuid,has_password:!!u.has_password})),
+      tls:{mode:tls.mode || 'none',server_name:tls.server_name || '',certificate:tls.certificate || '',key:'',handshake:tls.handshake || '',private_key:'',short_ids:(tls.short_ids || []).filter(Boolean).join(', '),public:{}},
+      transport:{type:transport.type || 'tcp',path:transport.path || ''},
+      wg:{private_key:'',public:{},address:(wg.address || []).join(', '),mtu:wg.mtu || 1420,peers:(wg.peers || []).map(p=>({name:p.name || '',public_key:p.public_key || '',allowed_ips:(p.allowed_ips || []).join(', ')}))},
+      saved:{password:!!item.has_password,key:!!tls.has_key,private_key:!!tls.has_private_key,wg:!!wg.has_private_key}};
+  }
+  function inboundRow(v) { return {v,el:h('section',{className:'vpn-peer vpn-inbound'})}; }
+  // A text input bound to one property of a listener's state.
+  function linked(label,obj,name,type,placeholder) {
+    const el=input(label,obj[name],type);
+    if (placeholder) el.placeholder=placeholder;
+    el.addEventListener('input',()=>{obj[name]=el.value;});
+    return el;
+  }
+  function linkedArea(label,obj,name,placeholder) {
+    const el=h('textarea',{className:F.classes.input+' vpn-pem',attrs:{spellcheck:'false','aria-label':label}});
+    el.value=obj[name] || '';if(placeholder)el.placeholder=placeholder;
+    el.addEventListener('input',()=>{obj[name]=el.value;});
+    return el;
+  }
+  function generated(el,make) {
+    return h('div',{className:'vpn-generate'},[el,button(T('inbound.generate'),async()=>{el.value=await make();el.dispatchEvent(new Event('input',{bubbles:true}));},true)]);
+  }
+  // A generated key pair fills the private key and shows its public key under the field.
+  function keyPair(el,url,shown) {
+    const help=node('span','vpn-field-help vpn-public',shown.value?T('inbound.publicKey',{key:shown.value}):'');
+    return [generated(el,async()=>{const pair=await x25519(url);shown.value=pair.public;help.textContent=T('inbound.publicKey',{key:pair.public});return pair.private;}),help];
+  }
+  const kept=flag => flag?T('inbound.kept'):'';
+  function renderInbound(row,index) {
+    const v=row.v, again=() => renderInbound(row,index);
+    const types=Object.keys(inboundTypes).filter(t=>supports(currentDriver,t) || t===v.type);
+    const fields=[
+      field(T('inbound.type'),choice(T('inbound.type'),types.map(t=>[t,inboundTypes[t]]),v.type,value=>{
+        // Credentials are kept only for the same tag and type.
+        v.type=value;v.saved={};v.users.forEach(u=>{u.has_uuid=u.has_password=false;});inboundsTouched=dirty=true;again();
+      })),
+      field(T('inbound.port'),linked(T('inbound.port'),v,'port','number')),
+      field(T('inbound.listen'),linked(T('inbound.listen'),v,'listen','text','::'),T('inbound.listen.help')),
+      field(T('inbound.tag'),linked(T('inbound.tag'),v,'tag','text',v.type+'-in-'+(index+1)),T('inbound.tag.help'))
+    ];
+    const extra=[];
+    if (v.type==='wireguard') {
+      const key=keyPair(linked(T('inbound.wgKey'),v.wg,'private_key','password',kept(v.saved.wg)),false,v.wg.public);
+      fields.push(h('label',{className:F.classes.field},[node('span','',T('inbound.wgKey')),...key,node('span','vpn-field-help',T('inbound.wgKey.help'))]),
+        field(T('inbound.wgAddress'),linked(T('inbound.wgAddress'),v.wg,'address','text','10.67.0.1/24')),field(T('field.mtu'),linked(T('field.mtu'),v.wg,'mtu','number')));
+      extra.push(h('div',{className:'vpn-users'},[node('h4','vpn-subhead',T('inbound.wgPeers')),...v.wg.peers.map((p,i)=>h('div',{className:'vpn-user'},[
+        field(T('inbound.wgPeerName'),linked(T('inbound.wgPeerName'),p,'name')),field(T('peer.publicKey.label'),linked(T('peer.publicKey.label'),p,'public_key')),
+        field(T('peer.allowedIPs.label'),linked(T('peer.allowedIPs.label'),p,'allowed_ips','text','10.67.0.2/32')),
+        button(T('inbound.removeUser'),async()=>{v.wg.peers.splice(i,1);inboundsTouched=dirty=true;again();},true)])),
+        actions([button(T('inbound.addPeer'),async()=>{v.wg.peers.push({name:'',public_key:'',allowed_ips:''});inboundsTouched=dirty=true;again();},true)])]));
+    } else if (v.type==='shadowsocks') {
+      const secret=linked(T('inbound.password'),v,'password','text',kept(v.saved.password));
+      fields.push(field(T('inbound.method'),choice(T('inbound.method'),ssMethods.map(m=>[m,m]),v.method,value=>{v.method=value;inboundsTouched=dirty=true;})),
+        field(T('inbound.password'),generated(secret,()=>ssKey(v.method)),T('inbound.ss.help')));
+    } else {
+      extra.push(h('div',{className:'vpn-users'},[node('h4','vpn-subhead',T('inbound.users')),
+        ['socks','http','mixed'].includes(v.type)?node('p','vpn-field-help',T('inbound.users.optional')):null,
+        ...v.users.map((u,i)=>h('div',{className:'vpn-user'},[
+          field(T('inbound.userName'),linked(T('inbound.userName'),u,'name','text','user'+(i+1))),
+          kinds.uuid.includes(v.type)?field('UUID',generated(linked('UUID',u,'uuid','text',kept(u.has_uuid)),uuid)):null,
+          kinds.password.includes(v.type)?field(T('inbound.password'),generated(linked(T('inbound.password'),u,'password','text',kept(u.has_password)),password)):null,
+          v.type==='vless'?field('Flow',choice('Flow',[['',T('inbound.flow.none')],['xtls-rprx-vision','xtls-rprx-vision']],u.flow,value=>{u.flow=value;inboundsTouched=dirty=true;})):null,
+          button(T('inbound.removeUser'),async()=>{v.users.splice(i,1);inboundsTouched=dirty=true;again();},true)])),
+        actions([button(T('inbound.addUser'),async()=>{
+          if(v.users.length>=32)throw new Error(T('inbound.maxUsers'));
+          v.users.push({name:'',uuid:kinds.uuid.includes(v.type)?uuid():'',password:kinds.password.includes(v.type)?password():'',flow:''});inboundsTouched=dirty=true;again();
+        },true)])]));
+    }
+    if (kinds.udp.includes(v.type)) {
+      const udp=h('input',{attrs:{type:'checkbox','aria-label':T('inbound.udp')}});udp.checked=v.udp!==false;
+      udp.addEventListener('change',()=>{v.udp=udp.checked;});
+      fields.push(checkField(T('inbound.udp'),udp));
+    }
+    if (kinds.tls.includes(v.type)) {
+      const t=v.tls, modes=[...(kinds.tlsRequired.includes(v.type)?[]:[['none',T('inbound.tls.none')]]),['tls','TLS'],...(kinds.reality.includes(v.type)?[['reality','REALITY']]:[])];
+      if (!modes.some(m=>m[0]===t.mode)) t.mode=modes[0][0];
+      const tls=[field(T('inbound.tls'),choice(T('inbound.tls'),modes,t.mode,value=>{t.mode=value;inboundsTouched=dirty=true;again();}))];
+      if (t.mode==='tls') tls.push(field(T('inbound.serverName'),linked(T('inbound.serverName'),t,'server_name','text','example.com')),
+        field(T('inbound.certificate'),linkedArea(T('inbound.certificate'),t,'certificate','-----BEGIN CERTIFICATE-----'),T('inbound.certificate.help'),true),
+        field(T('inbound.key'),linkedArea(T('inbound.key'),t,'key',kept(v.saved.key) || '-----BEGIN PRIVATE KEY-----'),T('inbound.key.help'),true));
+      if (t.mode==='reality') tls.push(field(T('inbound.serverName'),linked(T('inbound.serverName'),t,'server_name','text','www.example.com'),T('inbound.reality.help')),
+        field(T('inbound.handshake'),linked(T('inbound.handshake'),t,'handshake','text',(t.server_name || 'www.example.com')+':443')),
+        h('label',{className:F.classes.field},[node('span','',T('inbound.realityKey')),...keyPair(linked(T('inbound.realityKey'),t,'private_key','password',kept(v.saved.private_key)),true,t.public),
+          node('span','vpn-field-help',T('inbound.realityKey.help'))]),
+        field(T('inbound.shortIds'),linked(T('inbound.shortIds'),t,'short_ids','text','0123456789abcdef'),T('inbound.shortIds.help')));
+      // REALITY runs over plain TCP.
+      if (kinds.ws.includes(v.type) && t.mode!=='reality') {
+        tls.push(field(T('inbound.transport'),choice(T('inbound.transport'),[['tcp','TCP'],['ws','WebSocket']],v.transport.type,value=>{v.transport.type=value;inboundsTouched=dirty=true;again();})));
+        if (v.transport.type==='ws') tls.push(field(T('inbound.path'),linked(T('inbound.path'),v.transport,'path','text','/')));
+      }
+      extra.push(h('div',{className:'vpn-fields vpn-subfields'},tls));
+    }
+    row.el.replaceChildren(
+      h('div',{className:'vpn-heading'},[node('h3','',T('inbound.heading',{index:index+1,type:inboundTypes[v.type] || v.type})),
+        button(T('inbound.remove'),async()=>{inbounds=inbounds.filter(r=>r!==row);inboundsTouched=dirty=true;renderInbounds();},true)]),
+      h('div',{className:'vpn-fields'},[...fields,field(T('inbound.remark'),linked(T('inbound.remark'),v,'remark'),null,true)]),...extra);
+    F.requestResize();
+  }
+  function renderInbounds() {
+    inbounds.forEach((row,i)=>renderInbound(row,i));
+    inboundList.replaceChildren(...inbounds.map(row=>row.el));
+    if (!inbounds.length) inboundList.appendChild(node('p','vpn-subtle',T('inbound.empty')));
+    F.requestResize();
+  }
+  function addInbound() {
+    if (inbounds.length>=16) throw new Error(T('inbound.max'));
+    const type=supports(currentDriver,'mixed')?'mixed':'socks', v=inboundState({type});
+    v.users=[{name:'user1',uuid:'',password:password(),flow:''}];
+    inbounds.push(inboundRow(v));inboundsTouched=dirty=true;renderInbounds();
+  }
+  // The listener list for set_core_config; blank credentials stay out so the saved ones are kept.
+  function collectInbounds() {
+    const text=value => String(value == null?'':value).trim();
+    const put=(o,name,value) => { if (text(value)) o[name]=text(value); };
+    return inbounds.map((row,i)=>{
+      const v=row.v, port=Number(v.port);
+      if (!/^\d+$/.test(text(v.port)) || port<1 || port>65535) throw new Error(T('inbound.portInvalid',{index:i+1}));
+      const item={type:v.type,listen:text(v.listen),port};
+      put(item,'tag',v.tag);put(item,'remark',v.remark);
+      if (v.type==='wireguard') {
+        item.wireguard={address:M.list(v.wg.address),mtu:Number(v.wg.mtu) || 1420,peers:v.wg.peers.map(p=>({name:text(p.name),public_key:text(p.public_key),allowed_ips:M.list(p.allowed_ips)}))};
+        put(item.wireguard,'private_key',v.wg.private_key);
+        return item;
+      }
+      if (v.type==='shadowsocks') {item.method=v.method;put(item,'password',v.password);}
+      else item.users=v.users.map(u=>{
+        const out={name:text(u.name)};
+        if (kinds.uuid.includes(v.type)) put(out,'uuid',u.uuid);
+        if (kinds.password.includes(v.type)) put(out,'password',u.password);
+        if (v.type==='vless' && u.flow) out.flow=u.flow;
+        return out;
+      });
+      if (kinds.udp.includes(v.type)) item.udp=v.udp!==false;
+      if (kinds.tls.includes(v.type)) {
+        const t=v.tls;
+        if (t.mode==='tls') {item.tls={mode:'tls',server_name:text(t.server_name),certificate:text(t.certificate)};put(item.tls,'key',t.key);}
+        else if (t.mode==='reality') {item.tls={mode:'reality',server_name:text(t.server_name),handshake:text(t.handshake),short_ids:M.list(t.short_ids)};put(item.tls,'private_key',t.private_key);}
+        else item.tls={mode:'none'};
+      }
+      if (kinds.ws.includes(v.type) && v.transport.type==='ws' && v.tls.mode!=='reality') item.transport={type:'ws',path:text(v.transport.path)};
+      return item;
+    });
+  }
+  // Runs the core's own check on the saved configuration (allowed in read-only mode).
+  async function checkCore() {
+    if (!editing) throw new Error(T('check.saveFirst'));
+    const response=await F.action('core_check',{key:selected()}), r=response && response.result || {};
+    if (!r.checked) message(T(r.reason==='timeout'?'check.timeout':'check.tooLarge'),true);
+    else if (r.ok) say('check.ok',{name:(M.drivers[r.driver] || {}).name || r.driver});
+    else message(T('check.failed',{message:r.message || '—'}),true);
+  }
+
+  const peerList=h('div',{}), driverButtons={}, driverSpecific=h('div',{}), roleRow=h('div',{className:'vpn-roles'});
   const wgAdvanced=h('div',{className:'vpn-subsection vpn-fields',attrs:{hidden:true}},[
     field(L('field.wgListenPort'),listenPort,L('field.wgListenPort.help')),
     field(L('field.hostRoutes'),routes,L('field.hostRoutes.help'))
@@ -219,32 +452,71 @@
     } finally {scope=outer;}
   }
   function values() {
-    return {driver:currentDriver,slot:slotInput.value,mtu:mtuInput.value,addresses:currentDriver==='wireguard'?addressInput.value:wanAddressInput.value,upstream_interface:upstream.value,upstream_ip:upstreamIP.value,
-      listen_port:listenPort.value,remote_routes:routes.value,tun_interface:tunName.value,tun_alias:tunAlias.value,
+    const server=currentRole==='server';
+    return {driver:currentDriver,role:currentRole,slot:slotInput.value,mtu:mtuInput.value,
+      addresses:server?serverAddresses.value:currentDriver==='wireguard'?addressInput.value:wanAddressInput.value,upstream_interface:upstream.value,upstream_ip:upstreamIP.value,
+      listen_port:server?serverPort.value:listenPort.value,remote_routes:routes.value,tun_interface:tunName.value,tun_alias:tunAlias.value,controller:controllerBox.checked,
+      endpoint_host:endpointHost.value,client_dns:clientDNS.value,client_allowed_ips:clientAllowed.value,masquerade:masquerade.checked,
       peers:peers.map(p => ({original:p.original,public_key:p.public_key.value,endpoint:p.endpoint.value,allowed_ips:p.allowed_ips.value,keepalive:p.keepalive.value,psk:p.psk.value}))};
   }
   function selected() { return M.identifier(keyInput.value.trim()); }
+  // A free exit slot for a profile that had none (a service or server turned into an exit).
+  function freeSlot() { try {return M.allocation(records.filter(r=>r.key!==keyInput.value.trim())).slot;} catch (_) {return 1;} }
   function fill(value,replaceOriginal) {
     const driver=value.driver || 'wireguard';
     if (!M.drivers[driver]) throw new Error(T('error.unsupportedDriver'));
     for(const name of ['addresses','peers','remote_routes']) if(value[name]!=null && !Array.isArray(value[name]))throw new Error(T('error.mustBeArray',{name}));
     if (replaceOriginal!==false) original=M.copy(value);
-    currentDriver=driver;proxyForm({mode:'empty'});shareLinks.value='';
-    addressInput.value=driver==='wireguard'?(value.addresses || []).join(', '):'';
-    wanAddressInput.value=driver==='wireguard'?'':(value.addresses || []).join(', ');slotInput.value=value.slot || 1;mtuInput.value=value.mtu || 1420;
-    upstream.value=value.upstream_interface || '';listenPort.value=value.listen_port || 0;routes.value=(value.remote_routes || []).join(', ');
-    upstreamIP.value=value.upstream_ip || '';
+    currentDriver=driver;currentRole=M.roles(driver).includes(M.role(value))?M.role(value):'exit';proxyForm({mode:'empty'});shareLinks.value='';
+    const server=currentRole==='server';
+    addressInput.value=driver==='wireguard' && !server?(value.addresses || []).join(', '):'';
+    wanAddressInput.value=driver==='wireguard'?'':(value.addresses || []).join(', ');slotInput.value=value.slot || freeSlot();mtuInput.value=value.mtu || 1420;
+    upstream.value=value.upstream_interface || '';listenPort.value=!server && value.listen_port || 0;routes.value=(value.remote_routes || []).join(', ');
+    upstreamIP.value=value.upstream_ip || '';controllerBox.checked=value.controller!==false;
+    serverPort.value=server && value.listen_port || 51820;serverAddresses.value=server?(value.addresses || []).join(', '):'';
+    endpointHost.value=value.endpoint_host || '';clientDNS.value=(value.client_dns || []).join(', ');clientAllowed.value=(value.client_allowed_ips || []).join(', ');
+    masquerade.checked=server?!!value.masquerade:true;
     tunName.value=value.tun_interface || '';tunAlias.value=value.tun_alias || '';
-    peers=[];peerList.replaceChildren();(value.peers || (currentDriver==='wireguard'?[{}]:[])).forEach(p=>addPeer(p));
+    peers=[];peerList.replaceChildren();(server?[]:value.peers || (currentDriver==='wireguard'?[{}]:[])).forEach(p=>addPeer(p));
     privateKey.value='';coreConfig.value='';rawDirty=false;rawConfig.value=JSON.stringify(value,null,2);
     renderDriver();F.requestResize();
   }
+  // Exit, service or server: the roles the chosen driver can take.
+  function renderRoles() {
+    const roles=M.roles(currentDriver);
+    roleRow.hidden=roles.length<2;
+    roleRow.replaceChildren(...roles.map(id=>{
+      const el=button('',async()=>{
+        if (id===currentRole) return;
+        const status=statuses[selected()];
+        if (editing && status && !['down','deleted'].includes(status.phase)) throw new Error(T('error.teardownFirst'));
+        currentRole=id;dirty=true;
+        if (id==='exit' && currentDriver==='wireguard' && !peers.length) addPeer();
+        renderDriver();
+      },true);
+      el.className='vpn-type vpn-role';el.setAttribute('aria-pressed',String(id===currentRole));el.setAttribute('aria-label',T('role.'+id));
+      el.append(node('strong','',T('role.'+id)),node('span','',T('role.'+id+'.description')));
+      return el;
+    }));
+  }
   function renderDriver() {
     Object.keys(driverButtons).forEach(id => driverButtons[id].setAttribute('aria-pressed',String(id===currentDriver)));
-    wgImport.hidden=currentDriver!=='wireguard';
-    wgAdvanced.hidden=currentDriver!=='wireguard';proxyAdvanced.hidden=currentDriver==='wireguard';
+    renderRoles();
+    const exit=currentRole==='exit';
+    wgImport.hidden=currentDriver!=='wireguard' || !exit;
+    wgAdvanced.hidden=currentDriver!=='wireguard' || !exit;proxyAdvanced.hidden=currentDriver==='wireguard' || !exit;
+    slotField.hidden=!exit;mtuField.hidden=currentRole==='service';
     driverSpecific.replaceChildren();
-    if (currentDriver==='wireguard') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
+    if (currentDriver==='wireguard' && currentRole==='server') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
+      node('h3','vpn-section-title veer-section-title',T('server.title')),
+      node('p','vpn-subtle',T('server.intro')),
+      h('div',{className:'vpn-fields'},[
+        field(T('field.serverPort'),serverPort,T('field.serverPort.help')),field(T('field.serverAddresses'),serverAddresses,T('field.serverAddresses.help')),
+        field(T('field.endpointHost'),endpointHost,T('field.endpointHost.help')),field(T('field.clientDNS'),clientDNS,T('field.clientDNS.help')),
+        field(T('field.clientAllowed'),clientAllowed,T('field.clientAllowed.help')),checkField(T('field.masquerade'),masquerade,T('field.masquerade.help'))]),
+      node('p','vpn-field-help',T('server.clientsHint'))
+    ]));
+    else if (currentDriver==='wireguard') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
       node('h3','vpn-section-title veer-section-title',T('wg.title')),
       node('p','vpn-subtle',T('wg.intro')),wgImport,
       h('div',{className:'vpn-fields'},[
@@ -258,34 +530,32 @@
       h('div',{className:'vpn-fields'},[field(T('field.tunName'),tunName,T('field.tunName.help')),field(T('field.tunAliasShort'),tunAlias,T('field.tunAlias.help'))])
     ]));
     else {
-      const name=M.drivers[currentDriver].name;
-      coreConfig.setAttribute('aria-label',T('field.nativeConfig',{name}));
+      const name=M.drivers[currentDriver].name, service=currentRole==='service', yaml=currentDriver==='mihomo';
+      coreConfig.setAttribute('aria-label',T(yaml?'field.nativeConfigYAML':'field.nativeConfig',{name}));
       driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
-        node('h3','vpn-section-title veer-section-title',T('proxy.title',{name})),
-        node('p','vpn-subtle',T('proxy.intro')),
+        node('h3','vpn-section-title veer-section-title',T(service?'service.title':'proxy.title',{name})),
+        node('p','vpn-subtle',T(service?'service.intro':'proxy.intro')),
         h('div',{className:'vpn-fields'},[
-          field(T('field.upstream'),upstream,T('field.upstream.help'),currentDriver!=='sing_box'),upstreamList,upstreamIPList,
-          currentDriver==='sing_box'?field(T('field.upstreamIP.optional'),upstreamIP,T('field.upstreamIP.help')):null
+          field(T(service?'field.upstream.optional':'field.upstream'),upstream,T(service?'field.upstream.serviceHelp':'field.upstream.help'),currentDriver!=='sing_box'),upstreamList,upstreamIPList,
+          currentDriver==='sing_box'?field(T('field.upstreamIP.optional'),upstreamIP,T('field.upstreamIP.help')):null,
+          M.controllers.includes(currentDriver)?checkField(T('field.controller'),controllerBox,T('field.controller.help')):null
         ]),
-        linksPanel,
+        linksPanel,inboundPanel,
         h('details',{className:'vpn-advanced vpn-proxy-advanced'},[
-          node('summary',null,T('proxy.advanced')),field(T('field.configMode'),configMode),routingPanel,nativePanel
+          node('summary',null,T('proxy.advanced')),field(T('field.configMode'),configMode),routingPanel,overlayPanel,nativePanel
         ]),
-        node('p','vpn-field-help',T('proxy.storageHint'))
+        h('div',{className:'vpn-check-bar'},[node('p','vpn-field-help',T('proxy.storageHint')),actions([checkButton])])
       ]));
-      linksPanel.replaceChildren(
-        field(T('field.shareLinks'),shareLinks,T('field.shareLinks.help')),
-        actions([button(T('proxy.detect'),async()=>{
-          nodeOptions(S.parse(shareLinks.value,currentDriver),0);dirty=true;
-          say('proxy.detected',{count:nodeNames.length});
-        },true)]),field(T('field.node'),nodeSelect,T('field.node.help')),viaPanel
-      );
-      renderVia();
+      renderLinks();
+      inboundPanel.replaceChildren(node('h3','vpn-section-title veer-section-title',T('inbound.title')),node('p','vpn-subtle',T('inbound.intro')),inboundList,
+        actions([button(T('inbound.add'),async()=>addInbound(),true)]));
+      renderInbounds();
       routingPanel.replaceChildren(node('p','vpn-subtle',T('proxy.routingIntro')),
         h('div',{className:'vpn-fields'},[field(T('field.directCIDRs'),directCIDRs,T('field.directCIDRs.help')),field(T('field.directDomainsLong'),directDomains,T('field.directDomains.help')),
           field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))])
       );
-      nativePanel.replaceChildren(field(T('field.nativeConfig',{name}),coreConfig,T('field.nativeConfig.help')));
+      renderOverlay();
+      nativePanel.replaceChildren(field(T(yaml?'field.nativeConfigYAML':'field.nativeConfig',{name}),coreConfig,T(yaml?'field.nativeConfigYAML.help':'field.nativeConfig.help')));
       loadUpstreams();
       renderProxyMode();
     }
@@ -296,7 +566,7 @@
     const next=record ? {key:record.key,...record.data} : M.allocation(records);
     keyInput.value=next.key;
     fill(record ? record.data : {driver:'wireguard',slot:next.slot,mtu:1420,addresses:[],listen_port:0,peers:[{allowed_ips:['0.0.0.0/0'],keepalive:25}],remote_routes:[]});
-    if(record && ['mihomo','sing_box'].includes(currentDriver)) {
+    if(record && M.cores.includes(currentDriver)) {
       const response=await F.action('core_form',{key:record.key});proxyForm(response.result||{mode:'empty'});
       if(storedMode==='native')driverSpecific.querySelector('details').open=true;
     }
@@ -316,46 +586,78 @@
     },true);
     el.className='vpn-type';bind(el,'aria-label',()=>driver.name);el.append(node('strong','',()=>driver.name),node('span','',()=>driver.description));driverButtons[id]=el;return el;
   }));
+  const slotField=field(L('field.slot'),slotInput,L('field.slot.help')), mtuField=field(L('field.mtu'),mtuInput);
   const advanced=h('details',{className:'vpn-advanced'},[
-    node('summary',null,L('editor.advanced')),h('div',{className:'vpn-fields'},[field(L('field.slot'),slotInput,L('field.slot.help')),field(L('field.mtu'),mtuInput)]),wgAdvanced,proxyAdvanced,
+    node('summary',null,L('editor.advanced')),h('div',{className:'vpn-fields'},[slotField,mtuField]),wgAdvanced,proxyAdvanced,
     button(L('editor.readJSON'),async () => {rawConfig.value=JSON.stringify(M.profile(values(),original,records,selected()),null,2);rawDirty=false;},true),rawConfig,
     button(L('editor.applyJSON'),async () => {
       const value=JSON.parse(rawConfig.value);if(!value || typeof value!=='object' || Array.isArray(value))throw new Error(T('error.profileObject'));
-      const keep=['mihomo','sing_box'].includes(currentDriver) && value.driver===currentDriver && value.config_secret===original.config_secret;
-      const draft=keep?{storedMode,mode:configMode.value,nodes:nodeNames,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions(),links:shareLinks.value,native:coreConfig.value}:null;
+      const keep=M.cores.includes(currentDriver) && value.driver===currentDriver && value.config_secret===original.config_secret;
+      const draft=keep?{storedMode,mode:configMode.value,nodes:nodeNames,stored:storedNodes,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions(),links:shareLinks.value,native:coreConfig.value,
+        inbounds,storedInbounds,touched:inboundsTouched,overlay:overlayInput.value,overlayBytes}:null;
       fill(value);
-      if(draft) {proxyForm({mode:draft.storedMode,nodes:draft.nodes,selected:draft.selected,via:draft.via,options:draft.options});configMode.value=draft.mode;shareLinks.value=draft.links;coreConfig.value=draft.native;renderProxyMode();}
+      if(draft) {
+        proxyForm({mode:draft.storedMode,nodes:draft.nodes,selected:draft.selected,via:draft.via,options:draft.options,inbounds:draft.storedInbounds,overlay_bytes:draft.overlayBytes});
+        configMode.value=draft.mode;shareLinks.value=draft.links;coreConfig.value=draft.native;storedNodes=draft.stored;
+        inbounds=draft.inbounds;inboundsTouched=draft.touched;overlayInput.value=draft.overlay;renderLinks();renderInbounds();renderProxyMode();
+      }
       dirty=true;notify(T('editor.jsonApplied'));
     },true)
   ]);
   rawConfig.addEventListener('input',()=>{rawDirty=true;});
   async function save(apply) {
     if (rawDirty) throw new Error(T('error.rawDirty'));
-    const key=selected(), profile=M.profile(values(),original,records,key), text=coreConfig.value.trim();
-    if (['mihomo','sing_box'].includes(currentDriver) && !profile.config_secret && (!editing || savedDriver!==currentDriver))
+    const key=selected(), fields=values(), latest=records.find(r=>r.key===key);
+    // A server's clients change through their own actions: keep the ones saved last.
+    if (currentRole==='server' && latest && M.role(latest.data)==='server') fields.server_peers=latest.data.peers || [];
+    const profile=M.profile(fields,original,records,key), text=coreConfig.value.trim(), managed=M.cores.includes(currentDriver);
+    if (managed && !profile.config_secret && (!editing || savedDriver!==currentDriver))
       profile.config_secret='core_'+currentDriver+'_'+key;
-    const managed=['mihomo','sing_box'].includes(currentDriver), links=shareLinks.value.trim();
-    let imported=null;
+    const links=shareLinks.value.trim(), overlay=overlayInput.value.trim();
+    let imported=null, listeners=null, yaml=false;
     if(managed && configMode.value==='links') {
+      listeners=inboundsTouched?collectInbounds():null;
+      if(overlay) {let parsed=null;try {parsed=JSON.parse(overlay);}catch(_){}if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))throw new Error(T('error.overlayJSON'));}
       if(links)imported=S.create(currentDriver,links,nodeSelect.value,proxyOptions(),currentVia());
-      else {if(storedMode!=='links')throw new Error(T('error.linksRequired'));proxyOptions();}
+      else {
+        const nodes=storedMode==='links' && storedNodes>0 && !clearLinks.checked, listening=(listeners || (storedMode==='links'?storedInbounds:[])).length>0;
+        if(!nodes && !listening)throw new Error(T(currentRole==='service'?'error.serviceEmpty':'error.linksRequired'));
+        proxyOptions();
+      }
     } else if(managed) {
-      if(text) {try {const parsed=JSON.parse(text);if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))throw new Error();}catch(error){throw new Error(T('error.coreJSON'));}}
+      if(text) {
+        let json=true;
+        try {const parsed=JSON.parse(text);if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))json=false;}catch(_){json=false;}
+        // Mihomo also reads YAML; the plugin checks it.
+        if(!json && currentDriver!=='mihomo')throw new Error(T('error.coreJSON'));
+        yaml=!json;
+      }
       else if(storedMode!=='native')throw new Error(T('error.nativeRequired'));
     }
     // Validate every local field before writing any credential or draft.
     if (privateKey.value.trim() && !/^[A-Za-z0-9+/]{43}=$/.test(privateKey.value.trim())) throw new Error(T('error.privateKey'));
     peers.forEach(p=>{if(p.psk.value.trim() && !/^[A-Za-z0-9+/]{43}=$/.test(p.psk.value.trim()))throw new Error(T('error.psk'));});
     try {
-      if (currentDriver==='wireguard') {
+      if (currentDriver==='wireguard' && currentRole==='exit') {
         if (privateKey.value.trim()) await F.action('set_key',{key,value:privateKey.value.trim()});
         for (let i=0;i<peers.length;i++) if (peers[i].psk.value.trim()) await F.action('set_key',{key,name:profile.peers[i].preshared_key_secret,value:peers[i].psk.value.trim()});
       } else if(managed && configMode.value==='links') {
-        const result=await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),format:'links',driver:currentDriver,value:links,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions()});
-        if(result.result && result.result.form)proxyForm(result.result.form);
-        else {storedMode='links';if(imported)nodeOptions(S.metadata(imported).nodes,imported.selected,imported.via);}
-      } else if(managed && text) {await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),value:text});storedMode='native';}
-    } finally {privateKey.value='';peers.forEach(p=>{p.psk.value='';});coreConfig.value='';shareLinks.value='';}
+        const payload={key,...(profile.config_secret?{name:profile.config_secret}:{}),format:'links',driver:currentDriver,value:links,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions()};
+        if(listeners)payload.inbounds=listeners;
+        if(overlay)payload.overlay=overlay;else if(clearOverlay.checked)payload.overlay='';
+        if(!links && clearLinks.checked)payload.clear_links=true;
+        const publics=inbounds.map(row=>({type:row.v.type,wg:row.v.wg.public.value,reality:row.v.tls.public.value}));
+        await F.action('set_core_config',payload);
+        // The host returns no result for an apply action: read the redacted form back.
+        const form=(await F.action('core_form',{key})).result;
+        if(form && form.mode==='links') {
+          proxyForm(form);
+          // A public key shown once at generation stays until the page closes.
+          if (listeners) {inbounds.forEach((row,i)=>{const p=publics[i];if(p && p.type===row.v.type){row.v.wg.public.value=p.wg;row.v.tls.public.value=p.reality;}});renderInbounds();}
+        }
+        else {storedMode='links';if(imported){nodeOptions(S.metadata(imported).nodes,imported.selected,imported.via);storedNodes=nodeNames.length;}}
+      } else if(managed && text) {await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),...(yaml?{driver:currentDriver}:{}),value:text});storedMode='native';}
+    } finally {privateKey.value='';peers.forEach(p=>{p.psk.value='';});coreConfig.value='';shareLinks.value='';overlayInput.value='';}
     await F.data.upsert('profiles',key,profile,{enabled:true});
     original=M.copy(profile);editing=true;savedDriver=currentDriver;keyInput.readOnly=true;dirty=false;
     if (apply) {
@@ -364,14 +666,19 @@
         const response=await F.action('apply',{key});upstreamsAt=0;
         appliedNotice(response && response.result || {});
       } catch (error) { await reload();throw error; }
-    } else say('save.draftOnly');
+    } else say(currentRole==='server'?'save.serverDraft':'save.draftOnly');
     await reload();notify(T(apply?'save.applySubmitted':'save.draftSaved'));
+  }
+  // Typed credentials and the overlay never outlive the editor.
+  function clearSecrets() {
+    privateKey.value='';coreConfig.value='';shareLinks.value='';importConfig.value='';overlayInput.value='';peers.forEach(p=>{p.psk.value='';});
+    inbounds=[];inboundsTouched=false;inboundList.replaceChildren();
   }
   editor.append(
     h('div',{className:'vpn-heading'},[editorTitle,button(L('editor.close'),async () => {
       if(dirty && !await F.confirm({title:T('confirm.discard.title'),message:T('confirm.discard.message'),confirmText:T('confirm.discard.confirm'),cancelText:T('confirm.discard.cancel')}))return;
-      privateKey.value='';coreConfig.value='';shareLinks.value='';importConfig.value='';peers.forEach(p=>{p.psk.value='';});dirty=false;editor.hidden=true;list.hidden=false;createOutletButton.classList.remove('secondary');
-    },true)]),types,
+      clearSecrets();dirty=false;editor.hidden=true;list.hidden=false;createOutletButton.classList.remove('secondary');
+    },true)]),types,roleRow,
     h('div',{className:'vpn-fields'},[field(L('field.key'),keyInput,L('field.key.help'))]),
     driverSpecific,advanced,
     h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',L('editor.saveHint')),actions([writeButton(L('editor.saveDraft'),()=>save(false),true),writeButton(L('editor.saveApply'),()=>save(true))])])
@@ -379,7 +686,7 @@
   editor.addEventListener('input',()=>{dirty=true;});
   const detailPanel=h('section',{className:F.classes.card+' vpn-panel vpn-details',attrs:{hidden:true}}), detailOutput=h('pre',{className:'vpn-raw'}), detailBody=h('div',{className:'vpn-detail-body'});
   const detailTitle=setMessage(h('h2'),'details.title');
-  detailPanel.append(h('div',{className:'vpn-heading'},[detailTitle,button(L('details.close'),async()=>{detailPanel.hidden=true;detailKey='';detailOutput.textContent='';detailBody.replaceChildren();},true)]),detailBody,detailOutput);
+  detailPanel.append(h('div',{className:'vpn-heading'},[detailTitle,button(L('details.close'),async()=>{detailPanel.hidden=true;detailKey='';shownConfig=null;detailOutput.textContent='';detailBody.replaceChildren();},true)]),detailBody,detailOutput);
   function pill(text,tone) { return h('span',{className:F.classes.status,attrs:{'data-tone':tone},text}); }
   const healthPhases={unknown:['health.unknown','off'],checking:['health.checking','off'],healthy:['health.healthy','live'],unhealthy:['health.unhealthy','error'],stale:['health.stale','warn'],unavailable:['health.unavailable','']};
   // Results carry a reason code; the runtime's own text is the fallback for unknown reasons.
@@ -412,6 +719,8 @@
     return info;
   }
   const phases={applied:['phase.ready','live'],configured:['phase.ready','live'],starting:['phase.starting','off'],failed:['phase.failed','error'],error:['phase.error','error'],down:['phase.stopped','off'],deleted:['phase.stopped','off']};
+  // The egress target the dataplane made of an applied exit (steering sends devices to it).
+  const targetPhases={running:['target.running','live'],pending:['target.pending','warn'],down:['target.down','error']};
   // Runtime facts come from inspect: counters, handshakes and the core process.
   function bytes(value) {
     const n=Number(value) || 0, units=['B','KiB','MiB','GiB','TiB'];
@@ -456,14 +765,14 @@
     if (!view || !view.driver) return '';
     const parts=[];
     if (view.traffic) parts.push(T('list.traffic',{tx:bytes(view.traffic.tx_bytes),rx:bytes(view.traffic.rx_bytes)}));
-    if (['mihomo','sing_box'].includes(profile.driver)) parts.push(coreText(view.process));
-    parts.push(pathText(view));
+    if (M.cores.includes(profile.driver)) parts.push(coreText(view.process));
+    if (M.role(profile)==='exit') parts.push(pathText(view));
     return parts.join(' · ');
   }
   function fillHealth(key) {
-    const slot=slots.get(key), value=healthStates[key];
+    const slot=slots.get(key), value=healthStates[key], record=records.find(r=>r.key===key);
     if (!slot) return;
-    const shown=!!value && !['unknown','unavailable'].includes(value.state);
+    const shown=!!value && !['unknown','unavailable'].includes(value.state) && !!record && M.role(record.data)==='exit';
     slot.health.hidden=!shown;slot.health.replaceChildren(...(shown?[healthSummary(key)]:[]));
   }
   function fillRuntime(key) {
@@ -474,13 +783,38 @@
     if (slot.handshake) slot.handshake.replaceChildren(view && view.peers?when(handshake(view)):node('span','','—'));
     if (slot.path) slot.path.textContent=view && view.driver?pathText(view):'—';
   }
+  function targetFor(key) {
+    const exit=((steering || {}).exits || []).find(e=>e.key===key);
+    return targets.find(t=>t.record_key===key || (exit && t.egress_id===exit.egress_id && !t.record_key));
+  }
+  function fillTargets() {
+    slots.forEach((slot,key)=>{
+      if (!slot.target) return;
+      const t=targetFor(key), phase=t && (targetPhases[t.status] || ['target.unknown','off']);
+      slot.target.hidden=!t;
+      refill(slot.target,...(t?[node('span','vpn-caption',T('target.label')),pill(T(phase[0]),phase[1]),
+        t.active_flows!=null?node('span','vpn-caption',T('target.flows',{count:t.active_flows})):null,t.error?node('span','vpn-health-message',t.error):null]:[]));
+    });
+  }
+  // Egress targets of the applied exits; a page without the steering actions shows none.
+  async function refreshTargets() {
+    const live=records.some(r=>M.role(r.data)==='exit' && statuses[r.key] && ['applied','configured'].includes(statuses[r.key].phase));
+    if (live) {
+      try {
+        const r=(await F.action('steering_get',{})).result || {};
+        steering={...(steering || {}),...r};targets=Array.isArray(r.targets)?r.targets:[];
+      } catch (_) { targets=[]; }
+    } else targets=[];
+    fillTargets();
+  }
   async function refreshRuntime() {
     clearTimeout(runtimePoll);
     const live=records.filter(r=>{const s=statuses[r.key];return s && ['applied','configured','starting','failed','error'].includes(s.phase);});
     const views=await Promise.all(live.map(r=>F.action('inspect',{key:r.key}).then(v=>[r.key,v.result || v]).catch(()=>[r.key,null])));
     runtime={};views.forEach(([key,view])=>{if(view)runtime[key]=view;});
     records.forEach(r=>fillRuntime(r.key));renderKpis();F.requestResize();
-    if (detailKey && runtime[detailKey]) renderDetails(detailKey);
+    // Never rebuild the panel under a field being typed in.
+    if (detailKey && runtime[detailKey] && !detailPanel.contains(document.activeElement)) renderDetails(detailKey);
     // Counters and handshakes age: refresh while the page is open.
     if (live.length) scheduleRuntime();
   }
@@ -498,7 +832,15 @@
     return h('dl',{className:'vpn-metadata vpn-detail-facts'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1] instanceof Node?pair[1]:mono(pair[1])])])));
   }
   function renderDetails(key) {
+    const record=records.find(r=>r.key===key), kind=M.role(record && record.data);
+    if (kind==='server') return renderClients(key);
     const view=runtime[key] || {}, status=statuses[key] || {}, wg=view.driver==='wireguard';
+    if (kind==='service') {
+      const proc=view.process || {};
+      detailBody.replaceChildren(detailRows([[T('details.core'),node('span','',coreText(view.process))],[T('details.pid'),proc.pid || '—'],[T('details.starts'),String(proc.starts || 0)],
+        [T('field.upstream'),view.upstream_interface || T('list.hostRoutes')],[T('field.controller'),node('span','',T(view.controller?'list.on':'list.off'))]]));
+      return;
+    }
     const rows=[[T('details.tunnel'),view.interface],[T('list.interface'),view.local_interface],[T('details.wanID'),view.wan_id],[T('details.path'),node('span','',view.driver?pathText(view):'—')]];
     if (view.traffic) rows.push([T('details.traffic'),node('span','',T('list.traffic',{tx:bytes(view.traffic.tx_bytes),rx:bytes(view.traffic.rx_bytes)}))]);
     if (wg) rows.push([T('details.publicKey'),view.public_key]);
@@ -519,16 +861,174 @@
     }
     detailBody.replaceChildren(...parts);
   }
+
+  // Clients of a WireGuard server: added, configured (text and QR code) and removed by their own actions.
+  const clientName=input(L('clients.name'),''), clientKey=input(L('clients.publicKey'),''), clientConfig=h('div',{className:'vpn-client-config',attrs:{hidden:true}});
+  clientKey.classList.add(F.classes.mono);bind(clientKey,'placeholder',L('clients.publicKey.placeholder'));
+  function renderClients(key) {
+    const record=records.find(r=>r.key===key), data=record?record.data:{}, view=runtime[key] || {};
+    const live=new Map((view.peers || []).map(p=>[p.public_key,p]));
+    const rows=[[T('details.tunnel'),view.interface || 'vwg'+key],[T('field.serverPort'),data.listen_port],[T('field.serverAddresses'),(data.addresses || []).join(', ')],
+      [T('field.endpointHost'),data.endpoint_host || node('span','',T('clients.endpointUnset'))],[T('details.publicKey'),view.public_key || node('span','',T('clients.keyOnApply'))]];
+    if (view.traffic) rows.push([T('details.traffic'),node('span','',T('list.traffic',{tx:bytes(view.traffic.tx_bytes),rx:bytes(view.traffic.rx_bytes)}))]);
+    const add=writeButton(T('clients.add'),async()=>{
+      const payload={key}, name=clientName.value.trim(), publicKey=clientKey.value.trim();
+      if (name) payload.name=name;
+      if (publicKey) payload.public_key=publicKey;
+      // The host returns no result for an apply action: the new client is
+      // the peer the reloaded profile has and the old one did not.
+      const peersOf=()=>{const r=records.find(x=>x.key===key);return r && r.data && Array.isArray(r.data.peers)?r.data.peers:[];};
+      const before=new Set(peersOf().map(p=>p.public_key));
+      await F.action('wg_peer_add',payload);
+      clientName.value='';clientKey.value='';
+      await reload();
+      const added=peersOf().find(p=>!before.has(p.public_key)) || {}, peer={name:added.name,public_key:added.public_key,has_key:!!added.key_secret};
+      say('clients.added',{name:peer.name || name});
+      // A generated key pair can be imported at once when the server runs.
+      if (peer.has_key && statuses[key] && statuses[key].phase==='applied') await showClientConfig(key,peer.public_key);
+      renderClients(key);
+    });
+    const clients=(data.peers || []).map(p=>{
+      const rp=live.get(p.public_key) || {};
+      const forget=p.key_secret?writeButton(T('clients.forget'),async()=>{
+        if (!await F.confirm({title:T('clients.forget.title',{name:p.name}),message:T('clients.forget.message'),confirmText:T('clients.forget'),cancelText:T('action.cancel'),danger:true})) return;
+        await F.action('wg_peer_forget_key',{key,public_key:p.public_key});
+        if (shownConfig && shownConfig.public_key===p.public_key) shownConfig=null;
+        await reload();renderClients(key);
+      },true):null;
+      const remove=danger(writeButton(T('clients.remove'),async()=>{
+        if (!await F.confirm({title:T('clients.remove.title',{name:p.name}),message:T('clients.remove.message'),confirmText:T('clients.remove'),cancelText:T('action.cancel'),danger:true})) return;
+        await F.action('wg_peer_remove',{key,public_key:p.public_key});
+        if (shownConfig && shownConfig.public_key===p.public_key) shownConfig=null;
+        await reload();renderClients(key);say('clients.removed',{name:p.name});
+      },true));
+      return h('div',{className:'vpn-client'},[
+        h('div',{className:'vpn-client-main'},[node('strong','',p.name || '—'),mono((p.allowed_ips || []).join(', ')),node('span','vpn-caption',T(p.key_secret?'clients.keyKept':'clients.keyClient'))]),
+        h('div',{className:'vpn-client-facts'},[node('span','vpn-caption',T('list.handshake')),rp.latest_handshake?when(rp.latest_handshake*1000):node('span','',T('list.never')),
+          rp.endpoint?mono(rp.endpoint):null,rp.rx_bytes!=null?node('span','vpn-caption',T('list.traffic',{tx:bytes(rp.tx_bytes),rx:bytes(rp.rx_bytes)})):null]),
+        actions([button(T('clients.config'),()=>showClientConfig(key,p.public_key),true),forget,remove])
+      ]);
+    });
+    detailBody.replaceChildren(detailRows(rows),node('h3','vpn-section-title veer-section-title',T('clients.title')),
+      h('div',{className:'vpn-fields'},[field(T('clients.name'),clientName,T('clients.name.help')),field(T('clients.publicKey'),clientKey,T('clients.publicKey.help'))]),actions([add]),
+      clients.length?h('div',{className:'vpn-clients'},clients):node('p','vpn-subtle',T('clients.empty')),clientConfig);
+    renderClientConfig();
+  }
+  async function showClientConfig(key,publicKey) {
+    const response=await F.action('wg_peer_config',{key,public_key:publicKey});
+    shownConfig={key,public_key:publicKey,...(response && response.result || {})};
+    renderClientConfig();clientConfig.scrollIntoView({block:'nearest',behavior:'smooth'});
+  }
+  function qrElement(text) {
+    const ns='http://www.w3.org/2000/svg', q=Q.encode(text), n=q.size+8, svg=document.createElementNS(ns,'svg'), make=(tag,attrs)=>{
+      const el=document.createElementNS(ns,tag);Object.keys(attrs).forEach(k=>el.setAttribute(k,String(attrs[k])));return el;
+    };
+    [['viewBox','0 0 '+n+' '+n],['class','vpn-qr'],['role','img'],['aria-label',T('clients.qr')],['shape-rendering','crispEdges']].forEach(([k,v])=>svg.setAttribute(k,v));
+    svg.append(make('rect',{width:n,height:n,fill:'#fff'}),make('path',{d:Q.path(q.modules),fill:'#000'}));
+    return svg;
+  }
+  function renderClientConfig() {
+    const c=shownConfig && shownConfig.key===detailKey?shownConfig:null;
+    clientConfig.hidden=!c;
+    if (!c) {clientConfig.replaceChildren();return;}
+    const noEndpoint=/^# Endpoint/m.test(c.config || '');
+    refill(clientConfig,
+      h('div',{className:'vpn-heading'},[node('h3','vpn-section-title veer-section-title',T('clients.configTitle',{name:c.name || ''})),button(T('clients.hide'),async()=>{shownConfig=null;renderClientConfig();},true)]),
+      c.has_private_key?node('p','vpn-pending',T('clients.secretWarning')):node('p','vpn-field-help',T('clients.noPrivateKey')),
+      noEndpoint?node('p','vpn-field-help',T('clients.endpointHint')):null,
+      h('div',{className:'vpn-client-config-body'},[qrElement(c.config || ''),h('pre',{className:'vpn-raw',text:c.config || ''})]));
+    F.requestResize();
+  }
   async function showDetails(key,logs) {
-    const value=await F.action(logs?'core_logs':'inspect',{key});
-    setMessage(detailTitle,logs?'details.logs':'details.runtime',{key});
+    const value=await F.action(logs?'core_logs':'inspect',{key}), record=records.find(r=>r.key===key);
+    setMessage(detailTitle,logs?'details.logs':M.role(record && record.data)==='server'?'details.clients':'details.runtime',{key});
+    if (detailKey!==key) shownConfig=null;
     if (logs) {detailKey='';detailBody.replaceChildren();detailOutput.hidden=false;detailOutput.textContent=JSON.stringify(value.result || value,null,2);}
     else {detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);}
     detailPanel.hidden=false;
     detailPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
   }
+
+  // The core's control API (Mihomo, sing-box): reads and delay tests go
+  // through core_api, changes through core_api_call. Never shows the secret.
+  const apiPanel=h('section',{className:F.classes.card+' vpn-panel vpn-api',attrs:{hidden:true}}), apiBody=h('div',{className:'vpn-detail-body'});
+  const apiTitle=setMessage(h('h2'),'api.title',{key:''}), delayURL='https://www.gstatic.com/generate_204';
+  apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),()=>openApi(apiState.key),true),
+    button(L('api.close'),async()=>{apiPanel.hidden=true;apiState=null;apiBody.replaceChildren();},true)])]),apiBody);
+  async function coreApi(key,method,path,extra) {
+    const response=await F.action(method==='GET'?'core_api':'core_api_call',{key,method,path,...(extra || {})}), r=response && response.result || {};
+    if (r.status>=400) throw new Error(T('api.status',{status:r.status}));
+    return r;
+  }
+  const settle=promise=>promise.then(value=>({value}),error=>({error:F.errorText(error)}));
+  // Selectable groups: Mihomo lists them at /group; others answer from /proxies.
+  async function apiGroups(key) {
+    const listed=await coreApi(key,'GET',['group']).catch(()=>null), data=listed && !listed.truncated && listed.data;
+    if (data && Array.isArray(data.proxies)) return data.proxies.filter(g=>g && Array.isArray(g.all));
+    const all=await coreApi(key,'GET',['proxies']);
+    if (all.truncated) throw new Error(T('api.tooLarge'));
+    return Object.values((all.data || {}).proxies || {}).filter(g=>g && Array.isArray(g.all));
+  }
+  async function openApi(key) {
+    const [version,groups,connections]=await Promise.all([settle(coreApi(key,'GET',['version'])),settle(apiGroups(key)),settle(coreApi(key,'GET',['connections']))]);
+    apiState={key,version,groups,connections,delays:apiState && apiState.key===key?apiState.delays:{}};
+    setMessage(apiTitle,'api.title',{key});renderApi();
+    apiPanel.hidden=false;apiPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
+  }
+  function apiGroup(key,g) {
+    const select=h('select',{className:F.classes.input},g.all.map(name=>h('option',{attrs:{value:name},text:name})));
+    select.value=g.now || g.all[0] || '';select.setAttribute('aria-label',T('api.node',{group:g.name}));
+    const delay=node('span','vpn-api-delay',apiState.delays[g.name+'\n'+select.value] || '');
+    select.addEventListener('change',()=>{delay.textContent=apiState.delays[g.name+'\n'+select.value] || '';});
+    const change=writeButton(T('api.switch'),async()=>{
+      await coreApi(key,'PUT',['proxies',g.name],{body:{name:select.value}});
+      say('api.switched',{group:g.name,node:select.value});await openApi(key);
+    },true);
+    // Only a selector group takes a manual choice.
+    change.hidden=!/^selector$/i.test(g.type || '');
+    const test=button(T('api.delay'),async()=>{
+      const name=select.value, state=apiState;
+      let text=T('api.delayFailed');
+      try {const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout:5000}});if(r.data && r.data.delay)text=r.data.delay+' ms';} catch (_) {}
+      state.delays[g.name+'\n'+name]=text;if(select.value===name)delay.textContent=text;
+    },true);
+    return h('div',{className:'vpn-api-group'},[
+      h('div',{className:'vpn-api-name'},[node('strong','',g.name),node('span','vpn-caption',[g.type,g.now?T('api.current',{node:g.now}):''].filter(Boolean).join(' · '))]),
+      select,delay,actions([test,change])]);
+  }
+  function apiConnection(key,c) {
+    const m=c.metadata || {}, target=(m.host || m.destinationIP || '?')+(m.destinationPort?':'+m.destinationPort:'');
+    const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await openApi(key);},true);
+    return h('div',{className:'vpn-api-conn'},[mono(target),
+      node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → ')].filter(Boolean).join(' · ')),
+      node('span','vpn-caption','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download)),close]);
+  }
+  function renderApi() {
+    if (!apiState) return;
+    const s=apiState, key=s.key, failed=text=>errorView(errorInfo(text)), version=s.version.value && s.version.value.data;
+    const parts=[detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']])];
+    if (s.version.error) parts.push(failed(s.version.error));
+    parts.push(node('h3','vpn-section-title veer-section-title',T('api.groups')));
+    if (s.groups.error) parts.push(failed(s.groups.error));
+    else parts.push(s.groups.value.length?h('div',{className:'vpn-api-groups'},s.groups.value.map(g=>apiGroup(key,g))):node('p','vpn-subtle',T('api.noGroups')));
+    parts.push(node('h3','vpn-section-title veer-section-title',T('api.connections')));
+    if (s.connections.error) parts.push(failed(s.connections.error));
+    else {
+      const r=s.connections.value, data=r.data || {}, open=Array.isArray(data.connections)?data.connections:[];
+      parts.push(node('p','vpn-subtle',r.truncated?T('api.connectionsMany'):T('api.connectionCount',{count:open.length,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)})));
+      if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.slice(0,20).map(c=>apiConnection(key,c))));
+      if (open.length || r.truncated) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
+        if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
+        await coreApi(key,'DELETE',['connections']);say('api.closed');await openApi(key);
+      },true))]));
+    }
+    apiBody.replaceChildren(...parts);F.requestResize();
+  }
+
   function appliedNotice(result) {
     if (result.phase==='starting') say('save.starting');
+    else if (result.role==='server') say('save.serverApplied',{port:result.listen_port});
+    else if (result.role==='service') say('save.serviceApplied');
     else if (result.egress_nat_interface && result.egress_nat_source_ip) say('save.appliedAssign',{interface:result.egress_nat_interface,source:result.egress_nat_source_ip});
     else say('save.applied');
   }
@@ -545,18 +1045,29 @@
     ]));return;}
     records.forEach(record=>{
       const profile=record.data, driver=M.drivers[profile.driver || 'wireguard'] || {name:profile.driver,short:'?'}, status=statuses[record.key] || {};
-      const phase=phases[status.phase] || ['phase.notApplied','off'], name=status.local_interface || (profile.driver && profile.driver!=='wireguard'?'veervpn':'veerwg')+profile.slot;
-      const view=runtime[record.key], wg=!profile.driver || profile.driver==='wireguard', proxy=['mihomo','sing_box'].includes(profile.driver);
+      const kind=M.role(profile), exit=kind==='exit', server=kind==='server', core=M.cores.includes(profile.driver);
+      const phase=phases[status.phase] || ['phase.notApplied','off'];
+      const name=server?status.interface || 'vwg'+record.key:status.local_interface || (profile.driver && profile.driver!=='wireguard'?'veervpn':'veerwg')+profile.slot;
+      const wg=exit && (!profile.driver || profile.driver==='wireguard'), proxy=exit && core;
       const addresses=profile.addresses && profile.addresses.length?profile.addresses:status.wan_addresses || [];
       const peers=profile.peers || [], endpoints=peers.map(p=>p.endpoint).filter(Boolean);
-      const rows=[[T('list.interface'),mono(name)],[T(wg?'field.wgAddress':'field.wanAddress'),addresses.length?mono(addresses.join(', ')):node('span','',T(wg?'list.notConfigured':'list.assignedOnApply'))]];
-      if (wg) rows.push([T('list.peers'),endpoints.length===1 && peers.length===1?mono(endpoints[0]):node('span','',T('list.peerCount',{count:peers.length}))],
-        [T('list.handshake'),h('span',{})]);
-      else if (proxy) rows.push([T('field.upstream'),upstreamCell(profile.upstream_interface)],[T('list.node'),node('span','',status.node?nodeText(status.node):status.profile_revision?T('list.nativeConfig'):'—')]);
-      else rows.push([T('list.tunInterface'),mono(profile.tun_interface)],[T('details.path'),h('span',{})]);
+      let rows;
+      if (server) rows=[[T('details.tunnel'),mono(name)],[T('field.serverPort'),mono(profile.listen_port)],[T('field.serverAddresses'),mono((profile.addresses || []).join(', '))],
+        [T('list.clients'),node('span','',T('list.clientCount',{count:peers.length}))]];
+      else if (!exit) rows=[[T('field.upstream'),profile.upstream_interface?upstreamCell(profile.upstream_interface):node('span','',T('list.hostRoutes'))],
+        [T('field.controller'),node('span','',T(M.controllers.includes(profile.driver) && profile.controller!==false?'list.on':'list.off'))]];
+      else {
+        rows=[[T('list.interface'),mono(name)],[T(wg?'field.wgAddress':'field.wanAddress'),addresses.length?mono(addresses.join(', ')):node('span','',T(wg?'list.notConfigured':'list.assignedOnApply'))]];
+        if (wg) rows.push([T('list.peers'),endpoints.length===1 && peers.length===1?mono(endpoints[0]):node('span','',T('list.peerCount',{count:peers.length}))],
+          [T('list.handshake'),h('span',{})]);
+        else if (proxy) rows.push([T('field.upstream'),upstreamCell(profile.upstream_interface)],[T('list.node'),node('span','',status.node?nodeText(status.node):status.profile_revision?T('list.nativeConfig'):'—')]);
+        else rows.push([T('list.tunInterface'),mono(profile.tun_interface)],[T('details.path'),h('span',{})]);
+      }
       const metadata=h('dl',{className:'vpn-metadata'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1]])])));
-      const slot={facts:h('p',{className:'vpn-facts'}),health:h('div',{className:'vpn-health-line'}),handshake:wg?rows[3][1]:null,path:!wg && !proxy?rows[3][1]:null};
+      const slot={facts:h('p',{className:'vpn-facts'}),health:h('div',{className:'vpn-health-line'}),target:exit?h('div',{className:'vpn-target-line',attrs:{hidden:true}}):null,
+        handshake:wg?rows[3][1]:null,path:exit && !wg && !proxy?rows[3][1]:null};
       const stale=pending(record,status), applied=['applied','configured','starting'].includes(status.phase);
+      const controlled=status.phase==='applied' && M.controllers.includes(profile.driver) && profile.controller!==false && status.controller!==false;
       const remove=writeButton(T('list.delete'),async()=>{
         if (!await F.confirm({title:T('confirm.delete.title',{key:record.key}),message:T('confirm.delete.message'),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
         await F.action('delete_profile',{key:record.key});
@@ -567,10 +1078,10 @@
         if (!await F.confirm({title:T('confirm.teardown.title',{key:record.key}),message:T('confirm.teardown.message'),confirmText:T('list.teardown'),cancelText:T('action.cancel'),danger:true}))return;
         await F.action('teardown',{key:record.key});await reload();
       },true):null;
-      [remove,teardown].forEach(b=>{if(b)b.classList.add('is-danger');});
+      [remove,teardown].forEach(b=>{if(b)danger(b);});
       // Rarely used and destructive actions stay one click away, not beside Edit.
       const moreRow=h('div',{className:'vpn-more-actions',attrs:{hidden:!expanded.has(record.key)}},[
-        proxy?button(T('list.coreLogs'),async()=>{
+        core?button(T('list.coreLogs'),async()=>{
           if(await F.confirm({title:T('confirm.logs.title'),message:T('confirm.logs.message'),confirmText:T('confirm.logs.confirm'),cancelText:T('action.cancel')}))await showDetails(record.key,true);
         },true):null,teardown,remove]);
       const more=F.button(T('list.more'),()=>{
@@ -579,20 +1090,24 @@
       },true);
       more.setAttribute('aria-expanded',String(!moreRow.hidden));
       const card=h('article',{className:F.classes.card+' vpn-outlet'},[
-        h('div',{className:'vpn-card-top'},[h('div',{className:'vpn-card-heading'},[node('div','vpn-icon',driver.short),h('div',{},[node('h3','',record.key),node('p','vpn-caption',driver.name)])]),pill(T(phase[0]),phase[1])]),
+        h('div',{className:'vpn-card-top'},[h('div',{className:'vpn-card-heading'},[node('div','vpn-icon',driver.short),h('div',{},[node('h3','',record.key),
+          node('p','vpn-caption',exit?driver.name:driver.name+' · '+T(server?'role.server':'role.service'))])]),pill(T(phase[0]),phase[1])]),
         stale?node('p','vpn-pending',T('list.pendingChanges')):null,
-        metadata,slot.facts,
+        metadata,slot.facts,slot.target,
         status.error || status.error_code?errorView(statusError(status),'vpn-card-error'):null,
         slot.health,
         h('div',{className:'vpn-card-footer'},[
           button(T('list.edit'),()=>openEditor(record),true),
           stale || !applied?writeButton(T('list.apply'),()=>applyOutlet(record.key),true):null,
-          applied?button(T('list.healthCheck'),async()=>{await F.action('health_check',{key:record.key});await refreshHealth();},true):null,
-          applied || status.phase==='failed' || status.phase==='error'?button(T('list.details'),()=>showDetails(record.key,false),true):null,
+          exit && applied?button(T('list.healthCheck'),async()=>{await F.action('health_check',{key:record.key});await refreshHealth();},true):null,
+          server?button(T('list.clients'),()=>showDetails(record.key,false),true):
+            applied || status.phase==='failed' || status.phase==='error'?button(T('list.details'),()=>showDetails(record.key,false),true):null,
+          controlled?button(T('list.controlApi'),()=>openApi(record.key),true):null,
           more
         ]),moreRow
       ]);list.appendChild(card);slots.set(record.key,slot);fillRuntime(record.key);fillHealth(record.key);
     });
+    fillTargets();
   }
   async function reload() {
     const results=await Promise.all([F.data.list('profiles'),F.data.list('status')]);
@@ -601,9 +1116,116 @@
     statuses={};state.forEach(r=>{statuses[r.key]=r.data || {};});renderList();
     clearTimeout(statusPoll);
     if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=setTimeout(()=>reload().catch(notifyError),2500);
-    await Promise.all([refreshHealth(),refreshRuntime()]);
+    await Promise.all([refreshHealth(),refreshRuntime(),refreshTargets()]);
     F.requestResize();
   }
+
+  // Steering: LAN interfaces, rules that send devices to an exit, and the
+  // destinations that always stay on the main route.
+  const bypassInput=area(L('steer.bypass')), steerBody=h('div',{className:F.classes.card+' vpn-panel vpn-flow'}), statsBody=h('div',{className:F.classes.card+' vpn-panel vpn-flow vpn-stats'});
+  bypassInput.classList.add('vpn-rule-input');bypassInput.placeholder='192.168.0.0/16\n10.0.0.0/8';
+  const steerIfaces=h('datalist',{attrs:{id:'vpn-steer-ifaces'}});
+  steerPanel.append(steerBody,statsBody);
+  function steerPlan(plan) {
+    plan=plan || {};
+    steerInterfaces=[...(plan.interfaces || [])];bypassInput.value=(plan.bypass || []).join('\n');steerRules=(plan.rules || []).map(r=>({...r}));
+  }
+  async function loadSteering() {
+    const r=(await F.action('steering_get',{})).result || {};
+    steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
+    renderSteering();fillTargets();
+    await loadStats();
+  }
+  function steerRow(rule,index,exits,applied) {
+    const placeholders={interface:'eth1',mac:'aa:bb:cc:dd:ee:ff',source:'192.168.1.10/32'}, exitRule=(rule.action || 'exit')==='exit';
+    const enabled=h('input',{attrs:{type:'checkbox','aria-label':T('steer.enabled',{index:index+1})}});enabled.checked=rule.enabled!==false;
+    enabled.addEventListener('change',()=>{rule.enabled=enabled.checked;});
+    const match=choice(T('steer.match'),[['interface',T('steer.match.interface')],['mac',T('steer.match.mac')],['source',T('steer.match.source')]],rule.match || 'mac',v=>{rule.match=v;renderSteering();});
+    const value=input(T('steer.value'),rule.value || '');value.classList.add(F.classes.mono);value.placeholder=placeholders[rule.match || 'mac'];
+    if (rule.match==='interface') value.setAttribute('list','vpn-steer-ifaces');
+    value.addEventListener('input',()=>{rule.value=value.value;});
+    const action=choice(T('steer.action'),[['exit',T('steer.action.exit')],['direct',T('steer.action.direct')]],rule.action || 'exit',v=>{rule.action=v;renderSteering();});
+    const choices=[...exits];if (rule.exit && !choices.includes(rule.exit)) choices.push(rule.exit);
+    if (exitRule && !rule.exit && choices.length) rule.exit=choices[0];
+    const exit=choice(T('steer.exit'),choices.map(k=>[k,applied.has(k)?k:T('steer.notApplied',{key:k})]),rule.exit || '',v=>{rule.exit=v;});
+    const ipv6=choice(T('steer.ipv6'),[['block',T('steer.ipv6.block')],['allow',T('steer.ipv6.allow')]],rule.ipv6 || 'block',v=>{rule.ipv6=v;});
+    const remark=input(T('steer.remark'),rule.remark || '');remark.addEventListener('input',()=>{rule.remark=remark.value;});
+    return h('div',{className:'vpn-steer-rule'},[
+      h('div',{className:'vpn-heading'},[h('label',{className:'vpn-check-row'},[enabled,node('span','',T('steer.ruleTitle',{index:index+1}))]),
+        button(T('steer.removeRule'),async()=>{steerRules.splice(index,1);renderSteering();},true)]),
+      h('div',{className:'vpn-steer-fields'},[field(T('steer.match'),match),field(T('steer.value'),value),field(T('steer.action'),action),
+        exitRule?field(T('steer.exit'),exit):null,exitRule?field(T('steer.ipv6'),ipv6):null,field(T('steer.remark'),remark)])
+    ]);
+  }
+  function renderSteering() {
+    const s=steering || {}, exits=records.filter(r=>M.role(r.data)==='exit').map(r=>r.key), applied=new Set((s.exits || []).map(e=>e.key));
+    const names=new Map();(s.interfaces || []).forEach(i=>names.set(i.name,i));
+    steerInterfaces.forEach(n=>{if(!names.has(n))names.set(n,{name:n,missing:true});});
+    steerIfaces.replaceChildren(...[...names.values()].filter(i=>!i.missing).map(i=>h('option',{attrs:{value:i.name}})));
+    const ifaces=h('div',{className:'vpn-steer-ifaces'},[...names.values()].map(i=>{
+      const box=h('input',{attrs:{type:'checkbox','aria-label':i.name}});box.checked=steerInterfaces.includes(i.name);
+      box.addEventListener('change',()=>{steerInterfaces=box.checked?[...steerInterfaces,i.name]:steerInterfaces.filter(n=>n!==i.name);});
+      return h('label',{className:'vpn-check-row vpn-steer-iface'},[box,mono(i.name),node('span','vpn-caption',i.missing?T('steer.missing'):[i.kind,T(i.up?'field.upstream.up':'field.upstream.down')].filter(Boolean).join(' · '))]);
+    }));
+    refill(steerBody,
+      h('div',{className:'vpn-heading'},[node('h2','',T('steer.title')),pill(T(s.active?'steer.on':'steer.off'),s.active?'live':'off')]),
+      node('p','vpn-subtle',T('steer.intro')),
+      s.active?node('p','vpn-status-line',T('steer.active',{interfaces:(s.steer_interfaces || []).join(', ') || '—'})):null,
+      (s.missing || []).length?node('p','vpn-pending',T('steer.missingList',{names:s.missing.join(', ')})):null,
+      node('h3','vpn-section-title veer-section-title',T('steer.interfaces')),node('p','vpn-field-help',T('steer.interfaces.help')),
+      names.size?ifaces:node('p','vpn-subtle',T('steer.noInterfaces')),
+      node('h3','vpn-section-title veer-section-title',T('steer.rules')),
+      exits.length?null:node('p','vpn-pending',T('steer.noExits')),
+      steerRules.length?h('div',{className:'vpn-steer-rules'},steerRules.map((rule,i)=>steerRow(rule,i,exits,applied))):node('p','vpn-subtle',T('steer.noRules')),steerIfaces,
+      actions([button(T('steer.addRule'),async()=>{
+        if (steerRules.length>=256) throw new Error(T('steer.maxRules'));
+        steerRules.push({match:'mac',value:'',action:'exit',exit:exits[0] || '',ipv6:'block',enabled:true,remark:''});renderSteering();
+      },true)]),
+      field(T('steer.bypass'),bypassInput,T('steer.bypass.help'),true),
+      h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',T('steer.applyHint')),actions([writeButton(T('steer.apply'),applySteering)])])
+    );
+    F.requestResize();
+  }
+  async function applySteering() {
+    const text=value => String(value == null?'':value).trim();
+    const plan={interfaces:steerInterfaces,bypass:M.list(bypassInput.value),rules:steerRules.map(r=>{
+      const out={match:r.match || 'mac',value:text(r.value),action:r.action || 'exit',enabled:r.enabled!==false};
+      if (r.id) out.id=r.id;
+      if (out.action==='exit') {out.exit=r.exit || '';out.ipv6=r.ipv6 || 'block';}
+      if (text(r.remark)) out.remark=text(r.remark);
+      return out;
+    })};
+    // The host returns no result for an apply action: read the view back.
+    await F.action('steering_apply',{plan});
+    const r=(await F.action('steering_get',{})).result || {};
+    steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
+    renderSteering();fillTargets();notify(T('steer.applied'));
+    await loadStats();
+  }
+  async function loadStats() {
+    const r=(await F.action('steering_stats',{})).result || {};
+    steerStats=r;if (Array.isArray(r.targets)) targets=r.targets;
+    renderStats();fillTargets();
+  }
+  function renderStats() {
+    const s=steerStats || {}, counted=s.rules || [], rules=new Map((((steering || {}).plan || {}).rules || []).map(r=>[r.id,r]));
+    const own=targets.filter(t=>t.record_key && (!t.plugin_id || t.plugin_id==='vpn_core'));
+    const parts=[h('div',{className:'vpn-heading'},[node('h2','',T('steer.stats')),button(T('steer.refreshStats'),loadStats,true)])];
+    parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
+    if (counted.length) parts.push(F.table([T('steer.rule'),T('steer.exit'),T('steer.sent'),T('steer.received')],counted.map(c=>{
+      const r=rules.get(c.id) || {};
+      return [[r.remark,r.value || c.id].filter(Boolean).join(' · '),r.action==='direct'?T('steer.action.direct'):r.exit || '—',
+        bytes(c.forward_bytes)+' · '+T('steer.packets',{count:c.forward_packets}),bytes(c.reply_bytes)+' · '+T('steer.packets',{count:c.reply_packets})];
+    })));
+    else parts.push(node('p','vpn-subtle',T('steer.noStats')));
+    parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byExit')));
+    if (own.length) parts.push(F.table([T('steer.exit'),T('target.label'),T('steer.sent'),T('steer.received'),T('steer.flows')],own.map(t=>[
+      t.record_key,T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+t.error:''),bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));
+    else parts.push(node('p','vpn-subtle',T('steer.noTargets')));
+    if (s.at) parts.push(node('p','vpn-field-help',T('steer.at',{time:new Date(s.at).toLocaleTimeString(I.locale())})));
+    statsBody.replaceChildren(...parts);F.requestResize();
+  }
+
   const coreVersion=setMessage(h('div',{className:'vpn-core-version'}),'core.notInstalled'),coreInfo=node('p','vpn-status-line',''),coreProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
   const installVersion=bind(input(L('core.installVersion'),''),'placeholder',L('core.installVersion.placeholder')),installDigest=input('SHA256','');
   const installed=bind(h('select',{className:F.classes.input}),'aria-label',L('core.installedVersions.label'));
@@ -638,26 +1260,29 @@
       writeButton(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true)
     ])]),node('p','vpn-subtle',L('core.selectHint')));
   corePanel.appendChild(h('div',{className:'vpn-core-layout'},[
-    h('div',{className:'vpn-core-options'},['mihomo','sing_box'].map(id=>{
+    h('div',{className:'vpn-core-options'},M.cores.map(id=>{
       const el=button('',async()=>{coreDriver=id;coreName.textContent=M.drivers[id].name;Object.keys(coreOptions).forEach(k=>coreOptions[k].setAttribute('aria-pressed',String(k===id)));installVersion.value='';installDigest.value='';await refreshCore();},true);
       el.className='vpn-type';el.setAttribute('aria-pressed',String(id===coreDriver));el.append(node('strong','',M.drivers[id].name),node('span','',()=>M.drivers[id].description));coreOptions[id]=el;return el;
     })),coreDetails
   ]));
   const outletTab=h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'true'}},[bind(document.createTextNode(''),'text',L('tab.outlets')),count]);
   const coreTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.cores'));
-  function switchTab(core) {
-    outletPanel.hidden=core;corePanel.hidden=!core;createOutletButton.classList.toggle('secondary',core || !editor.hidden);
-    outletTab.setAttribute('aria-selected',String(!core));coreTab.setAttribute('aria-selected',String(core));
-    if(core)refreshCore().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
+  const steerTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.steering'));
+  function switchTab(tab) {
+    outletPanel.hidden=tab!=='outlets';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';
+    createOutletButton.classList.toggle('secondary',tab!=='outlets' || !editor.hidden);
+    outletTab.setAttribute('aria-selected',String(tab==='outlets'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));
+    if(tab==='cores')refreshCore().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
+    if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
     F.requestResize();
   }
-  outletTab.addEventListener('click',()=>switchTab(false));coreTab.addEventListener('click',()=>switchTab(true));
-  outletPanel.append(editor,detailPanel);
+  outletTab.addEventListener('click',()=>switchTab('outlets'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));
+  outletPanel.append(editor,detailPanel,apiPanel);
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
-  const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab(false);await openEditor();});
+  const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab('outlets');await openEditor();});
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
     actions([refreshOutletButton, createOutletButton]),kpis,
-    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,coreTab]),'aria-label',L('page.nav')),notice,outletPanel,corePanel
+    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,coreTab,steerTab]),'aria-label',L('page.nav')),notice,outletPanel,corePanel,steerPanel
   ])]);
   // Rerendering keeps every input value; only the open state of the rebuilt proxy section needs restoring.
   function relocalize() {
@@ -669,12 +1294,16 @@
     if(!nodeNames.length)nodeOptions([],0);
     renderList();
     if(coreStatus) {const chosen=installed.value;setCoreStatus(coreStatus);installed.value=chosen;}
+    // A steering tab shown once keeps its draft; rebuild it hidden or not.
+    if(steering && steerBody.firstChild) {renderSteering();renderStats();}
+    if(!detailPanel.hidden && detailKey) renderDetails(detailKey);
+    renderApi();
     lockWrites();
     F.requestResize();
   }
   if (F.onLocaleChange) F.onLocaleChange(relocalize);
   if (F.onReadOnlyChange) F.onReadOnlyChange(lockWrites);
-  window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);privateKey.value='';coreConfig.value='';shareLinks.value='';importConfig.value='';});
+  window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);clearSecrets();shownConfig=null;clientConfig.replaceChildren();});
   document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([refreshOutletButton, createOutletButton]);reload().catch(error=>message(F.errorText(error),true));
 })();

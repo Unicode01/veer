@@ -40,6 +40,14 @@ fn key_of(byte: u8) -> String {
     b64_with(&[byte; 32], b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
 }
 
+/// What the fake `wg pubkey` answers for keys other than private():
+/// a different, valid key.
+fn derived_public(private: &str) -> String {
+    const ABC: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let shifted: String = private[..42].chars().map(|c| ABC.chars().nth((ABC.find(c).unwrap() + 1) % 64).unwrap()).collect();
+    format!("{shifted}{}", &private[42..])
+}
+
 fn private() -> String {
     key_of(1)
 }
@@ -99,6 +107,21 @@ struct World {
     op_seq: u64,
     dispatched: Vec<Value>,
     hold_dispatch: bool,
+    /// vpn_steer maps: map name -> key -> value.
+    steer: BTreeMap<String, BTreeMap<String, String>>,
+    /// Set while the vpn_steer object is not loaded.
+    steer_unloaded: bool,
+    steer_writes: usize,
+    evictions: Vec<Value>,
+    accounting: BTreeMap<u64, Value>,
+    /// crypto.randomBytes draws.
+    random: u64,
+    /// net.http.request calls on loopback (control API) and the answer.
+    api_calls: Vec<Value>,
+    api_reply: Value,
+    /// nft tables: name -> owner comment, and the scripts loaded.
+    nft: BTreeMap<String, String>,
+    nft_scripts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -123,7 +146,7 @@ fn tun_link(name: &str, ifindex: u64) -> Value {
     json!({"ifname": name, "ifindex": ifindex, "ifalias": "", "linkinfo": {"info_kind": "tun"}, "flags": ["UP"], "mtu": 1420})
 }
 
-fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
+fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
     let features = opts.features.clone().unwrap_or_default();
     let info = opts.host_info.clone();
     fake.adapter("plugin.host", move |_| {
@@ -150,6 +173,13 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     });
     let s = w.clone();
     fake.adapter("net.link.getOffloads", move |_| Ok(s.lock().unwrap().offloads.clone()));
+    let s = w.clone();
+    fake.adapter("crypto.randomBytes", move |args| {
+        let mut st = s.lock().unwrap();
+        st.random += 1;
+        let n = js::number(&args[0]) as usize;
+        Ok(json!(format!("{:0width$x}", st.random, width = n * 2)))
+    });
     fake.adapter("process.binaryStatus", |args| Ok(json!({"id": args[0], "versions": []})));
     fake.adapter("plugins.services.resolve", |_| Ok(json!({"provider": "wan_core", "service": "wan.adapter", "version": "1.0.0"})));
     let s = w.clone();
@@ -244,6 +274,14 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             if a[0] == "syncconf" {
                 st.config = js::string(&request["stdin"]);
             }
+            if a[0] == "genkey" {
+                st.random += 1;
+                return Ok(ok(format!("{}\n", key_of(100 + st.random as u8))));
+            }
+            let stdin = js::string(js::or(&request["stdin"], &json!(""))).trim().to_string();
+            if a[0] == "pubkey" && !stdin.is_empty() && stdin != private() {
+                return Ok(ok(format!("{}\n", derived_public(&stdin))));
+            }
             assert!(a.get(2).map(|f| f != "dump" && f != "private-key").unwrap_or(true));
             return Ok(ok(if a[0] == "pubkey" || a.get(2).map(String::as_str) == Some("public-key") { public() } else { "peer\t123".to_string() }));
         }
@@ -256,6 +294,25 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             st.sysctl.insert(name.to_string(), value.parse().unwrap());
             return Ok(ok(String::new()));
         }
+        if command.ends_with("/nft") {
+            if a[0] == "-f" {
+                let script = js::string(&request["stdin"]);
+                let name = script.lines().find_map(|l| l.strip_prefix("table inet ").and_then(|r| r.strip_suffix(" {"))).unwrap().to_string();
+                let owner = script.lines().find_map(|l| l.trim().strip_prefix("comment \"").and_then(|r| r.strip_suffix('"'))).unwrap().to_string();
+                st.nft.insert(name, owner);
+                st.nft_scripts.push(script);
+                return Ok(ok(String::new()));
+            }
+            if a[0] == "delete" {
+                st.nft.remove(&a[3]);
+                return Ok(ok(String::new()));
+            }
+            let name = a.last().unwrap().clone();
+            return Ok(match st.nft.get(&name) {
+                Some(owner) => ok(json!({"nftables": [{"metainfo": {}}, {"table": {"family": "inet", "name": name, "handle": 1, "comment": owner}}]}).to_string()),
+                None => json!({"stdout": "", "stderr": "Error: No such file or directory", "exit_code": 1}),
+            });
+        }
         assert!(command.ends_with("/ip"), "{command}");
         if a.contains(&"route".to_string()) {
             assert_eq!(a, ["-j", "-4", "route", "show", "table", "all"]);
@@ -263,6 +320,18 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
         }
         let args: Vec<&String> = a.iter().filter(|v| *v != "-j" && *v != "-d").collect();
         let field = |k: &str| args.iter().position(|v| *v == k).and_then(|i| args.get(i + 1)).map(|s| s.to_string()).unwrap_or_default();
+        if args[0] == "addr" {
+            let dev = field("dev");
+            let addr = args[2].clone();
+            let l = st.links.iter_mut().find(|l| l["ifname"] == json!(dev)).expect("ip addr on a missing link");
+            let mut list = js::array(&l["addresses"]);
+            list.retain(|v| *v != json!(addr));
+            if args[1] == "replace" {
+                list.push(json!(addr));
+            }
+            l["addresses"] = json!(list);
+            return Ok(ok(String::new()));
+        }
         assert_eq!(args[0], "link");
         match args[1].as_str() {
             "show" => return Ok(ok(json!(st.links).to_string())),
@@ -358,6 +427,17 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     let s = w.clone();
     fake.adapter("ebpf.mapGet", move |args| {
         let mut st = s.lock().unwrap();
+        if args[0] == "vpn_steer" {
+            if st.steer_unloaded {
+                return Err("ebpf.mapGet: plugin runtime target is not loaded".to_string());
+            }
+            let map = js::string(&args[1]);
+            let key = js::string(&args[2]);
+            // steer_config is an array: entry 0 always exists.
+            return Ok(st.steer.get(&map).and_then(|m| m.get(&key)).cloned().map(Value::String).unwrap_or_else(|| {
+                if map == "steer_config" { json!("0000000000000000") } else { Value::Null }
+            }));
+        }
         st.map_reads += 1;
         match st.map.get(&js::string(&args[2])) {
             Some(value) => Ok(json!(value)),
@@ -373,7 +453,25 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     let s = w.clone();
     fake.adapter("ebpf.mapTransaction", move |args| {
         let mut st = s.lock().unwrap();
-        for op in js::array(&args[0]["operations"]) {
+        let ops = js::array(&args[0]["operations"]);
+        assert!(ops.len() <= 256, "transaction of {} operations", ops.len());
+        if ops.iter().any(|op| op["object"] == "vpn_steer") {
+            if st.steer_unloaded {
+                return Err("ebpf.mapTransaction: plugin runtime target is not loaded".to_string());
+            }
+            for op in ops {
+                assert_eq!(op["object"], "vpn_steer");
+                let map = st.steer.entry(js::string(&op["map"])).or_default();
+                if op["op"] == "put" {
+                    map.insert(js::string(&op["key"]), js::string(&op["value"]));
+                } else {
+                    map.remove(&js::string(&op["key"]));
+                }
+                st.steer_writes += 1;
+            }
+            return Ok(json!({}));
+        }
+        for op in ops {
             let key = js::string(&op["key"]);
             if op["op"] == "put" {
                 st.map_writes += 1;
@@ -383,6 +481,49 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             }
         }
         Ok(json!({}))
+    });
+    let s = w.clone();
+    fake.adapter("ebpf.mapScan", move |args| {
+        let st = s.lock().unwrap();
+        assert_eq!(args[0], "vpn_steer");
+        if st.steer_unloaded {
+            return Err("ebpf.mapScan: plugin runtime target is not loaded".to_string());
+        }
+        let cursor = js::string(&args[2]["cursor"]);
+        let limit = js::number(&args[2]["limit"]) as usize;
+        let empty = BTreeMap::new();
+        let map = st.steer.get(&js::string(&args[1])).unwrap_or(&empty);
+        let entries: Vec<Value> = map
+            .iter()
+            .filter(|(k, _)| cursor.is_empty() || k.as_str() > cursor.as_str())
+            .take(limit)
+            .map(|(k, v)| json!({"key": k, "value": v}))
+            .collect();
+        let last = entries.last().map(|e| js::string(&e["key"])).unwrap_or_default();
+        let done = map.keys().filter(|k| k.as_str() > last.as_str()).count() == 0 || entries.is_empty();
+        Ok(json!({"entries": entries, "cursor": last, "done": done}))
+    });
+    let s = w.clone();
+    fake.adapter("dataplane.flows.evict", move |args| {
+        s.lock().unwrap().evictions.push(args[0].clone());
+        Ok(json!({"flows": 0}))
+    });
+    let s = w.clone();
+    fake.adapter("dataplane.accounting.read", move |args| {
+        let st = s.lock().unwrap();
+        let groups: Vec<u64> = js::array(&args[0]["groups"]).iter().map(|g| js::number(g) as u64).collect();
+        Ok(Value::Array(groups.iter().filter_map(|g| st.accounting.get(g).cloned()).collect()))
+    });
+    let targets = fake.clone();
+    fake.adapter("dataplane.egressTargets.list", move |_| {
+        Ok(Value::Array(
+            targets
+                .records("egress_target_plans")
+                .iter()
+                .filter(|r| r["enabled"] != false)
+                .map(|r| merge(r["data"].clone(), json!({"plugin_id": "vpn_core", "record_key": r["key"], "status": "running", "bytes_in": 0, "bytes_out": 0, "active_flows": 0})))
+                .collect(),
+        ))
     });
     let s = w.clone();
     fake.adapter("operations.getByKey", move |args| Ok(s.lock().unwrap().operations.get(&js::string(&args[0])).cloned().unwrap_or(Value::Null)));
@@ -517,6 +658,8 @@ fn fixture(config: Value) -> Env {
 fn core_config(driver: &str) -> String {
     if driver == "mihomo" {
         json!({"proxies": [{"password": "sensitive-core-password"}], "tun": {"auto-route": true}}).to_string()
+    } else if driver == "xray" {
+        json!({"outbounds": [{"protocol": "freedom", "tag": "direct"}]}).to_string()
     } else {
         json!({"outbounds": [{"type": "direct", "tag": "direct"}]}).to_string()
     }
@@ -725,6 +868,41 @@ fn wg_is_opt_in_and_registration_and_drafts_do_not_change_networking() {
     assert!(js::array(&manifest["compatibility"]["features"]).contains(&json!("dataplane.hook_bindings.v1")));
     assert_eq!(manifest["kind"], "pipeline");
     assert_eq!(manifest["stability"], "lab");
+}
+
+/// FakeHost answers every method; the real host refuses one the manifest's
+/// permissions do not cover. Every host method the plugin's sources call
+/// must be granted by plugin.json, as the SDK contract maps them.
+#[test]
+fn the_manifest_grants_every_host_method_the_plugin_calls() {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    let granted: Vec<String> = js::array(&manifest["control"]["permissions"]).iter().map(js::string).collect();
+    let contract: Value = serde_json::from_str(include_str!("../../../sdk/plugin/api-contract.json")).unwrap();
+    let capabilities = js::array(&contract["control"]["capabilities"]);
+    let sources = [
+        include_str!("lib.rs"),
+        include_str!("coreconf.rs"),
+        include_str!("drivers.rs"),
+        include_str!("health.rs"),
+        include_str!("inbounds.rs"),
+        include_str!("service.rs"),
+        include_str!("share.rs"),
+        include_str!("steer.rs"),
+        include_str!("wgserver.rs"),
+    ];
+    let mut methods = std::collections::BTreeSet::new();
+    for source in sources {
+        for part in source.split(".call(\"").skip(1) {
+            methods.insert(part.split('"').next().unwrap().to_string());
+        }
+    }
+    assert!(methods.contains("crypto.randomBytes") && methods.len() > 30, "{methods:?}");
+    for method in &methods {
+        let capability = capabilities.iter().find(|c| c["method"] == json!(method)).unwrap_or_else(|| panic!("{method} is not a host method"));
+        for permission in js::array(&capability["permissions"]) {
+            assert!(granted.contains(&js::string(&permission)), "{method} needs permission {permission}");
+        }
+    }
 }
 
 #[test]
@@ -1014,9 +1192,10 @@ fn the_manifest_selects_the_tunnel_object_by_host_capability() {
             .map(|o| js::string(&o["path"]))
             .collect()
     };
-    assert_eq!(picks(&[]), ["tunnel_adapter.o"]);
-    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1"]), ["tunnel_adapter-kfuncs.o"]);
-    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.handoff_ingress.v1"]), ["tunnel_adapter-direct.o"]);
+    // The steering object has one build for every host.
+    assert_eq!(picks(&[]), ["tunnel_adapter.o", "vpn_steer.o"]);
+    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1"]), ["tunnel_adapter-kfuncs.o", "vpn_steer.o"]);
+    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.handoff_ingress.v1"]), ["tunnel_adapter-direct.o", "vpn_steer.o"]);
 }
 
 #[test]
@@ -1149,7 +1328,7 @@ fn sing_box_binds_the_uplink_ip_for_concrete_outbounds_and_direct_dns() {
             {"type": "hosts", "tag": "hosts", "predefined": {}}]}});
     for ip in ["192.0.2.9", "2001:db8::9"] {
         let p = json!({"driver": "sing_box", "slot": 1, "interface": "vtundefault", "mtu": 1420, "upstream_interface": "eth0", "upstream_ip": ip});
-        let config: Value = serde_json::from_str(js::string(&drivers::build(&p, Some(&source.to_string())).unwrap()["config"]).as_str()).unwrap();
+        let config: Value = serde_json::from_str(js::string(&drivers::build(&p, Some(&source.to_string()), None).unwrap()["config"]).as_str()).unwrap();
         let key = if ip.contains(':') { "inet6_bind_address" } else { "inet4_bind_address" };
         for v in [&config["outbounds"][2], &config["outbounds"][3], &config["dns"]["servers"][0]] {
             assert_eq!(v[key], ip);
@@ -1171,6 +1350,18 @@ fn sing_box_binds_the_uplink_ip_for_concrete_outbounds_and_direct_dns() {
     h.set_profile("default", draft, true);
     h.reconcile();
     assert_eq!(h.specs().last().unwrap()["config"], original, "recovery must ignore later drafts");
+}
+
+#[test]
+fn an_xray_exit_needs_a_host_that_names_its_config_json() {
+    // Xray reads only a config file with a known extension.
+    let mut old = vpn_with("xray", json!({}), Opts { features: Some(vec![]), ..Opts::default() });
+    assert!(old.apply_err().contains("core_format_unsupported"));
+    assert!(old.specs().is_empty());
+    let mut h = vpn_with("xray", json!({}), Opts { features: Some(vec!["control.process.config_json.v1"]), ..Opts::default() });
+    h.apply();
+    let spec = h.specs().last().cloned().expect("xray started");
+    assert_eq!(spec["args"], json!(["run", "-format", "json", "-c", "{config.json}"]));
 }
 
 #[test]
@@ -1561,6 +1752,20 @@ fn vpn_installs_official_cores_in_the_background() {
     for payload in [json!({"driver": "wireguard"}), json!({"driver": "mihomo", "version": "../../tmp"}), json!({"driver": "mihomo", "sha256": "bad"})] {
         h.act_err("core_install", payload);
     }
+    // Xray needs the host's zip extraction.
+    assert!(h.act_err("core_install", json!({"driver": "xray"})).contains("core_format_unsupported"));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    for (arch, asset, member) in [("amd64", "Xray-linux-64.zip", "xray"), ("arm", "Xray-linux-arm32-v5.zip", "xray"), ("mipsle", "Xray-linux-mips32le.zip", "xray_softfloat")] {
+        let host = json!({"os": "linux", "arch": arch, "available_features": ["control.process_binaries.zip.v1"]});
+        let request = drivers::install(&json!({"driver": "xray", "version": "26.11.9"}), &host).unwrap();
+        assert_eq!(
+            request,
+            json!({"id": "xray", "executable": "xray", "format": "zip", "release_url": "https://api.github.com/repos/XTLS/Xray-core/releases/tags/v26.11.9",
+                "asset": asset, "archive_path": member, "check_args": ["version"]})
+        );
+    }
+    let host = json!({"os": "linux", "arch": "s390x", "available_features": ["control.process_binaries.zip.v1"]});
+    assert!(drivers::install(&json!({"driver": "xray"}), &host).is_err());
 }
 
 #[test]
@@ -2470,6 +2675,47 @@ fn generate(driver: &str, source: &str) -> Value {
 
 const DRIVERS: [&str; 2] = ["mihomo", "sing_box"];
 
+/// The Xray configuration test-share.test.js expects too.
+const XRAY_EXPECTED: &str = r#"{"log":{"loglevel":"warning"},"outbounds":[{"tag":"veer-node","protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"ID","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"example.com","fingerprint":"chrome","publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","shortId":"ab12"},"sockopt":{"dialerProxy":"veer-hop-2"}}},{"tag":"direct","protocol":"freedom"},{"tag":"veer-hop-1","protocol":"shadowsocks","settings":{"servers":[{"address":"192.0.2.2","port":8388,"method":"aes-128-gcm","password":"p@ss:word"}]},"streamSettings":{"network":"tcp"}},{"tag":"veer-hop-2","protocol":"trojan","settings":{"servers":[{"address":"2001:db8::1","port":443,"password":"p@ss:word"}]},"streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"proxy"},"security":"tls","tlsSettings":{"serverName":"example.com"},"sockopt":{"dialerProxy":"veer-hop-1"}}},{"tag":"dns-out","protocol":"dns"}],"dns":{"servers":["1.1.1.1"],"queryStrategy":"UseIPv4","tag":"veer-dns"},"inbounds":[{"tag":"veer-vpn","protocol":"tun","sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}],"routing":{"domainStrategy":"AsIs","rules":[{"inboundTag":["veer-dns"],"outboundTag":"veer-node"},{"port":"53","outboundTag":"dns-out"},{"ip":["10.0.0.0/8"],"outboundTag":"direct"},{"domain":["domain:example.com"],"outboundTag":"direct"}]}}"#;
+
+#[test]
+fn share_imports_links_for_xray_with_chains_direct_rules_and_the_dns_hijack() {
+    let source = samples()[..4].join("\n");
+    assert_eq!(parse(&source, "xray").len(), 4);
+    let bad = [samples()[4].clone(), samples()[5].clone(), format!("vless://{ID}@node.example:443?security=tls&type=h2&sni=example.com"),
+        format!("ss://{}@host:443", b64("aes-192-gcm:private-password"))];
+    for link in bad {
+        let err = share::parse(&json!(link), "xray").unwrap_err().to_string();
+        assert!(err.contains("Xray") && !err.contains("private-password"), "{link}: {err}");
+    }
+    let want: Value = serde_json::from_str(&XRAY_EXPECTED.replace("ID", ID)).unwrap();
+    let v = create("xray", &source, json!(2), json!({"dns_hijack": true, "direct_domains": "example.com", "direct_cidrs": ["10.0.0.0/8"]}), json!([0, 3]));
+    assert_eq!(share::generate(&v).unwrap(), want);
+    let plain = generate("xray", &samples()[1]);
+    assert_eq!(
+        plain["outbounds"],
+        json!([{"tag": "veer-node", "protocol": "vmess", "settings": {"vnext": [{"address": "node.example", "port": 443, "users": [{"id": ID, "security": "auto"}]}]},
+            "streamSettings": {"network": "ws", "wsSettings": {"path": "/proxy", "host": "cdn.example"}, "security": "tls",
+                "tlsSettings": {"serverName": "cdn.example", "alpn": ["h2", "http/1.1"], "fingerprint": "chrome"}}}, {"tag": "direct", "protocol": "freedom"}])
+    );
+    assert_eq!(plain["dns"]["servers"], json!(["223.5.5.5"]));
+    assert_eq!(plain["routing"]["rules"], json!([{"inboundTag": ["veer-dns"], "outboundTag": "direct"}]));
+    assert!(plain.get("inbounds").is_none());
+    // The driver moves the placeholder's sniffing onto Veer's TUN, and a
+    // service drops the placeholder.
+    let p = json!({"driver": "xray", "slot": 1, "interface": "vtunx", "mtu": 1420, "upstream_interface": "eth0"});
+    let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
+    let inbounds = js::array(&built["inbounds"]);
+    assert_eq!(inbounds.len(), 1);
+    assert_eq!(inbounds[0]["settings"]["name"], "vtunx");
+    assert_eq!(inbounds[0]["sniffing"]["routeOnly"], true);
+    assert_eq!(built["outbounds"][0]["streamSettings"]["sockopt"], json!({"dialerProxy": "veer-hop-2"}));
+    assert_eq!(built["outbounds"][2]["streamSettings"]["sockopt"], json!({"interface": "eth0"}));
+    let service = json!({"driver": "xray", "role": "service"});
+    let built: Value = serde_json::from_str(&js::string(&drivers::build(&service, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
+    assert!(js::array(&built["inbounds"]).is_empty());
+}
+
 #[test]
 fn share_parses_plain_url_safe_and_wrapped_lists_without_losing_text() {
     for driver in DRIVERS {
@@ -2542,7 +2788,7 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
             let v = create(driver, &link, json!(0), json!({}), Value::Null);
             let config = share::generate(&v).unwrap();
             let p = json!({"driver": driver, "slot": 2, "interface": "vtunhome", "mtu": 1420, "upstream_interface": "eth0"});
-            let spec = drivers::build(&p, Some(&v.to_string())).unwrap();
+            let spec = drivers::build(&p, Some(&v.to_string()), None).unwrap();
             let text = js::string(&spec["config"]);
             let built: Value = serde_json::from_str(&text).unwrap();
             assert!(!text.contains("veer_proxy"));
@@ -2551,7 +2797,8 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
                 assert_eq!(js::array(&config["rules"]).last().unwrap(), "MATCH,veer-node");
                 assert_eq!(built["interface-name"], "eth0");
                 assert_eq!(built["tun"]["auto-route"], false);
-                assert_eq!(built["mixed-port"], 0);
+                // The import opens no proxy port or controller of its own.
+                assert!(built.get("mixed-port").is_none() && built.get("external-controller").is_none());
             } else {
                 assert_eq!(config["route"]["final"], "veer-node");
                 assert_eq!(config["route"]["default_domain_resolver"], "bootstrap");
@@ -2561,7 +2808,7 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
             }
         }
         let other = if driver == "mihomo" { "sing_box" } else { "mihomo" };
-        let err = drivers::build(&json!({"driver": other}), Some(&create(driver, &samples()[0], Value::Null, Value::Null, Value::Null).to_string())).unwrap_err();
+        let err = drivers::build(&json!({"driver": other}), Some(&create(driver, &samples()[0], Value::Null, Value::Null, Value::Null).to_string()), None).unwrap_err();
         assert!(err.to_string().contains("another core"));
     }
 }
@@ -2621,7 +2868,7 @@ fn share_chains_the_selected_node_through_front_nodes() {
             assert_eq!(config["dns"]["servers"][1]["detour"], "veer-node");
             // A source address binds the sockets the core opens itself: direct and the first hop.
             let p = json!({"driver": driver, "slot": 1, "interface": "vtunhome", "mtu": 1420, "upstream_interface": "eth0", "upstream_ip": "192.0.2.9"});
-            let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string())).unwrap()["config"])).unwrap();
+            let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
             let mut bound: Vec<String> = js::array(&built["outbounds"]).iter().filter(|o| o["bind_interface"] == "eth0").map(|o| js::string(&o["tag"])).collect();
             bound.sort();
             assert_eq!(bound, ["direct", "veer-hop-1"]);
@@ -2707,14 +2954,17 @@ fn share_rejects_incomplete_or_unsupported_links_without_credentials_in_errors()
 /// generated protocol, transport, DNS and routing fields.
 #[test]
 fn generated_configurations_pass_the_real_core_check() {
-    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX")] {
+    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX"), ("xray", "VEER_TEST_XRAY")] {
         let Ok(binary) = std::env::var(var) else {
             continue;
         };
         let dir = std::env::temp_dir().join(format!("veer-import-config-{}-{driver}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Xray has no Hysteria2, AnyTLS or HTTP/2 transport.
+        let samples = || if driver == "xray" { samples()[..4].to_vec() } else { samples() };
         let mut links: Vec<String> = samples();
-        for ty in ["tcp", "ws", "grpc", "h2"] {
+        let transports: &[&str] = if driver == "xray" { &["tcp", "ws", "grpc"] } else { &["tcp", "ws", "grpc", "h2"] };
+        for &ty in transports {
             for protocol in ["vless", "vmess"] {
                 let service = if ty == "grpc" { "&serviceName=proxy" } else { "" };
                 links.push(format!("{protocol}://{ID}@node.example:443?security=tls&type={ty}{service}&sni=example.com"));
@@ -2730,11 +2980,13 @@ fn generated_configurations_pass_the_real_core_check() {
             for opts in [json!({}), json!({"dns_hijack": true, "direct_domains": ["example.com"], "direct_cidrs": ["10.0.0.0/8", "fd00::/8"]})] {
                 let v = create(driver, &link, json!(selected), opts, via.clone());
                 let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
-                let config = js::string(&drivers::build(&p, Some(&v.to_string())).unwrap()["config"]);
+                let config = js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"]);
                 let file = dir.join("config.json");
                 std::fs::write(&file, config).unwrap();
                 let args: Vec<String> = if driver == "mihomo" {
                     vec!["-t".into(), "-d".into(), dir.display().to_string(), "-f".into(), file.display().to_string()]
+                } else if driver == "xray" {
+                    vec!["run".into(), "-test".into(), "-c".into(), file.display().to_string()]
                 } else {
                     vec!["check".into(), "-c".into(), file.display().to_string()]
                 };
@@ -2745,3 +2997,7 @@ fn generated_configurations_pass_the_real_core_check() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod core;
+mod steer;
+mod wgserver;

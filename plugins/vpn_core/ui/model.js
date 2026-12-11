@@ -11,8 +11,29 @@
     wireguard: driver('WireGuard', 'WG', 'wireguard'),
     mihomo: driver('Mihomo', 'M', 'mihomo'),
     sing_box: driver('sing-box', 'S', 'sing_box'),
+    xray: driver('Xray', 'X', 'xray'),
     tun: driver('', 'T', 'tun')
   };
+  // Managed proxy cores take share links and listeners; Mihomo and sing-box also have a control API.
+  const cores = ['mihomo', 'sing_box', 'xray'], controllers = ['mihomo', 'sing_box'];
+  // An exit is a VPN WAN; a service runs a core with listeners only; a server takes WireGuard clients.
+  const roles = driver => driver === 'wireguard' ? ['exit', 'server'] : cores.includes(driver) ? ['exit', 'service'] : ['exit'];
+  const role = data => (data && data.role) || 'exit';
+  // The profile fields each kind keeps; anything else belongs to another driver or role.
+  const core = ['core_path', 'config_secret', 'upstream_interface', 'upstream_ip', 'max_restarts', 'startup_timeout_seconds', 'controller'];
+  const shapes = {
+    wireguard: ['slot', 'mtu', 'listen_port', 'addresses', 'remote_routes', 'peers'],
+    tun: ['slot', 'mtu', 'addresses', 'tun_interface', 'tun_alias'],
+    core: ['slot', 'mtu', 'addresses', ...core],
+    service: ['role', ...core],
+    server: ['role', 'listen_port', 'mtu', 'addresses', 'peers', 'endpoint_host', 'client_dns', 'client_allowed_ips', 'masquerade']
+  };
+  function keep(value, names) {
+    Object.keys(value).forEach(name => { if (name !== 'driver' && !names.includes(name)) delete value[name]; });
+    return value;
+  }
+  const host = ip => prefix(ip + (ip.includes(':') ? '/128' : '/32'));
+  const hostname = name => name.length <= 253 && /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(name);
   const copy = value => JSON.parse(JSON.stringify(value));
   const list = value => String(value || '').split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
   function prefix(value) {
@@ -34,7 +55,7 @@
     return key;
   }
   function allocation(records) {
-    const used = new Set(records.map(r => Number(r.data.slot))), keys = new Set(records.map(r => r.key));
+    const used = new Set(records.filter(r => role(r.data) === 'exit').map(r => Number(r.data.slot))), keys = new Set(records.map(r => r.key));
     for (let slot=1; slot<=8; slot++) if (!used.has(slot)) {
       let key='vpn'+slot, index=1;
       while (keys.has(key)) key='vpn'+slot+'_'+index++;
@@ -44,11 +65,15 @@
   }
   function profile(fields, original, records, key) {
     identifier(key);
-    const value=copy(original || {}), driver=fields.driver;
+    const value=copy(original || {}), driver=fields.driver, kind=fields.role || 'exit';
     if (!drivers[driver]) throw new Error(t('model.chooseDriver'));
+    if (!roles(driver).includes(kind)) throw new Error(t('model.chooseRole'));
     value.driver=driver;
+    if (kind === 'service') return service(value, fields);
+    if (kind === 'server') return server(value, fields, original);
+    delete value.role;
     value.slot=integer(fields.slot,1,8,t('field.slot'));
-    if (records.some(r => r.key !== key && Number(r.data.slot) === value.slot)) throw new Error(t('model.slotTaken'));
+    if (records.some(r => r.key !== key && role(r.data) === 'exit' && Number(r.data.slot) === value.slot)) throw new Error(t('model.slotTaken'));
     value.mtu=integer(fields.mtu,1280,9000,t('field.mtu'));
     const addresses=list(fields.addresses);
     const wg=driver==='wireguard';
@@ -57,17 +82,10 @@
     if (driver!=='wireguard' && addresses.some(v => Number(v.split('/')[1])!==(v.includes(':')?128:32))) throw new Error(t('model.wanAddressHost'));
     if (addresses.length) value.addresses=addresses;
     else delete value.addresses;
-    const unrelated=driver==='wireguard'?['core_path','config_secret','upstream_interface','tun_interface','tun_alias','max_restarts','startup_timeout_seconds']:
-      driver==='tun'?['peers','listen_port','remote_routes','core_path','config_secret','upstream_interface','max_restarts','startup_timeout_seconds']:['peers','listen_port','remote_routes','tun_interface','tun_alias'];
-    unrelated.forEach(name=>{delete value[name];});
+    keep(value, shapes[cores.includes(driver) ? 'core' : driver]);
     delete value.upstream_ip;
-    if (driver === 'sing_box') {
-      const ip=String(fields.upstream_ip || '').trim();
-      if (ip) {
-        if (ip.includes('/') || !prefix(ip+(ip.includes(':')?'/128':'/32'))) throw new Error(t('model.upstreamIP'));
-        value.upstream_ip=ip;
-      }
-    }
+    if (driver === 'sing_box') upstreamIP(value, fields);
+    controller(value, fields);
     if (driver === 'wireguard') {
       value.listen_port=integer(fields.listen_port || '0',0,65535,t('field.listenPort'));
       value.remote_routes=list(fields.remote_routes);
@@ -94,6 +112,56 @@
       value.upstream_interface=String(fields.upstream_interface || '').trim();
       if (!value.upstream_interface) throw new Error(t('model.upstreamRequired'));
     }
+    return value;
+  }
+  function upstreamIP(value, fields) {
+    const ip=String(fields.upstream_ip || '').trim();
+    if (!ip) return;
+    if (ip.includes('/') || !host(ip)) throw new Error(t('model.upstreamIP'));
+    value.upstream_ip=ip;
+  }
+  // The control API is on unless turned off; only Mihomo and sing-box have one.
+  function controller(value, fields) {
+    if (controllers.includes(value.driver)) value.controller=fields.controller !== false;
+    else delete value.controller;
+  }
+  // A core with listeners only: no slot, WAN or TUN; the uplink is optional.
+  function service(value, fields) {
+    keep(value, shapes.service);
+    value.role='service';
+    const upstream=String(fields.upstream_interface || '').trim();
+    if (upstream) value.upstream_interface=upstream;
+    else delete value.upstream_interface;
+    delete value.upstream_ip;
+    if (value.driver === 'sing_box') {
+      upstreamIP(value, fields);
+      if (value.upstream_ip && !upstream) throw new Error(t('model.upstreamIPUplink'));
+    }
+    controller(value, fields);
+    return value;
+  }
+  // A WireGuard server: its clients are added by the peer actions, so the
+  // form keeps the saved ones (or the latest the page read).
+  function server(value, fields, original) {
+    keep(value, shapes.server);
+    value.role='server';
+    value.listen_port=integer(fields.listen_port,1,65535,t('field.serverPort'));
+    value.mtu=integer(fields.mtu,1280,9000,t('field.mtu'));
+    const addresses=list(fields.addresses);
+    if (!addresses.length || addresses.length>4 || addresses.some(v => !prefix(v) || Number(v.split('/')[1])>(v.includes(':')?126:30))) throw new Error(t('model.serverAddresses'));
+    value.addresses=addresses;
+    const endpoint=String(fields.endpoint_host || '').trim();
+    if (endpoint && !host(endpoint.replace(/^\[|\]$/g,'')) && !hostname(endpoint)) throw new Error(t('model.endpointHost'));
+    if (endpoint) value.endpoint_host=endpoint.replace(/^\[|\]$/g,'');
+    else delete value.endpoint_host;
+    const dns=list(fields.client_dns);
+    if (dns.length>4 || dns.some(v => !host(v))) throw new Error(t('model.clientDNS'));
+    value.client_dns=dns;
+    const allowed=list(fields.client_allowed_ips);
+    if (allowed.length>16 || allowed.some(v => !prefix(v))) throw new Error(t('model.clientAllowed'));
+    value.client_allowed_ips=allowed.length?allowed:['0.0.0.0/0','::/0'];
+    value.masquerade=!!fields.masquerade;
+    value.peers=Array.isArray(fields.server_peers)?copy(fields.server_peers):role(original)==='server'?copy((original || {}).peers || []):[];
     return value;
   }
   function importWG(text) {
@@ -131,7 +199,7 @@
     delete result._interface;
     return result;
   }
-  const api={drivers,copy,list,identifier,allocation,profile,importWG};
+  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG};
   if (typeof module==='object' && module.exports) module.exports=api;
   else root.VPNConfig=api;
 })(typeof window==='object' ? window : globalThis);

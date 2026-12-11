@@ -5,12 +5,12 @@
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, json, Map, Result, Value};
 
-use crate::{fail, share};
+use crate::{coreconf, fail};
 
 pub fn driver(value: &Value) -> Result<String> {
     match value.as_str() {
-        Some(name @ ("mihomo" | "sing_box")) => Ok(name.to_string()),
-        _ => bail!("Core management supports Mihomo and sing-box"),
+        Some(name @ ("mihomo" | "sing_box" | "xray")) => Ok(name.to_string()),
+        _ => bail!("Core management supports Mihomo, sing-box and xray"),
     }
 }
 
@@ -57,6 +57,9 @@ pub fn install(payload: &Value, host: &Value) -> Result<Value> {
     }
     // Baseline amd64 and conservative ARM/MIPS builds avoid assuming CPU extensions.
     let arch = js::string(g(host, "arch"));
+    if driver == "xray" {
+        return xray_install(payload, host, &arch);
+    }
     let mapped = if driver == "mihomo" {
         match arch.as_str() {
             "amd64" => "amd64-compatible",
@@ -89,16 +92,9 @@ pub fn install(payload: &Value, host: &Value) -> Result<Value> {
     if mapped.is_empty() {
         bail!("No official core build for host architecture {arch}");
     }
-    let mut version = js::string(js::or(g(payload, "version"), &json!(""))).trim().to_string();
-    if !version.is_empty() && !release_version(&version) {
-        bail!("Use a release version such as v1.19.33, or leave blank for latest stable");
-    }
-    if !version.is_empty() && !version.starts_with('v') {
-        version = format!("v{version}");
-    }
+    let release = release(payload)?;
     let mihomo = driver == "mihomo";
     let repo = if mihomo { "MetaCubeX/mihomo" } else { "SagerNet/sing-box" };
-    let release = if version.is_empty() { "latest".to_string() } else { format!("tags/{version}") };
     let mut request = json!({
         "id": driver,
         "executable": if mihomo { "mihomo" } else { "sing-box" },
@@ -110,6 +106,23 @@ pub fn install(payload: &Value, host: &Value) -> Result<Value> {
     if !mihomo {
         request["archive_path"] = json!(format!("sing-box-{{version}}-linux-{mapped}/sing-box"));
     }
+    pin(payload, &mut request)?;
+    Ok(request)
+}
+
+/// The release path of the GitHub API: latest stable, or the tag asked for.
+fn release(payload: &Value) -> Result<String> {
+    let mut version = js::string(js::or(g(payload, "version"), &json!(""))).trim().to_string();
+    if !version.is_empty() && !release_version(&version) {
+        bail!("Use a release version such as v1.19.33, or leave blank for latest stable");
+    }
+    if !version.is_empty() && !version.starts_with('v') {
+        version = format!("v{version}");
+    }
+    Ok(if version.is_empty() { "latest".to_string() } else { format!("tags/{version}") })
+}
+
+fn pin(payload: &Value, request: &mut Value) -> Result<()> {
     if truthy(g(payload, "sha256")) {
         let sum = js::string(g(payload, "sha256"));
         if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -117,6 +130,39 @@ pub fn install(payload: &Value, host: &Value) -> Result<Value> {
         }
         request["sha256"] = json!(sum.to_lowercase());
     }
+    Ok(())
+}
+
+/// Xray ships zip archives; hosts without zip extraction cannot install it.
+/// The 32-bit MIPS archives carry a soft-float build next to the default
+/// one, the same choice as for the other cores.
+fn xray_install(payload: &Value, host: &Value, arch: &str) -> Result<Value> {
+    if !js::array(g(host, "available_features")).iter().any(|f| *f == json!("control.process_binaries.zip.v1")) {
+        return Err(crate::fail("core_format_unsupported", "此 Veer 版本不能解压 Xray 的 zip 发布包，请先升级 Veer"));
+    }
+    let (asset, member) = match arch {
+        "amd64" => ("64", "xray"),
+        "386" => ("32", "xray"),
+        "arm64" => ("arm64-v8a", "xray"),
+        "arm" => ("arm32-v5", "xray"),
+        "mips" => ("mips32", "xray_softfloat"),
+        "mipsle" => ("mips32le", "xray_softfloat"),
+        "mips64" => ("mips64", "xray"),
+        "mips64le" => ("mips64le", "xray"),
+        "riscv64" => ("riscv64", "xray"),
+        "loong64" => ("loong64", "xray"),
+        _ => bail!("No official core build for host architecture {arch}"),
+    };
+    let mut request = json!({
+        "id": "xray",
+        "executable": "xray",
+        "format": "zip",
+        "release_url": format!("https://api.github.com/repos/XTLS/Xray-core/releases/{}", release(payload)?),
+        "asset": format!("Xray-linux-{asset}.zip"),
+        "archive_path": member,
+        "check_args": ["version"],
+    });
+    pin(payload, &mut request)?;
     Ok(request)
 }
 
@@ -166,9 +212,13 @@ fn bind_source(config: &mut Value, p: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The core executable: a locally installed mihomo or sing-box binary.
+/// The core executable: a locally installed mihomo, sing-box or xray binary.
 pub fn command(driver: &str, path: &Value) -> Result<String> {
-    let name = if driver == "mihomo" { "mihomo" } else { "sing-box" };
+    let name = match driver {
+        "mihomo" => "mihomo",
+        "xray" => "xray",
+        _ => "sing-box",
+    };
     let path = if truthy(path) { js::string(path) } else { format!("/usr/local/bin/{name}") };
     let suffix_ok = path.ends_with(&format!("/{name}"));
     let chars_ok = path.starts_with('/') && path.len() > 1 && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'));
@@ -180,64 +230,195 @@ pub fn command(driver: &str, path: &Value) -> Result<String> {
     Ok(path)
 }
 
-/// The process start spec for a core: {command, args, config}.
-pub fn build(p: &Value, text: Option<&str>) -> Result<Value> {
-    let parsed = text.and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object);
-    let Some(mut config) = parsed else {
-        return Err(fail("core_config_invalid", "Core configuration must be valid JSON"));
-    };
+/// The control API a core opens on loopback: port and secret.
+pub type Controller<'a> = Option<(u16, &'a str)>;
+
+/// The arguments that run a core with its configuration file.
+pub fn args(driver: &str) -> Value {
+    match driver {
+        "mihomo" => json!(["-d", ".", "-f", "{config}"]),
+        // Xray reads only a config file with a known extension: the host
+        // names it config.json (control.process.config_json.v1).
+        "xray" => json!(["run", "-format", "json", "-c", "{config.json}"]),
+        _ => json!(["run", "-c", "{config}"]),
+    }
+}
+
+/// The process start spec for a core: {command, args, config}. An exit
+/// gets Veer's TUN and the uplink binding; a service runs listeners only.
+/// The control API, when given, replaces any the configuration had.
+pub fn build(p: &Value, text: Option<&str>, controller: Controller) -> Result<Value> {
     let driver = js::string(g(p, "driver"));
-    if js::strict_eq(g(&config, "veer_proxy"), &json!(1)) {
-        if !js::strict_eq(g(&config, "driver"), g(p, "driver")) {
-            return Err(fail("core_config_invalid", "Saved node configuration belongs to another core"));
+    let core = command(&driver, g(p, "core_path"))?;
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return Err(fail("core_config_invalid", "Save a core configuration first"));
+    };
+    let parsed = serde_json::from_str::<Value>(text).ok().filter(Value::is_object);
+    let mut config = match parsed {
+        Some(saved) if coreconf::is_managed(&saved) => {
+            if !js::strict_eq(g(&saved, "driver"), g(p, "driver")) {
+                return Err(fail("core_config_invalid", "Saved node configuration belongs to another core"));
+            }
+            coreconf::generate(&saved)?
         }
-        config = share::generate(&config)?;
+        Some(native) => native,
+        None if driver == "mihomo" => {
+            // A native Mihomo YAML document: rewrite only Veer's blocks.
+            let (_, hijack) = coreconf::mihomo_yaml(text, &[], &Map::new())?;
+            let mut set = coreconf::mihomo_owned(p, &hijack, controller);
+            if !text.lines().any(|l| l.starts_with("find-process-mode:")) {
+                set.insert("find-process-mode".into(), json!("off"));
+            }
+            let (out, _) = coreconf::mihomo_yaml(text, coreconf::mihomo_removed(), &set)?;
+            return Ok(json!({"command": core, "args": args(&driver), "config": out}));
+        }
+        None => return Err(fail("core_config_invalid", "Core configuration must be valid JSON")),
+    };
+    if text.len() > coreconf::CONFIG_MAX * 2 {
+        return Err(fail("core_config_invalid", "Core configuration is too large"));
     }
-    let tun_address = format!("198.18.{}.1/30", js::string(g(p, "slot")));
-    if driver == "mihomo" {
-        // Mihomo negotiates TUN offloads only when asked (gso). The plugin keeps
-        // the segmented boundary unless the kernel then reports vnet headers and
-        // TSO/GSO on the TUN, so a core that ignores the option stays per-packet.
-        let hijack = {
-            let tun = g(&config, "tun");
-            js::or(if truthy(tun) { g(tun, "dns-hijack") } else { &Value::Null }, &json!([])).clone()
-        };
-        config["tun"] = json!({"enable": true, "device": p["interface"], "stack": "gvisor", "mtu": p["mtu"],
-            "inet4-address": [tun_address], "auto-route": false, "auto-redirect": false,
-            "auto-detect-interface": false, "dns-mode": "disabled", "gso": true, "gso-max-size": 65536,
-            "dns-hijack": hijack});
-        config["interface-name"] = p["upstream_interface"].clone();
-        config["find-process-mode"] = json!("off");
-        // This plugin exposes a WAN, not additional network-facing proxy/API ports.
-        for key in ["port", "socks-port", "mixed-port", "redir-port", "tproxy-port"] {
-            config[key] = json!(0);
+    let service = js::string(g(p, "role")) == "service";
+    match driver.as_str() {
+        "mihomo" => {
+            let hijack = {
+                let tun = g(&config, "tun");
+                js::or(if truthy(tun) { g(tun, "dns-hijack") } else { &Value::Null }, &json!([])).clone()
+            };
+            let map = object(&mut config, "Core configuration")?;
+            for key in coreconf::mihomo_removed() {
+                map.remove(*key);
+            }
+            if !map.contains_key("find-process-mode") {
+                map.insert("find-process-mode".into(), json!("off"));
+            }
+            for (k, v) in coreconf::mihomo_owned(p, &hijack, controller) {
+                map.insert(k, v);
+            }
         }
-        let map = config.as_object_mut().unwrap();
-        for key in ["listeners", "tunnels", "external-controller", "external-controller-tls", "external-controller-unix", "external-ui", "external-doh-server"] {
-            map.remove(key);
-        }
-        if truthy(map.get("dns").unwrap_or(&Value::Null)) {
-            object(map.get_mut("dns").unwrap(), "DNS configuration")?.remove("listen");
-        }
-        let core = command(&driver, g(p, "core_path"))?;
-        return Ok(json!({"command": core, "args": ["-d", ".", "-f", "{config}"], "config": config.to_string()}));
+        "xray" => xray(p, &mut config, controller)?,
+        _ => sing_box(p, &mut config, controller, service)?,
     }
-    config["inbounds"] = json!([{"type": "tun", "tag": "veer-vpn", "interface_name": p["interface"], "address": [tun_address],
-        "mtu": p["mtu"], "stack": "gvisor", "auto_route": false, "auto_redirect": false}]);
-    if !truthy(g(&config, "route")) {
-        config["route"] = json!({});
+    Ok(json!({"command": core, "args": args(&driver), "config": config.to_string()}))
+}
+
+fn sing_box(p: &Value, config: &mut Value, controller: Controller, service: bool) -> Result<()> {
+    let mut kept = Vec::new();
+    for inbound in js::array(g(config, "inbounds")) {
+        if !inbound.is_object() {
+            return Err(fail("core_config_invalid", "Inbound must be a JSON object"));
+        }
+        if js::string(g(&inbound, "type")) == "tun" {
+            if service {
+                return Err(fail("core_config_invalid", "A service core cannot open a TUN; use an exit profile"));
+            }
+            continue; // Veer's TUN replaces it.
+        }
+        kept.push(inbound);
     }
-    {
+    if !service {
+        let tun_address = format!("198.18.{}.1/30", js::string(g(p, "slot")));
+        kept.insert(0, json!({"type": "tun", "tag": "veer-vpn", "interface_name": p["interface"], "address": [tun_address],
+            "mtu": p["mtu"], "stack": "gvisor", "auto_route": false, "auto_redirect": false}));
+    }
+    config["inbounds"] = Value::Array(kept);
+    // An endpoint that is a system interface would add a second network
+    // topology to the host behind Veer's back.
+    for endpoint in js::array(g(config, "endpoints")) {
+        if !endpoint.is_object() {
+            return Err(fail("core_config_invalid", "Endpoint must be a JSON object"));
+        }
+        if js::is_true(g(&endpoint, "system")) {
+            return Err(fail("core_config_invalid", "Endpoints must not create system interfaces (system: true)"));
+        }
+    }
+    if g(config, "endpoints").as_array().map(Vec::is_empty).unwrap_or(false) {
+        config.as_object_mut().unwrap().remove("endpoints");
+    }
+    if !service || truthy(g(p, "upstream_interface")) {
+        if !truthy(g(config, "route")) {
+            config["route"] = json!({});
+        }
         let route = object(config.get_mut("route").unwrap(), "Route configuration")?;
         route.insert("auto_detect_interface".into(), json!(false));
         route.insert("default_interface".into(), p["upstream_interface"].clone());
     }
-    bind_source(&mut config, p)?;
-    // A core must not create a second privileged network topology behind this WAN.
-    if js::array(g(&config, "endpoints")).len() > 0 || g(&config, "endpoints").as_str().map(|s| !s.is_empty()).unwrap_or(false) {
-        return Err(fail("core_config_invalid", "Use outbound proxies; managed VPN cores do not accept additional endpoints"));
+    bind_source(config, p)?;
+    if truthy(g(config, "experimental")) {
+        let experimental = object(config.get_mut("experimental").unwrap(), "Experimental configuration")?;
+        experimental.remove("clash_api");
+        if experimental.is_empty() {
+            config.as_object_mut().unwrap().remove("experimental");
+        }
     }
-    config.as_object_mut().unwrap().remove("experimental");
-    let core = command(&driver, g(p, "core_path"))?;
-    Ok(json!({"command": core, "args": ["run", "-c", "{config}"], "config": config.to_string()}))
+    if let Some((port, secret)) = controller {
+        if !truthy(g(config, "experimental")) {
+            config["experimental"] = json!({});
+        }
+        config["experimental"]["clash_api"] = json!({"external_controller": format!("127.0.0.1:{port}"), "secret": secret});
+    }
+    Ok(())
+}
+
+/// xray: Veer's TUN inbound for an exit, every outbound bound to the
+/// uplink; the configuration's own TUN inbounds and gRPC API are dropped.
+fn xray(p: &Value, config: &mut Value, _controller: Controller) -> Result<()> {
+    let service = js::string(g(p, "role")) == "service";
+    let mut kept = Vec::new();
+    let mut sniffing = Value::Null;
+    for inbound in js::array(g(config, "inbounds")) {
+        if !inbound.is_object() {
+            return Err(fail("core_config_invalid", "Inbound must be a JSON object"));
+        }
+        if js::string(g(&inbound, "protocol")) == "tun" {
+            // A placeholder without settings only carries sniffing for Veer's TUN.
+            let placeholder = js::string(g(&inbound, "tag")) == "veer-vpn" && g(&inbound, "settings").is_null();
+            if service && !placeholder {
+                return Err(fail("core_config_invalid", "A service core cannot open a TUN; use an exit profile"));
+            }
+            if sniffing.is_null() && g(&inbound, "sniffing").is_object() {
+                sniffing = inbound["sniffing"].clone();
+            }
+            continue;
+        }
+        // The API inbound of a configuration's own "api" section ("tunnel"
+        // is the newer name of dokodemo-door).
+        if matches!(js::string(g(&inbound, "protocol")).as_str(), "dokodemo-door" | "tunnel") && js::string(g(g(config, "api"), "tag")) == js::string(g(&inbound, "tag")) && truthy(g(&inbound, "tag")) {
+            continue;
+        }
+        kept.push(inbound);
+    }
+    if !service {
+        let gateway = format!("198.18.{}.1/30", js::string(g(p, "slot")));
+        let mut tun = json!({"tag": "veer-vpn", "protocol": "tun", "settings": {"name": p["interface"], "mtu": p["mtu"],
+            "gateway": [gateway], "autoOutboundsInterface": p["upstream_interface"]}});
+        if !sniffing.is_null() {
+            tun["sniffing"] = sniffing;
+        }
+        kept.insert(0, tun);
+    }
+    config["inbounds"] = Value::Array(kept);
+    if let Some(map) = config.as_object_mut() {
+        map.remove("api");
+    }
+    if !service || truthy(g(p, "upstream_interface")) {
+        let upstream = p["upstream_interface"].clone();
+        if let Some(outbounds) = config.get_mut("outbounds").and_then(Value::as_array_mut) {
+            for outbound in outbounds.iter_mut() {
+                let o = object(outbound, "Outbound")?;
+                let protocol = js::string(o.get("protocol").unwrap_or(&Value::Null));
+                if matches!(protocol.as_str(), "blackhole" | "dns" | "loopback") {
+                    continue;
+                }
+                let stream = o.entry("streamSettings").or_insert_with(|| json!({}));
+                let stream = object(stream, "streamSettings")?;
+                let sockopt = stream.entry("sockopt").or_insert_with(|| json!({}));
+                let sockopt = object(sockopt, "sockopt")?;
+                // A chained outbound dials through its front; the front owns the socket.
+                if !sockopt.contains_key("dialerProxy") {
+                    sockopt.insert("interface".into(), upstream.clone());
+                }
+            }
+        }
+    }
+    Ok(())
 }

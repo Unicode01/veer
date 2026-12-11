@@ -1,0 +1,267 @@
+# VPN 插件 2.0：设计与分期
+
+状态：第一期按本文实现，第二期是设计（未实现）。插件 ID 仍是 `vpn_core`，第一期发布为 0.15.0。
+
+## 0. 目标与相对以前的变化
+
+`vpn_core` 目前是一个"纯出口 VPN WAN 适配器"：把内核 WireGuard、Mihomo、sing-box 或外部 TUN 接成 WAN Core 的 WAN，用户再去出向 NAT 选它。这次要把它做成完整的 VPN 插件，能力向主流代理 GUI（Zashboard / MetaCubeXD / Nikki / HomeProxy / v2rayN）看齐：
+
+| 能力 | 主流 GUI 的做法 | 本插件 |
+| --- | --- | --- |
+| 透明代理分流 | Nikki/HomeProxy：nftables + tproxy/redirect，按接口、MAC、IP 选 | 第一期：TC pre_forward 分类 Hook 写策略记录，Veer Core 按抽象出口 ID 执行（不经 netfilter，不改策略路由） |
+| 入站监听 | 全部支持 SOCKS/HTTP/Mixed 及服务端协议 | 第一期：表单 + 原生配置，三种代理核心 |
+| 完整内核配置 | 全部开放 rules/dns/providers | 第一期：开放，保留少数由 Veer 掌管的键 |
+| 控制 API | Zashboard/MetaCubeXD 直连 external-controller | 第一期：只绑 loopback，由插件鉴权代理给 WebUI |
+| WireGuard 服务端 | wg-easy 类面板 | 第一期：多 Peer、客户端配置、二维码 |
+| Xray | v2rayN | 第一期：xray 驱动（官方 Release 安装、出口、入站） |
+| 订阅、测速、选节点、连接、日志、规则编辑 | 全部 | 第二期（见第 4 节） |
+
+**以前的否决与这次的变化。** 2026-11-21 用户否决过给出口加 Geo 分流和高级 DNS（理由：出口是 TUN，分流和 DNS 可以在虚拟机里自己配），插件随之把 Mihomo 的 `dns.listen`、监听端口、控制端口和 sing-box 的 `experimental`、`endpoints` 删掉或拒绝，只保留"所选节点 + direct"。这次用户明确要求放开内核的 dns / rules / providers / endpoints / route / rule_set，并提供入站和控制 API，以这次为准：
+
+- 原生配置不再整段删除 dns、rules、listeners、endpoints、experimental；只覆盖第 2.3 节列出的保留键。
+- 表单模式（分享链接）的生成结果不变，另加"叠加配置"，可在生成结果上补规则、DNS、providers。
+- Geo 分流本身仍不做成表单（第二期的规则编辑器再做）；用户可在原生 / 叠加配置里自己写 rule-set、rule-providers。
+- 出口仍然是 TUN + WAN 边界，原有的出口语义、修复、健康检测、链式代理和出口串联都不变。
+
+## 1. 现状（0.14.0）
+
+- 资源：`profiles`（≤8，出口草稿）、`status`、`hook_bindings`（≤2：`tunnel-links`、`tunnel-direct-out`）。租约（`lease_<key>`）、上次应用（`applied_<key>`）在 KV，密钥和核心配置在 Secret。
+- 数据面：`tunnel_adapter` 对象在隧道接口和 WAN 边界的 pipeline 端做双向转接（veth 分段或 kfuncs direct），映射丢失即丢包。
+- 出口要靠用户在出向 NAT 里选 `veerwgN` / `veervpnN` 边界才有流量。
+- 代理核心：分享链接生成"节点 + direct"配置，或原生 JSON（删掉监听、控制、实验、endpoints）。
+- 核心管理：Mihomo / sing-box 官方 Release 下载、校验、切换、回滚（宿主二进制仓库，raw / gzip / tar.gz）。
+
+## 2. 第一期
+
+### 2.1 出口目标与原生分流
+
+#### 2.1.1 每个出口自动声明为出口目标
+
+插件声明资源 `egress_target_plans`（宿主约定资源，见 PLUGIN.md"出口目标"）。出口租约生效时写一条，拆除时删除：
+
+```json
+{"egress_id": 64001, "out_interface": "veervpn1", "out_source_ip": "10.78.1.1", "redirect_mode": "prepared_l2", "remark": "VPN hk"}
+```
+
+- `egress_id = 64000 + slot`（slot 1..8，全驱动唯一），记录 key 为出口 key。这段编号（64000..64999）是 vpn_core 的约定，写进 PLUGIN.md 的编号约定；`64999` 永不声明，用作"黑洞"（见 fail-closed）。
+- `out_interface` 是 WAN 边界的本机端（`veerwgN` / `veervpnN`），`out_source_ip` 是该出口的 WAN IPv4（WG 为隧道地址，代理为内部 /32）。
+- 出口暂停（核心重启、TUN 重建、前级未就绪）时记录保留：边界还在，包进入边界后由 `tunnel_adapter` 因映射被撤而丢弃；边界消失时宿主把目标标为 `down` 并丢包。两种情况都不会回落到默认 WAN。
+- 以前"在出向 NAT 选 VPN 边界"的用法继续可用，不迁移。
+
+#### 2.1.2 分流规则
+
+新资源 `steering`，只有一条记录 `plan`（整体校验、整体生效，便于一次算出驱逐集合）：
+
+```json
+{
+  "interfaces": ["br-lan"],
+  "bypass": ["192.168.0.0/16", "10.0.0.0/8", "fd00::/8"],
+  "rules": [
+    {"id": "r1", "match": "mac", "value": "aa:bb:cc:dd:ee:01", "action": "exit", "exit": "hk", "ipv6": "block", "enabled": true, "remark": "电视", "group": 768},
+    {"id": "r2", "match": "source", "value": "192.168.1.64/27", "action": "exit", "exit": "us", "ipv6": "block", "enabled": true, "group": 769},
+    {"id": "r3", "match": "source", "value": "192.168.1.70", "action": "direct", "enabled": true, "group": 770},
+    {"id": "r4", "match": "interface", "value": "br-guest", "action": "exit", "exit": "hk", "ipv6": "allow", "enabled": true, "group": 771}
+  ]
+}
+```
+
+- `match`：`interface`（整个入口接口）、`mac`（源 MAC）、`source`（源 IPv4/IPv6 地址或 CIDR）。`action`：`exit`（拉入 `exit` 指定的出口）或 `direct`（排除，走原本的出向 NAT，用作绕过名单里的设备）。
+- 优先级：MAC > 源地址（最长前缀）> 接口。命中 `direct` 即停止。
+- `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个成员口各写一条；成员口在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
+- `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
+- `ipv6`：出口选择只作用于命中出向 NAT 的 IPv4（宿主 ABI 的限制）。被拉入出口的设备的 IPv6 默认 `block`：目的为全局单播（2000::/3）且不在 `bypass` 里的 IPv6 包在 Hook 里丢弃，防止从默认 WAN 泄露；`allow` 则照常走 IPv6。ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则，IPv4 源地址规则不知道设备的 IPv6 地址，所以整机阻断 IPv6 要用 MAC 或接口规则（或另加一条 IPv6 源规则）。
+- `group`：记账分组，插件在 768..1023 里为每条规则分配并固定（vpn_core 的约定段），规则删除后回收。
+- 上限 256 条规则、64 个 bypass 前缀、8 个入口接口。
+
+动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，按规则和出口的双向计数）。只读模式下宿主拒绝 `steering_apply`。
+
+#### 2.1.3 数据面：`vpn_steer` 对象
+
+新 eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关），两个程序：
+
+| 程序 | pipeline_attach | 作用 |
+| --- | --- | --- |
+| `tc_steer` | `steer`：forward / ingress / priority 150 / `policy: ["egress","accounting"]` / `binding_required` | 在 LAN 入口分类，写出口和记账分组；按规则丢弃泄露的 IPv6 |
+| `tc_steer_reply` | `steer-reply`：reply / ingress / priority 1100（post_reply）/ `context: ["tc_plugin_ctx_v4"]` / `policy: ["accounting"]` / `binding_required` | 在 VPN 边界上按回包的 LAN 客户端地址记回程流量 |
+
+私有 map（插件经 `ebpf.mapTransaction` 一次性写入）：
+
+| map | 类型 | 键 → 值 |
+| --- | --- | --- |
+| `steer_ifaces` | HASH 64 | ifindex → choice |
+| `steer_ports` | HASH 256 | 网桥成员口 ifindex → 网桥 MAC |
+| `steer_macs` | HASH 256 | MAC → choice |
+| `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
+| `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 64 | 目的前缀 → 1 |
+| `steer_clients` | LRU_HASH 4096 | LAN 客户端 IPv4 → 分组（去程时学习，回程查） |
+
+`choice = {egress_id, group, flags}`，`flags` 有 `DIRECT`、`BLOCK_V6`。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：Core 找不到目标就标记丢弃，不回落。
+
+成本：没有启用的规则时两个 Hook 的绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在所选入口接口上多一跳 tail call 和至多三次 map 查找；绑定了 Hook 的接口不再走 flow cache（宿主规则：有 TC 插件 Hook 的接口让出连接缓存），这是启用分流的代价，写进 README，测试机给出 A/B 数字。
+
+#### 2.1.4 生效、驱逐与 fail-closed
+
+`steering_apply` 与出口变化时：
+
+1. 规则编译成 map 条目，与当前 map 对比后一个事务写入（先写新、后删旧）。
+2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_interface}`（网桥连同各成员口：flow 记的是进入的成员口）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
+3. 出口删除、重建（目标内容变化）由宿主清理该目标的 flow；出口暂停时 flow 保留但丢包，恢复后继续。
+
+fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢包；边界消失 → 目标 `down` 丢包；被拉入出口设备的公网 IPv6 → Hook 丢弃。已知边界：没有命中任何出向 NAT 的包，Core 不处理、交给内核，出口选择不起作用（宿主 ABI 只在命中出向 NAT 时换出口）——设备要能上网本来就需要出向 NAT；插件停用时 Hook 随之卸下，流量回到默认 WAN（这是停用的本意）。路由器自身的 DNS（设备把路由器当 DNS）仍经路由器自己的上联解析，第二期"DNS 跟随出口"再处理。
+
+#### 2.1.5 统计
+
+- 按规则（设备）：`dataplane.accounting.read({groups})`，forward = 去程，reply = 回程。计数随守护进程重启归零，页面按差值算速率，遇到变小按重置处理。
+- 按出口：`dataplane.egressTargets.list()` 里每个目标的 `bytes_in/bytes_out/active_flows`。
+- 需要权限 `dataplane.flow_evict`、`dataplane.accounting_read`。
+
+#### 2.1.6 WebUI
+
+新"分流"页签：入口接口选择、规则表（类型 / 值 / 动作 / 出口 / IPv6 / 备注 / 启用 / 去程 / 回程 / 速率）、绕过名单、保存并应用。出口卡片显示其出口目标状态（`running` / `down` 及原因）与流量。只读时保存按钮锁定。
+
+### 2.2 角色：出口、服务、WireGuard 服务端
+
+profile 新增 `role`：
+
+| role | 驱动 | 含义 |
+| --- | --- | --- |
+| `exit`（默认，旧配置不变） | 全部 | 现有 TUN/WG 出口；代理核心可同时带入站监听 |
+| `service` | mihomo / sing_box / xray | 只跑核心与入站监听，没有 TUN、WAN 边界、slot 和出口目标；出站按核心配置（可选上联接口） |
+| `server` | wireguard | WireGuard 服务端：多 Peer，客户端配置与二维码 |
+
+`service` 与 `server` 不占 slot；profile 上限从 8 提到 16（出口仍最多 8 个，受 slot 限制）。宿主每个插件最多 8 个托管进程（全局 32 个），代理出口与服务各占一个（进程 ID `vpn_<key>`），所以同时运行的代理核心合计最多 8 个；WireGuard 出口和服务端不占进程。
+
+### 2.3 入站与完整内核配置
+
+#### 2.3.1 存储
+
+核心配置仍加密存于 Secret `core_<key>`。分享链接模式的格式扩展为：
+
+```json
+{"veer_proxy": 1, "driver": "sing_box", "links": "...", "selected": 0, "via": [1], "options": {...},
+ "inbounds": [ ... ], "overlay": {"format": "json", "text": "..."}}
+```
+
+`inbounds` 与 `overlay` 可省略，旧记录照常读取。原生模式的 Secret 就是原生配置（JSON；Mihomo 也接受 YAML），其中的监听、dns、rules 等原样保留。
+
+#### 2.3.2 入站表单（与核心无关的描述）
+
+```json
+{"tag": "lan-mixed", "type": "mixed", "listen": "192.168.1.1", "port": 7890,
+ "users": [{"name": "u1", "password": "..."}], "udp": true}
+{"tag": "vless-in", "type": "vless", "listen": "::", "port": 443,
+ "users": [{"name": "phone", "uuid": "...", "flow": "xtls-rprx-vision"}],
+ "tls": {"mode": "reality", "server_name": "www.example.com", "handshake": "www.example.com:443",
+         "private_key": "...", "short_ids": ["0123abcd"]}}
+```
+
+类型：`socks`、`http`、`mixed`、`shadowsocks`、`vmess`、`vless`、`trojan`、`anytls`、`hysteria2`、`tuic`、`wireguard`。按核心支持情况校验（如 xray 不支持 hysteria2/tuic/anytls 入站，Mihomo/sing-box 的 wireguard 入站分别生成 `listeners` 的 wireguard / `endpoints` 的 wireguard）。TLS：`none` / `tls`（证书与私钥 PEM）/ `reality`。生成器 `inbounds.rs` 为三种核心各写一份（Mihomo `listeners`、sing-box `inbounds`/`endpoints`、xray `inbounds`），入站默认走所选节点（出口角色）或 direct（服务角色无节点时）。
+
+安全规则：
+
+- 无认证的 socks / http / mixed 只能监听回环、私有（RFC1918 / ULA / 链路本地）地址，防止在 WAN 上开出开放代理；
+- 端口 1..65535，同一 profile 内不重复，跨 profile 同地址同端口拒绝；
+- Veer 面板端口由宿主占用，核心启动失败会以 `core_exited` 显示；
+- 监听 0.0.0.0 / :: 时页面提示需要防火墙放行或限制。
+
+#### 2.3.3 叠加配置与原生配置
+
+- 叠加配置（分享链接模式）：JSON，按对象深合并到生成结果上；数组键（rules、rule_set、listeners、proxies…）把叠加的元素放到生成元素之前，用户规则优先于生成的直连规则和 `MATCH`。
+- 原生配置：sing-box / xray 为 JSON；Mihomo 为 JSON 或 YAML。YAML 按顶层键分块处理：删除保留键所在的块、追加 Veer 的覆盖块（JSON 流式写法也是 YAML），其余内容（注释、锚点、合并键）原样交给 Mihomo。
+- 校验：结构检查在插件内完成；动作 `core_check` 用当前已安装的核心执行它自己的配置检查（`mihomo -t`、`sing-box check`、`xray run -test`），返回首个错误行（形似密钥的内容替换为 `[redacted]`）。`core_check` 是 runtime_query：宿主的 HTTP 动作接口只为 query 动作回传结果，它不改任何东西，只读模式下也照常可用。
+
+保留键（无论表单还是原生，Veer 都覆盖）：
+
+| 核心 | 覆盖 | 拒绝 |
+| --- | --- | --- |
+| Mihomo | `tun`（出口角色由 Veer 生成，服务角色禁用）、`interface-name`（出口角色）、`external-controller*`、`secret`、`external-ui*`、`external-doh-server` | — |
+| sing-box | 类型为 `tun` 的入站换成 Veer 的、`route.auto_detect_interface` / `default_interface`（出口角色）、`experimental.clash_api`；删除 `external_ui*` | `auto_route` / `auto_redirect`，`system: true` 的 endpoint（会在宿主建接口） |
+| xray | 协议为 `tun` 的入站换成 Veer 的（其 `sniffing` 移到 Veer 的 TUN 上）、出站 `sockopt.interface`（出口角色，带 `dialerProxy` 的除外）；删除 `api` 段及其 dokodemo-door 入站 | 服务角色里的 `tun` 入站 |
+
+#### 2.3.4 内核控制 API
+
+- Mihomo：`external-controller: 127.0.0.1:<port>`、`secret: <随机>`；sing-box：`experimental.clash_api {external_controller: "127.0.0.1:<port>", secret}`。端口从 39090..39121（32 个）分配并记在租约，secret 每次应用随机生成（`crypto.randomBytes`），存 Secret `ctl_<key>`，不出现在任何资源和状态里。
+- xray 的 API 是 gRPC，第一期不开放：配置里的 `api` 段被删除，xray 档案没有控制面板（第二期再接）。
+- 插件 `net_access` 增加 `{"interfaces": ["lo"], "operations": ["http"], "remote_cidrs": ["127.0.0.1/32"], "remote_ports": [39090..39121]}`。
+- 恢复（重启、修复）沿用租约里的端口和存档的生效配置与 secret；显式应用在同一端口上换新 secret。入站监听端口不能落在 39090..39121。
+- 动作 `core_api`（runtime_query，只放行 GET）与 `core_api_call`（runtime_apply，`read_only: "plugin"`）：按白名单转发 `{key, method, path, query, body}`。白名单：`/version`、`/configs`（GET）、`/proxies`、`/proxies/<name>`（GET/PUT）、`/proxies/<name>/delay`、`/group/<name>/delay`、`/providers/proxies[/<name>[/healthcheck]]`、`/rules`、`/connections`（GET/DELETE）、`/connections/<id>`（DELETE）。只读模式下只放行 GET 和测速（测速不改配置），切换节点、断开连接被插件拒绝。响应截到 60 KiB。宿主不回传 runtime_apply 动作的结果，所以 `core_api_call` 把核心的 HTTP ≥ 400 回答变成错误（`core_api_failed`，带核心给的 `message`），界面据此提示；GET 走 `core_api`，状态码照常在结果里。同理，`wg_peer_add`、`steering_apply`、`set_core_config` 之后界面重新读取记录、`steering_get` 或 `core_form`，不依赖动作结果。
+- 面板永远只和 vpn_core 说话，控制端口不对外，WebUI 拿不到 secret。
+
+#### 2.3.5 WireGuard 服务端
+
+profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）、`addresses`（服务端隧道地址，如 `10.66.0.1/24`）、`peers[]`（`name`、`public_key`、`allowed_ips`（客户端 /32、/128）、`preshared_key_secret`、`keepalive`）、`endpoint_host`（客户端连接用的公网地址或域名）、`client_dns`、`client_allowed_ips`（默认 `0.0.0.0/0, ::/0`）、`masquerade`（客户端经本机上网时做源地址转换）。
+
+- 接口 `vwg<key>`，以 alias 标记归属；普通三层接口，不接 WAN Core，不挂 `tunnel_adapter`，不占 slot。
+- `wg_peer_add`（runtime_apply）：插件用 `wg genkey` 生成客户端密钥，私钥存 Secret `wgc_<key>_<n>`，分配下一个空闲隧道地址；也可只填客户端提供的公钥（不存私钥）。`wg_peer_remove`、`wg_peer_config`（runtime_query，返回含私钥的客户端配置文本，同"核心日志"一样属于显式读取凭据）、`wg_peer_forget_key`（删除存档私钥）。
+- 二维码在页面里用 `ui/qr.js` 生成（纯 JS，字节模式，纠错 M），不经网络。
+- `masquerade`：插件维护一张自己的 nftables 表 `inet veer_vpn_<key>`（表注释为归属标记），只有 postrouting 一条对隧道网段、出接口不是本隧道的 masquerade；拆除时按注释核对后删除。
+- 宿主防火墙需要放行 UDP 监听端口；页面提示。
+
+### 2.4 xray 驱动
+
+- 安装：`XTLS/Xray-core` 官方 Release，资产 `Xray-linux-{64|32|arm64-v8a|arm32-v5|mips32|mips32le|mips64|mips64le|riscv64|loong64}.zip`，取包内 `xray`（32 位 MIPS 取包内的 `xray_softfloat`，与另两种核心选软浮点一致），`check_args ["version"]`。zip 不支持 zip64、加密与链接，成员按中央目录的大小与 CRC-32 校验。包内的 geoip.dat / geosite.dat 不安装：原生配置里用 `geoip:` / `geosite:` 规则需要自备数据文件。宿主二进制仓库新增 `zip` 格式（只解出 `archive_path` 指定的一个常规文件，deflate / stored），feature `control.process_binaries.zip.v1`；旧宿主上安装 xray 返回 `[core_format_unsupported]`。
+- 启动：`xray run -format json -c {config.json}`。Xray 只读带已知扩展名的配置文件（给了 `-format` 也一样），宿主原来写的 `config` 没有扩展名；宿主新增 `{config.json}` 占位符（`control.process.config_json.v1`，契约 23），把私有配置文件命名为 `config.json`。缺少这个 feature 的宿主上 Xray 出口报 `core_format_unsupported`。
+- 出口：xray v26 起的 TUN 入站 `{"protocol":"tun","settings":{"name":"vtun<key>","mtu":1420,"gateway":["198.18.<slot>.1/30"],"autoOutboundsInterface":"<上联>"}}`，不设 `autoSystemRoutingTable`（不改宿主路由）。没有 GSO，边界走分段路径。
+- 分享链接：vless / vmess / trojan / shadowsocks 生成 xray 出站（`vnext`/`servers`、`streamSettings`：tcp / ws / grpc、tls / reality）；链式代理用 `sockopt.dialerProxy`；出口角色给每个出站写 `sockopt.interface`。hysteria2 / anytls 链接、HTTP/2 传输（xray 已移除，改用 XHTTP 需写原生配置）和 aes-192-gcm 在导入时报错，页面与插件两份实现给出同样的提示。
+- 直连网段 / 域名、DNS 接管生成 xray `routing.rules` 与 `dns`，与另两种核心语义一致：xray 自身的解析器（tag `veer-dns`）直连问引导 DNS，开启 DNS 接管时改为经节点问远端 DNS，客户端的 53 端口流量交给 `dns` 出站；域名直连需要嗅探，生成配置带一个只含 `sniffing` 的 `veer-vpn` 占位 TUN 入站，驱动把它移到 Veer 建的 TUN 上。
+- 入站：socks / http / mixed（Xray 的 mixed 就是它的 socks 入站，同时应答 HTTP 代理）/ shadowsocks / vmess / vless（含 reality）/ trojan / wireguard。Xray 对来自 VLESS / VMess / Trojan / Shadowsocks / WireGuard 等服务端入站的连接，freedom 出站默认拦截私网和保留地址（Xray 自身的安全策略，见其 `finalRules` / `firewall`）；TUN、socks、http 入站不受影响。插件不放开这条默认：要经 Xray 服务端入站访问家里的局域网，在原生配置里给 direct 出站写允许规则。
+- 控制 API：见 2.3.4。
+
+### 2.5 清单、权限、兼容
+
+- `compatibility.features` 增加 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.flow_evict.v1`、`dataplane.accounting.v1`；`control.process_binaries.zip.v1` 不列为必需（运行时判断）。
+- `permissions` 增加 `dataplane.flow_evict`、`dataplane.accounting_read`、`crypto`（控制 API 的密钥用 `crypto.randomBytes` 生成）；`net_access` 增加 loopback 控制端口。单元测试核对源码里调用的每个宿主方法都在清单权限之内（FakeHost 不检查权限）。
+- 资源：`hook_bindings` 上限 2 → 4，`profiles` 上限 8 → 16，新增 `steering`、`egress_target_plans`。
+- `profiles` schema 增加 `role`、`controller`、`endpoint_host`、`client_dns`、`client_allowed_ips`、`masquerade`、peer 的 `name`，driver 增加 `xray`。
+- 升级：0.14.0 的租约照常读取；首次 reconcile 为已应用的出口补写出口目标记录，不重建出口。
+
+### 2.6 测试
+
+| 层 | 内容 |
+| --- | --- |
+| Rust 单元 / FakeHost | 规则校验与编译、map 条目、驱逐集合、分组分配、出口目标记录随应用 / 拆除 / 删除变化；入站生成（三核心 × 各类型）、叠加合并、保留键覆盖、Mihomo YAML 分块；控制 API 白名单与只读；WG 服务端 peer 增删、配置文本、nft 表；xray 安装请求、配置生成；宿主 zip 解包 |
+| node（`npm test`） | share.js 与 Rust 生成结果一致（含 xray）、qr.js 编码对照、分流规则页面模型 |
+| Playwright | VPN 页：分流页签增删规则、只读锁定、WG 服务端 peer 与二维码、入站表单 |
+| 测试机 root netns | 分流（MAC / 源 / 接口 → 出口，direct 排除，bypass）、改规则后 evict、出口删除 / 核心停止时 fail-closed（无泄露抓包）、IPv6 block、accounting 双向计数、Mihomo / sing-box 入站可用、xray 出口与入站、WG 服务端客户端连通 |
+
+## 3. 实现拆分（第一期）
+
+| 步骤 | 内容 |
+| --- | --- |
+| 1a | `vpn_steer.bpf.c`、清单、出口目标记录、分流资源与动作、map 编译、驱逐、统计 |
+| 1b | 分流页签与出口卡片的目标状态 |
+| 1c | 角色、入站生成、叠加 / 原生配置放开与保留键、`core_check` |
+| 1d | 控制 API 分配与代理动作 |
+| 1e | WireGuard 服务端、`qr.js` |
+| 1f | 宿主 zip 格式、xray 驱动 |
+| 1g | 测试、测试机验证、文档（README、PLUGIN.md 编号约定） |
+
+## 4. 第二期（设计）
+
+### 4.1 订阅与节点管理
+
+- 资源 `subscriptions`：`{name, url, user_agent, interval_hours, via_exit?, filter{include, exclude, types}}`。下载经宿主 `net.http`，可选经某个已应用出口的边界（与健康检测同一机制），响应体上限 8 MiB；解析 Base64 / 分享链接列表 / Clash YAML `proxies` / sing-box outbounds。
+- 解析 `subscription-userinfo` 头得到上传、下载、总量和到期时间，存到订阅状态。
+- 节点库：订阅与手工导入的节点合并为 `nodes`（加密，按订阅分组），出口和入站引用"节点组 + 过滤条件"，而不是复制链接。定时更新用一次性定时器（与健康检测相同的调度方式），失败退避。
+- 更新后重新生成受影响 profile 的配置；运行中的核心经控制 API `PUT /configs?force=true` 热加载（Mihomo / sing-box），xray 重启。
+
+### 4.2 策略组与批量测速
+
+- 生成配置时可选策略组（select / url-test / fallback / load-balance），成员为节点组。
+- 页面经 `core_api` 读 `/proxies`，`/group/<name>/delay` 批量测速（并发 8，超时可调），`PUT /proxies/<group>` 切换；结果缓存到页面，不写配置。xray 经 gRPC（宿主新增 `net.grpc` 或插件调用 `xray api` 子命令）读统计、切出站。
+
+### 4.3 连接、规则、日志
+
+- 活跃连接：`GET /connections` 每 2 秒（页面可见时），显示域名 / IP、命中规则、出站链、上下行速率（按差值），`DELETE /connections/<id>` 一键断开。
+- 规则编辑：可视化编辑 rules / rule_set（Mihomo rule-providers、sing-box rule_set），生成叠加配置；规则集文件需要持久目录（宿主新增"托管进程持久工作目录"能力，sing-box cache_file、Mihomo `-d`）。
+- 日志流：宿主进程日志环形缓冲 + `process.logs` 游标增量读取（新增 `since` 参数），页面 1 秒轮询；或 Clash API `/logs` 的流式读取（需要宿主 HTTP 客户端支持流式 / 分块回调）。
+- DNS 跟随出口：被分流设备发往路由器 53 端口的 DNS 改由该出口的核心 DNS 处理（`tc_steer` 对 DNS 包 redirect 到核心 DNS 入站，需要新的宿主 redirect 许可），避免 DNS 经默认上联泄露。
+
+## 5. 风险
+
+- 分流 Hook 让所在接口让出 flow cache：大带宽 LAN 上有分流规则时，所有经该接口的转发都走完整路径。测试机测数字，必要时第二期改为宿主支持"Hook 只看新 flow 首包"。
+- IPv6 只能阻断不能选出口（宿主 ABI 限制）；被拉入出口的设备默认没有公网 IPv6。
+- 放开原生配置后，用户可以写出让核心起不来的配置：`core_check` 和 `core_exited` 状态给出原因，出口照常 fail-closed。
+- xray TUN 是较新的能力（v26），旧版 xray 安装后作为出口会启动失败，页面提示版本。
+- 控制端口在 loopback 上，本机其他进程知道端口也需要 secret；secret 每次应用轮换。
+- 开放代理只在表单入站上检查（无用户的 socks/http/mixed 不许监听非私网地址）；原生配置里核心自己开的端口（如 Mihomo `allow-lan`、`mixed-port`）原样生效，由用户负责。

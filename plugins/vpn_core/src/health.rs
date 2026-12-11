@@ -427,7 +427,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn health_all(&mut self) -> Result<Value> {
-        let records = js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 8}]))?);
+        let records = js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 16}]))?);
         let mut items = Vec::with_capacity(records.len());
         for record in records {
             items.push(self.health_status(&js::string(&record["key"]))?);
