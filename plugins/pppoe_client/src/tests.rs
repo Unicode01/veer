@@ -95,6 +95,13 @@ struct Opts {
     dhcpv6_t2: Option<u64>,
     no_peer_network_requests: bool,
     lost_peer_ipcp_request: bool,
+    // The AC sends its LCP request right after PADS, before the client's
+    // first session receive opens, and resends it on its restart timer.
+    lost_peer_lcp_request: bool,
+    // The client's first LCP request gets no answer.
+    lost_client_lcp_request: bool,
+    // The AC answers PADR but nothing in the session.
+    silent_lcp: bool,
     terminate_on_padt: bool,
     pads_timeout: bool,
     // Fails PPP session frame exchanges (after PADS) with this error.
@@ -167,6 +174,9 @@ struct World {
     ipcp_nak_sent: bool,
     peer_ncp_frames: Vec<Value>,
     peer_ipcp_resend: Option<(Value, u32)>,
+    peer_lcp_resend: Option<(Value, u32)>,
+    sent_peer_lcp_request: bool,
+    client_lcp_requests: u32,
     client_ipcp_acked: bool,
     recvs_at_client_ipcp_ack: usize,
     pending_terminate: Option<u64>,
@@ -395,6 +405,10 @@ impl World {
             return if reply { vec![session_frame(PPP_LCP, &cp_packet(10, cp.identifier, "00000000"))] } else { vec![] };
         }
         if parsed.protocol == PPP_LCP && cp.code == 1 {
+            self.client_lcp_requests += 1;
+            if self.o.silent_lcp || (self.o.lost_client_lcp_request && self.client_lcp_requests == 1) {
+                return vec![];
+            }
             let auth_option = match self.o.auth {
                 "pap" | "pap-reject" => cp_option_hex(3, &u16hex(PPP_PAP)),
                 "chap" => cp_option_hex(3, &format!("{}05", u16hex(PPP_CHAP))),
@@ -402,7 +416,15 @@ impl World {
                 _ => String::new(),
             };
             let peer_request = cp_packet(1, PEER_LCP_ID, &format!("{}{auth_option}", cp_option_u16(1, 1492)));
-            let mut frames = vec![session_frame(PPP_LCP, &peer_request), session_frame(PPP_LCP, &cp_packet(2, cp.identifier, &cp.data_hex))];
+            let ack = session_frame(PPP_LCP, &cp_packet(2, cp.identifier, &cp.data_hex));
+            if self.o.lost_peer_lcp_request {
+                if !self.sent_peer_lcp_request {
+                    self.sent_peer_lcp_request = true;
+                    self.peer_lcp_resend = Some((session_frame(PPP_LCP, &peer_request), 2));
+                }
+                return vec![ack];
+            }
+            let mut frames = vec![session_frame(PPP_LCP, &peer_request), ack];
             if self.o.auth == "chap" {
                 frames.push(session_frame(PPP_CHAP, &cp_packet(1, 0x42, &format!("04aabbccdd{}", string_hex("test-ac")))));
             }
@@ -491,6 +513,15 @@ impl World {
         }
         if let Some(id) = self.pending_terminate.take() {
             return vec![session_frame(PPP_LCP, &cp_packet(5, id, &string_hex("Received PADT")))];
+        }
+        // The AC resends a lost LCP request on its restart timer, after a few
+        // of the client's receives came back empty.
+        if let Some((frame, polls)) = self.peer_lcp_resend.take() {
+            if polls > 0 {
+                self.peer_lcp_resend = Some((frame, polls - 1));
+                return vec![];
+            }
+            return vec![frame];
         }
         if !self.peer_ncp_frames.is_empty() {
             return std::mem::take(&mut self.peer_ncp_frames);
@@ -806,6 +837,18 @@ impl T {
             }
             let cp = parse_cp(&parsed.payload);
             cp.code == code && cp.identifier == identifier
+        })
+    }
+
+    /// timeout_ms of the exchange that sent this control packet.
+    fn exchange_timeout(&self, protocol: u64, code: u64, identifier: u64) -> Option<f64> {
+        let w = self.w();
+        w.l2_exchanges.iter().find_map(|req| {
+            let payload = js::text(&req["payload"]);
+            let parsed = parse_session_frame(&json!({"payload_hex": payload})).ok()?;
+            let cp = parse_cp(&parsed.payload);
+            (js::text(&req["ethertype"]) == SESS && parsed.protocol == protocol && cp.code == code && cp.identifier == identifier)
+                .then(|| js::number(&req["timeout_ms"]))
         })
     }
 
@@ -1453,6 +1496,46 @@ fn lost_peer_ipcp_request_waits_for_the_resend() {
     assert!(t.sent_control(PPP_IPCP, 2, PEER_IPCP_ID));
     // Two empty receives, then the resend: the wait outlasted the first one.
     assert!(t.polls_since_client_ipcp_ack() >= 3, "the client must keep receiving until the resend");
+}
+
+// accel-ppp sends its LCP request right after PADS, before the client's
+// first session receive opens. The client must wait for the resend rather
+// than give up on the first silent window, and authenticate right after it
+// acks the resend instead of waiting a whole timeout window first.
+#[test]
+fn lost_peer_lcp_request_waits_for_the_resend() {
+    let mut t = T::new(Opts { lost_peer_lcp_request: true, ..auth("pap") });
+    t.run("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap", "peer_configure_wait_ms": 1000})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["auth_ok"], true, "{session}");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert!(t.sent_control(PPP_LCP, 2, PEER_LCP_ID), "the resent peer request must be acked");
+    assert_eq!(t.w().client_lcp_requests, 1, "an acked request must not be sent again");
+    assert_eq!(t.exchange_timeout(PPP_LCP, 2, PEER_LCP_ID), Some(10.0), "the ack waits control_ack_timeout_ms before PAP goes out");
+}
+
+// The AC's answer to the first LCP request is lost: the client sends the
+// request again after a silent window.
+#[test]
+fn unanswered_lcp_request_is_sent_again() {
+    let mut t = T::new(Opts { lost_client_lcp_request: true, ..auth("pap") });
+    t.run("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["auth_ok"], true, "{session}");
+    assert_eq!(t.w().client_lcp_requests, 2);
+}
+
+// An AC that never answers in the session: the client sends at most
+// Max-Configure requests and does not spin on receives that return at once.
+#[test]
+fn silent_lcp_peer_bounds_the_retries() {
+    let mut t = T::new(Opts { silent_lcp: true, ..auth("pap") });
+    let _ = t.fails("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap", "peer_configure_wait_ms": 1000})));
+    let w = t.w();
+    assert!((2..=10).contains(&w.client_lcp_requests), "LCP requests = {}", w.client_lcp_requests);
+    assert!(w.l2_recvs.len() <= 40, "receives = {}", w.l2_recvs.len());
 }
 
 // A peer that never sends its request still gets a usable session once the
