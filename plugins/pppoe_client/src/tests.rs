@@ -1513,6 +1513,10 @@ fn lost_peer_lcp_request_waits_for_the_resend() {
     assert!(t.sent_control(PPP_LCP, 2, PEER_LCP_ID), "the resent peer request must be acked");
     assert_eq!(t.w().client_lcp_requests, 1, "an acked request must not be sent again");
     assert_eq!(t.exchange_timeout(PPP_LCP, 2, PEER_LCP_ID), Some(10.0), "the ack waits control_ack_timeout_ms before PAP goes out");
+    // With our request acked the client waits in one receive, not in
+    // timeout_ms windows with gaps between them.
+    let longest = t.w().l2_recvs.iter().map(|req| js::number(&req["timeout_ms"])).fold(0.0, f64::max);
+    assert!(longest > 500.0, "longest session receive = {longest} ms");
 }
 
 // The AC's answer to the first LCP request is lost: the client sends the

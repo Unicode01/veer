@@ -235,7 +235,11 @@ impl<'a> Ctx<'a> {
     /// until the peer acks it. A lost peer request comes again on the
     /// peer's restart timer (3 s by default, RFC 1661), so the phase lasts at
     /// least peer_configure_wait_ms instead of giving up on the first silent
-    /// window. Authentication gets max_frames windows from when it was sent.
+    /// window. Once our request is acked nothing of ours waits for a
+    /// window's end, so one receive runs to the deadline: it returns with the
+    /// first frame, and the resend cannot fall between two receives, as it
+    /// did with accel-ppp whenever four windows ended near its 3 s timer.
+    /// Authentication gets max_frames windows from when it was sent.
     fn negotiate_lcp(&self, profile: &Value, peer: &str, session_id: u64, identifier: u64, request: &str, out: &mut Value) -> Result<bool> {
         let timeout = num(profile, "timeout_ms");
         let max_frames = num(profile, "max_frames");
@@ -267,7 +271,7 @@ impl<'a> Ctx<'a> {
             if polls >= max_polls || now >= deadline {
                 break;
             }
-            let window = timeout.min(deadline - now).max(1.0);
+            let window = if flag(out, "lcp_ack") { MAX_L2_RECV_TIMEOUT_MS } else { timeout }.min(deadline - now).max(1.0);
             frames = if !flag(out, "lcp_ack") && frames.is_empty() && requests < LCP_MAX_CONFIGURE {
                 requests += 1;
                 self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, request, window, max_frames)?

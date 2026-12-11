@@ -5,7 +5,13 @@
 //! PPPoE discovery, LCP/IPCP/IPv6CP and keepalives run through these, so a
 //! plugin's control frames never pass through the host. Like the host, every
 //! call opens its own socket: a frame that arrives between two calls is not
-//! queued for the next one.
+//! queued for the next one. So the time between calls counts: a socket is
+//! made without a protocol and gets it in bind, which then has no protocol
+//! hook to take down first, and a thread closes it, since both would
+//! otherwise wait for an RCU grace period (synchronize_net, 10-30 ms on a
+//! small VM). A PPPoE concentrator's first LCP request comes that soon after
+//! its PADS, and its later ones on a 3 s timer that the gaps between
+//! receives could meet.
 
 use veer_plugin::{Map, Value};
 
@@ -267,6 +273,7 @@ pub fn exchange_many(local: &Local, kind: u32, args: &[Value]) -> Option<Outcome
 #[cfg(target_os = "linux")]
 mod system {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::super::rtnl;
@@ -278,23 +285,53 @@ mod system {
         rtnl::errno_text(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
     }
 
-    /// net.InterfaceByName: the index, and the MAC Go would report.
-    fn interface(local: &Local, name: &str) -> Result<(i32, Option<[u8; 6]>), String> {
+    /// net.InterfaceByName: the index, and the MAC Go would report when
+    /// `mac` asks for it (a frame to send without a source MAC).
+    fn interface(local: &Local, name: &str, mac: bool) -> Result<(i32, Option<[u8; 6]>), String> {
         let index = match rtnl::index_of(name) {
             Ok(Some(index)) => index,
             _ => return Err(format!("resolve interface {name:?}: route ip+net: no such network interface")),
         };
+        if !mac {
+            return Ok((index, None));
+        }
         let link = local.with_rtnl(|rtnl| rtnl.link_by_index(index).map_err(|err| format!("resolve interface {name:?}: route ip+net: {err}")))?;
         let mac = <[u8; 6]>::try_from(link.mac.as_slice()).ok().filter(|mac| mac.iter().any(|byte| *byte != 0));
         Ok((index, mac))
     }
 
-    fn open(ethertype: u16) -> Result<OwnedFd, String> {
-        let raw = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, ethertype.to_be() as libc::c_int) };
+    /// A packet socket that receives nothing until bound with a protocol.
+    fn open() -> Result<OwnedFd, String> {
+        let raw = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if raw < 0 {
             return Err(errno());
         }
         Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    /// Sockets waiting for the closing thread; past this many a caller
+    /// closes its own, so a plugin that calls faster than sockets close
+    /// cannot pile up open sockets.
+    const CLOSE_BACKLOG: usize = 64;
+
+    /// Closes a socket on another thread: closing a packet socket waits for
+    /// an RCU grace period (about 20 ms on the test VM), which the caller's
+    /// next socket need not wait for. Closes it here if that thread cannot
+    /// be had or is CLOSE_BACKLOG sockets behind.
+    fn release(fd: OwnedFd) {
+        static CLOSER: OnceLock<Option<Mutex<mpsc::SyncSender<OwnedFd>>>> = OnceLock::new();
+        let closer = CLOSER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<OwnedFd>(CLOSE_BACKLOG);
+            let spawned = std::thread::Builder::new().name("l2-close".into()).spawn(move || rx.into_iter().for_each(drop));
+            spawned.ok().map(|_| Mutex::new(tx))
+        });
+        let Some(closer) = closer else {
+            return drop(fd);
+        };
+        let sent = closer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).try_send(fd);
+        if let Err(mpsc::TrySendError::Full(fd) | mpsc::TrySendError::Disconnected(fd)) = sent {
+            drop(fd);
+        }
     }
 
     fn link_address(ethertype: u16, index: i32, dst: Option<[u8; 6]>) -> libc::sockaddr_ll {
@@ -340,25 +377,32 @@ mod system {
     }
 
     pub fn send(local: &Local, request: &SendRequest) -> Result<(), String> {
-        let (index, mac) = interface(local, &request.interface)?;
+        let (index, mac) = interface(local, &request.interface, request.src_mac.is_none())?;
         let src = source_mac(request, mac)?;
-        let fd = open(request.ethertype)?;
-        transmit(&fd, index, request, src)
+        let fd = open()?;
+        let sent = transmit(&fd, index, request, src);
+        release(fd);
+        sent
     }
 
     /// A socket bound to the interface and EtherType, with an optional frame
     /// sent through it first (exchange).
     fn bound(local: &Local, recv: &RecvRequest, send: Option<&SendRequest>) -> Result<(OwnedFd, i32), String> {
-        let (index, mac) = interface(local, &recv.interface)?;
-        let fd = open(recv.ethertype)?;
+        let (index, mac) = interface(local, &recv.interface, send.is_some_and(|send| send.src_mac.is_none()))?;
+        let fd = open()?;
         let address = link_address(recv.ethertype, index, None);
         let rc = unsafe { libc::bind(fd.as_raw_fd(), &address as *const libc::sockaddr_ll as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_ll>() as u32) };
         if rc < 0 {
-            return Err(errno());
+            let err = errno();
+            release(fd);
+            return Err(err);
         }
         if let Some(send) = send {
             // The callers checked that both name the same interface.
-            transmit(&fd, index, send, source_mac(send, mac)?)?;
+            if let Err(err) = source_mac(send, mac).and_then(|src| transmit(&fd, index, send, src)) {
+                release(fd);
+                return Err(err);
+            }
         }
         Ok((fd, index))
     }
@@ -415,7 +459,9 @@ mod system {
         let (fd, index) = bound(local, request, send)?;
         let mut buffer = vec![0u8; request.max_bytes];
         let until = Instant::now() + Duration::from_millis(request.timeout_ms as u64);
-        Ok(next(&fd, index, request, &mut buffer, until)?.map(|bytes| frame(request, index, bytes)))
+        let received = next(&fd, index, request, &mut buffer, until);
+        release(fd);
+        Ok(received?.map(|bytes| frame(request, index, bytes)))
     }
 
     pub fn recv_many(local: &Local, request: &RecvMany, send: Option<&SendRequest>) -> Result<Vec<Frame>, String> {
@@ -433,11 +479,16 @@ mod system {
             if !frames.is_empty() {
                 until = until.min(Instant::now() + Duration::from_millis(idle as u64));
             }
-            match next(&fd, index, &request.recv, &mut buffer, until)? {
-                Some(bytes) => frames.push(frame(&request.recv, index, bytes)),
-                None => break,
+            match next(&fd, index, &request.recv, &mut buffer, until) {
+                Ok(Some(bytes)) => frames.push(frame(&request.recv, index, bytes)),
+                Ok(None) => break,
+                Err(err) => {
+                    release(fd);
+                    return Err(err);
+                }
             }
         }
+        release(fd);
         Ok(frames)
     }
 }
