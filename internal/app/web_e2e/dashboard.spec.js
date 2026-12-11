@@ -885,7 +885,23 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(api.getByRole('button', {name:'断开', exact:true})).toBeDisabled();
   await expect(proxy.getByRole('button', {name:'测延迟', exact:true})).toBeEnabled();
   await expect(details.getByRole('button', {name:'添加客户端', exact:true})).toBeDisabled();
-  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+  // On the CI runner this click once left the editor closed while it passed
+  // everywhere else: if it does, log what the page shows, then click again.
+  const openEditor = async () => {
+    await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+    try {
+      await expect(frame.locator('.vpn-editor')).toBeVisible();
+      return true;
+    } catch {
+      const state = await frame.locator('body').evaluate(() => ({
+        editorHidden:document.querySelector('.vpn-editor')?.hidden,
+        disabled:[...document.querySelectorAll('.vpn-page button')].filter(b => b.disabled).map(b => b.textContent.trim()).slice(0, 40),
+        notices:[...document.querySelectorAll('.vpn-notice, [role=alert], [role=status]')].map(n => n.textContent.trim()).filter(Boolean)}));
+      console.log('VPN editor did not open: ' + JSON.stringify({...state, confirm:await page.locator('#confirmSubmitBtn').isVisible()}));
+      return false;
+    }
+  };
+  if (!await openEditor()) expect(await openEditor()).toBe(true);
   await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
   await expect(frame.getByRole('button', {name:'添加监听', exact:true})).toBeEnabled();
   await frame.getByRole('button', {name:'检查配置', exact:true}).click();
