@@ -100,6 +100,10 @@ struct Opts {
     lost_peer_lcp_request: bool,
     // The client's first LCP request gets no answer.
     lost_client_lcp_request: bool,
+    // With lost_client_lcp_request: the AC sends its own LCP request every
+    // this many ms of the client's receives (its restart timer) until it has
+    // the client's request, so a longer receive never comes back empty.
+    peer_lcp_restart_ms: u64,
     // The AC answers PADR but nothing in the session.
     silent_lcp: bool,
     terminate_on_padt: bool,
@@ -177,6 +181,7 @@ struct World {
     peer_lcp_resend: Option<(Value, u32)>,
     sent_peer_lcp_request: bool,
     client_lcp_requests: u32,
+    peer_lcp_requests: u32,
     client_ipcp_acked: bool,
     recvs_at_client_ipcp_ack: usize,
     pending_terminate: Option<u64>,
@@ -406,6 +411,9 @@ impl World {
         }
         if parsed.protocol == PPP_LCP && cp.code == 1 {
             self.client_lcp_requests += 1;
+            if self.o.lost_client_lcp_request && self.client_lcp_requests == 1 && self.o.peer_lcp_restart_ms > 0 {
+                return self.peer_lcp_restart(req);
+            }
             if self.o.silent_lcp || (self.o.lost_client_lcp_request && self.client_lcp_requests == 1) {
                 return vec![];
             }
@@ -506,10 +514,27 @@ impl World {
         vec![]
     }
 
+    /// The AC's own LCP request on its restart timer, while it lacks the
+    /// client's: the receive lasts until the next one, or ends empty when
+    /// its window is shorter. Moves the plugin's clock as far.
+    fn peer_lcp_restart(&mut self, req: &Value) -> Vec<Value> {
+        let restart = self.o.peer_lcp_restart_ms as f64;
+        let window = js::number(&req["timeout_ms"]);
+        crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + window.min(restart)));
+        if window < restart {
+            return vec![];
+        }
+        self.peer_lcp_requests += 1;
+        vec![session_frame(PPP_LCP, &cp_packet(1, PEER_LCP_ID, &cp_option_u16(1, 1492)))]
+    }
+
     /// What the concentrator sends on its own between exchanges.
     fn recv(&mut self, req: &Value) -> Vec<Value> {
         if js::text(&req["ethertype"]) != SESS {
             return vec![];
+        }
+        if self.o.peer_lcp_restart_ms > 0 && self.client_lcp_requests == 1 {
+            return self.peer_lcp_restart(req);
         }
         if let Some(id) = self.pending_terminate.take() {
             return vec![session_frame(PPP_LCP, &cp_packet(5, id, &string_hex("Received PADT")))];
@@ -1531,6 +1556,23 @@ fn unanswered_lcp_request_is_sent_again() {
     assert_eq!(t.w().client_lcp_requests, 2);
 }
 
+// accel-ppp missed the client's LCP request, which came right after PADS,
+// and resends its own on its restart timer, more often than the client's
+// timeout_ms: no receive comes back empty. The client still resends its
+// request on its own restart timer instead of waiting for a silent window
+// until the deadline.
+#[test]
+fn missed_lcp_request_is_sent_again_while_the_peer_resends_its_own() {
+    let mut t = T::new(Opts { lost_client_lcp_request: true, peer_lcp_restart_ms: 30, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({"timeout_ms": 100})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    let w = t.w();
+    assert_eq!(w.client_lcp_requests, 2, "one resend when the restart timer fires");
+    assert!(w.peer_lcp_requests >= 2, "the AC's requests must keep the receives busy: {}", w.peer_lcp_requests);
+}
+
 // An AC that never answers in the session: the client sends at most
 // Max-Configure requests and does not spin on receives that return at once.
 #[test]
@@ -1811,6 +1853,22 @@ fn session_control_recovers_after_a_link_failure() {
         expired["deadline_ms"] = at(-1.0);
         fire(&mut t, expired);
         assert!(!t.has_timer("session_control"), "expired window must stop retrying");
+    }
+}
+
+// The last slice of a control window leaves less than the host's shortest
+// timer (10 ms): the window's next timer asks for that much instead of a
+// delay the host refuses, which failed the handler.
+#[test]
+fn session_control_rearms_within_the_host_timer_minimum() {
+    let mut t = T::new(auth("none"));
+    t.set("sessions", "last", json!({"phase": "session_probe", "session_id": SESSION_ID, "ac_mac": AC_MAC, "lcp_ready": true}));
+    t.timer("session_control", json!({"profile_key": "default", "interface": "eth0", "auth": "none", "timeout_ms": 20, "control_ack_timeout_ms": 10,
+        "control_idle_timeout_ms": 1, "max_frames": 4, "session_id": SESSION_ID, "ac_mac": AC_MAC, "remaining_ms": 29, "slice_ms": 20}));
+    // A slice slower than 29 ms ends the window instead; both are fine.
+    if let Some(timer) = t.h.fake.timer("session_control") {
+        assert!(js::number(&timer["delay_ms"]) >= 10.0, "session_control timer: {timer}");
+        assert!(js::number(&timer["payload"]["remaining_ms"]) < 10.0, "session_control timer: {timer}");
     }
 }
 

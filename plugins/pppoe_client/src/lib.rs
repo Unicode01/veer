@@ -76,6 +76,18 @@ pub(crate) fn now() -> f64 {
     base
 }
 
+/// The host's shortest timer (PLUGIN_CONTROL_MIN_TIMER_DELAY); it refuses
+/// shorter ones, and counts whole milliseconds.
+const MIN_TIMER_DELAY_MS: f64 = 10.0;
+
+/// A delay the host takes: whole milliseconds, rounded up so that the timer
+/// does not fire early, and no less than its minimum. A window with a few
+/// milliseconds left asks for less, and the host's refusal failed the
+/// handler.
+fn timer_delay(delay: f64) -> f64 {
+    delay.ceil().max(MIN_TIMER_DELAY_MS)
+}
+
 pub(crate) fn iso_now() -> String {
     js::iso_time(now() as u64)
 }
@@ -226,12 +238,12 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn timer_timeout(&self, name: &str, delay: f64, payload: &Value) -> Result<()> {
-        self.host.call("timer.setTimeout", json!([name, js::num(delay), payload]))?;
+        self.host.call("timer.setTimeout", json!([name, js::num(timer_delay(delay)), payload]))?;
         Ok(())
     }
 
     pub fn timer_interval(&self, name: &str, delay: f64, payload: &Value) -> Result<()> {
-        self.host.call("timer.setInterval", json!([name, js::num(delay), payload]))?;
+        self.host.call("timer.setInterval", json!([name, js::num(timer_delay(delay)), payload]))?;
         Ok(())
     }
 

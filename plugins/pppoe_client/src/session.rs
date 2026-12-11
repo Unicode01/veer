@@ -231,8 +231,13 @@ impl<'a> Ctx<'a> {
     /// LCP and authentication; false when the peer never answered.
     ///
     /// Each receive opens a new socket, so a frame that comes between two
-    /// receives is lost. Our request goes again after each silent window
-    /// until the peer acks it. A lost peer request comes again on the
+    /// receives is lost. Our request goes again until the peer acks it, on
+    /// RFC 1661's restart timer: timeout_ms after it was last sent, whatever
+    /// the peer sent meanwhile, or at once after a silent window. Waiting for
+    /// a silent window alone left a request the peer had missed (accel-ppp
+    /// drops one that comes right after PADS) unanswered until the deadline
+    /// when the peer resent its own request more often than timeout_ms (every
+    /// 3 s against 4 s windows). A lost peer request comes again on the
     /// peer's restart timer (3 s by default, RFC 1661), so the phase lasts at
     /// least peer_configure_wait_ms instead of giving up on the first silent
     /// window. Once our request is acked nothing of ours waits for a
@@ -250,6 +255,7 @@ impl<'a> Ctx<'a> {
         // Bounds the loop when receives return at once.
         let max_polls = 1.0 + (budget / timeout).ceil() + max_frames * 2.0;
         let mut frames = self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, request, timeout, max_frames)?;
+        let mut sent_at = started;
         let (mut answered, mut requests, mut silent, mut polls) = (false, 1u64, 0u64, 0.0);
         let mut auth_deadline_set = false;
         loop {
@@ -271,9 +277,20 @@ impl<'a> Ctx<'a> {
             if polls >= max_polls || now >= deadline {
                 break;
             }
-            let window = if flag(out, "lcp_ack") { MAX_L2_RECV_TIMEOUT_MS } else { timeout }.min(deadline - now).max(1.0);
-            frames = if !flag(out, "lcp_ack") && frames.is_empty() && requests < LCP_MAX_CONFIGURE {
+            let acked = flag(out, "lcp_ack");
+            let resend = !acked && requests < LCP_MAX_CONFIGURE && (frames.is_empty() || now >= sent_at + timeout);
+            // Without a resend the receive ends when the restart timer fires.
+            let window = if acked {
+                MAX_L2_RECV_TIMEOUT_MS
+            } else if resend || requests >= LCP_MAX_CONFIGURE {
+                timeout
+            } else {
+                sent_at + timeout - now
+            };
+            let window = window.min(deadline - now).max(1.0);
+            frames = if resend {
                 requests += 1;
+                sent_at = now;
                 self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, request, window, max_frames)?
             } else {
                 self.recv_ppp_session_frames(profile, window, max_frames, peer, session_id)?
