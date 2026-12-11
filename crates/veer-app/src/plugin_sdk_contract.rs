@@ -19,8 +19,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// eviction, accounting groups) and the WebUI navigate allowlist and
 /// dashboard widgets. 22: read-only mode (`ctx.request` of actions, the
 /// action `read_only` field, `VeerPluginHost.readOnly` and
-/// `onReadOnlyChange`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 22;
+/// `onReadOnlyChange`). 23: zip archives for process binaries
+/// (`control.process_binaries.zip.v1`) and the `{config.json}` process
+/// argument (`control.process.config_json.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 23;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

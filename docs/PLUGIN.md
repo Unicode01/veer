@@ -281,7 +281,7 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 
 对应 feature 为 `control.read_only.v1`，SDK 契约版本 22。
 
-自带插件的做法：页面在只读时禁用会修改东西的按钮（保存、应用、拆除、拨号/断开、探测、删除、内核安装与切换等，以及只用来新建的按钮），提示里写明用 `veer readonly off` 关闭只读；加载、刷新、查看详情、日志和翻页照常可用，表单仍可编辑但不能保存。以下动作声明了 `"read_only": "plugin"`，只读时照常执行：PPPoE Client 的 `debug_stats`（读隧道计数，写一条诊断记录）、Router Wizard 的 `refresh_status`（刷新状态快照，不改网络）、VPN WAN 的 `health_check`（发起一次路径探测）。防火墙的“确认”只读时同样被拒，若开启只读时正有一套规则等待确认，到期后按设计恢复上一次确认的规则。
+自带插件的做法：页面在只读时禁用会修改东西的按钮（保存、应用、拆除、拨号/断开、探测、删除、内核安装与切换等，以及只用来新建的按钮），提示里写明用 `veer readonly off` 关闭只读；加载、刷新、查看详情、日志和翻页照常可用，表单仍可编辑但不能保存。以下动作声明了 `"read_only": "plugin"`，只读时照常执行：PPPoE Client 的 `debug_stats`（读隧道计数，写一条诊断记录）、Router Wizard 的 `refresh_status`（刷新状态快照，不改网络）、VPN 插件的 `health_check`（发起一次路径探测）和 `core_api_call`（经核心控制 API 测速；切换节点、断开连接仍被插件拒绝）；它的 `core_check`（用已安装的核心检查配置，不改运行中的出口）是 runtime_query，本来就不受只读限制。注意 HTTP 动作接口只为 runtime_query 动作回传插件的 `result`，runtime_apply 动作只回 `status` 与 `runtime_status`：界面要读结果的动作声明为 query，apply 之后需要的状态由界面另行查询。防火墙的“确认”只读时同样被拒，若开启只读时正有一套规则等待确认，到期后按设计恢复上一次确认的规则。
 
 需要复用核心网络能力时，使用约定资源而不是直接修改 Veer 全局配置表：`forward_rule_plans` 编排端口转发，`egress_nat_plans` 编排 Egress NAT，`dhcpv4_plans` 在已有 LAN bridge 上启用 DHCPv4，`ipv6_assignment_plans` 编排 IPv6 路由、网关地址、RA 与 DHCPv6。这些记录只生成带稳定负数 ID 的 synthetic runtime，不复制到核心业务表；插件禁用或记录失活后会随下一次 runtime apply 撤销。
 
@@ -814,7 +814,7 @@ int tc_steer(struct __sk_buff *skb)
 - 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
 - fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
 - 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
-- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
+- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。内置插件的约定：vpn_core 占用出口目标 64000..64999（64000 + 出口 slot，64999 从不声明，用来让缺失出口的规则 fail-closed）和记账分组 768..1023，其他插件应避开这两段。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
@@ -1359,7 +1359,7 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 `command` 必须是可执行文件的绝对路径，`args` 最多 128 项，直接传给进程，不隐式启动 shell。可选 `stdin` 适合传递密钥等输入；请求最多 64 KiB。超时默认 5 秒、最大 15 秒，受当前 handler 剩余期限约束。返回 `stdout`、`stderr`、`exit_code`、`timed_out`、`cancelled`、`truncated`；非零退出码由插件处理，无法启动或参数无效时抛异常。stdout/stderr 合计最多 64 KiB，超限终止命令。工作目录为文件系统根目录，不继承 Veer 的环境变量或标准输入。停止插件实例会取消在途命令；Linux 使用独立进程组并在结束时清理同组子进程，不支持用该接口托管后台守护进程。
 
-常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
+常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；按文件扩展名判断格式的程序（如 Xray）改用 `{config.json}`，文件名为 `config.json`（feature `control.process.config_json.v1`，SDK 契约 23；同一请求只能用其中一种）；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
 
 进程 ID 按插件隔离；同代际同配置的 start 幂等，改变配置或代际需先 stop。`process.status(id)`、`list()` 返回状态、PID、启动次数、时间和退出码，不含配置和参数。`process.logs(id)` 显式读取 stdout/stderr 各自最多 64 KiB 的尾部，可能包含凭据，不能直接加入公开状态。restart 默认为 never；on-failure 按 1、2、4、8、16 秒退避，最多连续重启 max_restarts 次（0–10）。一次运行持续 10 分钟以上后，之前的重启不再计入预算，退避也从 1 秒重新开始，所以偶尔崩溃的程序每次都会被拉起，而启动即崩溃的程序仍会耗尽预算；耗尽后进程保持退出，相同 start 不重置预算。`process.restart(id)` 用于健康检查发现的故障，先优雅停止再退避重启，与失败退出共用同一重启预算。热重启交接进程时，已用的预算随进程一起交给新 daemon。每插件最多 8 项，全局最多 32 项。
 
@@ -1369,7 +1369,7 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求本地 `exec` 权限和关闭远程插件安装。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
 
-安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
+安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`；宿主声明 feature `control.process_binaries.zip.v1` 时还可用 `zip`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 与 zip 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。zip 只接受 stored / deflate 成员，不支持 zip64 和加密，按中央目录的大小与 CRC-32 校验。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
 
 版本保存在 `<plugins_dir>.veer-state/cores/<plugin>/<id>/<os>-<arch>/<version>/`，重装代码包后保留。下载和可执行文件分别上限 256 MiB，每插件合计上限 1 GiB，最多 8 个二进制 ID，每 ID 最多 4 个版本。每插件最多一个下载，宿主最多四个，10 分钟超时；插件停用或运行时退出取消下载。`binaryStatus` 返回 `path/version/previous/versions/install`，安装阶段为 `resolving/downloading/verifying/ready/failed`。成功安装原子切换默认版本；正在运行的进程保持原文件，调用者决定何时重新应用。选择时重新校验可执行文件摘要；默认版本和被受管理进程引用的版本拒绝删除。回滚可将 `previous` 传给 `binarySelect`。下载残留按进程所有者清理，备份排除下载临时目录。
 

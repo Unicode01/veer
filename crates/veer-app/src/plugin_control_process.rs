@@ -2,7 +2,9 @@
 //! processes (`process.start/status/list/stop/restart/logs`), owned by a
 //! plugin control generation rather than an action's deadline. Each runs
 //! under a keeper (plugin_process_keeper) in its own cgroup with a private
-//! directory for its configuration (`{config}` in the arguments), a fixed
+//! directory for its configuration (`{config}` in the arguments, or
+//! `{config.json}` for a program that takes the format from the file
+//! name, such as Xray: the file is then config.json), a fixed
 //! environment and no shell; a supervisor thread restarts it on failure
 //! within a budget that a run of 10 minutes refills, with backoff 1 s .. 16 s.
 //! A hot restart hands running processes to the successor
@@ -37,6 +39,29 @@ pub use crate::plugin_control_process_linux as platform;
 pub use crate::plugin_control_process_other as platform;
 
 pub const PLUGIN_PROCESS_CONFIG_LIMIT: usize = 1 << 20;
+
+/// The argument placeholders of the configuration file and its names.
+pub const PLUGIN_PROCESS_CONFIG_PLACEHOLDER: &str = "{config}";
+pub const PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER: &str = "{config.json}";
+
+/// The name of a process's configuration file in its private directory:
+/// config.json when the arguments name it so (control.process.config_json.v1),
+/// else config.
+pub fn plugin_process_config_name<'a>(args: impl IntoIterator<Item = &'a String>) -> &'static str {
+    if args.into_iter().any(|arg| arg.contains(PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER)) {
+        "config.json"
+    } else {
+        "config"
+    }
+}
+
+/// The arguments with the configuration placeholders replaced by the
+/// file's path.
+pub fn plugin_process_config_args<'a>(args: impl IntoIterator<Item = &'a String>, dir: &str) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| arg.replace(PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER, &format!("{dir}/config.json")).replace(PLUGIN_PROCESS_CONFIG_PLACEHOLDER, &format!("{dir}/config")))
+        .collect()
+}
 
 /// Go `pluginProcessStableRun` (ms): how long a run must last to end a
 /// crash streak; tests shorten it.
@@ -194,7 +219,12 @@ pub fn validate_plugin_process_request(req: &mut PluginProcessRequest) -> Result
     if !(1..=3000).contains(&req.stop_timeout_ms) {
         return Err(anyhow!("stop_timeout_ms must be between 1 and 3000"));
     }
-    if req.config.is_empty() && req.args.iter().any(|arg| arg.contains("{config}")) {
+    let plain = req.args.iter().any(|arg| arg.contains(PLUGIN_PROCESS_CONFIG_PLACEHOLDER));
+    let json = req.args.iter().any(|arg| arg.contains(PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER));
+    if plain && json {
+        return Err(anyhow!("args may name the configuration as {{config}} or {{config.json}}, not both"));
+    }
+    if req.config.is_empty() && (plain || json) {
         return Err(anyhow!("{{config}} requires nonempty config"));
     }
     Ok(())
@@ -211,12 +241,12 @@ pub fn plugin_managed_process_limit_owner(key: &str) -> String {
     format!("managed-{}", identity[..24].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// Go `writePluginProcessConfig`.
-pub fn write_plugin_process_config(dir: &str, config: &str) -> Result<()> {
+/// Go `writePluginProcessConfig`; name from [`plugin_process_config_name`].
+pub fn write_plugin_process_config(dir: &str, name: &str, config: &str) -> Result<()> {
     if config.is_empty() {
         return Ok(());
     }
-    let path = std::path::Path::new(dir).join("config");
+    let path = std::path::Path::new(dir).join(name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -632,7 +662,7 @@ impl PluginProcessRegistry {
             return Err(anyhow!("managed process limit reached"));
         }
         let dir = platform::new_plugin_managed_process_directory().map_err(|err| anyhow!("create private process directory: {err:#}"))?;
-        if let Err(err) = write_plugin_process_config(&dir, &req.config) {
+        if let Err(err) = write_plugin_process_config(&dir, plugin_process_config_name(req.args.iter()), &req.config) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(err);
         }
@@ -678,7 +708,7 @@ impl PluginProcessRegistry {
             return None;
         }
         let dir = platform::new_plugin_managed_process_directory().ok()?;
-        if write_plugin_process_config(&dir, &req.config).is_err() {
+        if write_plugin_process_config(&dir, plugin_process_config_name(req.args.iter()), &req.config).is_err() {
             let _ = std::fs::remove_dir_all(&dir);
             return None;
         }

@@ -150,8 +150,7 @@ impl PluginManagedProcess {
     /// only then lets it start the executable, so every descendant
     /// inherits the limits.
     pub fn launch(self: &Arc<Self>, req: &PluginProcessRequest, dir: &str) -> Result<(Arc<PluginKeeperRun>, RunCleanup)> {
-        let config_path = format!("{dir}/config");
-        let args: Vec<String> = req.args.iter().map(|arg| arg.replace("{config}", &config_path)).collect();
+        let args = crate::plugin_control_process::plugin_process_config_args(req.args.iter(), dir);
         let executable = plugin_process_keeper_executable()?;
         let (local, remote) = std::os::unix::net::UnixStream::pair().map_err(|err| anyhow!("create process keeper channel: {err}"))?;
         let mut keeper = std::process::Command::new(&executable);

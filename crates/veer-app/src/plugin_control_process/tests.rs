@@ -162,6 +162,44 @@ fn config_ownership_and_cleanup() {
 
 use std::path::Path;
 
+/// `{config.json}` names the same private file config.json, for programs
+/// that take the format from the file name.
+#[test]
+fn config_json_placeholder_names_the_file_config_json() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("config");
+    req.args.as_vec_mut().push("{config.json}".into());
+    req.config = "{\"log\":{}}".into();
+    registry.start("one", "generation", req.clone(), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let (output, _) = process.stdout.snapshot();
+    let parts: Vec<&str> = output.split('|').collect();
+    assert_eq!(parts.len(), 4, "config transport output {output:?}");
+    assert_eq!((parts[0], parts[2]), (req.config.as_str(), "600"), "config transport: {output:?}");
+    assert!(parts[1].ends_with("/config.json"), "config path {:?}", parts[1]);
+    registry.close_all();
+}
+
+#[test]
+fn config_placeholders_need_a_config_and_only_one_name() {
+    let mut req = managed_test_request("config");
+    req.args.as_vec_mut().push("{config.json}".into());
+    assert!(validate_plugin_process_request(&mut req.clone()).unwrap_err().to_string().contains("requires nonempty config"));
+    req.config = "{}".into();
+    validate_plugin_process_request(&mut req.clone()).unwrap();
+    req.args.as_vec_mut().push("{config}".into());
+    assert!(validate_plugin_process_request(&mut req).unwrap_err().to_string().contains("not both"));
+    let args: Vec<String> = vec!["-c".into(), "{config.json}".into(), "x{config}".into()];
+    assert_eq!(plugin_process_config_name(args.iter()), "config.json");
+    assert_eq!(plugin_process_config_args(args.iter(), "/d"), ["-c", "/d/config.json", "x/d/config"]);
+    assert_eq!(plugin_process_config_name(args[2..].iter()), "config");
+}
+
 /// Go TestPluginManagedProcessOrphanDirectoryCleanup.
 #[test]
 fn orphan_directory_cleanup() {

@@ -4,7 +4,7 @@
 //! outside the replaceable package, the same layout as Go. An install
 //! runs in the background: resolve (a GitHub release when asked), download
 //! over HTTPS with the SHA256 checked, extract the one executable (raw,
-//! gzip or one regular tar.gz member), check it is an ELF of this host,
+//! gzip, or one regular tar.gz or zip member), check it is an ELF of this host,
 //! optionally run its version check, and select it. At most 4 versions,
 //! 8 ids and 1 GiB per plugin; selecting keeps the previous default for a
 //! rollback; changing the default never restarts a running process.
@@ -98,7 +98,7 @@ pub fn validate_plugin_binary_request(req: &PluginBinaryRequest) -> Result<()> {
     if !plugin_process_id_matches(&req.id) || !plugin_binary_executable_matches(&req.executable) {
         return Err(anyhow!("invalid binary id or executable name"));
     }
-    if !matches!(req.format.as_str(), "raw" | "gzip" | "tar.gz") {
+    if !matches!(req.format.as_str(), "raw" | "gzip" | "tar.gz" | "zip") {
         return Err(anyhow!("unsupported binary format"));
     }
     if req.check_args.len() > 16 {
@@ -723,18 +723,113 @@ fn select_locked(dir: &str, version: &str) -> Result<()> {
     write_plugin_binary_json(dir, "selected.json", &PluginBinarySelection { version: version.to_string(), previous: selection.version })
 }
 
+/// An archive the extraction can read and seek (a zip's directory is at its end).
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+fn valid_archive_path(path: &str) -> bool {
+    !(path.is_empty() || veer_gocompat::filepath::clean(path) != *path || path.starts_with('/') || path.contains('\\') || path.starts_with("../"))
+}
+
+/// One regular, stored or deflated member of a zip archive, without
+/// zip64, encryption or links; its size and CRC-32 are checked.
+fn read_zip_member(cancelled: &dyn Fn() -> bool, archive: &mut dyn ReadSeek, path: &str) -> Result<Vec<u8>> {
+    let invalid = || anyhow!("invalid zip archive");
+    let le16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
+    let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as u64;
+    let len = archive.seek(SeekFrom::End(0))?;
+    if len < 22 {
+        return Err(invalid());
+    }
+    let tail_len = len.min(22 + 65535);
+    archive.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    archive.read_exact(&mut tail)?;
+    let eocd = (0..=tail.len() - 22).rev().find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or_else(invalid)?;
+    let (entries, cd_size, cd_offset) = (le16(&tail, eocd + 10), le32(&tail, eocd + 12), le32(&tail, eocd + 16));
+    if entries == 0xffff || cd_offset == 0xffff_ffff || cd_size == 0xffff_ffff {
+        return Err(anyhow!("zip64 archives are not supported"));
+    }
+    if cd_offset + cd_size > len || cd_size > 16 << 20 {
+        return Err(invalid());
+    }
+    archive.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    archive.read_exact(&mut cd)?;
+    let mut pos = 0usize;
+    for _ in 0..entries.min(4096) {
+        if cancelled() {
+            return Err(anyhow!("context canceled"));
+        }
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(invalid());
+        }
+        let (made_by, flags, method) = (le16(&cd, pos + 4), le16(&cd, pos + 8), le16(&cd, pos + 10));
+        let (crc, compressed, size) = (le32(&cd, pos + 16), le32(&cd, pos + 20), le32(&cd, pos + 24));
+        let (name_len, extra_len, comment_len) = (le16(&cd, pos + 28) as usize, le16(&cd, pos + 30) as usize, le16(&cd, pos + 32) as usize);
+        let (attributes, local) = (le32(&cd, pos + 38), le32(&cd, pos + 42));
+        let name_end = pos + 46 + name_len;
+        if name_end > cd.len() {
+            return Err(invalid());
+        }
+        let name = &cd[pos + 46..name_end];
+        pos = name_end + extra_len + comment_len;
+        if name != path.as_bytes() {
+            continue;
+        }
+        // Unix hosts store the file type in the high half of the attributes.
+        let unix_type = if made_by >> 8 == 3 { (attributes >> 16) & 0o170000 } else { 0 };
+        if name.ends_with(b"/") || (unix_type != 0 && unix_type != 0o100000) || flags & 1 != 0 {
+            return Err(anyhow!("archive executable must be a regular file of at most 256 MiB"));
+        }
+        if compressed == 0xffff_ffff || size == 0xffff_ffff {
+            return Err(anyhow!("zip64 archives are not supported"));
+        }
+        if size == 0 || size as i64 > PLUGIN_BINARY_MAX_FILE {
+            return Err(anyhow!("archive executable must be a regular file of at most 256 MiB"));
+        }
+        archive.seek(SeekFrom::Start(local))?;
+        let mut header = [0u8; 30];
+        archive.read_exact(&mut header)?;
+        if header[..4] != [0x50, 0x4b, 0x03, 0x04] {
+            return Err(invalid());
+        }
+        archive.seek(SeekFrom::Start(local + 30 + le16(&header, 26) + le16(&header, 28)))?;
+        let raw = (&mut *archive).take(compressed);
+        let mut data = Vec::with_capacity(size as usize);
+        match method {
+            0 => raw.take(size + 1).read_to_end(&mut data)?,
+            8 => flate2::read::DeflateDecoder::new(raw).take(size + 1).read_to_end(&mut data).map_err(|_| invalid())?,
+            _ => return Err(anyhow!("unsupported zip compression")),
+        };
+        let mut sum = flate2::Crc::new();
+        sum.update(&data);
+        if data.len() as u64 != size || sum.sum() as u64 != crc {
+            return Err(invalid());
+        }
+        return Ok(data);
+    }
+    Err(anyhow!("executable not found in archive"))
+}
+
 /// Go `extractPluginBinary`: the executable of `archive` written to
 /// `target` (0700), checked to be an ELF of this host.
-pub fn extract_plugin_binary(cancelled: &dyn Fn() -> bool, archive: &mut dyn Read, target: &str, req: &PluginBinaryRequest) -> Result<PluginBinaryInfo> {
-    let mut reader: Box<dyn Read + '_> = if req.format == "raw" {
+pub fn extract_plugin_binary(cancelled: &dyn Fn() -> bool, archive: &mut dyn ReadSeek, target: &str, req: &PluginBinaryRequest) -> Result<PluginBinaryInfo> {
+    let mut member: Option<Vec<u8>> = None;
+    if req.format == "zip" {
+        if !valid_archive_path(&req.archive_path) {
+            return Err(anyhow!("invalid executable archive path"));
+        }
+        member = Some(read_zip_member(cancelled, archive, &req.archive_path)?);
+    }
+    let mut reader: Box<dyn Read + '_> = if req.format == "raw" || req.format == "zip" {
         Box::new(archive)
     } else {
         Box::new(flate2::read::MultiGzDecoder::new(archive))
     };
-    let mut member: Option<Vec<u8>> = None;
     if req.format == "tar.gz" {
         let path = &req.archive_path;
-        if path.is_empty() || veer_gocompat::filepath::clean(path) != *path || path.starts_with('/') || path.contains('\\') || path.starts_with("../") {
+        if !valid_archive_path(path) {
             return Err(anyhow!("invalid executable archive path"));
         }
         let limited = (&mut reader).take((PLUGIN_BINARY_MAX_FILE + (8 << 20)) as u64);

@@ -23,9 +23,56 @@ fn test_elf() -> Vec<u8> {
 }
 
 /// Go `pluginBinaryTestArchive`.
+/// A zip with one member, deflated (or stored), with Unix file type bits.
+fn test_zip(name: &str, data: &[u8], unix_mode: u32, deflate: bool) -> Vec<u8> {
+    let body = if deflate {
+        let mut d = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        d.write_all(data).unwrap();
+        d.finish().unwrap()
+    } else {
+        data.to_vec()
+    };
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    let method: u16 = if deflate { 8 } else { 0 };
+    let mut out = Vec::new();
+    let common = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0x21, 0]); // time, date
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+    };
+    out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+    common(&mut out);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&body);
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+    out.extend_from_slice(&(0x0300u16 | 20).to_le_bytes()); // made by Unix
+    common(&mut out);
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // comment, disk, internal attributes
+    out.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    out.extend_from_slice(name.as_bytes());
+    let cd_size = out.len() as u32 - cd_offset;
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0]);
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 fn test_archive(format: &str, name: &str, data: &[u8], regular: bool) -> Vec<u8> {
     if format == "raw" {
         return data.to_vec();
+    }
+    if format == "zip" {
+        return test_zip(name, data, if regular { 0o100755 } else { 0o120777 }, true);
     }
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     if format == "tar.gz" {
@@ -175,7 +222,7 @@ fn failed_updates_preserve_default_and_clean_stages() {
 #[test]
 fn extract_only_expected_regular_executable() {
     let never = || false;
-    for format in ["raw", "gzip", "tar.gz"] {
+    for format in ["raw", "gzip", "tar.gz", "zip"] {
         let data = test_elf();
         let archive = test_archive(format, "release/mihomo", &data, true);
         let dir = TempDir::new();
@@ -185,16 +232,32 @@ fn extract_only_expected_regular_executable() {
         assert_eq!(info.bytes, data.len() as i64);
         assert_eq!(std::fs::read(&file).unwrap(), data, "{format}: binary differs");
     }
-    for name in ["../mihomo", "/mihomo", "release/../mihomo", "release\\mihomo", "missing/mihomo"] {
-        let archive = test_archive("tar.gz", "release/mihomo", &test_elf(), true);
+    for format in ["tar.gz", "zip"] {
+        for name in ["../mihomo", "/mihomo", "release/../mihomo", "release\\mihomo", "missing/mihomo", ""] {
+            let archive = test_archive(format, "release/mihomo", &test_elf(), true);
+            let dir = TempDir::new();
+            let req = PluginBinaryRequest { format: format.into(), archive_path: name.into(), ..Default::default() };
+            assert!(extract_plugin_binary(&never, &mut Cursor::new(archive), &dir.join("mihomo"), &req).is_err(), "{format} {name}: accepted invalid or absent member");
+        }
+        let archive = test_archive(format, "release/mihomo", &[], false);
         let dir = TempDir::new();
-        let req = PluginBinaryRequest { format: "tar.gz".into(), archive_path: name.into(), ..Default::default() };
-        assert!(extract_plugin_binary(&never, &mut Cursor::new(archive), &dir.join("mihomo"), &req).is_err(), "{name}: accepted invalid or absent member");
+        let req = PluginBinaryRequest { format: format.into(), archive_path: "release/mihomo".into(), ..Default::default() };
+        assert!(extract_plugin_binary(&never, &mut Cursor::new(archive), &dir.join("mihomo"), &req).is_err(), "{format}: accepted symlink");
     }
-    let archive = test_archive("tar.gz", "release/mihomo", &[], false);
+    // A stored zip member works too; a corrupt one does not.
+    let data = test_elf();
+    let req = PluginBinaryRequest { format: "zip".into(), archive_path: "xray".into(), ..Default::default() };
     let dir = TempDir::new();
-    let req = PluginBinaryRequest { format: "tar.gz".into(), archive_path: "release/mihomo".into(), ..Default::default() };
-    assert!(extract_plugin_binary(&never, &mut Cursor::new(archive), &dir.join("mihomo"), &req).is_err(), "accepted symlink");
+    let stored = test_zip("xray", &data, 0o100755, false);
+    extract_plugin_binary(&never, &mut Cursor::new(stored.clone()), &dir.join("stored"), &req).unwrap();
+    assert_eq!(std::fs::read(dir.join("stored")).unwrap(), data);
+    let mut corrupt = stored;
+    corrupt[40] ^= 0xff;
+    assert!(extract_plugin_binary(&never, &mut Cursor::new(corrupt), &dir.join("corrupt"), &req).is_err(), "accepted a CRC mismatch");
+    assert!(extract_plugin_binary(&never, &mut Cursor::new(vec![0u8; 10]), &dir.join("short"), &req).is_err());
+    let directory = test_zip("xray/", &data, 0o040755, false);
+    let req = PluginBinaryRequest { format: "zip".into(), archive_path: "xray/".into(), ..Default::default() };
+    assert!(extract_plugin_binary(&never, &mut Cursor::new(directory), &dir.join("dir"), &req).is_err());
 }
 
 /// Go TestPluginBinaryOfficialReleaseDigestResolution.
@@ -350,7 +413,7 @@ fn request_validation_follows_go() {
         (Box::new(|r: &mut PluginBinaryRequest| r.release_url.push_str("?x=1")), "release_url must identify a GitHub release; direct source fields cannot be combined"),
         (Box::new(|r: &mut PluginBinaryRequest| r.version = "v1".into()), "release_url must identify a GitHub release; direct source fields cannot be combined"),
         (Box::new(|r: &mut PluginBinaryRequest| r.sha256 = "zz".into()), "sha256 must be 64 lowercase hexadecimal characters"),
-        (Box::new(|r: &mut PluginBinaryRequest| r.format = "zip".into()), "unsupported binary format"),
+        (Box::new(|r: &mut PluginBinaryRequest| r.format = "7z".into()), "unsupported binary format"),
         (Box::new(|r: &mut PluginBinaryRequest| r.executable = "Bad".into()), "invalid binary id or executable name"),
         (Box::new(|r: &mut PluginBinaryRequest| r.check_args = vec!["a\0".to_string()].into()), "invalid binary check argument"),
     ] {
@@ -446,4 +509,62 @@ fn https_fetcher_follows_a_real_release() {
     // Plain HTTP and an unreachable host fail with Go's text.
     let err = fetcher.get("https://127.0.0.1:1/core", cancel.clone(), deadline).err().map(|err| format!("{err:#}"));
     assert_eq!(err.as_deref(), Some("binary source request failed"));
+}
+
+/// vpn_core's Xray request (plugins/vpn_core/src/drivers.rs) against the
+/// real GitHub releases: release resolution with the official digest, zip
+/// extraction, the version check, a switch to a second release and the
+/// rollback. Ignored; needs the network, Linux and
+/// VEER_TEST_XRAY_RELEASES="<tag> <other tag>"; VEER_TEST_XRAY_KEEP=<dir>
+/// keeps the selected binary there as `xray`.
+#[test]
+#[ignore = "network: set VEER_TEST_XRAY_RELEASES to two Xray release tags"]
+fn xray_release_installs_switches_and_rolls_back() {
+    let tags = std::env::var("VEER_TEST_XRAY_RELEASES").expect("VEER_TEST_XRAY_RELEASES");
+    let tags: Vec<&str> = tags.split_whitespace().collect();
+    assert_eq!(tags.len(), 2, "two release tags");
+    let asset = match std::env::consts::ARCH {
+        "x86_64" => "Xray-linux-64.zip",
+        "aarch64" => "Xray-linux-arm64-v8a.zip",
+        other => panic!("no Xray asset for {other}"),
+    };
+    let dir = TempDir::new();
+    let cfg = Config { plugins_dir: dir.join("plugins"), ..Default::default() };
+    let store = new_plugin_binary_store(Some(&cfg), Weak::new()).unwrap();
+    let install = |tag: &str| {
+        let req = PluginBinaryRequest {
+            id: "xray".into(),
+            executable: "xray".into(),
+            format: "zip".into(),
+            release_url: format!("https://api.github.com/repos/XTLS/Xray-core/releases/tags/{tag}"),
+            asset: asset.into(),
+            archive_path: "xray".into(),
+            check_args: vec!["version".to_string()].into(),
+            ..Default::default()
+        };
+        validate_plugin_binary_request(&req).unwrap();
+        store.install("vpn_core", req).unwrap();
+        let job = store.job("vpn_core", "xray").unwrap();
+        assert!(job.done.wait_timeout(Duration::from_secs(300)), "{tag}: installation did not finish");
+        let status = store.status("vpn_core", "xray").unwrap();
+        assert_eq!(install_state(&status), "ready", "{tag}: {:?}", status.install);
+        let out = std::process::Command::new(&status.path).arg("version").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success() && text.contains(tag.trim_start_matches('v')), "{tag}: {text}");
+        eprintln!("{tag}: {} ({} bytes)", text.lines().next().unwrap_or(""), std::fs::metadata(&status.path).unwrap().len());
+        status
+    };
+    let first = install(tags[0]);
+    assert_eq!(first.version, tags[0]);
+    let second = install(tags[1]);
+    assert_eq!((second.version.as_str(), second.previous.as_str(), second.versions.len()), (tags[1], tags[0], 2));
+    assert_ne!(first.path, second.path);
+    // The rollback selects the previous release again; both stay installed.
+    let rolled = store.select("vpn_core", "xray", &second.previous).unwrap();
+    assert_eq!((rolled.version.as_str(), rolled.previous.as_str(), rolled.path.as_str()), (tags[0], tags[1], first.path.as_str()));
+    assert!(std::fs::metadata(&second.path).is_ok());
+    if let Ok(keep) = std::env::var("VEER_TEST_XRAY_KEEP") {
+        std::fs::copy(&rolled.path, Path::new(&keep).join("xray")).unwrap();
+    }
+    store.cancel_owner("", true);
 }
