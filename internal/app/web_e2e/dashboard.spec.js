@@ -212,8 +212,10 @@ const apiFixtures = new Map([
 const browserErrors = new WeakMap();
 
 test('VPN WAN saves drafts and encrypted core configurations through the real UI bridge', async ({ page }, testInfo) => {
-  test.setTimeout(60000);
+  test.setTimeout(90000);
   await openDashboard(page, testInfo);
+  // About 140 frame requests: the steps between two pauses send fewer than 50.
+  await countPluginFrameRequests(page);
   // This walk-through finds controls by their Chinese names; the English page has its own test.
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const profile = {slot:2, addresses:['10.77.0.1/32'], peers:[{public_key:Buffer.alloc(32,2).toString('base64'), allowed_ips:['0.0.0.0/0']}],
@@ -373,6 +375,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('内部 WAN 地址', {exact:true})).toBeHidden();
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeVisible();
   await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true})).toBeHidden();
+  await pacePluginFrameRequests(page);
   // The uplink field suggests the host's interfaces but still accepts any name.
   // The applied exits are offered too, but never the exit being edited.
   await expect(frame.getByLabel('实际出站接口', {exact:true})).toHaveAttribute('list','vpn-upstreams');
@@ -473,6 +476,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(firstHop.locator('option[value="1"]')).toHaveJSProperty('disabled',true);
   await firstHop.selectOption('0');
   await expect(frame.locator('.vpn-via-path')).toHaveText('连接顺序：ppp0 → first → second → 目标');
+  await pacePluginFrameRequests(page);
   // Two nodes leave no candidate for a second hop.
   await expect(secondHop).toBeHidden();
   await frame.getByText('分流与高级配置',{exact:true}).click();
@@ -503,6 +507,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('直连网段')).toBeHidden();
   await frame.getByText('分流与高级配置',{exact:true}).click();
   await expect(frame.getByLabel('直连网段')).toHaveValue('10.0.0.0/8');
+  await pacePluginFrameRequests(page);
   // Selecting the front node itself drops it from the chain.
   await frame.getByLabel('使用节点').selectOption('0');
   await expect(frame.getByLabel('链式代理：第一跳',{exact:true})).toHaveValue('');
@@ -562,6 +567,8 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
 test('VPN page edits listeners, drives the control API, serves WireGuard clients and steers devices', async ({ page }, testInfo) => {
   test.setTimeout(90000);
   await openDashboard(page, testInfo);
+  // About 135 frame requests: each section below sends fewer than 50.
+  await countPluginFrameRequests(page);
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const vpnQR = require('../../../plugins/vpn_core/ui/qr');
   const key = (n) => Buffer.alloc(32, n).toString('base64');
@@ -688,6 +695,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(card('srv')).toContainText('51820');
   await expect(card('svc').getByRole('button', {name:'控制 API', exact:true})).toHaveCount(0);
 
+  await pacePluginFrameRequests(page);
   // Listeners: saved credentials stay blank and are kept; a new VLESS REALITY listener gets generated keys.
   await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
   await expect(frame.getByRole('button', {name:'Xray', exact:true})).toBeVisible();
@@ -740,6 +748,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-listeners.png')});
   await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
 
+  await pacePluginFrameRequests(page);
   // Control API: groups with their choice, switching a selector, a delay test and connections.
   await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
   const api = frame.locator('.vpn-api');
@@ -761,6 +770,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expectReadableThemes(page, frame.locator('body'));
   await api.screenshot({path:testInfo.outputPath('vpn-control-api.png')});
 
+  await pacePluginFrameRequests(page);
   // WireGuard server clients: add one, show its configuration and QR code, forget its key, remove it.
   await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
   const details = frame.locator('.vpn-details').filter({hasText:'srv 的客户端'});
@@ -809,6 +819,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(details).toContainText('还没有客户端。');
   expect(actions.at(-1)).toEqual({id:'wg_peer_remove', payload:{key:'srv', public_key:clientKey}});
 
+  await pacePluginFrameRequests(page);
   // Steering: LAN interfaces, a MAC rule to the exit, bypass destinations, then per-rule and per-exit counters.
   await frame.getByRole('tab', {name:'分流', exact:true}).click();
   await expect(frame.getByRole('checkbox', {name:'eth1', exact:true})).not.toBeChecked();
@@ -834,6 +845,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await frame.locator('.vpn-flow').first().screenshot({path:testInfo.outputPath('vpn-steering.png')});
   await stats.screenshot({path:testInfo.outputPath('vpn-steering-stats.png')});
 
+  await pacePluginFrameRequests(page);
   // Xray is offered in the core panel; an old host explains why it cannot install it.
   await frame.getByRole('tab', {name:'核心管理', exact:true}).click();
   await frame.locator('.vpn-core-options .vpn-type').filter({hasText:'Xray'}).click();
@@ -844,6 +856,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   expect(actions.at(-1)).toEqual({id:'core_install', payload:{driver:'xray', version:'', sha256:''}});
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
 
+  await pacePluginFrameRequests(page);
   // A new Xray service: listeners only, no slot, no WAN and no control API.
   await frame.getByRole('tab', {name:/^出口/}).click();
   await page.locator('#tab-plugin-vpn .plugin-header-actions').getByRole('button', {name:'新建出口', exact:true}).click();
@@ -869,6 +882,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
 
   // Read-only mode: every write control locks with the hint; reads, checks and control API reads stay.
+  await pacePluginFrameRequests(page);
   readOnly = '1';
   await page.route('**/api/tags', route => route.fulfill({json:[], headers:{'X-Veer-Read-Only':'1'}}));
   await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
@@ -885,23 +899,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(api.getByRole('button', {name:'断开', exact:true})).toBeDisabled();
   await expect(proxy.getByRole('button', {name:'测延迟', exact:true})).toBeEnabled();
   await expect(details.getByRole('button', {name:'添加客户端', exact:true})).toBeDisabled();
-  // On the CI runner this click once left the editor closed while it passed
-  // everywhere else: if it does, log what the page shows, then click again.
-  const openEditor = async () => {
-    await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
-    try {
-      await expect(frame.locator('.vpn-editor')).toBeVisible();
-      return true;
-    } catch {
-      const state = await frame.locator('body').evaluate(() => ({
-        editorHidden:document.querySelector('.vpn-editor')?.hidden,
-        disabled:[...document.querySelectorAll('.vpn-page button')].filter(b => b.disabled).map(b => b.textContent.trim()).slice(0, 40),
-        notices:[...document.querySelectorAll('.vpn-notice, [role=alert], [role=status]')].map(n => n.textContent.trim()).filter(Boolean)}));
-      console.log('VPN editor did not open: ' + JSON.stringify({...state, confirm:await page.locator('#confirmSubmitBtn').isVisible()}));
-      return false;
-    }
-  };
-  if (!await openEditor()) expect(await openEditor()).toBe(true);
+  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
   await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
   await expect(frame.getByRole('button', {name:'添加监听', exact:true})).toBeEnabled();
   await frame.getByRole('button', {name:'检查配置', exact:true}).click();
@@ -1109,6 +1107,28 @@ async function expectNoPageOverflow(page) {
   await expect.poll(() => page.evaluate(() => (
     document.documentElement.scrollWidth - document.documentElement.clientWidth
   )), { message: 'page-level horizontal overflow' }).toBeLessThanOrEqual(1);
+}
+
+// The host admits 120 requests from a plugin frame in any 10 s, header
+// updates and toasts included. A long walk-through of a plugin page sends
+// more than that at machine speed, and on a fast runner the host refused
+// one: such a test counts its frame requests and, before each section,
+// waits until the last 10 s hold at most `room` of them.
+async function countPluginFrameRequests(page) {
+  await page.evaluate(() => {
+    window.pluginFrameRequests = [];
+    window.addEventListener('message', (event) => {
+      if (event.data && typeof event.data.op === 'string' && typeof event.data.id === 'string') window.pluginFrameRequests.push(Date.now());
+    }, true);
+  });
+}
+
+async function pacePluginFrameRequests(page, room = 50) {
+  const wait = await page.evaluate((room) => {
+    const now = Date.now(), recent = window.pluginFrameRequests.filter((at) => now - at < 10000);
+    return recent.length > room ? 10100 - (now - recent[recent.length - room - 1]) : 0;
+  }, room);
+  if (wait > 0) await page.waitForTimeout(wait);
 }
 
 // Labels built once (aria-label, placeholder, title) must follow a locale switch,
