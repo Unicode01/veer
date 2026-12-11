@@ -725,11 +725,19 @@ struct tc_plugin_metric_value {
  * Probe rounds of a shared reservation (reserve_nat_peer). Only a mapping to
  * the same peer takes a shared port away, so the source port nearly always
  * succeeds; one round keeps the probe code, which every NAT program inlines,
- * within the verifier budget. The cost falls on a port forward with one
- * backend, all of whose mappings share a peer: near a full pool, 64 probes
- * miss a free port more often than the exclusive reservation's 192 did.
+ * within the verifier budget. A peer that a round finds no free port for,
+ * such as the one backend of a port forward near a full pool, gets a port
+ * outside the window instead (reserve_nat_peer_outside).
  */
 #define FORWARD_NAT_PEER_PROBE_ROUNDS 1
+/*
+ * Window probes of a shared reservation, and the ports outside the window
+ * it tries next (forward_common.h, reserve_nat_peer_outside): together the
+ * 64 probes it had before the ports outside, which the verifier on 5.15
+ * pays for by the length of the whole chain.
+ */
+#define FORWARD_NAT_PEER_PROBE_WINDOW 48
+#define FORWARD_NAT_PEER_OUTSIDE_PROBE 16
 /*
  * nat_port_value_v4.mode. An exclusive port serves one mapping (full cone,
  * and every entry made before ports were shared); a shared one serves one
@@ -4021,7 +4029,7 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 static __always_inline int reserve_nat_peer_window(const struct nat_probe_window_v4 *window, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
 #pragma clang loop unroll(full)
-	for (int i = 0; i < FORWARD_NAT_PORT_PROBE_WINDOW; i++) {
+	for (int i = 0; i < FORWARD_NAT_PEER_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + (__u32)i) % window->port_range);
 
 		if (try_reserve_nat_peer(candidate, peer_key, peer_value, shared, old_bank) == 0)
@@ -4037,8 +4045,9 @@ static __always_inline int reserve_nat_peer_window(const struct nat_probe_window
  * name the flow's destination or backend. The client's own source port is
  * tried first when it lies in the window, then the port this flow took
  * before when its SYN comes again, then the ports from the cursor on
- * (forward_common.h), and last the client's own port outside the window
- * (reserve_nat_peer_client_port). Fills peer_key with the mapping.
+ * (forward_common.h), and last a port outside the window, the client's own
+ * if it is free (reserve_nat_peer_outside). Fills peer_key with the
+ * mapping.
  */
 static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
 {
@@ -4094,16 +4103,16 @@ static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct 
 	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto advance;
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 1
-	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
+	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
 	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto advance;
 #endif
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 2
-	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
+	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
 	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto advance;
 #endif
-	if (reserve_nat_peer_client_port(skb, (__u32)ctx->src_port, port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
+	if (reserve_nat_peer_outside(skb, (__u32)ctx->src_port, mix_nat_probe_seed(retry_key ^ ((__u32)ctx->src_port << 16)), port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
 	return -1;
 

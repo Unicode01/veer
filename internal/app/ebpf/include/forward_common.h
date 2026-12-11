@@ -748,26 +748,82 @@ static __always_inline int nat_port_taken_by_host_v4(void *lookup_ctx, const str
 }
 
 /*
- * The window has no free port left for this peer: keep the client's own
- * source port then, as netfilter does, so that the mappings to one peer are
- * not bounded by the window (by default 12768 ports, since it leaves out
- * the host's ephemeral ports). The window comes first because these ports
- * usually are the host's ephemeral ones: a host socket that takes the same
- * port toward the same peer while the mapping lives, or one bound to the
- * uplink, which the lookup does not see, loses its replies to the mapping.
- * Ports below 1024, where the host's services listen, are not kept; ports
- * inside the window were tried first already. TCP and UDP only: an ICMP
- * echo id would need the host's ping sockets, which the lookup cannot see.
+ * FORWARD_NAT_PEER_OUTSIDE_PROBE, which each program sets with its window
+ * probe, is how many ports outside the window reserve_nat_peer_outside
+ * tries for a peer whose window ports and the client's own port are taken.
+ * They follow each other from a point the flow picks, so they are taken
+ * only where other mappings to the peer keep their own ports or came here
+ * before: with half of the ports outside the window taken, all 8 are about
+ * one flow in 256, all 16 one in 65000. On 5.15 a chain of inlined
+ * try_reserve_nat_peer calls costs the verifier more the longer it gets,
+ * so the programs take these from their window probes, whose length the
+ * chain had before.
  */
-static __always_inline int reserve_nat_peer_client_port(void *lookup_ctx, __u32 port, __u32 port_min, __u32 port_range, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
+#ifndef FORWARD_NAT_PEER_OUTSIDE_PROBE
+#error FORWARD_NAT_PEER_OUTSIDE_PROBE must be set by the program
+#endif
+
+/*
+ * The window has no free port left for this peer: map the flow outside the
+ * window then, as netfilter does, so that the mappings to one peer are not
+ * bounded by the window (by default 12768 ports, since it leaves out the
+ * host's ephemeral ports). The client's own source port comes first, then
+ * FORWARD_NAT_PEER_OUTSIDE_PROBE ports in turn from the one seed picks, in
+ * the larger of the two runs of ports from 1024 up that the window leaves
+ * (above it, 32768-65535, by default). The window comes first because these
+ * ports usually are the host's ephemeral ones: a host socket that takes the
+ * same port toward the same peer while the mapping lives, or one bound to
+ * the uplink, which the lookup does not see, loses its replies to the
+ * mapping. A port the host's sockets hold already is not used: the client's
+ * own is checked before it is tried, a probed one once reserved, and then
+ * given back. Ports below 1024, where the host's services listen, are not
+ * used. TCP and UDP only: an ICMP echo id would need the host's ping
+ * sockets, which the lookup cannot see.
+ */
+static __always_inline int reserve_nat_peer_outside(void *lookup_ctx, __u32 client_port, __u32 seed, __u32 port_min, __u32 port_range, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
+	/* The window lies in 1024-65535 (normalize_kernel_nat_port_range). */
+	__u64 window_end = (__u64)port_min + port_range;
+	__u64 below = (__u64)port_min - 1024;
+	__u64 above = 65536 - window_end;
+	__u64 use_above;
+	__u32 base;
+	__u32 span;
+	__u32 start;
+
 	if (peer_key->port.proto != IPPROTO_TCP && peer_key->port.proto != IPPROTO_UDP)
 		return -1;
-	if (port < 1024 || port - port_min < port_range)
+	if (port_min < 1024 || window_end > 65536)
 		return -1;
-	if (nat_port_taken_by_host_v4(lookup_ctx, peer_key, port))
+	if (client_port >= 1024 && client_port - port_min >= port_range &&
+	    !nat_port_taken_by_host_v4(lookup_ctx, peer_key, client_port) &&
+	    try_reserve_nat_peer(client_port, peer_key, peer_value, shared, old_bank) == 0)
+		return 0;
+	/*
+	 * The run is picked without a branch, and each port in it like a window
+	 * port: a branch per port would have the verifier walk every attempt
+	 * twice.
+	 */
+	use_above = 1 - ((above - below) >> 63);
+	/* Hidden from clang, which would turn the products below into a branch. */
+	asm volatile("" : "+r"(use_above));
+	base = (__u32)(1024 + use_above * (window_end - 1024));
+	span = (__u32)(below + use_above * (above - below));
+	if (span == 0)
 		return -1;
-	return try_reserve_nat_peer(port, peer_key, peer_value, shared, old_bank);
+	start = seed % span;
+#pragma clang loop unroll(full)
+	for (int i = 0; i < FORWARD_NAT_PEER_OUTSIDE_PROBE; i++) {
+		if (try_reserve_nat_peer(base + ((start + (__u32)i) % span), peer_key, peer_value, shared, old_bank) == 0)
+			goto check;
+	}
+	return -1;
+check:
+	if (!nat_port_taken_by_host_v4(lookup_ctx, peer_key, peer_key->port.nat_port))
+		return 0;
+	/* The mapping is this flow's: no other could insert the same key. */
+	bpf_map_delete_elem(&nat_peers_v4, peer_key);
+	return -1;
 }
 
 static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)

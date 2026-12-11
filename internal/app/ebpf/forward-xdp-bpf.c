@@ -401,6 +401,22 @@ struct xdp_dispatch_ctx_v6 {
 #define FORWARD_NAT_PORT_EXCLUSIVE 0
 #define FORWARD_NAT_PORT_SHARED 1
 #define FORWARD_NAT_PORT_DRAINING 2
+/*
+ * Window attempts of a shared reservation (reserve_nat_peer) and the ports
+ * outside the window it tries next (forward_common.h,
+ * reserve_nat_peer_outside): together the 32 attempts it had before the
+ * ports outside, which the verifier on 5.15 pays for by the length of the
+ * whole chain.
+ */
+#define FORWARD_NAT_PEER_PROBE_ATTEMPTS 24
+#define FORWARD_NAT_PEER_OUTSIDE_PROBE 8
+#if FORWARD_NAT_PEER_PROBE_ATTEMPTS != 24
+#error FORWARD_NAT_PEER_PROBE_ATTEMPTS requires updating its unroll site
+#endif
+#define FORWARD_UNROLL_24(M) \
+	M(0);  M(1);  M(2);  M(3);  M(4);  M(5);  M(6);  M(7); \
+	M(8);  M(9);  M(10); M(11); M(12); M(13); M(14); M(15); \
+	M(16); M(17); M(18); M(19); M(20); M(21); M(22); M(23)
 #define FORWARD_UNROLL_32(M) \
 	M(0);  M(1);  M(2);  M(3);  M(4);  M(5);  M(6);  M(7); \
 	M(8);  M(9);  M(10); M(11); M(12); M(13); M(14); M(15); \
@@ -1820,9 +1836,9 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
  * peer_addr and peer_port name the flow's destination or backend. The
  * client's own source port is tried first when it lies in the window, then
  * the port this flow took before when its SYN comes again, then the ports
- * from the cursor on (forward_common.h), and last the client's own port
- * outside the window (reserve_nat_peer_client_port). Fills peer_key with
- * the mapping.
+ * from the cursor on (forward_common.h), and last a port outside the
+ * window, the client's own if it is free (reserve_nat_peer_outside). Fills
+ * peer_key with the mapping.
  */
 static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
 {
@@ -1882,10 +1898,10 @@ static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rul
 		if (try_reserve_nat_peer(candidate, peer_key, &peer_value, &shared, old_bank) == 0) \
 			goto advance; \
 	} while (0)
-	FORWARD_UNROLL_32(FORWARD_XDP_NAT_PEER_ATTEMPT);
+	FORWARD_UNROLL_24(FORWARD_XDP_NAT_PEER_ATTEMPT);
 #undef FORWARD_XDP_NAT_PEER_ATTEMPT
 
-	if (reserve_nat_peer_client_port(xdp, (__u32)ctx->src_port, port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
+	if (reserve_nat_peer_outside(xdp, (__u32)ctx->src_port, mix_nat_probe_seed(retry_key ^ ((__u32)ctx->src_port << 16)), port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
 	return -1;
 

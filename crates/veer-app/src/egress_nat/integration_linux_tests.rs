@@ -627,15 +627,22 @@ fn tcp_echo_from_port(port: u16, target: &str) -> Result<TcpStream, String> {
     Ok(conn)
 }
 
+/// Whether `port` could be a mapping outside a one-port window at 20000:
+/// from 1024 up, outside the window and none of `taken`.
+fn outside_mapping(port: u16, taken: &[u16]) -> bool {
+    port >= 1024 && port != 20000 && !taken.contains(&port)
+}
+
 // Once the NAT window has no free port for a peer, symmetric egress NAT
-// keeps the client's own source port, as netfilter does, instead of
-// dropping the flow (forward_common.h, reserve_nat_peer_client_port). A
-// port the host has a socket on is not kept: the mapping would take that
-// socket's packets. The window here is one port, so the second flow to the
-// same peer already finds it full.
+// maps a flow outside it, as netfilter does, instead of dropping the flow
+// (forward_common.h, reserve_nat_peer_outside): to the client's own source
+// port, or to another free port when that one is in the window or a host
+// socket holds it (the mapping would take that socket's packets). The window
+// here is one port, so the second flow to the same peer already finds it
+// full.
 #[test]
 #[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
-fn root_egress_nat_tc_symmetric_full_window_keeps_client_ports() {
+fn root_egress_nat_tc_symmetric_full_window_maps_outside() {
     let topology = setup_egress_nat_integration_topology();
     seed_egress_nat_integration_neighbor(&topology);
     let rt = Tc::new(&Config { kernel_nat_port_min: 20000, kernel_nat_port_max: 20000, ..Default::default() });
@@ -647,34 +654,37 @@ fn root_egress_nat_tc_symmetric_full_window_keeps_client_ports() {
     }
     let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{EGRESS_NAT_PROBE_PORT}");
 
-    // UDP: 45001 takes the window's port, 45002 keeps its own, and 45003,
-    // which a host socket is bound to, gets no mapping.
+    // UDP: 45001 takes the window's port and 45002 keeps its own. 45003,
+    // which a host socket is bound to, and 20000, the window's port, which
+    // 45001's mapping holds, get other ports outside the window.
     let udp = EchoRecorder::start(&topology.backend_ns, "udp", &target);
     let host_udp = UdpSocket::bind("0.0.0.0:45003").unwrap_or_else(|err| panic!("bind the host's UDP socket: {err}"));
     let udp_target = target.clone();
     let udp_results = in_named_netns(&topology.client_ns, move || {
-        let socks: Vec<UdpSocket> = [45001u16, 45002, 45003].iter().map(|port| UdpSocket::bind(("0.0.0.0", *port)).unwrap()).collect();
+        let socks: Vec<UdpSocket> = [45001u16, 45002, 45003, 20000].iter().map(|port| UdpSocket::bind(("0.0.0.0", *port)).unwrap()).collect();
         socks.iter().map(|sock| udp_echo_from_port(sock, &udp_target)).collect::<Vec<_>>()
     });
     drop(host_udp);
-    assert!(udp_results[0].is_ok() && udp_results[1].is_ok(), "UDP echoes: {udp_results:?}");
-    assert!(udp_results[2].is_err(), "UDP from the port a host socket holds was answered: {udp_results:?}");
-    assert_eq!(udp.ports(), vec![20000, 45002], "UDP source ports the peer saw");
+    assert!(udp_results.iter().all(Result::is_ok), "UDP echoes: {udp_results:?}");
+    let seen = udp.ports();
+    assert_eq!(seen.len(), 4, "UDP source ports the peer saw: {seen:?}");
+    assert_eq!(seen[..2], [20000, 45002], "UDP source ports the peer saw: {seen:?}");
+    assert!(outside_mapping(seen[2], &[45002, 45003]) && outside_mapping(seen[3], &[45002, 45003, seen[2]]), "UDP source ports the peer saw: {seen:?}");
 
     // TCP: the same with connections that stay open, and a host listener.
     let tcp = EchoRecorder::start(&topology.backend_ns, "tcp", &target);
     let host_tcp = std::net::TcpListener::bind("0.0.0.0:45013").unwrap_or_else(|err| panic!("bind the host's TCP listener: {err}"));
     let tcp_target = target.clone();
     let tcp_results = in_named_netns(&topology.client_ns, move || {
-        let first = tcp_echo_from_port(45011, &tcp_target);
-        let second = tcp_echo_from_port(45012, &tcp_target);
-        let third = tcp_echo_from_port(45013, &tcp_target);
-        (first.map(drop), second.map(drop), third.map(drop))
+        let conns: Vec<_> = [45011u16, 45012, 45013, 20000].iter().map(|port| tcp_echo_from_port(*port, &tcp_target)).collect();
+        conns.into_iter().map(|conn| conn.map(drop)).collect::<Vec<_>>()
     });
     drop(host_tcp);
-    assert!(tcp_results.0.is_ok() && tcp_results.1.is_ok(), "TCP echoes: {tcp_results:?}");
-    assert!(tcp_results.2.is_err(), "TCP from the port a host listener holds connected: {tcp_results:?}");
-    assert_eq!(tcp.ports(), vec![20000, 45012], "TCP source ports the peer saw");
+    assert!(tcp_results.iter().all(Result::is_ok), "TCP echoes: {tcp_results:?}");
+    let seen = tcp.ports();
+    assert_eq!(seen.len(), 4, "TCP source ports the peer saw: {seen:?}");
+    assert_eq!(seen[..2], [20000, 45012], "TCP source ports the peer saw: {seen:?}");
+    assert!(outside_mapping(seen[2], &[45012, 45013]) && outside_mapping(seen[3], &[45012, 45013, seen[2]]), "TCP source ports the peer saw: {seen:?}");
 }
 
 // ---- kernel_egress_transparent_proxy_integration_linux_test.go ----
