@@ -1818,11 +1818,13 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
  * Reserves a NAT port for a symmetric egress NAT flow or a full NAT port
  * forward, shared with the mappings of other peers (try_reserve_nat_peer):
  * peer_addr and peer_port name the flow's destination or backend. The
- * client's own source port is tried first, then the port this flow took
- * before when its SYN comes again, then the ports from the cursor on
- * (forward_common.h). Fills peer_key with the mapping.
+ * client's own source port is tried first when it lies in the window, then
+ * the port this flow took before when its SYN comes again, then the ports
+ * from the cursor on (forward_common.h), and last the client's own port
+ * outside the window (reserve_nat_peer_client_port). Fills peer_key with
+ * the mapping.
  */
-static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
+static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
 {
 	struct nat_peer_value peer_value = {
 		.rule_id = rule->rule_id,
@@ -1883,6 +1885,8 @@ static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, co
 	FORWARD_UNROLL_32(FORWARD_XDP_NAT_PEER_ATTEMPT);
 #undef FORWARD_XDP_NAT_PEER_ATTEMPT
 
+	if (reserve_nat_peer_client_port(xdp, (__u32)ctx->src_port, port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
+		goto reserved;
 	return -1;
 
 advance:
@@ -3290,7 +3294,7 @@ static __always_inline int handle_fullnat_forward(struct xdp_md *xdp, __u32 in_i
 		peer_addr = rule->backend_addr;
 		peer_port = rule->backend_port;
 	}
-	if (reserve_nat_peer(rule, ctx, peer_addr, peer_port, &peer_key, &nat_port, session_id) < 0) {
+	if (reserve_nat_peer(xdp, rule, ctx, peer_addr, peer_port, &peer_key, &nat_port, session_id) < 0) {
 		xdp_diag_nat_reserve_fail();
 		return XDP_DROP;
 	}

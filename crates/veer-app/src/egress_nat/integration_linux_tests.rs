@@ -515,6 +515,168 @@ fn root_egress_nat_tc_symmetric_syn_again_keeps_nat_port() {
     assert_eq!(ports[1], ports[0], "the same tuple connecting again got NAT port {} after {}", ports[1], ports[0]);
 }
 
+/// An echo server in `namespace` that answers any number of clients of
+/// `proto` and records where each came from. Stops when dropped.
+struct EchoRecorder {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EchoRecorder {
+    fn start(namespace: &str, proto: &'static str, listen: &str) -> EchoRecorder {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (thread_seen, thread_stop, listen) = (seen.clone(), stop.clone(), listen.to_string());
+        let handle = spawn_in_named_netns(namespace, move || {
+            if proto == "udp" {
+                let sock = match UdpSocket::bind(&listen) {
+                    Ok(sock) => sock,
+                    Err(err) => return drop(ready_tx.send(Err(format!("bind udp {listen}: {err}")))),
+                };
+                sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                let _ = ready_tx.send(Ok(()));
+                let mut buf = [0u8; 2048];
+                while !thread_stop.load(Ordering::Relaxed) {
+                    if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                        thread_seen.lock().unwrap().push(from);
+                        let _ = sock.send_to(&buf[..n], from);
+                    }
+                }
+                return;
+            }
+            let listener = match std::net::TcpListener::bind(&listen) {
+                Ok(listener) => listener,
+                Err(err) => return drop(ready_tx.send(Err(format!("bind tcp {listen}: {err}")))),
+            };
+            listener.set_nonblocking(true).unwrap();
+            let _ = ready_tx.send(Ok(()));
+            let mut conns = Vec::new();
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, from)) => {
+                        thread_seen.lock().unwrap().push(from);
+                        conn.set_nonblocking(false).unwrap();
+                        conns.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            while let Ok(n) = conn.read(&mut buf) {
+                                if n == 0 || conn.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            drop(conns);
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("{proto} echo recorder: {err}"),
+            Err(err) => panic!("{proto} echo recorder ready: {err}"),
+        }
+        EchoRecorder { seen, stop, handle: Some(handle) }
+    }
+
+    fn ports(&self) -> Vec<u16> {
+        self.seen.lock().unwrap().iter().map(SocketAddr::port).collect()
+    }
+}
+
+impl Drop for EchoRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn udp_echo_from_port(sock: &UdpSocket, target: &str) -> Result<(), String> {
+    sock.set_read_timeout(Some(Duration::from_secs(1))).map_err(|err| err.to_string())?;
+    sock.send_to(EGRESS_NAT_PROBE_PAYLOAD, target).map_err(|err| format!("send to {target}: {err}"))?;
+    let mut buf = [0u8; 256];
+    let (n, _) = sock.recv_from(&mut buf).map_err(|err| format!("no echo from {target}: {err}"))?;
+    if &buf[..n] != EGRESS_NAT_PROBE_PAYLOAD {
+        return Err(format!("udp echo mismatch: got {:?}", String::from_utf8_lossy(&buf[..n])));
+    }
+    Ok(())
+}
+
+fn tcp_echo_from_port(port: u16, target: &str) -> Result<TcpStream, String> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).map_err(|err| err.to_string())?;
+    sock.set_reuse_address(true).map_err(|err| err.to_string())?;
+    sock.set_linger(Some(Duration::ZERO)).map_err(|err| err.to_string())?;
+    let local = SocketAddr::from(([0, 0, 0, 0], port));
+    sock.bind(&SockAddr::from(local)).map_err(|err| format!("bind {local}: {err}"))?;
+    let remote: SocketAddr = target.parse().map_err(|err| format!("parse {target}: {err}"))?;
+    sock.connect_timeout(&SockAddr::from(remote), Duration::from_secs(1)).map_err(|err| format!("dial tcp4 {target} from port {port}: {err}"))?;
+    let mut conn: TcpStream = sock.into();
+    conn.set_read_timeout(Some(Duration::from_secs(2))).map_err(|err| err.to_string())?;
+    conn.write_all(EGRESS_NAT_PROBE_PAYLOAD).map_err(|err| format!("write: {err}"))?;
+    let mut buf = vec![0u8; EGRESS_NAT_PROBE_PAYLOAD.len()];
+    conn.read_exact(&mut buf).map_err(|err| format!("read: {err}"))?;
+    if buf != EGRESS_NAT_PROBE_PAYLOAD {
+        return Err(format!("tcp echo mismatch: got {:?}", String::from_utf8_lossy(&buf)));
+    }
+    Ok(conn)
+}
+
+// Once the NAT window has no free port for a peer, symmetric egress NAT
+// keeps the client's own source port, as netfilter does, instead of
+// dropping the flow (forward_common.h, reserve_nat_peer_client_port). A
+// port the host has a socket on is not kept: the mapping would take that
+// socket's packets. The window here is one port, so the second flow to the
+// same peer already finds it full.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_symmetric_full_window_keeps_client_ports() {
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let rt = Tc::new(&Config { kernel_nat_port_min: 20000, kernel_nat_port_max: 20000, ..Default::default() });
+    assert_eq!((rt.0.conf.nat_port_min, rt.0.conf.nat_port_max), (20000, 20000), "NAT window");
+    let rules: Vec<Rule> = ["tcp", "udp"].iter().enumerate().map(|(i, proto)| egress_nat_rule(&topology, "tcp+udp", EGRESS_NAT_TYPE_SYMMETRIC, i as i64 + 1, proto)).collect();
+    let results = rt.reconcile(&rules).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    for rule in &rules {
+        assert_running_tc(&results, rule.id, "symmetric egress NAT result");
+    }
+    let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{EGRESS_NAT_PROBE_PORT}");
+
+    // UDP: 45001 takes the window's port, 45002 keeps its own, and 45003,
+    // which a host socket is bound to, gets no mapping.
+    let udp = EchoRecorder::start(&topology.backend_ns, "udp", &target);
+    let host_udp = UdpSocket::bind("0.0.0.0:45003").unwrap_or_else(|err| panic!("bind the host's UDP socket: {err}"));
+    let udp_target = target.clone();
+    let udp_results = in_named_netns(&topology.client_ns, move || {
+        let socks: Vec<UdpSocket> = [45001u16, 45002, 45003].iter().map(|port| UdpSocket::bind(("0.0.0.0", *port)).unwrap()).collect();
+        socks.iter().map(|sock| udp_echo_from_port(sock, &udp_target)).collect::<Vec<_>>()
+    });
+    drop(host_udp);
+    assert!(udp_results[0].is_ok() && udp_results[1].is_ok(), "UDP echoes: {udp_results:?}");
+    assert!(udp_results[2].is_err(), "UDP from the port a host socket holds was answered: {udp_results:?}");
+    assert_eq!(udp.ports(), vec![20000, 45002], "UDP source ports the peer saw");
+
+    // TCP: the same with connections that stay open, and a host listener.
+    let tcp = EchoRecorder::start(&topology.backend_ns, "tcp", &target);
+    let host_tcp = std::net::TcpListener::bind("0.0.0.0:45013").unwrap_or_else(|err| panic!("bind the host's TCP listener: {err}"));
+    let tcp_target = target.clone();
+    let tcp_results = in_named_netns(&topology.client_ns, move || {
+        let first = tcp_echo_from_port(45011, &tcp_target);
+        let second = tcp_echo_from_port(45012, &tcp_target);
+        let third = tcp_echo_from_port(45013, &tcp_target);
+        (first.map(drop), second.map(drop), third.map(drop))
+    });
+    drop(host_tcp);
+    assert!(tcp_results.0.is_ok() && tcp_results.1.is_ok(), "TCP echoes: {tcp_results:?}");
+    assert!(tcp_results.2.is_err(), "TCP from the port a host listener holds connected: {tcp_results:?}");
+    assert_eq!(tcp.ports(), vec![20000, 45012], "TCP source ports the peer saw");
+}
+
 // ---- kernel_egress_transparent_proxy_integration_linux_test.go ----
 
 /// Go `transparentProxyIntegrationClientAddr`, the table and the port.

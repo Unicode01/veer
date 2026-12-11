@@ -4035,11 +4035,12 @@ static __always_inline int reserve_nat_peer_window(const struct nat_probe_window
  * Reserves a NAT port for a symmetric egress NAT flow or a full NAT port
  * forward, shared with the mappings of other peers: peer_addr and peer_port
  * name the flow's destination or backend. The client's own source port is
- * tried first, then the port this flow took before when its SYN comes
- * again, then the ports from the cursor on (forward_common.h).
- * Fills peer_key with the mapping.
+ * tried first when it lies in the window, then the port this flow took
+ * before when its SYN comes again, then the ports from the cursor on
+ * (forward_common.h), and last the client's own port outside the window
+ * (reserve_nat_peer_client_port). Fills peer_key with the mapping.
  */
-static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
+static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct rule_value_v4 *rule, const struct packet_ctx *ctx, __u32 peer_addr, __u16 peer_port, struct nat_peer_key_v4 *peer_key, __u16 *nat_port, __u64 session_id)
 {
 	struct nat_peer_value peer_value = {
 		.rule_id = rule->rule_id,
@@ -4102,6 +4103,8 @@ static __always_inline int reserve_nat_peer(const struct rule_value_v4 *rule, co
 	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto advance;
 #endif
+	if (reserve_nat_peer_client_port(skb, (__u32)ctx->src_port, port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
+		goto reserved;
 	return -1;
 
 advance:
@@ -4824,7 +4827,7 @@ static __always_inline int handle_fullnat_forward_new(struct __sk_buff *skb, con
 	__builtin_memset(front_value, 0, sizeof(*front_value));
 	__builtin_memset(reply_value, 0, sizeof(*reply_value));
 
-	if (reserve_nat_peer(rule, ctx, rule->backend_addr, rule->backend_port, &nat_key, &nat_port, session_id) < 0) {
+	if (reserve_nat_peer(skb, rule, ctx, rule->backend_addr, rule->backend_port, &nat_key, &nat_port, session_id) < 0) {
 		return TC_ACT_SHOT;
 	}
 
@@ -5514,7 +5517,7 @@ static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, 
 	__builtin_memset(front_value, 0, sizeof(*front_value));
 	__builtin_memset(reply_value, 0, sizeof(*reply_value));
 
-	if (reserve_nat_peer(rule, ctx, bpf_ntohl(ctx->dst_addr), ctx->dst_port, &nat_key, &nat_port, session_id) < 0)
+	if (reserve_nat_peer(skb, rule, ctx, bpf_ntohl(ctx->dst_addr), ctx->dst_port, &nat_key, &nat_port, session_id) < 0)
 		return TC_ACT_SHOT;
 
 	init_fullnat_front_value(front_value, rule, ctx, (__u32)skb->ifindex, nat_port, session_id);

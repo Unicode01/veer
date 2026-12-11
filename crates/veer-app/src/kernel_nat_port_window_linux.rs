@@ -45,7 +45,10 @@ fn parse_host_ephemeral_port_range(data: &str) -> Result<(i64, i64)> {
 /// Go `effectiveKernelNATPortWindow`: the configured pool less the host's
 /// ephemeral range, so that a NAT mapping never takes the replies of a
 /// connection the host itself opened from the same address (see
-/// netutil.KernelNATPortWindow).
+/// netutil.KernelNATPortWindow). Shared reservations that find no free port
+/// in the window keep the client's own port, which may lie in the ephemeral
+/// range, after checking the host's sockets (forward_common.h,
+/// reserve_nat_peer_client_port).
 pub fn effective_kernel_nat_port_window(engine: &str, configured_min: i64, configured_max: i64) -> (i64, i64) {
     let (pool_min, pool_max) = effective_kernel_nat_port_range(configured_min, configured_max);
     let (ephemeral_min, ephemeral_max) = match read_host_ephemeral_port_range() {

@@ -707,6 +707,69 @@ static __always_inline int try_reserve_nat_peer(__u32 candidate, struct nat_peer
 	return 0;
 }
 
+/*
+ * True when a socket of the host would receive packets from the peer to
+ * nat_addr:port: a TCP connection or listener, or a UDP socket bound to the
+ * port. A mapping there would take those packets. The lookup sees the
+ * namespace of the receiving device, not sockets bound to another device
+ * (SO_BINDTODEVICE).
+ */
+static __always_inline int nat_port_taken_by_host_v4(void *lookup_ctx, const struct nat_peer_key_v4 *peer_key, __u32 port)
+{
+	/*
+	 * The tuple's ipv4 part (saddr, daddr, sport, dport in network order)
+	 * written as two whole stack words: 5.15 ends a stack slot's liveness
+	 * only at an 8-byte store, so a tuple stored field by field kept
+	 * whatever the program had in those slots before alive back up the
+	 * program, and states there merged far less.
+	 */
+	__u64 tuple[2];
+	__u64 saddr = bpf_htonl(peer_key->peer_addr);
+	__u64 daddr = bpf_htonl(peer_key->port.nat_addr);
+	__u64 sport = bpf_htons(peer_key->peer_port);
+	__u64 dport = bpf_htons((__u16)port);
+	struct bpf_sock *sk;
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	tuple[0] = saddr | (daddr << 32);
+	tuple[1] = sport | (dport << 16);
+#else
+	tuple[0] = (saddr << 32) | daddr;
+	tuple[1] = (sport << 48) | (dport << 32);
+#endif
+	if (peer_key->port.proto == IPPROTO_TCP)
+		sk = bpf_sk_lookup_tcp(lookup_ctx, (struct bpf_sock_tuple *)tuple, sizeof(((struct bpf_sock_tuple *)0)->ipv4), BPF_F_CURRENT_NETNS, 0);
+	else
+		sk = bpf_sk_lookup_udp(lookup_ctx, (struct bpf_sock_tuple *)tuple, sizeof(((struct bpf_sock_tuple *)0)->ipv4), BPF_F_CURRENT_NETNS, 0);
+	if (!sk)
+		return 0;
+	bpf_sk_release(sk);
+	return 1;
+}
+
+/*
+ * The window has no free port left for this peer: keep the client's own
+ * source port then, as netfilter does, so that the mappings to one peer are
+ * not bounded by the window (by default 12768 ports, since it leaves out
+ * the host's ephemeral ports). The window comes first because these ports
+ * usually are the host's ephemeral ones: a host socket that takes the same
+ * port toward the same peer while the mapping lives, or one bound to the
+ * uplink, which the lookup does not see, loses its replies to the mapping.
+ * Ports below 1024, where the host's services listen, are not kept; ports
+ * inside the window were tried first already. TCP and UDP only: an ICMP
+ * echo id would need the host's ping sockets, which the lookup cannot see.
+ */
+static __always_inline int reserve_nat_peer_client_port(void *lookup_ctx, __u32 port, __u32 port_min, __u32 port_range, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
+{
+	if (peer_key->port.proto != IPPROTO_TCP && peer_key->port.proto != IPPROTO_UDP)
+		return -1;
+	if (port < 1024 || port - port_min < port_range)
+		return -1;
+	if (nat_port_taken_by_host_v4(lookup_ctx, peer_key, port))
+		return -1;
+	return try_reserve_nat_peer(port, peer_key, peer_value, shared, old_bank);
+}
+
 static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)
 {
 	struct nat_port_value_v6 *port_class;

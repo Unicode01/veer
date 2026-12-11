@@ -1022,7 +1022,12 @@ was not inventoried.
   SYN sent again within 1 s the port its flow took (`nat_port_retry`), else
   probe upwards from `nat_port_cursor`, which moves past each port taken, so
   ports are taken in turn (`include/forward_common.h`, the comment before
-  `lookup_nat_port_cursor`). XDP 32 attempts.
+  `lookup_nat_port_cursor`). XDP 32 attempts. When none is free, IPv4 TCP
+  and UDP keep the client's own port outside the window if it is >= 1024
+  and no host socket would receive the peer's packets to it
+  (`bpf_sk_lookup_tcp/udp` in the receiving device's namespace;
+  `reserve_nat_peer_client_port`), as netfilter does; otherwise the packet
+  is dropped.
 
 ### 5.7 Flow cache
 
