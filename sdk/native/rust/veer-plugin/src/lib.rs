@@ -32,6 +32,7 @@
 
 pub mod js;
 pub mod netconf;
+pub mod service;
 pub mod sys;
 
 mod api;

@@ -182,6 +182,18 @@ Veer 每 2 秒在独立后台任务中检查插件源目录，重叠扫描会合
 
 声明 `worker` 权限后，`worker.call(name, handler, payload)` 同步调用、`worker.dispatch(name, handler, payload)` 异步投递一个 handler。原生插件的 `worker.call` 在主实例中执行；`worker.dispatch` 在该插件的另一个实例中执行，所以 HTTP 探测这类阻塞工作不会挡住主实例的事件队列。每个插件最多同时保留 256 个 worker 请求和 16 MiB worker payload，超限调用会立即失败；`worker.stats()` 返回当前值、峰值、拒绝次数和上限。
 
+### 服务线程（`veer_plugin::service`）
+
+自己承载流量的插件（例如 `dns_core` 的 DNS 服务）在插件实例里起一个服务线程，用自己的 socket 和事件循环收发，查询不等 handler、也不经过宿主。Rust SDK 的 `ServiceThread` 管这个线程的生命周期：`ServiceThread::spawn(name, host, wake, body)` 起线程；丢弃 `ServiceThread`、调用 `stop()` 或实例停用时请求停止并等待线程返回（最多 5 秒，超时则留下该线程并记一条错误日志）。
+
+- `wake` 是一个可在任意线程调用的函数，用来打断服务线程阻塞中的事件循环（`mio::Waker`、eventfd、条件变量等）；每条控制消息入队后和请求停止时都会调用它。
+- `body` 收到 `Inbox`：每次被唤醒后用 `try_recv()` 取完所有控制消息，`stopping()` 为真时返回。
+- `send(control)` 只投递；`request(timeout, |reply| Control::…(reply))` 投递一条带 `Reply` 的消息并等待服务线程 `reply.send(value)`，超时或服务已结束时返回错误。
+- 服务线程只能调用 `Host::log`（含 `info`/`warn`/`error` 等）、`Host::post` 和 `Host::monotonic_ns`；其他宿主方法只能在 handler 所在的线程调用。
+- `body` panic 或未被要求停止就返回时，SDK 用 `host.post` 给实例发一条 wake 消息（`MsgKind::Wake`），payload 为 `{"service": name, "event": "panicked" | "exited", "message": …}`，插件据此重启服务。请求停止后的返回不发消息。
+
+插件库自己打开的 socket 不经过宿主的 `net_access` 检查；manifest 里的 `net.udp`、`net.tcp` 声明用于让权限摘要如实显示。带服务线程的插件应声明 `"worker": "dedicated"`，这样服务线程不与其他插件共用 worker 进程，宿主热重启时随该 worker 一起重启。独立 worker 在插件仍启用时结束（被杀、崩溃，或因 handler 超时等被宿主停掉）后，宿主不等下一次 handler 调用：约 250 ms 后启动新的 worker 和实例并运行插件的 reconcile，插件在 `onReconcile` 里重新起服务线程（见上文 `control.worker`）。
+
 ### 测试
 
 Rust SDK 的 `testing` feature 提供 `FakeHost` 和 `Harness`：`Harness` 读取插件自己的 `plugin.json`，像宿主一样构造 handler 上下文、投递事件和 ring 记录、在 handler 之后应用本插件的 `runtime_apply` 资源；`FakeHost` 在内存中实现 resources、KV 和 timer，记录每次调用，其他方法（内核、其他插件、进程）由测试用 adapter 建模：
