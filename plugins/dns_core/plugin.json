@@ -1,0 +1,202 @@
+{
+  "api_version": "v1",
+  "id": "dns_core",
+  "name": "DNS Core",
+  "version": "0.1.0",
+  "kind": "control",
+  "stability": "lab",
+  "description": "A caching DNS forwarder for the LAN with local names, served from the plugin's own worker process.",
+  "compatibility": {
+    "runtime": ">=1.0.0 <2.0.0",
+    "control_api_abi": 1,
+    "features": [
+      "control.events.v1",
+      "control.native.v1",
+      "control.net_admin",
+      "control.net_events.v1",
+      "ui.capabilities.v1"
+    ]
+  },
+  "control": {
+    "library": {
+      "x86_64-linux-gnu": {
+        "path": "lib/x86_64-linux-gnu/libdns_core.so"
+      },
+      "x86_64-linux-musl": {
+        "path": "lib/x86_64-linux-musl/libdns_core.so"
+      },
+      "aarch64-linux-gnu": {
+        "path": "lib/aarch64-linux-gnu/libdns_core.so"
+      },
+      "aarch64-linux-musl": {
+        "path": "lib/aarch64-linux-musl/libdns_core.so"
+      }
+    },
+    "worker": "dedicated",
+    "permissions": [
+      "event",
+      "net.admin",
+      "net.tcp",
+      "net.udp",
+      "plugin.register",
+      "resource",
+      "timer",
+      "ui"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "link.read",
+          "tcp",
+          "udp"
+        ]
+      }
+    ],
+    "register": {
+      "capabilities": [
+        "dns",
+        "control"
+      ],
+      "resources": [
+        {
+          "id": "settings",
+          "description": "Whether the server runs, the LAN interfaces it listens on, its port, cache size and TTL limits. One record, key default.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 1,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "upstreams",
+          "description": "Upstream server groups: servers, race or order, per-server timeout. The group with key default answers everything.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 16,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "hosts",
+          "description": "Local names answered by the server itself: a name (or *.suffix) and its addresses.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 2048,
+          "max_record_bytes": 2048
+        },
+        {
+          "id": "status",
+          "description": "What the server is doing: state, every listening address, upstream servers and problems. Written by the plugin, key default.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 32768
+        }
+      ],
+      "actions": [
+        {
+          "id": "status",
+          "description": "The status record and the server's counters: queries, cache hits, local answers, forwarded queries and per-upstream latency.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "lookup",
+          "description": "Resolve a name through the server and report whether the local names, the cache or an upstream answered.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "flush_cache",
+          "description": "Empty the answer cache.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "dns_net_addr",
+          "topic": "net.addr",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "dns_net_link",
+          "topic": "net.link",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        }
+      ],
+      "ui": {
+        "static_dir": "ui",
+        "entry": "index.html",
+        "sha256": "30f208026be1368ad8467a74338c4043b9cc346eb668bcc98417e94bd386b182",
+        "page": "dns",
+        "page_title": "DNS",
+        "resources": [
+          {
+            "resource": "settings",
+            "methods": [
+              "list",
+              "create",
+              "update"
+            ]
+          },
+          {
+            "resource": "upstreams",
+            "methods": [
+              "list",
+              "create",
+              "update"
+            ]
+          },
+          {
+            "resource": "hosts",
+            "methods": [
+              "list",
+              "create",
+              "update",
+              "delete"
+            ]
+          }
+        ],
+        "actions": [
+          "flush_cache",
+          "lookup",
+          "status"
+        ]
+      }
+    }
+  }
+}

@@ -1290,7 +1290,7 @@ test('Patchbay preserves every resource editor and isolates network leases and d
 });
 
 test('bundled plugin pages share host actions and themes at desktop and 375px', async ({ page }, testInfo) => {
-  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer'].map((id) => {
+  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core'].map((id) => {
     const root = path.resolve(__dirname, '../../../plugins', id);
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
     const ui = manifest.control.register.ui;
@@ -1420,7 +1420,9 @@ test('LAN traffic card totals the member ports and starts over when the port set
 });
 
 test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
-  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core'];
+  // Nine pages, each with every enabled button clicked: about 30 s on a phone viewport.
+  test.setTimeout(60000);
+  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core', 'dns_core'];
   // What the host still runs in read-only mode: runtime queries and actions
   // that declare read_only "plugin". Anything else is a refused write.
   const allowed = {};
@@ -1508,6 +1510,189 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
     await expect(panel.locator('.plugin-header-actions button[title*="veer readonly off"]')).toHaveCount(0);
     expect(await iframe.locator('button:disabled').count(), plugin.id).toBeLessThan(disabledOn[plugin.id]);
   }
+});
+
+// The DNS page against a mocked plugin API: records live in `records`,
+// the status action answers from `dnsStatus`, every write is logged.
+function dnsPluginEntry() {
+  const root = path.resolve(__dirname, '../../../plugins/dns_core');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const byId = new Map(manifest.control.register.actions.map((action) => [action.id, action]));
+  return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/dns_core/assets/', runtime: { mode: 'control' } };
+}
+
+const dnsStatus = {
+  status: {
+    state: 'running',
+    listeners: [
+      { interface: 'br-lan', address: '192.168.1.1', port: 53, listening: true, error: '' },
+      { interface: 'br-lan', address: 'fd00:1::1', port: 53, listening: true, error: '' },
+      { interface: 'br-guest', address: '192.168.20.1', port: 53, listening: true, error: '' }
+    ],
+    upstreams: ['223.5.5.5:53', '119.29.29.29:53'],
+    strategy: 'order',
+    hosts: 2,
+    problems: [],
+    restarts: 0
+  },
+  stats: {
+    uptime_ms: 86400000, queries: 18432, udp: 18300, tcp: 132, local: 1210, cache_hits: 14022, cache_misses: 3200,
+    forwarded: 3200, coalesced: 41, failed: 3, timeouts: 7, malformed: 0, dropped: 0, bogus: 0, tcp_retries: 2, inflight: 0, clients: 0,
+    cache: { entries: 2841, capacity: 10000, evictions: 0 },
+    upstreams: [
+      { server: '223.5.5.5:53', sent: 3200, answered: 3150, failed: 2, timeouts: 4, average_ms: 11.6, last_ms: 9.8, demoted: true },
+      { server: '119.29.29.29:53', sent: 3200, answered: 3180, failed: 1, timeouts: 3, average_ms: 18.4, last_ms: 21.2, demoted: false }
+    ]
+  }
+};
+
+test('DNS page shows the server, saves settings and local names and runs lookups', async ({ page }, testInfo) => {
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const records = {
+    settings: { default: { key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest'], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 } } },
+    upstreams: { default: { key: 'default', enabled: true, data: { servers: ['223.5.5.5', '119.29.29.29:53'], strategy: 'order', timeout_ms: 2000 } } },
+    hosts: {
+      'nas.lan': { key: 'nas.lan', enabled: true, data: { name: 'nas.lan', addresses: ['192.168.1.10', 'fd00:1::10'], enabled: true } },
+      'printer.lan': { key: 'printer.lan', enabled: false, data: { name: 'printer.lan', addresses: ['192.168.1.20'], enabled: false } }
+    }
+  };
+  const writes = [];
+  const actions = [];
+  const lookups = {
+    'nas.lan': { name: 'nas.lan', type: 'A', source: 'hosts', server: null, rcode: 'NOERROR', answers: [{ type: 'A', ttl: 60, data: '192.168.1.10' }], elapsed_ms: 0 },
+    'example.com': { name: 'example.com', type: 'AAAA', source: 'upstream', server: '223.5.5.5:53', rcode: 'NOERROR', answers: [{ type: 'AAAA', ttl: 300, data: '2606:2800:21f:cb07:6820:80da:af6b:8b2c' }], elapsed_ms: 12.4 }
+  };
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, dnsPluginEntry()] } }));
+  await page.route('**/api/plugins/dns_core/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').slice(4).map(decodeURIComponent);
+    if (parts[0] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins/dns_core/ui', ...parts.slice(1)), 'utf8') });
+    if (parts[0] === 'resources') {
+      const [, resource, key] = parts;
+      const method = request.method();
+      if (method === 'GET') return route.fulfill({ json: { records: Object.values(records[resource] || {}) } });
+      const body = method === 'DELETE' ? null : request.postDataJSON();
+      writes.push({ method, resource, key: key || body.key, body });
+      if (method === 'DELETE') {
+        delete records[resource][key];
+        return route.fulfill({ json: {} });
+      }
+      const recordKey = key || body.key;
+      records[resource][recordKey] = { key: recordKey, enabled: body.enabled !== false, data: body.data };
+      return route.fulfill({ json: records[resource][recordKey] });
+    }
+    const id = parts[1];
+    const payload = request.postDataJSON().payload;
+    if (id !== 'status') actions.push({ id, payload });
+    if (id === 'status') return route.fulfill({ json: { result: dnsStatus } });
+    if (id === 'lookup') {
+      if (!lookups[payload.name]) return route.fulfill({ status: 400, json: { error: '"' + payload.name + '" is not a host name' } });
+      return route.fulfill({ json: { result: lookups[payload.name] } });
+    }
+    // An apply action answers without a result.
+    return route.fulfill({ json: { status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-dns');
+  const panel = page.locator('#tab-plugin-dns');
+  const frame = page.frameLocator('#tab-plugin-dns iframe');
+
+  // The KPI strip and the status cards come from the status action.
+  const kpis = frame.locator('main > .veer-stack > .veer-grid');
+  await expect(kpis.locator('.veer-status')).toHaveText(text('运行', 'Running'));
+  await expect(kpis.locator('.veer-status')).toHaveAttribute('data-tone', 'live');
+  await expect(kpis).toContainText('18,432');
+  await expect(kpis).toContainText('81.4%');
+  await expect(kpis).toContainText('2,841 / 10,000');
+  await expect(kpis).toContainText('15.0 ms');
+  const listening = frame.locator('section').filter({ hasText: text('监听', 'Listening') }).filter({ has: frame.locator('table') }).first();
+  await expect(listening).toContainText('fd00:1::1');
+  await expect(listening).toContainText('192.168.20.1');
+  const upstreamStats = frame.locator('section').filter({ hasText: text('上游统计', 'Upstream Statistics') });
+  await expect(upstreamStats).toContainText('119.29.29.29:53');
+  await expect(upstreamStats).toContainText('18.4 ms');
+  await expect(upstreamStats).toContainText('3,180');
+  // A server that kept queries waiting is tagged as moved back.
+  const demotedTag = upstreamStats.locator('.dns-demoted');
+  await expect(demotedTag).toHaveCount(1);
+  await expect(demotedTag).toHaveText(text('暂时排后', 'Moved back'));
+  await expect(demotedTag).toHaveAttribute('title', text('这台服务器没有及时回答，所以一段时间内先问其他服务器。', 'This server did not answer in time, so the other servers are asked first for a while.'));
+  await expect(upstreamStats.locator('tr').filter({ hasText: '223.5.5.5:53' }).locator('.dns-demoted')).toHaveCount(1);
+  await expect(upstreamStats.getByRole('button', { name: text('刷新状态', 'Refresh Status') })).toBeVisible();
+  await expect(listening.getByRole('button')).toHaveCount(0);
+
+  // Settings: the form starts from the record; a value out of range is
+  // refused before anything is sent.
+  const settings = frame.locator('section').filter({ hasText: text('监听接口', 'Listen Interfaces') });
+  const interfaces = settings.getByLabel(text('监听接口', 'Listen Interfaces'));
+  await expect(interfaces).toHaveValue('br-lan, br-guest');
+  await expect(settings.getByLabel(text('端口', 'Port'), { exact: true })).toHaveValue('53');
+  const saveSettings = panel.locator('.plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings') });
+  await settings.getByLabel(text('端口', 'Port'), { exact: true }).fill('70000');
+  await saveSettings.click();
+  await expect(page.locator('#toastStack')).toContainText(text('端口必须是 1 到 65535 之间的整数。', 'Port must be a whole number from 1 to 65535.'));
+  expect(writes).toEqual([]);
+  await interfaces.fill('br-lan br-guest,br-iot');
+  await settings.getByLabel(text('端口', 'Port'), { exact: true }).fill('5353');
+  await settings.getByLabel(text('缓存条数', 'Cache Entries')).fill('20000');
+  await settings.getByLabel(text('最小 TTL（秒）', 'Min TTL (s)')).fill('30');
+  await settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)')).fill('');
+  await saveSettings.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 }, enabled: true } });
+  await expect(settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)'))).toHaveValue('60');
+
+  // Local names: the table lists the records; a new one is saved under a
+  // key made from its name.
+  await pacePluginFrameRequests(page);
+  const hosts = frame.locator('section').filter({ hasText: text('本地名称', 'Local Names') }).filter({ hasText: '*.' });
+  await expect(hosts.locator('tbody tr')).toHaveCount(2);
+  await expect(hosts.locator('tbody tr').nth(1)).toContainText(text('停用', 'Disabled'));
+  await hosts.getByRole('button', { name: text('添加名称', 'Add Name') }).click();
+  await hosts.getByLabel(text('名称', 'Name'), { exact: true }).fill('*.dev.lan');
+  await hosts.getByLabel(text('地址（逗号或空格分隔）', 'Addresses (comma or space separated)')).fill('192.168.1.30, fd00:1::30');
+  await hosts.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ method: 'PUT', resource: 'hosts', key: 'wildcard.dev.lan', body: { data: { name: '*.dev.lan', addresses: ['192.168.1.30', 'fd00:1::30'], enabled: true }, enabled: true } });
+  await expect(hosts.locator('tbody tr')).toHaveCount(3);
+  await expect(hosts.locator('tbody')).toContainText('*.dev.lan');
+
+  // Lookups say where the answer came from; an error stays in the card.
+  const lookup = frame.locator('section').filter({ hasText: text('解析测试', 'Lookup Test') });
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('nas.lan');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await expect(lookup).toContainText(text('本地名称', 'Local names'));
+  await expect(lookup).toContainText('NOERROR');
+  await expect(lookup.locator('tbody')).toContainText('192.168.1.10');
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('example.com');
+  await lookup.getByLabel(text('类型', 'Type')).selectOption('AAAA');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await expect(lookup).toContainText(text('上游 · 223.5.5.5:53', 'Upstream · 223.5.5.5:53'));
+  await expect(lookup.locator('tbody')).toContainText('2606:2800:21f:cb07:6820:80da:af6b:8b2c');
+  await expect(lookup).toContainText('12.4 ms');
+  expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }]);
+  // A viewport as tall as the page paints all of the frame at once.
+  await expect(page.locator('#toastStack > *')).toHaveCount(0, { timeout: 10000 });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: viewport.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+  await page.screenshot({ path: testInfo.outputPath('dns-core.png'), fullPage: true });
+  await page.setViewportSize(viewport);
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('bad..name');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await expect(lookup.locator('.dns-note.is-error')).toHaveText('"bad..name" is not a host name');
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
+
+  // Flushing the cache sends the apply action.
+  await upstreamStats.getByRole('button', { name: text('清空缓存', 'Flush Cache') }).click();
+  await expect.poll(() => actions.filter((action) => action.id === 'flush_cache').length).toBe(1);
+
+  await expect.poll(() => frame.locator('body').evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
 });
 
 test('sidebar tools preserve theme, language and logout behavior with keyboard and system changes', async ({ page }, testInfo) => {

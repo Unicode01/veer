@@ -2737,6 +2737,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "veer-plugin-dns-core"
+version = "0.1.0"
+dependencies = [
+ "mio",
+ "socket2",
+ "veer-plugin",
+]
+
+[[package]]
 name = "veer-plugin-example-echo"
 version = "1.0.0"
 dependencies = [

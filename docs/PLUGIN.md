@@ -1302,6 +1302,7 @@ socket 生命周期不受单次 handler 结束影响，但一次拨号、手工�
 - `pppoe_client`（stable）：raw L2 PPPoE 控制面和双向 TC 隧道插件（Rust）。`src/tests.rs` 模拟 AC 覆盖控制面，插件目录内另有 Linux 黑盒脚本，覆盖 discovery、PAP/CHAP、IPv6CP、DHCPv6-PD、keepalive/redial、disconnect 和 tunnel map 写入。生产使用前仍应在目标运营商/AC 上跑真实断线重拨、IPv4/IPv6/PD、长流稳定性和目标拓扑吞吐验收。
 - `packet_observer`（lab）：TC pipeline 观测示例，需要执行 `build.sh` 生成 eBPF object。
 - `router_wizard`（lab）：组合 PPPoE/WAN/LAN 资源的路由配置向导示例。
+- [dns_core](plugins/dns_core/DESIGN.md)（lab）：给 LAN 用的缓存 DNS 转发器，提供本地名称（含 `*.` 后缀）、上游 race/order 和解析测试；服务跑在插件自己的 worker 进程里（`veer_plugin::service`），只在所列 LAN 接口的地址上监听。
 - [firewall](plugins/firewall/DESIGN.md)（stable）：XDP 无状态来源过滤，按 TCP/UDP 目标端口（可选目标地址）配置来源 CIDR 的放行/丢弃，在 Veer 核心之前执行，不影响 TC 连接缓存；解析 VLAN、PPPoE 会话和 L3 接口，IPv4/IPv6 都支持。规则写入不活动的一代后整体切换，应用后需页面确认，超时自动回滚到上一次确认的规则；策略可能挡住管理端口或出站连接的回包时，应用前要先确认提示。策略可以按来源前缀限制 TCP 新连接（SYN）并临时封禁超限来源，封禁可查看和手动解除；丢包按每 CPU 限速抽样进内存日志。需要执行 `build.sh` 生成 eBPF object。
 - [vpn_core](plugins/vpn_core/README.md)（lab）：把内核 WireGuard、Mihomo、sing-box 或外部 TUN 接入 WAN Core 与双向 TC 适配器；提供出口表单、WG 配置导入和核心版本管理，LAN/指定下游通过现有出向 NAT 选择出口，不默认安装。
 

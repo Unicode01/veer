@@ -1,0 +1,1031 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DNS Core</title>
+  <style>
+    /* DNS Core */
+    .dns-form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
+    .dns-form-grid > .dns-wide { grid-column: span 2; }
+    .dns-form-grid > .dns-full { grid-column: 1 / -1; }
+    .dns-check { display: flex; align-items: center; min-height: 32px; }
+    .dns-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    .dns-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
+    .dns-editor-actions { justify-content: flex-end; }
+    .dns-note {
+      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
+      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
+    }
+    .dns-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
+    .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+    .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 12px; align-items: end; }
+    .dns-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
+    .dns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; }
+    .dns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+    .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    @media (max-width: 960px) {
+      .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 620px) {
+      .dns-form-grid, .dns-lookup-row { grid-template-columns: minmax(0, 1fr); }
+      .dns-form-grid > .dns-wide { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+  <script>
+    (function () {
+      const F = window.VeerPluginHost;
+      if (!F) {
+        document.body.textContent = 'VeerPluginHost is not available.';
+        return;
+      }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
+
+      const messages = {
+        'zh-CN': {
+          'status.idle': '空闲',
+          'status.loading': '加载中',
+          'status.saving': '保存中',
+          'status.saved': '已保存',
+          'status.saveFailed': '保存失败',
+          'desc': '给 LAN 用的缓存 DNS 转发器：本地名称由本机直接回答，其余查询转发给上游并缓存。服务跑在插件自己的 worker 进程里，查询不经过宿主。',
+          'kpi.state': '状态',
+          'kpi.queries': '查询',
+          'kpi.hitRate': '缓存命中率',
+          'kpi.cache': '缓存条目',
+          'kpi.latency': '上游平均延迟',
+          'state.running': '运行',
+          'state.degraded': '降级',
+          'state.disabled': '已停用',
+          'settings.title': '设置',
+          'settings.desc': '只在列出的 LAN 接口的地址上监听，不绑定通配地址，也不在 WAN 上应答。',
+          'field.enabled': '启用 DNS 服务',
+          'field.interfaces': '监听接口',
+          'field.port': '端口',
+          'field.cacheEntries': '缓存条数',
+          'field.minTtl': '最小 TTL（秒）',
+          'field.maxTtl': '最大 TTL（秒）',
+          'field.negativeTtl': '否定应答最大 TTL（秒）',
+          'field.localTtl': '本地名称 TTL（秒）',
+          'upstreams.title': '上游服务器',
+          'upstreams.desc': '本机缓存和本地名称回答不了的查询转发给这些服务器。',
+          'field.servers': '服务器（每行一个）',
+          'field.strategy': '策略',
+          'field.timeout': '单台超时（毫秒）',
+          'value.race': 'race（并发）',
+          'value.order': 'order（顺序）',
+          'hint.race': 'race：同时问所有服务器，先到的有效应答胜出。',
+          'hint.order': 'order：按列表顺序问。一台在单台超时内没回答，就同时问下一台；它会被排到其他服务器后面 30 秒到 10 分钟。',
+          'hint.timeout': '单台超时只用于 order：等一台服务器多久后加问下一台。它不结束查询，查询在 5 秒后放弃。',
+          'hosts.title': '本地名称',
+          'hosts.desc': '这些名字由本机直接回答，不转发给上游；地址的反向查询（PTR）也由本机回答。',
+          'hosts.wildcard': '以 *. 开头的名字匹配该后缀下的所有名字：*.dev.lan 回答 a.dev.lan，不含 dev.lan 本身。',
+          'hosts.new': '添加本地名称',
+          'hosts.edit': '编辑 {{name}}',
+          'field.name': '名称',
+          'field.addresses': '地址（逗号或空格分隔）',
+          'field.hostEnabled': '启用',
+          'col.name': '名称',
+          'col.addresses': '地址',
+          'col.enabled': '状态',
+          'value.enabled': '启用',
+          'value.disabled': '停用',
+          'listen.title': '监听',
+          'listen.desc': '每个监听地址的 UDP 和 TCP socket。绑不上的地址每隔一段时间重试。',
+          'listen.problems': '问题',
+          'col.interface': '接口',
+          'col.address': '地址',
+          'col.port': '端口',
+          'col.state': '状态',
+          'value.listening': '监听中',
+          'stats.title': '上游统计',
+          'stats.desc': '服务启动以来每台上游服务器的查询数和应答延迟。',
+          'col.server': '服务器',
+          'server.demoted': '暂时排后',
+          'server.demotedHint': '这台服务器没有及时回答，所以一段时间内先问其他服务器。',
+          'col.sent': '已发',
+          'col.answered': '已答',
+          'col.failed': '失败',
+          'col.timeouts': '超时',
+          'col.average': '平均',
+          'col.last': '最近',
+          'total.forwarded': '转发',
+          'total.coalesced': '合并',
+          'total.failed': '失败',
+          'total.timeouts': '超时',
+          'lookup.title': '解析测试',
+          'lookup.desc': '让服务按正常流程解析一个名字，并说明由哪一步回答。',
+          'field.lookupName': '名字',
+          'field.lookupType': '类型',
+          'lookup.source': '来源',
+          'lookup.rcode': '返回码',
+          'lookup.elapsed': '耗时',
+          'source.hosts': '本地名称',
+          'source.cache': '缓存',
+          'source.upstream': '上游',
+          'source.failed': '失败',
+          'col.type': '类型',
+          'col.ttl': 'TTL',
+          'col.data': '数据',
+          'empty.notRunning': 'DNS 服务未运行。',
+          'empty.listeners': '没有监听地址。',
+          'empty.upstreams': '没有上游服务器。',
+          'empty.hosts': '还没有本地名称。',
+          'empty.answers': '应答里没有记录。',
+          'action.saveSettings': '保存设置',
+          'action.saveUpstreams': '保存上游',
+          'action.reload': '重新加载',
+          'action.addHost': '添加名称',
+          'action.edit': '编辑',
+          'action.delete': '删除',
+          'action.save': '保存',
+          'action.cancel': '取消',
+          'action.flush': '清空缓存',
+          'action.refresh': '刷新状态',
+          'action.lookup': '解析',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
+          'confirm.deleteTitle': '删除本地名称',
+          'confirm.deleteMessage': '删除 {{name}} 后，该名字的查询转发给上游。',
+          'toast.settingsSaved': '设置已保存。',
+          'toast.upstreamsSaved': '上游服务器已保存。',
+          'toast.hostSaved': '本地名称已保存。',
+          'toast.hostDeleted': '已删除 {{name}}。',
+          'toast.flushed': '缓存已清空。',
+          'error.range': '{{field}}必须是 {{min}} 到 {{max}} 之间的整数。',
+          'error.nameRequired': '请输入名称。',
+          'error.addressesRequired': '请至少输入一个地址。',
+          'error.nameTaken': '{{name}} 与已有的 {{other}} 对应同一条记录，请换一个名字。',
+          'error.lookupName': '请输入要解析的名字。',
+          'unit.ms': '{{value}} ms'
+        },
+        'en-US': {
+          'status.idle': 'Idle',
+          'status.loading': 'Loading',
+          'status.saving': 'Saving',
+          'status.saved': 'Saved',
+          'status.saveFailed': 'Save failed',
+          'desc': 'A caching DNS forwarder for the LAN: local names are answered here, everything else goes to the upstream servers and is cached. The server runs in the plugin\'s own worker process; queries never pass through the host.',
+          'kpi.state': 'State',
+          'kpi.queries': 'Queries',
+          'kpi.hitRate': 'Cache Hit Rate',
+          'kpi.cache': 'Cache Entries',
+          'kpi.latency': 'Upstream Latency',
+          'state.running': 'Running',
+          'state.degraded': 'Degraded',
+          'state.disabled': 'Disabled',
+          'settings.title': 'Settings',
+          'settings.desc': 'The server listens on the addresses of the listed LAN interfaces only: never on a wildcard address, never on the WAN.',
+          'field.enabled': 'Enable DNS server',
+          'field.interfaces': 'Listen Interfaces',
+          'field.port': 'Port',
+          'field.cacheEntries': 'Cache Entries',
+          'field.minTtl': 'Min TTL (s)',
+          'field.maxTtl': 'Max TTL (s)',
+          'field.negativeTtl': 'Negative Max TTL (s)',
+          'field.localTtl': 'Local TTL (s)',
+          'upstreams.title': 'Upstream Servers',
+          'upstreams.desc': 'Queries that neither the cache nor the local names answer go to these servers.',
+          'field.servers': 'Servers (one per line)',
+          'field.strategy': 'Strategy',
+          'field.timeout': 'Per-server Timeout (ms)',
+          'value.race': 'race',
+          'value.order': 'order',
+          'hint.race': 'race: ask every server at once; the first valid answer wins.',
+          'hint.order': 'order: ask the servers in the listed order. A server that does not answer within the per-server timeout is joined by the next one, and is moved behind the others for 30 s to 10 min.',
+          'hint.timeout': 'The per-server timeout applies only to order: how long to wait for one server before also asking the next. It does not end the query, which gives up after 5 s.',
+          'hosts.title': 'Local Names',
+          'hosts.desc': 'These names are answered here and never sent upstream; reverse lookups (PTR) of their addresses are answered here too.',
+          'hosts.wildcard': 'A name starting with *. covers every name under the suffix: *.dev.lan answers a.dev.lan, not dev.lan itself.',
+          'hosts.new': 'New Local Name',
+          'hosts.edit': 'Edit {{name}}',
+          'field.name': 'Name',
+          'field.addresses': 'Addresses (comma or space separated)',
+          'field.hostEnabled': 'Enabled',
+          'col.name': 'Name',
+          'col.addresses': 'Addresses',
+          'col.enabled': 'State',
+          'value.enabled': 'Enabled',
+          'value.disabled': 'Disabled',
+          'listen.title': 'Listening',
+          'listen.desc': 'A UDP and a TCP socket on every listening address. An address that cannot be bound is tried again.',
+          'listen.problems': 'Problems',
+          'col.interface': 'Interface',
+          'col.address': 'Address',
+          'col.port': 'Port',
+          'col.state': 'State',
+          'value.listening': 'Listening',
+          'stats.title': 'Upstream Statistics',
+          'stats.desc': 'Queries and answer times per upstream server since the server started.',
+          'col.server': 'Server',
+          'server.demoted': 'Moved back',
+          'server.demotedHint': 'This server did not answer in time, so the other servers are asked first for a while.',
+          'col.sent': 'Sent',
+          'col.answered': 'Answered',
+          'col.failed': 'Failed',
+          'col.timeouts': 'Timeouts',
+          'col.average': 'Average',
+          'col.last': 'Last',
+          'total.forwarded': 'Forwarded',
+          'total.coalesced': 'Coalesced',
+          'total.failed': 'Failed',
+          'total.timeouts': 'Timeouts',
+          'lookup.title': 'Lookup Test',
+          'lookup.desc': 'Resolve a name the way a client\'s query is resolved and see which step answered.',
+          'field.lookupName': 'Name',
+          'field.lookupType': 'Type',
+          'lookup.source': 'Source',
+          'lookup.rcode': 'Rcode',
+          'lookup.elapsed': 'Elapsed',
+          'source.hosts': 'Local names',
+          'source.cache': 'Cache',
+          'source.upstream': 'Upstream',
+          'source.failed': 'Failed',
+          'col.type': 'Type',
+          'col.ttl': 'TTL',
+          'col.data': 'Data',
+          'empty.notRunning': 'The DNS server is not running.',
+          'empty.listeners': 'Not listening on any address.',
+          'empty.upstreams': 'No upstream servers.',
+          'empty.hosts': 'No local names yet.',
+          'empty.answers': 'The answer holds no records.',
+          'action.saveSettings': 'Save Settings',
+          'action.saveUpstreams': 'Save Upstreams',
+          'action.reload': 'Reload',
+          'action.addHost': 'Add Name',
+          'action.edit': 'Edit',
+          'action.delete': 'Delete',
+          'action.save': 'Save',
+          'action.cancel': 'Cancel',
+          'action.flush': 'Flush Cache',
+          'action.refresh': 'Refresh Status',
+          'action.lookup': 'Look Up',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
+          'confirm.deleteTitle': 'Delete local name?',
+          'confirm.deleteMessage': 'After {{name}} is deleted, queries for it go to the upstream servers.',
+          'toast.settingsSaved': 'Settings saved.',
+          'toast.upstreamsSaved': 'Upstream servers saved.',
+          'toast.hostSaved': 'Local name saved.',
+          'toast.hostDeleted': 'Deleted {{name}}.',
+          'toast.flushed': 'Cache flushed.',
+          'error.range': '{{field}} must be a whole number from {{min}} to {{max}}.',
+          'error.nameRequired': 'Enter a name.',
+          'error.addressesRequired': 'Enter at least one address.',
+          'error.nameTaken': '{{name}} maps to the same record as {{other}}; choose another name.',
+          'error.lookupName': 'Enter a name to look up.',
+          'unit.ms': '{{value}} ms'
+        }
+      };
+
+      // What the plugin uses when a record or a field is missing
+      // (plugins/dns_core/src/config.rs).
+      const RECORD_KEY = 'default';
+      const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 };
+      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000 };
+      const LOOKUP_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'PTR', 'HTTPS'];
+      const STATUS_REFRESH_MS = 5000;
+
+      const textBindings = [];
+      const attrBindings = [];
+      let statusKey = 'status.idle';
+      let settingsRecord = null;
+      let upstreamRecord = null;
+      let hostRecords = [];
+      let view = null;
+      let viewError = '';
+      let statusInFlight = false;
+      let editing = null;
+      let editorError = '';
+      let lookupResult = null;
+      let lookupError = '';
+      let pendingButton = null;
+      let pendingLabel = '';
+
+      function T(key, params) { return F.t(messages, key, params); }
+      function bindText(node, key, params) {
+        node.textContent = T(key, params);
+        textBindings.push({ node, key, params });
+        return node;
+      }
+      function bindAttr(node, attr, key, params) {
+        node.setAttribute(attr, T(key, params));
+        attrBindings.push({ node, attr, key, params });
+        return node;
+      }
+      function textNode(tag, opts, key, params) { return bindText(F.h(tag, opts || {}), key, params); }
+      function i18nButton(key, handler, secondary) { return bindText(F.button(T(key), handler, secondary), key); }
+      function mono(node) {
+        node.classList.add('veer-mono');
+        return node;
+      }
+      function input(value, placeholder, type) {
+        return F.h('input', { className: F.classes.input, attrs: { type: type || 'text', value, placeholder } });
+      }
+      function numberInput(spec) {
+        return mono(F.h('input', { className: F.classes.input, attrs: { type: 'number', min: String(spec.min), max: String(spec.max), step: '1', placeholder: String(spec.fallback) } }));
+      }
+      function checkbox(checked) {
+        return F.h('input', { className: F.classes.input, attrs: { type: 'checkbox', checked: !!checked } });
+      }
+      function field(labelKey, control, extraClass) {
+        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [textNode('span', null, labelKey), control]);
+      }
+      function checkField(labelKey, control, extraClass) {
+        return F.h('div', { className: F.classes.field + ' dns-check' + (extraClass ? ' ' + extraClass : '') }, [
+          F.h('label', null, [control, textNode('span', null, labelKey)])
+        ]);
+      }
+      function cardHead(titleKey, descKey, extra) {
+        return F.h('div', { className: F.classes.toolbar }, [
+          F.h('div', null, [
+            textNode('h2', { className: F.classes.title }, titleKey),
+            descKey ? textNode('p', { className: F.classes.description }, descKey) : null
+          ]),
+          extra || null
+        ]);
+      }
+      function empty(text) {
+        return F.h('p', { className: F.classes.description, text });
+      }
+      function note(text, error) {
+        return F.h('p', { className: 'dns-note' + (error ? ' is-error' : ''), text });
+      }
+      // A status pill whose tone comes from the value, not from its text.
+      function pill(text, tone) {
+        return F.h('span', { className: F.classes.status, text, attrs: { 'data-tone': tone } });
+      }
+      function words(text) {
+        return String(text || '').split(/[\s,]+/).map(function (item) { return item.trim(); }).filter(Boolean);
+      }
+      function count(value) {
+        return value == null ? '—' : Math.max(0, Number(value) || 0).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN');
+      }
+      function ms(value) {
+        const number = Number(value);
+        return Number.isFinite(number) ? T('unit.ms', { value: number >= 100 ? Math.round(number) : number.toFixed(1) }) : '—';
+      }
+
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so the buttons that make one are off. The
+      // status and lookup actions are queries and stay usable.
+      function readOnly() { return F.readOnly === true; }
+
+      // Record keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$. A local name's key
+      // is its name in lowercase, `*.` spelled `wildcard.`, other characters
+      // as `-`; a long name keeps its first 55 characters and a hash.
+      function hash(text) {
+        let value = 0x811c9dc5;
+        for (let i = 0; i < text.length; i++) {
+          value ^= text.charCodeAt(i);
+          value = Math.imul(value, 0x01000193) >>> 0;
+        }
+        return ('0000000' + value.toString(16)).slice(-8);
+      }
+      function hostKey(name) {
+        const text = String(name || '').trim().toLowerCase().replace(/\.+$/, '');
+        let key = text.replace(/^\*\./, 'wildcard.').replace(/[^a-z0-9_.-]+/g, '-');
+        if (!/^[a-z0-9]/.test(key)) key = 'n' + key;
+        if (key.length > 64) key = key.slice(0, 55) + '-' + hash(text);
+        return key;
+      }
+
+      // ---- elements -----------------------------------------------------
+
+      const status = F.status(T('status.idle'));
+      const kpiStrip = F.h('div', { className: F.classes.grid });
+      const numberFields = {
+        port: { label: 'field.port', min: 1, max: 65535, fallback: SETTINGS_DEFAULTS.port },
+        cache_entries: { label: 'field.cacheEntries', min: 0, max: 200000, fallback: SETTINGS_DEFAULTS.cache_entries },
+        min_ttl: { label: 'field.minTtl', min: 0, max: 3600, fallback: SETTINGS_DEFAULTS.min_ttl },
+        max_ttl: { label: 'field.maxTtl', min: 1, max: 604800, fallback: SETTINGS_DEFAULTS.max_ttl },
+        negative_max_ttl: { label: 'field.negativeTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.negative_max_ttl },
+        local_ttl: { label: 'field.localTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.local_ttl },
+        timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms }
+      };
+      const enabledInput = checkbox(false);
+      const interfacesInput = mono(input('', 'br-lan, br-guest'));
+      const numberInputs = {};
+      Object.keys(numberFields).forEach(function (name) { numberInputs[name] = numberInput(numberFields[name]); });
+      const serversInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '4', placeholder: '223.5.5.5\n119.29.29.29:53\n[2400:3200::1]:53' } }));
+      const strategySelect = F.h('select', { className: F.classes.input }, ['race', 'order'].map(function (value) {
+        const option = F.h('option', { text: T('value.' + value), attrs: { value } });
+        textBindings.push({ node: option, key: 'value.' + value });
+        return option;
+      }));
+      const hostNameInput = mono(input('', 'nas.lan / *.dev.lan'));
+      const hostAddressesInput = mono(input('', '192.168.1.10, fd00::10'));
+      const hostEnabledInput = checkbox(true);
+      const editorTitle = F.h('h3', { className: 'dns-section-title' });
+      const editorErrorBody = F.h('div');
+      const hostsBody = F.h('div', { className: F.classes.stack });
+      const listenBody = F.h('div', { className: F.classes.stack });
+      const statsBody = F.h('div', { className: F.classes.stack });
+      const lookupBody = F.h('div', { className: F.classes.stack });
+      const lookupNameInput = mono(input('', 'nas.lan'));
+      const lookupTypeSelect = F.h('select', { className: F.classes.input }, LOOKUP_TYPES.map(function (type) {
+        return F.h('option', { text: type, attrs: { value: type } });
+      }));
+
+      const saveSettingsButton = i18nButton('action.saveSettings', function () { saveSettings(); });
+      const reloadButton = i18nButton('action.reload', function () {
+        runTask(reloadButton, T('status.loading'), function () { return loadRecords(); }).catch(function (e) { notifyError(e); });
+      }, true);
+      const saveUpstreamsButton = i18nButton('action.saveUpstreams', function () { saveUpstreams(); });
+      const addHostButton = i18nButton('action.addHost', function () { openEditor(null); }, true);
+      const hostSaveButton = i18nButton('action.save', function () { saveHost(); });
+      const hostCancelButton = i18nButton('action.cancel', function () { closeEditor(); }, true);
+      const flushButton = i18nButton('action.flush', function () { flushCache(); }, true);
+      const refreshButton = i18nButton('action.refresh', function () {
+        runTask(refreshButton, T('status.loading'), function () { return loadStatus(); }).catch(function () {});
+      }, true);
+      const lookupButton = i18nButton('action.lookup', function () { lookup(); });
+      const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
+        editorTitle,
+        F.h('div', { className: 'dns-form-grid' }, [
+          field('field.name', hostNameInput),
+          field('field.addresses', hostAddressesInput, 'dns-wide'),
+          checkField('field.hostEnabled', hostEnabledInput)
+        ]),
+        editorErrorBody,
+        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [hostCancelButton, hostSaveButton])
+      ]);
+
+      // ---- buttons ------------------------------------------------------
+
+      function setBusy(button, busy, text) {
+        pendingButton = busy ? button : null;
+        pendingLabel = busy && text ? text : '';
+        syncButtons();
+      }
+      async function runTask(button, busyText, task) {
+        if (pendingButton) return;
+        setBusy(button, true, busyText);
+        try {
+          await task();
+        } finally {
+          setBusy(button, false);
+          F.requestResize();
+        }
+      }
+      function buttonState(button, labelKey, writes) {
+        F.setButtonState(button, {
+          label: button === pendingButton ? pendingLabel : T(labelKey),
+          busy: button === pendingButton,
+          disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+          title: writes && readOnly() ? T('hint.readOnly') : ''
+        });
+      }
+      function syncButtons() {
+        buttonState(saveSettingsButton, 'action.saveSettings', true);
+        buttonState(saveUpstreamsButton, 'action.saveUpstreams', true);
+        buttonState(addHostButton, 'action.addHost', true);
+        buttonState(hostSaveButton, 'action.save', true);
+        buttonState(flushButton, 'action.flush', true);
+        buttonState(reloadButton, 'action.reload', false);
+        buttonState(refreshButton, 'action.refresh', false);
+        buttonState(hostCancelButton, 'action.cancel', false);
+        buttonState(lookupButton, 'action.lookup', false);
+      }
+      function setStatus(key) {
+        statusKey = key;
+        status.textContent = T(key);
+      }
+
+      // ---- records ------------------------------------------------------
+
+      async function listResource(resource, limit) {
+        const response = await F.data.list(resource, { limit });
+        return response && Array.isArray(response.records) ? response.records : [];
+      }
+      function defaultRecord(records) {
+        return records.find(function (record) { return record && record.key === RECORD_KEY; }) || null;
+      }
+      async function loadRecords() {
+        const values = await Promise.all([listResource('settings', 1), listResource('upstreams', 16), listResource('hosts', 2048)]);
+        settingsRecord = defaultRecord(values[0]);
+        upstreamRecord = defaultRecord(values[1]);
+        hostRecords = values[2].filter(function (record) { return record && record.key; });
+        fillSettings();
+        fillUpstreams();
+        renderHosts();
+      }
+      function fillSettings() {
+        const data = Object.assign({}, SETTINGS_DEFAULTS, settingsRecord && settingsRecord.data || {});
+        enabledInput.checked = data.enabled === true;
+        interfacesInput.value = Array.isArray(data.listen_interfaces) ? data.listen_interfaces.join(', ') : '';
+        ['port', 'cache_entries', 'min_ttl', 'max_ttl', 'negative_max_ttl', 'local_ttl'].forEach(function (name) {
+          numberInputs[name].value = String(data[name]);
+        });
+      }
+      function fillUpstreams() {
+        const data = Object.assign({}, UPSTREAM_DEFAULTS, upstreamRecord && upstreamRecord.data || {});
+        serversInput.value = Array.isArray(data.servers) ? data.servers.join('\n') : '';
+        strategySelect.value = data.strategy === 'order' ? 'order' : 'race';
+        numberInputs.timeout_ms.value = String(data.timeout_ms);
+      }
+      // A number field: its default when empty, an error outside its range.
+      function wholeNumber(name) {
+        const spec = numberFields[name];
+        const text = numberInputs[name].value.trim();
+        if (text === '') return spec.fallback;
+        const value = Number(text);
+        if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
+          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+        }
+        return value;
+      }
+      async function saveRecord(button, resource, data, toastKey) {
+        if (pendingButton) return;
+        setBusy(button, true, T('status.saving'));
+        setStatus('status.saving');
+        try {
+          await F.data.upsert(resource, RECORD_KEY, data, { enabled: true });
+          await loadRecords();
+          setStatus('status.saved');
+          notify(T(toastKey));
+        } catch (e) {
+          setStatus('status.saveFailed');
+          notifyError(e);
+        } finally {
+          setBusy(button, false);
+          F.requestResize();
+        }
+        loadStatus();
+      }
+      function saveSettings() {
+        let data;
+        try {
+          data = Object.assign({}, settingsRecord && settingsRecord.data || {}, {
+            enabled: enabledInput.checked,
+            listen_interfaces: words(interfacesInput.value),
+            port: wholeNumber('port'),
+            cache_entries: wholeNumber('cache_entries'),
+            min_ttl: wholeNumber('min_ttl'),
+            max_ttl: wholeNumber('max_ttl'),
+            negative_max_ttl: wholeNumber('negative_max_ttl'),
+            local_ttl: wholeNumber('local_ttl')
+          });
+        } catch (e) {
+          notifyError(e);
+          return;
+        }
+        saveRecord(saveSettingsButton, 'settings', data, 'toast.settingsSaved');
+      }
+      function saveUpstreams() {
+        let data;
+        try {
+          data = Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
+            servers: words(serversInput.value),
+            strategy: strategySelect.value === 'order' ? 'order' : 'race',
+            timeout_ms: wholeNumber('timeout_ms')
+          });
+        } catch (e) {
+          notifyError(e);
+          return;
+        }
+        saveRecord(saveUpstreamsButton, 'upstreams', data, 'toast.upstreamsSaved');
+      }
+
+      // ---- local names --------------------------------------------------
+
+      function hostName(record) {
+        return String(record && record.data && record.data.name || record && record.key || '');
+      }
+      function hostEnabled(record) {
+        return record.enabled !== false && !(record.data && record.data.enabled === false);
+      }
+      function openEditor(record) {
+        editing = record ? { key: record.key, name: hostName(record) } : { key: '', name: '' };
+        editorError = '';
+        const data = record && record.data || {};
+        hostNameInput.value = editing.name;
+        hostAddressesInput.value = Array.isArray(data.addresses) ? data.addresses.join(', ') : '';
+        hostEnabledInput.checked = record ? hostEnabled(record) : true;
+        renderEditor();
+        hostNameInput.focus();
+      }
+      function closeEditor() {
+        editing = null;
+        editorError = '';
+        renderEditor();
+      }
+      function renderEditor() {
+        editor.hidden = !editing;
+        editorTitle.textContent = editing ? (editing.key ? T('hosts.edit', { name: editing.name }) : T('hosts.new')) : '';
+        if (editorError) editorErrorBody.replaceChildren(note(editorError, true)); else editorErrorBody.replaceChildren();
+        F.requestResize();
+      }
+      async function saveHost() {
+        if (!editing || pendingButton) return;
+        const name = hostNameInput.value.trim();
+        const addresses = words(hostAddressesInput.value);
+        editorError = !name ? T('error.nameRequired') : (!addresses.length ? T('error.addressesRequired') : '');
+        const key = hostKey(name);
+        const taken = hostRecords.find(function (record) { return record.key === key && record.key !== editing.key; });
+        if (!editorError && taken) editorError = T('error.nameTaken', { name, other: hostName(taken) });
+        if (editorError) {
+          renderEditor();
+          return;
+        }
+        const enabled = hostEnabledInput.checked;
+        const previous = editing.key;
+        setBusy(hostSaveButton, true, T('status.saving'));
+        setStatus('status.saving');
+        try {
+          await F.data.upsert('hosts', key, { name, addresses, enabled }, { enabled });
+          // A renamed entry moves to the key of its new name.
+          if (previous && previous !== key) await F.data.delete('hosts', previous);
+          editing = null;
+          editorError = '';
+          setStatus('status.saved');
+          notify(T('toast.hostSaved'));
+        } catch (e) {
+          editorError = F.errorText(e);
+          setStatus('status.saveFailed');
+        } finally {
+          setBusy(hostSaveButton, false);
+        }
+        renderEditor();
+        await reloadHosts();
+        loadStatus();
+      }
+      async function deleteHost(record) {
+        const name = hostName(record);
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.deleteTitle'),
+            message: T('confirm.deleteMessage', { name }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed) return;
+          await F.data.delete('hosts', record.key);
+          if (editing && editing.key === record.key) closeEditor();
+          notify(T('toast.hostDeleted', { name }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadHosts();
+        loadStatus();
+      }
+      async function reloadHosts() {
+        try {
+          hostRecords = (await listResource('hosts', 2048)).filter(function (record) { return record && record.key; });
+        } catch (e) {
+          notifyError(e);
+        }
+        renderHosts();
+      }
+      // F.table turns every cell into text; these rows hold pills and buttons.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      function nodeTable(headers, rows, roles) {
+        roles = roles || [];
+        return F.h('div', null, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, rows.map(function (row) {
+            return F.h('tr', null, row.map(function (value, index) {
+              const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index] === 'status') cell.className = F.classes.cellStatus;
+              if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              if (roles[index] === 'mono') cell.className = F.classes.mono;
+              return cell;
+            }));
+          }))
+        ])]);
+      }
+      function rowButton(labelKey, handler, danger) {
+        const button = F.button(T(labelKey), handler, true);
+        F.setButtonState(button, {
+          label: T(labelKey),
+          disabled: readOnly(),
+          title: readOnly() ? T('hint.readOnly') : '',
+          tone: danger ? 'danger' : ''
+        });
+        return button;
+      }
+      function renderHosts() {
+        hostsBody.replaceChildren();
+        if (!hostRecords.length) {
+          hostsBody.appendChild(empty(T('empty.hosts')));
+          F.requestResize();
+          return;
+        }
+        const sorted = hostRecords.slice().sort(function (a, b) { return hostName(a).localeCompare(hostName(b)); });
+        hostsBody.appendChild(nodeTable(
+          [T('col.name'), T('col.addresses'), T('col.enabled'), ''],
+          sorted.map(function (record) {
+            const data = record.data || {};
+            const enabled = hostEnabled(record);
+            return [
+              mono(F.h('span', { text: hostName(record) })),
+              mono(F.h('span', { text: Array.isArray(data.addresses) ? data.addresses.join(', ') : '' })),
+              pill(T(enabled ? 'value.enabled' : 'value.disabled'), enabled ? 'live' : 'off'),
+              F.h('div', { className: 'dns-row-actions' }, [
+                rowButton('action.edit', function () { openEditor(record); }),
+                rowButton('action.delete', function () { deleteHost(record); }, true)
+              ])
+            ];
+          }),
+          [null, null, 'status', 'actions']
+        ));
+        F.requestResize();
+      }
+
+      // ---- status -------------------------------------------------------
+
+      function statusRecord() { return view && view.status && typeof view.status === 'object' ? view.status : null; }
+      function statsRecord() { return view && view.stats && typeof view.stats === 'object' ? view.stats : null; }
+      async function loadStatus() {
+        if (statusInFlight) return;
+        statusInFlight = true;
+        try {
+          const response = await F.action('status', {});
+          view = response && response.result && typeof response.result === 'object' ? response.result : null;
+          viewError = '';
+        } catch (e) {
+          viewError = F.errorText(e);
+        } finally {
+          statusInFlight = false;
+          renderStatus();
+        }
+      }
+      function stat(labelKey, value) {
+        return F.stat(T(labelKey), value);
+      }
+      function renderKpis() {
+        const record = statusRecord();
+        const stats = statsRecord();
+        const state = record && record.state || '';
+        const tone = state === 'running' ? 'live' : (state === 'degraded' ? 'warn' : 'off');
+        const stateValue = F.h('span', { className: F.classes.statValue }, [state ? pill(T('state.' + state), tone) : '—']);
+        const lookups = stats ? Number(stats.cache_hits || 0) + Number(stats.cache_misses || 0) : 0;
+        const hitRate = lookups > 0 ? (Number(stats.cache_hits || 0) * 100 / lookups).toFixed(1) + '%' : '—';
+        const cache = stats && stats.cache ? count(stats.cache.entries) + ' / ' + count(stats.cache.capacity) : '—';
+        let answered = 0;
+        let total = 0;
+        (stats && Array.isArray(stats.upstreams) ? stats.upstreams : []).forEach(function (server) {
+          answered += Number(server.answered || 0);
+          total += Number(server.answered || 0) * Number(server.average_ms || 0);
+        });
+        kpiStrip.replaceChildren(
+          F.h('div', { className: F.classes.stat }, [F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }), stateValue]),
+          stat('kpi.queries', stats ? count(stats.queries) : '—'),
+          stat('kpi.hitRate', hitRate),
+          stat('kpi.cache', cache),
+          stat('kpi.latency', answered > 0 ? ms(total / answered) : '—')
+        );
+      }
+      function renderListeners() {
+        listenBody.replaceChildren();
+        const record = statusRecord();
+        if (viewError) listenBody.appendChild(note(viewError, true));
+        if (!record || record.state === 'disabled') {
+          listenBody.appendChild(empty(T('empty.notRunning')));
+          return;
+        }
+        const listeners = Array.isArray(record.listeners) ? record.listeners : [];
+        if (listeners.length) {
+          listenBody.appendChild(nodeTable(
+            [T('col.interface'), T('col.address'), T('col.port'), T('col.state')],
+            listeners.map(function (listener) {
+              return [
+                mono(F.h('span', { text: String(listener.interface || '—') })),
+                mono(F.h('span', { text: String(listener.address || '—') })),
+                mono(F.h('span', { text: String(listener.port || '—') })),
+                listener.listening ? pill(T('value.listening'), 'live') : F.h('span', { className: 'dns-error-text', text: String(listener.error || '—') })
+              ];
+            }),
+            [null, null, null, 'status']
+          ));
+        } else {
+          listenBody.appendChild(empty(T('empty.listeners')));
+        }
+        const problems = Array.isArray(record.problems) ? record.problems : [];
+        if (problems.length) {
+          listenBody.appendChild(textNode('h3', { className: 'dns-section-title' }, 'listen.problems'));
+          problems.forEach(function (problem) { listenBody.appendChild(note(String(problem))); });
+        }
+      }
+      function renderUpstreamStats() {
+        statsBody.replaceChildren();
+        const stats = statsRecord();
+        if (!stats) {
+          statsBody.appendChild(empty(T('empty.notRunning')));
+          return;
+        }
+        statsBody.appendChild(F.h('div', { className: F.classes.grid }, [
+          stat('total.forwarded', count(stats.forwarded)),
+          stat('total.coalesced', count(stats.coalesced)),
+          stat('total.failed', count(stats.failed)),
+          stat('total.timeouts', count(stats.timeouts))
+        ]));
+        const servers = Array.isArray(stats.upstreams) ? stats.upstreams : [];
+        if (!servers.length) {
+          statsBody.appendChild(empty(T('empty.upstreams')));
+          return;
+        }
+        statsBody.appendChild(nodeTable(
+          [T('col.server'), T('col.sent'), T('col.answered'), T('col.failed'), T('col.timeouts'), T('col.average'), T('col.last')],
+          servers.map(function (server) {
+            const answered = Number(server.answered || 0);
+            return [
+              F.h('span', { className: 'dns-server' }, [
+                mono(F.h('span', { text: String(server.server || '—') })),
+                server.demoted
+                  ? F.h('span', { className: F.classes.status + ' dns-demoted', text: T('server.demoted'), attrs: { 'data-tone': 'warn', title: T('server.demotedHint') } })
+                  : null
+              ]),
+              count(server.sent),
+              count(server.answered),
+              count(server.failed),
+              count(server.timeouts),
+              answered > 0 ? ms(server.average_ms) : '—',
+              answered > 0 ? ms(server.last_ms) : '—'
+            ];
+          })
+        ));
+      }
+      function renderStatus() {
+        renderKpis();
+        renderListeners();
+        renderUpstreamStats();
+        F.requestResize();
+      }
+      async function flushCache() {
+        await runTask(flushButton, T('action.flush'), async function () {
+          try {
+            // An apply action returns no result over HTTP: read the status again.
+            await F.action('flush_cache', {});
+            notify(T('toast.flushed'));
+          } catch (e) {
+            notifyError(e);
+          }
+        });
+        loadStatus();
+      }
+
+      // ---- lookup -------------------------------------------------------
+
+      async function lookup() {
+        const name = lookupNameInput.value.trim();
+        lookupResult = null;
+        lookupError = name ? '' : T('error.lookupName');
+        if (!name) {
+          renderLookup();
+          return;
+        }
+        await runTask(lookupButton, T('action.lookup'), async function () {
+          try {
+            const response = await F.action('lookup', { name, type: lookupTypeSelect.value });
+            lookupResult = response && response.result && typeof response.result === 'object' ? response.result : {};
+          } catch (e) {
+            lookupError = F.errorText(e);
+          }
+        });
+        renderLookup();
+        loadStatus();
+      }
+      function renderLookup() {
+        lookupBody.replaceChildren();
+        if (lookupError) lookupBody.appendChild(note(lookupError, true));
+        const result = lookupResult;
+        if (!result) {
+          F.requestResize();
+          return;
+        }
+        const source = result.source ? T('source.' + result.source) : '—';
+        lookupBody.appendChild(F.h('div', { className: F.classes.grid }, [
+          F.stat(T('lookup.source'), result.server ? source + ' · ' + result.server : source),
+          F.stat(T('lookup.rcode'), result.rcode || '—'),
+          F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms))
+        ]));
+        const answers = Array.isArray(result.answers) ? result.answers : [];
+        if (answers.length) {
+          lookupBody.appendChild(nodeTable(
+            [T('col.type'), T('col.ttl'), T('col.data')],
+            answers.map(function (answer) {
+              return [answer.type, answer.ttl, mono(F.h('span', { text: String(answer.data == null ? '' : answer.data) }))];
+            })
+          ));
+        } else {
+          lookupBody.appendChild(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
+        }
+        F.requestResize();
+      }
+
+      // ---- page ---------------------------------------------------------
+
+      function refreshI18n() {
+        textBindings.forEach(function (item) { item.node.textContent = T(item.key, item.params); });
+        attrBindings.forEach(function (item) { item.node.setAttribute(item.attr, T(item.key, item.params)); });
+        status.textContent = T(statusKey);
+        syncButtons();
+        renderEditor();
+        renderHosts();
+        renderStatus();
+        renderLookup();
+      }
+      F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); });
+      lookupNameInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') lookup();
+      });
+
+      const page = F.h('main', { className: F.classes.page + ' dns-page' }, [
+        F.stack([
+          F.h('section', { className: 'veer-context' }, [
+            F.h('div', { className: F.classes.toolbar }, [
+              F.h('div', null, [textNode('p', { className: F.classes.description }, 'desc')]),
+              status
+            ])
+          ]),
+          kpiStrip,
+          F.card([
+            cardHead('settings.title', 'settings.desc'),
+            F.h('div', { className: 'dns-form-grid' }, [
+              checkField('field.enabled', enabledInput, 'dns-full'),
+              field('field.interfaces', interfacesInput, 'dns-wide'),
+              field('field.port', numberInputs.port),
+              field('field.cacheEntries', numberInputs.cache_entries),
+              field('field.minTtl', numberInputs.min_ttl),
+              field('field.maxTtl', numberInputs.max_ttl),
+              field('field.negativeTtl', numberInputs.negative_max_ttl),
+              field('field.localTtl', numberInputs.local_ttl)
+            ]),
+            F.h('div', { className: F.classes.toolbar }, [reloadButton, saveSettingsButton])
+          ]),
+          F.card([
+            cardHead('upstreams.title', 'upstreams.desc'),
+            F.h('div', { className: 'dns-form-grid' }, [
+              field('field.servers', serversInput, 'dns-wide'),
+              F.h('div', { className: F.classes.stack + ' dns-wide' }, [
+                field('field.strategy', strategySelect),
+                field('field.timeout', numberInputs.timeout_ms)
+              ]),
+              F.h('ul', { className: 'dns-hints dns-full' }, [
+                textNode('li', null, 'hint.race'),
+                textNode('li', null, 'hint.order'),
+                textNode('li', null, 'hint.timeout')
+              ])
+            ]),
+            F.h('div', { className: F.classes.toolbar }, [saveUpstreamsButton])
+          ]),
+          F.card([
+            cardHead('hosts.title', 'hosts.desc', addHostButton),
+            textNode('p', { className: F.classes.description }, 'hosts.wildcard'),
+            editor,
+            hostsBody
+          ]),
+          F.card([
+            cardHead('listen.title', 'listen.desc'),
+            listenBody
+          ]),
+          F.card([
+            cardHead('stats.title', 'stats.desc', F.h('div', { className: 'dns-head-actions' }, [flushButton, refreshButton])),
+            statsBody
+          ]),
+          F.card([
+            cardHead('lookup.title', 'lookup.desc'),
+            F.h('div', { className: 'dns-lookup-row' }, [
+              field('field.lookupName', lookupNameInput),
+              field('field.lookupType', lookupTypeSelect),
+              lookupButton
+            ]),
+            lookupBody
+          ])
+        ])
+      ]);
+
+      document.body.replaceChildren(page);
+      syncButtons();
+      fillSettings();
+      fillUpstreams();
+      renderHosts();
+      renderStatus();
+      if (F.headerActions) F.headerActions([saveSettingsButton]);
+      setStatus('status.loading');
+      loadRecords()
+        .then(function () { setStatus('status.idle'); })
+        .catch(function (e) { setStatus('status.idle'); notifyError(e); })
+        .finally(F.requestResize);
+      loadStatus();
+      // The status is read every few seconds while the page is visible, at
+      // once when it becomes visible again, and never while it is hidden.
+      const statusTimer = window.setInterval(function () {
+        if (document.visibilityState !== 'hidden') loadStatus();
+      }, STATUS_REFRESH_MS);
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') loadStatus();
+      });
+      window.addEventListener('pagehide', function () {
+        window.clearInterval(statusTimer);
+      });
+    })();
+  </script>
+</body>
+</html>

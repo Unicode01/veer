@@ -14,6 +14,7 @@ members = [
     "sdk/native/rust/veer-plugin",
     "sdk/native/worker",
     "sdk/native/examples/echo",
+    "plugins/dns_core",
     "plugins/firewall",
     "plugins/lan_core",
     "plugins/packet_observer",
