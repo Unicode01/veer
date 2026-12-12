@@ -77,10 +77,21 @@ fn sockaddr_ll(ifindex: i32, protocol: u16, dst_mac: Option<&[u8]>) -> libc::soc
     addr
 }
 
+/// `PACKET_IGNORE_OUTGOING` (linux/if_packet.h, Linux 4.20).
+const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+
 /// Go `openPacketListenerSocket` after the interface lookup:
 /// `AF_PACKET`/`SOCK_RAW`/`ETH_P_ALL`, `SO_RCVTIMEO`, `PACKET_MR_ALLMULTI`
 /// then `PACKET_MR_PROMISC` membership, bound to ifindex, filter attached.
 /// Unlike Go's `unix.Socket` the descriptor is close-on-exec.
+///
+/// Not in Go: the socket hears only what the interface receives. The
+/// listeners answer clients, so they have no use for what the interface
+/// sends, and an `ETH_P_ALL` socket that does not say so makes the kernel
+/// clone every frame the interface transmits to run the filter on it
+/// (dev_queue_xmit_nit), forwarded traffic included. On a bridge port it
+/// also heard the other ports' broadcasts on their way out and answered
+/// them a second time, out of the wrong port.
 pub(crate) fn open_packet_listener(
     ifindex: i32,
     timeout: Duration,
@@ -107,6 +118,9 @@ pub(crate) fn open_packet_listener(
     if rc != 0 {
         return Err(errno_error());
     }
+    // Kernels before 4.20 do not have the option; the socket then hears
+    // both directions as it always did.
+    let _ = setsockopt(raw, libc::SOL_PACKET, PACKET_IGNORE_OUTGOING, &(1 as libc::c_int));
     if !filter.is_empty() {
         let mut insts: Vec<libc::sock_filter> = filter
             .iter()
