@@ -104,6 +104,12 @@ impl PluginControlVM {
         ))
     }
 
+    /// How much longer the restart backoff holds back a new instance (zero
+    /// when it does not).
+    pub fn plugin_host_restart_wait(&self, now: Instant) -> Duration {
+        self.current.lock().host_restart_after.as_ref().map(|(after, _)| after.saturating_duration_since(now)).unwrap_or_default()
+    }
+
     /// Go `notePluginHostStarted`.
     pub fn note_plugin_host_started(&self) {
         let mut current = self.current.lock();

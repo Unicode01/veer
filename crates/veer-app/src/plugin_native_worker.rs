@@ -76,6 +76,10 @@ pub struct PluginNativeInstanceHooks {
     /// None is Go's nil slice (`null` in the LOAD config: the worker then
     /// serves all of them).
     pub local_methods: Option<Vec<String>>,
+    /// Receives the exit error when the instance's dedicated worker exits
+    /// without the host stopping it (see
+    /// `PluginNativeWorker::restarts_plugins_on_exit`).
+    pub exit: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 /// What Go's `pluginNativeWorkerPool.mu` guarded.

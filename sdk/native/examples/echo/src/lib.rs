@@ -1,6 +1,6 @@
 //! A minimal native plugin. The host's conformance tests use it to check
-//! loading, message delivery, host calls, errors, panics, crashes, timeouts
-//! and wake messages.
+//! loading, message delivery, host calls, errors, panics, crashes, worker
+//! restarts, timeouts and wake messages.
 
 use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value, ValueExt};
 
@@ -12,6 +12,7 @@ pub struct Echo {
 impl Plugin for Echo {
     fn create(host: &Host, config: &Value) -> Result<Self> {
         host.debug(&format!("echo created for {}", config.path("plugin.id").as_str().unwrap_or("?")));
+        record_start(config.str_of("root"));
         Ok(Echo { reconciles: 0, counted: 0 })
     }
 
@@ -20,6 +21,9 @@ impl Plugin for Echo {
             MsgKind::Reconcile => {
                 self.reconciles += 1;
                 host.call("kv.set", json!(["reconciles", self.reconciles]))?;
+                // Which worker process ran it, so tests see a new worker's
+                // reconcile.
+                host.call("kv.set", json!(["reconcile_pid", std::process::id()]))?;
                 Ok(Outcome::Done)
             }
             MsgKind::Action => self.action(host, msg),
@@ -115,6 +119,24 @@ impl Echo {
     }
 }
 
+/// For the host's restart tests: appends the start time (Unix ms) to the
+/// file `starts` in the plugin's directory, then aborts the worker if the
+/// file `crash_on_start` is there.
+fn record_start(root: &str) {
+    if root.is_empty() {
+        return;
+    }
+    let dir = std::path::Path::new(root);
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis()).unwrap_or(0);
+    if let Ok(mut starts) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("starts")) {
+        use std::io::Write;
+        let _ = writeln!(starts, "{millis}");
+    }
+    if dir.join("crash_on_start").exists() {
+        std::process::abort();
+    }
+}
+
 export_plugin!(Echo, "native_echo");
 
 #[cfg(test)]
@@ -129,7 +151,11 @@ mod tests {
         let mut echo = Echo::create(&host, &json!({"plugin": {"id": "native_echo"}})).unwrap();
         echo.handle(&host, &Message::new(MsgKind::Reconcile, "onReconcile", json!({}))).unwrap();
         echo.handle(&host, &Message::new(MsgKind::Reconcile, "onReconcile", json!({}))).unwrap();
-        assert_eq!(mock.calls_to("kv.set"), vec![json!(["reconciles", 1]), json!(["reconciles", 2])]);
+        let pid = std::process::id();
+        assert_eq!(
+            mock.calls_to("kv.set"),
+            vec![json!(["reconciles", 1]), json!(["reconcile_pid", pid]), json!(["reconciles", 2]), json!(["reconcile_pid", pid])]
+        );
     }
 
     #[test]

@@ -114,6 +114,9 @@ pub struct PluginNativeWorker {
     /// Go `doneOnce`.
     finished: AtomicBool,
     stopping: AtomicBool,
+    /// The host stopped the worker because a plugin in it misbehaved
+    /// (`stop_broken`), not because the worker was to go away.
+    broken: AtomicBool,
 }
 
 impl std::fmt::Debug for PluginNativeWorker {
@@ -168,6 +171,7 @@ pub fn start_plugin_native_worker(pool: &Arc<PluginNativeWorkerPool>, group: &st
         exit_err: Mutex::new(None),
         finished: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
+        broken: AtomicBool::new(false),
     });
     if pool.cfg.is_some() {
         // A delegated service cgroup can only enable controllers for the
@@ -305,16 +309,36 @@ impl PluginNativeWorker {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
-        *self.exit_err.lock() = Some(format!("{:#}", plugin_host_process_error(err)));
+        let text = format!("{:#}", plugin_host_process_error(err));
+        *self.exit_err.lock() = Some(text.clone());
         self.done.set();
         self.conn.close();
         let instances: Vec<Arc<PluginNativeInstanceEntry>> = self.instances.lock().values().cloned().collect();
-        for instance in instances {
+        for instance in &instances {
             instance.conn.close();
         }
         if let (Some(pool), Some(me)) = (self.pool.upgrade(), self.arc()) {
             pool.forget(&me);
         }
+        if self.restarts_plugins_on_exit() {
+            for instance in &instances {
+                if let Some(exit) = &instance.hooks.exit {
+                    exit(text.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether the plugins of this worker are started again when it exits
+    /// now: a dedicated worker that ended by itself, or that the host
+    /// stopped because a plugin in it misbehaved (`stop_broken`). The
+    /// plugin in it may do its work on threads of its own, which no handler
+    /// restarts. Shared and group workers come back with the next handler,
+    /// and a worker the host retired (reload, shutdown, a newer worker for
+    /// the group) is the host's to replace.
+    pub fn restarts_plugins_on_exit(&self) -> bool {
+        let retired = self.stopping.load(Ordering::SeqCst) && !self.broken.load(Ordering::SeqCst);
+        plugin_native_exit_restarts_plugins(&self.group, retired)
     }
 
     /// Go `readLoop`: serves the control socket.
@@ -439,7 +463,7 @@ impl PluginNativeWorker {
                     return Err((self.failure(), false));
                 }
                 if plugin_native_deadline_exceeded(&err) {
-                    self.stop("plugin load timed out");
+                    self.stop_broken("plugin load timed out");
                     return Err((plugin_host_process_error(Some(anyhow!("loading native plugin {} timed out", plugin.id()))), false));
                 }
                 return Err((plugin_host_process_error(Some(anyhow!("load native plugin {}: {}", plugin.id(), plugin_native_io_text(&err)))), false));
@@ -447,7 +471,7 @@ impl PluginNativeWorker {
         };
         if frame.frame_type != PLUGIN_NATIVE_FRAME_LOADED || frame.reference != request_id {
             fail();
-            self.stop("protocol violation");
+            self.stop_broken("protocol violation");
             return Err((
                 plugin_host_process_error(Some(anyhow!("plugin worker {} answered LOAD with frame type {}", self.group, frame.frame_type))),
                 false,
@@ -467,8 +491,27 @@ impl PluginNativeWorker {
         ))
     }
 
-    /// Go `stop`: SHUTDOWN, a grace period, then SIGKILL.
+    /// Go `stop`: SHUTDOWN, a grace period, then SIGKILL. The worker is
+    /// retired: nothing in it is started again because of this.
     pub fn stop(&self, reason: &str) {
+        self.stop_worker(reason, false);
+    }
+
+    /// `stop` for a worker that has to go because a plugin in it misbehaved
+    /// (a handler or a load that timed out, too many host calls, a broken
+    /// frame): the plugins of a dedicated worker are started again as after
+    /// an exit of its own (`restarts_plugins_on_exit`).
+    pub fn stop_broken(&self, reason: &str) {
+        self.stop_worker(reason, true);
+    }
+
+    fn stop_worker(&self, reason: &str, broken: bool) {
+        // Marked before `stopping`: the worker may end at any moment after
+        // that, and `finish` reads both. A worker already being retired
+        // stays retired.
+        if broken && !self.stopping.load(Ordering::SeqCst) {
+            self.broken.store(true, Ordering::SeqCst);
+        }
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -499,6 +542,12 @@ impl PluginNativeWorker {
         }
         state
     }
+}
+
+/// The rule of [`PluginNativeWorker::restarts_plugins_on_exit`] for a worker
+/// of `group` that the host retired (`retired`) or that ended otherwise.
+pub fn plugin_native_exit_restarts_plugins(group: &str, retired: bool) -> bool {
+    !retired && group.starts_with("dedicated:")
 }
 
 /// The LOAD config of an instance (Go's `json.Marshal(map[string]any{...})`).
@@ -649,7 +698,7 @@ impl PluginNativeInstance {
                     if plugin_native_deadline_exceeded(&err) {
                         self.note_worker_failure(&format!("its {handler} handler timed out"));
                         if let Some(worker) = &self.worker {
-                            worker.stop("plugin handler timed out");
+                            worker.stop_broken("plugin handler timed out");
                         }
                         return Err(plugin_host_process_error(Some(anyhow!("native plugin {} handler {} timed out", self.plugin_id, handler))));
                     }
@@ -679,7 +728,7 @@ impl PluginNativeInstance {
                     if served > PLUGIN_NATIVE_MAX_CALLS_PER_EVENT {
                         self.note_worker_failure("it exceeded the host call limit");
                         if let Some(worker) = &self.worker {
-                            worker.stop("plugin exceeded the host call limit");
+                            worker.stop_broken("plugin exceeded the host call limit");
                         }
                         return Err(plugin_host_process_error(Some(anyhow!(
                             "native plugin {} exceeded {} host calls in one handler",
@@ -712,7 +761,7 @@ impl PluginNativeInstance {
                 }
                 other => {
                     if let Some(worker) = &self.worker {
-                        worker.stop("protocol violation");
+                        worker.stop_broken("protocol violation");
                     }
                     return Err(plugin_host_process_error(Some(anyhow!("native plugin {} sent unexpected frame type {other}", self.plugin_id))));
                 }
@@ -758,7 +807,7 @@ impl PluginNativeInstance {
                 Err(err) => {
                     if plugin_native_deadline_exceeded(&err) {
                         if let Some(worker) = &self.worker {
-                            worker.stop("plugin unload timed out");
+                            worker.stop_broken("plugin unload timed out");
                         }
                     }
                     return;

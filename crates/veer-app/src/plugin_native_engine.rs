@@ -7,6 +7,7 @@
 //! permission checks and validation as every other plugin.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,38 @@ use crate::plugin_native_worker::{is_plugin_native_unsupported, PluginNativeInst
 pub struct PluginControlVmNative {
     instance: Mutex<Option<Arc<PluginNativeInstance>>>,
     deferred: Mutex<Vec<PluginControlEvent>>,
+    /// Set while a thread brings the plugin back after its dedicated worker
+    /// exited (see [`restart_plugin_after_worker_exit`]).
+    restarting: AtomicBool,
+    /// When the plugin's dedicated worker last ended and the wait that
+    /// followed (see [`PluginControlVmNative::restart_wait_after_exit`]).
+    last_exit: Mutex<Option<(Instant, Duration)>>,
 }
 
+/// How long after one end of a plugin's dedicated worker the next one still
+/// counts as following it. Longer than the longest wait plus the time a
+/// plugin needs to start, so a plugin that keeps dying stays at that wait.
+pub const PLUGIN_NATIVE_EXIT_STREAK: Duration = Duration::from_secs(120);
+
 impl PluginControlVmNative {
+    /// The least wait before the restart that follows the end of the
+    /// plugin's dedicated worker at `now`: 250 ms, doubling up to 30 s for
+    /// each end that follows the one before within
+    /// [`PLUGIN_NATIVE_EXIT_STREAK`]. The restart backoff of the VM alone
+    /// does not slow such a plugin down: a reconcile that succeeds clears
+    /// it, so a worker that dies soon after every start would be started
+    /// four times a second.
+    pub fn restart_wait_after_exit(&self, now: Instant) -> Duration {
+        use crate::plugin_host_runtime::{PLUGIN_HOST_RESTART_MAX_BACKOFF, PLUGIN_HOST_RESTART_MIN_BACKOFF};
+        let mut last = self.last_exit.lock();
+        let wait = match *last {
+            Some((at, wait)) if now.saturating_duration_since(at) < PLUGIN_NATIVE_EXIT_STREAK => (wait * 2).min(PLUGIN_HOST_RESTART_MAX_BACKOFF),
+            _ => PLUGIN_HOST_RESTART_MIN_BACKOFF,
+        };
+        *last = Some((now, wait));
+        wait
+    }
+
     /// The current instance (tests).
     pub fn instance(&self) -> Option<Arc<PluginNativeInstance>> {
         self.instance.lock().clone()
@@ -238,6 +268,17 @@ pub fn native_instance_for(vm: &Arc<PluginControlVM>, plugin: &LoadedPlugin, dea
             }
         })),
         local_methods: Some(rt.native_worker_local_methods()),
+        // The plugin's control instance brings it back when its dedicated
+        // worker exits; the instances of worker.dispatch come back with
+        // their next handler.
+        exit: (vm.mode == "control").then(|| {
+            let exit_vm = Arc::downgrade(vm);
+            Arc::new(move |reason: String| {
+                if let Some(vm) = exit_vm.upgrade() {
+                    restart_plugin_after_worker_exit(&vm, &reason);
+                }
+            }) as Arc<dyn Fn(String) + Send + Sync>
+        }),
     };
     let instance = match pool.load(plugin, hooks, deadline) {
         Ok(instance) => instance,
@@ -260,6 +301,93 @@ pub fn drop_native_instance(vm: &PluginControlVM) {
     if let Some(instance) = instance {
         instance.unload(Instant::now() + Duration::from_secs(2));
     }
+}
+
+/// Brings a plugin back after its dedicated worker ended without the host
+/// retiring it: it exited or was killed, or the host stopped it because the
+/// plugin misbehaved. A plugin that works on threads of its own (a DNS
+/// server) has no next handler to start a new instance, so a thread does
+/// it: [`note_plugin_worker_exit`], then [`restart_plugin_until_reconciled`].
+/// While one thread does that for the VM, later ends (a new worker dying
+/// while it starts) are left to that thread.
+pub fn restart_plugin_after_worker_exit(vm: &Arc<PluginControlVM>, reason: &str) {
+    if vm.stopped() || vm.native.restarting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut wait = note_plugin_worker_exit(vm, reason);
+    let runner = vm.clone();
+    let spawned = std::thread::Builder::new().name(format!("plugin-restart-{}", vm.plugin_id)).spawn(move || loop {
+        restart_plugin_until_reconciled(&runner, wait);
+        runner.native.restarting.store(false, Ordering::SeqCst);
+        // A worker that ended before the flag was cleared found it set and
+        // left the restart to this thread.
+        let ended = runner.native.instance().and_then(|instance| instance.worker.clone()).filter(|worker| worker.done.is_set() && worker.restarts_plugins_on_exit());
+        let Some(worker) = ended else { return };
+        if runner.stopped() || runner.native.restarting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        wait = note_plugin_worker_exit(&runner, &format!("{:#}", worker.failure()));
+    });
+    if let Err(err) = spawned {
+        log::printf!("plugin {} could not be restarted: {}", vm.plugin_id, err);
+        vm.native.restarting.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Logs the end of a plugin's dedicated worker, counts it as a failure for
+/// the restart backoff, and returns the least wait before the restart.
+fn note_plugin_worker_exit(vm: &PluginControlVM, reason: &str) -> Duration {
+    log::printf!("plugin {} worker exited unexpectedly, restarting the plugin: {}", vm.plugin_id, reason);
+    vm.note_plugin_host_failure(Some(&anyhow!("{reason}")));
+    vm.native.restart_wait_after_exit(Instant::now())
+}
+
+/// Runs the plugin's reconcile once the restart backoff allows a new
+/// instance and at least `first_wait` passed, which starts a new worker and
+/// instance for it; tries again after a failure, once the backoff allows
+/// and a wait that doubles from `first_wait` up to 30 s passed, so a plugin
+/// that keeps failing does not spin. Ends when the reconcile succeeds or
+/// the VM is no longer the plugin's (disabled, unloaded, replaced, or the
+/// runtime closed).
+fn restart_plugin_until_reconciled(vm: &Arc<PluginControlVM>, first_wait: Duration) {
+    use crate::plugin_host_runtime::{PLUGIN_HOST_RESTART_MAX_BACKOFF, PLUGIN_HOST_RESTART_MIN_BACKOFF};
+    let mut retry_delay = first_wait;
+    loop {
+        let wait = vm.plugin_host_restart_wait(Instant::now()).max(retry_delay);
+        if vm.done.wait_timeout(wait) || vm.stopped() {
+            return;
+        }
+        let Some(rt) = vm.rt.upgrade() else { return };
+        let Some(result) = reconcile_restarted_plugin(vm, &rt) else { return };
+        match result {
+            Ok(()) => return,
+            Err(err) => {
+                retry_delay = (retry_delay * 2).clamp(PLUGIN_HOST_RESTART_MIN_BACKOFF, PLUGIN_HOST_RESTART_MAX_BACKOFF);
+                log::printf!("plugin {} restart failed, trying again: {:#}", vm.plugin_id, err);
+            }
+        }
+    }
+}
+
+/// The plugin's part of a reconcile pass, as activation runs it: its
+/// reconcile handler, then its runtime_apply resources when it loads no
+/// eBPF objects. It takes the plugin mutation gate and the reconcile lock
+/// of the process manager, as a pass does, so it does not run inside an API
+/// change or another pass. None when the VM is no longer the plugin's.
+fn reconcile_restarted_plugin(vm: &Arc<PluginControlVM>, rt: &PluginControlManager) -> Option<Result<()>> {
+    let pm = crate::plugin_control_runtime::plugin_control_process_manager(Some(rt));
+    let _change = pm.as_deref().map(|pm| pm.enter_plugin_change());
+    let _reconcile = pm.as_deref().map(|pm| pm.plugin_reconcile_mu.lock());
+    let plugin = {
+        let st = rt.mu.lock();
+        let current = st.control_vms.as_ref().and_then(|vms| vms.get(&vm.plugin_id)).is_some_and(|current| Arc::ptr_eq(current, vm));
+        if st.closed || !current || vm.stopped() {
+            return None;
+        }
+        st.plugins.as_ref().and_then(|plugins| plugins.get(&vm.plugin_id)).cloned()?
+    };
+    let result = rt.run_plugin_control(&plugin, PluginControlEvent::kind("reconcile"), true);
+    Some(result.and_then(|()| if plugin.objects.is_empty() { rt.apply_runtime_resources_for_reconcile(&plugin) } else { Ok(()) }))
 }
 
 /// Go `pluginHostFatalError` (re-exported where the VM loop calls it).
