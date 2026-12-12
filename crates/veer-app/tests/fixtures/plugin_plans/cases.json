@@ -501,7 +501,7 @@
   ]
  },
  {
-  "name": "dns/sorted",
+  "name": "dns/order_kept",
   "kind": "dns",
   "values": [
    "2001:db8::2",

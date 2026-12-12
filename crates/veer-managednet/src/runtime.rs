@@ -465,8 +465,9 @@ fn build_managed_network_dhcpv4_reservations(items: &[ManagedNetworkReservation]
     out
 }
 
-/// Go `normalizeManagedNetworkIPv4DNSServers`: split on `, ; \n \r \t` and
-/// space, IPv4 only, deduplicated, at most 8, sorted as strings.
+/// Split on `, ; \n \r \t` and space, IPv4 only, deduplicated, at most 8,
+/// in the order given: clients ask the first server first, so the order is
+/// the caller's to choose (the Go daemon sorted them as strings).
 pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<Vec<String>> {
     let value = value.trim();
     if value.is_empty() {
@@ -489,7 +490,6 @@ pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<
             return Err(anyhow!("ipv4_dns_servers cannot contain more than {} addresses", MANAGED_NETWORK_MAX_IPV4_DNS_SERVERS));
         }
     }
-    out.sort();
     Ok(out)
 }
 

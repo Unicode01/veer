@@ -220,8 +220,9 @@ pub fn plugin_ipv6_assignment_plan_record_to_item(record: &PluginRecord, existin
     (item, String::new())
 }
 
-/// Go `normalizePluginIPv6DNSServers`: distinct global IPv6 unicast
-/// addresses, at most 8, sorted.
+/// Distinct global IPv6 unicast addresses, at most 8, in the order given:
+/// clients ask the first server first, so the order is the plugin's to
+/// choose (the Go daemon sorted them).
 pub fn normalize_plugin_ipv6_dns_servers(values: &[String]) -> Result<GoSlice<String>> {
     if values.is_empty() {
         return Ok(GoSlice::nil());
@@ -252,7 +253,6 @@ pub fn normalize_plugin_ipv6_dns_servers(values: &[String]) -> Result<GoSlice<St
             return Err(anyhow!("dns_servers cannot contain more than 8 addresses"));
         }
     }
-    out.sort();
     Ok(GoSlice::from_vec(out))
 }
 

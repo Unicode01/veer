@@ -1,6 +1,9 @@
 //! Group 3c-10's plugin plans against the Go daemon:
 //! tests/fixtures/plugin_plans/cases.json holds the cases and results.jsonl
 //! what Go makes of each (tests/gocompat/plugin_plans_fixture_test.go.txt).
+//! One thing differs from Go on purpose since lan_core 1.6.0: handed-out
+//! DNS servers keep the order the plan gives them (Go sorted them), and the
+//! three results that show it were changed by hand.
 //! The dhcpv4, egress NAT and IPv6 assignment compilers (with their
 //! unexported fields), the synthetic IDs, the IPv6 subnet, gateway and DNS
 //! helpers and the plan deadlines must match byte for byte.

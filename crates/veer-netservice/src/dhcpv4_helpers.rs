@@ -11,6 +11,12 @@ use crate::types::InterfaceInfo;
 
 pub(crate) use veer_sys::netutil::{canonical_ip_literal, parse_ip_literal};
 
+/// Trimmed, non-empty and unique, in the order given.
+pub(crate) fn dedupe_strings(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.iter().map(|item| item.trim()).filter(|item| !item.is_empty() && seen.insert(*item)).map(str::to_string).collect()
+}
+
 /// Go `sortAndDedupeStrings`: trimmed, non-empty, unique, sorted.
 pub(crate) fn sort_and_dedupe_strings(items: &[String]) -> Vec<String> {
     let mut seen = HashSet::with_capacity(items.len());
