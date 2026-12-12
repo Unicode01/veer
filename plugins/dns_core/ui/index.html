@@ -9,6 +9,7 @@
     .dns-form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .dns-form-grid > .dns-wide { grid-column: span 2; }
     .dns-form-grid > .dns-full { grid-column: 1 / -1; }
+    .dns-form-grid > .dns-top { align-self: start; }
     .dns-check { display: flex; align-items: center; min-height: 32px; }
     .dns-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .dns-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
@@ -25,6 +26,8 @@
     .dns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; }
     .dns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .dns-list-state { gap: 2px; white-space: normal; }
+    .dns-editor [hidden] { display: none; }
     @media (max-width: 960px) {
       .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
@@ -72,7 +75,7 @@
           'field.negativeTtl': '否定应答最大 TTL（秒）',
           'field.localTtl': '本地名称 TTL（秒）',
           'upstreams.title': '上游服务器',
-          'upstreams.desc': '本机缓存和本地名称回答不了的查询转发给这些服务器。',
+          'upstreams.desc': '本机缓存、本地名称和规则集回答不了的查询转发给这些服务器（default 组）。',
           'field.servers': '服务器（每行一个）',
           'field.strategy': '策略',
           'field.timeout': '单台超时（毫秒）',
@@ -103,7 +106,7 @@
           'col.state': '状态',
           'value.listening': '监听中',
           'stats.title': '上游统计',
-          'stats.desc': '服务启动以来每台上游服务器的查询数和应答延迟。',
+          'stats.desc': '服务启动以来每个上游组里每台服务器的查询数和应答延迟。',
           'col.server': '服务器',
           'server.demoted': '暂时排后',
           'server.demotedHint': '这台服务器没有及时回答，所以一段时间内先问其他服务器。',
@@ -160,6 +163,66 @@
           'error.addressesRequired': '请至少输入一个地址。',
           'error.nameTaken': '{{name}} 与已有的 {{other}} 对应同一条记录，请换一个名字。',
           'error.lookupName': '请输入要解析的名字。',
+          'kpi.blocked': '已拦截',
+          'field.blockResponse': '拦截应答',
+          'value.zero': 'zero（A 回 0.0.0.0，AAAA 回 ::）',
+          'value.nxdomain': 'nxdomain（名字不存在）',
+          'field.upstreamInterface': '出口接口（可空）',
+          'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。',
+          'groups.title': '其他上游组',
+          'groups.desc': '分流规则集把指定的域名交给这里的组，其余查询仍走上面的 default 组。',
+          'groups.new': '添加上游组',
+          'groups.edit': '编辑上游组 {{name}}',
+          'field.groupKey': '组名',
+          'col.group': '组',
+          'col.servers': '服务器',
+          'col.strategy': '策略',
+          'empty.groups': '只有 default 组。',
+          'action.addGroup': '添加上游组',
+          'error.groupKey': '组名只能用小写字母、数字和 _ . -，以字母或数字开头，且不能是 default。',
+          'error.groupTaken': '已有组 {{name}}。',
+          'error.serversRequired': '请至少输入一台服务器。',
+          'confirm.deleteGroupTitle': '删除上游组',
+          'confirm.deleteGroupMessage': '删除 {{name}} 后，引用它的分流规则集不再生效。',
+          'toast.groupSaved': '上游组已保存。',
+          'toast.groupDeleted': '已删除上游组 {{name}}。',
+          'stats.group': '组 {{name}}',
+          'rules.title': '规则集',
+          'rules.desc': '拦截、放行或分流一批域名。域名可以直接写，也可以订阅列表（hosts、AdBlock、dnsmasq 或纯域名格式）。放行压过拦截；分流取最长匹配的后缀。',
+          'rules.new': '添加规则集',
+          'rules.edit': '编辑 {{name}}',
+          'rules.domainsHint': 'example.com 包括它下面的所有名字；=host.example.com 只表示这一个名字。最多 2000 行。订阅列表大于 4 MiB 时，服务器要支持分段下载（Range）。',
+          'field.action': '动作',
+          'value.block': '拦截',
+          'value.allow': '放行',
+          'value.forward': '分流',
+          'field.upstreamGroup': '上游组',
+          'field.domains': '域名（每行一个）',
+          'field.url': '订阅地址（可空）',
+          'field.interval': '检查间隔（小时）',
+          'field.listInterface': '下载接口（空 = 自动）',
+          'col.action': '动作',
+          'col.entries': '条目',
+          'col.list': '订阅',
+          'col.hits': '命中',
+          'list.never': '尚未下载',
+          'list.ok': '{{count}} 条 · {{time}} 更新',
+          'list.error': '失败：{{error}}',
+          'list.next': '下次检查 {{time}}',
+          'action.addRule': '添加规则集',
+          'action.refreshLists': '立即更新订阅',
+          'action.update': '立即更新',
+          'empty.rules': '还没有规则集。',
+          'error.domainsOrUrl': '请写域名或订阅地址。',
+          'error.groupRequired': '请选择上游组。',
+          'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
+          'error.domainsMax': '最多 2000 个域名。',
+          'confirm.deleteRuleTitle': '删除规则集',
+          'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和下载的列表都不再生效。',
+          'toast.ruleSaved': '规则集已保存。',
+          'toast.ruleDeleted': '已删除 {{name}}。',
+          'toast.refreshing': '已开始检查订阅，稍后刷新状态查看结果。',
+          'source.blocked': '已拦截',
           'unit.ms': '{{value}} ms'
         },
         'en-US': {
@@ -188,7 +251,7 @@
           'field.negativeTtl': 'Negative Max TTL (s)',
           'field.localTtl': 'Local TTL (s)',
           'upstreams.title': 'Upstream Servers',
-          'upstreams.desc': 'Queries that neither the cache nor the local names answer go to these servers.',
+          'upstreams.desc': 'Queries that neither the cache, the local names nor the rule sets answer go to these servers (the default group).',
           'field.servers': 'Servers (one per line)',
           'field.strategy': 'Strategy',
           'field.timeout': 'Per-server Timeout (ms)',
@@ -219,7 +282,7 @@
           'col.state': 'State',
           'value.listening': 'Listening',
           'stats.title': 'Upstream Statistics',
-          'stats.desc': 'Queries and answer times per upstream server since the server started.',
+          'stats.desc': 'Queries and answer times per upstream server of every group since the server started.',
           'col.server': 'Server',
           'server.demoted': 'Moved back',
           'server.demotedHint': 'This server did not answer in time, so the other servers are asked first for a while.',
@@ -276,6 +339,66 @@
           'error.addressesRequired': 'Enter at least one address.',
           'error.nameTaken': '{{name}} maps to the same record as {{other}}; choose another name.',
           'error.lookupName': 'Enter a name to look up.',
+          'kpi.blocked': 'Blocked',
+          'field.blockResponse': 'Blocked Answer',
+          'value.zero': 'zero (A gets 0.0.0.0, AAAA gets ::)',
+          'value.nxdomain': 'nxdomain (no such name)',
+          'field.upstreamInterface': 'Interface (optional)',
+          'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail.',
+          'groups.title': 'Other Upstream Groups',
+          'groups.desc': 'Forward rule sets send their domains to these groups; every other query still goes to the default group above.',
+          'groups.new': 'New Upstream Group',
+          'groups.edit': 'Edit Upstream Group {{name}}',
+          'field.groupKey': 'Group Key',
+          'col.group': 'Group',
+          'col.servers': 'Servers',
+          'col.strategy': 'Strategy',
+          'empty.groups': 'Only the default group.',
+          'action.addGroup': 'Add Group',
+          'error.groupKey': 'A group key holds lowercase letters, digits and _ . - only, starts with a letter or digit, and is not default.',
+          'error.groupTaken': 'Group {{name}} exists already.',
+          'error.serversRequired': 'Enter at least one server.',
+          'confirm.deleteGroupTitle': 'Delete upstream group?',
+          'confirm.deleteGroupMessage': 'After {{name}} is deleted, the forward rule sets that use it stop working.',
+          'toast.groupSaved': 'Upstream group saved.',
+          'toast.groupDeleted': 'Deleted group {{name}}.',
+          'stats.group': 'Group {{name}}',
+          'rules.title': 'Rule Sets',
+          'rules.desc': 'Block, allow or forward a set of domains, written here or from a subscribed list (hosts, AdBlock, dnsmasq or plain domains). Allow beats block; forwarding follows the longest matching suffix.',
+          'rules.new': 'New Rule Set',
+          'rules.edit': 'Edit {{name}}',
+          'rules.domainsHint': 'example.com covers every name under it; =host.example.com is that one name only. At most 2000 lines. A subscribed list over 4 MiB needs a server that supports ranged downloads (Range).',
+          'field.action': 'Action',
+          'value.block': 'Block',
+          'value.allow': 'Allow',
+          'value.forward': 'Forward',
+          'field.upstreamGroup': 'Upstream Group',
+          'field.domains': 'Domains (one per line)',
+          'field.url': 'Subscription URL (optional)',
+          'field.interval': 'Check Every (hours)',
+          'field.listInterface': 'Download Interface (empty = automatic)',
+          'col.action': 'Action',
+          'col.entries': 'Entries',
+          'col.list': 'Subscription',
+          'col.hits': 'Hits',
+          'list.never': 'Not fetched yet',
+          'list.ok': '{{count}} entries · updated {{time}}',
+          'list.error': 'Failed: {{error}}',
+          'list.next': 'Next check {{time}}',
+          'action.addRule': 'Add Rule Set',
+          'action.refreshLists': 'Update Lists Now',
+          'action.update': 'Update Now',
+          'empty.rules': 'No rule sets yet.',
+          'error.domainsOrUrl': 'Enter domains or a subscription URL.',
+          'error.groupRequired': 'Choose an upstream group.',
+          'error.url': 'The subscription URL must start with http:// or https://.',
+          'error.domainsMax': 'At most 2000 domains.',
+          'confirm.deleteRuleTitle': 'Delete rule set?',
+          'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its downloaded list no longer apply.',
+          'toast.ruleSaved': 'Rule set saved.',
+          'toast.ruleDeleted': 'Deleted {{name}}.',
+          'toast.refreshing': 'The lists are being checked; refresh the status for the result.',
+          'source.blocked': 'Blocked',
           'unit.ms': '{{value}} ms'
         }
       };
@@ -283,8 +406,10 @@
       // What the plugin uses when a record or a field is missing
       // (plugins/dns_core/src/config.rs).
       const RECORD_KEY = 'default';
-      const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 };
-      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000 };
+      const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' };
+      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '' };
+      const RULE_DEFAULTS = { action: 'block', domains: [], url: '', interval_hours: 24, interface: '' };
+      const MAX_DOMAINS = 2000;
       const LOOKUP_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'PTR', 'HTTPS'];
       const STATUS_REFRESH_MS = 5000;
 
@@ -294,6 +419,12 @@
       let settingsRecord = null;
       let upstreamRecord = null;
       let hostRecords = [];
+      let groupRecords = [];
+      let ruleRecords = [];
+      let groupEditing = null;
+      let groupError = '';
+      let ruleEditing = null;
+      let ruleError = '';
       let view = null;
       let viewError = '';
       let statusInFlight = false;
@@ -391,6 +522,21 @@
         if (key.length > 64) key = key.slice(0, 55) + '-' + hash(text);
         return key;
       }
+      // A rule set's key comes from its name when it is made and stays.
+      // At most 40 characters, so the blob of its list (list-<key>) keeps
+      // the key whole; a name with no usable letters gets a hash.
+      function ruleKey(name, taken) {
+        const text = String(name || '').trim().toLowerCase();
+        let key = text.replace(/[^a-z0-9_.-]+/g, '-').replace(/^[^a-z0-9]+/, '').replace(/-+$/, '');
+        if (!key) key = 'rules-' + hash(text);
+        if (key.length > 40) key = key.slice(0, 31) + '-' + hash(text);
+        let candidate = key;
+        for (let n = 2; taken && taken(candidate); n++) candidate = key.slice(0, 37) + '-' + n;
+        return candidate;
+      }
+      function validGroupKey(key) {
+        return /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(key) && key !== RECORD_KEY;
+      }
 
       // ---- elements -----------------------------------------------------
 
@@ -403,18 +549,42 @@
         max_ttl: { label: 'field.maxTtl', min: 1, max: 604800, fallback: SETTINGS_DEFAULTS.max_ttl },
         negative_max_ttl: { label: 'field.negativeTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.negative_max_ttl },
         local_ttl: { label: 'field.localTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.local_ttl },
-        timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms }
+        timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms },
+        group_timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms },
+        interval_hours: { label: 'field.interval', min: 1, max: 720, fallback: RULE_DEFAULTS.interval_hours }
       };
       const enabledInput = checkbox(false);
       const interfacesInput = mono(input('', 'br-lan, br-guest'));
       const numberInputs = {};
       Object.keys(numberFields).forEach(function (name) { numberInputs[name] = numberInput(numberFields[name]); });
-      const serversInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '4', placeholder: '223.5.5.5\n119.29.29.29:53\n[2400:3200::1]:53' } }));
-      const strategySelect = F.h('select', { className: F.classes.input }, ['race', 'order'].map(function (value) {
-        const option = F.h('option', { text: T('value.' + value), attrs: { value } });
-        textBindings.push({ node: option, key: 'value.' + value });
-        return option;
-      }));
+      const serversInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '7', placeholder: '223.5.5.5\n119.29.29.29:53\n[2400:3200::1]:53' } }));
+      function select(values) {
+        return F.h('select', { className: F.classes.input }, values.map(function (value) {
+          const option = F.h('option', { text: T('value.' + value), attrs: { value } });
+          textBindings.push({ node: option, key: 'value.' + value });
+          return option;
+        }));
+      }
+      const strategySelect = select(['race', 'order']);
+      const blockResponseSelect = select(['zero', 'nxdomain']);
+      const upstreamInterfaceInput = mono(input('', 'wg0'));
+      const groupKeyInput = mono(input('', 'office'));
+      const groupServersInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '3', placeholder: '10.8.0.1\n10.8.0.2:53' } }));
+      const groupStrategySelect = select(['race', 'order']);
+      const groupInterfaceInput = mono(input('', 'wg0'));
+      const groupEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const groupErrorBody = F.h('div');
+      const groupsBody = F.h('div', { className: F.classes.stack });
+      const ruleNameInput = input('', 'Ads');
+      const ruleActionSelect = select(['block', 'allow', 'forward']);
+      const ruleGroupSelect = F.h('select', { className: F.classes.input });
+      const ruleDomainsInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '5', placeholder: 'ads.example.com\n=tracker.example.net' } }));
+      const ruleUrlInput = mono(input('', 'https://example.com/hosts.txt'));
+      const ruleInterfaceInput = mono(input('', 'eth0'));
+      const ruleEnabledInput = checkbox(true);
+      const ruleEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const ruleErrorBody = F.h('div');
+      const rulesBody = F.h('div', { className: F.classes.stack });
       const hostNameInput = mono(input('', 'nas.lan / *.dev.lan'));
       const hostAddressesInput = mono(input('', '192.168.1.10, fd00::10'));
       const hostEnabledInput = checkbox(true);
@@ -442,6 +612,43 @@
         runTask(refreshButton, T('status.loading'), function () { return loadStatus(); }).catch(function () {});
       }, true);
       const lookupButton = i18nButton('action.lookup', function () { lookup(); });
+      const addGroupButton = i18nButton('action.addGroup', function () { openGroupEditor(null); }, true);
+      const groupSaveButton = i18nButton('action.save', function () { saveGroup(); });
+      const groupCancelButton = i18nButton('action.cancel', function () { closeGroupEditor(); }, true);
+      const addRuleButton = i18nButton('action.addRule', function () { openRuleEditor(null); }, true);
+      const refreshListsButton = i18nButton('action.refreshLists', function () { refreshLists(''); }, true);
+      const ruleSaveButton = i18nButton('action.save', function () { saveRule(); });
+      const ruleCancelButton = i18nButton('action.cancel', function () { closeRuleEditor(); }, true);
+      const groupField = field('field.upstreamGroup', ruleGroupSelect);
+      const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
+        groupEditorTitle,
+        F.h('div', { className: 'dns-form-grid' }, [
+          field('field.groupKey', groupKeyInput),
+          field('field.upstreamInterface', groupInterfaceInput),
+          field('field.strategy', groupStrategySelect),
+          field('field.timeout', numberInputs.group_timeout_ms),
+          field('field.servers', groupServersInput, 'dns-full')
+        ]),
+        groupErrorBody,
+        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [groupCancelButton, groupSaveButton])
+      ]);
+      const ruleEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
+        ruleEditorTitle,
+        F.h('div', { className: 'dns-form-grid' }, [
+          field('field.name', ruleNameInput),
+          field('field.action', ruleActionSelect),
+          groupField,
+          checkField('field.hostEnabled', ruleEnabledInput),
+          field('field.domains', ruleDomainsInput, 'dns-full'),
+          textNode('p', { className: 'dns-hints dns-full' }, 'rules.domainsHint'),
+          field('field.url', ruleUrlInput, 'dns-wide'),
+          field('field.interval', numberInputs.interval_hours),
+          field('field.listInterface', ruleInterfaceInput)
+        ]),
+        ruleErrorBody,
+        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [ruleCancelButton, ruleSaveButton])
+      ]);
+      ruleActionSelect.addEventListener('change', function () { syncRuleForm(); });
       const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         editorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
@@ -488,6 +695,13 @@
         buttonState(refreshButton, 'action.refresh', false);
         buttonState(hostCancelButton, 'action.cancel', false);
         buttonState(lookupButton, 'action.lookup', false);
+        buttonState(addGroupButton, 'action.addGroup', true);
+        buttonState(groupSaveButton, 'action.save', true);
+        buttonState(groupCancelButton, 'action.cancel', false);
+        buttonState(addRuleButton, 'action.addRule', true);
+        buttonState(refreshListsButton, 'action.refreshLists', true);
+        buttonState(ruleSaveButton, 'action.save', true);
+        buttonState(ruleCancelButton, 'action.cancel', false);
       }
       function setStatus(key) {
         statusKey = key;
@@ -504,13 +718,17 @@
         return records.find(function (record) { return record && record.key === RECORD_KEY; }) || null;
       }
       async function loadRecords() {
-        const values = await Promise.all([listResource('settings', 1), listResource('upstreams', 16), listResource('hosts', 2048)]);
+        const values = await Promise.all([listResource('settings', 1), listResource('upstreams', 16), listResource('hosts', 2048), listResource('rules', 32)]);
         settingsRecord = defaultRecord(values[0]);
         upstreamRecord = defaultRecord(values[1]);
+        groupRecords = values[1].filter(function (record) { return record && record.key && record.key !== RECORD_KEY; });
         hostRecords = values[2].filter(function (record) { return record && record.key; });
+        ruleRecords = values[3].filter(function (record) { return record && record.key; });
         fillSettings();
         fillUpstreams();
         renderHosts();
+        renderGroups();
+        renderRules();
       }
       function fillSettings() {
         const data = Object.assign({}, SETTINGS_DEFAULTS, settingsRecord && settingsRecord.data || {});
@@ -519,12 +737,14 @@
         ['port', 'cache_entries', 'min_ttl', 'max_ttl', 'negative_max_ttl', 'local_ttl'].forEach(function (name) {
           numberInputs[name].value = String(data[name]);
         });
+        blockResponseSelect.value = data.block_response === 'nxdomain' ? 'nxdomain' : 'zero';
       }
       function fillUpstreams() {
         const data = Object.assign({}, UPSTREAM_DEFAULTS, upstreamRecord && upstreamRecord.data || {});
         serversInput.value = Array.isArray(data.servers) ? data.servers.join('\n') : '';
         strategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.timeout_ms.value = String(data.timeout_ms);
+        upstreamInterfaceInput.value = String(data.interface || '');
       }
       // A number field: its default when empty, an error outside its range.
       function wholeNumber(name) {
@@ -566,7 +786,8 @@
             min_ttl: wholeNumber('min_ttl'),
             max_ttl: wholeNumber('max_ttl'),
             negative_max_ttl: wholeNumber('negative_max_ttl'),
-            local_ttl: wholeNumber('local_ttl')
+            local_ttl: wholeNumber('local_ttl'),
+            block_response: blockResponseSelect.value === 'nxdomain' ? 'nxdomain' : 'zero'
           });
         } catch (e) {
           notifyError(e);
@@ -580,7 +801,8 @@
           data = Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
             servers: words(serversInput.value),
             strategy: strategySelect.value === 'order' ? 'order' : 'race',
-            timeout_ms: wholeNumber('timeout_ms')
+            timeout_ms: wholeNumber('timeout_ms'),
+            interface: upstreamInterfaceInput.value.trim()
           });
         } catch (e) {
           notifyError(e);
@@ -736,6 +958,311 @@
         F.requestResize();
       }
 
+      // ---- upstream groups ----------------------------------------------
+
+      function groupData(record) { return Object.assign({}, UPSTREAM_DEFAULTS, record && record.data || {}); }
+      function openGroupEditor(record) {
+        groupEditing = record ? { key: record.key } : { key: '' };
+        groupError = '';
+        const data = groupData(record);
+        groupKeyInput.value = record ? record.key : '';
+        groupKeyInput.disabled = !!record;
+        groupServersInput.value = Array.isArray(data.servers) ? data.servers.join('\n') : '';
+        groupStrategySelect.value = data.strategy === 'order' ? 'order' : 'race';
+        numberInputs.group_timeout_ms.value = String(data.timeout_ms);
+        groupInterfaceInput.value = String(data.interface || '');
+        renderGroupEditor();
+        (record ? groupServersInput : groupKeyInput).focus();
+      }
+      function closeGroupEditor() {
+        groupEditing = null;
+        groupError = '';
+        renderGroupEditor();
+      }
+      function renderGroupEditor() {
+        groupEditor.hidden = !groupEditing;
+        groupEditorTitle.textContent = groupEditing ? (groupEditing.key ? T('groups.edit', { name: groupEditing.key }) : T('groups.new')) : '';
+        if (groupError) groupErrorBody.replaceChildren(note(groupError, true)); else groupErrorBody.replaceChildren();
+        F.requestResize();
+      }
+      async function saveGroup() {
+        if (!groupEditing || pendingButton) return;
+        const key = groupEditing.key || groupKeyInput.value.trim().toLowerCase();
+        const servers = words(groupServersInput.value);
+        let timeout;
+        try {
+          timeout = wholeNumber('group_timeout_ms');
+          groupError = '';
+        } catch (e) {
+          groupError = F.errorText(e);
+        }
+        if (!groupError && !validGroupKey(key)) groupError = T('error.groupKey');
+        if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = T('error.groupTaken', { name: key });
+        if (!groupError && !servers.length) groupError = T('error.serversRequired');
+        if (groupError) {
+          renderGroupEditor();
+          return;
+        }
+        const previous = groupRecords.find(function (record) { return record.key === key; });
+        const data = Object.assign({}, previous && previous.data || {}, {
+          servers,
+          strategy: groupStrategySelect.value === 'order' ? 'order' : 'race',
+          timeout_ms: timeout,
+          interface: groupInterfaceInput.value.trim()
+        });
+        setBusy(groupSaveButton, true, T('status.saving'));
+        setStatus('status.saving');
+        try {
+          await F.data.upsert('upstreams', key, data, { enabled: true });
+          groupEditing = null;
+          setStatus('status.saved');
+          notify(T('toast.groupSaved'));
+        } catch (e) {
+          groupError = F.errorText(e);
+          setStatus('status.saveFailed');
+        } finally {
+          setBusy(groupSaveButton, false);
+        }
+        renderGroupEditor();
+        await reloadGroupsAndRules();
+        loadStatus();
+      }
+      async function deleteGroup(record) {
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.deleteGroupTitle'),
+            message: T('confirm.deleteGroupMessage', { name: record.key }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed) return;
+          await F.data.delete('upstreams', record.key);
+          if (groupEditing && groupEditing.key === record.key) closeGroupEditor();
+          notify(T('toast.groupDeleted', { name: record.key }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadGroupsAndRules();
+        loadStatus();
+      }
+      async function reloadGroupsAndRules() {
+        try {
+          const values = await Promise.all([listResource('upstreams', 16), listResource('rules', 32)]);
+          groupRecords = values[0].filter(function (record) { return record && record.key && record.key !== RECORD_KEY; });
+          ruleRecords = values[1].filter(function (record) { return record && record.key; });
+        } catch (e) {
+          notifyError(e);
+        }
+        renderGroups();
+        renderRules();
+      }
+      function renderGroups() {
+        groupsBody.replaceChildren();
+        if (!groupRecords.length) {
+          groupsBody.appendChild(empty(T('empty.groups')));
+          F.requestResize();
+          return;
+        }
+        const sorted = groupRecords.slice().sort(function (a, b) { return a.key.localeCompare(b.key); });
+        groupsBody.appendChild(nodeTable(
+          [T('col.group'), T('col.servers'), T('col.strategy'), T('col.interface'), ''],
+          sorted.map(function (record) {
+            const data = groupData(record);
+            return [
+              mono(F.h('span', { text: record.key })),
+              mono(F.h('span', { text: Array.isArray(data.servers) ? data.servers.join(', ') : '' })),
+              T('value.' + (data.strategy === 'order' ? 'order' : 'race')),
+              mono(F.h('span', { text: String(data.interface || '—') })),
+              F.h('div', { className: 'dns-row-actions' }, [
+                rowButton('action.edit', function () { openGroupEditor(record); }),
+                rowButton('action.delete', function () { deleteGroup(record); }, true)
+              ])
+            ];
+          }),
+          [null, null, null, null, 'actions']
+        ));
+        F.requestResize();
+      }
+
+      // ---- rule sets ----------------------------------------------------
+
+      function ruleData(record) { return Object.assign({}, RULE_DEFAULTS, record && record.data || {}); }
+      function ruleName(record) { return String(record && record.data && record.data.name || record && record.key || ''); }
+      function ruleEnabled(record) { return record.enabled !== false && !(record.data && record.data.enabled === false); }
+      function syncRuleForm() {
+        const keys = groupRecords.map(function (record) { return record.key; }).sort();
+        const current = ruleGroupSelect.value;
+        ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
+        if (keys.includes(current)) ruleGroupSelect.value = current;
+        groupField.hidden = ruleActionSelect.value !== 'forward';
+        F.requestResize();
+      }
+      function openRuleEditor(record) {
+        ruleEditing = record ? { key: record.key, name: ruleName(record) } : { key: '', name: '' };
+        ruleError = '';
+        const data = ruleData(record);
+        ruleNameInput.value = record ? ruleName(record) : '';
+        ruleActionSelect.value = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
+        syncRuleForm();
+        if (data.upstream) {
+          if (!groupRecords.some(function (group) { return group.key === data.upstream; })) ruleGroupSelect.appendChild(F.h('option', { text: data.upstream, attrs: { value: data.upstream } }));
+          ruleGroupSelect.value = data.upstream;
+        }
+        ruleDomainsInput.value = Array.isArray(data.domains) ? data.domains.join('\n') : '';
+        ruleUrlInput.value = String(data.url || '');
+        numberInputs.interval_hours.value = String(data.interval_hours);
+        ruleInterfaceInput.value = String(data.interface || '');
+        ruleEnabledInput.checked = record ? ruleEnabled(record) : true;
+        renderRuleEditor();
+        ruleNameInput.focus();
+      }
+      function closeRuleEditor() {
+        ruleEditing = null;
+        ruleError = '';
+        renderRuleEditor();
+      }
+      function renderRuleEditor() {
+        ruleEditor.hidden = !ruleEditing;
+        ruleEditorTitle.textContent = ruleEditing ? (ruleEditing.key ? T('rules.edit', { name: ruleEditing.name }) : T('rules.new')) : '';
+        if (ruleError) ruleErrorBody.replaceChildren(note(ruleError, true)); else ruleErrorBody.replaceChildren();
+        F.requestResize();
+      }
+      async function saveRule() {
+        if (!ruleEditing || pendingButton) return;
+        const name = ruleNameInput.value.trim();
+        const action = ruleActionSelect.value;
+        const domains = ruleDomainsInput.value.split('\n').map(function (line) { return line.trim(); }).filter(Boolean);
+        const url = ruleUrlInput.value.trim();
+        let interval;
+        try {
+          interval = wholeNumber('interval_hours');
+          ruleError = '';
+        } catch (e) {
+          ruleError = F.errorText(e);
+        }
+        if (!ruleError && !name) ruleError = T('error.nameRequired');
+        if (!ruleError && !domains.length && !url) ruleError = T('error.domainsOrUrl');
+        if (!ruleError && domains.length > MAX_DOMAINS) ruleError = T('error.domainsMax');
+        if (!ruleError && url && !/^https?:\/\/[^\s\/]+/i.test(url)) ruleError = T('error.url');
+        if (!ruleError && action === 'forward' && !ruleGroupSelect.value) ruleError = T('error.groupRequired');
+        if (ruleError) {
+          renderRuleEditor();
+          return;
+        }
+        const key = ruleEditing.key || ruleKey(name, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
+        const previous = ruleRecords.find(function (record) { return record.key === key; });
+        const enabled = ruleEnabledInput.checked;
+        const data = Object.assign({}, previous && previous.data || {}, { name, action, domains, url, interval_hours: interval, interface: ruleInterfaceInput.value.trim(), enabled });
+        if (action === 'forward') data.upstream = ruleGroupSelect.value; else delete data.upstream;
+        setBusy(ruleSaveButton, true, T('status.saving'));
+        setStatus('status.saving');
+        try {
+          await F.data.upsert('rules', key, data, { enabled });
+          ruleEditing = null;
+          setStatus('status.saved');
+          notify(T('toast.ruleSaved'));
+        } catch (e) {
+          ruleError = F.errorText(e);
+          setStatus('status.saveFailed');
+        } finally {
+          setBusy(ruleSaveButton, false);
+        }
+        renderRuleEditor();
+        await reloadGroupsAndRules();
+        loadStatus();
+      }
+      async function deleteRule(record) {
+        const name = ruleName(record);
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.deleteRuleTitle'),
+            message: T('confirm.deleteRuleMessage', { name }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed) return;
+          await F.data.delete('rules', record.key);
+          if (ruleEditing && ruleEditing.key === record.key) closeRuleEditor();
+          notify(T('toast.ruleDeleted', { name }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadGroupsAndRules();
+        loadStatus();
+      }
+      async function refreshLists(key) {
+        await runTask(refreshListsButton, T('action.refreshLists'), async function () {
+          try {
+            // An apply action returns no result over HTTP: the list states
+            // come with the next status.
+            await F.action('refresh_lists', key ? { key } : {});
+            notify(T('toast.refreshing'));
+          } catch (e) {
+            notifyError(e);
+          }
+        });
+        loadStatus();
+      }
+      function when(value) {
+        const number = Number(value);
+        if (!number) return '—';
+        return new Date(number).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+      }
+      function listCell(record) {
+        const data = ruleData(record);
+        if (!data.url) return '—';
+        const state = view && view.lists && view.lists[record.key];
+        if (!state || (!state.revision && state.state !== 'error')) return pill(T('list.never'), 'off');
+        const parts = [];
+        if (state.revision) parts.push(F.h('span', { text: T('list.ok', { count: count(state.entries), time: when(state.fetched_at) }) }));
+        if (state.state === 'error') parts.push(F.h('span', { className: 'dns-error-text', text: T('list.error', { error: String(state.error || '') }) }));
+        if (state.next_at) parts.push(F.h('span', { className: F.classes.description, text: T('list.next', { time: when(state.next_at) }) }));
+        return F.h('div', { className: F.classes.stack + ' dns-list-state' }, parts);
+      }
+      function ruleHits(key) {
+        const stats = statsRecord();
+        const rules = stats && Array.isArray(stats.rules) ? stats.rules : [];
+        const found = rules.find(function (rule) { return rule.key === key; });
+        return found ? count(found.hits) : '—';
+      }
+      function renderRules() {
+        rulesBody.replaceChildren();
+        if (!ruleRecords.length) {
+          rulesBody.appendChild(empty(T('empty.rules')));
+          F.requestResize();
+          return;
+        }
+        const sorted = ruleRecords.slice().sort(function (a, b) { return ruleName(a).localeCompare(ruleName(b)); });
+        rulesBody.appendChild(nodeTable(
+          [T('col.name'), T('col.action'), T('col.entries'), T('col.list'), T('col.hits'), T('col.enabled'), ''],
+          sorted.map(function (record) {
+            const data = ruleData(record);
+            const enabled = ruleEnabled(record);
+            const action = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
+            const state = view && view.lists && view.lists[record.key];
+            const domains = Array.isArray(data.domains) ? data.domains.length : 0;
+            const entries = state && state.revision ? count(domains) + ' + ' + count(state.entries) : count(domains);
+            const buttons = [];
+            if (data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
+            buttons.push(rowButton('action.edit', function () { openRuleEditor(record); }));
+            buttons.push(rowButton('action.delete', function () { deleteRule(record); }, true));
+            return [
+              F.h('span', { text: ruleName(record) }),
+              T('value.' + action) + (action === 'forward' ? ' → ' + String(data.upstream || '') : ''),
+              entries,
+              listCell(record),
+              ruleHits(record.key),
+              pill(T(enabled ? 'value.enabled' : 'value.disabled'), enabled ? 'live' : 'off'),
+              F.h('div', { className: 'dns-row-actions' }, buttons)
+            ];
+          }),
+          [null, null, null, null, null, 'status', 'actions']
+        ));
+        F.requestResize();
+      }
+
       // ---- status -------------------------------------------------------
 
       function statusRecord() { return view && view.status && typeof view.status === 'object' ? view.status : null; }
@@ -777,6 +1304,7 @@
           stat('kpi.queries', stats ? count(stats.queries) : '—'),
           stat('kpi.hitRate', hitRate),
           stat('kpi.cache', cache),
+          stat('kpi.blocked', stats ? count(stats.blocked) : '—'),
           stat('kpi.latency', answered > 0 ? ms(total / answered) : '—')
         );
       }
@@ -824,7 +1352,18 @@
           stat('total.failed', count(stats.failed)),
           stat('total.timeouts', count(stats.timeouts))
         ]));
-        const servers = Array.isArray(stats.upstreams) ? stats.upstreams : [];
+        // Every group's servers, the default group first; a server that
+        // reports without groups has the default group only.
+        const groups = Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }];
+        groups.forEach(function (group) {
+          if (groups.length > 1) {
+            const title = T('stats.group', { name: String(group.key || '') }) + (group.interface ? ' · ' + group.interface : '');
+            statsBody.appendChild(F.h('h3', { className: 'dns-section-title', text: title }));
+          }
+          renderServerTable(Array.isArray(group.upstreams) ? group.upstreams : []);
+        });
+      }
+      function renderServerTable(servers) {
         if (!servers.length) {
           statsBody.appendChild(empty(T('empty.upstreams')));
           return;
@@ -854,6 +1393,7 @@
         renderKpis();
         renderListeners();
         renderUpstreamStats();
+        renderRules();
         F.requestResize();
       }
       async function flushCache() {
@@ -898,9 +1438,12 @@
           F.requestResize();
           return;
         }
-        const source = result.source ? T('source.' + result.source) : '—';
+        let source = result.source ? T('source.' + result.source) : '—';
+        if (result.rule) source += ' · ' + result.rule;
+        if (result.server) source += ' · ' + result.server;
+        if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + T('stats.group', { name: result.upstream });
         lookupBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('lookup.source'), result.server ? source + ' · ' + result.server : source),
+          F.stat(T('lookup.source'), source),
           F.stat(T('lookup.rcode'), result.rcode || '—'),
           F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms))
         ]));
@@ -926,12 +1469,16 @@
         status.textContent = T(statusKey);
         syncButtons();
         renderEditor();
+        renderGroupEditor();
+        renderRuleEditor();
+        syncRuleForm();
         renderHosts();
+        renderGroups();
         renderStatus();
         renderLookup();
       }
       F.onLocaleChange(refreshI18n);
-      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); });
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); renderGroups(); renderRules(); });
       lookupNameInput.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') lookup();
       });
@@ -955,25 +1502,38 @@
               field('field.minTtl', numberInputs.min_ttl),
               field('field.maxTtl', numberInputs.max_ttl),
               field('field.negativeTtl', numberInputs.negative_max_ttl),
-              field('field.localTtl', numberInputs.local_ttl)
+              field('field.localTtl', numberInputs.local_ttl),
+              field('field.blockResponse', blockResponseSelect, 'dns-wide')
             ]),
             F.h('div', { className: F.classes.toolbar }, [reloadButton, saveSettingsButton])
           ]),
           F.card([
             cardHead('upstreams.title', 'upstreams.desc'),
             F.h('div', { className: 'dns-form-grid' }, [
-              field('field.servers', serversInput, 'dns-wide'),
-              F.h('div', { className: F.classes.stack + ' dns-wide' }, [
+              field('field.servers', serversInput, 'dns-wide dns-top'),
+              F.h('div', { className: F.classes.stack + ' dns-wide dns-top' }, [
                 field('field.strategy', strategySelect),
-                field('field.timeout', numberInputs.timeout_ms)
+                field('field.timeout', numberInputs.timeout_ms),
+                field('field.upstreamInterface', upstreamInterfaceInput)
               ]),
               F.h('ul', { className: 'dns-hints dns-full' }, [
                 textNode('li', null, 'hint.race'),
                 textNode('li', null, 'hint.order'),
-                textNode('li', null, 'hint.timeout')
+                textNode('li', null, 'hint.timeout'),
+                textNode('li', null, 'hint.interface')
               ])
             ]),
             F.h('div', { className: F.classes.toolbar }, [saveUpstreamsButton])
+          ]),
+          F.card([
+            cardHead('groups.title', 'groups.desc', addGroupButton),
+            groupEditor,
+            groupsBody
+          ]),
+          F.card([
+            cardHead('rules.title', 'rules.desc', F.h('div', { className: 'dns-head-actions' }, [refreshListsButton, addRuleButton])),
+            ruleEditor,
+            rulesBody
           ]),
           F.card([
             cardHead('hosts.title', 'hosts.desc', addHostButton),
@@ -1006,6 +1566,9 @@
       fillSettings();
       fillUpstreams();
       renderHosts();
+      renderGroups();
+      renderRules();
+      syncRuleForm();
       renderStatus();
       if (F.headerActions) F.headerActions([saveSettingsButton]);
       setStatus('status.loading');

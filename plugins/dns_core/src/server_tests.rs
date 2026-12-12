@@ -2,8 +2,10 @@
 //! upstream servers.
 
 use super::*;
-use crate::config::Upstream;
+use crate::config::{Group, Upstream};
 use crate::hosts::Hosts;
+use crate::rules::{Action, RuleSet, Rules};
+use crate::wire::BlockResponse;
 use crate::wire::testing::*;
 use crate::wire::{answer_records, parse_query, parse_response, FLAG_RD, RCODE_NOTIMP, RCODE_REFUSED, TYPE_A, TYPE_AAAA, TYPE_OPT};
 use std::net::{IpAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
@@ -142,7 +144,7 @@ fn config(servers: &[SocketAddr]) -> Config {
         listen: vec![loopback()],
         cache_entries: 100,
         local_ttl: 60,
-        upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300) },
+        groups: vec![Group { key: "default".into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), interface: String::new() } }],
         query_deadline: Duration::from_secs(3),
         ..Config::default()
     }
@@ -354,8 +356,8 @@ fn in_order_the_next_server_is_asked_after_a_timeout() {
     let silent = FakeUpstream::udp(|_, _| Vec::new());
     let second = FakeUpstream::udp(answers_with([192, 0, 2, 2]));
     let mut config = config(&[silent.address, second.address]);
-    config.upstream.strategy = Strategy::Order;
-    config.upstream.timeout = Duration::from_millis(250);
+    config.groups[0].upstream.strategy = Strategy::Order;
+    config.groups[0].upstream.timeout = Duration::from_millis(250);
     let dns = serve(config);
     let started = Instant::now();
     assert_eq!(addresses(&dns.ask(&query(1, "example.com", TYPE_A, None))), ["192.0.2.2"]);
@@ -370,8 +372,8 @@ fn in_order_the_next_server_is_asked_at_once_after_a_failure() {
     let refusing = FakeUpstream::udp(|query, _| vec![response(query, RCODE_REFUSED, 0, [&[], &[], &[]], true)]);
     let second = FakeUpstream::udp(answers_with([192, 0, 2, 2]));
     let mut config = config(&[refusing.address, second.address]);
-    config.upstream.strategy = Strategy::Order;
-    config.upstream.timeout = Duration::from_millis(2500);
+    config.groups[0].upstream.strategy = Strategy::Order;
+    config.groups[0].upstream.timeout = Duration::from_millis(2500);
     let dns = serve(config);
     let started = Instant::now();
     assert_eq!(addresses(&dns.ask(&query(1, "example.com", TYPE_A, None))), ["192.0.2.2"]);
@@ -622,8 +624,8 @@ fn demoted(stats: &Value) -> Vec<bool> {
 
 fn in_order(servers: &[SocketAddr], timeout_ms: u64) -> Config {
     let mut config = config(servers);
-    config.upstream.strategy = Strategy::Order;
-    config.upstream.timeout = Duration::from_millis(timeout_ms);
+    config.groups[0].upstream.strategy = Strategy::Order;
+    config.groups[0].upstream.timeout = Duration::from_millis(timeout_ms);
     config
 }
 
@@ -734,4 +736,136 @@ fn race_moves_no_server_back() {
     let alone = serve(config);
     assert_eq!(rcode(&alone.ask(&query(2, "example.com", TYPE_A, None))), RCODE_SERVFAIL);
     assert_eq!(demoted(&alone.stats()), [false]);
+}
+
+// ---- rules and upstream groups ------------------------------------------
+
+fn rule_set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSet {
+    let entries = domains.iter().map(|domain| crate::rules::domain_entry(domain).expect("a valid domain")).collect();
+    RuleSet { key: key.into(), action, group, inline: crate::rules::Table::from_unsorted(entries), list: None }
+}
+
+fn group(key: &str, servers: &[SocketAddr]) -> Group {
+    Group { key: key.into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), interface: String::new() } }
+}
+
+/// `default` asks `main`; names under `corp.example` go to `office`, which
+/// asks `vpn`; `ads.example` is blocked unless `ok.ads.example`.
+fn split_config(main: SocketAddr, vpn: SocketAddr) -> Config {
+    let mut config = config(&[main]);
+    config.groups.push(group("office", &[vpn]));
+    config.rules = Arc::new(Rules::new(vec![
+        rule_set("ads", Action::Block, 0, &["ads.example"]),
+        rule_set("corp", Action::Forward, 1, &["corp.example"]),
+        rule_set("exceptions", Action::Allow, 0, &["=ok.ads.example"]),
+    ]));
+    config
+}
+
+#[test]
+fn names_go_to_the_upstream_group_of_their_longest_matching_suffix() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let vpn = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let mut config = split_config(main.address, vpn.address);
+    // A longer suffix sends one name under corp.example back to default.
+    let mut sets = config.rules.sets.clone();
+    sets.push(rule_set("public", Action::Forward, 0, &["www.corp.example"]));
+    config.rules = Arc::new(Rules::new(sets));
+    let dns = serve(config);
+
+    assert_eq!(addresses(&dns.ask(&query(1, "git.corp.example", TYPE_A, None))), ["10.8.0.1"]);
+    assert_eq!(addresses(&dns.ask(&query(2, "CORP.example", TYPE_A, None))), ["10.8.0.1"]);
+    assert_eq!(addresses(&dns.ask(&query(3, "www.corp.example", TYPE_A, None))), ["192.0.2.1"]);
+    assert_eq!(addresses(&dns.ask(&query(4, "example.org", TYPE_A, None))), ["192.0.2.1"]);
+    assert_eq!(addresses(&dns.ask(&query(5, "notcorp.example", TYPE_A, None))), ["192.0.2.1"], "a suffix is a whole label");
+    assert_eq!((main.udp_queries().len(), vpn.udp_queries().len()), (3, 2));
+
+    let found = dns.lookup("intranet.corp.example", TYPE_A);
+    assert_eq!((found.source, found.group.as_deref(), found.server, found.rule), (Source::Upstream, Some("office"), Some(vpn.address), None));
+    let found = dns.lookup("example.org", TYPE_A);
+    assert_eq!((found.source, found.group.as_deref()), (Source::Cache, None));
+
+    let stats = dns.stats();
+    assert_eq!(stats["groups"][1]["key"], "office");
+    assert_eq!(stats["groups"][1]["upstreams"][0]["answered"], 3);
+    assert_eq!(stats["groups"][0]["upstreams"][0]["answered"], 3);
+    assert_eq!(stats["upstreams"], stats["groups"][0]["upstreams"], "upstreams are the default group's");
+    let hits: Vec<(Value, Value)> = stats["rules"].as_array().unwrap().iter().map(|rule| (rule["key"].clone(), rule["hits"].clone())).collect();
+    assert_eq!(hits, [(json!("ads"), json!(0)), (json!("corp"), json!(3)), (json!("exceptions"), json!(0)), (json!("public"), json!(1))]);
+}
+
+#[test]
+fn blocked_names_get_zero_addresses_or_nxdomain_and_are_not_cached() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let vpn = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let mut config = split_config(main.address, vpn.address);
+    let dns = serve(config.clone());
+
+    let zero = dns.ask(&query(1, "tracker.ads.example", TYPE_A, Some((1232, false))));
+    assert_eq!((rcode(&zero), addresses(&zero)), (RCODE_NOERROR, vec!["0.0.0.0".to_string()]));
+    assert!(parse_response(&zero).unwrap().opt.is_some());
+    assert_eq!(answer_records(&zero)[0].ttl, 60);
+    let six = dns.ask(&query(2, "ads.example", TYPE_AAAA, None));
+    assert_eq!(addresses(&six), ["::"]);
+    let https = dns.ask(&query(3, "ads.example", crate::wire::TYPE_HTTPS, None));
+    assert_eq!((rcode(&https), addresses(&https).len()), (RCODE_NOERROR, 0));
+    let allowed = dns.ask(&query(4, "ok.ads.example", TYPE_A, None));
+    assert_eq!(addresses(&allowed), ["192.0.2.1"], "allow beats block");
+    let tcp = dns.ask_tcp(&[query(5, "x.ads.example", TYPE_A, None)]);
+    assert_eq!(addresses(&tcp[0]), ["0.0.0.0"]);
+    assert_eq!(main.udp_queries().len(), 1, "only the allowed name went upstream");
+
+    let found = dns.lookup("a.ads.example", TYPE_A);
+    assert_eq!((found.source, found.rule.as_deref(), found.group), (Source::Blocked, Some("ads"), None));
+    let stats = dns.stats();
+    assert_eq!(stats["blocked"], 5);
+    assert_eq!(stats["cache"]["entries"], 1, "blocked answers are not kept");
+    assert_eq!(stats["rules"][0]["hits"], 5);
+    assert_eq!(stats["rules"][2]["hits"], 1);
+
+    config.block_response = BlockResponse::Nxdomain;
+    dns.configure(config);
+    let nx = dns.ask(&query(6, "ads.example", TYPE_A, None));
+    assert_eq!((rcode(&nx), addresses(&nx).len()), (crate::wire::RCODE_NXDOMAIN, 0));
+    assert_eq!(dns.stats()["rules"][0]["hits"], 6, "counts survive a new configuration");
+}
+
+#[test]
+fn new_rules_empty_the_cache_so_they_apply_at_once() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let vpn = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let mut config = config(&[main.address]);
+    config.groups.push(group("office", &[vpn.address]));
+    let dns = serve(config.clone());
+    assert_eq!(addresses(&dns.ask(&query(1, "git.corp.example", TYPE_A, None))), ["192.0.2.1"]);
+    assert_eq!(addresses(&dns.ask(&query(2, "ads.example", TYPE_A, None))), ["192.0.2.1"]);
+    assert_eq!(dns.stats()["cache"]["entries"], 2);
+
+    // The same configuration keeps the cache.
+    dns.configure(config.clone());
+    assert_eq!(dns.stats()["cache"]["entries"], 2);
+
+    config.rules = Arc::new(Rules::new(vec![rule_set("ads", Action::Block, 0, &["ads.example"]), rule_set("corp", Action::Forward, 1, &["corp.example"])]));
+    dns.configure(config);
+    assert_eq!(dns.stats()["cache"]["entries"], 0);
+    assert_eq!(addresses(&dns.ask(&query(3, "ads.example", TYPE_A, None))), ["0.0.0.0"]);
+    assert_eq!(addresses(&dns.ask(&query(4, "git.corp.example", TYPE_A, None))), ["10.8.0.1"]);
+}
+
+#[test]
+fn a_group_bound_to_a_missing_interface_fails_its_queries() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let vpn = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let mut config = split_config(main.address, vpn.address);
+    config.groups[1].upstream.interface = "veer-no-such0".into();
+    let dns = serve(config);
+    let answer = dns.ask(&query(1, "git.corp.example", TYPE_A, None));
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(rcode(&answer), RCODE_SERVFAIL);
+        assert!(vpn.udp_queries().is_empty());
+    } else {
+        // Elsewhere the interface is not applied.
+        assert_eq!(addresses(&answer), ["10.8.0.1"]);
+    }
+    assert_eq!(addresses(&dns.ask(&query(2, "example.org", TYPE_A, None))), ["192.0.2.1"], "other groups are not affected");
 }

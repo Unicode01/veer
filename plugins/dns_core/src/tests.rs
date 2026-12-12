@@ -106,7 +106,7 @@ impl Fixture {
 fn without_a_settings_record_the_status_says_disabled_and_nothing_runs() {
     let mut f = fixture();
     f.h.reconcile().unwrap();
-    assert_eq!(f.status(), json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "hosts": 0, "problems": [], "restarts": 0}));
+    assert_eq!(f.status(), json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": 0}));
     assert!(f.h.plugin.service.is_none());
     assert!(f.h.fake.calls_to("net.link.get").is_empty());
     assert!(f.h.fake.timers().is_empty());
@@ -355,3 +355,6 @@ fn a_service_that_ends_is_started_again_after_a_delay_that_grows() {
     assert_eq!(f.status()["restarts"], 4);
     assert_eq!(f.ask(9, "nas.lan"), ["192.168.1.10"]);
 }
+
+#[path = "list_tests.rs"]
+mod list_tests;

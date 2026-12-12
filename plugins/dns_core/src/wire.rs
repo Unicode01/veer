@@ -411,6 +411,67 @@ pub fn local_reply(out: &mut Vec<u8>, asker: &Asker, ttl: u32, data: &LocalData)
     }
 }
 
+/// How a blocked name is answered (`settings.block_response`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockResponse {
+    /// `0.0.0.0` for A, `::` for AAAA, an empty answer for other types.
+    Zero,
+    Nxdomain,
+}
+
+impl BlockResponse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlockResponse::Zero => "zero",
+            BlockResponse::Nxdomain => "nxdomain",
+        }
+    }
+}
+
+/// The TTL of a blocked answer and the MINIMUM of its SOA.
+pub const BLOCK_TTL: u32 = 60;
+
+/// The answer to a blocked name. An empty answer and an NXDOMAIN carry an
+/// SOA for the name in the authority section, so a client may keep the
+/// negative answer (RFC 2308) for `BLOCK_TTL`.
+pub fn blocked_reply(out: &mut Vec<u8>, asker: &Asker, qtype: u16, response: BlockResponse) {
+    let address: Option<&[u8]> = match (response, qtype) {
+        (BlockResponse::Zero, TYPE_A) => Some(&[0; 4]),
+        (BlockResponse::Zero, TYPE_AAAA) => Some(&[0; 16]),
+        _ => None,
+    };
+    let rcode = if response == BlockResponse::Nxdomain { RCODE_NXDOMAIN } else { RCODE_NOERROR };
+    let counts = [1, address.is_some() as u16, address.is_none() as u16, asker.edns.is_some() as u16];
+    push_header(out, asker.id, response_flags(asker, FLAG_AA, rcode), counts);
+    out.extend_from_slice(asker.question);
+    // The owner of the record is the question's name.
+    out.extend_from_slice(&[0xc0, HEADER_LEN as u8]);
+    match address {
+        Some(rdata) => {
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&CLASS_IN.to_be_bytes());
+            out.extend_from_slice(&BLOCK_TTL.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+        }
+        None => {
+            out.extend_from_slice(&TYPE_SOA.to_be_bytes());
+            out.extend_from_slice(&CLASS_IN.to_be_bytes());
+            out.extend_from_slice(&BLOCK_TTL.to_be_bytes());
+            // MNAME and RNAME the root, then serial, refresh, retry,
+            // expire and MINIMUM.
+            out.extend_from_slice(&22u16.to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            for value in [1u32, 3600, 600, 86400, BLOCK_TTL] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+    }
+    if asker.edns.is_some() {
+        push_opt(out, asker.do_bit());
+    }
+}
+
 /// The query this server sends upstream: the client's question under an ID
 /// of its own, recursion wanted, with an OPT record of its own.
 pub fn upstream_query(out: &mut Vec<u8>, id: u16, question: &[u8], do_bit: bool, cd: bool) {
@@ -835,6 +896,43 @@ mod tests {
 
         header_only_reply(&mut out, 77, FLAG_RD | 0x2800, RCODE_NOTIMP);
         assert_eq!(out, [0, 77, 0xa9, 0x04, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn blocked_answers_are_zero_addresses_or_nxdomain_with_an_soa() {
+        let mut out = Vec::new();
+        let a = query(0x0101, "Ads.Example", TYPE_A, Some((1232, false)));
+        let parsed = parse_query(&a).unwrap();
+        blocked_reply(&mut out, &parsed.asker(), TYPE_A, BlockResponse::Zero);
+        let reply = parse_response(&out).unwrap();
+        assert_eq!((reply.id, reply.rcode(), reply.answers), (0x0101, RCODE_NOERROR, 1));
+        assert_eq!(reply.flags & FLAG_AA, FLAG_AA);
+        assert!(reply.opt.is_some());
+        assert_eq!(&out[HEADER_LEN..reply.question_end], parsed.question);
+        assert_eq!(answer_records(&out), vec![AnswerRecord { rtype: TYPE_A, ttl: BLOCK_TTL, data: "0.0.0.0".into() }]);
+        assert_eq!(reply.negative_ttl, None);
+
+        let aaaa = query(2, "ads.example", TYPE_AAAA, None);
+        let parsed = parse_query(&aaaa).unwrap();
+        blocked_reply(&mut out, &parsed.asker(), TYPE_AAAA, BlockResponse::Zero);
+        assert_eq!(answer_records(&out), vec![AnswerRecord { rtype: TYPE_AAAA, ttl: BLOCK_TTL, data: "::".into() }]);
+        assert_eq!(parse_response(&out).unwrap().opt, None);
+
+        // Other types get an empty answer with an SOA a client can keep.
+        let https = query(3, "ads.example", TYPE_HTTPS, None);
+        let parsed = parse_query(&https).unwrap();
+        blocked_reply(&mut out, &parsed.asker(), TYPE_HTTPS, BlockResponse::Zero);
+        let reply = parse_response(&out).unwrap();
+        assert_eq!((reply.rcode(), reply.answers, reply.negative_ttl), (RCODE_NOERROR, 0, Some(BLOCK_TTL)));
+
+        for qtype in [TYPE_A, TYPE_AAAA, TYPE_TXT] {
+            let q = query(4, "ads.example", qtype, None);
+            let parsed = parse_query(&q).unwrap();
+            blocked_reply(&mut out, &parsed.asker(), qtype, BlockResponse::Nxdomain);
+            let reply = parse_response(&out).unwrap();
+            assert_eq!((reply.rcode(), reply.answers, reply.negative_ttl), (RCODE_NXDOMAIN, 0, Some(BLOCK_TTL)), "{qtype}");
+            assert_eq!(u16_at(&out, 8), Some(1), "one authority record");
+        }
     }
 
     #[test]

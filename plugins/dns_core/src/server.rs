@@ -1,9 +1,9 @@
 //! The service thread: one event loop over the listening sockets, the
 //! clients' TCP connections and the exchanges with upstream servers.
 //!
-//! A query is answered from the local names, then from the cache, and is
-//! otherwise forwarded. Everything here runs on the one thread, so nothing
-//! is locked. The loop sleeps without a timeout unless a forwarded query or
+//! A query is answered from the local names, then from the cache; on a
+//! miss the rules block it or pick the upstream group it is forwarded to.
+//! Everything here runs on the one thread, so nothing is locked. The loop sleeps without a timeout unless a forwarded query or
 //! a client connection is waiting for something.
 
 use std::cmp::Reverse;
@@ -90,6 +90,8 @@ impl ListenStatus {
 pub enum Source {
     Hosts,
     Cache,
+    /// A rule set blocked the name.
+    Blocked,
     Upstream,
     /// No upstream answered.
     Failed,
@@ -100,6 +102,7 @@ impl Source {
         match self {
             Source::Hosts => "hosts",
             Source::Cache => "cache",
+            Source::Blocked => "blocked",
             Source::Upstream => "upstream",
             Source::Failed => "failed",
         }
@@ -110,6 +113,10 @@ impl Source {
 pub struct Lookup {
     pub source: Source,
     pub server: Option<SocketAddr>,
+    /// The rule set that blocked the name.
+    pub rule: Option<String>,
+    /// The upstream group the query went to.
+    pub group: Option<String>,
     /// The answer as a client would get it over TCP.
     pub message: Vec<u8>,
     pub elapsed: Duration,
@@ -198,6 +205,8 @@ enum Link {
 /// One question put to one upstream server.
 struct Exchange {
     query: u64,
+    group: usize,
+    /// The server's place in its group.
     server: usize,
     id: u16,
     sent: Instant,
@@ -252,6 +261,8 @@ impl Waiter {
 /// A question under way upstream and everyone waiting for it.
 struct Pending {
     key: Box<[u8]>,
+    /// The upstream group asked.
+    group: usize,
     question: Box<[u8]>,
     do_bit: bool,
     cd: bool,
@@ -369,14 +380,19 @@ struct Stats {
     dropped: u64,
     bogus: u64,
     tcp_retries: u64,
-    servers: Vec<ServerStats>,
+    blocked: u64,
+    /// Per upstream group, per server.
+    groups: Vec<Vec<ServerStats>>,
+    /// Per rule set, in the order of `Config::rules`.
+    rule_hits: Vec<u64>,
 }
 
 /// What became of a client's message.
 enum Step<'a> {
     /// The answer is in `Server::out`.
     Answered(Source),
-    Forward(Query<'a>),
+    /// To the upstream group with this index.
+    Forward(Query<'a>, usize),
     Dropped,
 }
 
@@ -405,6 +421,22 @@ struct Server {
     out: Vec<u8>,
     stats: Stats,
     started: Instant,
+    /// The rule set behind the last [`Source::Blocked`].
+    last_block: usize,
+}
+
+/// A socket bound to `interface`, which is ignored where interfaces cannot
+/// be bound to (anything but Linux).
+fn upstream_socket(server: SocketAddr, kind: Type, protocol: Protocol, interface: &str) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(server), kind, Some(protocol))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !interface.is_empty() {
+        socket.bind_device(Some(interface.as_bytes()))?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = interface;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 fn new_socket(listen: &Listen, kind: Type, protocol: Protocol) -> io::Result<Socket> {
@@ -422,8 +454,15 @@ fn new_socket(listen: &Listen, kind: Type, protocol: Protocol) -> io::Result<Soc
     Ok(socket)
 }
 
+/// What the listening sockets ask for as their receive buffer; the kernel
+/// gives what its limit (`net.core.rmem_max`) allows.
+const LISTEN_RECEIVE_BUFFER: usize = 1 << 20;
+
 fn bind_udp(listen: &Listen) -> io::Result<UdpSocket> {
     let socket = new_socket(listen, Type::DGRAM, Protocol::UDP)?;
+    // Queries that arrive while the thread is not running wait here; what
+    // does not fit is dropped. The default holds about 10 ms of 20k qps.
+    let _ = socket.set_recv_buffer_size(LISTEN_RECEIVE_BUFFER);
     socket.bind(&listen.address.into())?;
     Ok(UdpSocket::from_std(socket.into()))
 }
@@ -437,12 +476,29 @@ fn bind_tcp(listen: &Listen) -> io::Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into()))
 }
 
-fn open_udp_exchange(registry: &Registry, token: usize, server: SocketAddr, query: &[u8]) -> io::Result<UdpSocket> {
+/// A connection to `server` under way.
+fn connect_tcp(server: SocketAddr, interface: &str) -> io::Result<TcpStream> {
+    if interface.is_empty() {
+        return TcpStream::connect(server);
+    }
+    let socket = upstream_socket(server, Type::STREAM, Protocol::TCP, interface)?;
+    match socket.connect(&server.into()) {
+        Ok(()) => {}
+        // EINPROGRESS (Linux) and WSAEWOULDBLOCK: the connection goes on.
+        Err(err) if err.raw_os_error() == Some(115) || err.raw_os_error() == Some(10035) || err.kind() == ErrorKind::WouldBlock => {}
+        Err(err) => return Err(err),
+    }
+    Ok(TcpStream::from_std(socket.into()))
+}
+
+fn open_udp_exchange(registry: &Registry, token: usize, server: SocketAddr, interface: &str, query: &[u8]) -> io::Result<UdpSocket> {
     // A socket of its own gives every exchange a source port of its own,
     // picked by the kernel: with the random ID, what a forged answer has
     // to guess.
     let local: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let mut socket = UdpSocket::bind(local)?;
+    let socket = upstream_socket(server, Type::DGRAM, Protocol::UDP, interface)?;
+    socket.bind(&local.into())?;
+    let mut socket = UdpSocket::from_std(socket.into());
     socket.connect(server)?;
     registry.register(&mut socket, Token(token), Interest::READABLE)?;
     if let Err(err) = socket.send(query) {
@@ -474,8 +530,9 @@ impl Server {
             ids: RandomState::new(),
             id_counter: 0,
             out: Vec::with_capacity(QUERY_BUFFER),
-            stats: Stats::default(),
+            stats: Stats { groups: vec![Vec::new()], ..Stats::default() },
             started: Instant::now(),
+            last_block: 0,
         }
     }
 
@@ -546,16 +603,37 @@ impl Server {
     }
 
     fn configure(&mut self, config: Config, now: Instant) -> Vec<ListenStatus> {
-        if config.upstream != self.config.upstream {
-            // Queries under way hold places in the old server list.
-            for query in self.queries.keys().copied().collect::<Vec<_>>() {
+        let groups_changed = config.groups != self.config.groups;
+        if groups_changed {
+            // A query under way holds places in its group's server list:
+            // those of groups that changed end.
+            let changed = |group: usize| config.groups.get(group) != self.config.groups.get(group);
+            let ended: Vec<u64> = self.queries.iter().filter(|(_, pending)| changed(pending.group)).map(|(query, _)| *query).collect();
+            for query in ended {
                 if let Some(pending) = self.queries.remove(&query) {
                     self.fail(pending, now);
                 }
             }
-            self.cache.clear();
-            self.stats.servers = config.upstream.servers.iter().map(|address| ServerStats::new(*address)).collect();
-        } else if config.ttl != self.config.ttl {
+            let mut old = std::mem::take(&mut self.stats.groups);
+            self.stats.groups = config
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(index, group)| match old.get_mut(index) {
+                    Some(stats) if self.config.groups.get(index) == Some(group) => std::mem::take(stats),
+                    _ => group.upstream.servers.iter().map(|address| ServerStats::new(*address)).collect(),
+                })
+                .collect();
+        }
+        let rules_changed = config.rules != self.config.rules;
+        if rules_changed {
+            // Counts follow their rule set by key.
+            let old: HashMap<&str, u64> = self.config.rules.sets.iter().zip(&self.stats.rule_hits).map(|(set, hits)| (set.key.as_str(), *hits)).collect();
+            self.stats.rule_hits = config.rules.sets.iter().map(|set| old.get(set.key.as_str()).copied().unwrap_or(0)).collect();
+        }
+        // A cached answer may come from a group a name no longer goes to,
+        // or be for a name that is blocked now.
+        if groups_changed || rules_changed || config.ttl != self.config.ttl {
             self.cache.clear();
         }
         self.cache.set_capacity(config.cache_entries);
@@ -632,24 +710,27 @@ impl Server {
         let mut message = Vec::with_capacity(question.len() + 24);
         wire::upstream_query(&mut message, 0, question, false, false);
         match self.answer_locally(&message, false, now) {
-            Step::Answered(source) => reply.send(Lookup { source, server: None, message: self.out.clone(), elapsed: Duration::ZERO }),
-            Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, message: Vec::new(), elapsed: Duration::ZERO }),
-            Step::Forward(query) => {
+            Step::Answered(source) => {
+                let rule = (source == Source::Blocked).then(|| self.config.rules.sets.get(self.last_block).map(|set| set.key.clone())).flatten();
+                reply.send(Lookup { source, server: None, rule, group: None, message: self.out.clone(), elapsed: Duration::ZERO })
+            }
+            Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, rule: None, group: None, message: Vec::new(), elapsed: Duration::ZERO }),
+            Step::Forward(query, group) => {
                 let waiter = Waiter::new(&query, Origin::Lookup { reply, started: now });
-                if let Some(Waiter { origin: Origin::Lookup { reply, .. }, .. }) = self.forward(&query, waiter, now) {
-                    reply.send(Lookup { source: Source::Failed, server: None, message: self.out.clone(), elapsed: Duration::ZERO });
+                if let Some(Waiter { origin: Origin::Lookup { reply, .. }, .. }) = self.forward(&query, group, waiter, now) {
+                    let group = self.config.groups.get(group).map(|group| group.key.clone());
+                    reply.send(Lookup { source: Source::Failed, server: None, rule: None, group, message: self.out.clone(), elapsed: Duration::ZERO });
                 }
             }
         }
     }
 
     fn stats_json(&self, now: Instant) -> Value {
-        let servers: Vec<Value> = self
-            .stats
-            .servers
-            .iter()
-            .map(|server| {
-                json!({
+        let servers_json = |servers: &[ServerStats]| -> Vec<Value> {
+            servers
+                .iter()
+                .map(|server| {
+                    json!({
                     "server": server.address.to_string(),
                     "sent": server.sent,
                     "answered": server.answered,
@@ -658,8 +739,31 @@ impl Server {
                     "average_ms": if server.answered == 0 { 0.0 } else { (server.total_micros / server.answered) as f64 / 1000.0 },
                     "last_ms": server.last_micros as f64 / 1000.0,
                     "demoted": server.demoted(now),
+                    })
+                })
+                .collect()
+        };
+        let groups: Vec<Value> = self
+            .config
+            .groups
+            .iter()
+            .zip(&self.stats.groups)
+            .map(|(group, servers)| {
+                json!({
+                    "key": group.key,
+                    "strategy": group.upstream.strategy.as_str(),
+                    "interface": group.upstream.interface,
+                    "upstreams": servers_json(servers),
                 })
             })
+            .collect();
+        let rules: Vec<Value> = self
+            .config
+            .rules
+            .sets
+            .iter()
+            .zip(&self.stats.rule_hits)
+            .map(|(set, hits)| json!({"key": set.key, "action": set.action.as_str(), "entries": set.entries(), "hits": hits}))
             .collect();
         json!({
             "uptime_ms": now.saturating_duration_since(self.started).as_millis() as u64,
@@ -677,10 +781,14 @@ impl Server {
             "dropped": self.stats.dropped,
             "bogus": self.stats.bogus,
             "tcp_retries": self.stats.tcp_retries,
+            "blocked": self.stats.blocked,
             "inflight": self.queries.len(),
             "clients": self.clients.len(),
             "cache": {"entries": self.cache.len(), "capacity": self.cache.capacity(), "evictions": self.cache.evictions()},
-            "upstreams": servers,
+            // The default group's servers, as before there were groups.
+            "upstreams": self.stats.groups.first().map(|servers| servers_json(servers)).unwrap_or_default(),
+            "groups": groups,
+            "rules": rules,
         })
     }
 
@@ -714,7 +822,30 @@ impl Server {
             Source::Cache
         } else {
             self.stats.cache_misses += 1;
-            return Step::Forward(query);
+            let mut group = 0;
+            // Rules are read only after a miss: a hit costs no more than
+            // without them, and the cache is emptied when they change.
+            if query.qclass == wire::CLASS_IN && !self.config.rules.is_empty() {
+                let decision = self.config.rules.decide(query.key.name());
+                if let Some(allow) = decision.allow {
+                    self.stats.rule_hits[allow] += 1;
+                }
+                if let Some(forward) = decision.forward {
+                    self.stats.rule_hits[forward] += 1;
+                    group = self.config.rules.sets[forward].group;
+                }
+                if let Some(block) = decision.block {
+                    self.stats.rule_hits[block] += 1;
+                    self.stats.blocked += 1;
+                    self.last_block = block;
+                    wire::blocked_reply(&mut self.out, &asker, query.qtype, self.config.block_response);
+                    if udp && self.out.len() > asker.udp_limit() {
+                        wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
+                    }
+                    return Step::Answered(Source::Blocked);
+                }
+            }
+            return Step::Forward(query, group);
         };
         if udp && self.out.len() > asker.udp_limit() {
             wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
@@ -740,9 +871,9 @@ impl Server {
                     let answered = match self.answer_locally(&buffer[..len], true, now) {
                         Step::Answered(_) => true,
                         Step::Dropped => false,
-                        Step::Forward(query) => {
+                        Step::Forward(query, group) => {
                             let waiter = Waiter::new(&query, Origin::Udp { listener: token, peer });
-                            self.forward(&query, waiter, now).is_some()
+                            self.forward(&query, group, waiter, now).is_some()
                         }
                     };
                     if answered && socket.send_to(&self.out, peer).is_err() {
@@ -830,9 +961,9 @@ impl Server {
                 let answered = match self.answer_locally(message, false, now) {
                     Step::Answered(_) => true,
                     Step::Dropped => false,
-                    Step::Forward(query) => {
+                    Step::Forward(query, group) => {
                         let waiter = Waiter::new(&query, Origin::Tcp { client: token });
-                        self.forward(&query, waiter, now).is_some()
+                        self.forward(&query, group, waiter, now).is_some()
                     }
                 };
                 if answered {
@@ -866,7 +997,7 @@ impl Server {
     /// Puts `waiter` on the query for its question, starting one if none
     /// is under way. Returns the waiter when it cannot wait: then `out`
     /// holds the SERVFAIL for it.
-    fn forward(&mut self, query: &Query, waiter: Waiter, now: Instant) -> Option<Waiter> {
+    fn forward(&mut self, query: &Query, group: usize, waiter: Waiter, now: Instant) -> Option<Waiter> {
         if let Some(pending) = self.inflight.get(query.key.as_bytes()).and_then(|id| self.queries.get_mut(id)) {
             self.stats.coalesced += 1;
             if !pending.waiters.iter().any(|known| known.repeats(&waiter)) {
@@ -889,15 +1020,17 @@ impl Server {
             }
             return None;
         }
-        let servers = self.config.upstream.servers.len();
+        let group = if group < self.config.groups.len() { group } else { 0 };
+        let servers = self.config.groups[group].upstream.servers.len();
         let mut pending = Pending {
             key: query.key.as_bytes().into(),
+            group,
             question: query.question.into(),
             do_bit: query.edns.is_some_and(|edns| edns.do_bit),
             cd: query.flags & FLAG_CD != 0,
             waiters: Vec::new(),
             exchanges: Vec::new(),
-            order: server_order(&self.stats.servers, now),
+            order: server_order(&self.stats.groups[group], now),
             next_server: 0,
             waiting: None,
             next_try: now,
@@ -907,7 +1040,7 @@ impl Server {
         self.last_query += 1;
         let id = self.last_query;
         if self.queries.len() < MAX_INFLIGHT {
-            match self.config.upstream.strategy {
+            match self.config.groups[group].upstream.strategy {
                 Strategy::Race => {
                     for server in 0..servers {
                         self.start_udp_exchange(&mut pending, id, server, now);
@@ -936,19 +1069,21 @@ impl Server {
         if self.exchanges.len() >= MAX_EXCHANGES {
             return false;
         }
-        let address = self.config.upstream.servers[server];
+        let group = pending.group;
+        let upstream = &self.config.groups[group].upstream;
+        let (address, interface) = (upstream.servers[server], upstream.interface.clone());
         let token = self.token(KIND_UPSTREAM);
         let id = self.message_id();
         wire::upstream_query(&mut self.out, id, &pending.question, pending.do_bit, pending.cd);
-        self.stats.servers[server].sent += 1;
-        match open_udp_exchange(self.poll.registry(), token, address, &self.out) {
+        self.stats.groups[group][server].sent += 1;
+        match open_udp_exchange(self.poll.registry(), token, address, &interface, &self.out) {
             Ok(socket) => {
-                self.exchanges.insert(token, Exchange { query, server, id, sent: now, link: Link::Udp(socket) });
+                self.exchanges.insert(token, Exchange { query, group, server, id, sent: now, link: Link::Udp(socket) });
                 pending.exchanges.push(token);
                 true
             }
             Err(_) => {
-                self.stats.servers[server].failed += 1;
+                self.stats.groups[group][server].failed += 1;
                 false
             }
         }
@@ -964,19 +1099,21 @@ impl Server {
         let mut output = Vec::with_capacity(self.out.len() + 2);
         push_frame(&mut output, &self.out);
         self.stats.tcp_retries += 1;
-        let connected = TcpStream::connect(self.config.upstream.servers[server]).and_then(|mut stream| {
+        let group = pending.group;
+        let upstream = &self.config.groups[group].upstream;
+        let connected = connect_tcp(upstream.servers[server], &upstream.interface).and_then(|mut stream| {
             self.poll.registry().register(&mut stream, Token(token), Interest::READABLE | Interest::WRITABLE)?;
             Ok(stream)
         });
         match connected {
             Ok(stream) => {
                 let link = Link::Tcp(Box::new(TcpExchange { stream, output, written: 0, input: Vec::new(), connected: false }));
-                self.exchanges.insert(token, Exchange { query, server, id, sent: now, link });
+                self.exchanges.insert(token, Exchange { query, group, server, id, sent: now, link });
                 pending.exchanges.push(token);
                 true
             }
             Err(_) => {
-                self.stats.servers[server].failed += 1;
+                self.stats.groups[group][server].failed += 1;
                 false
             }
         }
@@ -993,7 +1130,7 @@ impl Server {
                 pending.last_sent = now;
                 pending.waiting = pending.exchanges.last().copied();
                 if pending.next_server < servers {
-                    pending.next_try = now + self.config.upstream.timeout;
+                    pending.next_try = now + self.config.groups[pending.group].upstream.timeout;
                     self.timer(pending.next_try, TimerKind::NextServer(query));
                 }
                 return true;
@@ -1004,11 +1141,11 @@ impl Server {
 
     /// Under `order`, a server that kept a query waiting is asked after the
     /// others for a while; one strike per hold.
-    fn strike(&mut self, server: usize, now: Instant) {
-        if self.config.upstream.strategy != Strategy::Order {
+    fn strike(&mut self, group: usize, server: usize, now: Instant) {
+        if self.config.groups.get(group).is_none_or(|group| group.upstream.strategy != Strategy::Order) {
             return;
         }
-        let Some(stats) = self.stats.servers.get_mut(server) else {
+        let Some(stats) = self.stats.groups.get_mut(group).and_then(|servers| servers.get_mut(server)) else {
             return;
         };
         if !stats.demoted(now) {
@@ -1120,7 +1257,7 @@ impl Server {
         let Some(mut exchange) = self.exchanges.remove(&token) else {
             return;
         };
-        let (query, id, server) = (exchange.query, exchange.id, exchange.server);
+        let (query, id, group, server) = (exchange.query, exchange.id, exchange.group, exchange.server);
         let verdict = match &mut exchange.link {
             Link::Udp(socket) => self.read_udp_exchange(socket, query, id),
             Link::Tcp(tcp) => self.drive_tcp_exchange(tcp, token, query, id),
@@ -1134,7 +1271,7 @@ impl Server {
         self.close_exchange(exchange);
         // Any reply to our question shows the server is there.
         if matches!(verdict, Verdict::Answer(..) | Verdict::Truncated | Verdict::Failure(Some(_))) {
-            if let Some(stats) = self.stats.servers.get_mut(server) {
+            if let Some(stats) = self.stats.groups.get_mut(group).and_then(|servers| servers.get_mut(server)) {
                 stats.strikes = 0;
                 stats.demoted_until = None;
             }
@@ -1145,7 +1282,7 @@ impl Server {
         pending.exchanges.retain(|open| *open != token);
         match verdict {
             Verdict::Answer(message, response) => {
-                let stats = &mut self.stats.servers[server];
+                let stats = &mut self.stats.groups[group][server];
                 stats.answered += 1;
                 stats.total_micros += took;
                 stats.last_micros = took;
@@ -1154,10 +1291,10 @@ impl Server {
             }
             Verdict::Truncated if was_udp && self.start_tcp_exchange(&mut pending, query, server, now) => {}
             Verdict::Failure(Some(message)) => {
-                self.stats.servers[server].failed += 1;
+                self.stats.groups[group][server].failed += 1;
                 pending.failure = Some(message);
             }
-            _ => self.stats.servers[server].failed += 1,
+            _ => self.stats.groups[group][server].failed += 1,
         }
         // The servers after a failed one need not wait for their turn.
         if pending.exchanges.is_empty() {
@@ -1176,7 +1313,7 @@ impl Server {
         self.inflight.remove(&pending.key);
         self.close_exchanges(&mut pending);
         let answer = Answer::from_response(message, response, &self.config.ttl);
-        let address = self.config.upstream.servers.get(server).copied();
+        let address = self.config.groups.get(pending.group).and_then(|group| group.upstream.servers.get(server)).copied();
         let key = std::mem::take(&mut pending.key);
         self.finish(pending, Some(&answer), Source::Upstream, address, now);
         self.cache.insert(&key, answer, now);
@@ -1193,6 +1330,7 @@ impl Server {
     }
 
     fn finish(&mut self, pending: Pending, answer: Option<&Answer>, source: Source, server: Option<SocketAddr>, now: Instant) {
+        let group = self.config.groups.get(pending.group).map(|group| group.key.clone());
         for Waiter { origin, id, flags, edns, question } in pending.waiters {
             let asker = Asker { id, flags, edns, question: &question };
             match answer {
@@ -1211,7 +1349,14 @@ impl Server {
                 }
                 Origin::Tcp { client } => self.client_send(client),
                 Origin::Lookup { reply, started } => {
-                    reply.send(Lookup { source, server, message: self.out.clone(), elapsed: now.saturating_duration_since(started) });
+                    reply.send(Lookup {
+                        source,
+                        server,
+                        rule: None,
+                        group: group.clone(),
+                        message: self.out.clone(),
+                        elapsed: now.saturating_duration_since(started),
+                    });
                 }
             }
         }
@@ -1228,10 +1373,13 @@ impl Server {
                 TimerKind::Deadline(query) => {
                     if let Some(pending) = self.queries.remove(&query) {
                         self.stats.timeouts += 1;
-                        let silent: Vec<usize> = pending.exchanges.iter().filter_map(|token| self.exchanges.get(token)).map(|exchange| exchange.server).collect();
-                        for server in silent {
-                            self.stats.servers[server].timeouts += 1;
-                            self.strike(server, now);
+                        let silent: Vec<(usize, usize)> =
+                            pending.exchanges.iter().filter_map(|token| self.exchanges.get(token)).map(|exchange| (exchange.group, exchange.server)).collect();
+                        for (group, server) in silent {
+                            if let Some(stats) = self.stats.groups.get_mut(group).and_then(|servers| servers.get_mut(server)) {
+                                stats.timeouts += 1;
+                            }
+                            self.strike(group, server, now);
                         }
                         self.fail(pending, now);
                     }
@@ -1241,8 +1389,8 @@ impl Server {
                     // already and set a later time.
                     if let Some(mut pending) = self.queries.remove(&query) {
                         if pending.next_try <= now {
-                            if let Some(server) = pending.waiting.and_then(|token| self.exchanges.get(&token)).map(|exchange| exchange.server) {
-                                self.strike(server, now);
+                            if let Some((group, server)) = pending.waiting.and_then(|token| self.exchanges.get(&token)).map(|exchange| (exchange.group, exchange.server)) {
+                                self.strike(group, server, now);
                             }
                             self.start_next_server(&mut pending, query, now);
                         }

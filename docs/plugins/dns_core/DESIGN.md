@@ -1,6 +1,6 @@
 # DNS Core 插件设计
 
-状态：阶段 1a（转发、缓存、hosts、状态页）实现中，lab。1b（拦截与分流上游）、1c（lan_core 一键下发）、1d（DoT/DoH 上游、查询日志）见第 9 节。
+状态：lab。阶段 1a（转发、缓存、hosts、状态页）已验收；1b（拦截与分流上游）见第 10 节；1c（lan_core 一键下发）、1d（DoT/DoH 上游、查询日志）见第 9 节。
 
 ## 1. 目标
 
@@ -97,24 +97,27 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 
 插件用到的宿主定时器只有三个，都是一次性的，空闲时一个也不挂：地址变化后的对齐（250 ms）、绑定重试（2–60 s）、服务线程结束后的重启（见第 7 节）。
 
-客户端 TCP：两字节长度前缀，最多 64 个连接，空闲 10 s 关闭。
+客户端 TCP：两字节长度前缀，最多 64 个连接，空闲 10 s 关闭。监听的 UDP socket 向内核申请 1 MiB 接收缓冲（实际不超过 `net.core.rmem_max`），服务线程被调度走的那几毫秒里到的查询在里面等着，不被丢掉。
 
 ## 6. 资源与动作
 
 | 资源 | 内容 |
 |---|---|
-| `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl` |
-| `upstreams`（每组一条，1a 只用 `default`） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms` |
+| `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl`、`block_response`（`zero` / `nxdomain`，1b） |
+| `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）；`default` 组回答没被分流的名字 |
 | `hosts`（每个名字一条） | `name`、`addresses`、`enabled`；`*.` 开头表示该后缀下的所有名字 |
-| `status`（插件写） | `state`、每个监听地址的状态和错误、`upstreams`、`strategy`、`hosts`（生效的本地名称数）、`problems`、`restarts`；1c 里 lan_core 读它判断某个 LAN 上有没有本机 DNS |
+| `rules`（1b，每个规则集一条，最多 32 条） | `name`、`enabled`、`action`、`upstream`、`domains`、`url`、`interval_hours`、`interface`，见 10.1 |
+| `list_state`（1b，插件写，每个有订阅的规则集一条，key 相同） | 见 10.6 |
+| `status`（插件写） | `state`、每个监听地址的状态和错误、`upstreams`、`strategy`（这两项是 `default` 组的）、`groups`（每组的 `key`、`servers`、`strategy`、`interface`）、`rules`（生效的规则集数）、`block_response`、`hosts`（生效的本地名称数）、`problems`、`restarts`；1c 里 lan_core 读它判断某个 LAN 上有没有本机 DNS |
 
 | 动作 | 说明 |
 |---|---|
-| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数 |
-| `lookup`（查询） | 让服务按正常流程解析一个名字，返回由哪一步回答（hosts / 缓存 / 上游）、rcode、地址和耗时 |
+| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数；1b 起还有 `blocked`、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计（`groups`），以及各订阅的 `list_state`（`lists`，页面靠它显示订阅状态，不需要读 `list_state` 资源） |
+| `lookup`（查询） | 让服务按正常流程解析一个名字，返回由哪一步回答（hosts / 缓存 / 拦截 / 上游）、rcode、地址和耗时；拦截时带 `rule`，转发时带 `upstream`（组的 key） |
 | `flush_cache` | 清空缓存 |
+| `refresh_lists`（1b） | 立即检查订阅；payload 可带 `key` 只查一个 |
 
-`status` 记录里的 `problems` 是一组人能读的句子，列出配置里没有生效的部分：被拒的本地名称（名字或地址写错、没有地址）、不存在的监听接口、还没有地址的监听接口、没设监听接口、没设上游服务器（只回答本地名称）。绑不上的监听地址不在 `problems` 里，而是写在该地址自己的 `error` 上。
+`status` 记录里的 `problems` 是一组人能读的句子，列出配置里没有生效的部分：被拒的本地名称（名字或地址写错、没有地址）、不存在的监听接口、还没有地址的监听接口、没设监听接口、没设上游服务器（只回答本地名称）；1b 起还有：上游组绑定的接口不存在、`forward` 规则集引用的组不存在或没有服务器、存下的订阅表读不出来（随后重新下载）。绑不上的监听地址不在 `problems` 里，而是写在该地址自己的 `error` 上。
 
 `state` 取值：`disabled`（`enabled` 为 false，服务不跑）；`running`（配置全部生效）；`degraded`（某些配置项没有生效，例如有监听地址绑不上、有接口没有地址、有本地名称被拒，其余部分照常服务）。
 
@@ -162,6 +165,141 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 
 ## 9. 后续阶段
 
-- **1b**：`rules` 资源（拦截：精确、后缀、订阅列表，返回 NXDOMAIN 或 `0.0.0.0` / `::`；分流：后缀 → 上游组），上游组可绑定出口接口；订阅列表用 `net.http` 拉取、存 `blob`，编译成排序的后缀哈希表后整体替换。
+- **1b**：见第 10 节。
 - **1c**：lan_core `dns_mode: "local"`。
 - **1d**：DoT / DoH 上游，查询日志（默认关）。
+
+## 10. 1b：拦截与分流上游
+
+### 10.1 规则集
+
+新资源 `rules`，每条记录是一个规则集：一批域名加一个动作。域名来自记录里直接写的 `domains`，和（可选的）订阅地址 `url`，两者合起来算。
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 显示名 |
+| `enabled` | 默认 true |
+| `action` | `block`（拦截）、`allow`（放行，不受任何拦截规则集影响）、`forward`（交给指定上游组） |
+| `upstream` | `action` 为 `forward` 时必填：`upstreams` 里一条记录的 key |
+| `domains` | 最多 2000 条。`example.com` 表示这个名字和它下面的所有名字；`=host.example.com` 只表示这一个名字；`*.example.com`、`.example.com` 与 `example.com` 相同 |
+| `url` | 订阅地址（`http` / `https`），可空 |
+| `interval_hours` | 订阅多久检查一次，1–720，默认 24 |
+| `interface` | 下载订阅用的接口，空 = 自动（见 10.4） |
+
+最多 32 个规则集。`settings` 新增 `block_response`：`zero`（默认）或 `nxdomain`。
+
+### 10.2 一个查询怎么走
+
+顺序是 hosts → 缓存 → 规则 → 上游。规则放在缓存后面，缓存命中的查询不多付一次查表；规则表或上游组一变就清空缓存，所以结果与“先查规则”相同，新加的拦截立即生效。
+
+缓存没命中时：
+
+1. 名字命中任何一个 `allow` 规则集：不拦截，跳到第 3 步。
+2. 名字命中任何一个 `block` 规则集：本地回答，不转发，不进缓存。
+   - `zero`：A 回 `0.0.0.0`，AAAA 回 `::`，其他类型（包括 HTTPS / SVCB）回空的 NOERROR。
+   - `nxdomain`：回 NXDOMAIN。
+   - TTL 60 s。空应答和 NXDOMAIN 的权威段带一条合成的 SOA（属主是被查的名字，MINIMUM 60），客户端可以按它做负缓存。
+3. 选上游组：在所有 `forward` 规则集里找这个名字最长的匹配后缀，用它指定的组；一样长时取 key 较小的规则集；都不匹配用 `default` 组。
+
+“命中”：对名字本身，表里有它的精确项或后缀项；对它的每一级父域，表里有后缀项。一个订阅列表自带的例外（AdBlock 格式的 `@@||name^`）只对这个列表自己生效：名字命中该列表的例外时，该列表不算命中。
+
+不处理 CNAME 链：只看客户端问的名字，不看应答里的 CNAME 目标。
+
+### 10.3 表的形状
+
+一个表是排好序的 `u64` 数组，一项 8 字节：域名的 64 位哈希，最低位是“后缀项”标志。哈希按标签从右往左算（`com`、`com.example`、`com.example.www`），所以查询名的各级后缀的哈希一遍就能算完；哈希函数固定（FNV-1a 加一次混合），编译好的表可以直接存盘。查一次是每级后缀一次二分。64 位哈希撞上的概率在百万条的表上约 10⁻¹³ 每次查询，撞上的后果是多拦或错分一个名字。
+
+50 万条的列表是 4 MB。每个规则集至多两张表（记录里写的、订阅来的），不合并。表用 `Arc` 交给服务线程；换表是服务线程在两个查询之间换一个指针再清空缓存，不停服务、不丢查询；在途的转发查询按旧的决定走完。
+
+### 10.4 订阅列表
+
+宿主的 `net.http.request` 单个应答上限 4 MiB、超时上限 15 s，handler 一次最多 20 s，而且 handler 超时会让宿主停掉整个 worker（DNS 跟着重启）。所以下载分段做，每一步都有界：
+
+- 下载在 `worker.dispatch` 的实例（名字 `lists`）里做，不占主实例；主实例照常处理地址变化、状态查询和配置保存。
+- 每一步发一个带 `Range` 的请求取 1 MiB（请求超时 10 s），边收边解析成哈希，原文不留。超时就把段长减半（最小 64 KiB）重试，一个位置最多 3 次。
+- 第一段带上次的 `ETag` / `Last-Modified` 做条件请求，304 表示没变。后面的段带 `If-Range`；服务器中途回了整份（文件变了）就从头再来一次。
+- 服务器不支持 `Range` 时，不超过 4 MiB 的列表一次取完；更大的报错“列表大于 4 MiB，服务器不支持分段下载”。
+- 重定向由插件自己跟（最多 5 次，可以跨域名），因为宿主只跟同源重定向。
+- 不要求压缩传输；应答带 `Content-Encoding` 时报错。
+- 全部收完后排序、去重，写进 `blob`（key `list-<规则集 key>`：16 字节头 + 表 + 例外表），再写 `list_state` 记录，然后用一次性定时器叫醒主实例；主实例读 blob、把新表交给服务线程。失败时旧表原样保留。
+- 上限：一个列表 100 万条、64 MiB 原文。超出报错，不截断。
+- 一条域名也没认出来的应答（错误页、登录页之类）算失败，不会拿空表顶掉上一次的好表。
+
+接口和解析：`net.http.request` 必须指定接口。`interface` 为空时，插件在自己进程里对 `default` 组的第一台服务器做一次 UDP `connect`（不发包）看内核选的本地地址，取持有该地址的接口；没有上游服务器时对 `1.1.1.1` 做同样的事。域名用 `default` 组的第一台服务器解析（`resolver_ip`）；没有时用宿主的系统解析。
+
+认得的行：
+
+| 格式 | 例子 | 含义 |
+|---|---|---|
+| hosts | `0.0.0.0 ads.example.com`（`127.0.0.1`、`::`、`::1` 同） | 只这一个名字；一行多个名字都算；`localhost` 之类跳过 |
+| 域名 | `example.com`、`*.example.com`、`.example.com` | 名字和它下面的所有名字 |
+| AdBlock | `||example.com^`、`||example.com^$important` | 名字和它下面的所有名字；带其他修饰符、路径或通配符的行跳过 |
+| AdBlock 例外 | `@@||example.com^` | 这个列表的例外 |
+| dnsmasq | `address=/a.com/b.com/0.0.0.0`、`server=/a.com/1.2.3.4`、`local=/a.com/` | 名字和它下面的所有名字 |
+
+`#`、`!` 开头的行和行尾 ` #…` 是注释。名字只收 ASCII（国际化域名要写成 punycode），标签不超过 63 字节、总长不超过 253。认不出的行计数后跳过，数目写在 `list_state` 里。
+
+时间安排：一个一次性宿主定时器 `dns_core_lists`，挂在最早到期的那个订阅上；没有订阅时不挂。检查失败后 5 分钟重试，间隔翻倍到 6 小时，成功后回到 `interval_hours`。daemon 重启后直接从 blob 装表，不需要网络；从没成功过的订阅在启动后立即取一次。
+
+### 10.5 上游组
+
+`upstreams` 的每条记录是一个组：`default` 回答没被分流的名字，其他 key 由 `forward` 规则集引用。新增字段 `interface`：组内所有上游 socket（UDP 和 TCP）用 `SO_BINDTODEVICE` 绑在这个接口上，用来把某些域名的解析固定走某条线路或 VPN 出口；接口不存在时该组的查询失败（SERVFAIL），并记在 `problems` 里。`race` / `order`、`timeout_ms`、`order` 的排后记忆都按组各自算。
+
+`forward` 规则集引用的组不存在或没有服务器：规则集不生效（走 `default`），记在 `problems` 里。
+
+### 10.6 资源、动作、状态
+
+| 资源 | 内容 |
+|---|---|
+| `rules` | 见 10.1 |
+| `list_state`（插件写，每个有订阅的规则集一条，key 相同） | `state`（`never` / `ok` / `error`）、`entries`、`exceptions`、`skipped`、`bytes`、`fetched_at`、`checked_at`、`next_at`、`error`、`failures`、`etag`、`last_modified`、`url_hash`、`revision` |
+
+| 动作 | 说明 |
+|---|---|
+| `refresh_lists` | 立即检查订阅；payload 可带 `key` 只查一个 |
+| `status` | 增加：`blocked`（拦截数）、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计 |
+| `lookup` | 增加：`source` 可以是 `blocked`（带 `rule`），转发时带 `upstream`（组的 key） |
+
+权限新增：`net.http`、`net.dns`（给订阅地址的解析指定服务器）、`blob`、`worker`；`net_access` 的操作新增 `http`、`dns`。
+
+### 10.7 测试与验收（1b）
+
+- 单元测试：哈希与后缀匹配、各格式的解析（含跨段的半行、超长行、非 ASCII）、例外、表的二分、动作的先后（放行压过拦截、最长后缀选组）。
+- 带 socket 的测试：两个假上游按后缀分流；拦截的两种应答；换规则后缓存被清空；`lookup` 报告来源。
+- handler 测试（`FakeHost`）：分段下载（206、不支持 Range 的 200、304、中途文件变化、重定向、超时减半、超限）、blob 往返、失败保留旧表、定时器的到期与退避。
+- 测试机：
+  - 两个假上游按后缀分流正确，其中一组绑定接口、只有那个接口能到。
+  - `zero` 与 `nxdomain` 两种应答。
+  - 50 万条的订阅：worker 常驻内存 < 30 MB（装表后、连续刷新 3 次后各量一次）。
+  - 固定速率查询期间反复换表：查询零丢失。
+  - 订阅服务器停掉后重启 daemon：从 blob 装表，拦截照常。
+  - 有规则时空闲唤醒无增量。
+- 页面：规则集的增删改、订阅状态、立即更新、拦截应答方式、上游组；Playwright 用例和 `npm test`。
+
+#### 实测（2026-12-13，同一台测试机）
+
+功能、压测、空闲、规则、运行中变更共 143 项检查全部通过。
+
+| 项 | 结果 |
+|---|---|
+| 按后缀分流 | 分流的名字只到第二个上游，其余只到 `default`；绑了接口的组能到只有该接口可达的上游，没绑的组回 SERVFAIL |
+| 拦截应答 | `zero`：A `0.0.0.0`、AAAA `::`、HTTPS 空应答带 SOA，TTL 60；`nxdomain`：NXDOMAIN 带 SOA；精确项不拦子域名；放行压过拦截 |
+| 50 万条订阅（12.4 MB 原文） | 12 个分段请求，2.3–2.8 s 取完并生效 |
+| worker 常驻内存（PSS） | 没有规则 2.0 MB；装入后 12.3 MB；连续刷新 3 次后 12.7 MB；再刷新 2 次、改 10 次规则后 12.7 MB；重启后从 blob 装入 6.0 MB |
+| 没变的列表再查一次 | 一个请求，304，表不动 |
+| 换表期间的查询 | 5000 qps 持续 40 s，期间刷新 2 次、改规则 10 次：20 万个查询全部应答，p99 1.0 ms，最长 7.8 ms |
+| 订阅服务器停掉后重启 daemon | 从 blob 装表，拦截照常，没有发出任何下载请求 |
+| 有规则时的空闲唤醒（60 秒窗口） | worker 0.00 次/秒；daemon 0.58 次/秒（没有规则时 0.70） |
+| 缓存命中路径（没有规则） | 20k qps 全部应答，p99 1.23 ms；40k qps 全部应答；16 个客户端连发 87k qps |
+
+缓存命中路径与 1a 相比没有变慢：同一脚本下 1a 与 1b 的插件库交替各跑 5 轮，20k qps 的 p99 中位是 1.11 ms 和 1.00 ms。这一天晚些时候测试机的底噪比 1a 验收时高（最小 UDP 回显的 p99 中位从 0.62 ms 到 0.76 ms，dnsmasq 从 1.02 ms 到 1.13 ms，本服务 1.12 ms），所以验收脚本里 20k qps 的检查改成 p99 < 2 ms、未应答不超过 0.05%，与回显和 dnsmasq 的对比由 `bench` 部分给出。
+
+监听 socket 的接收缓冲向内核申请 1 MiB（实际不超过 `net.core.rmem_max`）：之前 40k qps 时丢的 0.03–0.2% 都是服务线程没在跑的那几毫秒里缓冲溢出，加大之后这一轮 40k qps 没有丢。
+
+### 10.8 实现说明
+
+- 下载的一步一步：`worker.dispatch` 只有主实例能调，`lists` 实例不能自己派下一步。所以每一步做完，`lists` 实例用一次性定时器 `dns_core_lists_step`（10 ms，载荷是这一步的结果）叫醒主实例，主实例再派下一步；`lists` 实例在两步之间把下载状态留在内存里。主实例在下载期间把 `dns_core_lists` 当看门狗用：60 s 没有回音就当这次失败。
+- `list_state` 只由主实例写（`lists` 实例只写 blob），免得两个实例同时改一条记录。
+- 规则集 key 太长、`list-<key>` 超过 blob key 的 64 字符时，blob 名是 `list-` 加 key 的前 40 个字符和 key 的 64 位哈希。页面生成的 key 不超过 40 个字符，用不到这条。
+- `interface` 为空时，先用 `default` 组的 `interface`（它有的话），再按 10.4 的办法找。
+- 下载用过的内存：glibc 会把释放的大块留着备用，一次 50 万条的下载之后 worker 多占约 9 MB，连续刷新后更多。一次下载结束、新表换上之后各调一次 `malloc_trim`（只在 glibc 上；musl 自己会还），测试机上刷新后的常驻内存从 21 MB 降到 12.5 MB，并且不再随刷新次数增长。

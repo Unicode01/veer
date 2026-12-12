@@ -1532,6 +1532,8 @@ const dnsStatus = {
     ],
     upstreams: ['223.5.5.5:53', '119.29.29.29:53'],
     strategy: 'order',
+    groups: [],
+    rules: 1,
     hosts: 2,
     problems: [],
     restarts: 0
@@ -1540,19 +1542,34 @@ const dnsStatus = {
     uptime_ms: 86400000, queries: 18432, udp: 18300, tcp: 132, local: 1210, cache_hits: 14022, cache_misses: 3200,
     forwarded: 3200, coalesced: 41, failed: 3, timeouts: 7, malformed: 0, dropped: 0, bogus: 0, tcp_retries: 2, inflight: 0, clients: 0,
     cache: { entries: 2841, capacity: 10000, evictions: 0 },
+    blocked: 1204,
     upstreams: [
       { server: '223.5.5.5:53', sent: 3200, answered: 3150, failed: 2, timeouts: 4, average_ms: 11.6, last_ms: 9.8, demoted: true },
       { server: '119.29.29.29:53', sent: 3200, answered: 3180, failed: 1, timeouts: 3, average_ms: 18.4, last_ms: 21.2, demoted: false }
-    ]
+    ],
+    rules: [{ key: 'ads', action: 'block', entries: 120002, hits: 1204 }]
+  },
+  lists: {
+    ads: { state: 'error', entries: 120001, exceptions: 1, skipped: 2, bytes: 3200000, fetched_at: 1765500000000, checked_at: 1765590000000, next_at: 1765590300000, error: 'HTTP 503', failures: 1, etag: '"v1"', last_modified: '', url_hash: '0', revision: 3 }
   }
 };
+dnsStatus.stats.groups = [
+  { key: 'default', strategy: 'order', interface: '', upstreams: dnsStatus.stats.upstreams },
+  { key: 'office', strategy: 'race', interface: 'wg0', upstreams: [{ server: '10.8.0.1:53', sent: 40, answered: 40, failed: 0, timeouts: 0, average_ms: 31.2, last_ms: 30.1, demoted: false }] }
+];
 
 test('DNS page shows the server, saves settings and local names and runs lookups', async ({ page }, testInfo) => {
   const english = testInfo.project.name.startsWith('mobile');
   const text = (zh, en) => english ? en : zh;
   const records = {
     settings: { default: { key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest'], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 } } },
-    upstreams: { default: { key: 'default', enabled: true, data: { servers: ['223.5.5.5', '119.29.29.29:53'], strategy: 'order', timeout_ms: 2000 } } },
+    upstreams: {
+      default: { key: 'default', enabled: true, data: { servers: ['223.5.5.5', '119.29.29.29:53'], strategy: 'order', timeout_ms: 2000 } },
+      office: { key: 'office', enabled: true, data: { servers: ['10.8.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg0' } }
+    },
+    rules: {
+      ads: { key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example'], url: 'https://lists.example/hosts.txt', interval_hours: 24, interface: '' } }
+    },
     hosts: {
       'nas.lan': { key: 'nas.lan', enabled: true, data: { name: 'nas.lan', addresses: ['192.168.1.10', 'fd00:1::10'], enabled: true } },
       'printer.lan': { key: 'printer.lan', enabled: false, data: { name: 'printer.lan', addresses: ['192.168.1.20'], enabled: false } }
@@ -1562,7 +1579,8 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   const actions = [];
   const lookups = {
     'nas.lan': { name: 'nas.lan', type: 'A', source: 'hosts', server: null, rcode: 'NOERROR', answers: [{ type: 'A', ttl: 60, data: '192.168.1.10' }], elapsed_ms: 0 },
-    'example.com': { name: 'example.com', type: 'AAAA', source: 'upstream', server: '223.5.5.5:53', rcode: 'NOERROR', answers: [{ type: 'AAAA', ttl: 300, data: '2606:2800:21f:cb07:6820:80da:af6b:8b2c' }], elapsed_ms: 12.4 }
+    'example.com': { name: 'example.com', type: 'AAAA', source: 'upstream', server: '223.5.5.5:53', upstream: 'default', rcode: 'NOERROR', answers: [{ type: 'AAAA', ttl: 300, data: '2606:2800:21f:cb07:6820:80da:af6b:8b2c' }], elapsed_ms: 12.4 },
+    'ads.example': { name: 'ads.example', type: 'A', source: 'blocked', server: null, rule: 'ads', rcode: 'NOERROR', answers: [{ type: 'A', ttl: 60, data: '0.0.0.0' }], elapsed_ms: 0 }
   };
   await openDashboard(page, testInfo);
   await countPluginFrameRequests(page);
@@ -1609,6 +1627,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(kpis).toContainText('81.4%');
   await expect(kpis).toContainText('2,841 / 10,000');
   await expect(kpis).toContainText('15.0 ms');
+  await expect(kpis).toContainText('1,204');
   const listening = frame.locator('section').filter({ hasText: text('监听', 'Listening') }).filter({ has: frame.locator('table') }).first();
   await expect(listening).toContainText('fd00:1::1');
   await expect(listening).toContainText('192.168.20.1');
@@ -1623,6 +1642,10 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(demotedTag).toHaveAttribute('title', text('这台服务器没有及时回答，所以一段时间内先问其他服务器。', 'This server did not answer in time, so the other servers are asked first for a while.'));
   await expect(upstreamStats.locator('tr').filter({ hasText: '223.5.5.5:53' }).locator('.dns-demoted')).toHaveCount(1);
   await expect(upstreamStats.getByRole('button', { name: text('刷新状态', 'Refresh Status') })).toBeVisible();
+  // Every group has a table of its own.
+  await expect(upstreamStats.locator('table')).toHaveCount(2);
+  await expect(upstreamStats).toContainText(text('组 office · wg0', 'Group office · wg0'));
+  await expect(upstreamStats).toContainText('31.2 ms');
   await expect(listening.getByRole('button')).toHaveCount(0);
 
   // Settings: the form starts from the record; a value out of range is
@@ -1643,7 +1666,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)')).fill('');
   await saveSettings.click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 }, enabled: true } });
+  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' }, enabled: true } });
   await expect(settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)'))).toHaveValue('60');
 
   // Local names: the table lists the records; a new one is saved under a
@@ -1661,7 +1684,46 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(hosts.locator('tbody tr')).toHaveCount(3);
   await expect(hosts.locator('tbody')).toContainText('*.dev.lan');
 
+  // Rule sets: the table shows the subscription's state and hits; a new
+  // forward rule set names its group; a list can be updated at once.
+  await pacePluginFrameRequests(page);
+  const rules = frame.locator('section').filter({ hasText: text('规则集', 'Rule Sets') }).filter({ hasText: 'AdBlock' });
+  const adsRow = rules.locator('tbody tr').filter({ hasText: 'Ads' });
+  await expect(adsRow).toContainText('1 + 120,001');
+  await expect(adsRow).toContainText(text('失败：HTTP 503', 'Failed: HTTP 503'));
+  await expect(adsRow).toContainText('1,204');
+  await adsRow.getByRole('button', { name: text('立即更新', 'Update Now') }).click();
+  await expect.poll(() => actions.filter((action) => action.id === 'refresh_lists').map((action) => action.payload)).toEqual([{ key: 'ads' }]);
+  await rules.getByRole('button', { name: text('添加规则集', 'Add Rule Set') }).click();
+  const groupLabel = text('上游组', 'Upstream Group');
+  await expect(rules.getByLabel(groupLabel)).toBeHidden();
+  await rules.getByLabel(text('名称', 'Name'), { exact: true }).fill('Corp');
+  await rules.getByLabel(text('动作', 'Action')).selectOption('forward');
+  await expect(rules.getByLabel(groupLabel)).toHaveValue('office');
+  await rules.getByLabel(text('域名（每行一个）', 'Domains (one per line)')).fill('corp.example\n=git.corp.example\n');
+  await rules.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(3);
+  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', interval_hours: 24, interface: '', enabled: true, upstream: 'office' }, enabled: true } });
+  await expect(rules.locator('tbody tr')).toHaveCount(2);
+  await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
+
+  // Upstream groups besides default.
+  const groups = frame.locator('section').filter({ hasText: text('其他上游组', 'Other Upstream Groups') });
+  await expect(groups.locator('tbody tr')).toHaveCount(1);
+  await groups.getByRole('button', { name: text('添加上游组', 'Add Group') }).click();
+  await groups.getByLabel(text('组名', 'Group Key')).fill('default');
+  await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(groups.locator('.dns-note.is-error')).toContainText('default');
+  await groups.getByLabel(text('组名', 'Group Key')).fill('lab');
+  await groups.getByLabel(text('服务器（每行一个）', 'Servers (one per line)')).fill('10.9.0.1');
+  await groups.getByLabel(text('出口接口（可空）', 'Interface (optional)')).fill('wg1');
+  await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(4);
+  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1' }, enabled: true } });
+  await expect(groups.locator('tbody tr')).toHaveCount(2);
+
   // Lookups say where the answer came from; an error stays in the card.
+  await pacePluginFrameRequests(page);
   const lookup = frame.locator('section').filter({ hasText: text('解析测试', 'Lookup Test') });
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('nas.lan');
   await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
@@ -1674,7 +1736,13 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(lookup).toContainText(text('上游 · 223.5.5.5:53', 'Upstream · 223.5.5.5:53'));
   await expect(lookup.locator('tbody')).toContainText('2606:2800:21f:cb07:6820:80da:af6b:8b2c');
   await expect(lookup).toContainText('12.4 ms');
-  expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }]);
+  // A blocked name names its rule set.
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('ads.example');
+  await lookup.getByLabel(text('类型', 'Type')).selectOption('A');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await expect(lookup).toContainText(text('已拦截 · ads', 'Blocked · ads'));
+  await expect(lookup.locator('tbody')).toContainText('0.0.0.0');
+  expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }, { name: 'ads.example', type: 'A' }]);
   // A viewport as tall as the page paints all of the frame at once.
   await expect(page.locator('#toastStack > *')).toHaveCount(0, { timeout: 10000 });
   const viewport = page.viewportSize();

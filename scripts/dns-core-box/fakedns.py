@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake upstream DNS server for the dns_core box test.
 
-usage: fakedns.py <address> <port> <log file>
+usage: fakedns.py <address> <port> <log file> [A prefix]
 
 Answers over UDP and TCP and writes one line per query to the log
 ("udp a1.test A"), so the test can count what reached the upstream.
@@ -12,7 +12,7 @@ The first label of the name picks the answer:
   slow*    the answer 300 ms late
   ttl5*    an A record with TTL 5
   refuse*  REFUSED
-  other    A 192.0.2.N or AAAA 2001:db8::N with TTL 300 (N from the name;
+  other    A 192.0.2.N (<A prefix>.N when given) or AAAA 2001:db8::N with TTL 300 (N from the name;
            TTL 3600 under bench.test, whose runs outlast 300 s);
            any other type: no records, with an SOA
 """
@@ -67,7 +67,7 @@ def respond(message, over_tcp, log):
             extra = 0x0200
     elif qtype == 1:
         ttl = 5 if first.startswith("ttl5") else 3600 if name.endswith(".bench.test") else 300
-        answers = [record(1, ttl, bytes([192, 0, 2, number]))]
+        answers = [record(1, ttl, A_PREFIX + bytes([number]))]
     elif qtype == 28:
         answers = [record(28, 300, bytes.fromhex("20010db8") + bytes(11) + bytes([number]))]
     else:
@@ -128,6 +128,7 @@ def serve_tcp(address, port, log):
 
 if __name__ == "__main__":
     address, port, log_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    A_PREFIX = bytes(int(part) for part in (sys.argv[4] if len(sys.argv) > 4 else "192.0.2").split("."))
     log_lock = threading.Lock()
     log_file = open(log_path, "a")
     threading.Thread(target=serve_tcp, args=(address, port, log_file), daemon=True).start()
