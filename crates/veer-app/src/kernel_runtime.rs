@@ -136,6 +136,20 @@ pub fn empty_kernel_rule_stats_snapshot() -> KernelRuleStatsSnapshot {
     KernelRuleStatsSnapshot::default()
 }
 
+/// One bridge forwarding database entry, from a dump or an event (not in
+/// Go; see kernel_tc_bridge_ports_linux.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeFdbEntry {
+    /// The bridge the kernel named (NDA_MASTER); 0 when it named none.
+    pub bridge_index: i32,
+    pub port_index: i32,
+    pub mac: [u8; 6],
+    /// Whether the bridge forwards the station's frames to the port: not
+    /// for its own addresses (permanent entries) nor for an entry of one
+    /// VLAN.
+    pub forwards: bool,
+}
+
 /// Go `kernelRuleRuntime`, with the optional interfaces Go finds by type
 /// assertion as `as_*` accessors.
 pub trait KernelRuleRuntime: Send + Sync {
@@ -145,6 +159,15 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn maintain(&self) -> Result<()>;
     fn snapshot_assignments(&self) -> BTreeMap<i64, String>;
     fn close(&self) -> Result<()>;
+
+    /// Not in Go: a bridge learned, moved or forgot a station. The netlink
+    /// monitor calls it for every forwarding database event; it must not
+    /// wait for a reconcile.
+    fn note_bridge_fdb(&self, _deleted: bool, _entry: &BridgeFdbEntry) {}
+    /// Not in Go: a link changed or went away (`deleted`); the event says
+    /// whether it is a bridge and names its master. The netlink monitor
+    /// calls it for every link event, like `note_bridge_fdb`.
+    fn note_bridge_link(&self, _link_index: i32, _deleted: bool, _master_index: i32, _is_bridge: bool) {}
 
     /// `rt.(kernelReconcileProgressRuntime)`.
     fn as_reconcile_progress(&self) -> Option<&dyn KernelReconcileProgressRuntime> {

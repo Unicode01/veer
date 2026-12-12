@@ -348,6 +348,10 @@ impl ProcessManager {
         self.note_managed_runtime_inputs_changed();
         note_netservice_interface_change();
         self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_LINK, || plugin_netlink_link_event_payload(&update));
+        if let Some(runtime) = self.kernel_runtime.as_deref() {
+            let is_bridge = matches!(update.link.kind, netlink::LinkKind::Bridge(_));
+            runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, is_bridge);
+        }
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;
         }
@@ -371,6 +375,11 @@ impl ProcessManager {
     /// The neighbour branch of Go's monitor loop. It blocks.
     fn handle_kernel_netlink_neigh_event(&self, update: NeighUpdate) {
         self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_NEIGH, || plugin_netlink_neigh_event_payload(&update));
+        if let (Some(runtime), Some(entry)) =
+            (self.kernel_runtime.as_deref(), crate::kernel_tc_bridge_ports_linux::bridge_fdb_entry(&update.neigh))
+        {
+            runtime.note_bridge_fdb(update.ty == netlink::nl::RTM_DELNEIGH, &entry);
+        }
         let source = if update.neigh.family == AF_BRIDGE { "fdb" } else { "neighbor" };
         self.handle_kernel_netlink_recovery_trigger(kernel_netlink_recovery_trigger_from_neigh_update(source, &update));
     }

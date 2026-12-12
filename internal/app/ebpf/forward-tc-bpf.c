@@ -1004,6 +1004,28 @@ struct bpf_map_def SEC("maps") scratch_flow_key_v4 = {
 };
 
 /*
+ * Where a bridge sends a station's frames: (bridge, station MAC) -> the
+ * member port its forwarding database learned the station on. User space
+ * mirrors the forwarding databases here (kernel_tc_bridge_ports_linux.rs),
+ * and only for bridges whose own egress does nothing a frame would miss by
+ * leaving through the port instead. See flow_fast_out_ifindex. The programs
+ * only read it, so its entries are allocated as user space adds them.
+ */
+struct tc_bridge_port_key {
+	__u32 ifindex;
+	__u8 mac[ETH_ALEN];
+	__u16 pad;
+};
+
+struct bpf_map_def SEC("maps") tc_bridge_ports = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(struct tc_bridge_port_key),
+	.value_size = sizeof(__u32),
+	.max_entries = 16384,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+/*
  * Keys and values the NAT paths and the next-hop cache build for map calls.
  * They live here rather than on the stack: 5.15 verifiers do not count a
  * store narrower than 8 bytes as a write of its stack slot, so paths that
@@ -1016,7 +1038,8 @@ struct bpf_map_def SEC("maps") scratch_flow_key_v4 = {
  * cache's (lookup_tc_l2_v4, remember_tc_l2_v4, egress_nat_check_mtu_v4),
  * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
  * nat_key handle_egress_nat_forward_existing's, which it holds across the
- * fast path and the redirect, and reply_or_nat_v6 handle_fullnat_forward_v6's.
+ * fast path and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's
+ * and bridge_port_key flow_fast_out_ifindex's.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
@@ -1026,6 +1049,7 @@ struct tc_scratch_keys {
 	struct flow_key_v4 reply_key;
 	struct nat_peer_key_v4 nat_key;
 	union flow_nat_key_v6 reply_or_nat_v6;
+	struct tc_bridge_port_key bridge_port_key;
 };
 
 struct bpf_map_def SEC("maps") scratch_keys = {
@@ -5035,6 +5059,32 @@ static __always_inline struct flow_value_v4 *flow_fast_live_v4(struct flow_value
 }
 
 /*
+ * The interface a fast-path record sends on. The FIB names the bridge for a
+ * next hop behind one, and a packet sent there goes through the bridge's
+ * transmit path only to be queued on the member port the forwarding database
+ * names for the MAC. Where tc_bridge_ports has that port, the record names it
+ * and the fast path's packets go straight to it. The slow path keeps sending
+ * through the bridge, so a record is at most one fast-path window behind a
+ * station that moved (user space also retires the records, see
+ * settle_kernel_tc_flow_cache), and a next hop the map does not have is
+ * sent through the bridge as before. The key is built in scratch memory for
+ * the reason given at struct tc_scratch_keys.
+ */
+static __always_inline __u32 flow_fast_out_ifindex(const struct tc_l2_value_v4 *l2)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	const __u32 *port;
+
+	if (!keys)
+		return l2->out_ifindex;
+	keys->bridge_port_key.ifindex = l2->out_ifindex;
+	__builtin_memcpy(keys->bridge_port_key.mac, l2->dmac, ETH_ALEN);
+	keys->bridge_port_key.pad = 0;
+	port = bpf_map_lookup_elem(&tc_bridge_ports, &keys->bridge_port_key);
+	return port ? *port : l2->out_ifindex;
+}
+
+/*
  * Records in the live flow entry how the fast path sends this packet, so the
  * dispatcher can send the flow's next packets straight from its flow lookup.
  * Only untagged TCP and UDP, which that check parses, and only next hops the
@@ -5054,6 +5104,7 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 {
 	const struct tc_flow_cache_state_v4 *state;
 	const struct ethhdr *eth;
+	__u32 out_ifindex;
 	__u16 max_len;
 	__u32 stamp;
 
@@ -5074,6 +5125,7 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 		return;
 	max_len = l2->max_len > 0xffff ? 0xffff : (__u16)l2->max_len;
 	stamp = flow_fast_stamp_v4(live->last_seen_ns, state->generation);
+	out_ifindex = flow_fast_out_ifindex(l2);
 	if (live->fast.stamp == stamp) {
 		/*
 		 * The next hop's max_len grows with the longest packet the FIB
@@ -5081,14 +5133,14 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 		 * longer ones here. Raising it is one store, and a reader that
 		 * still sees the old length only sends one more packet here.
 		 */
-		if (max_len > live->fast.max_len && live->fast.out_ifindex == l2->out_ifindex &&
+		if (max_len > live->fast.max_len && live->fast.out_ifindex == out_ifindex &&
 		    mac_equal(live->fast.dmac, l2->dmac))
 			live->fast.max_len = max_len;
 		return;
 	}
 	live->fast.stamp = 0;
 	FORWARD_COMPILER_BARRIER();
-	live->fast.out_ifindex = l2->out_ifindex;
+	live->fast.out_ifindex = out_ifindex;
 	live->fast.in_ifindex = skb->ifindex;
 	live->fast.dst_addr = dst_addr;
 	live->fast.dst_port = dst_port;
@@ -5149,6 +5201,7 @@ static __always_inline void remember_flow_fast_v6(struct __sk_buff *skb, const s
 {
 	const struct tc_flow_cache_state_v4 *state;
 	const struct ethhdr *eth;
+	__u32 out_ifindex;
 	__u16 max_len;
 	__u32 stamp;
 
@@ -5165,15 +5218,16 @@ static __always_inline void remember_flow_fast_v6(struct __sk_buff *skb, const s
 		return;
 	max_len = l2->max_len > 0xffff ? 0xffff : (__u16)l2->max_len;
 	stamp = flow_fast_stamp_v4(live->last_seen_ns, state->generation);
+	out_ifindex = flow_fast_out_ifindex(l2);
 	if (live->fast.stamp == stamp) {
-		if (max_len > live->fast.max_len && live->fast.out_ifindex == l2->out_ifindex &&
+		if (max_len > live->fast.max_len && live->fast.out_ifindex == out_ifindex &&
 		    mac_equal(live->fast.dmac, l2->dmac))
 			live->fast.max_len = max_len;
 		return;
 	}
 	live->fast.stamp = 0;
 	FORWARD_COMPILER_BARRIER();
-	live->fast.out_ifindex = l2->out_ifindex;
+	live->fast.out_ifindex = out_ifindex;
 	live->fast.in_ifindex = skb->ifindex;
 	live->fast.max_len = max_len;
 	live->fast.dst_port = dst_port;

@@ -111,6 +111,7 @@ const IFLA_VRF_TABLE: u16 = 1;
 
 const IFLA_BR_HELLO_TIME: u16 = 2;
 const IFLA_BR_AGEING_TIME: u16 = 4;
+const IFLA_BR_STP_STATE: u16 = 5;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BR_GROUP_FWD_MASK: u16 = 9;
 const IFLA_BR_MCAST_SNOOPING: u16 = 23;
@@ -382,6 +383,8 @@ pub struct Bridge {
     pub vlan_filtering: Option<bool>,
     pub vlan_default_pvid: Option<u16>,
     pub group_fwd_mask: Option<u16>,
+    /// Not in Go: IFLA_BR_STP_STATE (0 is off), read only.
+    pub stp_state: Option<u32>,
 }
 
 /// Go `netlink.Veth`. `Default` is Go's zero value: `PeerTxQLen` 0, which Go
@@ -828,6 +831,7 @@ fn parse_kind_data(kind: &mut LinkKind, link_type: &str, data: &[nl::NetlinkRout
             for datum in data {
                 match datum.ty {
                     IFLA_BR_AGEING_TIME => br.ageing_time = Some(nl::native_u32(&datum.value)),
+                    IFLA_BR_STP_STATE => br.stp_state = Some(nl::native_u32(&datum.value)),
                     IFLA_BR_HELLO_TIME => br.hello_time = Some(nl::native_u32(&datum.value)),
                     IFLA_BR_MCAST_SNOOPING => br.multicast_snooping = Some(datum.value.first() == Some(&1)),
                     IFLA_BR_VLAN_FILTERING => br.vlan_filtering = Some(datum.value.first() == Some(&1)),

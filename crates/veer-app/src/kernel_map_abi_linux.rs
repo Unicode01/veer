@@ -31,6 +31,7 @@ use crate::kernel_runtime_linux::{
     KERNEL_TC_PROGRAM_CHAIN_MAP_NAME,
 };
 use crate::kernel_runtime_occupancy_linux::KernelOccupancyValueV4;
+use crate::kernel_tc_bridge_ports_linux::{TcBridgePortKey, KERNEL_TC_BRIDGE_PORTS_MAP_NAME};
 use crate::kernel_tc_egress_nat_new_linux::KERNEL_TC_EGRESS_NAT_NEW_CHAIN_MAP_NAME;
 use crate::kernel_tc_flow_cache_linux::{TcFlowCacheStateV4, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME};
 use crate::kernel_tc_fragment_linux::{TcFragmentKeyV4, TcFragmentValueV4, KERNEL_TC_FRAGMENTS_MAP_NAME, KERNEL_TC_FRAGMENT_CHAIN_MAP_NAME};
@@ -127,6 +128,7 @@ pub fn tc_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {
         C::of::<TcNATPeerKeyV6, TcNATPeerValue>(KERNEL_NAT_PEERS_MAP_NAME_V6),
         C::of::<TcNATPeerKeyV6, TcNATPeerValue>(KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6),
         C::of::<u32, u32>(KERNEL_IF_PARENT_MAP_NAME),
+        C::of::<TcBridgePortKey, u32>(KERNEL_TC_BRIDGE_PORTS_MAP_NAME),
         C::of::<u32, u32>(KERNEL_TC_IFINDEX_HINTS_MAP_NAME),
         C::of::<u32, u8>(KERNEL_LOCAL_IPV4_MAP_NAME),
         C::of::<KernelLocalNetKeyV4, u8>(KERNEL_LOCAL_NETS_MAP_NAME),
@@ -305,7 +307,7 @@ mod tests {
             let c = contracts.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no contract for {name}"));
             (c.key_size, c.value_size)
         };
-        assert_eq!(tc.len(), 47);
+        assert_eq!(tc.len(), 48);
         assert_eq!(get(&tc, "rules_v4"), (12, 56));
         assert_eq!(get(&tc, "flows_v6"), (44, 168));
         assert_eq!(get(&tc, "nat_peers_v6"), (44, 16));
@@ -318,6 +320,7 @@ mod tests {
         assert_eq!(get(&tc, "egress_targets_v4"), (4, 56));
         assert_eq!(get(&tc, "tc_policy_v1"), (4, 16));
         assert_eq!(get(&tc, "tc_policy_accounting_v1"), (4, 32));
+        assert_eq!(get(&tc, "tc_bridge_ports"), (12, 4));
         let xdp = xdp_kernel_map_abi_contracts();
         assert_eq!(xdp.len(), 31);
         assert_eq!(get(&xdp, "rules_v4"), (12, 40));

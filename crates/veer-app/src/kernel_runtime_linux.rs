@@ -915,6 +915,9 @@ pub struct LinuxKernelRuleRuntime {
     pub reconciling: KernelReconcileGate,
     /// Locks itself; Go ran it outside `mu`.
     pub bridge_neighbors: BridgeNeighborKeepalive,
+    /// Not in Go: the member ports the fast path sends on. Locks itself and
+    /// is driven outside `state` (kernel_tc_bridge_ports_linux.rs).
+    pub bridge_ports: crate::kernel_tc_bridge_ports_linux::BridgePortMirror,
     /// Go `lastPluginSnapshot` (an `atomic.Pointer`): the plugin state the
     /// last plugin view saw, served while a reconcile holds the lock.
     pub last_plugin_snapshot: Mutex<Option<Arc<PluginRuntimeSnapshot>>>,
@@ -970,6 +973,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         available_once: Once::new(),
         reconciling: KernelReconcileGate::default(),
         bridge_neighbors: BridgeNeighborKeepalive::default(),
+        bridge_ports: Default::default(),
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
         egress_target_exits: Mutex::new(BTreeMap::new()),
@@ -1107,7 +1111,17 @@ impl LinuxKernelRuleRuntime {
         st.finish_egress_targets_locked();
         *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
+        let coll = st.coll.clone();
+        drop(st);
+        // The collection may be new, and what the reconcile attached may
+        // sit on a bridge's egress.
+        self.bridge_ports.resync(&GoTime::now(), coll.as_deref());
         results
+    }
+
+    /// The collection in use.
+    fn collection(&self) -> Option<Arc<Collection>> {
+        self.state.lock().coll.clone()
     }
 
     /// Go `attachedLinkIndexes`: the interfaces the programs are attached
@@ -1121,6 +1135,7 @@ impl LinuxKernelRuleRuntime {
     pub fn maintain_runtime(&self) -> Result<()> {
         let started_at = GoTime::now();
         self.bridge_neighbors.maybe_run(&started_at, &|| self.attached_link_indexes());
+        self.bridge_ports.maintain(&started_at, &|| self.collection());
         let mut st = self.state.lock();
         st.expire_deferred_flow_rules_locked(&started_at);
         st.check_bridge_path_holds_locked();
@@ -1332,6 +1347,14 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
 
     fn maintain(&self) -> Result<()> {
         self.maintain_runtime()
+    }
+
+    fn note_bridge_fdb(&self, deleted: bool, entry: &crate::kernel_runtime::BridgeFdbEntry) {
+        self.bridge_ports.note_fdb(deleted, entry);
+    }
+
+    fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, is_bridge: bool) {
+        self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, is_bridge);
     }
 
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {

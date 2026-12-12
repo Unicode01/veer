@@ -672,6 +672,20 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         Ok(())
     }
 
+    /// The engines' mirrors lock themselves; the chain's lock, which a
+    /// reconcile holds, is not taken.
+    fn note_bridge_fdb(&self, deleted: bool, entry: &crate::kernel_runtime::BridgeFdbEntry) {
+        for item in &self.entries {
+            item.rt.note_bridge_fdb(deleted, entry);
+        }
+    }
+
+    fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, is_bridge: bool) {
+        for item in &self.entries {
+            item.rt.note_bridge_link(link_index, deleted, master_index, is_bridge);
+        }
+    }
+
     /// Go `SnapshotAssignments`.
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
         let _st = self.state.lock();

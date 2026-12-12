@@ -1084,3 +1084,114 @@ fn egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream(global: bool, legacy
     stream.wait();
     true
 }
+
+// ---- the member ports of a bridge (kernel_tc_bridge_ports_linux.rs) ----
+
+/// Per key ifindex of the TCP flow entries that hold a fast-path record,
+/// the interface each record sends on.
+fn flow_fast_tcp_out_interfaces(m: &Map) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut iter = m.iterate();
+    while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+        if key.proto == IPPROTO_TCP && value.fast.stamp != 0 {
+            out.entry(key.if_index).or_default().insert(value.fast.out_if_index);
+        }
+    }
+    if let Some(err) = iter.into_err() {
+        panic!("read flow entries: {err}");
+    }
+    out
+}
+
+// The replies of an egress NAT flow go to a guest behind the LAN bridge,
+// which is what the FIB names for it. Their fast-path record names the
+// member port the bridge learned the guest on, for as long as a packet sent
+// there misses nothing the bridge would have done: a bridge that starts
+// filtering VLANs gets its packets back at once, and the port is used again
+// when it stops.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_sends_replies_straight_to_the_bridge_port() {
+    use crate::kernel_tc_bridge_ports_linux::{bridge_fdb_entry, TcBridgePortKey, KERNEL_TC_BRIDGE_PORTS_MAP_NAME};
+    if !require_commands(&["ip", "bridge"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    // The dataplane takes the client's packets at the port, so the bridge
+    // only learns the client from what else it sends; the test does not
+    // wait for that.
+    let client_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &topology.child_host_if, "master", "static"]);
+    let client_mac: [u8; 6] = client_mac
+        .split(':')
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("client MAC {client_mac:?}"));
+
+    let rt = Tc::new(&flow_cache_config());
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    let coll = rt.coll();
+    let (Some(flows), Some(ports)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_TC_BRIDGE_PORTS_MAP_NAME)) else {
+        panic!("flow map or bridge port map is unavailable");
+    };
+    let bridge = link_index(&topology.bridge_if);
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+    let key = TcBridgePortKey::new(bridge as i32, client_mac);
+    let port_of_client = || ports.lookup::<TcBridgePortKey, u32>(&key).ok();
+    assert_eq!(port_of_client(), Some(child), "the reconcile mirrors the client's forwarding database entry");
+
+    // Replies are keyed by the uplink they arrive on.
+    let reply_out = |want: u32| {
+        wait_until(Duration::from_secs(4), || flow_fast_tcp_out_interfaces(flows).get(&uplink) == Some(&BTreeSet::from([want])))
+    };
+    // Five changes of interface, each within a fast-path window, inside
+    // the helpers' ten seconds.
+    let stream = start_egress_nat_tc_stream(&topology, 320);
+    assert!(
+        reply_out(child),
+        "reply records send on {:?}, want the port {}={child} (bridge {}={bridge})\n{}",
+        flow_fast_tcp_out_interfaces(flows),
+        topology.child_host_if,
+        topology.bridge_if,
+        stream.logs()
+    );
+
+    // The bridge starts filtering VLANs: its packets must pass it again.
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &topology.bridge_if, "type", "bridge", "vlan_filtering", "1"]);
+    rt.note_bridge_link(bridge as i32, false, 0, true);
+    assert_eq!(port_of_client(), None, "a VLAN filtering bridge is not mirrored");
+    assert!(reply_out(bridge), "reply records send on {:?}, want the bridge {bridge} once it filters VLANs", flow_fast_tcp_out_interfaces(flows));
+
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &topology.bridge_if, "type", "bridge", "vlan_filtering", "0"]);
+    rt.note_bridge_link(bridge as i32, false, 0, true);
+    assert_eq!(port_of_client(), Some(child), "the bridge is mirrored again");
+    assert!(reply_out(child), "reply records send on {:?}, want the port {child} again", flow_fast_tcp_out_interfaces(flows));
+
+    // The forwarding database events: a forgotten station is reached
+    // through the bridge when its records' window ends, a learned one
+    // through its port.
+    let entry = veer_sys::netlink::Neigh {
+        link_index: child as i32,
+        family: veer_sys::netlink::AF_BRIDGE,
+        state: veer_sys::netlink::neigh::NUD_REACHABLE,
+        flags: veer_sys::netlink::neigh::NTF_MASTER,
+        hardware_addr: Some(client_mac.to_vec()),
+        master_index: bridge as i32,
+        ..Default::default()
+    };
+    let entry = bridge_fdb_entry(&entry).expect("a station's entry");
+    rt.note_bridge_fdb(true, &entry);
+    assert_eq!(port_of_client(), None, "a deleted entry leaves the map");
+    assert!(reply_out(bridge), "reply records send on {:?}, want the bridge {bridge} for a station it forgot", flow_fast_tcp_out_interfaces(flows));
+    rt.note_bridge_fdb(false, &entry);
+    assert_eq!(port_of_client(), Some(child), "a learned entry enters the map");
+    assert!(reply_out(child), "reply records send on {:?}, want the port {child} for a station it learned", flow_fast_tcp_out_interfaces(flows));
+
+    // Whatever the records named, the stream got through.
+    stream.wait();
+}

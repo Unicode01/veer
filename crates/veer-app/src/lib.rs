@@ -127,6 +127,8 @@ pub mod kernel_runtime_xdp_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_runtime_xdp_route_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_tc_bridge_ports_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_tc_clock_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tc_egress_nat_new_linux;
