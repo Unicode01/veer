@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "lan_core",
   "name": "LAN Core",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "kind": "control",
   "stability": "stable",
   "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited or manual DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
@@ -271,7 +271,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "adac27e4bf4d317b80eadfd83d7d60b39994f2a85662606a5ccd5516a0823f12",
+        "sha256": "cf2b55cc8a4887f208547522ac2cf630ee2e3017bda6ce1e91098c99e6c30099",
         "page": "lan",
         "page_title": "LAN",
         "resources": [

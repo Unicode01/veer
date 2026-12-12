@@ -1335,6 +1335,90 @@ test('bundled plugin pages share host actions and themes at desktop and 375px', 
   await page.screenshot({ path: testInfo.outputPath('sidebar-short.png'), fullPage: true });
 });
 
+test('LAN traffic card totals the member ports and starts over when the port set changes', async ({ page }, testInfo) => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  // Each answer is 5 s after the one before and every port has moved on at
+  // its own rate, so it does not matter how often the page asks. The bridge
+  // device stands still: the dataplane takes packets from the ports and
+  // sends to them without it.
+  const KiB = 1024;
+  const start = { lanp0: [1024 * KiB, 30720 * KiB], lanp1: [512 * KiB, 2048 * KiB], tap100: [7 * 1024 * 1024 * KiB, 9 * 1024 * 1024 * KiB] };
+  const rate = { lanp0: [256 * KiB, 1536 * KiB], lanp1: [128 * KiB, 256 * KiB], tap100: [0, 1024 * KiB] };
+  const link = (name, rx, tx) => ({ name, ifindex: 1, up: true, oper_state: 'up', statistics: { rx_packets: Math.floor(rx / 1000), tx_packets: Math.floor(tx / 1000), rx_bytes: rx, tx_bytes: tx, rx_errors: 0, tx_errors: 0, rx_dropped: 0, tx_dropped: 0 } });
+  const members = ['lanp0', 'lanp1'];
+  let asked = 0;
+  let last = null;
+  const trafficStats = () => {
+    const tick = asked++;
+    const ports = members.map((name) => link(name, start[name][0] + tick * 5 * rate[name][0], start[name][1] + tick * 5 * rate[name][1]));
+    const statistics = {};
+    for (const field of Object.keys(ports[0].statistics)) statistics[field] = ports.reduce((sum, port) => sum + port.statistics[field], 0);
+    last = { available: true, profile_key: 'default', sampled_at_ms: 1700000000000 + tick * 5000, counter_scope: 'linux_link', bridge: link('br-lan', 4096, 8192), ports, total: { scope: 'member_ports', ports: members.slice(), statistics } };
+    return last;
+  };
+  const bytes = (value) => {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+    return value.toFixed(index === 0 || value >= 100 ? 0 : (value >= 10 ? 1 : 2)) + ' ' + units[index];
+  };
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const parts = new URL(route.request().url()).pathname.split('/');
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[4] === 'actions' && parts[5] === 'traffic_stats') return route.fulfill({ json: { result: trafficStats(), status: 'completed' } });
+    const profile = { key: 'default', data: { lan_id: 'default', bridge: 'br-lan', ports: ['lanp0', 'lanp1'], addresses: ['192.168.50.1/24'] }, enabled: true };
+    if (parts.length > 6) return route.fulfill({ json: parts[5] === 'profiles' ? profile : { key: parts[6], data: {}, enabled: true } });
+    return route.fulfill({ json: { records: parts[3] === 'lan_core' && parts[5] === 'profiles' ? [profile] : [], result: {}, status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-lan');
+  const iframe = page.frameLocator('#tab-plugin-lan iframe');
+  await expect(iframe.locator('main')).toBeVisible();
+  const tile = (label) => iframe.locator('.veer-stat', { hasText: label }).locator('span').nth(1);
+  const upload = tile(/（RX）|\(RX\)/);
+  const download = tile(/（TX）|\(TX\)/);
+  const sent = tile(/累计发送|Transmitted/);
+  const shown = () => expect.poll(async () => (await sent.textContent()) === bytes(last.total.statistics.tx_bytes)).toBe(true);
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  await shown();
+  // From here the page samples only when the test says so: its 5 s timer
+  // skips a hidden document, and becoming visible is what makes it ask.
+  const body = iframe.locator('body');
+  await body.evaluate(() => Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.__lanShown ? 'visible' : 'hidden') }));
+  const sample = async () => {
+    const before = asked;
+    await body.evaluate(() => { window.__lanShown = true; document.dispatchEvent(new Event('visibilitychange')); window.__lanShown = false; });
+    await expect.poll(() => asked).toBeGreaterThan(before);
+    await shown();
+  };
+  await sample();
+  await sample();
+  // 256 + 128 KiB/s up and 1536 + 256 KiB/s down: neither is one port's
+  // rate, and the bridge's would be 0 B/s.
+  await expect(upload).toHaveText('384 KiB/s');
+  await expect(download).toHaveText('1.75 MiB/s');
+  await expect(tile(/累计接收|Received/)).toHaveText(bytes(last.total.statistics.rx_bytes));
+  await expect(iframe.locator('.lan-traffic-table tbody tr')).toHaveCount(2);
+
+  // A port that joins brings counters of gigabytes with it. They are no
+  // traffic of the last 5 s: the total starts a new series.
+  members.push('tap100');
+  await sample();
+  await expect(sent).toHaveText(/GiB$/);
+  await expect(upload).toHaveText('—');
+  await expect(download).toHaveText('—');
+  await expect(iframe.locator('.lan-traffic-table tbody tr')).toHaveCount(3);
+  await sample();
+  await expect(upload).toHaveText('384 KiB/s');
+  await expect(download).toHaveText('2.75 MiB/s');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('lan-traffic.png'), fullPage: true });
+});
+
 test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
   const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core'];
   // What the host still runs in read-only mode: runtime queries and actions

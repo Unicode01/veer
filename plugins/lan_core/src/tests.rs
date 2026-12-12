@@ -367,3 +367,50 @@ fn traffic_stats_reads_bridge_and_member_counters() {
     assert_eq!(stats["bridge"]["statistics"]["tx_bytes"], 0);
     assert_eq!(stats["ports"][0]["name"], "lanp0");
 }
+
+/// The bridge counts only what its own stack handled: the kernel dataplane
+/// moves packets between the ports and the uplink without it. The LAN's total
+/// is what the member ports counted.
+#[test]
+fn traffic_stats_total_adds_up_the_member_ports() {
+    let (net, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0", "lanp1"]})).unwrap();
+    {
+        let mut n = net.lock().unwrap();
+        n.links.get_mut("brlan0").unwrap()["statistics"] = json!({"rx_packets": 5, "rx_bytes": 500, "tx_bytes": 7});
+        n.links.get_mut("lanp0").unwrap()["statistics"] = json!({"rx_packets": 10, "tx_packets": 20, "rx_bytes": 1000, "tx_bytes": 30000});
+        n.links.get_mut("lanp1").unwrap()["statistics"] = json!({"rx_packets": 1, "tx_packets": 2, "rx_bytes": 100, "tx_bytes": 3000, "tx_dropped": 4});
+    }
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["available"], true);
+    assert_eq!(stats["bridge"]["statistics"]["tx_bytes"], 7, "the bridge's own counters are still reported");
+    assert_eq!(stats["total"]["scope"], "member_ports");
+    assert_eq!(stats["total"]["ports"], json!(["lanp0", "lanp1"]));
+    assert_eq!(
+        stats["total"]["statistics"],
+        json!({"rx_packets": 11, "tx_packets": 22, "rx_bytes": 1100, "tx_bytes": 33000, "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 4})
+    );
+
+    // A port that cannot be read is left out of the total and of its list.
+    net.lock().unwrap().links.remove("lanp1");
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["total"]["ports"], json!(["lanp0"]));
+    assert_eq!(stats["total"]["statistics"]["tx_bytes"], 30000);
+}
+
+#[test]
+fn traffic_stats_total_is_the_bridge_when_no_port_can_be_read() {
+    let (net, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"]})).unwrap();
+    {
+        let mut n = net.lock().unwrap();
+        n.links.get_mut("brlan0").unwrap()["statistics"] = json!({"rx_packets": 5, "rx_bytes": 500, "tx_bytes": 7});
+        n.links.remove("lanp0");
+    }
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["available"], true);
+    assert_eq!(stats["total"]["scope"], "bridge");
+    assert_eq!(stats["total"]["ports"], json!([]));
+    assert_eq!(stats["total"]["statistics"], stats["bridge"]["statistics"]);
+    assert_eq!(stats["total"]["statistics"]["rx_bytes"], 500);
+}

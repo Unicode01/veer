@@ -1299,6 +1299,8 @@ WAN 自愈仍会检查实际接口、地址、路由、策略规则、邻居和 
 
 LAN Core 1.5.3 起只在 bridge 及其成员口的链路、地址、offload 事件（含 `resync`）后完整应用，路由和邻居事件不再触发：这两样都不归它管，而 LAN 上终端的邻居表项一直在变（真实家庭网络里每秒都有）。它对 `veer*` 接口也有读权限，旧版因此还会跟着 WAN Core 自身写入引起的路由事件一起重放。
 
+LAN Core 1.5.5 起“LAN 流量”卡片的合计是各成员口计数之和（`traffic_stats` 结果的 `total`，`scope` 为 `member_ports`，`ports` 列出计入的成员口），不再是 bridge 设备自己的计数。bridge 只统计经过本机协议栈的包，而内核数据面在成员口上取走上行的包、把下行的包直接发到成员口（见 [README](README.md) Dataplane 一节的“网桥后面的下一跳”），这些都不在 bridge 的计数里。成员口收到的记为上行，发出的记为下行，方向与原先一致；LAN 内设备之间经 bridge 交换的帧在两个方向各计一次。一个成员口都读不到时用 bridge 的计数顶上（`scope` 为 `bridge`）；结果里的 `bridge` 和 `ports` 照旧返回。
+
 PPPoE 的 TC Hook 都设置了 `binding_required`：拨号成功后插件写入 `hook_bindings`（物理口和本地边界），记录出现之前 Hook 不挂载，不会以全局 Hook 跑在每个接口上（那会关掉所有接口的连接缓存，并让核心固定走 TC）。关闭 `sync_hook_bindings` 的 profile 需要自行维护这些记录。
 
 PPPoE Client 1.11.0 起会话期间不再轮询：AC 发来 PADT 或 LCP Terminate-Request 时，隧道除了计数还写入 `pppoe_session_end` ring，插件经 ring 订阅立即收到并重拨；物理口和本地边界的链路事件（含 `resync`）约 250 ms 后触发隧道自愈；另有每 5 分钟一次的核对兜底丢失的事件，自愈失败时从 2 秒起加倍重试到 5 分钟。为此新增 `event` 权限（升级需重新批准），内核要求 5.10 以上（ring buffer）。旧版每 2 秒的巡检和 profile 里未公开的 `tunnel_repair_interval_ms` 不再使用。

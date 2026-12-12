@@ -147,6 +147,7 @@ fn read_traffic_stats(host: &Host, payload: &Value) -> Result<Value> {
     }
     out["bridge"] = read_link_traffic_stats(host, &bridge);
     out["ports"] = Value::Array(ports.iter().map(|port| read_link_traffic_stats(host, port)).collect());
+    out["total"] = traffic_total(&out["bridge"], &js::array(&out["ports"]));
     let bridge_stats = out["bridge"].clone();
     let available = truthy(&bridge_stats) && !truthy(g(&bridge_stats, "error")) && truthy(g(&bridge_stats, "statistics"));
     out["available"] = json!(available);
@@ -156,13 +157,35 @@ fn read_traffic_stats(host: &Host, payload: &Value) -> Result<Value> {
     Ok(out)
 }
 
+const TRAFFIC_COUNTERS: [&str; 8] = ["rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"];
+
+/// What the LAN moved as a whole: the member ports' counters added up. The
+/// bridge's own counters hold only what passed through the host's stack, and
+/// the kernel dataplane takes packets from the ports and sends them to the
+/// ports without going through the bridge device. Received is what the LAN
+/// sent and transmitted what it was sent, as on the bridge; a frame the bridge
+/// switched from one port to another is in both. With no readable port the
+/// bridge's counters stand in.
+fn traffic_total(bridge: &Value, ports: &[Value]) -> Value {
+    let counted: Vec<&Value> = ports.iter().filter(|port| truthy(g(port, "statistics"))).collect();
+    if counted.is_empty() {
+        return json!({"scope": "bridge", "ports": [], "statistics": g(bridge, "statistics")});
+    }
+    let mut statistics = json!({});
+    for field in TRAFFIC_COUNTERS {
+        let sum = counted.iter().fold(0u64, |sum, port| sum.saturating_add(traffic_counter(g(g(port, "statistics"), field))));
+        statistics[field] = json!(sum);
+    }
+    json!({"scope": "member_ports", "ports": counted.iter().map(|port| g(port, "name")).collect::<Vec<_>>(), "statistics": statistics})
+}
+
 fn read_link_traffic_stats(host: &Host, name: &str) -> Value {
     match host.call("net.link.get", json!([name])) {
         Ok(link) => {
             let stats = g(&link, "statistics");
             let statistics = if truthy(stats) {
                 let mut out = json!({});
-                for field in ["rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"] {
+                for field in TRAFFIC_COUNTERS {
                     out[field] = json!(traffic_counter(g(stats, field)));
                 }
                 out

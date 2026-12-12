@@ -96,7 +96,7 @@
           'lastStatus.title': '最后状态',
           'plan.title': '生成的核心配置',
           'traffic.title': 'LAN 流量',
-          'traffic.desc': 'Bridge 统计表示进入或离开本机路由栈的 LAN 流量；成员口统计为各接口原始计数。',
+          'traffic.desc': '合计是各成员口计数之和：上行为成员口收到的，下行为成员口发出的；LAN 内设备之间经 bridge 交换的流量在两个方向各计一次。成员口统计为各接口原始计数。',
           'traffic.unavailable': '当前没有可用的 LAN 接口流量统计。',
           'traffic.interface': '接口',
           'traffic.packets': '{{count}} 个包',
@@ -233,7 +233,7 @@
           'lastStatus.title': 'Last Status',
           'plan.title': 'Generated Core Plans',
           'traffic.title': 'LAN Traffic',
-          'traffic.desc': 'Bridge counters represent LAN traffic entering or leaving the host routing stack; member counters are raw per-interface totals.',
+          'traffic.desc': 'Totals add up the member ports: upload is what the ports received, download is what they sent. Traffic the bridge switches between two LAN devices counts once in each direction. Member counters are raw per-interface totals.',
           'traffic.unavailable': 'LAN interface traffic statistics are unavailable.',
           'traffic.interface': 'Interface',
           'traffic.packets': '{{count}} packets',
@@ -997,16 +997,23 @@
       }
 
       function updateTraffic(data) {
-        if (!data || data.available !== true || !data.bridge) {
+        if (!data || data.available !== true || !data.total) {
           trafficView = { available: false, reason: data && data.reason || '' };
           renderTraffic();
           return;
         }
         const sampledAt = Math.max(0, Number(data.sampled_at_ms || Date.now()));
         const profileKey = String(data.profile_key || 'default');
+        // The total is sampled under the set of ports it adds up, so a port
+        // joining or leaving starts a new series instead of showing as a burst.
+        // No interface name holds a slash, so it meets no port's samples.
+        const totalPorts = Array.isArray(data.total.ports) ? data.total.ports : [];
         trafficView = {
           available: true,
-          bridge: trafficLinkView(data.bridge, sampledAt, profileKey),
+          total: trafficLinkView({
+            name: '/total/' + totalPorts.join('/'),
+            statistics: data.total.statistics
+          }, sampledAt, profileKey),
           ports: (Array.isArray(data.ports) ? data.ports : []).map(function (link) {
             return trafficLinkView(link, sampledAt, profileKey);
           })
@@ -1060,7 +1067,7 @@
 
       function renderTraffic() {
         trafficBody.replaceChildren();
-        if (!trafficView || trafficView.available !== true || !trafficView.bridge || !trafficView.bridge.statistics) {
+        if (!trafficView || trafficView.available !== true || !trafficView.total || !trafficView.total.statistics) {
           trafficBody.appendChild(F.h('p', {
             className: F.classes.description,
             text: T('traffic.unavailable'),
@@ -1068,12 +1075,12 @@
           }));
           return;
         }
-        const bridgeStats = trafficView.bridge;
+        const totalStats = trafficView.total;
         trafficBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.rxRate'), bridgeStats.rx_rate == null ? '—' : formatRate(bridgeStats.rx_rate)),
-          F.stat(T('stat.txRate'), bridgeStats.tx_rate == null ? '—' : formatRate(bridgeStats.tx_rate)),
-          F.stat(T('stat.rxTotal'), formatBytes(bridgeStats.rx_bytes), T('traffic.packets', { count: formatCount(bridgeStats.rx_packets) })),
-          F.stat(T('stat.txTotal'), formatBytes(bridgeStats.tx_bytes), T('traffic.packets', { count: formatCount(bridgeStats.tx_packets) }))
+          F.stat(T('stat.rxRate'), totalStats.rx_rate == null ? '—' : formatRate(totalStats.rx_rate)),
+          F.stat(T('stat.txRate'), totalStats.tx_rate == null ? '—' : formatRate(totalStats.tx_rate)),
+          F.stat(T('stat.rxTotal'), formatBytes(totalStats.rx_bytes), T('traffic.packets', { count: formatCount(totalStats.rx_packets) })),
+          F.stat(T('stat.txTotal'), formatBytes(totalStats.tx_bytes), T('traffic.packets', { count: formatCount(totalStats.tx_packets) }))
         ]));
         const portsWithStats = (trafficView.ports || []).filter(function (link) { return link && link.statistics; });
         if (portsWithStats.length) {
