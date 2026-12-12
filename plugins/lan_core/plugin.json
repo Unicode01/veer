@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "lan_core",
   "name": "LAN Core",
-  "version": "1.5.5",
+  "version": "1.6.0",
   "kind": "control",
   "stability": "stable",
-  "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited or manual DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
+  "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited, manual or local (DNS Core) DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -101,6 +101,13 @@
       }
     ],
     "resource_access": [
+      {
+        "plugin": "dns_core",
+        "resource": "status",
+        "methods": [
+          "get"
+        ]
+      },
       {
         "plugin": "wan_core",
         "resource": "status",
@@ -232,6 +239,12 @@
           "description": "Read bridge and actual bridge-member link counters without persisting a snapshot.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
+        },
+        {
+          "id": "dns_local_status",
+          "description": "Whether DNS Core serves the named LAN bridges now, so that they can hand out this router as their DNS server.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
         }
       ],
       "services": [
@@ -241,6 +254,7 @@
           "description": "LAN bridge, addressing, DHCP and routed egress service.",
           "actions": [
             "apply_network",
+            "dns_local_status",
             "teardown",
             "traffic_stats"
           ],
@@ -271,7 +285,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "cf2b55cc8a4887f208547522ac2cf630ee2e3017bda6ce1e91098c99e6c30099",
+        "sha256": "090dd7dc02de6efb83ce4e9525a62d1ca405653878b620c741e7234d1791eeae",
         "page": "lan",
         "page_title": "LAN",
         "resources": [
@@ -310,6 +324,7 @@
         ],
         "actions": [
           "apply_network",
+          "dns_local_status",
           "teardown",
           "traffic_stats"
         ],

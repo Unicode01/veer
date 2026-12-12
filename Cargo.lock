@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "mio",
@@ -2763,7 +2763,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.5.5"
+version = "1.6.0"
 dependencies = [
  "veer-plugin",
 ]

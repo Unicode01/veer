@@ -154,6 +154,11 @@ impl Plugin for DnsCore {
                 self.lists.clear();
                 self.job = None;
                 self.forced.clear();
+                // A LAN that hands out this server's addresses learns at once
+                // that nobody answers there any more. Settings that cannot be
+                // read still leave a disabled status behind.
+                let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?).unwrap_or_default();
+                set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true)?;
                 Ok(Outcome::Done)
             }
             "onResourceApply" => {
@@ -343,6 +348,16 @@ impl DnsCore {
         self.interfaces.contains(&interface)
     }
 
+    /// The status while the server does not run. `interfaces` and `port`
+    /// are the configured ones: lan_core reads them to tell which LANs this
+    /// plugin is meant to serve.
+    fn disabled_status(&self, settings: &Settings) -> Value {
+        json!({
+            "state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [],
+            "restarts": self.restarts, "interfaces": settings.listen_interfaces, "port": settings.port,
+        })
+    }
+
     /// Brings the service in line with the records: started and configured
     /// when enabled, stopped when not. A configuration that cannot be used
     /// is an error, and the service keeps running on the one it has.
@@ -356,8 +371,7 @@ impl DnsCore {
             for timer in [RETRY_TIMER, RESTART_TIMER, LISTS_TIMER] {
                 host.timer_clear(timer)?;
             }
-            let status = json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": self.restarts});
-            return set_record_if_changed(host, "status", RECORD_KEY, &status, true);
+            return set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true);
         }
         let groups = groups_from_records(&host.resources_list("upstreams")?)?;
         let records = rules_from_records(&host.resources_list("rules")?)?;
@@ -439,6 +453,8 @@ impl DnsCore {
             "hosts": hosts_count,
             "problems": problems,
             "restarts": self.restarts,
+            "interfaces": settings.listen_interfaces,
+            "port": settings.port,
         });
         set_record_if_changed(host, "status", RECORD_KEY, &status, true)?;
         if self.job.is_none() {

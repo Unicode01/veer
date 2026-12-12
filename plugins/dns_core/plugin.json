@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "kind": "control",
   "stability": "lab",
   "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed lists and split upstream groups, served from the plugin's own worker process.",
@@ -14,6 +14,7 @@
       "control.native.v1",
       "control.net_admin",
       "control.net_events.v1",
+      "control.typed_services.v1",
       "ui.capabilities.v1",
       "control.blobs.v1",
       "control.dns_client.v1",
@@ -188,6 +189,16 @@
           "description": "Check subscribed lists now; payload key checks only that rule set.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 1024
+        }
+      ],
+      "services": [
+        {
+          "id": "dns.resolver",
+          "version": "1.0.0",
+          "description": "The LAN DNS server: the interfaces and port it is configured for and the addresses it listens on.",
+          "resources": [
+            "status"
+          ]
         }
       ],
       "subscriptions": [

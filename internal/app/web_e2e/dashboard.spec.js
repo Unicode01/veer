@@ -1419,6 +1419,143 @@ test('LAN traffic card totals the member ports and starts over when the port set
   await page.screenshot({ path: testInfo.outputPath('lan-traffic.png'), fullPage: true });
 });
 
+test('LAN page offers this router as DNS only where DNS Core serves the bridge and shows the local DNS state', async ({ page }, testInfo) => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  // What dns_local_status answers for br-lan; the other bridges are not served.
+  const unlisted = (name) => ({ available: false, managed: false, bound: false, code: 'not_listed', reason: name + " is not one of DNS Core's listen interfaces.", ipv4: [], ipv6: [] });
+  let served = unlisted('br-lan');
+  const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['lanp0'], addresses: ['192.168.50.1/24'], dhcpv4_enabled: true, dns_mode: 'auto', dns_servers: [] } };
+  const wanDNS = { mode: 'auto', source: 'wan_core', servers: ['10.0.0.53', '2001:db8:53::53'] };
+  const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.50.1/24'], dns: wanDNS } };
+  // The local state the next apply_network reports.
+  let localAfterApply = { state: 'active', code: '', reason: '', ipv4: ['192.168.50.1'], ipv6: ['2001:db8:60::1'], backup: false, pending_since_ms: null };
+  const asked = [];
+  const applied = [];
+  const saved = [];
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').map(decodeURIComponent);
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[4] === 'actions') {
+      const payload = (request.postDataJSON() || {}).payload || {};
+      if (parts[5] === 'dns_local_status') {
+        asked.push(payload);
+        const bridges = {};
+        for (const name of payload.bridges || [payload.bridge]) bridges[name] = name === 'br-lan' ? served : unlisted(name);
+        return route.fulfill({ json: { result: { provider: true, state: 'running', bridges }, status: 'completed' } });
+      }
+      if (parts[5] === 'apply_network') {
+        applied.push(payload);
+        profile.data = { ...payload };
+        status.data.dns = payload.dns_mode === 'local'
+          ? { mode: 'local', source: localAfterApply.state === 'fallback' ? 'wan_core' : 'dns_core', servers: localAfterApply.state === 'fallback' ? wanDNS.servers : localAfterApply.ipv4.concat(localAfterApply.ipv6), local: localAfterApply }
+          : wanDNS;
+        return route.fulfill({ json: { result: {}, status: 'completed' } });
+      }
+      return route.fulfill({ json: { result: { available: false }, status: 'completed' } });
+    }
+    if (request.method() === 'PUT' || request.method() === 'POST') {
+      const body = request.postDataJSON();
+      saved.push(body.data);
+      profile.data = { ...body.data };
+      return route.fulfill({ json: { key: 'default', data: profile.data, enabled: true } });
+    }
+    if (parts.length > 6) return route.fulfill({ json: parts[5] === 'profiles' ? profile : (parts[5] === 'status' ? status : { key: parts[6], data: {}, enabled: true }) });
+    const list = parts[3] !== 'lan_core' ? [] : (parts[5] === 'profiles' ? [profile] : (parts[5] === 'status' ? [status] : []));
+    return route.fulfill({ json: { records: list, result: {}, status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-lan');
+  const iframe = page.frameLocator('#tab-plugin-lan iframe');
+  await expect(iframe.locator('main')).toBeVisible();
+  const dnsMode = iframe.locator('.lan-service-section select');
+  const option = dnsMode.locator('option[value="local"]');
+  const note = iframe.locator('.lan-dns-note');
+  const cardButton = iframe.locator('.lan-dns-local-button');
+
+  // DNS Core does not listen on br-lan: the option is off, the form and the
+  // card say why and where to fix it.
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  expect(asked[0].bridges).toContain('br-lan');
+  await expect(option).toHaveJSProperty('disabled', true);
+  await expect(note).toContainText(/br-lan/);
+  await expect(note).toContainText(/DNS 页|DNS page/);
+  await expect(cardButton).toBeDisabled();
+  await expect(iframe.locator('.lan-dns-local-row')).toContainText(/br-lan/);
+
+  // A bridge name typed into the form is asked about once it settles.
+  const before = asked.length;
+  const bridgeInput = iframe.locator('input[placeholder="br-lan"]');
+  await bridgeInput.fill('br-guest');
+  await expect.poll(() => asked.length).toBe(before + 1);
+  expect(asked[asked.length - 1].bridges).toEqual(['br-guest', 'br-lan']);
+  await expect(note).toContainText(/br-guest/);
+
+  // Once it does, the option can be picked and is saved as local, with the
+  // backup switch and the notes on renewal and bypassing.
+  served = { available: true, managed: true, bound: true, code: '', reason: '', ipv4: ['192.168.50.1'], ipv6: ['2001:db8:60::1'] };
+  await bridgeInput.fill('br-lan');
+  await expect(option).toHaveJSProperty('disabled', false);
+  await expect(cardButton).toBeEnabled();
+  await dnsMode.selectOption('local');
+  const backup = iframe.locator('.lan-check-field', { hasText: /同时下发上游 DNS 作为备用|upstream DNS as a backup/ });
+  await expect(backup).toBeVisible();
+  await expect(note).toContainText(/续租|renew/);
+  await backup.locator('input').check();
+  await expect(note).toContainText(/绕过|拦截和本地名称|blocking and local names/);
+  await pacePluginFrameRequests(page);
+  const header = page.locator('#tab-plugin-lan .plugin-header-actions button');
+  await header.filter({ hasText: /保存配置|Save Profile/ }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].dns_mode).toBe('local');
+  expect(saved[0].dns_local_backup).toBe(true);
+
+  // Back to auto in the form; the card button applies local in one click.
+  await dnsMode.selectOption('auto');
+  await expect(backup).toBeHidden();
+  await pacePluginFrameRequests(page);
+  await cardButton.click();
+  await expect.poll(() => applied.length).toBe(1);
+  expect(applied[0].dns_mode).toBe('local');
+  expect(applied[0].bridge).toBe('br-lan');
+  const card = iframe.locator('.lan-output-card').first();
+  await expect(card.locator('.lan-dns-local-stat')).toContainText(/生效中|Active/);
+  await expect(card).toContainText('2001:db8:60::1');
+  await expect(cardButton).toHaveCount(0);
+  await expect(dnsMode).toHaveValue('local');
+
+  // The other two states, as the plugin reports them.
+  for (const [state, label, reason] of [
+    ['pending', /等待 dns_core|Waiting for dns_core/, 'Waiting for DNS Core to listen on 192.168.50.1 port 53 on br-lan.'],
+    ['fallback', /已退回上游|Fell back to upstream/, 'DNS Core is not listening on 192.168.50.1 port 53 on br-lan after 30 s: bind: address already in use.']
+  ]) {
+    localAfterApply = { state, code: 'not_bound', reason, ipv4: state === 'pending' ? ['192.168.50.1'] : [], ipv6: [], backup: false, pending_since_ms: 1700000000000 };
+    const applies = applied.length;
+    await pacePluginFrameRequests(page);
+    await header.filter({ hasText: /更新网络|Update Network|应用网络|Apply Network/ }).click();
+    await expect.poll(() => applied.length).toBe(applies + 1);
+    await expect(card.locator('.lan-dns-local-stat')).toContainText(label);
+    await expect(card.locator('.lan-dns-local-state')).toContainText(label);
+    await expect(card.locator('.lan-dns-local-state')).toContainText(state === 'fallback' ? 'address already in use' : 'br-lan');
+  }
+  // A stored local profile keeps the option even when DNS Core stops serving.
+  served = unlisted('br-lan');
+  const asks = asked.length;
+  await pacePluginFrameRequests(page);
+  await iframe.locator('.lan-actions button', { hasText: /刷新状态|Refresh Status/ }).click();
+  await expect.poll(() => asked.length).toBeGreaterThan(asks);
+  await expect(note).toContainText(/br-lan/);
+  await expect(option).toHaveJSProperty('disabled', false);
+  await expect(dnsMode).toHaveValue('local');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('lan-local-dns.png'), fullPage: true });
+});
+
 test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
   // Nine pages, each with every enabled button clicked: about 30 s on a phone viewport.
   test.setTimeout(60000);

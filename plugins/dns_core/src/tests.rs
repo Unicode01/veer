@@ -106,7 +106,10 @@ impl Fixture {
 fn without_a_settings_record_the_status_says_disabled_and_nothing_runs() {
     let mut f = fixture();
     f.h.reconcile().unwrap();
-    assert_eq!(f.status(), json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": 0}));
+    assert_eq!(
+        f.status(),
+        json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": 0, "interfaces": [], "port": 53})
+    );
     assert!(f.h.plugin.service.is_none());
     assert!(f.h.fake.calls_to("net.link.get").is_empty());
     assert!(f.h.fake.timers().is_empty());
@@ -288,6 +291,68 @@ fn disabling_stops_the_server_and_deactivation_clears_everything() {
     assert!(f.h.fake.timers().is_empty());
     assert!(f.h.plugin.service.is_none());
     assert!(f.port_is_free());
+}
+
+/// lan_core tells from `interfaces` and `port` whether a LAN is meant to be
+/// served here, also while nothing is bound yet or the server is off.
+#[test]
+fn the_status_names_the_configured_interfaces_and_port_running_or_not() {
+    let mut f = fixture();
+    let settings = json!({"enabled": true, "listen_interfaces": ["lo", "br-missing"], "port": f.port});
+    f.write("settings", settings).unwrap();
+    let status = f.status();
+    assert_eq!(status["state"], "degraded", "{status}");
+    assert_eq!(status["interfaces"], json!(["lo", "br-missing"]));
+    assert_eq!(status["port"], f.port);
+
+    let settings = json!({"enabled": false, "listen_interfaces": ["lo"], "port": 5353});
+    f.write("settings", settings).unwrap();
+    let status = f.status();
+    assert_eq!(status["state"], "disabled");
+    assert_eq!(status["interfaces"], json!(["lo"]));
+    assert_eq!(status["port"], 5353);
+}
+
+#[test]
+fn deactivation_writes_the_disabled_status_once() {
+    let mut f = fixture();
+    f.running();
+    f.h.deactivate().unwrap();
+    let status = f.status();
+    assert_eq!(status["state"], "disabled", "{status}");
+    assert_eq!(status["listeners"], json!([]));
+    assert_eq!(status["interfaces"], json!(["lo"]));
+    assert_eq!(status["port"], f.port);
+    let record = f.h.fake.record("status", RECORD_KEY).unwrap();
+    assert_eq!(record["enabled"], true);
+
+    // Unchanged, it is not written again.
+    f.h.fake.clear_calls();
+    f.h.deactivate().unwrap();
+    assert!(f.h.fake.calls_to("resources.set").is_empty());
+
+    // Settings that cannot be read still end in a disabled status.
+    let mut f = fixture();
+    f.running();
+    f.h.fake.put_record("settings", RECORD_KEY, json!({"enabled": true, "listen_interfaces": "lo"}), true);
+    f.h.deactivate().unwrap();
+    assert_eq!(f.status()["state"], "disabled");
+    assert_eq!(f.status()["interfaces"], json!([]));
+}
+
+/// Other plugins find the server with `plugins.services.resolve`; the host
+/// lists only enabled, running providers.
+#[test]
+fn the_manifest_offers_the_status_as_the_dns_resolver_service() {
+    let manifest: Value = include_str!("../plugin.json").parse().unwrap();
+    let services = js::array(&manifest["control"]["register"]["services"]);
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["id"], "dns.resolver");
+    assert_eq!(services[0]["version"], "1.0.0");
+    assert_eq!(services[0]["resources"], json!(["status"]));
+    let features = js::array(&manifest["compatibility"]["features"]);
+    assert!(features.contains(&json!("control.typed_services.v1")), "a plugin with services needs the feature");
+    assert!(js::array(&manifest["control"]["permissions"]).contains(&json!("plugin.register")));
 }
 
 #[test]

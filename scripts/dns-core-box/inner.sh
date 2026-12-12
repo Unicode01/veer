@@ -8,20 +8,23 @@
 #   fakehttp.py serving the subscribed list)
 #                    router --(wan1 / v0)-- upstream "up2" (fakedns.py),
 #   reachable only from sockets bound to wan1 (policy route, rules part)
+#   client c2 --(c3 / lan1, a port of br-t made by lan_core)-- router
+#   (lan part: what the LAN's DHCPv4 and RA hand out as DNS)
 #
 # usage: inner.sh            the acceptance run
-#        DNS_PARTS="func load idle rules change bench" picks parts; bench
+#        DNS_PARTS="func load idle rules lan change bench" picks parts; bench
 #        (not in the default) compares the latency with a bare UDP echo and
 #        with dnsmasq on the same path
 # environment: DNS_VEER (the daemon), DNS_PLUGINS (a directory holding
-# dns_core/), DNS_OUT (where logs are kept).
+# dns_core/, and wan_core/ and lan_core/ for the lan part), DNS_OUT (where
+# logs are kept).
 # Every check prints PASS or FAIL; the last line is "RESULT pass=N fail=N".
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 VEER=${DNS_VEER:-$D/veer}
 PLUGINS=${DNS_PLUGINS:-$D/plugins}
 OUT=${DNS_OUT:-$D/out}
-PARTS=${DNS_PARTS:-func load idle rules change}
+PARTS=${DNS_PARTS:-func load idle rules lan change}
 W=${TMPDIR:-/dev/shm}/dnsbox
 PORT=18153
 URL=http://127.0.0.1:$PORT
@@ -46,6 +49,16 @@ HTTPCTL=$W/http.json
 LISTURL=http://$UP4:8080/list.txt
 SRV=$LAN4
 DPORT=53
+# The lan part: lan_core's bridge, the /64 it takes from the WAN's
+# delegated prefix (subnet 0 of $LANPD), and the WAN's DNS servers.
+LANB=br-t
+LANT4=192.168.60.1
+LANT6=2001:db8:60::1
+CLT4=192.168.60.2
+CLT6=2001:db8:60::2
+LANPD=2001:db8:60::/56
+WANDNS6=2001:db8:53::53
+LAN_UP=
 
 rm -rf "$W" "$OUT"
 mkdir -p "$W/veer/plugins" "$OUT" || exit 1
@@ -125,6 +138,7 @@ cleanup() {
 	[ -z "$HTTP_PID" ] || kill "$HTTP_PID" 2>/dev/null
 	[ -z "$ECHO_PID" ] || kill "$ECHO_PID" 2>/dev/null
 	[ -z "$MASQ_PID" ] || kill "$MASQ_PID" 2>/dev/null
+	[ -z "$LAN_UP" ] || lan_links_down
 	echo "daemon log: $(wc -l <"$OUT/veer.log" 2>/dev/null) lines, panic lines: $(grep -ci panic "$OUT/veer.log" 2>/dev/null)"
 	grep -i 'panic' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | head -5
 	echo "RESULT pass=$pass fail=$fail"
@@ -179,6 +193,12 @@ echo "tools: $(dig -v 2>&1 | head -1); $(python3 --version); kernel $(uname -r);
 
 # --- daemon ----------------------------------------------------------------
 cp -R "$PLUGINS/dns_core" "$W/veer/plugins/"
+if has lan; then
+	for p in wan_core lan_core; do
+		[ -d "$PLUGINS/$p" ] || { echo "the lan part needs $PLUGINS/$p"; exit 1; }
+		cp -R "$PLUGINS/$p" "$W/veer/plugins/"
+	done
+fi
 cat >"$W/veer/config.json" <<EOF
 {
   "web_bind": "127.0.0.1",
@@ -230,6 +250,16 @@ worker_memory() {
 	echo "  worker $pid: $(awk '/^Pss:/{p=$2} /^Rss:/{r=$2} END{printf "pss %.1f MB rss %.1f MB", p/1024, r/1024}' "/proc/$pid/smaps_rollup") threads $(awk '/^Threads:/{print $2}' "/proc/$pid/status")"
 }
 echo "plugin after start: $(plugin_line)"
+plugin_state() { # id true|false
+	api POST "/api/plugins/$1/state" "{\"enabled\":$2}" >/dev/null
+	echo "  $1 enabled=$2: HTTP $(cat "$W/code")"
+}
+if has lan; then
+	# wan_core and lan_core run only while the lan part does, so the idle
+	# samples of the other parts are what they were.
+	plugin_state wan_core false
+	plugin_state lan_core false
+fi
 
 if has idle; then
 	# The plugin not running: what the daemon alone costs here.
@@ -694,6 +724,243 @@ if has rules; then
 	second_uplink_down
 	check "rules removed: state" "$(state)" running
 	check "rules removed: the list state went too" "$(status_action | py "len(d['result']['lists'])")" 0
+fi
+
+# The lan part's own links: a client namespace c2 behind lan1, which
+# lan_core makes a port of br-t. Also called from cleanup.
+lan_links_up() {
+	ip netns add c2
+	ip link add lan1 type veth peer name c3 netns c2
+	sysctl -qw net.ipv6.conf.lan1.accept_dad=0
+	ip link set lan1 up
+	ip netns exec c2 sysctl -qw net.ipv6.conf.c3.accept_dad=0
+	ip netns exec c2 sysctl -qw net.ipv6.conf.c3.accept_ra=0
+	ip netns exec c2 ip link set lo up
+	ip netns exec c2 ip link set c3 up
+	# Static addresses for dig; the DHCP and RA probes do not need them.
+	ip netns exec c2 ip addr add $CLT4/24 dev c3
+	ip netns exec c2 ip -6 addr add $CLT6/64 dev c3 nodad
+	LAN_UP=1
+}
+lan_links_down() {
+	ip netns del c2 2>/dev/null
+	ip link del lan1 2>/dev/null
+	ip link del $LANB 2>/dev/null
+	ip link del veert0 2>/dev/null
+	LAN_UP=
+}
+
+if has lan; then
+	echo "--- lan: the DNS a LAN hands out (lan_core dns_mode local)"
+	lan_links_up
+	plugin_state wan_core true
+	plugin_state lan_core true
+	sleep 1
+	act() { # plugin action payload: prints the HTTP status, the body in $W/body
+		api POST "/api/plugins/$1/actions/$2" "{\"payload\":$3}" >/dev/null
+		cat "$W/code"
+	}
+	lc() { ip netns exec c2 python3 "$D/lanclient.py" "$@" 2>/dev/null; }
+	# Option 6 of a DHCPOFFER ("none" when nothing answered).
+	opt6() {
+		v=$(lc dhcp4 c3 "${1:-2}" | py "(' '.join(d['dns']) or 'empty') if 'dns' in d else 'none'")
+		echo "${v:-none}"
+	}
+	# The RDNSS of a solicited RA. The router answers solicitations at most
+	# every 3 s, hence the timeout.
+	rdnss() {
+		v=$(lc ra c3 5 | py "(' '.join(d['rdnss']) or 'empty') if 'rdnss' in d else 'none'")
+		echo "${v:-none}"
+	}
+	lan_local() { # field of lan_core's status.dns.local
+		api GET /api/plugins/lan_core/resources/status | py "[r for r in d['records'] if r['key'] == 't'][0]['data']['dns']['local']$1"
+	}
+	lan_dns() { # field of lan_core's status.dns
+		api GET /api/plugins/lan_core/resources/status | py "[r for r in d['records'] if r['key'] == 't'][0]['data']['dns']$1"
+	}
+	lan_profile() { # profile fields (JSON members)
+		check "lan_core apply_network ($1)" "$(act lan_core apply_network "{\"lan_id\":\"t\",\"profile\":{$1}}")" 200
+	}
+	# Polls option 6 until it is $1; prints the ms taken, or "timeout"
+	# after $2 ms.
+	wait_opt6() {
+		w0=$(now_ms)
+		while :; do
+			[ "$(opt6 0.3)" = "$1" ] && { echo $(($(now_ms) - w0)); return 0; }
+			[ $(($(now_ms) - w0)) -gt "$2" ] && { echo timeout; return 1; }
+			sleep 0.2
+		done
+	}
+	# Option 6 about every 200 ms for $1 seconds, one line per sample.
+	sample_opt6() {
+		s_end=$(($(now_ms) + $1 * 1000))
+		: >"$2"
+		while [ "$(now_ms)" -lt "$s_end" ]; do
+			opt6 0.2 >>"$2"
+			sleep 0.2
+		done
+	}
+	samples() { # file: "local/wan/none/other" counts
+		echo "$(grep -cx "$LANT4" "$1")/$(grep -c "$UP4" "$1")/$(grep -cx none "$1")/$(grep -cvx "$LANT4\\|none\\|.*$UP4.*" "$1")"
+	}
+	dns_settings() { # enabled listen_interfaces(JSON)
+		record settings default "{\"enabled\":$1,\"listen_interfaces\":$2,\"port\":53,\"cache_entries\":10000}"
+	}
+
+	# A WAN with a delegated prefix and DNS servers: a static, usable
+	# session on wan_core's own dummy link (wan_core may only manage veer*
+	# links). prepare_handoff alone would not do: its status carries no
+	# prefix or DNS servers and is written disabled.
+	check "wan_core session" "$(act wan_core apply_session "{\"wan_id\":\"t\",\"local_interface\":\"veert0\",\"session\":{\"driver\":\"static\",\"state\":\"up\",\"usable\":true,\"dns_servers\":[\"$UP4\",\"$WANDNS6\"],\"pd_prefix\":\"$LANPD\"}}")" 200
+	[ "$(cat "$W/code")" = 200 ] || echo "  $(cut -c1-300 "$W/body")"
+	dns_settings true "[\"lan0\",\"$LANB\"]" || bad "settings record"
+	# First as auto: the WAN's servers, and the reference for idle.
+	lan_profile "\"bridge\":\"$LANB\",\"ports\":[\"lan1\"],\"addresses\":[\"$LANT4/24\"],\"dhcpv4_enabled\":true,\"dns_mode\":\"auto\",\"auto_egress_nat\":false,\"wan_ref\":\"t\",\"wan_egress_interface\":\"wan0\""
+	[ "$(cat "$W/code")" = 200 ] || echo "  $(cut -c1-300 "$W/body")"
+	check "auto: option 6 is the WAN's server" "$(wait_opt6 "$UP4" 15000 >/dev/null && opt6)" "$UP4"
+	check "auto: RDNSS is the WAN's server" "$(rdnss)" "$WANDNS6"
+	check "auto: no dns.local in the status" "$(lan_dns ".get('local')")" None
+	ip -br addr show dev $LANB | sed 's/^/  /'
+	if has idle; then
+		# A new bridge port reports its state once more about 15 s after it
+		# joined (the kernel's forward delay), and LAN Core applies again on
+		# that: sample after it, or the reference holds that one apply.
+		sleep 25
+		python3 "$D/wakeups_tree.py" 60 idle-lan-auto | tee "$OUT/idle-lan-auto.txt" | grep -E '^  TOTAL|^RESULT'
+	fi
+
+	echo "--- lan: local, DNS Core listening"
+	lan_profile '"dns_mode":"local"'
+	lt0=$(now_ms)
+	got=$(wait_opt6 "$LANT4" 10000)
+	check "local: option 6 is the gateway address" "$(opt6)" "$LANT4"
+	echo "  handed out $got ms after the apply ($(($(now_ms) - lt0)) ms in all)"
+	check "local: state" "$(lan_local "['state']")" active
+	check "local: status names the addresses" "$(lan_local "['ipv4']")/$(lan_local "['ipv6']")" "['$LANT4']/['$LANT6']"
+	check "local: dns.source" "$(lan_dns "['source']")" dns_core
+	check "local: RDNSS is the gateway address in the /64" "$(rdnss)" "$LANT6"
+	d6=$(lc dhcp6 c3 2 | py "(' '.join(d['dns']) or 'empty') if 'dns' in d else d.get('error', 'none')")
+	# The host serves DHCPv6 only for single-address plans, not for a
+	# LAN's /64: a missing answer is expected here.
+	echo "  DHCPv6 Information-request: ${d6:-none}"
+	case "$d6" in no\ DHCPv6*) ;; *) check "local: DHCPv6 DNS is the gateway address" "$d6" "$LANT6" ;; esac
+	check "local: the client resolves a local name at the address it got" "$(ip netns exec c2 dig +tries=1 +time=3 +short @$LANT4 router.lan A 2>&1)" "$LAN4"
+	check "local: and at the IPv6 address" "$(ip netns exec c2 dig +tries=1 +time=3 +short @$LANT6 router.lan A 2>&1)" "$LAN4"
+	check "dns_local_status: managed and bound" "$(act lan_core dns_local_status "{\"bridge\":\"$LANB\"}" >/dev/null; py "'%s/%s' % (d['result']['bridges']['$LANB']['managed'], d['result']['bridges']['$LANB']['bound'])" <"$W/body")" True/True
+
+	echo "--- lan: DNS Core turned off and on"
+	dns_settings false "[\"lan0\",\"$LANB\"]" || bad "settings record"
+	between "settings off: option 6 moves to the WAN (ms)" "$(wait_opt6 "$UP4" 10000)" 0 5000
+	check "settings off: RDNSS moves too" "$(rdnss)" "$WANDNS6"
+	check "settings off: state and code" "$(lan_local "['state']")/$(lan_local "['code']")" fallback/disabled
+	echo "  reason: $(lan_local "['reason']")"
+	dns_settings true "[\"lan0\",\"$LANB\"]" || bad "settings record"
+	between "settings on: option 6 back to the gateway (ms)" "$(wait_opt6 "$LANT4" 10000)" 0 5000
+	check "settings on: RDNSS back" "$(rdnss)" "$LANT6"
+
+	plugin_state dns_core false
+	between "plugin off: option 6 moves to the WAN (ms)" "$(wait_opt6 "$UP4" 10000)" 0 5000
+	check "plugin off: code" "$(lan_local "['code']")" not_installed
+	check "plugin off: RDNSS moves too" "$(rdnss)" "$WANDNS6"
+	plugin_state dns_core true
+	between "plugin on: option 6 back to the gateway (ms)" "$(wait_opt6 "$LANT4" 15000)" 0 10000
+	check "plugin on: RDNSS back" "$(rdnss)" "$LANT6"
+
+	dns_settings true '["lan0"]' || bad "settings record"
+	between "bridge not listed: option 6 moves to the WAN (ms)" "$(wait_opt6 "$UP4" 10000)" 0 5000
+	check "bridge not listed: code" "$(lan_local "['code']")" not_listed
+	dns_settings true "[\"lan0\",\"$LANB\"]" || bad "settings record"
+	between "bridge listed again: option 6 back (ms)" "$(wait_opt6 "$LANT4" 10000)" 0 5000
+
+	echo "--- lan: port 53 on the gateway held by another program"
+	dns_settings false "[\"lan0\",\"$LANB\"]" || bad "settings record"
+	wait_opt6 "$UP4" 10000 >/dev/null
+	python3 -c "
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('$LANT4', 53))
+time.sleep(45)" &
+	hold=$!
+	sleep 0.5
+	lt0=$(now_ms)
+	dns_settings true "[\"lan0\",\"$LANB\"]" || echo "  (settings write reported the busy port)"
+	sleep 5
+	check "held port: still the gateway address while waiting" "$(opt6)" "$LANT4"
+	check "held port: state and code" "$(lan_local "['state']")/$(lan_local "['code']")" pending/not_bound
+	got=$(wait_opt6 "$UP4" 40000)
+	[ "$got" = timeout ] || got=$(($(now_ms) - lt0))
+	between "held port: falls back to the WAN after 30 s (ms since enabled)" "$got" 29000 36000
+	check "held port: state and code after the wait" "$(lan_local "['state']")/$(lan_local "['code']")" fallback/not_bound
+	echo "  reason: $(lan_local "['reason']")"
+	kill $hold 2>/dev/null
+	wait $hold 2>/dev/null
+	lt0=$(now_ms)
+	got=$(wait_opt6 "$LANT4" 70000)
+	check "port freed: the gateway address again" "$(opt6)" "$LANT4"
+	# DNS Core binds on its next retry (2 s doubling to 60 s) or on the next
+	# address event of the bridge; here LAN Core's own fallback apply is
+	# followed by one, so this is quicker than a router with nothing going on.
+	echo "  back $got ms after the port was freed"
+
+	echo "--- lan: backup"
+	lan_profile '"dns_mode":"local","dns_local_backup":true'
+	sleep 1
+	o=$(opt6)
+	echo "  option 6: $o"
+	echo "  RDNSS: $(rdnss)"
+	# The router first: clients ask the first server first.
+	check "backup: option 6 is the gateway, then the WAN's server" "$o" "$LANT4 $UP4"
+	check "backup: status says the same" "$(lan_dns "['ipv4_servers']")" "['$LANT4', '$UP4']"
+	check "backup: RDNSS is the gateway, then the WAN's server" "$(rdnss)" "$LANT6 $WANDNS6"
+	lan_profile '"dns_mode":"local","dns_local_backup":false'
+	check "backup off: the gateway alone" "$(wait_opt6 "$LANT4" 5000 >/dev/null; opt6)" "$LANT4"
+
+	echo "--- lan: DNS Core's worker killed (option 6 every 200 ms)"
+	wpid=$(worker_pid)
+	sample_opt6 15 "$OUT/lan-kill.txt" &
+	spid=$!
+	sleep 1
+	if [ -n "$wpid" ]; then kill -9 "$wpid"; else bad "no dns_core worker found"; fi
+	wait $spid
+	check "worker killed: no WAN or other sample (wan/other)" "$(samples "$OUT/lan-kill.txt" | cut -d/ -f2,4)" 0/0
+	echo "  samples local/wan/none/other: $(samples "$OUT/lan-kill.txt")"
+	check "worker killed: last sample" "$(tail -1 "$OUT/lan-kill.txt")" "$LANT4"
+
+	echo "--- lan: daemon restarted (option 6 every 200 ms)"
+	sample_opt6 30 "$OUT/lan-restart.txt" &
+	spid=$!
+	sleep 1
+	kill "$VEER_PID"
+	wait "$VEER_PID" 2>/dev/null
+	lt0=$(now_ms)
+	start_daemon
+	wait_api
+	echo "  API back after $(($(now_ms) - lt0)) ms"
+	wait $spid
+	check "daemon restart: no WAN or other sample (wan/other)" "$(samples "$OUT/lan-restart.txt" | cut -d/ -f2,4)" 0/0
+	echo "  samples local/wan/none/other: $(samples "$OUT/lan-restart.txt")"
+	check "daemon restart: last sample" "$(tail -1 "$OUT/lan-restart.txt")" "$LANT4"
+	check "daemon restart: state" "$(lan_local "['state']")" active
+	check "daemon restart: RDNSS" "$(rdnss)" "$LANT6"
+
+	if has idle; then
+		echo "--- lan: idle in local mode"
+		sleep 10
+		python3 "$D/wakeups_tree.py" 60 idle-lan-local | tee "$OUT/idle-lan-local.txt" | grep -E '^  [a-z]|TOTAL|^RESULT'
+		before=$(sed -n 's/^RESULT .* wakeups_per_s=\([0-9.]*\) .*/\1/p' "$OUT/idle-lan-auto.txt")
+		after=$(sed -n 's/^RESULT .* wakeups_per_s=\([0-9.]*\) .*/\1/p' "$OUT/idle-lan-local.txt")
+		check "idle wakeups in local mode no more than in auto (+0.5/s): $before -> $after" "$(echo "$before $after" | awk '{print ($2 <= $1 + 0.5) ? "yes" : "no"}')" yes
+	fi
+
+	# What follows runs without the LAN.
+	check "lan_core teardown" "$(act lan_core teardown '{"lan_id":"t"}')" 200
+	check "wan_core teardown" "$(act wan_core teardown '{"wan_id":"t","forget":true}')" 200
+	plugin_state lan_core false
+	plugin_state wan_core false
+	settings 53 || bad "settings record"
+	lan_links_down
+	sleep 0.5
+	check "lan removed: state" "$(state)" running
 fi
 
 if has change; then

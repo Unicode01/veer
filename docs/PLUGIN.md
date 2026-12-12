@@ -299,7 +299,7 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 
 `egress_nat_plans` 与手工出向 NAT、托管网络自动 NAT 统一按接口范围和协议编排：`parent_interface` 不带 `child_interface` 时提供默认出口；指定子接口的启用规则覆盖该子接口上相交的协议，其余子接口和协议继续使用默认出口。同一范围上的协议重叠仍视为冲突。覆盖规则暂时缺少接口或出口、或运行失败时，不会自动恢复父接口默认出口；只有禁用或删除覆盖规则才恢复继承。接口增删会重新计算实际子集，所有子接口及协议均已覆盖的默认规则显示为 `overridden`。
 
-`dhcpv4_plans` 支持 `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`。固定租约写在同一 plan 内：
+`dhcpv4_plans` 支持 `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`。`dns_servers`（这里和 `ipv6_assignment_plans` 里的）去重后按给出的顺序下发，最多 8 个；终端通常先问第一个。固定租约写在同一 plan 内：
 
 ```rust
 host.call("resources.set", json!(["dhcpv4_plans", "lan0", {
@@ -1297,12 +1297,12 @@ socket 生命周期不受单次 handler 结束影响，但一次拨号、手工�
 可选 `veer_kfuncs` 模块为 TC 插件提供 `dataplane.kfuncs.handoff.v1`，按探测结果另行发布 `dataplane.kfuncs.handoff_ingress.v1` 和 `dataplane.kfuncs.wan.v1`。插件必须根据宿主实际发布的 available_features 选择独立增强对象，缺少能力时保留基础路径；其 skb 所有权、GSO/GRO、编译/部署与生命周期契约见 [KERNEL.md](KERNEL.md)。这项能力默认不编译、不部署。
 
 - `wan_core`（stable）：消费标准化 WAN session；direct 模式管理本地 L3 dummy，`segmented_veth` 管理 local/pipeline veth 边界，`direct_gro` 管理可选 helper 的单口 GRO 边界。
-- `lan_core`（stable）：管理 LAN bridge，并生成 Egress NAT、DHCPv4 和 IPv6 assignment plan。
+- `lan_core`（stable）：管理 LAN bridge，并生成 Egress NAT、DHCPv4 和 IPv6 assignment plan；下发的 DNS 可以是 WAN 的（`auto`）、手填的（`manual`）、本机的（`local`，由 dns_core 应答）或不下发（`disabled`）。
 - `vtolocal`（stable）：创建静态本地 L3 dummy，并管理该接口上的地址与路由。
 - `pppoe_client`（stable）：raw L2 PPPoE 控制面和双向 TC 隧道插件（Rust）。`src/tests.rs` 模拟 AC 覆盖控制面，插件目录内另有 Linux 黑盒脚本，覆盖 discovery、PAP/CHAP、IPv6CP、DHCPv6-PD、keepalive/redial、disconnect 和 tunnel map 写入。生产使用前仍应在目标运营商/AC 上跑真实断线重拨、IPv4/IPv6/PD、长流稳定性和目标拓扑吞吐验收。
 - `packet_observer`（lab）：TC pipeline 观测示例，需要执行 `build.sh` 生成 eBPF object。
 - `router_wizard`（lab）：组合 PPPoE/WAN/LAN 资源的路由配置向导示例。
-- [dns_core](plugins/dns_core/DESIGN.md)（lab）：给 LAN 用的缓存 DNS 转发器，提供本地名称（含 `*.` 后缀）、上游 race/order、域名拦截（可订阅 hosts / AdBlock / dnsmasq 列表）、按域名分流到别的上游组（可绑定出口接口）和解析测试；服务跑在插件自己的 worker 进程里（`veer_plugin::service`），只在所列 LAN 接口的地址上监听。
+- [dns_core](plugins/dns_core/DESIGN.md)（lab）：给 LAN 用的缓存 DNS 转发器，提供本地名称（含 `*.` 后缀）、上游 race/order、域名拦截（可订阅 hosts / AdBlock / dnsmasq 列表）、按域名分流到别的上游组（可绑定出口接口）和解析测试；服务跑在插件自己的 worker 进程里（`veer_plugin::service`），只在所列 LAN 接口的地址上监听。0.2.1 起注册服务 `dns.resolver`（资源 `status`，其中有 `interfaces` 和 `port`），lan_core 的 `local` 模式靠它判断某个 LAN 由它应答。
 - [firewall](plugins/firewall/DESIGN.md)（stable）：XDP 无状态来源过滤，按 TCP/UDP 目标端口（可选目标地址）配置来源 CIDR 的放行/丢弃，在 Veer 核心之前执行，不影响 TC 连接缓存；解析 VLAN、PPPoE 会话和 L3 接口，IPv4/IPv6 都支持。规则写入不活动的一代后整体切换，应用后需页面确认，超时自动回滚到上一次确认的规则；策略可能挡住管理端口或出站连接的回包时，应用前要先确认提示。策略可以按来源前缀限制 TCP 新连接（SYN）并临时封禁超限来源，封禁可查看和手动解除；丢包按每 CPU 限速抽样进内存日志。需要执行 `build.sh` 生成 eBPF object。
 - [vpn_core](plugins/vpn_core/README.md)（lab）：把内核 WireGuard、Mihomo、sing-box 或外部 TUN 接入 WAN Core 与双向 TC 适配器；提供出口表单、WG 配置导入和核心版本管理，LAN/指定下游通过现有出向 NAT 选择出口，不默认安装。
 
@@ -1313,6 +1313,8 @@ WAN 自愈仍会检查实际接口、地址、路由、策略规则、邻居和 
 LAN Core 1.5.3 起只在 bridge 及其成员口的链路、地址、offload 事件（含 `resync`）后完整应用，路由和邻居事件不再触发：这两样都不归它管，而 LAN 上终端的邻居表项一直在变（真实家庭网络里每秒都有）。它对 `veer*` 接口也有读权限，旧版因此还会跟着 WAN Core 自身写入引起的路由事件一起重放。
 
 LAN Core 1.5.5 起“LAN 流量”卡片的合计是各成员口计数之和（`traffic_stats` 结果的 `total`，`scope` 为 `member_ports`，`ports` 列出计入的成员口），不再是 bridge 设备自己的计数。bridge 只统计经过本机协议栈的包，而内核数据面在成员口上取走上行的包、把下行的包直接发到成员口（见 [README](README.md) Dataplane 一节的“网桥后面的下一跳”），这些都不在 bridge 的计数里。成员口收到的记为上行，发出的记为下行，方向与原先一致；LAN 内设备之间经 bridge 交换的帧在两个方向各计一次。一个成员口都读不到时用 bridge 的计数顶上（`scope` 为 `bridge`）；结果里的 `bridge` 和 `ports` 照旧返回。
+
+LAN Core 1.6.0 起 profile 的 `dns_mode` 可以是 `local`：DHCPv4 下发这个 LAN 的网关地址，RA 下发 dns_core 在网桥上监听的、落在分配的 /64 里的地址，由 [dns_core](plugins/dns_core/DESIGN.md) 应答。dns_core 没启用、监听接口里没有这个网桥或端口不是 53 时，和 `auto` 一样下发 WAN 的 DNS；它管这个网桥但还没绑上时先照样下发本机地址，30 秒后仍没绑上才退回。`dns_local_backup`（默认 `false`）在本机地址之外再下发 WAN 的 DNS。状态里的 `dns.local` 写着 `state`（`active` / `pending` / `fallback`）、`code`、`reason` 和下发的地址；只读动作 `dns_local_status`（payload `bridge` 或 `bridges`）回答 dns_core 管不管、绑没绑上某个网桥。为此 manifest 增加了对 `dns_core` `status` 的读权限（`resource_access`），dns_core 不必安装。其余三种模式的结果与 1.5.5 相同。已经拿到租约的终端到续租时才换 DNS。
 
 PPPoE 的 TC Hook 都设置了 `binding_required`：拨号成功后插件写入 `hook_bindings`（物理口和本地边界），记录出现之前 Hook 不挂载，不会以全局 Hook 跑在每个接口上（那会关掉所有接口的连接缓存，并让核心固定走 TC）。关闭 `sync_hook_bindings` 的 profile 需要自行维护这些记录。
 

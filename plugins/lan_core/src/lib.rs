@@ -7,8 +7,14 @@
 //! this plugin owns neither, and the LAN's clients change their neighbour
 //! entries on the bridge all the time; REPAIR_TIMER replays everything every SAFETY_REPAIR_MS in
 //! case an event was lost. Nothing polls.
+//!
+//! A profile in `dns_mode: "local"` hands out this router's own address as
+//! the LAN's DNS server when DNS Core serves the bridge (`dns_local`); its
+//! status changes arrive as `resource.changed` like WAN Core's.
 
 #![recursion_limit = "512"]
+
+mod dns_local;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,24 +27,46 @@ const EVENT_TIMER: &str = "lan_event";
 const SAFETY_REPAIR_MS: u64 = 300_000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 
-pub struct LanCore;
+pub struct LanCore {
+    /// Whether this instance armed the DNS grace timer. Profiles in the
+    /// other DNS modes never touch it; a timer left from an earlier instance
+    /// fires once and only reconciles.
+    grace_armed: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Moves the plugin's wall clock in tests.
+    static CLOCK_SHIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    #[cfg(test)]
+    return js::now_ms() + CLOCK_SHIFT.with(|shift| shift.get());
+    #[cfg(not(test))]
+    js::now_ms()
+}
 
 impl Plugin for LanCore {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(LanCore)
+        Ok(LanCore { grace_armed: false })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             "onReconcile" => {
-                apply_stored_profiles(host)?;
+                let records = apply_stored_profiles(host)?;
                 arm_repair_timer(host, None)?;
+                dns_local::sync_grace_timer(host, &records, &mut self.grace_armed)?;
                 Ok(Outcome::Done)
             }
             "onDeactivate" => {
                 host.timer_clear(REPAIR_TIMER)?;
                 host.timer_clear(EVENT_TIMER)?;
+                host.timer_clear(dns_local::GRACE_TIMER)?;
+                self.grace_armed = false;
                 let mut failures = Vec::new();
                 for record in host.resources_list("profiles")?.iter().filter(|record| !record.is_null()) {
                     let payload = json!({"key": g(record, "key"), "profile": js::or(g(record, "data"), &json!({}))});
@@ -53,9 +81,13 @@ impl Plugin for LanCore {
             }
             "onTimer" => {
                 let name = js::text(g(g(ctx, "timer"), "name"));
-                if name == REPAIR_TIMER || name == EVENT_TIMER {
-                    apply_stored_profiles(host)?;
+                if name == REPAIR_TIMER || name == EVENT_TIMER || name == dns_local::GRACE_TIMER {
+                    if name == dns_local::GRACE_TIMER {
+                        self.grace_armed = false;
+                    }
+                    let records = apply_stored_profiles(host)?;
                     arm_repair_timer(host, None)?;
+                    dns_local::sync_grace_timer(host, &records, &mut self.grace_armed)?;
                 }
                 Ok(Outcome::Done)
             }
@@ -65,7 +97,9 @@ impl Plugin for LanCore {
                 }
                 let records = current_records(host, "profiles", &js::array(g(ctx, "records")))?;
                 let applied = apply_records(host, &records, true);
-                arm_repair_timer(host, Some(&merged_records(host, "profiles", &records)?))?;
+                let merged = merged_records(host, "profiles", &records)?;
+                arm_repair_timer(host, Some(&merged))?;
+                dns_local::sync_grace_timer(host, &merged, &mut self.grace_armed)?;
                 applied?;
                 Ok(Outcome::Done)
             }
@@ -76,15 +110,26 @@ impl Plugin for LanCore {
                 Ok(Outcome::Done)
             }
             // A WAN Core status change moves the egress, DNS and delegated
-            // prefix the plans derive from. This plugin's own records are
-            // not news.
+            // prefix the plans derive from. A DNS Core one says whether a
+            // LAN can use this router as its DNS server, which only a
+            // profile in local mode asks. This plugin's own records are not
+            // news.
             "onRecordEvent" => {
-                let wan_changed = events(ctx).iter().any(|event| {
-                    let payload = g(event, "payload");
-                    js::text(js::or(g(payload, "plugin_id"), g(event, "target_plugin"))) != "lan_core"
-                        && js::text(js::or(g(event, "resource"), g(payload, "resource_id"))) == "status"
-                });
-                if wan_changed && has_enabled_profiles(host)? {
+                let (mut wan_changed, mut dns_changed) = (false, false);
+                for event in events(ctx) {
+                    let payload = g(&event, "payload");
+                    if js::text(js::or(g(&event, "resource"), g(payload, "resource_id"))) != "status" {
+                        continue;
+                    }
+                    match js::text(js::or(g(payload, "plugin_id"), g(&event, "target_plugin"))).as_str() {
+                        "lan_core" => {}
+                        dns_local::PROVIDER => dns_changed = true,
+                        _ => wan_changed = true,
+                    }
+                }
+                let profiles = if wan_changed || dns_changed { host.resources_list("profiles")? } else { Vec::new() };
+                let enabled = |profile: &Value| !profile.is_null() && !js::is_false(g(profile, "enabled"));
+                if (wan_changed && profiles.iter().any(enabled)) || (dns_changed && profiles.iter().any(dns_local::is_local_profile)) {
                     arm_once(host, EVENT_TIMER, EVENT_REPAIR_DELAY_MS)?;
                 }
                 Ok(Outcome::Done)
@@ -93,11 +138,15 @@ impl Plugin for LanCore {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 match js::text(g(g(ctx, "action"), "id")).as_str() {
                     "traffic_stats" => Ok(Outcome::Value(read_traffic_stats(host, &payload)?)),
+                    "dns_local_status" => Ok(Outcome::Value(dns_local::status_action(host, &payload)?)),
                     "apply_network" => {
                         let plan = load_plan(host, &payload)?;
                         set_record_if_changed_apply(host, "profiles", &plan.key, &plan.profile, true, false)?;
                         apply_network(host, &plan)?;
                         arm_repair_timer(host, None)?;
+                        if js::text(&plan.profile["dns_mode"]) == "local" || self.grace_armed {
+                            dns_local::sync_grace_timer(host, &host.resources_list("profiles")?, &mut self.grace_armed)?;
+                        }
                         Ok(Outcome::Done)
                     }
                     "teardown" => {
@@ -227,8 +276,11 @@ fn traffic_iface_list(value: &Value) -> Result<Vec<String>> {
     iface_list(&Value::Array(names))
 }
 
-fn apply_stored_profiles(host: &Host) -> Result<()> {
-    apply_records(host, &host.resources_list("profiles")?, false)
+/// Applies the stored profiles and returns them.
+fn apply_stored_profiles(host: &Host) -> Result<Vec<Value>> {
+    let records = host.resources_list("profiles")?;
+    apply_records(host, &records, false)?;
+    Ok(records)
 }
 
 fn arm_repair_timer(host: &Host, records: Option<&[Value]>) -> Result<()> {
@@ -495,10 +547,19 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     let wan_egress = resolve_wan_egress(host, profile);
     let member_gro = reconcile_member_gro(host, &previous, profile, &mut bridge_state.members, &wan_egress);
     owned["member_gro"] = member_gro.clone();
-    let dns_state = resolve_dns_state(profile, &wan_egress);
     let egress_plan = build_egress_nat_plan(&plan.key, profile, &wan_egress);
+    // The local DNS address for IPv6 is picked inside the /64 the plan
+    // assigns, so the plan comes first and takes its servers afterwards.
+    let mut ipv6_plan = build_ipv6_assignment_plan(host, &plan.key, profile, &wan_egress);
+    let local_dns = if js::text(&profile["dns_mode"]) == "local" {
+        Some(dns_local::decide(host, profile, &js::text(&ipv6_plan["assigned_prefix"]), g(g(previous, "dns"), "local")))
+    } else {
+        None
+    };
+    let dns_state = resolve_dns_state(profile, &wan_egress, local_dns.as_ref());
+    ipv6_plan["dns_mode"] = dns_state["mode"].clone();
+    ipv6_plan["dns_servers"] = dns_state["ipv6_servers"].clone();
     let dhcpv4_plan = build_dhcpv4_plan(&plan.key, profile, &dns_state);
-    let ipv6_plan = build_ipv6_assignment_plan(host, &plan.key, profile, &wan_egress, &dns_state);
     set_record_if_changed_apply(host, "egress_nat_plans", &plan.key, &egress_plan, js::is_true(&egress_plan["enabled"]), true)?;
     set_record_if_changed_apply(host, "dhcpv4_plans", &plan.key, &dhcpv4_plan, js::is_true(&dhcpv4_plan["enabled"]), true)?;
     set_record_if_changed_apply(host, "ipv6_assignment_plans", &plan.key, &ipv6_plan, js::is_true(&ipv6_plan["enabled"]), true)?;
@@ -960,12 +1021,15 @@ pub(crate) fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
     }
     let addresses = cidr_list(js::first(&[g(raw, "addresses"), g(raw, "bridge_addresses"), g(raw, "ipv4_cidr"), &json!("192.168.100.1/24")]));
     let dns_mode = normalize_dns_mode(js::first(&[g(raw, "dns_mode"), g(raw, "dns"), &json!("auto")]))?;
+    // Only a profile that uses it or has stored it carries the field, so the
+    // records of profiles in the other modes stay as they were.
+    let dns_local_backup = (dns_mode == "local" || !g(raw, "dns_local_backup").is_null()).then(|| js::bool_value(g(raw, "dns_local_backup"), false));
     let manual_dns_servers = dns_server_list(js::first(&[g(raw, "dns_servers"), g(raw, "manual_dns_servers"), &json!([])]));
     if dns_mode == "manual" && manual_dns_servers.is_empty() {
         bail!("manual DNS mode requires at least one DNS server");
     }
     let first_v4 = first_ipv4_cidr(&addresses);
-    Ok(json!({
+    let mut profile = json!({
         "profile_key": key,
         "bridge": bridge,
         "ports": ports,
@@ -989,7 +1053,11 @@ pub(crate) fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
         "protocol": normalize_protocol(js::or(g(raw, "protocol"), &json!("tcp+udp+icmp")))?,
         "redirect_mode": normalize_redirect_mode(js::first(&[g(raw, "redirect_mode"), g(raw, "egress_nat_redirect_mode"), &json!("")])),
         "preserve_bridge": js::bool_value(g(raw, "preserve_bridge"), is_protected_bridge_name(&bridge)),
-    }))
+    });
+    if let Some(backup) = dns_local_backup {
+        profile["dns_local_backup"] = json!(backup);
+    }
+    Ok(profile)
 }
 
 fn resolve_wan_egress(host: &Host, profile: &Value) -> Value {
@@ -1094,14 +1162,17 @@ fn interface_mtu(host: &Host, name: &Value) -> i64 {
     }
 }
 
-fn resolve_dns_state(profile: &Value, wan_egress: &Value) -> Value {
+fn resolve_dns_state(profile: &Value, wan_egress: &Value, local: Option<&dns_local::Decision>) -> Value {
     let source = js::text(&profile["dns_mode"]);
+    if let (Some(local), "local") = (local, source.as_str()) {
+        return dns_local::dns_state(local, wan_egress);
+    }
     let servers = match source.as_str() {
         "manual" => dns_server_list(&profile["dns_servers"]),
         "auto" => dns_server_list(js::or(g(wan_egress, "dns_servers"), &json!([]))),
         _ => Vec::new(),
     };
-    let source_label = if source == "auto" { js::text(js::or(g(wan_egress, "source"), &json!("wan_core"))) } else { source.clone() };
+    let source_label = if source == "auto" { wan_dns_source(wan_egress) } else { source.clone() };
     json!({
         "mode": source,
         "source": source_label,
@@ -1109,8 +1180,15 @@ fn resolve_dns_state(profile: &Value, wan_egress: &Value) -> Value {
         "ipv4_servers": dns_servers_by_family(&servers, 4),
         "ipv6_servers": dns_servers_by_family(&servers, 6),
         "resolved": source == "disabled" || !servers.is_empty(),
-        "note": if source == "auto" && servers.is_empty() { "WAN Core has not published usable DNS servers yet." } else { "" },
+        "note": if source == "auto" && servers.is_empty() { WAN_DNS_MISSING } else { "" },
     })
+}
+
+const WAN_DNS_MISSING: &str = "WAN Core has not published usable DNS servers yet.";
+
+/// Where `auto` says the servers come from.
+fn wan_dns_source(wan_egress: &Value) -> String {
+    js::text(js::or(g(wan_egress, "source"), &json!("wan_core")))
 }
 
 fn build_dhcpv4_plan(key: &str, profile: &Value, dns_state: &Value) -> Value {
@@ -1165,13 +1243,14 @@ fn build_egress_nat_plan(key: &str, profile: &Value, wan_egress: &Value) -> Valu
     })
 }
 
-fn build_ipv6_assignment_plan(host: &Host, key: &str, profile: &Value, wan_egress: &Value, dns_state: &Value) -> Value {
+/// The plan without its DNS fields, which the caller fills in.
+fn build_ipv6_assignment_plan(host: &Host, key: &str, profile: &Value, wan_egress: &Value) -> Value {
     let mut plan = json!({
         "lan_id": key, "source": "lan_core", "owner_plugin": "lan_core", "owner_key": key,
         "parent_interface": g(wan_egress, "interface"), "target_interface": profile["bridge"],
         "parent_prefix": g(wan_egress, "pd_prefix"), "assigned_prefix": "", "subnet_index": profile["ipv6_subnet_id"],
         "upstream_routed": true, "configure_gateway": true, "reject_unassigned": true,
-        "dns_mode": dns_state["mode"], "dns_servers": dns_state["ipv6_servers"], "enabled": false, "note": "",
+        "dns_mode": "", "dns_servers": [], "enabled": false, "note": "",
     });
     if !js::is_true(&profile["auto_ipv6_pd"]) {
         plan["note"] = json!("Automatic IPv6 PD assignment is disabled for this LAN profile.");
@@ -1252,8 +1331,8 @@ fn set_record_if_changed_apply(host: &Host, resource: &str, key: &str, data: &Va
 fn normalize_dns_mode(value: &Value) -> Result<String> {
     let value = js::lower(js::or(value, &json!("auto")));
     match value.as_str() {
-        "auto" | "manual" | "disabled" => Ok(value),
-        _ => bail!("dns_mode must be auto, manual or disabled"),
+        "auto" | "manual" | "disabled" | "local" => Ok(value),
+        _ => bail!("dns_mode must be auto, manual, local or disabled"),
     }
 }
 
