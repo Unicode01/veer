@@ -228,6 +228,9 @@ wait_api() {
 }
 start_daemon
 wait_api
+# A daemon built without its eBPF objects starts and serves the API, but
+# forwards nothing in the kernel: what a run measures then is not Veer.
+check "the daemon has its kernel dataplane" "$(grep -c 'kernel dataplane unavailable' "$OUT/veer.log")" 0
 plugin_line() {
 	api GET /api/plugins | python3 -c '
 import json, sys
