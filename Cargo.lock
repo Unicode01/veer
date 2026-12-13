@@ -2784,6 +2784,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "veer-plugin-qos"
+version = "0.1.0"
+dependencies = [
+ "veer-plugin",
+]
+
+[[package]]
 name = "veer-plugin-router-wizard"
 version = "0.6.0"
 dependencies = [

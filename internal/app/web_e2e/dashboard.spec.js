@@ -1290,7 +1290,7 @@ test('Patchbay preserves every resource editor and isolates network leases and d
 });
 
 test('bundled plugin pages share host actions and themes at desktop and 375px', async ({ page }, testInfo) => {
-  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core'].map((id) => {
+  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core', 'qos'].map((id) => {
     const root = path.resolve(__dirname, '../../../plugins', id);
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
     const ui = manifest.control.register.ui;
@@ -1557,9 +1557,9 @@ test('LAN page offers this router as DNS only where DNS Core serves the bridge a
 });
 
 test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
-  // Nine pages, each with every enabled button clicked: about 30 s on a phone viewport.
-  test.setTimeout(60000);
-  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core', 'dns_core'];
+  // Ten pages, each with every enabled button clicked: about 35 s on a phone viewport.
+  test.setTimeout(70000);
+  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core', 'dns_core', 'qos'];
   // What the host still runs in read-only mode: runtime queries and actions
   // that declare read_only "plugin". Anything else is a refused write.
   const allowed = {};
@@ -1895,6 +1895,130 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await upstreamStats.getByRole('button', { name: text('清空缓存', 'Flush Cache') }).click();
   await expect.poll(() => actions.filter((action) => action.id === 'flush_cache').length).toBe(1);
 
+  await expect.poll(() => frame.locator('body').evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+});
+
+// The QoS page against a mocked plugin API: WAN Core and LAN Core status
+// records for the form, the stats action answers from `qosReading`.
+test('QoS page shows the shapers and live counters and saves the lines', async ({ page }, testInfo) => {
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const root = path.resolve(__dirname, '../../../plugins/qos');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const byId = new Map(manifest.control.register.actions.map((action) => [action.id, action]));
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/qos/assets/', runtime: { mode: 'control' } };
+  const settings = { key: 'default', enabled: true, data: { enabled: true, lines: [{ wan: 'wan', interface: null, upload_kbps: 19000, download_kbps: 95000, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' }], lan_shares: {} } };
+  const wanStatus = [
+    { key: 'wan', enabled: true, data: { usable: true, real_interface: 'eth0', driver: 'pppoe' } },
+    { key: 'wan2', enabled: true, data: { usable: false, real_interface: 'eth1', driver: 'dhcp' } }
+  ];
+  const lanStatus = [
+    { key: 'guest', enabled: true, data: { phase: 'applied', bridge: 'br-guest' } },
+    { key: 'lan', enabled: true, data: { phase: 'applied', bridge: 'br-lan' } }
+  ];
+  const status = {
+    enabled: true,
+    interfaces: [
+      { interface: 'eth0', role: 'upload', line: 'wan', lines: ['wan'], state: 'active', bandwidth_kbps: 19000, link: 'pppoe', message: '' },
+      { interface: 'br-lan', role: 'download', lan: 'lan', state: 'active', bandwidth_kbps: 47500, link: 'pppoe', message: '' },
+      { interface: 'br-guest', role: 'download', lan: 'guest', state: 'conflict', bandwidth_kbps: 47500, link: 'pppoe', message: 'net.qdisc.replace: br-guest has a root qdisc fq_codel 8001: that this plugin did not set; refusing to replace it' }
+    ],
+    warnings: [{ code: 'xdp_engine', message: 'the XDP forwarding engine is in kernel_engine_order' }]
+  };
+  // Each reading adds 2.5 MB on eth0 and 5 MB on br-lan over 2 s: 10 and 20 Mbit/s.
+  let reading = 0;
+  const qosReading = () => {
+    reading += 1;
+    const item = (name, bytes, drops) => ({ interface: name, kind: 'cake', handle: '8001:', options: {}, stats: { bytes: bytes * reading, packets: 100 * reading, drops: drops * reading, backlog_bytes: 3000, cake: { tins: [{ avg_delay_us: 1200, peak_delay_us: 4800, ecn_marked_packets: 2 * reading }] } } });
+    return { status, interfaces: [item('br-lan', 5000000, 4), item('eth0', 2500000, 0)], sampled_at_ms: 1765600000000 + 2000 * reading };
+  };
+  const writes = [];
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  // The page lists WAN Core's and LAN Core's status: the catalog must have them.
+  const provider = (id, name) => ({ id, name, version: '1.8.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, provider('wan_core', 'WAN Core'), provider('lan_core', 'LAN Core'), plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').map(decodeURIComponent);
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(root, 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[3] === 'qos' && parts[4] === 'actions') return route.fulfill({ json: { result: qosReading(), status: 'completed' } });
+    if (request.method() === 'PUT' || request.method() === 'POST') {
+      const body = request.postDataJSON();
+      writes.push({ method: request.method(), path: parts.slice(3).join('/'), body });
+      settings.data = body.data;
+      return route.fulfill({ json: settings });
+    }
+    const list = parts[3] === 'wan_core' ? wanStatus : (parts[3] === 'lan_core' ? lanStatus : (parts[5] === 'settings' ? [settings] : []));
+    return route.fulfill({ json: { records: list } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-qos');
+  const panel = page.locator('#tab-plugin-qos');
+  const frame = page.frameLocator('#tab-plugin-qos iframe');
+
+  // Status: one row per interface, the conflict and the XDP engine called out.
+  const shapers = frame.locator('section').filter({ hasText: text('整形器', 'Shapers') }).filter({ has: frame.locator('table') }).first();
+  await expect(shapers.locator('tbody tr')).toHaveCount(3);
+  await expect(shapers.locator('tbody tr').first()).toContainText('eth0');
+  await expect(shapers.locator('tbody tr').first()).toContainText('19.0 Mbit/s');
+  await expect(shapers.locator('tbody tr').nth(2).locator('.veer-status')).toHaveAttribute('data-tone', 'error');
+  await expect(shapers).toContainText('refusing to replace it');
+  await expect(frame.locator('.qos-note')).toHaveCount(2);
+  await expect(frame.locator('.qos-note').first()).toContainText('XDP');
+  await expect(frame.locator('.qos-note.is-error')).toContainText('br-guest');
+  // Live: rates from two readings of the counters.
+  const live = frame.locator('section').filter({ hasText: text('实时', 'Live') }).filter({ has: frame.locator('table') }).first();
+  await expect(live.locator('tbody tr').filter({ hasText: 'br-lan' })).toContainText('20.0 Mbit/s', { timeout: 10000 });
+  await expect(live.locator('tbody tr').filter({ hasText: 'eth0' })).toContainText('10.0 Mbit/s');
+  await expect(live.locator('tbody tr').filter({ hasText: 'br-lan' })).toContainText('1.2 ms');
+  await expect(frame.locator('main > .veer-stack > .veer-grid')).toContainText('30.0 Mbit/s');
+
+  // Settings: a row per WAN Core line, shares for the two LANs.
+  const form = frame.locator('section').filter({ has: frame.locator('.qos-line') }).first();
+  const lines = form.locator('.qos-line');
+  await expect(lines).toHaveCount(2);
+  await expect(lines.nth(0).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)'))).toHaveValue('19');
+  await expect(lines.nth(0).getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)'))).toHaveValue('95');
+  await expect(lines.nth(1)).toContainText(text('当前不可用', 'Not usable now'));
+  await expect(form).toContainText(text('填实测速率的 90%–95%', 'Enter 90%–95% of the measured rate'));
+  const save = panel.locator('.plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings') });
+  // Out of range: refused before anything is sent.
+  await lines.nth(1).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('0.01');
+  await save.click();
+  await expect(page.locator('#toastStack')).toContainText(text('必须是 0.1 到 10000 之间的数', 'must be a number from 0.1 to 10000'));
+  expect(writes).toEqual([]);
+  await lines.nth(1).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('5');
+  await lines.nth(1).getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)')).fill('50');
+  await lines.nth(1).locator('.qos-line-grid select').selectOption('vdsl2');
+  await lines.nth(1).locator('summary').click();
+  await lines.nth(1).getByLabel(text('开销（字节）', 'Overhead (bytes)')).fill('26');
+  await lines.nth(1).getByLabel(text('ACK 过滤', 'ACK Filter')).selectOption('on');
+  await form.getByLabel('lan · br-lan (%)').fill('70');
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ method: 'PUT', path: 'qos/resources/settings/default', body: { data: { enabled: true, lines: [
+    { wan: 'wan', interface: null, upload_kbps: 19000, download_kbps: 95000, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' },
+    { wan: 'wan2', interface: null, upload_kbps: 5000, download_kbps: 50000, link: 'vdsl2', overhead: 26, mpu: null, link_layer: null, ack_filter: 'on' }
+  ], lan_shares: { lan: 70 } }, enabled: true } });
+  // An interface line for a deployment without WAN Core.
+  await pacePluginFrameRequests(page);
+  await form.getByRole('button', { name: text('添加接口线路', 'Add Interface Line') }).click();
+  await expect(lines).toHaveCount(3);
+  await lines.nth(2).getByLabel(text('出口接口', 'Egress Interface')).fill('eth2');
+  await lines.nth(2).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('8');
+  await save.click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1].body.data.lines[2]).toEqual({ wan: null, interface: 'eth2', upload_kbps: 8000, download_kbps: 0, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' });
+
+  await expect(page.locator('#toastStack > *')).toHaveCount(0, { timeout: 10000 });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: viewport.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+  await page.screenshot({ path: testInfo.outputPath('qos.png'), fullPage: true });
+  await page.setViewportSize(viewport);
   await expect.poll(() => frame.locator('body').evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));

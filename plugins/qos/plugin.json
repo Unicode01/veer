@@ -1,0 +1,311 @@
+{
+  "api_version": "v1",
+  "id": "qos",
+  "name": "QoS",
+  "version": "0.1.0",
+  "kind": "control",
+  "stability": "lab",
+  "description": "SQM: a cake shaper on each WAN line's upload and on each LAN bridge's download, so that a full line does not add latency.",
+  "compatibility": {
+    "runtime": ">=1.0.0 <2.0.0",
+    "control_api_abi": 1,
+    "features": [
+      "control.events.v1",
+      "control.native.v1",
+      "control.net_admin",
+      "control.net_events.v1",
+      "control.resource_schema.v1",
+      "control.typed_services.v1",
+      "ui.capabilities.v1"
+    ]
+  },
+  "dependencies": [
+    {
+      "id": "wan_core",
+      "version": ">=1.4.0 <2.0.0",
+      "optional": true
+    },
+    {
+      "id": "lan_core",
+      "version": ">=1.0.0 <2.0.0",
+      "optional": true
+    }
+  ],
+  "control": {
+    "library": {
+      "x86_64-linux-gnu": {
+        "path": "lib/x86_64-linux-gnu/libqos.so"
+      },
+      "x86_64-linux-musl": {
+        "path": "lib/x86_64-linux-musl/libqos.so"
+      },
+      "aarch64-linux-gnu": {
+        "path": "lib/aarch64-linux-gnu/libqos.so"
+      },
+      "aarch64-linux-musl": {
+        "path": "lib/aarch64-linux-musl/libqos.so"
+      }
+    },
+    "worker": "shared",
+    "permissions": [
+      "event",
+      "net.admin",
+      "plugin.register",
+      "plugin.resource",
+      "resource",
+      "timer",
+      "ui"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "link.read",
+          "qdisc.read",
+          "qdisc.write"
+        ]
+      }
+    ],
+    "resource_access": [
+      {
+        "plugin": "wan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      },
+      {
+        "plugin": "lan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      }
+    ],
+    "register": {
+      "capabilities": [
+        "qos",
+        "control"
+      ],
+      "resources": [
+        {
+          "id": "settings",
+          "description": "Whether shaping is on, each WAN line's upload and download rate and line type, and each LAN's share of the download. One record, key default.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 1,
+          "max_record_bytes": 8192,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "lines": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "wan": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "interface": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 15
+                    },
+                    "upload_kbps": {
+                      "type": "integer",
+                      "anyOf": [
+                        {
+                          "const": 0
+                        },
+                        {
+                          "minimum": 100,
+                          "maximum": 10000000
+                        }
+                      ]
+                    },
+                    "download_kbps": {
+                      "type": "integer",
+                      "anyOf": [
+                        {
+                          "const": 0
+                        },
+                        {
+                          "minimum": 100,
+                          "maximum": 10000000
+                        }
+                      ]
+                    },
+                    "link": {
+                      "type": "string",
+                      "enum": [
+                        "auto",
+                        "ethernet",
+                        "pppoe",
+                        "docsis",
+                        "vdsl2",
+                        "vdsl2-pppoe",
+                        "adsl-pppoe",
+                        "raw",
+                        "custom"
+                      ]
+                    },
+                    "overhead": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": -64,
+                      "maximum": 256
+                    },
+                    "mpu": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 256
+                    },
+                    "link_layer": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "none",
+                        "atm",
+                        "ptm",
+                        null
+                      ]
+                    },
+                    "ack_filter": {
+                      "type": "string",
+                      "enum": [
+                        "auto",
+                        "on",
+                        "off"
+                      ]
+                    }
+                  }
+                }
+              },
+              "lan_shares": {
+                "type": "object",
+                "maxProperties": 32,
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "status",
+          "description": "What is shaped: each interface's direction, line or LAN, rate, line type and state, and global warnings. Written by the plugin, key default.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 32768
+        }
+      ],
+      "actions": [
+        {
+          "id": "stats",
+          "description": "The counters of every shaper the plugin has: bytes, packets, drops, backlog and, per cake tin, delay, drops and ECN marks; with the status record and the time they were read.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "qos_net_link",
+          "topic": "net.link",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "qos_records",
+          "topic": "resource.changed",
+          "handler": "onRecordEvent",
+          "queue_size": 16
+        }
+      ],
+      "ui": {
+        "static_dir": "ui",
+        "entry": "index.html",
+        "sha256": "332fe42bad5203b29c9c0e580960d6f188d3ee95c1ca0e0c5caa06a3afc482d7",
+        "page": "qos",
+        "page_title": "QoS",
+        "resources": [
+          {
+            "resource": "settings",
+            "methods": [
+              "list",
+              "create",
+              "update"
+            ]
+          },
+          {
+            "resource": "status",
+            "methods": [
+              "list"
+            ]
+          }
+        ],
+        "actions": [
+          "stats"
+        ],
+        "resource_access": [
+          {
+            "plugin": "wan_core",
+            "resource": "status",
+            "methods": [
+              "list"
+            ]
+          },
+          {
+            "plugin": "lan_core",
+            "resource": "status",
+            "methods": [
+              "list"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

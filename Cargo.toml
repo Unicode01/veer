@@ -19,6 +19,7 @@ members = [
     "plugins/lan_core",
     "plugins/packet_observer",
     "plugins/pppoe_client",
+    "plugins/qos",
     "plugins/router_wizard",
     "plugins/vtolocal",
     "plugins/vpn_core",
