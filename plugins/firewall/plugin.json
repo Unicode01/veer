@@ -24,6 +24,7 @@
       "ebpf.ring_push.v1",
       "control.net_admin",
       "control.resource_schema.v1",
+      "control.read_only.v1",
       "ui.capabilities.v1"
     ]
   },
@@ -673,6 +674,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
+        "sha256": "e488e092b7fc5688d6acbcd71ffc24af2f9c1d56da8dfd4f867f0d634bbb525d",
         "page": "firewall",
         "page_title": "Firewall",
         "resources": [
@@ -703,13 +705,6 @@
               "get",
               "create",
               "update"
-            ]
-          },
-          {
-            "resource": "snapshots",
-            "methods": [
-              "list",
-              "get"
             ]
           }
         ],

@@ -254,7 +254,7 @@ fn parse_ipv6(text: &str) -> Option<Vec<u8>> {
         if total > 7 {
             return None;
         }
-        groups.extend(std::iter::repeat(0).take(8 - total));
+        groups.extend(std::iter::repeat_n(0, 8 - total));
     } else if total != 8 {
         return None;
     }
@@ -275,7 +275,10 @@ pub fn format_address(family: u8, bytes: &[u8]) -> String {
     if family == 4 {
         return bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(".");
     }
-    let groups: Vec<String> = (0..16).step_by(2).map(|i| format!("{:x}", ((bytes[i] as u32) << 8) | bytes[i + 1] as u32)).collect();
+    let mut padded = [0u8; 16];
+    let n = bytes.len().min(16);
+    padded[..n].copy_from_slice(&bytes[..n]);
+    let groups: Vec<String> = (0..16).step_by(2).map(|i| format!("{:x}", ((padded[i] as u32) << 8) | padded[i + 1] as u32)).collect();
     // Compress the longest run of zero groups (RFC 5952).
     let (mut best, mut best_len) = (-1i32, 0usize);
     let mut start = 0usize;
@@ -433,14 +436,36 @@ fn parse_action(value: &Value, label: &str) -> Result<u8> {
     }
 }
 
+/// Strict decimal integer in [min, max]: rejects booleans, arrays, hex strings and whitespace-only values.
+pub(crate) fn strict_int_in(value: &Value, min: i64, max: i64, label: &str) -> Result<i64> {
+    let parsed = match value {
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            if f.is_finite() && f.floor() == f && f >= min as f64 && f <= max as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                t.parse::<i64>().ok().filter(|v| (min..=max).contains(v))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(v) = parsed else {
+        bail!("{label} 必须是 {min} 到 {max} 之间的整数");
+    };
+    Ok(v)
+}
+
 /// `intIn`: an integer in [min, max], or an error naming the field.
 fn int_in(value: &Value, min: i64, max: i64, label: &str) -> Result<i64> {
-    let number = js::number(value);
-    let empty = value.is_null() || value.as_str() == Some("");
-    if empty || !number.is_finite() || number.floor() != number || number < min as f64 || number > max as f64 {
-        bail!("{label} 必须是 {min} 到 {max} 之间的整数");
-    }
-    Ok(number as i64)
+    strict_int_in(value, min, max, label)
 }
 
 fn present(value: &Value, key: &str) -> Option<Value> {
@@ -607,10 +632,6 @@ pub fn set_name_valid(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-fn ranges_value_list(value: &Value) -> bool {
-    value.is_array() && !value.as_array().unwrap().is_empty()
-}
-
 /// Validates one policy record and returns its normalized form. `sets`, when
 /// given, lists the set keys sources and add_to_set may name.
 pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Result<Policy> {
@@ -618,11 +639,25 @@ pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Res
         bail!("策略 {key}: 内容必须是对象");
     }
     let label = format!("策略 {}", if truthy(g(data, "name")) { js::string(g(data, "name")) } else { key.to_string() });
-    let protocol = if truthy(g(data, "protocol")) { js::string(g(data, "protocol")) } else { "tcp".to_string() };
+    let protocol = match data.get("protocol") {
+        None | Some(Value::Null) => "tcp".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => bail!("{label}: 协议必须是 tcp、udp、tcp+udp、icmp、icmpv6、ip 或 any"),
+    };
     let mut protocols = Vec::new();
     let mut matches = BTreeMap::new();
     let mut any = false;
-    let has_ports = ranges_value_list(g(data, "ports"));
+    let non_empty_field = |val: &Value| -> bool {
+        match val {
+            Value::Null => false,
+            Value::Array(items) => !items.is_empty(),
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        }
+    };
+    let has_ports = non_empty_field(g(data, "ports"));
+    let has_icmp_types = non_empty_field(g(data, "icmp_types"));
+    let has_ip_protocols = non_empty_field(g(data, "ip_protocols"));
     let mut ranges = Vec::new();
     match protocol.as_str() {
         "tcp" | "udp" | "tcp+udp" => {
@@ -635,12 +670,12 @@ pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Res
             for proto in &protocols {
                 matches.insert(*proto, ranges.clone());
             }
-            if truthy(g(data, "icmp_types")) || truthy(g(data, "ip_protocols")) {
+            if has_icmp_types || has_ip_protocols {
                 bail!("{label}: tcp/udp 策略不能带 icmp_types 或 ip_protocols");
             }
         }
         "icmp" | "icmpv6" => {
-            if has_ports || truthy(g(data, "ip_protocols")) {
+            if has_ports || has_ip_protocols {
                 bail!("{label}: ICMP 策略按类型匹配，不能带端口或 ip_protocols");
             }
             let proto = if protocol == "icmp" { PROTO_ICMP } else { PROTO_ICMPV6 };
@@ -648,14 +683,14 @@ pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Res
             matches.insert(proto, parse_icmp_types(g(data, "icmp_types"), protocol == "icmpv6", &label)?);
         }
         "ip" => {
-            if has_ports || truthy(g(data, "icmp_types")) {
+            if has_ports || has_icmp_types {
                 bail!("{label}: ip 策略按协议号匹配，不能带端口或 icmp_types");
             }
             protocols = vec![PROTO_IP];
             matches.insert(PROTO_IP, parse_ip_protocols(g(data, "ip_protocols"), &label)?);
         }
         "any" => {
-            if has_ports || truthy(g(data, "icmp_types")) || truthy(g(data, "ip_protocols")) {
+            if has_ports || has_icmp_types || has_ip_protocols {
                 bail!("{label}: 全部流量策略不能带端口、icmp_types 或 ip_protocols");
             }
             any = true;
@@ -664,8 +699,18 @@ pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Res
     }
     let tcp = any || protocols.contains(&PROTO_TCP);
     let mut destinations = Vec::new();
-    for raw in js::array(js::or(g(data, "destinations"), &json!([]))) {
-        destinations.push(parse_cidr(&raw)?);
+    let mut seen_dst = HashSet::new();
+    match data.get("destinations") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for raw in items {
+                let cidr = parse_cidr(raw)?;
+                if seen_dst.insert(cidr.text.clone()) {
+                    destinations.push(cidr);
+                }
+            }
+        }
+        Some(_) => bail!("{label}: destinations 必须是数组"),
     }
     if destinations.len() > MAX_DESTINATIONS {
         bail!("{label}: 目标地址最多 {MAX_DESTINATIONS} 个");
@@ -685,18 +730,24 @@ pub fn normalize_policy(key: &str, data: &Value, sets: Option<&[String]>) -> Res
     };
     let mut sources = Vec::new();
     let mut source_sets = Vec::new();
-    for entry in js::array(js::or(g(data, "sources"), &json!([]))) {
-        if !entry.is_object() {
-            bail!("{label}: 来源条目必须是 {{cidr, action}} 或 {{set, action}}");
-        }
-        if let Some(set) = present(&entry, "set") {
-            if present(&entry, "cidr").is_some() {
-                bail!("{label}: 来源条目只能写 cidr 或 set 之一");
+    match data.get("sources") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for entry in items {
+                if !entry.is_object() {
+                    bail!("{label}: 来源条目必须是 {{cidr, action}} 或 {{set, action}}");
+                }
+                if let Some(set) = present(entry, "set") {
+                    if present(entry, "cidr").is_some() {
+                        bail!("{label}: 来源条目只能写 cidr 或 set 之一");
+                    }
+                    source_sets.push(SourceSet { set: known_set(Some(set), "来源")?, action: parse_action(g(entry, "action"), &label)? });
+                } else {
+                    sources.push(Source { cidr: parse_cidr(g(entry, "cidr"))?, action: parse_action(g(entry, "action"), &label)? });
+                }
             }
-            source_sets.push(SourceSet { set: known_set(Some(set), "来源")?, action: parse_action(g(&entry, "action"), &label)? });
-        } else {
-            sources.push(Source { cidr: parse_cidr(g(&entry, "cidr"))?, action: parse_action(g(&entry, "action"), &label)? });
         }
+        Some(_) => bail!("{label}: sources 必须是数组"),
     }
     if sources.len() > MAX_SOURCES {
         bail!("{label}: 来源最多 {MAX_SOURCES} 个");
@@ -1016,7 +1067,7 @@ pub fn port_prefixes(mut a: u32, b: u32) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     while a <= b {
         let mut size = 1u32;
-        while size < 65536 && a % (size * 2) == 0 && a + size * 2 - 1 <= b {
+        while size < 65536 && a.is_multiple_of(size * 2) && a + size * 2 - 1 <= b {
             size *= 2;
         }
         let bits = size.trailing_zeros();
@@ -1350,8 +1401,11 @@ pub fn set_value(expires_ms: f64, kind: u32) -> String {
 }
 
 fn hex_slice(hex: &str, offset: usize, len: usize) -> &str {
+    if !hex.is_ascii() {
+        return "";
+    }
     let start = offset.min(hex.len());
-    let end = (offset + len).min(hex.len());
+    let end = offset.saturating_add(len).min(hex.len());
     &hex[start..end]
 }
 
@@ -1390,7 +1444,7 @@ pub struct SetKey {
 }
 
 pub fn decode_set_key(key_hex: &str) -> Option<SetKey> {
-    if key_hex.len() < 48 {
+    if !key_hex.is_ascii() || key_hex.len() < 48 {
         return None;
     }
     let prefix = hex_u32le(key_hex, 0) as i64 - 32;
@@ -1407,7 +1461,7 @@ pub struct SetValue {
 }
 
 pub fn decode_set_value(value_hex: &str) -> Option<SetValue> {
-    if value_hex.len() < 32 {
+    if !value_hex.is_ascii() || value_hex.len() < 32 {
         return None;
     }
     let kind = match hex_u32le(value_hex, 16) {
@@ -1457,9 +1511,12 @@ pub struct LimitKey {
 
 /// fw_ban / fw_rate key: {family u8, prefix u8, slot u16le, addr[16]}.
 pub fn decode_limit_key(key_hex: &str) -> Option<LimitKey> {
+    if !key_hex.is_ascii() || key_hex.len() < 40 {
+        return None;
+    }
     let family = parse_hex(hex_slice(key_hex, 0, 2)) as u8;
     let prefix = parse_hex(hex_slice(key_hex, 2, 2));
-    if (family != 4 && family != 6) || key_hex.len() < 40 {
+    if family != 4 && family != 6 {
         return None;
     }
     Some(LimitKey { family, prefix, slot: hex_u16le(key_hex, 4), source: format!("{}/{}", address_from_hex(family, &key_hex[8..]), prefix) })
@@ -1472,7 +1529,7 @@ pub fn decode_ban_until_ms(value_hex: &str) -> f64 {
 
 /// struct fw_event in firewall.bpf.c (56 bytes).
 pub fn decode_event(hex: &str) -> Option<Value> {
-    if hex.len() < EVENT_BYTES * 2 {
+    if !hex.is_ascii() || hex.len() < EVENT_BYTES * 2 {
         return None;
     }
     let family = parse_hex(hex_slice(hex, 30, 2)) as u8;

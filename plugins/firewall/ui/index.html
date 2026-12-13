@@ -113,7 +113,7 @@
       dropLog: '丢包日志（抽样）', dropLogHint: 'XDP 丢弃的包在 tcpdump 和 TC 观察插件里都看不到；在 TC 入口丢弃的包 tcpdump 能看到，但看不出被丢了。排查以这里的计数和日志为准。日志按每个 CPU 每秒限定条数抽样，只保存在内存里，Veer 重启后清空。',
       logEmpty: '还没有记录。', logRate: '丢包日志（每个 CPU 每秒最多条数，0 表示关闭）', logStats: '已记录 {{logged}} 条，ring 满丢失 {{lost}} 条',
       reasonDrop_acl: '规则丢弃', reasonDrop_ban: '封禁中', reasonDrop_rate: '超过新连接限制', reasonDrop_evasive: '规避解析',
-      reasonDrop_blocklist: '黑名单', reasonDrop_bogon: '保留地址来源', reasonDrop_urpf: '反向路径检查', reasonDrop_tcp_flags: '非法 TCP 标志', reasonDrop_fragment: '分片',
+      reasonDrop_blocklist: '黑名单', reasonDrop_bogon: '保留地址来源', reasonDrop_urpf: '反向路径检查', reasonDrop_tcp_flags: '非法 TCP 标志', reasonDrop_fragment: '分片', reasonDrop_unknown: '未知原因',
       colTime: '时间', colReason: '原因', colIface: '接口', colFrom: '来源', colTo: '目标',
       attachDriver: '已挂载（驱动模式）', attachGeneric: '已挂载（generic 模式）', attachTC: '已挂载（TC）', attachNone: '未挂载', attachError: '挂载失败：{{error}}', attachFailed: '挂载失败',
       attachEgress: '，出向跟踪已挂载', attachEgressMissing: '，出向跟踪未挂载',
@@ -130,7 +130,12 @@
       setsNone: '还没有集合。', colElements: '静态元素', colUsedBy: '引用', setRuntime: '运行时元素', setRuntimeHint: '经 set_add 动作或策略的"写入集合"加入，立即生效，不需要应用；带超时的到期自动删除。set_add 加入的在 Veer 冷重启后恢复，策略写入的不恢复。',
       setAddElements: '加入元素（逗号或换行分隔）', setAddTimeout: '超时（秒，0 表示一直保留）', setAdd: '立即加入', setFlush: '清空运行时元素', setDel: '移除',
       setNotApplied: '集合还没应用，应用后才能加入运行时元素。', setFlushConfirm: '清空集合 {{name}} 的全部运行时元素？', deleteSetConfirm: '删除集合 {{name}}？引用它的策略和黑名单需要一起改。',
-      kind_static: '静态', kind_api: 'API', kind_policy: '策略写入', usedBlocklist: '黑名单',
+      kind_static: '静态', kind_api: 'API', kind_policy: '策略写入', kind_unknown: '未知', usedBlocklist: '黑名单',
+      setRuntimeEmpty: '当前没有运行时元素。', invalidSourceAction: '来源规则动作无效（仅允许 allow 或 drop）：{{line}}',
+      invalidSetKey: '集合名必须由小写字母、数字、- 和 _ 组成，且不超过 48 个字符。', setExists: '集合 {{name}} 已存在，请直接编辑原集合或换一个名称。',
+      invalidNumber: '{{label}} 必须是 {{min}} 到 {{max}} 之间的整数。', emptyElements: '请先输入至少一个 IP 或网段。',
+      tooManyBlocklists: '黑名单集合最多选择 4 个。', tooManyInterfaces: '挂载接口最多选择 16 个。',
+      confirmBlockedDirty: '规则尚未同步到数据面，请检查错误或等待自动回滚。',
       global: '全局计数', g_established: '回包放行', g_related: '相关 ICMP 放行', g_essential: '必放 ICMP/DHCP', g_blocklist: '黑名单丢弃', g_bogon: '保留地址丢弃', g_urpf: '反向路径丢弃',
       g_tcp_flags: '非法标志丢弃', g_fragment: '分片丢弃', g_ct_new: '新记录的连接', g_ct_full: '连接表写入失败', g_ct_short: '出向未解析', g_set_add: '写入集合', g_set_full: '写入集合失败'
     },
@@ -169,7 +174,7 @@
       dropLog: 'Drop log (sampled)', dropLogHint: 'Packets dropped in XDP never show up in tcpdump or TC observer plugins; those dropped at TC ingress do show up in tcpdump, with no sign that they were dropped. These counters and this log are the reliable trace. The log is sampled per CPU per second and kept in memory only, so a Veer restart clears it.',
       logEmpty: 'Nothing logged yet.', logRate: 'Drop log (events per CPU per second, 0 turns it off)', logStats: '{{logged}} logged, {{lost}} lost to a full ring',
       reasonDrop_acl: 'rule', reasonDrop_ban: 'banned', reasonDrop_rate: 'over the connection limit', reasonDrop_evasive: 'evading the parser',
-      reasonDrop_blocklist: 'blocklist', reasonDrop_bogon: 'bogon source', reasonDrop_urpf: 'reverse path', reasonDrop_tcp_flags: 'invalid TCP flags', reasonDrop_fragment: 'fragment',
+      reasonDrop_blocklist: 'blocklist', reasonDrop_bogon: 'bogon source', reasonDrop_urpf: 'reverse path', reasonDrop_tcp_flags: 'invalid TCP flags', reasonDrop_fragment: 'fragment', reasonDrop_unknown: 'unknown',
       colTime: 'Time', colReason: 'Reason', colIface: 'Interface', colFrom: 'From', colTo: 'To',
       attachDriver: 'attached (driver mode)', attachGeneric: 'attached (generic mode)', attachTC: 'attached (TC)', attachNone: 'not attached', attachError: 'failed: {{error}}', attachFailed: 'Attaching failed',
       attachEgress: ', egress tracking attached', attachEgressMissing: ', egress tracking not attached',
@@ -186,7 +191,12 @@
       setsNone: 'No sets yet.', colElements: 'Static elements', colUsedBy: 'Used by', setRuntime: 'Runtime elements', setRuntimeHint: 'Added by the set_add action or a policy\'s add-to-set; they take effect at once, no apply needed, and leave when their timeout runs out. set_add elements come back after a Veer cold start, policy-added ones do not.',
       setAddElements: 'Add elements (comma or line separated)', setAddTimeout: 'Timeout (s, 0 for good)', setAdd: 'Add now', setFlush: 'Clear runtime elements', setDel: 'Remove',
       setNotApplied: 'The set is not applied yet; apply it before adding runtime elements.', setFlushConfirm: 'Remove every runtime element of set {{name}}?', deleteSetConfirm: 'Delete set {{name}}? Policies and blocklists that name it must change too.',
-      kind_static: 'static', kind_api: 'API', kind_policy: 'policy', usedBlocklist: 'blocklist',
+      kind_static: 'static', kind_api: 'API', kind_policy: 'policy', kind_unknown: 'unknown', usedBlocklist: 'blocklist',
+      setRuntimeEmpty: 'No runtime elements yet.', invalidSourceAction: 'Invalid source rule action (must be allow or drop): {{line}}',
+      invalidSetKey: 'Set name must use lowercase letters, digits, - and _ (1–48 chars).', setExists: 'Set {{name}} already exists; edit it or choose another name.',
+      invalidNumber: '{{label}} must be an integer between {{min}} and {{max}}.', emptyElements: 'Enter at least one IP address or prefix.',
+      tooManyBlocklists: 'At most 4 blocklist sets can be selected.', tooManyInterfaces: 'At most 16 interfaces can be selected.',
+      confirmBlockedDirty: 'Rules have not synced to the dataplane yet; check errors or wait for rollback.',
       global: 'Global counters', g_established: 'replies passed', g_related: 'related ICMP passed', g_essential: 'essential ICMP/DHCP', g_blocklist: 'blocklist drops', g_bogon: 'bogon drops', g_urpf: 'reverse-path drops',
       g_tcp_flags: 'invalid-flag drops', g_fragment: 'fragment drops', g_ct_new: 'connections recorded', g_ct_full: 'recording failed', g_ct_short: 'egress unparsed', g_set_add: 'set additions', g_set_full: 'set additions failed'
     }
@@ -198,13 +208,42 @@
   // off; refreshing, viewing, editing a draft without saving and paging
   // still work. The page is rendered again when the mode changes.
   function readOnly() { return F.readOnly === true; }
-  function writeButton(label, handler, secondary) {
-    var button = F.button(label, handler, secondary);
-    if (readOnly()) {
+  var busyAction = false;
+  function writeButton(label, handler, secondary, disabled) {
+    var button = F.button(label, async function () {
+      if (readOnly() || busyAction) return;
+      busyAction = true;
+      try { return await handler(); } finally { busyAction = false; }
+    }, secondary);
+    if (readOnly() || disabled) {
       button.disabled = true;
-      button.title = t('readOnly');
+      if (readOnly()) button.title = t('readOnly');
     }
     return button;
+  }
+
+  function validSetKey(name) {
+    return /^[a-z0-9][a-z0-9_-]{0,47}$/.test(String(name || ''));
+  }
+
+  function parseStrictInt(raw, min, max, label, fallback) {
+    var text = String(raw == null ? '' : raw).trim();
+    if (text === '' && fallback !== undefined) return fallback;
+    if (!/^-?\d+$/.test(text)) throw new Error(t('invalidNumber', {label: label, min: min, max: max}));
+    var num = Number(text);
+    if (!Number.isSafeInteger(num) || num < min || num > max) throw new Error(t('invalidNumber', {label: label, min: min, max: max}));
+    return num;
+  }
+
+  function parseSourceLines(text) {
+    return lines(text).map(function (line) {
+      var parts = line.split(/\s+/);
+      var rawAction = (parts[1] || 'allow').toLowerCase();
+      if (parts.length > 2 || (rawAction !== 'allow' && rawAction !== 'drop')) {
+        throw new Error(t('invalidSourceAction', {line: line}));
+      }
+      return parts[0].charAt(0) === '@' ? {set: parts[0].slice(1), action: rawAction} : {cidr: parts[0], action: rawAction};
+    });
   }
 
   var root = F.h('div', {className: C.page});
@@ -243,7 +282,7 @@
     el.value = value;
     return el;
   }
-  function setNames() { return state.sets.map(function (s) { return s.key; }); }
+  function setNames() { return state.sets.filter(function (s) { return s.enabled !== false; }).map(function (s) { return s.key; }); }
 
   async function load() {
     var results = await Promise.all([
@@ -269,16 +308,21 @@
   }
 
   async function refreshStatus() {
+    if (document.visibilityState === 'hidden') { scheduleTick(); return; }
     try { state.status = (await F.action('status', {})).result || null; } catch (e) { /* keep the last one */ }
-    render();
+    if (!state.editing && !state.editingSet) render();
+    else scheduleTick();
   }
 
   function scheduleTick() {
     clearTimeout(timerHandle);
-    if (state.status && state.status.pending) timerHandle = setTimeout(refreshStatus, 2000);
+    if (state.status && state.status.pending && document.visibilityState !== 'hidden') {
+      timerHandle = setTimeout(refreshStatus, 2000);
+    }
   }
 
   async function apply() {
+    if (readOnly()) return;
     var seconds = Number(state.settings.confirm_timeout_seconds || 120);
     var check;
     try {
@@ -295,6 +339,7 @@
     }
     var message = check.warnings.length ? t('applyWithWarnings', {count: check.warnings.length, seconds: seconds}) : t('applyConfirm', {seconds: seconds});
     if (!(await F.confirm({title: t('apply'), message: message, danger: check.warnings.length > 0}))) return;
+    if (readOnly()) return;
     F.toast(t('applying'));
     try {
       await F.action('apply', check.token ? {accept_warnings: check.token} : {});
@@ -306,8 +351,14 @@
     // A fresh round trip under the new rules proves this page still reaches
     // the API; only then keep them.
     await new Promise(function (resolve) { setTimeout(resolve, 2000); });
+    if (readOnly()) { await load(); return; }
     try {
-      await F.action('status', {});
+      var stRes = (await F.action('status', {})).result || null;
+      if (stRes && stRes.dirty && (state.settings.interfaces || []).length) {
+        F.toastError(stRes.last_error || t('confirmBlockedDirty'));
+        await load();
+        return;
+      }
       await F.action('confirm', {});
       F.notify(t('confirmed'), 4000, 'success');
     } catch (e) {
@@ -333,7 +384,7 @@
     var children = [];
     var toolbar = F.h('div', {className: 'fw-row fw-actions'}, [
       F.button(t('refresh'), load, true),
-      writeButton(t('apply'), apply, !!(state.status && state.status.pending))
+      writeButton(t('apply'), apply, false, !!(state.status && state.status.pending))
     ]);
     children.push(F.h('div', {className: C.toolbar}, [
       F.h('div', null, [
@@ -363,7 +414,8 @@
           F.h('div', {className: 'fw-row'}, [writeButton(t('confirm'), confirmNow), writeButton(t('rollback'), rollbackNow, true)])
         ]));
       } else if (st.rolled_back_at && (!st.confirmed_at || st.rolled_back_at > st.confirmed_at)) {
-        children.push(F.h('p', {className: C.muted, text: t('rolledBack', {time: new Date(st.rolled_back_at).toLocaleString(), reason: t('reason_' + (st.rollback_reason || 'manual'))})}));
+        var locale = document.documentElement.lang === 'en-US' ? 'en-US' : 'zh-CN';
+        children.push(F.h('p', {className: C.muted, text: t('rolledBack', {time: new Date(st.rolled_back_at).toLocaleString(locale), reason: t('reason_' + (st.rollback_reason || 'manual'))})}));
       }
       if (!st.loaded) children.push(F.h('p', {className: C.muted, text: t('notLoaded')}));
       var at = st.attachments;
@@ -435,16 +487,26 @@
     var badFlags = checkbox(base.invalid_tcp_flags === true);
     var dropFrags = checkbox(base.drop_fragments === true);
     var save = writeButton(t('saveSettings'), async function () {
-      var data = {
-        interfaces: Object.keys(chosen).filter(function (n) { return chosen[n]; }),
-        trusted_sources: lines(trusted.value),
-        confirm_timeout_seconds: Number(timeout.value) || 120,
-        log_per_second: Math.max(0, Math.min(1000, Math.floor(Number(logRate.value) || 0))),
-        connection_tracking: tracking.checked,
-        blocklists: Object.keys(blocked).filter(function (n) { return blocked[n]; }),
-        baseline: {bogon_sources: bogon.value, urpf: urpf.value, invalid_tcp_flags: badFlags.checked, drop_fragments: dropFrags.checked}
-      };
-      try { await F.data.upsert('settings', 'default', data); F.toast(t('saved')); await load(); } catch (e) { F.toastError(e); }
+      try {
+        var selectedIfaces = Object.keys(chosen).filter(function (n) { return chosen[n]; });
+        if (selectedIfaces.length > 16) throw new Error(t('tooManyInterfaces'));
+        var selectedBlocks = Object.keys(blocked).filter(function (n) { return blocked[n]; });
+        if (selectedBlocks.length > 4) throw new Error(t('tooManyBlocklists'));
+        var confirmSec = parseStrictInt(timeout.value, 30, 600, t('timeout'), 120);
+        var rate = parseStrictInt(logRate.value, 0, 1000, t('logRate'), 10);
+        var data = {
+          interfaces: selectedIfaces,
+          trusted_sources: lines(trusted.value),
+          confirm_timeout_seconds: confirmSec,
+          log_per_second: rate,
+          connection_tracking: tracking.checked,
+          blocklists: selectedBlocks,
+          baseline: {bogon_sources: bogon.value, urpf: urpf.value, invalid_tcp_flags: badFlags.checked, drop_fragments: dropFrags.checked}
+        };
+        await F.data.upsert('settings', 'default', data);
+        F.toast(t('saved'));
+        await load();
+      } catch (e) { F.toastError(e); }
     }, true);
     return F.card([
       F.h('h3', {className: C.title, text: t('settings')}),
@@ -548,7 +610,9 @@
     limitOn.addEventListener('change', function () { limitFields.hidden = !limitOn.checked; F.requestResize(); });
     var add = d.add_to_set || {};
     var addOn = checkbox(!!d.add_to_set);
-    var addSet = select(setNames().map(function (n) { return [n, n]; }), add.set || (setNames()[0] || ''));
+    var availSets = setNames().slice();
+    if (add.set && availSets.indexOf(add.set) < 0) availSets.unshift(add.set);
+    var addSet = select(availSets.map(function (n) { return [n, setNames().indexOf(n) < 0 ? n + ' (?)' : n]; }), add.set || (availSets[0] || ''));
     var addTimeout = input(add.timeout_seconds === undefined ? 3600 : add.timeout_seconds, {type: 'number', min: 0, max: 2592000});
     var addPrefix = input(add.ipv6_prefix || 64, {type: 'number', min: 32, max: 128});
     var addFields = F.h('div', {className: 'fw-grid fw-grid-4'}, [field(t('addSet'), addSet), field(t('addTimeout'), addTimeout), field(t('addPrefix'), addPrefix)]);
@@ -578,35 +642,37 @@
     protocol.addEventListener('change', showFor);
     var error = F.h('p', {className: 'fw-error'});
     var save = writeButton(t('save'), async function () {
-      var p = protocol.value;
-      var tcp = p === 'tcp' || p === 'tcp+udp' || p === 'any';
-      var data = {
-        name: name.value.trim(),
-        protocol: p,
-        destinations: lines(dsts.value),
-        default_action: def.value,
-        sources: lines(sources.value).map(function (line) {
-          var parts = line.split(/\s+/);
-          var action = (parts[1] || 'allow').toLowerCase() === 'drop' ? 'drop' : 'allow';
-          return parts[0].charAt(0) === '@' ? {set: parts[0].slice(1), action: action} : {cidr: parts[0], action: action};
-        })
-      };
-      if (p === 'tcp' || p === 'udp' || p === 'tcp+udp') data.ports = list(ports.value);
-      if (p === 'icmp' || p === 'icmpv6') data.icmp_types = list(icmpTypes.value);
-      if (p === 'ip') data.ip_protocols = list(ipProtocols.value);
-      if (tcp && newOnly.checked) data.tcp_new_only = true;
-      if (tcp && limitOn.checked) {
-        data.syn_limit = {
-          max_new: Math.floor(Number(maxNew.value)),
-          window_seconds: Math.floor(Number(windowSeconds.value)),
-          ban_seconds: Math.floor(Number(banSeconds.value) || 0),
-          ipv6_prefix: Math.floor(Number(ipv6Prefix.value) || 64)
-        };
-      }
-      if (addOn.checked && addSet.value) {
-        data.add_to_set = {set: addSet.value, timeout_seconds: Math.floor(Number(addTimeout.value) || 0), ipv6_prefix: Math.floor(Number(addPrefix.value) || 64)};
-      }
+      error.textContent = '';
       try {
+        var p = protocol.value;
+        var tcp = p === 'tcp' || p === 'tcp+udp' || p === 'any';
+        var data = {
+          name: name.value.trim(),
+          protocol: p,
+          destinations: lines(dsts.value),
+          default_action: def.value,
+          sources: parseSourceLines(sources.value)
+        };
+        if (d.remark) data.remark = d.remark;
+        if (p === 'tcp' || p === 'udp' || p === 'tcp+udp') data.ports = list(ports.value);
+        if (p === 'icmp' || p === 'icmpv6') data.icmp_types = list(icmpTypes.value);
+        if (p === 'ip') data.ip_protocols = list(ipProtocols.value);
+        if (tcp && newOnly.checked) data.tcp_new_only = true;
+        if (tcp && limitOn.checked) {
+          data.syn_limit = {
+            max_new: parseStrictInt(maxNew.value, 1, 1000000, t('maxNew')),
+            window_seconds: parseStrictInt(windowSeconds.value, 1, 3600, t('windowSeconds')),
+            ban_seconds: parseStrictInt(banSeconds.value, 0, 604800, t('banSeconds'), 0),
+            ipv6_prefix: parseStrictInt(ipv6Prefix.value, 32, 128, t('ipv6Prefix'), 64)
+          };
+        }
+        if (addOn.checked && addSet.value) {
+          data.add_to_set = {
+            set: addSet.value,
+            timeout_seconds: parseStrictInt(addTimeout.value, 0, 2592000, t('addTimeout'), 3600),
+            ipv6_prefix: parseStrictInt(addPrefix.value, 32, 128, t('addPrefix'), 64)
+          };
+        }
         if (record.key) await F.data.update('policies', record.key, data, {enabled: enabled.checked});
         else await F.data.create('policies', data, {enabled: enabled.checked});
         state.editing = null;
@@ -629,7 +695,7 @@
       ]),
       newOnlyBlock,
       limitBlock,
-      setNames().length ? F.h('div', {className: 'fw-limit'}, [toggle(addOn, t('addToSet'), t('addToSetHint')), addFields]) : null,
+      availSets.length ? F.h('div', {className: 'fw-limit'}, [toggle(addOn, t('addToSet'), t('addToSetHint')), addFields]) : null,
       F.h('label', {className: 'fw-switch'}, [enabled, F.h('span', {text: t('enabled')})]),
       error,
       F.h('div', {className: C.toolbar}, [F.button(t('cancel'), function () { state.editing = null; render(); }, true), save])
@@ -682,19 +748,26 @@
       return (d.sources || []).some(function (s) { return s.set === name; }) || (d.add_to_set && d.add_to_set.set === name);
     }).map(function (p) { return (p.data && p.data.name) || p.key; });
     if ((state.settings.blocklists || []).indexOf(name) >= 0) users.unshift(t('usedBlocklist'));
-    return users.join('、') || '—';
+    var sep = document.documentElement.lang === 'en-US' ? ', ' : '、';
+    return users.join(sep) || '—';
   }
 
   function setApplied(name) {
     return !!(state.status && (state.status.sets || []).some(function (s) { return s.key === name; }));
   }
 
-  async function loadRuntime(name) {
+  async function loadRuntime(name, append) {
     try {
-      var result = (await F.action('set_list', {set: name, limit: 256})).result || {items: []};
+      var prev = append && state.setRuntime[name] ? state.setRuntime[name] : null;
+      var payload = {set: name, limit: 256};
+      if (prev && prev.cursor) payload.cursor = prev.cursor;
+      var result = (await F.action('set_list', payload)).result || {items: [], done: true};
+      if (prev) {
+        result = {items: (prev.items || []).concat(result.items || []), cursor: result.cursor, done: result.done};
+      }
       state.setRuntime[name] = result;
     } catch (e) {
-      state.setRuntime[name] = {items: [], error: F.errorText(e)};
+      state.setRuntime[name] = {items: [], done: true, error: F.errorText(e)};
     }
     render();
   }
@@ -735,10 +808,19 @@
     var elements = textarea((d.elements || []).join('\n'));
     var error = F.h('p', {className: 'fw-error'});
     var save = writeButton(t('save'), async function () {
+      error.textContent = '';
       var data = {elements: lines(elements.value)};
+      if (d.name) data.name = d.name;
+      if (d.remark) data.remark = d.remark;
       try {
-        if (record.key) await F.data.update('sets', record.key, data, {enabled: true});
-        else await F.data.upsert('sets', key.value.trim(), data);
+        if (record.key) {
+          await F.data.update('sets', record.key, data, {enabled: record.enabled !== false});
+        } else {
+          var newKey = key.value.trim();
+          if (!validSetKey(newKey)) throw new Error(t('invalidSetKey'));
+          if (state.sets.some(function (s) { return s.key === newKey; })) throw new Error(t('setExists', {name: newKey}));
+          await F.data.upsert('sets', newKey, data);
+        }
         state.editingSet = null;
         F.toast(t('saved'));
         await load();
@@ -771,7 +853,7 @@
       ? nodeTable([t('colSource'), t('colReason'), t('colRemaining'), ''], items.map(function (i) {
         return [
           F.h('span', {className: 'fw-mono', text: i.cidr}),
-          t('kind_' + i.kind),
+          t('kind_' + (i.kind || 'unknown')),
           i.remaining_seconds === null ? '—' : t('remaining', {seconds: i.remaining_seconds}),
           writeButton(t('setDel'), async function () {
             try { await F.action('set_del', {set: name, elements: [i.cidr]}); } catch (e) { F.toastError(e); }
@@ -779,21 +861,28 @@
           }, true)
         ];
       }), [null, null, null, 'actions'])
-      : F.h('p', {className: C.muted + ' fw-empty', text: t('logEmpty')}));
+      : F.h('p', {className: C.muted + ' fw-empty', text: t('setRuntimeEmpty')}));
+    if (!runtime.done && runtime.cursor) {
+      parts.push(F.button(t('more'), function () { return loadRuntime(name, true); }, true));
+    }
     var addElements = textarea('');
     var addTimeout = input(0, {type: 'number', min: 0, max: 2592000});
     parts.push(F.h('div', {className: 'fw-grid'}, [field(t('setAddElements'), addElements), field(t('setAddTimeout'), addTimeout)]));
     parts.push(F.h('div', {className: C.toolbar}, [
       writeButton(t('setFlush'), async function () {
         if (!(await F.confirm({title: t('setFlush'), message: t('setFlushConfirm', {name: name}), danger: true}))) return;
+        if (readOnly()) return;
         try { await F.action('set_flush', {set: name}); } catch (e) { F.toastError(e); }
         await loadRuntime(name);
       }, true),
       writeButton(t('setAdd'), async function () {
         try {
-          await F.action('set_add', {set: name, elements: list(addElements.value), timeout_seconds: Math.floor(Number(addTimeout.value) || 0)});
+          var elems = list(addElements.value);
+          if (!elems.length) throw new Error(t('emptyElements'));
+          var sec = parseStrictInt(addTimeout.value, 0, 2592000, t('setAddTimeout'), 0);
+          await F.action('set_add', {set: name, elements: elems, timeout_seconds: sec});
+          await loadRuntime(name);
         } catch (e) { F.toastError(e); }
-        await loadRuntime(name);
       }, true)
     ]));
     return F.h('div', {className: 'fw-limit'}, parts);
@@ -853,7 +942,7 @@
       ? nodeTable([t('colTime'), t('colReason'), t('colIface'), t('colFrom'), t('colTo'), t('colPolicy')], events.map(function (e) {
         return [
           e.at_ms ? timeCell(e.at_ms) : '—',
-          t('reasonDrop_' + e.reason),
+          t('reasonDrop_' + (e.reason || 'unknown')),
           F.h('span', {className: 'fw-mono', text: e.interface || '—'}),
           F.h('span', {className: 'fw-mono', text: endpoint(e.source, e.source_port)}),
           F.h('span', {className: 'fw-mono', text: eventTarget(e)}),
@@ -876,6 +965,11 @@
     scheduleTick();
   }
 
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') clearTimeout(timerHandle);
+    else scheduleTick();
+  });
+  window.addEventListener('pagehide', function () { clearTimeout(timerHandle); });
   F.onLocaleChange(render);
   if (F.onReadOnlyChange) F.onReadOnlyChange(render);
   load().catch(function (e) { F.toastError(e); });

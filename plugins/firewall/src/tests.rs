@@ -394,18 +394,18 @@ fn sources_may_name_sets_and_add_to_set_defaults_its_timeout() {
 fn warnings_follow_connection_tracking_tcp_new_only_and_catch_all_policies() {
     let ids = |policies: &[c::Policy], ct: bool| warning_ids(policies, &[], ct);
     let game = drop_policy("game", json!({"ports": ["25565"]}));
-    assert_eq!(ids(&[game.clone()], false), ["reply_ports:game"]);
+    assert_eq!(ids(std::slice::from_ref(&game), false), ["reply_ports:game"]);
     assert!(ids(&[game], true).is_empty());
     // Tracking never records UDP flows from covered ports: the warning stays.
     let udp_high = drop_policy("udphigh", json!({"protocol": "udp", "ports": ["1024-65535"]}));
-    assert_eq!(ids(&[udp_high.clone()], true), ["reply_ports:udphigh"]);
+    assert_eq!(ids(std::slice::from_ref(&udp_high), true), ["reply_ports:udphigh"]);
     assert!(c::find_warnings(&[udp_high], &[], true)[0].message.contains("连接跟踪不记录"));
     assert_eq!(ids(&[drop_policy("both", json!({"protocol": "tcp+udp", "ports": ["25565"]}))], true), ["reply_ports:both"]);
     assert!(ids(&[drop_policy("game", json!({"ports": ["25565"], "tcp_new_only": true}))], false).is_empty());
     assert_eq!(ids(&[drop_policy("both", json!({"protocol": "tcp+udp", "ports": ["25565"], "tcp_new_only": true}))], false), ["reply_ports:both"]);
     let all = pol("all", json!({"protocol": "any", "default_action": "drop"}));
-    assert_eq!(ids(&[all.clone()], false), ["lockout:all", "reply_all:all"]);
-    assert_eq!(ids(&[all.clone()], true), ["lockout:all"]);
+    assert_eq!(ids(std::slice::from_ref(&all), false), ["lockout:all", "reply_all:all"]);
+    assert_eq!(ids(std::slice::from_ref(&all), true), ["lockout:all"]);
     // A port policy that allows the management ports decides them instead.
     let mgmt = pol("mgmt", json!({"ports": ["22", "8006", "8080"], "default_action": "allow"}));
     assert!(ids(&[all, mgmt], true).is_empty());
@@ -1443,4 +1443,86 @@ fn unknown_handlers_are_left_to_the_host() {
     let mut env = basic();
     let outcome = env.h.run(veer_plugin::MsgKind::Event, "onSomething", json!({})).unwrap();
     assert!(matches!(outcome, Outcome::Unhandled));
+}
+
+#[test]
+fn non_ascii_hex_inputs_never_panic() {
+    let unicode = "中".repeat(48);
+    assert!(c::decode_set_key(&unicode).is_none());
+    assert!(c::decode_set_value(&unicode).is_none());
+    assert!(c::decode_limit_key(&unicode).is_none());
+    assert!(c::decode_event(&unicode).is_none());
+    assert_eq!(c::key_generation(&unicode), 0);
+    assert_eq!(c::sum_per_cpu(&json!([unicode])), 0);
+    assert_eq!(c::format_address(6, &[0x20, 0x01]), "2001::");
+}
+
+#[test]
+fn policy_and_settings_validation_boundaries() {
+    // Empty unused arrays are accepted; non-empty or invalid types are rejected.
+    let ok = pol("ssh", json!({"protocol": "tcp", "ports": ["22"], "icmp_types": [], "ip_protocols": [], "destinations": ["10.0.0.1", "10.0.0.1/32"]}));
+    assert_eq!(ok.destinations.len(), 1);
+    assert!(c::normalize_policy("bad", &json!({"protocol": "", "ports": ["22"]}), None).is_err());
+    assert!(c::normalize_policy("bad", &json!({"protocol": "tcp", "ports": ["22"], "destinations": "10.0.0.1"}), None).is_err());
+    assert!(c::normalize_policy("bad", &json!({"protocol": "tcp", "ports": ["22"], "syn_limit": {"max_new": true, "window_seconds": 10}}), None).is_err());
+    assert!(c::normalize_policy("bad", &json!({"protocol": "tcp", "ports": ["22"], "syn_limit": {"max_new": "0x10", "window_seconds": 10}}), None).is_err());
+
+    let mut env = Env::new(json!({"settings": {"default": settings_with(json!({"interfaces": ["lo"]}))}}));
+    assert!(!env.act("check", json!({}))["errors"].as_array().unwrap().is_empty());
+
+    env.set_settings(with(settings_data(), json!({"confirm_timeout_seconds": 45.5})));
+    assert!(!env.act("check", json!({}))["errors"].as_array().unwrap().is_empty());
+
+    env.set_settings(with(settings_data(), json!({"log_per_second": false})));
+    assert!(!env.act("check", json!({}))["errors"].as_array().unwrap().is_empty());
+
+    let many_ifaces: Vec<String> = (0..17).map(|i| format!("eth{i}")).collect();
+    env.set_settings(with(settings_data(), json!({"interfaces": many_ifaces})));
+    assert!(!env.act("check", json!({}))["errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn read_only_mode_blocks_mutating_actions_but_allows_queries() {
+    let mut env = basic();
+    let run_ro = |env: &mut Env, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        env.h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    for id in ["apply", "confirm", "rollback", "unban", "set_add", "set_del", "set_flush"] {
+        let err = run_ro(&mut env, id, json!({})).unwrap_err().to_string();
+        assert!(err.contains("只读模式"), "{id}: {err}");
+    }
+    assert!(run_ro(&mut env, "check", json!({})).is_ok());
+    assert!(run_ro(&mut env, "status", json!({})).is_ok());
+    assert!(run_ro(&mut env, "interfaces", json!({})).is_ok());
+}
+
+#[test]
+fn rollback_preserves_dynamic_set_kv_entries_and_confirm_blocks_dirty_state() {
+    let mut env = Env::new(json!({
+        "sets": {"allowlist": set_record(json!(["198.51.100.1"]))},
+        "settings": {"default": settings_with(json!({"blocklists": ["allowlist"]}))}
+    }));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    let added = env.act("set_add", json!({"set": "allowlist", "elements": ["203.0.113.9", "203.0.113.9/32"]}));
+    assert_eq!(added["added"], 1);
+    assert!(env.act_err("set_add", json!({"set": "allowlist", "elements": ["203.0.113.10"], "timeout_seconds": true})).contains("timeout_seconds"));
+
+    // Unconfirmed apply removing the set, followed by rollback, must NOT wipe its KV dynamic elements.
+    env.set_settings(settings_data());
+    env.fake().put_record("sets", "allowlist", json!({"elements": ["198.51.100.1"]}), false);
+    env.act("apply", json!({}));
+    env.act("rollback", json!({}));
+    let items = env.act("set_list", json!({"set": "allowlist"}))["items"].as_array().unwrap().clone();
+    assert!(items.iter().any(|it| it["cidr"] == "203.0.113.9/32" && it["kind"] == "api"));
+
+    // Dirty state with bound interfaces cannot be confirmed.
+    env.act("apply", json!({}));
+    let mut st = env.state();
+    st["dirty"] = json!(true);
+    st["last_error"] = json!("map write failed");
+    env.h.fake.host().kv_set("state", &st).unwrap();
+    let err = env.act_err("confirm", json!({}));
+    assert!(err.contains("尚未同步"), "{err}");
 }
