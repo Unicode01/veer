@@ -1,0 +1,593 @@
+//! Configuration parsing, boundary validation, domain splitting and
+//! credential redaction for DDNS profiles.
+
+use std::collections::BTreeMap;
+
+use veer_plugin::js::{self, get as g};
+use veer_plugin::netconf::iface_name;
+use veer_plugin::{bail, Result, Value};
+
+pub const MAX_PROFILES: usize = 32;
+pub const MIN_TTL: u32 = 60;
+pub const MAX_TTL: u32 = 86_400;
+pub const DEFAULT_TTL: u32 = 300;
+pub const MIN_INTERVAL_SECONDS: u64 = 60;
+pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
+pub const DEFAULT_INTERVAL_SECONDS: u64 = 300;
+pub const MAX_URL_LEN: usize = 512;
+pub const MAX_BODY_LEN: usize = 4096;
+pub const MAX_HEADERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Cloudflare,
+    Aliyun,
+    Dnspod,
+    Webhook,
+}
+
+impl Provider {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cloudflare" => Ok(Provider::Cloudflare),
+            "aliyun" => Ok(Provider::Aliyun),
+            "dnspod" => Ok(Provider::Dnspod),
+            "webhook" => Ok(Provider::Webhook),
+            other => bail!("unsupported provider '{other}' (expected cloudflare, aliyun, dnspod, or webhook)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Cloudflare => "cloudflare",
+            Provider::Aliyun => "aliyun",
+            Provider::Dnspod => "dnspod",
+            Provider::Webhook => "webhook",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceMode {
+    Wan,
+    Interface,
+    Http,
+}
+
+impl SourceMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "wan" => Ok(SourceMode::Wan),
+            "interface" => Ok(SourceMode::Interface),
+            "http" => Ok(SourceMode::Http),
+            other => bail!("unsupported source_mode '{other}' (expected wan, interface, or http)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceMode::Wan => "wan",
+            SourceMode::Interface => "interface",
+            SourceMode::Http => "http",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpVersion {
+    Ipv4,
+    Ipv6,
+    Both,
+}
+
+impl IpVersion {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "ipv4" => Ok(IpVersion::Ipv4),
+            "ipv6" => Ok(IpVersion::Ipv6),
+            "both" => Ok(IpVersion::Both),
+            other => bail!("unsupported ip_version '{other}' (expected ipv4, ipv6, or both)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IpVersion::Ipv4 => "ipv4",
+            IpVersion::Ipv6 => "ipv6",
+            IpVersion::Both => "both",
+        }
+    }
+
+    pub fn wants_v4(self) -> bool {
+        matches!(self, IpVersion::Ipv4 | IpVersion::Both)
+    }
+
+    pub fn wants_v6(self) -> bool {
+        matches!(self, IpVersion::Ipv6 | IpVersion::Both)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub key: String,
+    pub name: String,
+    pub enabled: bool,
+    pub provider: Provider,
+    /// Root / zone domain (e.g. `example.com`) or full domain when `record` is empty.
+    pub domain: String,
+    /// Subdomain / RR label (e.g. `home`, `@`, `*`, or empty for root / auto-split).
+    pub record: String,
+    pub source_mode: SourceMode,
+    pub wan_id: String,
+    pub interface: String,
+    pub ip_version: IpVersion,
+    pub allow_private: bool,
+    pub ttl: u32,
+    pub proxied: bool,
+    pub interval_seconds: u64,
+    pub ip_check_url_v4: String,
+    pub ip_check_url_v6: String,
+    pub zone_id: String,
+    pub api_base: String,
+    pub line: String,
+    pub webhook_url: String,
+    pub webhook_method: String,
+    pub webhook_body: String,
+    pub webhook_content_type: String,
+    pub webhook_headers: BTreeMap<String, String>,
+    pub webhook_expect: String,
+}
+
+impl Profile {
+    pub fn from_record(record: &Value) -> Result<Self> {
+        let key = js::token(g(record, "key"));
+        let record_enabled = !js::is_false(g(record, "enabled"));
+        let data = g(record, "data");
+        if !data.is_object() {
+            bail!("profile {key}: record data must be an object");
+        }
+        let provider = Provider::parse(&js::text(g(data, "provider")))?;
+        let enabled = record_enabled && js::bool_value(g(data, "enabled"), true);
+        let name = {
+            let raw = js::text(g(data, "name"));
+            if raw.is_empty() { key.clone() } else { raw }
+        };
+        if name.len() > 64 {
+            bail!("profile {key}: name exceeds 64 bytes");
+        }
+
+        let domain = normalize_domain(&js::text(g(data, "domain")), provider != Provider::Webhook)?;
+        let record_label = normalize_record_label(&js::text(g(data, "record")))?;
+
+        let source_mode = SourceMode::parse(&js::text(g(data, "source_mode")))?;
+        let wan_id = {
+            let raw = js::text(g(data, "wan_id"));
+            if raw.is_empty() { "default".to_string() } else { js::token_str(&raw) }
+        };
+        let raw_iface = js::text(g(data, "interface"));
+        let interface = if raw_iface.is_empty() {
+            String::new()
+        } else {
+            iface_name(&raw_iface, "interface")?
+        };
+        if source_mode == SourceMode::Interface && interface.is_empty() {
+            bail!("profile {key}: interface is required when source_mode is interface");
+        }
+
+        let ip_version = IpVersion::parse(&js::text(g(data, "ip_version")))?;
+        let allow_private = js::bool_value(g(data, "allow_private"), false);
+
+        let ttl = parse_ttl(g(data, "ttl"), provider)?;
+        let proxied = js::bool_value(g(data, "proxied"), false);
+        let interval_seconds = parse_interval(g(data, "interval_seconds"))?;
+
+        let ip_check_url_v4 = normalize_optional_http_url(&js::text(g(data, "ip_check_url_v4")), "ip_check_url_v4")?;
+        let ip_check_url_v6 = normalize_optional_http_url(&js::text(g(data, "ip_check_url_v6")), "ip_check_url_v6")?;
+        let api_base = normalize_optional_http_url(&js::text(g(data, "api_base")), "api_base")?;
+        let zone_id = js::text(g(data, "zone_id"));
+        if zone_id.len() > 128 || zone_id.chars().any(|c| c.is_whitespace() || c == '/' || c == '?' || c == '#') {
+            bail!("profile {key}: zone_id contains invalid characters");
+        }
+        let line = {
+            let raw = js::text(g(data, "line"));
+            if raw.is_empty() { "默认".to_string() } else { raw }
+        };
+        if line.len() > 64 {
+            bail!("profile {key}: line exceeds 64 bytes");
+        }
+
+        let webhook_url = normalize_optional_http_url_template(&js::text(g(data, "webhook_url")), "webhook_url")?;
+        let webhook_method = normalize_http_method(&js::text(g(data, "webhook_method")))?;
+        let webhook_body = match g(data, "webhook_body") {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            _ => bail!("profile {key}: webhook_body must be a string"),
+        };
+        if webhook_body.len() > MAX_BODY_LEN {
+            bail!("profile {key}: webhook_body exceeds {MAX_BODY_LEN} bytes");
+        }
+        let webhook_content_type = {
+            let raw = js::text(g(data, "webhook_content_type"));
+            if raw.is_empty() { "application/json".to_string() } else { raw }
+        };
+        if webhook_content_type.len() > 128 || webhook_content_type.chars().any(|c| c == '\r' || c == '\n') {
+            bail!("profile {key}: webhook_content_type is invalid");
+        }
+        let webhook_headers = parse_headers(g(data, "webhook_headers"))?;
+        let webhook_expect = js::text(g(data, "webhook_expect"));
+        if webhook_expect.len() > 256 {
+            bail!("profile {key}: webhook_expect exceeds 256 bytes");
+        }
+
+        Ok(Profile {
+            key,
+            name,
+            enabled,
+            provider,
+            domain,
+            record: record_label,
+            source_mode,
+            wan_id,
+            interface,
+            ip_version,
+            allow_private,
+            ttl,
+            proxied,
+            interval_seconds,
+            ip_check_url_v4,
+            ip_check_url_v6,
+            zone_id,
+            api_base,
+            line,
+            webhook_url,
+            webhook_method,
+            webhook_body,
+            webhook_content_type,
+            webhook_headers,
+            webhook_expect,
+        })
+    }
+
+    /// Returns `(zone_domain, sub_domain, fqdn)` suitable for DNS APIs.
+    ///
+    /// - If `record` is set (e.g. `record = "home"`, `domain = "example.com"`):
+    ///   `("example.com", "home", "home.example.com")`.
+    /// - If `record` is `"@"`:
+    ///   `("example.com", "@", "example.com")`.
+    /// - If `record` is empty and `domain` has >= 3 labels (e.g. `"home.example.com"`):
+    ///   splits first label as RR -> `("example.com", "home", "home.example.com")`.
+    /// - If `record` is empty and `domain` has 2 labels (e.g. `"example.com"`):
+    ///   `("example.com", "@", "example.com")`.
+    pub fn split_domain(&self) -> (String, String, String) {
+        let domain = self.domain.trim_end_matches('.');
+        if domain.is_empty() {
+            return (String::new(), String::new(), String::new());
+        }
+        if !self.record.is_empty() {
+            if self.record == "@" {
+                return (domain.to_string(), "@".to_string(), domain.to_string());
+            }
+            return (domain.to_string(), self.record.clone(), format!("{}.{domain}", self.record));
+        }
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.len() >= 3 {
+            let rr = labels[0].to_string();
+            let root = labels[1..].join(".");
+            (root, rr, domain.to_string())
+        } else {
+            (domain.to_string(), "@".to_string(), domain.to_string())
+        }
+    }
+
+    pub fn fqdn(&self) -> String {
+        self.split_domain().2
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Credentials {
+    pub api_token: String,
+    pub api_email: String,
+    pub api_key: String,
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub secret_id: String,
+    pub secret_key: String,
+    pub login_token: String,
+    pub webhook_url: String,
+    pub auth_header_name: String,
+    pub auth_header_value: String,
+    pub basic_user: String,
+    pub basic_password: String,
+    pub secret_token: String,
+}
+
+impl Credentials {
+    pub fn from_secret(value: Option<&Value>) -> Self {
+        let Some(v) = value else {
+            return Credentials::default();
+        };
+        if !v.is_object() {
+            return Credentials::default();
+        }
+        Credentials {
+            api_token: js::text(g(v, "api_token")),
+            api_email: js::text(g(v, "api_email")),
+            api_key: js::text(g(v, "api_key")),
+            access_key_id: js::text(g(v, "access_key_id")),
+            access_key_secret: js::text(g(v, "access_key_secret")),
+            secret_id: js::text(g(v, "secret_id")),
+            secret_key: js::text(g(v, "secret_key")),
+            login_token: js::text(g(v, "login_token")),
+            webhook_url: js::text(g(v, "webhook_url")),
+            auth_header_name: js::text(g(v, "auth_header_name")),
+            auth_header_value: js::text(g(v, "auth_header_value")),
+            basic_user: js::text(g(v, "basic_user")),
+            basic_password: js::text(g(v, "basic_password")),
+            secret_token: js::text(g(v, "secret_token")),
+        }
+    }
+
+    pub fn is_configured_for(&self, provider: Provider, profile_webhook_url: &str) -> bool {
+        match provider {
+            Provider::Cloudflare => !self.api_token.is_empty() || (!self.api_email.is_empty() && !self.api_key.is_empty()),
+            Provider::Aliyun => !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
+            Provider::Dnspod => (!self.secret_id.is_empty() && !self.secret_key.is_empty()) || !self.login_token.is_empty(),
+            Provider::Webhook => !self.webhook_url.is_empty() || !profile_webhook_url.is_empty(),
+        }
+    }
+
+    pub fn validate_for_save(&self, provider: Provider) -> Result<()> {
+        if !self.webhook_url.is_empty() {
+            normalize_optional_http_url_template(&self.webhook_url, "webhook_url")?;
+        }
+        if !self.auth_header_name.is_empty() {
+            validate_header_name(&self.auth_header_name)?;
+        }
+        if self.auth_header_value.chars().any(|c| c == '\r' || c == '\n') {
+            bail!("auth_header_value contains invalid newline characters");
+        }
+        if !self.login_token.is_empty() && !self.login_token.contains(',') {
+            bail!("dnspod login_token must be in '<id>,<token>' format");
+        }
+        match provider {
+            Provider::Cloudflare => {
+                if self.api_token.is_empty() && (self.api_email.is_empty() || self.api_key.is_empty()) {
+                    bail!("cloudflare requires api_token, or both api_email and api_key");
+                }
+            }
+            Provider::Aliyun => {
+                if self.access_key_id.is_empty() || self.access_key_secret.is_empty() {
+                    bail!("aliyun requires access_key_id and access_key_secret");
+                }
+            }
+            Provider::Dnspod => {
+                let has_tc3 = !self.secret_id.is_empty() && !self.secret_key.is_empty();
+                let has_token = !self.login_token.is_empty();
+                if !has_tc3 && !has_token {
+                    bail!("dnspod requires secret_id + secret_key (Tencent Cloud API 3.0) or login_token");
+                }
+            }
+            Provider::Webhook => {
+                // Webhook may have credentials in URL, headers, basic auth, or token, or none if profile URL is used.
+                if !self.basic_password.is_empty() && self.basic_user.is_empty() {
+                    bail!("basic_user is required when basic_password is set");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces any non-empty secret value occurring in `text` with `[redacted]`.
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for secret in [
+            &self.api_token,
+            &self.api_key,
+            &self.access_key_secret,
+            &self.secret_key,
+            &self.login_token,
+            &self.auth_header_value,
+            &self.basic_password,
+            &self.secret_token,
+            &self.webhook_url,
+        ] {
+            if secret.len() >= 4 {
+                out = out.replace(secret.as_str(), "[redacted]");
+            }
+        }
+        out
+    }
+
+    /// Returns a non-secret summary of which credential fields are present.
+    pub fn summary(&self) -> Value {
+        veer_plugin::json!({
+            "has_api_token": !self.api_token.is_empty(),
+            "has_api_key": !self.api_email.is_empty() && !self.api_key.is_empty(),
+            "has_aliyun_key": !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
+            "has_tc3_key": !self.secret_id.is_empty() && !self.secret_key.is_empty(),
+            "has_login_token": !self.login_token.is_empty(),
+            "has_webhook_url": !self.webhook_url.is_empty(),
+            "has_auth_header": !self.auth_header_name.is_empty() && !self.auth_header_value.is_empty(),
+            "has_basic_auth": !self.basic_user.is_empty(),
+            "has_secret_token": !self.secret_token.is_empty(),
+        })
+    }
+}
+
+pub fn secret_key(profile_key: &str) -> String {
+    format!("cred_{}", js::token_str(profile_key))
+}
+
+fn parse_ttl(raw: &Value, provider: Provider) -> Result<u32> {
+    if raw.is_null() {
+        return Ok(if provider == Provider::Cloudflare { 1 } else { DEFAULT_TTL });
+    }
+    let Some(n) = raw.as_i64() else {
+        bail!("ttl must be an integer");
+    };
+    if provider == Provider::Cloudflare && n == 1 {
+        return Ok(1);
+    }
+    if n < MIN_TTL as i64 || n > MAX_TTL as i64 {
+        bail!("ttl must be between {MIN_TTL} and {MAX_TTL} seconds (or 1 for Cloudflare auto)");
+    }
+    Ok(n as u32)
+}
+
+fn parse_interval(raw: &Value) -> Result<u64> {
+    if raw.is_null() {
+        return Ok(DEFAULT_INTERVAL_SECONDS);
+    }
+    let Some(n) = raw.as_i64() else {
+        bail!("interval_seconds must be an integer");
+    };
+    if n == 0 {
+        return Ok(0);
+    }
+    if n < MIN_INTERVAL_SECONDS as i64 || n > MAX_INTERVAL_SECONDS as i64 {
+        bail!("interval_seconds must be 0 (event-only) or between {MIN_INTERVAL_SECONDS} and {MAX_INTERVAL_SECONDS}");
+    }
+    Ok(n as u64)
+}
+
+pub fn normalize_domain(raw: &str, required: bool) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        if required {
+            bail!("domain is required");
+        }
+        return Ok(String::new());
+    }
+    if trimmed.len() > 253 {
+        bail!("domain exceeds 253 characters");
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        bail!("domain must include at least two labels (e.g. example.com)");
+    }
+    for label in labels {
+        if !valid_dns_label(label) {
+            bail!("domain contains invalid label '{label}'");
+        }
+    }
+    Ok(trimmed)
+}
+
+pub fn normalize_record_label(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "@" || trimmed == "*" {
+        return Ok(trimmed);
+    }
+    if trimmed.len() > 128 {
+        bail!("record exceeds 128 characters");
+    }
+    for (idx, label) in trimmed.split('.').enumerate() {
+        if idx == 0 && label == "*" {
+            continue;
+        }
+        if !valid_dns_label(label) {
+            bail!("record contains invalid label '{label}'");
+        }
+    }
+    Ok(trimmed)
+}
+
+fn valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+pub fn normalize_optional_http_url(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_URL_LEN {
+        bail!("{field} exceeds {MAX_URL_LEN} bytes");
+    }
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        bail!("{field} must start with https:// or http://");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        bail!("{field} contains invalid characters");
+    }
+    let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("{field} must specify a valid host without embedded credentials");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn normalize_optional_http_url_template(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_URL_LEN {
+        bail!("{field} exceeds {MAX_URL_LEN} bytes");
+    }
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        bail!("{field} must start with https:// or http://");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        bail!("{field} contains invalid characters");
+    }
+    let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("{field} must include a host");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_http_method(raw: &str) -> Result<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "" | "POST" => Ok("POST".to_string()),
+        "GET" | "PUT" | "PATCH" => Ok(upper),
+        other => bail!("unsupported webhook_method '{other}' (expected GET, POST, PUT, or PATCH)"),
+    }
+}
+
+fn validate_header_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("header name must be 1..64 characters");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding" | "connection") {
+        bail!("header '{trimmed}' is reserved by the HTTP client");
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        bail!("header name '{trimmed}' contains invalid characters");
+    }
+    Ok(())
+}
+
+fn parse_headers(raw: &Value) -> Result<BTreeMap<String, String>> {
+    if raw.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(map) = raw.as_object() else {
+        bail!("webhook_headers must be an object");
+    };
+    if map.len() > MAX_HEADERS {
+        bail!("webhook_headers exceeds {MAX_HEADERS} entries");
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        validate_header_name(k)?;
+        let val = js::text(v);
+        if val.len() > 512 || val.chars().any(|c| c == '\r' || c == '\n') {
+            bail!("header '{k}' has an invalid value");
+        }
+        out.insert(k.trim().to_string(), val);
+    }
+    Ok(out)
+}

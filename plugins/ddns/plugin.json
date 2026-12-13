@@ -1,0 +1,354 @@
+{
+  "api_version": "v1",
+  "id": "ddns",
+  "name": "DDNS",
+  "version": "0.1.0",
+  "kind": "control",
+  "stability": "lab",
+  "description": "Dynamic DNS updater for Cloudflare, Aliyun DNS, Tencent Cloud DNSPod and generic webhooks, triggered by WAN and interface address changes.",
+  "compatibility": {
+    "runtime": ">=1.0.0 <2.0.0",
+    "control_api_abi": 1,
+    "features": [
+      "control.events.v1",
+      "control.http_client.v1",
+      "control.native.v1",
+      "control.net_admin",
+      "control.net_events.v1",
+      "control.read_only.v1",
+      "control.resource_schema.v1",
+      "control.typed_services.v1",
+      "control.workers",
+      "ui.capabilities.v1"
+    ]
+  },
+  "dependencies": [
+    {
+      "id": "wan_core",
+      "version": ">=1.4.0 <2.0.0",
+      "optional": true
+    }
+  ],
+  "control": {
+    "library": {
+      "x86_64-linux-gnu": {
+        "path": "lib/x86_64-linux-gnu/libddns.so"
+      },
+      "x86_64-linux-musl": {
+        "path": "lib/x86_64-linux-musl/libddns.so"
+      },
+      "aarch64-linux-gnu": {
+        "path": "lib/aarch64-linux-gnu/libddns.so"
+      },
+      "aarch64-linux-musl": {
+        "path": "lib/aarch64-linux-musl/libddns.so"
+      }
+    },
+    "worker": "shared",
+    "permissions": [
+      "crypto",
+      "event",
+      "kv",
+      "net.admin",
+      "net.http",
+      "plugin.register",
+      "plugin.resource",
+      "resource",
+      "secret",
+      "timer",
+      "ui",
+      "worker"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "http",
+          "link.read"
+        ]
+      }
+    ],
+    "resource_access": [
+      {
+        "plugin": "wan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      }
+    ],
+    "register": {
+      "capabilities": [
+        "ddns",
+        "control"
+      ],
+      "resources": [
+        {
+          "id": "profiles",
+          "description": "DDNS profile definitions (non-secret fields; credentials are stored in host secret store).",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 32,
+          "max_record_bytes": 8192,
+          "schema_version": 1,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "provider"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "cloudflare",
+                  "aliyun",
+                  "dnspod",
+                  "webhook"
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "domain": {
+                "type": "string",
+                "maxLength": 253
+              },
+              "record": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "source_mode": {
+                "type": "string",
+                "enum": [
+                  "wan",
+                  "interface",
+                  "http"
+                ]
+              },
+              "wan_id": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "interface": {
+                "type": "string",
+                "maxLength": 15
+              },
+              "ip_version": {
+                "type": "string",
+                "enum": [
+                  "ipv4",
+                  "ipv6",
+                  "both"
+                ]
+              },
+              "allow_private": {
+                "type": "boolean"
+              },
+              "ttl": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400
+              },
+              "proxied": {
+                "type": "boolean"
+              },
+              "interval_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 86400
+              },
+              "zone_id": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "line": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "api_base": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "ip_check_url_v4": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "ip_check_url_v6": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "webhook_url": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "webhook_method": {
+                "type": "string",
+                "enum": [
+                  "GET",
+                  "POST",
+                  "PUT",
+                  "PATCH"
+                ]
+              },
+              "webhook_body": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "webhook_content_type": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "webhook_headers": {
+                "type": "object",
+                "maxProperties": 16,
+                "additionalProperties": {
+                  "type": "string",
+                  "maxLength": 512
+                }
+              },
+              "webhook_expect": {
+                "type": "string",
+                "maxLength": 256
+              }
+            }
+          }
+        },
+        {
+          "id": "status",
+          "description": "Per-profile detected addresses, sync state, errors and recent update history.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 32,
+          "max_record_bytes": 16384
+        }
+      ],
+      "actions": [
+        {
+          "id": "set_credentials",
+          "description": "Save or clear encrypted DDNS provider credentials in the host secret store.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 8192
+        },
+        {
+          "id": "delete_profile",
+          "description": "Delete a DDNS profile, its status, state and encrypted credentials.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "trigger_update",
+          "description": "Trigger an immediate DDNS update for one profile (key) or all enabled profiles.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "test_profile",
+          "description": "Read-only dry-run test: detects IPv4/IPv6, verifies credentials and queries the provider without mutating DNS.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "status",
+          "description": "Return summary counts, per-profile sync statuses and unified update history.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "interfaces",
+          "description": "List WAN Core statuses and host interfaces with detected IPv4/IPv6 addresses.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "ddns_net_addr",
+          "topic": "net.addr",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "ddns_net_link",
+          "topic": "net.link",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "ddns_records",
+          "topic": "resource.changed",
+          "handler": "onRecordEvent",
+          "queue_size": 16
+        }
+      ],
+      "ui": {
+        "static_dir": "ui",
+        "entry": "index.html",
+        "sha256": "67eed8a895041a957eaf2472e4c0c34a771adff6c79bafd7ff5c10f6f9fe0251",
+        "page": "ddns",
+        "page_title": "DDNS",
+        "resources": [
+          {
+            "resource": "profiles",
+            "methods": [
+              "list",
+              "get",
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          {
+            "resource": "status",
+            "methods": [
+              "list",
+              "get"
+            ]
+          }
+        ],
+        "actions": [
+          "set_credentials",
+          "delete_profile",
+          "trigger_update",
+          "test_profile",
+          "status",
+          "interfaces"
+        ],
+        "resource_access": [
+          {
+            "plugin": "wan_core",
+            "resource": "status",
+            "methods": [
+              "list"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
