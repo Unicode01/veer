@@ -888,6 +888,7 @@ fn the_manifest_grants_every_host_method_the_plugin_calls() {
         include_str!("service.rs"),
         include_str!("share.rs"),
         include_str!("steer.rs"),
+        include_str!("subs.rs"),
         include_str!("wgserver.rs"),
     ];
     let mut methods = std::collections::BTreeSet::new();
@@ -1045,7 +1046,7 @@ fn vpn_0_9_0_leases_and_bindings_move_to_the_tunnel_adapter_without_rebuilding()
     assert_eq!(h.map_size(), 2);
     h.fake().edit_timer("wg_repair", |_| {});
     h.timer("wg_repair");
-    assert!(h.timers().get("wg_repair").is_none());
+    assert!(!h.timers().contains_key("wg_repair"));
     assert!(h.timers().contains_key("tunnel_repair"));
     h.apply();
     let lease = h.lease();
@@ -1517,7 +1518,7 @@ fn health_counts_failures_sanitizes_errors_and_recovers() {
     let r = response.clone();
     h.fake().adapter("net.http.request", move |_| r.lock().unwrap().clone());
     h.apply();
-    let mut check = |h: &mut Env| {
+    let check = |h: &mut Env| {
         h.act("health_check", json!({}));
         health_tick(h);
         health_state(h)
@@ -2429,7 +2430,7 @@ fn chain_fixture() -> Env {
     let proxy = |driver: &str, slot: u64, upstream: &str| {
         json!({"data": {"driver": driver, "slot": slot, "mtu": 1420, "upstream_interface": upstream, "config_secret": format!("core_{driver}_{slot}")}, "enabled": true})
     };
-    let mut h = vpn_with("sing_box", json!({}), Opts {
+    let h = vpn_with("sing_box", json!({}), Opts {
         inventory: vec![json!({"name": "eth0", "ifindex": 2, "kind": "ethernet", "up": true, "addresses": ["192.0.2.1/24"]})],
         resources: json!({"profiles": {"bmid": proxy("sing_box", 2, "veerwg1"), "aback": proxy("mihomo", 3, "veervpn2"), "zfar": proxy("sing_box", 4, "veervpn3")}}),
         secrets: vec![
@@ -2464,7 +2465,7 @@ fn vpn_chains_proxy_exits_behind_applied_exits() {
     // Loose already (2) or off (0) stays as it is.
     h.st().sysctl = BTreeMap::from([("net.ipv4.conf.all.rp_filter".to_string(), 2.0)]);
     assert_eq!(apply(&mut h, "aback").unwrap()["phase"], "applied");
-    assert!(h.st().sysctl.get("net.ipv4.conf.veervpn2.rp_filter").is_none());
+    assert!(!h.st().sysctl.contains_key("net.ipv4.conf.veervpn2.rp_filter"));
     assert_eq!(spec_config(h.specs().iter().find(|s| s["id"] == "vpn_aback").unwrap())["interface-name"], "veervpn2");
     // Three exits in front are too many.
     assert!(apply(&mut h, "zfar").unwrap_err().contains("[upstream_chain_too_long]"));
@@ -3000,4 +3001,5 @@ fn generated_configurations_pass_the_real_core_check() {
 
 mod core;
 mod steer;
+mod subs;
 mod wgserver;

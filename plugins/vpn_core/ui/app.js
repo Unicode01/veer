@@ -6,8 +6,9 @@
   let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', currentRole='exit', savedDriver='', editing=false;
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
   let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
-  let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='';
-  let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, shownConfig=null;
+  let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false;
+  let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, apiPoll=null, apiAuto=true, apiFilter='', apiDelayTimeout=5000, apiConnPrev=null, shownConfig=null;
+  let subsList=[], subEditing=null, subApplying=null, subPreviewKey='';
   // Per-card runtime cells, updated in place so a poll never rebuilds buttons under the pointer.
   const slots=new Map(), expanded=new Set();
   // Locale: text built once is bound to its message (L) and refreshed when the host locale
@@ -239,8 +240,43 @@
     );
     renderVia();
   }
+  const overlayRuleType=h('select',{className:F.classes.input},['DOMAIN-SUFFIX','DOMAIN','DOMAIN-KEYWORD','IP-CIDR','RULE-SET'].map(v=>h('option',{attrs:{value:v},text:v})));
+  const overlayRuleVal=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
+  const overlayRuleTarget=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text',value:'DIRECT'}});
+  function appendOverlayRule() {
+    const val=overlayRuleVal.value.trim(), target=overlayRuleTarget.value.trim() || 'DIRECT', kind=overlayRuleType.value;
+    if (!val) return;
+    let obj={};
+    try { obj=overlayInput.value.trim()?JSON.parse(overlayInput.value):{}; } catch (_) { obj={}; }
+    if (!obj || typeof obj!=='object' || Array.isArray(obj)) obj={};
+    if (currentDriver==='sing_box') {
+      if (!obj.route || typeof obj.route!=='object') obj.route={};
+      if (!Array.isArray(obj.route.rules)) obj.route.rules=[];
+      const rule={action:'route',outbound:target.toLowerCase()==='direct'?'direct':target};
+      if (kind==='DOMAIN') rule.domain=[val];
+      else if (kind==='DOMAIN-SUFFIX') rule.domain_suffix=[val];
+      else if (kind==='DOMAIN-KEYWORD') rule.domain_keyword=[val];
+      else if (kind==='IP-CIDR') rule.ip_cidr=[val];
+      else rule.rule_set=[val];
+      obj.route.rules.unshift(rule);
+    } else {
+      if (!Array.isArray(obj.rules)) obj.rules=[];
+      const line=kind==='IP-CIDR'?kind+','+val+','+target+',no-resolve':kind+','+val+','+target;
+      obj.rules.unshift(line);
+    }
+    overlayInput.value=JSON.stringify(obj,null,2);overlayRuleVal.value='';dirty=true;
+  }
   function renderOverlay() {
-    refill(overlayPanel,field(T('field.overlay'),overlayInput,overlayBytes?T('field.overlay.saved',{bytes:overlayBytes}):T('field.overlay.help')),
+    const builder=h('div',{className:'vpn-rule-builder'},[
+      field(T('overlay.ruleType'),overlayRuleType),
+      field(T('overlay.ruleValue'),overlayRuleVal),
+      field(T('overlay.ruleTarget'),overlayRuleTarget),
+      button(T('overlay.addRule'),async()=>appendOverlayRule(),true)
+    ]);
+    refill(overlayPanel,
+      node('h4','vpn-section-title veer-section-title',T('overlay.ruleBuilder')),
+      builder,
+      field(T('field.overlay'),overlayInput,overlayBytes?T('field.overlay.saved',{bytes:overlayBytes}):T('field.overlay.help')),
       overlayBytes?checkField(T('field.overlay.clear'),clearOverlay):null);
   }
 
@@ -939,12 +975,44 @@
       h('div',{className:'vpn-client-config-body'},[qrElement(c.config || ''),h('pre',{className:'vpn-raw',text:c.config || ''})]));
     F.requestResize();
   }
+  function stopLogsPoll() { clearInterval(logsPoll); logsPoll=null; }
+  function renderLogsView(key, data) {
+    const filterInput=h('input',{className:F.classes.input,attrs:{type:'text',value:logsFilter,placeholder:T('logs.filter')}});
+    const autoBox=checkbox(T('logs.autoRefresh'));autoBox.checked=logsAuto;
+    const filterText=s=>{
+      const q=logsFilter.trim().toLowerCase();
+      if (!q) return s;
+      return String(s || '').split('\n').filter(l=>l.toLowerCase().includes(q)).join('\n');
+    };
+    const stdoutPre=h('pre',{className:'vpn-logs-pre veer-mono',text:filterText(data.stdout) || T('logs.empty')});
+    const stderrPre=h('pre',{className:'vpn-logs-pre veer-mono',text:filterText(data.stderr) || T('logs.empty')});
+    filterInput.addEventListener('input',()=>{
+      logsFilter=filterInput.value;
+      stdoutPre.textContent=filterText(data.stdout) || T('logs.empty');
+      stderrPre.textContent=filterText(data.stderr) || T('logs.empty');
+    });
+    autoBox.addEventListener('change',()=>{
+      logsAuto=autoBox.checked;stopLogsPoll();
+      if (logsAuto && logsKey) logsPoll=setInterval(()=>{ if (document.visibilityState!=='hidden' && !detailPanel.hidden && logsKey) showDetails(logsKey,true).catch(()=>{}); },1000);
+    });
+    detailOutput.hidden=true;detailOutput.textContent='';
+    refill(detailBody,h('div',{className:'vpn-logs-box'},[
+      h('div',{className:'vpn-api-toolbar'},[filterInput,checkField(T('logs.autoRefresh'),autoBox),button(T('api.refresh'),()=>showDetails(key,true),true)]),
+      node('h4','vpn-section-title veer-section-title',T('logs.stderr')),stderrPre,
+      node('h4','vpn-section-title veer-section-title',T('logs.stdout')),stdoutPre
+    ]));
+    F.requestResize();
+  }
   async function showDetails(key,logs) {
     const value=await F.action(logs?'core_logs':'inspect',{key}), record=records.find(r=>r.key===key);
     setMessage(detailTitle,logs?'details.logs':M.role(record && record.data)==='server'?'details.clients':'details.runtime',{key});
     if (detailKey!==key) shownConfig=null;
-    if (logs) {detailKey='';detailBody.replaceChildren();detailOutput.hidden=false;detailOutput.textContent=JSON.stringify(value.result || value,null,2);}
-    else {detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);}
+    if (logs) {
+      detailKey='';logsKey=key;
+      renderLogsView(key, value && value.result || value || {});
+    } else {
+      stopLogsPoll();logsKey='';detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);
+    }
     detailPanel.hidden=false;
     detailPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
   }
@@ -953,8 +1021,16 @@
   // through core_api, changes through core_api_call. Never shows the secret.
   const apiPanel=h('section',{className:F.classes.card+' vpn-panel vpn-api',attrs:{hidden:true}}), apiBody=h('div',{className:'vpn-detail-body'});
   const apiTitle=setMessage(h('h2'),'api.title',{key:''}), delayURL='https://www.gstatic.com/generate_204';
+  function stopApiPoll() { clearInterval(apiPoll); apiPoll=null; }
+  function startApiPoll() {
+    stopApiPoll();
+    if (!apiAuto || !apiState || apiPanel.hidden) return;
+    apiPoll=setInterval(()=>{
+      if (document.visibilityState!=='hidden' && apiState && !apiPanel.hidden) refreshApiConnections(apiState.key).catch(()=>{});
+    },2000);
+  }
   apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),()=>openApi(apiState.key),true),
-    button(L('api.close'),async()=>{apiPanel.hidden=true;apiState=null;apiBody.replaceChildren();},true)])]),apiBody);
+    button(L('api.close'),async()=>{stopApiPoll();apiPanel.hidden=true;apiState=null;apiConnPrev=null;apiBody.replaceChildren();},true)])]),apiBody);
   async function coreApi(key,method,path,extra) {
     const response=await F.action(method==='GET'?'core_api':'core_api_call',{key,method,path,...(extra || {})}), r=response && response.result || {};
     if (r.status>=400) throw new Error(T('api.status',{status:r.status}));
@@ -969,58 +1045,172 @@
     if (all.truncated) throw new Error(T('api.tooLarge'));
     return Object.values((all.data || {}).proxies || {}).filter(g=>g && Array.isArray(g.all));
   }
+  async function refreshApiConnections(key) {
+    if (!apiState || apiState.key!==key) return;
+    const prev=apiState.connections && apiState.connections.value && apiState.connections.value.data;
+    const prevAt=apiState.connAt || 0;
+    const connections=await settle(coreApi(key,'GET',['connections']));
+    const nowAt=Date.now();
+    if (prev && prevAt && nowAt>prevAt) {
+      const prevMap=new Map((Array.isArray(prev.connections)?prev.connections:[]).map(c=>[String(c.id),c]));
+      apiConnPrev={dt:(nowAt-prevAt)/1000, upTotal:Number(prev.uploadTotal || 0), downTotal:Number(prev.downloadTotal || 0), map:prevMap};
+    }
+    apiState.connections=connections;apiState.connAt=nowAt;
+    renderApi();
+  }
   async function openApi(key) {
-    const [version,groups,connections]=await Promise.all([settle(coreApi(key,'GET',['version'])),settle(apiGroups(key)),settle(coreApi(key,'GET',['connections']))]);
-    apiState={key,version,groups,connections,delays:apiState && apiState.key===key?apiState.delays:{}};
+    const [version,groups,connections,rules]=await Promise.all([
+      settle(coreApi(key,'GET',['version'])),
+      settle(apiGroups(key)),
+      settle(coreApi(key,'GET',['connections'])),
+      settle(coreApi(key,'GET',['rules']))
+    ]);
+    apiState={key,version,groups,connections,rules,connAt:Date.now(),delays:apiState && apiState.key===key?apiState.delays:{},testingGroup:''};
     setMessage(apiTitle,'api.title',{key});renderApi();
-    apiPanel.hidden=false;apiPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
+    apiPanel.hidden=false;startApiPoll();
+    apiPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
+  }
+  function delayTone(ms) {
+    if (typeof ms!=='number' || ms<=0) return 'error';
+    return ms<150?'ok':ms<400?'warn':'error';
+  }
+  async function batchDelayTest(key, group) {
+    const state=apiState;
+    if (!state || state.key!==key) return;
+    state.testingGroup=group.name;renderApi();
+    const timeout=Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
+    try {
+      const bulk=await coreApi(key,'GET',['group',group.name,'delay'],{query:{url:delayURL,timeout}}).catch(()=>null);
+      if (bulk && bulk.data && typeof bulk.data==='object' && !Array.isArray(bulk.data) && Object.keys(bulk.data).length) {
+        group.all.forEach(name=>{
+          const ms=bulk.data[name];
+          state.delays[group.name+'\n'+name]=typeof ms==='number' && ms>0?ms:0;
+        });
+      } else {
+        // Fallback: bounded concurrency (8) per-node delay test.
+        const queue=group.all.slice();
+        const workers=Array.from({length:Math.min(8,queue.length)},async()=>{
+          while (queue.length) {
+            const name=queue.shift();
+            try {
+              const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout}});
+              state.delays[group.name+'\n'+name]=r.data && typeof r.data.delay==='number'?r.data.delay:0;
+            } catch (_) {
+              state.delays[group.name+'\n'+name]=0;
+            }
+          }
+        });
+        await Promise.all(workers);
+      }
+    } finally {
+      if (apiState===state) { state.testingGroup=''; renderApi(); }
+    }
   }
   function apiGroup(key,g) {
     const select=h('select',{className:F.classes.input},g.all.map(name=>h('option',{attrs:{value:name},text:name})));
     select.value=g.now || g.all[0] || '';select.setAttribute('aria-label',T('api.node',{group:g.name}));
-    const delay=node('span','vpn-api-delay',apiState.delays[g.name+'\n'+select.value] || '');
-    select.addEventListener('change',()=>{delay.textContent=apiState.delays[g.name+'\n'+select.value] || '';});
+    const fmtDelay=val=>val==null?'':val>0?val+' ms':T('api.delayFailed');
+    const delay=node('span','vpn-api-delay',fmtDelay(apiState.delays[g.name+'\n'+select.value]));
+    select.addEventListener('change',()=>{delay.textContent=fmtDelay(apiState.delays[g.name+'\n'+select.value]);});
+    const isSelector=/^selector$/i.test(g.type || '');
     const change=writeButton(T('api.switch'),async()=>{
       await coreApi(key,'PUT',['proxies',g.name],{body:{name:select.value}});
       say('api.switched',{group:g.name,node:select.value});await openApi(key);
     },true);
-    // Only a selector group takes a manual choice.
-    change.hidden=!/^selector$/i.test(g.type || '');
-    const test=button(T('api.delay'),async()=>{
-      const name=select.value, state=apiState;
-      let text=T('api.delayFailed');
-      try {const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout:5000}});if(r.data && r.data.delay)text=r.data.delay+' ms';} catch (_) {}
-      state.delays[g.name+'\n'+name]=text;if(select.value===name)delay.textContent=text;
+    change.hidden=!isSelector;
+    const testOne=button(T('api.delay'),async()=>{
+      const name=select.value, state=apiState, timeout=Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
+      let ms=0;
+      try {const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout}});if(r.data && r.data.delay)ms=r.data.delay;} catch (_) {}
+      state.delays[g.name+'\n'+name]=ms;renderApi();
     },true);
+    const testing=apiState.testingGroup===g.name;
+    const testAll=button(testing?T('api.testing'):T('api.testGroup'),()=>batchDelayTest(key,g),true);
+    testAll.disabled=testing;
+    const chips=h('div',{className:'vpn-api-chips'},g.all.slice(0,32).map(name=>{
+      const d=apiState.delays[g.name+'\n'+name];
+      const chip=h('button',{className:'vpn-chip',attrs:{type:'button','data-active':String(name===g.now)}},[
+        document.createTextNode(name),
+        d!=null?h('span',{className:'vpn-chip-delay',text:fmtDelay(d),attrs:{'data-tone':delayTone(d)}}):null
+      ]);
+      chip.disabled=!isSelector || readOnly();
+      if (isSelector && !readOnly()) chip.addEventListener('click',()=>{
+        coreApi(key,'PUT',['proxies',g.name],{body:{name}}).then(()=>{say('api.switched',{group:g.name,node:name});return openApi(key);}).catch(notifyError);
+      });
+      return chip;
+    }));
     return h('div',{className:'vpn-api-group'},[
       h('div',{className:'vpn-api-name'},[node('strong','',g.name),node('span','vpn-caption',[g.type,g.now?T('api.current',{node:g.now}):''].filter(Boolean).join(' · '))]),
-      select,delay,actions([test,change])]);
+      select,delay,actions([testOne,testAll,change]),chips]);
   }
   function apiConnection(key,c) {
     const m=c.metadata || {}, target=(m.host || m.destinationIP || '?')+(m.destinationPort?':'+m.destinationPort:'');
     const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await openApi(key);},true);
+    const ruleText=[c.rule,c.rulePayload].filter(Boolean).join(': ');
+    let ratePart='';
+    if (apiConnPrev && apiConnPrev.dt>0) {
+      const old=apiConnPrev.map.get(String(c.id));
+      if (old) {
+        const upR=Math.max(0,(Number(c.upload || 0)-Number(old.upload || 0))/apiConnPrev.dt);
+        const downR=Math.max(0,(Number(c.download || 0)-Number(old.download || 0))/apiConnPrev.dt);
+        ratePart=' · '+T('api.rate',{up:bytes(upR),down:bytes(downR)});
+      }
+    }
     return h('div',{className:'vpn-api-conn'},[mono(target),
-      node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → ')].filter(Boolean).join(' · ')),
-      node('span','vpn-caption','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download)),close]);
+      node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → '),ruleText?T('api.ruleMatch',{rule:ruleText}):''].filter(Boolean).join(' · ')),
+      node('span','vpn-caption','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download)+ratePart),close]);
   }
   function renderApi() {
     if (!apiState) return;
     const s=apiState, key=s.key, failed=text=>errorView(errorInfo(text)), version=s.version.value && s.version.value.data;
-    const parts=[detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']])];
+    const timeoutInput=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'number',min:1000,max:10000,value:String(apiDelayTimeout),style:'width:110px'}});
+    timeoutInput.addEventListener('change',()=>{apiDelayTimeout=Math.min(10000,Math.max(1000,Number(timeoutInput.value) || 5000));});
+    const filterInput=h('input',{className:F.classes.input,attrs:{type:'text',value:apiFilter,placeholder:T('api.filter')}});
+    filterInput.addEventListener('input',()=>{apiFilter=filterInput.value;renderApi();});
+    const autoBox=checkbox(T('api.autoRefresh'));autoBox.checked=apiAuto;
+    autoBox.addEventListener('change',()=>{apiAuto=autoBox.checked;if(apiAuto)startApiPoll();else stopApiPoll();});
+
+    const parts=[
+      detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']]),
+      h('div',{className:'vpn-api-toolbar'},[field(T('api.timeout'),timeoutInput),filterInput,checkField(T('api.autoRefresh'),autoBox)])
+    ];
     if (s.version.error) parts.push(failed(s.version.error));
     parts.push(node('h3','vpn-section-title veer-section-title',T('api.groups')));
     if (s.groups.error) parts.push(failed(s.groups.error));
     else parts.push(s.groups.value.length?h('div',{className:'vpn-api-groups'},s.groups.value.map(g=>apiGroup(key,g))):node('p','vpn-subtle',T('api.noGroups')));
+
     parts.push(node('h3','vpn-section-title veer-section-title',T('api.connections')));
     if (s.connections.error) parts.push(failed(s.connections.error));
     else {
-      const r=s.connections.value, data=r.data || {}, open=Array.isArray(data.connections)?data.connections:[];
-      parts.push(node('p','vpn-subtle',r.truncated?T('api.connectionsMany'):T('api.connectionCount',{count:open.length,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)})));
-      if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.slice(0,20).map(c=>apiConnection(key,c))));
-      if (open.length || r.truncated) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
+      const r=s.connections.value, data=r.data || {}, allOpen=Array.isArray(data.connections)?data.connections:[];
+      const q=apiFilter.trim().toLowerCase();
+      const open=q?allOpen.filter(c=>{
+        const m=c.metadata || {};
+        return [m.host,m.destinationIP,m.sourceIP,c.rule,c.rulePayload,...(c.chains || [])].join(' ').toLowerCase().includes(q);
+      }):allOpen;
+      let totalRate='';
+      if (apiConnPrev && apiConnPrev.dt>0) {
+        const upR=Math.max(0,(Number(data.uploadTotal || 0)-apiConnPrev.upTotal)/apiConnPrev.dt);
+        const downR=Math.max(0,(Number(data.downloadTotal || 0)-apiConnPrev.downTotal)/apiConnPrev.dt);
+        totalRate=' · '+T('api.rate',{up:bytes(upR),down:bytes(downR)});
+      }
+      parts.push(node('p','vpn-subtle',(r.truncated?T('api.connectionsMany'):T('api.connectionCount',{count:open.length,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)}))+totalRate));
+      if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.slice(0,30).map(c=>apiConnection(key,c))));
+      if (allOpen.length || r.truncated) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
         if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
         await coreApi(key,'DELETE',['connections']);say('api.closed');await openApi(key);
       },true))]));
+    }
+
+    parts.push(node('h3','vpn-section-title veer-section-title',T('api.rules')));
+    if (s.rules && s.rules.error) parts.push(failed(s.rules.error));
+    else {
+      const rdata=(s.rules && s.rules.value && s.rules.value.data) || {};
+      const allRules=Array.isArray(rdata.rules)?rdata.rules:[];
+      const q=apiFilter.trim().toLowerCase();
+      const shown=q?allRules.filter(x=>[x.type,x.payload,x.proxy].join(' ').toLowerCase().includes(q)):allRules;
+      parts.push(node('p','vpn-subtle',shown.length?T('api.ruleCount',{count:shown.length}):T('api.noRules')));
+      if (shown.length) parts.push(F.table(['Type','Payload','Proxy'],shown.slice(0,40).map(x=>[x.type || '',mono(x.payload || ''),x.proxy || ''])));
     }
     apiBody.replaceChildren(...parts);F.requestResize();
   }
@@ -1265,24 +1455,143 @@
       el.className='vpn-type';el.setAttribute('aria-pressed',String(id===coreDriver));el.append(node('strong','',M.drivers[id].name),node('span','',()=>M.drivers[id].description));coreOptions[id]=el;return el;
     })),coreDetails
   ]));
+  // Subscriptions & node library tab (DESIGN-V2.md §4.1).
+  const subPanel=h('section',{className:F.classes.card+' vpn-panel',attrs:{hidden:true}}), subBody=h('div',{className:'vpn-sub-list'});
+  const subEditorBox=h('div',{className:'vpn-sub-card',attrs:{hidden:true}}), subApplyBox=h('div',{className:'vpn-sub-card',attrs:{hidden:true}});
+  const subKeyIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text',maxlength:32}});
+  const subNameIn=h('input',{className:F.classes.input,attrs:{type:'text',maxlength:64}});
+  const subUrlIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'password',autocomplete:'off'}});
+  const subUaIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text',value:'clash.meta/1.18'}});
+  const subIntIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'number',min:0,max:168,value:'24'}});
+  const subIfaceIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
+  const subViaIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
+  const subIncIn=h('input',{className:F.classes.input,attrs:{type:'text'}});
+  const subExcIn=h('input',{className:F.classes.input,attrs:{type:'text'}});
+  const subTypesIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
+  function splitCSV(v) { return String(v || '').split(/[,;\n]+/).map(s=>s.trim()).filter(Boolean); }
+  function openSubEditor(item) {
+    subEditing=item?item.key:'';subApplyBox.hidden=true;
+    subKeyIn.value=item?item.key:'';subKeyIn.disabled=!!item;
+    subNameIn.value=item?(item.name || item.key):'';
+    subUrlIn.value='';subUrlIn.placeholder=item?T('sub.field.urlKeep'):'https://...';
+    subUaIn.value=item?(item.user_agent || 'clash.meta/1.18'):'clash.meta/1.18';
+    subIntIn.value=item && item.interval_hours!=null?String(item.interval_hours):'24';
+    subIfaceIn.value=item?(item.interface || ''):'';
+    subViaIn.value=item?(item.via_exit || ''):'';
+    const f=(item && item.filter) || {};
+    subIncIn.value=(f.include || []).join(', ');subExcIn.value=(f.exclude || []).join(', ');subTypesIn.value=(f.types || []).join(', ');
+    refill(subEditorBox,
+      node('h3','vpn-section-title veer-section-title',item?T('sub.edit',{key:item.key}):T('sub.new')),
+      h('div',{className:'vpn-fields'},[
+        field(T('sub.field.key'),subKeyIn),field(T('sub.field.name'),subNameIn),field(T('sub.field.url'),subUrlIn),
+        field(T('sub.field.ua'),subUaIn),field(T('sub.field.interval'),subIntIn),field(T('sub.field.interface'),subIfaceIn),
+        field(T('sub.field.viaExit'),subViaIn),field(T('sub.field.include'),subIncIn),field(T('sub.field.exclude'),subExcIn),
+        field(T('sub.field.types'),subTypesIn)
+      ]),
+      actions([
+        writeButton(T('sub.save'),async()=>{
+          const payload={key:subKeyIn.value.trim(),name:subNameIn.value.trim(),user_agent:subUaIn.value.trim(),
+            interval_hours:Number(subIntIn.value || 0),interface:subIfaceIn.value.trim(),via_exit:subViaIn.value.trim(),
+            filter:{include:splitCSV(subIncIn.value),exclude:splitCSV(subExcIn.value),types:splitCSV(subTypesIn.value)}};
+          if (subUrlIn.value.trim()) payload.url=subUrlIn.value.trim();
+          await F.action('sub_save',payload);subUrlIn.value='';subEditorBox.hidden=true;subEditing=null;
+          say('sub.saved');await loadSubs();
+        }),
+        button(T('action.cancel'),async()=>{subEditorBox.hidden=true;subEditing=null;subUrlIn.value='';},true)
+      ])
+    );
+    subEditorBox.hidden=false;F.requestResize();
+  }
+  function openSubApply(item) {
+    subApplying=item;subEditorBox.hidden=true;
+    const proxyProfiles=records.filter(r=>M.cores.includes(r.data && r.data.driver));
+    if (!proxyProfiles.length) { showError(T('sub.noProfile')); return; }
+    const targetSel=h('select',{className:F.classes.input},proxyProfiles.map(r=>h('option',{attrs:{value:r.key},text:r.key+' ('+(r.data.driver || '')+')'})));
+    const presetSel=h('select',{className:F.classes.input},['select_auto','select_fallback','select_balance','select','none'].map(p=>h('option',{attrs:{value:p},text:T('sub.preset.'+p)})));
+    refill(subApplyBox,
+      node('h3','vpn-section-title veer-section-title',T('sub.applyTitle',{name:item.name || item.key})),
+      h('div',{className:'vpn-fields'},[field(T('sub.targetProfile'),targetSel),field(T('sub.groupPreset'),presetSel)]),
+      actions([
+        writeButton(T('sub.applyAction'),async()=>{
+          const res=await F.action('sub_apply_to_profile',{subscription:item.key,profile:targetSel.value,group_preset:presetSel.value});
+          const count=(res && res.result && res.result.node_count) || item.node_count || 0;
+          subApplyBox.hidden=true;subApplying=null;
+          say('sub.applied',{profile:targetSel.value,count});
+        }),
+        button(T('action.cancel'),async()=>{subApplyBox.hidden=true;subApplying=null;},true)
+      ])
+    );
+    subApplyBox.hidden=false;F.requestResize();
+  }
+  function renderSubs() {
+    subBody.replaceChildren();
+    if (!subsList.length) {
+      subBody.appendChild(node('p','vpn-subtle',T('sub.empty')));F.requestResize();return;
+    }
+    subsList.forEach(item=>{
+      const parts=[
+        h('div',{className:'vpn-heading'},[
+          h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'}))]),
+          actions([
+            writeButton(T('sub.refresh'),async()=>{await F.action('sub_refresh',{key:item.key});say('sub.refreshed');await loadSubs();},true),
+            button(T('sub.nodes'),async()=>{subPreviewKey=subPreviewKey===item.key?'':item.key;renderSubs();},true),
+            writeButton(T('sub.applyProfile'),async()=>openSubApply(item),true),
+            writeButton(T('list.edit'),async()=>openSubEditor(item),true),
+            danger(writeButton(T('list.delete'),async()=>{
+              if (!await F.confirm({title:T('sub.deleteTitle',{key:item.key}),message:T('sub.deleteMessage'),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true})) return;
+              await F.action('sub_delete',{key:item.key});say('sub.deleted',{key:item.key});await loadSubs();
+            },true))
+          ])
+        ])
+      ];
+      if (item.userinfo && item.userinfo.total>0) {
+        const used=(item.userinfo.upload || 0)+(item.userinfo.download || 0);
+        const pct=Math.min(100,Math.round(used*100/item.userinfo.total));
+        const exp=item.userinfo.expire?new Date(item.userinfo.expire*1000).toLocaleDateString():'—';
+        parts.push(node('p','vpn-caption',T('sub.userinfo',{used:bytes(used),total:bytes(item.userinfo.total),expire:exp})));
+        parts.push(h('div',{className:'vpn-sub-bar'},[h('span',{attrs:{style:'width:'+pct+'%'}})]));
+      }
+      if (item.last_error) parts.push(errorView(errorInfo(item.last_error)));
+      if (subPreviewKey===item.key && Array.isArray(item.nodes) && item.nodes.length) {
+        parts.push(F.table(['Name','Protocol','Endpoint','Drivers'],item.nodes.slice(0,50).map(n=>[
+          n.name || '',n.protocol || '',mono((n.server || '')+':'+(n.port || '')),(n.compatible_drivers || []).join(', ')
+        ])));
+      }
+      subBody.appendChild(h('div',{className:'vpn-sub-card'},parts));
+    });
+    lockWrites();F.requestResize();
+  }
+  async function loadSubs() {
+    const res=await F.action('sub_list',{});
+    subsList=(res && res.result && res.result.items) || (res && res.items) || [];
+    renderSubs();
+  }
+  subPanel.append(
+    h('div',{className:'vpn-heading'},[node('h2','',L('sub.title')),actions([writeButton(L('sub.new'),async()=>openSubEditor(null)),button(L('api.refresh'),loadSubs,true)])]),
+    node('p','vpn-subtle',L('sub.intro')),subEditorBox,subApplyBox,subBody
+  );
+
   const outletTab=h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'true'}},[bind(document.createTextNode(''),'text',L('tab.outlets')),count]);
+  const subTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.subscriptions'));
   const coreTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.cores'));
   const steerTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.steering'));
   function switchTab(tab) {
-    outletPanel.hidden=tab!=='outlets';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';
+    outletPanel.hidden=tab!=='outlets';subPanel.hidden=tab!=='subscriptions';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';
     createOutletButton.classList.toggle('secondary',tab!=='outlets' || !editor.hidden);
-    outletTab.setAttribute('aria-selected',String(tab==='outlets'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));
+    outletTab.setAttribute('aria-selected',String(tab==='outlets'));subTab.setAttribute('aria-selected',String(tab==='subscriptions'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));
     if(tab==='cores')refreshCore().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
     if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
+    if(tab==='subscriptions')loadSubs().catch(error=>showError(F.errorText(error)));
+    if(tab!=='outlets'){stopApiPoll();stopLogsPoll();}
     F.requestResize();
   }
-  outletTab.addEventListener('click',()=>switchTab('outlets'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));
+  outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));
   outletPanel.append(editor,detailPanel,apiPanel);
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
   const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab('outlets');await openEditor();});
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
     actions([refreshOutletButton, createOutletButton]),kpis,
-    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,coreTab,steerTab]),'aria-label',L('page.nav')),notice,outletPanel,corePanel,steerPanel
+    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,subTab,coreTab,steerTab]),'aria-label',L('page.nav')),notice,outletPanel,subPanel,corePanel,steerPanel
   ])]);
   // Rerendering keeps every input value; only the open state of the rebuilt proxy section needs restoring.
   function relocalize() {
@@ -1296,6 +1605,7 @@
     if(coreStatus) {const chosen=installed.value;setCoreStatus(coreStatus);installed.value=chosen;}
     // A steering tab shown once keeps its draft; rebuild it hidden or not.
     if(steering && steerBody.firstChild) {renderSteering();renderStats();}
+    if(subsList.length) renderSubs();
     if(!detailPanel.hidden && detailKey) renderDetails(detailKey);
     renderApi();
     lockWrites();
@@ -1303,7 +1613,7 @@
   }
   if (F.onLocaleChange) F.onLocaleChange(relocalize);
   if (F.onReadOnlyChange) F.onReadOnlyChange(lockWrites);
-  window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);clearSecrets();shownConfig=null;clientConfig.replaceChildren();});
+  window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);stopApiPoll();stopLogsPoll();clearSecrets();shownConfig=null;clientConfig.replaceChildren();});
   document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([refreshOutletButton, createOutletButton]);reload().catch(error=>message(F.errorText(error),true));
 })();

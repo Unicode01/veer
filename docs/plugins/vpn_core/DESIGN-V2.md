@@ -236,26 +236,38 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 | 1f | 宿主 zip 格式、xray 驱动 |
 | 1g | 测试、测试机验证、文档（README、PLUGIN.md 编号约定） |
 
-## 4. 第二期（设计）
+## 4. 第二期（设计及 `0.16.0` 实现状态）
 
-### 4.1 订阅与节点管理
+### 4.1 订阅与节点管理（`0.16.0` 已落地核心能力）
 
-- 资源 `subscriptions`：`{name, url, user_agent, interval_hours, via_exit?, filter{include, exclude, types}}`。下载经宿主 `net.http`，可选经某个已应用出口的边界（与健康检测同一机制），响应体上限 8 MiB；解析 Base64 / 分享链接列表 / Clash YAML `proxies` / sing-box outbounds。
-- 解析 `subscription-userinfo` 头得到上传、下载、总量和到期时间，存到订阅状态。
-- 节点库：订阅与手工导入的节点合并为 `nodes`（加密，按订阅分组），出口和入站引用"节点组 + 过滤条件"，而不是复制链接。定时更新用一次性定时器（与健康检测相同的调度方式），失败退避。
-- 更新后重新生成受影响 profile 的配置；运行中的核心经控制 API `PUT /configs?force=true` 热加载（Mihomo / sing-box），xray 重启。
+- **已实现**：
+  - 资源 `subscriptions`：`{name, user_agent, interval_hours, interface?, via_exit?, filter{include, exclude, types}}`；原始订阅 URL（可能内嵌凭证）与解析后的节点凭证全部存入宿主加密 Secret（`sub_url_<key>`、`sub_nodes_<key>`），公共资源仅保留脱敏节点摘要与 `has_url` 标记。
+  - 下载经宿主 `net.http.request`，可选直连物理上联或经已应用出口边界（`via_exit` 绑定 `plan.local` 与出口源 IP）；支持 Base64 / 分享链接列表 / Clash YAML `proxies:`（流式与块式）/ sing-box JSON `outbounds` 解析，并按内容生成跨改名稳定的节点 ID 及驱动兼容性标注（`mihomo` / `sing_box` / `xray`）。
+  - 解析响应头 `subscription-userinfo` 得到 `upload` / `download` / `total` / `expire` 并在订阅页展示进度条与到期时间。
+  - 定时更新使用一次性定时器 `vpn_sub`，失败时保留上一版节点库并按指数退避重试（1 分钟起，上限 1 小时），错误消息对 URL 脱敏。
+  - 动作 `sub_list` / `sub_save` / `sub_refresh` / `sub_delete` / `sub_apply_to_profile`（完整尊重 `read_only` 模式）；`sub_refresh` 成功后自动同步引用该订阅的受管 profile 配置，并重新应用运行中的受影响出口/服务。
+- **宿主 SDK 缺口记录**：
+  - 宿主 `net.http.request` 当前响应体上限为 1 MiB（而非设计目标 8 MiB），超大机场订阅需借助订阅端过滤或待宿主放宽响应体上限后提升。
+  - 节点库更新当前通过重新应用受影响 profile 生效，尚未走 Mihomo 控制 API `PUT /configs?force=true` 热加载（避免破坏 `core_api` 白名单边界；sing-box 亦无热加载 API）。
 
-### 4.2 策略组与批量测速
+### 4.2 策略组与批量测速（`0.16.0` 已落地 Mihomo / sing-box）
 
-- 生成配置时可选策略组（select / url-test / fallback / load-balance），成员为节点组。
-- 页面经 `core_api` 读 `/proxies`，`/group/<name>/delay` 批量测速（并发 8，超时可调），`PUT /proxies/<group>` 切换；结果缓存到页面，不写配置。xray 经 gRPC（宿主新增 `net.grpc` 或插件调用 `xray api` 子命令）读统计、切出站。
+- **已实现**：
+  - `coreconf::normalize_groups` 与 `generate_with_groups` 支持在 Mihomo（`select` / `url-test` / `fallback` / `load-balance`）和 sing-box（`selector` / `urltest`）生成完整策略组；Xray 明确返回 `groups_unsupported_driver` 并允许仅导入兼容节点。
+  - 控制 API 面板升级为分组卡片视图：支持可调测速超时、按策略组调用 `/group/<name>/delay` 批量测速（失败时自动回退并发 8 逐节点测速）、延迟色标芯片与一键点击切换节点（只读模式锁定切换）。
+- **宿主 SDK 缺口记录**：
+  - Xray 动态统计与出站切换依赖 gRPC 控制面，宿主暂未提供 `net.grpc` 能力（暂保持 Xray 只做静态配置与出口/服务运行）。
 
-### 4.3 连接、规则、日志
+### 4.3 连接、规则、日志（`0.16.0` 已落地现有宿主可实现部分）
 
-- 活跃连接：`GET /connections` 每 2 秒（页面可见时），显示域名 / IP、命中规则、出站链、上下行速率（按差值），`DELETE /connections/<id>` 一键断开。
-- 规则编辑：可视化编辑 rules / rule_set（Mihomo rule-providers、sing-box rule_set），生成叠加配置；规则集文件需要持久目录（宿主新增"托管进程持久工作目录"能力，sing-box cache_file、Mihomo `-d`）。
-- 日志流：宿主进程日志环形缓冲 + `process.logs` 游标增量读取（新增 `since` 参数），页面 1 秒轮询；或 Clash API `/logs` 的流式读取（需要宿主 HTTP 客户端支持流式 / 分块回调）。
-- DNS 跟随出口：被分流设备发往路由器 53 端口的 DNS 改由该出口的核心 DNS 处理（`tc_steer` 对 DNS 包 redirect 到核心 DNS 入站，需要新的宿主 redirect 许可），避免 DNS 经默认上联泄露。
+- **已实现**：
+  - 活跃连接：`GET /connections` 支持页面可见时每 2 秒自动轮询（`document.visibilityState` 感知），展示域名/IP、命中规则（`rule` / `rulePayload`）、出站链、按差值计算的实时上下行速率与关键字筛选，非只读模式下支持单条或全部断开。
+  - 命中规则查看与可视化规则叠加：控制 API 面板内置可筛选的 `/rules` 查看器；表单叠加区新增可视化规则添加器（`DOMAIN-SUFFIX` / `DOMAIN` / `DOMAIN-KEYWORD` / `IP-CIDR` / `RULE-SET`），按当前核心格式（Mihomo `rules` / sing-box `route.rules` / Xray `routing.rules`）生成叠加 JSON。
+  - 进程日志查看器升级：支持 `stdout` / `stderr` / 全部切换、关键字筛选、1 秒自动轮询刷新与手动刷新。
+- **宿主 SDK 缺口记录**：
+  - 规则集（Mihomo `rule-providers` / sing-box `rule_set` / `cache_file`）持久化缓存需要宿主新增「托管进程持久工作目录」能力。
+  - 真正增量日志流需要宿主 `process.logs` 支持游标参数 `since` 或 `net.http.request` 支持流式/分块回调（当前使用有界尾部轮询）。
+  - DNS 跟随出口需要宿主为 `tc_steer` 新增将路由器 53 端口 DNS 包 redirect 到核心 DNS 入站的许可。
 
 ## 5. 风险
 

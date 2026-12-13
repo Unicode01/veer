@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -92,6 +92,24 @@
         "operations": [
           "http",
           "dns"
+        ],
+        "remote_cidrs": [
+          "0.0.0.0/0",
+          "::/0"
+        ]
+      },
+      {
+        "interfaces": [
+          "eth*",
+          "en*",
+          "wan*",
+          "ppp*",
+          "vlan*",
+          "bond*",
+          "br*"
+        ],
+        "operations": [
+          "http"
         ],
         "remote_cidrs": [
           "0.0.0.0/0",
@@ -509,6 +527,24 @@
           "runtime_update": "manual",
           "max_records": 8,
           "max_record_bytes": 4096
+        },
+        {
+          "id": "subscriptions",
+          "description": "Subscription metadata, traffic userinfo and redacted node summaries; URLs and node credentials live in encrypted secrets.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 32,
+          "max_record_bytes": 32768
         }
       ],
       "actions": [
@@ -675,6 +711,36 @@
           "description": "Remove an unused installed core version.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 2048
+        },
+        {
+          "id": "sub_list",
+          "description": "List subscriptions with traffic userinfo and redacted node summaries.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "sub_save",
+          "description": "Create or update a subscription, keeping its URL in encrypted secret storage.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 8192
+        },
+        {
+          "id": "sub_refresh",
+          "description": "Fetch and parse a subscription over its configured uplink or VPN exit.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "sub_delete",
+          "description": "Delete a subscription and its encrypted URL and node library secrets.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "sub_apply_to_profile",
+          "description": "Bind filtered nodes and optional strategy groups from a subscription into a profile configuration.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 16384
         }
       ],
       "subscriptions": [
@@ -714,6 +780,13 @@
             "methods": [
               "list"
             ]
+          },
+          {
+            "resource": "subscriptions",
+            "methods": [
+              "list",
+              "get"
+            ]
           }
         ],
         "actions": [
@@ -743,7 +816,12 @@
           "core_install",
           "core_select",
           "core_rollback",
-          "core_remove"
+          "core_remove",
+          "sub_list",
+          "sub_save",
+          "sub_refresh",
+          "sub_delete",
+          "sub_apply_to_profile"
         ]
       }
     }

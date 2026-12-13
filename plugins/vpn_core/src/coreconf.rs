@@ -60,6 +60,12 @@ pub fn metadata(saved: &Value) -> Result<Value> {
     out["inbounds"] = json!(inbounds::redact(&js::array(g(saved, "inbounds"))));
     let overlay = js::string(js::or(g(saved, "overlay"), &json!("")));
     out["overlay_bytes"] = json!(overlay.len());
+    if !g(saved, "groups").is_null() {
+        out["groups"] = g(saved, "groups").clone();
+    }
+    if !g(saved, "subscription").is_null() {
+        out["subscription"] = g(saved, "subscription").clone();
+    }
     Ok(out)
 }
 
@@ -110,10 +116,252 @@ pub fn merge(base: &mut Value, top: &Value) {
     }
 }
 
-/// The configuration of a sharing-link import: nodes, listeners, overlay.
+/// Validates and normalizes strategy groups (`select`, `url-test`, `fallback`, `load-balance`).
+pub fn normalize_groups(raw: &Value, driver: &str) -> Result<Value> {
+    let items = js::array(raw);
+    if items.is_empty() {
+        return Ok(Value::Null);
+    }
+    if driver == "xray" {
+        return Err(fail("groups_unsupported_driver", "Strategy groups are supported for Mihomo and sing-box only"));
+    }
+    if items.len() > 16 {
+        return Err(invalid("At most 16 strategy groups are allowed"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_object() {
+            return Err(invalid("Strategy group must be an object"));
+        }
+        let name = js::text(g(&item, "name"));
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err(invalid("Strategy group name must be 1..64 printable characters"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(invalid("Duplicate strategy group name"));
+        }
+        let kind = js::lower(g(&item, "type"));
+        if !matches!(kind.as_str(), "select" | "url-test" | "fallback" | "load-balance") {
+            return Err(invalid("Strategy group type must be select, url-test, fallback, or load-balance"));
+        }
+        let nodes: Vec<String> = js::array(g(&item, "nodes"))
+            .into_iter()
+            .map(|v| js::text(&v))
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .collect();
+        if nodes.is_empty() {
+            return Err(invalid("Strategy group requires at least one node or '*'"));
+        }
+        let url = {
+            let u = js::text(g(&item, "url"));
+            if u.is_empty() {
+                "https://www.gstatic.com/generate_204".to_string()
+            } else if u.starts_with("http://") || u.starts_with("https://") {
+                u
+            } else {
+                return Err(invalid("Strategy group test URL must start with http:// or https://"));
+            }
+        };
+        let interval = g(&item, "interval").as_i64().unwrap_or(300).clamp(30, 3600);
+        let tolerance = g(&item, "tolerance").as_i64().unwrap_or(50).clamp(0, 5000);
+        let strategy = {
+            let s = js::lower(g(&item, "strategy"));
+            if s == "round-robin" { "round-robin" } else { "consistent-hashing" }
+        };
+        let mut norm = json!({"name": name, "type": kind, "nodes": nodes});
+        if kind != "select" {
+            norm["url"] = json!(url);
+            norm["interval"] = json!(interval);
+        }
+        if kind == "url-test" {
+            norm["tolerance"] = json!(tolerance);
+        }
+        if kind == "load-balance" {
+            norm["strategy"] = json!(strategy);
+        }
+        out.push(norm);
+    }
+    Ok(Value::Array(out))
+}
+
+fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result<Value> {
+    let nodes = share::parse(g(saved, "links"), driver)?;
+    let opts = share::options(g(saved, "options"))?;
+    let cidrs = js::array(&opts["direct_cidrs"]);
+    let domains = js::array(&opts["direct_domains"]);
+    let dns_hijack = js::is_true(&opts["dns_hijack"]);
+
+    let group_names: std::collections::BTreeSet<String> = groups.iter().map(|gr| js::text(g(gr, "name"))).collect();
+    let mut node_names = Vec::with_capacity(nodes.len());
+    let mut used_names = group_names.clone();
+    used_names.insert("DIRECT".to_string());
+    used_names.insert("REJECT".to_string());
+    used_names.insert("direct".to_string());
+    let mut built_proxies = Vec::with_capacity(nodes.len());
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let base_name = node
+            .get("name")
+            .map(js::text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("node-{}", idx + 1));
+        let mut unique = base_name.clone();
+        let mut n = 2usize;
+        while !used_names.insert(unique.clone()) {
+            unique = format!("{base_name} #{n}");
+            n += 1;
+        }
+        built_proxies.push(share::proxy(node, driver, &unique));
+        node_names.push(unique);
+    }
+
+    let expand_members = |gr: &Value| -> Vec<String> {
+        let mut out = Vec::new();
+        for m in js::array(g(gr, "nodes")) {
+            let s = js::text(&m);
+            if s == "*" {
+                for nm in &node_names {
+                    if !out.contains(nm) {
+                        out.push(nm.clone());
+                    }
+                }
+            } else if (group_names.contains(&s) || node_names.contains(&s) || s.eq_ignore_ascii_case("DIRECT")) && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        if out.is_empty() {
+            out = node_names.clone();
+        }
+        out
+    };
+
+    let primary = js::text(g(&groups[0], "name"));
+
+    if driver == "mihomo" {
+        let proxy_groups: Vec<Value> = groups
+            .iter()
+            .map(|gr| {
+                let kind = js::text(g(gr, "type"));
+                let mut obj = json!({
+                    "name": js::text(g(gr, "name")),
+                    "type": kind,
+                    "proxies": expand_members(gr),
+                });
+                if kind != "select" {
+                    obj["url"] = g(gr, "url").clone();
+                    obj["interval"] = g(gr, "interval").clone();
+                }
+                if kind == "url-test" {
+                    obj["tolerance"] = g(gr, "tolerance").clone();
+                }
+                if kind == "load-balance" {
+                    obj["strategy"] = g(gr, "strategy").clone();
+                }
+                obj
+            })
+            .collect();
+        let nameserver = if dns_hijack {
+            json!(format!("{}#{primary}", js::string(&opts["proxy_dns"])))
+        } else {
+            opts["bootstrap_dns"].clone()
+        };
+        let mut c = json!({
+            "mode": "rule",
+            "log-level": "warning",
+            "ipv6": true,
+            "proxies": built_proxies,
+            "proxy-groups": proxy_groups,
+            "rules": [],
+            "dns": {
+                "enable": true,
+                "enhanced-mode": "redir-host",
+                "default-nameserver": [opts["bootstrap_dns"]],
+                "proxy-server-nameserver": [opts["bootstrap_dns"]],
+                "nameserver": [nameserver],
+            }
+        });
+        if !domains.is_empty() {
+            c["sniffer"] = json!({"enable": true, "parse-pure-ip": true, "override-destination": false,
+                "sniff": {"HTTP": {"ports": [80, 8080]}, "TLS": {"ports": [443]}, "QUIC": {"ports": [443]}}});
+        }
+        let mut rules = Vec::new();
+        for cidr in &cidrs {
+            let text = js::string(cidr);
+            rules.push(json!(format!("{},{text},DIRECT,no-resolve", if text.contains(':') { "IP-CIDR6" } else { "IP-CIDR" })));
+        }
+        for domain in &domains {
+            rules.push(json!(format!("DOMAIN-SUFFIX,{},DIRECT", js::string(domain))));
+        }
+        rules.push(json!(format!("MATCH,{primary}")));
+        c["rules"] = Value::Array(rules);
+        if dns_hijack {
+            c["tun"] = json!({"dns-hijack": ["any:53", "tcp://any:53"]});
+        }
+        return Ok(c);
+    }
+
+    // sing-box: selector + urltest outbounds + all node outbounds + direct.
+    let mut outbounds = Vec::new();
+    for gr in groups {
+        let kind = js::text(g(gr, "type"));
+        let members: Vec<String> = expand_members(gr)
+            .into_iter()
+            .map(|m| if m.eq_ignore_ascii_case("DIRECT") { "direct".to_string() } else { m })
+            .collect();
+        if kind == "select" {
+            outbounds.push(json!({"type": "selector", "tag": js::text(g(gr, "name")), "outbounds": members}));
+        } else {
+            outbounds.push(json!({
+                "type": "urltest",
+                "tag": js::text(g(gr, "name")),
+                "outbounds": members,
+                "url": g(gr, "url"),
+                "interval": format!("{}s", g(gr, "interval").as_i64().unwrap_or(300)),
+                "tolerance": g(gr, "tolerance").as_i64().unwrap_or(50),
+            }));
+        }
+    }
+    outbounds.extend(built_proxies);
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+
+    let mut c = json!({
+        "log": {"level": "warn"},
+        "outbounds": outbounds,
+        "dns": {"servers": [{"type": "udp", "tag": "bootstrap", "server": opts["bootstrap_dns"]}], "final": "bootstrap", "strategy": "ipv4_only"},
+        "route": {"default_domain_resolver": "bootstrap", "final": primary, "rules": []}
+    });
+    let mut rules = Vec::new();
+    if !domains.is_empty() {
+        rules.push(json!({"action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "300ms"}));
+    }
+    if dns_hijack {
+        c["dns"]["servers"].as_array_mut().unwrap().push(json!({"type": "udp", "tag": "remote", "server": opts["proxy_dns"], "detour": primary}));
+        c["dns"]["final"] = json!("remote");
+        rules.push(json!({"port": 53, "action": "hijack-dns"}));
+    }
+    if !cidrs.is_empty() {
+        rules.push(json!({"ip_cidr": cidrs, "action": "route", "outbound": "direct"}));
+    }
+    if !domains.is_empty() {
+        rules.push(json!({"domain_suffix": domains, "action": "route", "outbound": "direct"}));
+    }
+    c["route"]["rules"] = Value::Array(rules);
+    Ok(c)
+}
+
+/// The configuration of a sharing-link import: nodes, strategy groups, listeners, overlay.
 pub fn generate(saved: &Value) -> Result<Value> {
     let driver = js::string(g(saved, "driver"));
-    let mut c = if has_nodes(saved) { share::generate(saved)? } else { base(&driver) };
+    let groups = js::array(g(saved, "groups"));
+    let mut c = if has_nodes(saved) && !groups.is_empty() {
+        let normalized = normalize_groups(&Value::Array(groups), &driver)?;
+        generate_with_groups(saved, &driver, &js::array(&normalized))?
+    } else if has_nodes(saved) {
+        share::generate(saved)?
+    } else {
+        base(&driver)
+    };
     let list = js::array(g(saved, "inbounds"));
     if !list.is_empty() {
         match driver.as_str() {

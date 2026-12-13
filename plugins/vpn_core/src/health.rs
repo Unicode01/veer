@@ -74,10 +74,8 @@ fn parse_url(url: &str) -> Option<(String, Option<String>)> {
         }
         None => (None, after),
     };
-    if !path.is_empty() {
-        if !path.starts_with(['/', '?']) || path[1..].chars().any(|c| c.is_whitespace() || c == '#' || c == '\\') {
-            return None;
-        }
+    if !path.is_empty() && (!path.starts_with(['/', '?']) || path[1..].chars().any(|c| c.is_whitespace() || c == '#' || c == '\\')) {
+        return None;
     }
     Some((host, port))
 }

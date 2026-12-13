@@ -29,6 +29,7 @@ pub mod inbounds;
 pub mod service;
 pub mod share;
 pub mod steer;
+pub mod subs;
 pub mod wgserver;
 
 use std::collections::BTreeMap;
@@ -333,7 +334,7 @@ fn address(value: &Value) -> Result<Vec<u8>> {
     }
     let mut groups = left.clone();
     if parts.len() == 2 {
-        groups.extend(std::iter::repeat("0").take(8 - count));
+        groups.extend(std::iter::repeat_n("0", 8 - count));
     }
     groups.extend(right);
     let mut bytes = Vec::with_capacity(16);
@@ -637,31 +638,51 @@ impl<'a> Ctx<'a> {
 
     fn on_action(&mut self, c: &Value) -> Result<Value> {
         let payload = js::or(g(c, "payload"), &json!({})).clone();
-        let key = profile_key(g(&payload, "key"))?;
         let id = js::string(g(g(c, "action"), "id"));
         match id.as_str() {
-            "steering_get" => return self.steering_get(),
-            "steering_apply" => return self.steering_apply(&payload),
-            "steering_stats" => return self.steering_stats(),
-            "core_check" => return self.core_check(&key),
-            "wg_peer_add" => return self.wg_peer_add(&key, &payload),
-            "wg_peer_remove" => return self.wg_peer_remove(&key, &payload),
-            "wg_peer_config" => return self.wg_peer_config(&key, &payload),
-            "wg_peer_forget_key" => return self.wg_peer_forget_key(&key, &payload),
+            "sub_list" => return self.sub_list(),
+            "sub_save" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return self.sub_save(&payload, read_only);
+            }
+            "sub_refresh" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return self.sub_refresh(&payload, read_only);
+            }
+            "sub_delete" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return self.sub_delete(&payload, read_only);
+            }
+            "sub_apply_to_profile" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return self.sub_apply_to_profile(&payload, read_only);
+            }
+            _ => {}
+        }
+        let key = profile_key(g(&payload, "key"))?;
+        match id.as_str() {
+            "steering_get" => self.steering_get(),
+            "steering_apply" => self.steering_apply(&payload),
+            "steering_stats" => self.steering_stats(),
+            "core_check" => self.core_check(&key),
+            "wg_peer_add" => self.wg_peer_add(&key, &payload),
+            "wg_peer_remove" => self.wg_peer_remove(&key, &payload),
+            "wg_peer_config" => self.wg_peer_config(&key, &payload),
+            "wg_peer_forget_key" => self.wg_peer_forget_key(&key, &payload),
             "core_api" | "core_api_call" => {
                 let read_only = js::is_true(g(g(c, "request"), "read_only"));
-                return self.core_api(&key, &payload, id == "core_api_call", read_only);
+                self.core_api(&key, &payload, id == "core_api_call", read_only)
             }
-            "health_status" => return self.health_all(),
+            "health_status" => self.health_all(),
             "health_settings" | "health_check" => {
                 if self.host.resources_get("profiles", &key)?.is_none() {
                     return Err(fail("profile_not_saved", "请先保存出口配置"));
                 }
-                return if id == "health_settings" { self.health_configure(&key, g(&payload, "settings")) } else { self.health_start(&key) };
+                if id == "health_settings" { self.health_configure(&key, g(&payload, "settings")) } else { self.health_start(&key) }
             }
             "core_status" | "core_install" | "core_select" | "core_rollback" | "core_remove" => {
                 let driver = drivers::driver(g(&payload, "driver"))?;
-                return match id.as_str() {
+                match id.as_str() {
                     "core_status" => self.host.call("process.binaryStatus", json!([driver])),
                     "core_install" => {
                         let host = self.host.call("plugin.host", json!([]))?;
@@ -682,7 +703,7 @@ impl<'a> Ctx<'a> {
                         }
                         self.host.call("process.binarySelect", json!([{"id": driver, "version": version}]))
                     }
-                };
+                }
             }
             "set_key" => {
                 let value = wg_key(g(&payload, "value"))?;
@@ -690,9 +711,9 @@ impl<'a> Ctx<'a> {
                 let public_key =
                     if name == format!("private_{key}") { self.command(WG, &["pubkey"], &format!("{value}\n"))?.trim().to_string() } else { String::new() };
                 self.secret_set(&name, &value)?;
-                return Ok(json!({"stored": true, "name": name, "public_key": public_key}));
+                Ok(json!({"stored": true, "name": name, "public_key": public_key}))
             }
-            "set_core_config" => return self.set_core_config(&key, &payload),
+            "set_core_config" => self.set_core_config(&key, &payload),
             "core_form" => {
                 let Some(record) = self.host.resources_get("profiles", &key)? else {
                     return Ok(json!({"mode": "empty"}));
@@ -713,10 +734,10 @@ impl<'a> Ctx<'a> {
                 if truthy(g(&form, "driver")) && text(&form, "driver") != driver {
                     return Err(fail("core_config_invalid", "Saved node configuration belongs to another core"));
                 }
-                return Ok(form);
+                Ok(form)
             }
-            "inspect" => return self.inspect(&key),
-            "upstream_interfaces" => return Ok(json!({"items": self.upstream_interfaces()?})),
+            "inspect" => self.inspect(&key),
+            "upstream_interfaces" => Ok(json!({"items": self.upstream_interfaces()?})),
             "core_logs" => {
                 let leases = self.all_leases()?;
                 let driver = leases.get(&key).filter(|lease| truthy(lease)).map(|lease| text(g(lease, "plan"), "driver").to_string()).unwrap_or_default();
@@ -733,16 +754,16 @@ impl<'a> Ctx<'a> {
                     String::from_utf16_lossy(&units[start..])
                 };
                 let truncated = flag(&logs, "truncated") || stdout.encode_utf16().count() > 4000 || stderr.encode_utf16().count() > 4000;
-                return Ok(json!({"stdout": tail(&stdout), "stderr": tail(&stderr), "truncated": truncated}));
+                Ok(json!({"stdout": tail(&stdout), "stderr": tail(&stderr), "truncated": truncated}))
             }
             "teardown" => {
                 self.assert_no_dependents(&key)?;
                 self.teardown(&key)?;
-                return Ok(json!({"phase": "down"}));
+                Ok(json!({"phase": "down"}))
             }
             "delete_profile" => {
                 self.assert_no_dependents(&key)?;
-                return self.delete_profile(&key);
+                self.delete_profile(&key)
             }
             "apply" => {
                 let record = self.host.resources_get("profiles", &key)?;
@@ -750,7 +771,7 @@ impl<'a> Ctx<'a> {
                     return Err(fail("profile_not_saved", "Save and enable the profile first"));
                 };
                 let revision = g(&record, "revision").clone();
-                return self.apply(&key, g(&record, "data"), true, &revision);
+                self.apply(&key, g(&record, "data"), true, &revision)
             }
             _ => bail!("Unsupported action"),
         }
@@ -786,6 +807,13 @@ impl<'a> Ctx<'a> {
                 String::new()
             };
             coreconf::overlay(&overlay)?;
+            let groups = if js::has_own(payload, "groups") {
+                coreconf::normalize_groups(g(payload, "groups"), &driver)?
+            } else if same && !g(&previous, "groups").is_null() {
+                coreconf::normalize_groups(g(&previous, "groups"), &driver)?
+            } else {
+                Value::Null
+            };
             if source.is_empty() && listeners.is_empty() {
                 if truthy(&previous) && !same {
                     return Err(fail("links_required", "请为当前核心重新导入分享链接"));
@@ -802,6 +830,12 @@ impl<'a> Ctx<'a> {
             }
             if !overlay.is_empty() {
                 imported["overlay"] = json!(overlay);
+            }
+            if !groups.is_null() {
+                imported["groups"] = groups;
+            }
+            if same && !g(&previous, "subscription").is_null() && !js::is_true(g(payload, "clear_links")) {
+                imported["subscription"] = g(&previous, "subscription").clone();
             }
             // Validate parsing, listeners and the merged result before replacing any saved Secret.
             coreconf::generate(&imported)?;
@@ -847,6 +881,7 @@ impl<'a> Ctx<'a> {
         self.st.steer_batch = false;
         self.sync_steering();
         self.arm_steer_check()?;
+        self.arm_subscriptions()?;
         outcome
     }
 
@@ -904,6 +939,9 @@ impl<'a> Ctx<'a> {
     fn on_timer(&mut self, name: &str) -> Result<()> {
         if name == health::HEALTH_TIMER || name == health::HEALTH_DONE_TIMER {
             return self.health_tick();
+        }
+        if name == subs::SUB_TIMER {
+            return self.sub_tick();
         }
         if name == MAP_TIMER {
             self.check_maps()?;
@@ -1041,7 +1079,7 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER] {
             self.host.timer_clear(name)?;
         }
         self.st.expected_maps.clear();
@@ -1332,7 +1370,7 @@ impl<'a> Ctx<'a> {
                 return Err(fail("wan_address_invalid", "A local IPv4 WAN address is required"));
             }
         }
-        if js::array(g(raw, "remote_routes")).len() > 0 {
+        if !js::array(g(raw, "remote_routes")).is_empty() {
             return Err(fail("route_invalid", "Select this WAN in Veer instead of installing host routes"));
         }
         let upstream = if external { String::new() } else { iface(g(raw, "upstream_interface"))? };
@@ -1733,7 +1771,7 @@ impl<'a> Ctx<'a> {
         }
         let mut data = status["data"].clone();
         let node = js::or(g(&applied, "node"), &Value::Null).clone();
-        if eq(g(&data, "profile_revision"), g(&applied, "profile_revision")) && js::or(g(&data, "node"), &Value::Null).to_string() == node.to_string() {
+        if eq(g(&data, "profile_revision"), g(&applied, "profile_revision")) && *js::or(g(&data, "node"), &Value::Null) == node {
             return Ok(());
         }
         data["profile_revision"] = applied.get("profile_revision").cloned().unwrap_or(Value::Null);
@@ -2508,7 +2546,7 @@ impl<'a> Ctx<'a> {
             let local = text(g(lease, "plan"), "local");
             let l = if local.is_empty() { None } else { self.host.call("net.link.get", json!([local])).ok() };
             let applied = status.as_ref().map(|s| text(g(s, "data"), "phase") == "applied").unwrap_or(false);
-            let Some(l) = l.filter(|l| truthy(l)) else {
+            let Some(l) = l.filter(truthy) else {
                 continue;
             };
             if !flag(lease, "active") || is_legacy(lease) || !applied {

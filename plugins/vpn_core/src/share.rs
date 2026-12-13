@@ -161,7 +161,7 @@ pub fn base64(value: &str) -> Result<String> {
     let body = s.trim_end_matches('=');
     let padding = s.len() - body.len();
     let shape = body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') && padding <= 2;
-    if s.is_empty() || utf16_len(&s) > LIMIT || !shape || body.len() % 4 == 1 || (s.contains('=') && s.len() % 4 != 0) {
+    if s.is_empty() || utf16_len(&s) > LIMIT || !shape || body.len() % 4 == 1 || (s.contains('=') && !s.len().is_multiple_of(4)) {
         return fail("base64");
     }
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -481,7 +481,7 @@ fn tls(n: &mut Map<String, Value>, q: &Map<String, Value>, default_security: Opt
         let pbk = js::string(js::or(qv(q, "pbk"), &json!("")));
         let sid = js::string(js::or(qv(q, "sid"), &json!("")));
         let pbk_ok = pbk.len() == 43 && pbk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        let sid_ok = sid.len() % 2 == 0 && sid.len() <= 16 && sid.chars().all(|c| c.is_ascii_hexdigit());
+        let sid_ok = sid.len().is_multiple_of(2) && sid.len() <= 16 && sid.chars().all(|c| c.is_ascii_hexdigit());
         if !is(&n["type"], "vless") || !pbk_ok || !sid_ok {
             return fail("reality");
         }
@@ -699,7 +699,7 @@ fn starts_like_uri(source: &str) -> bool {
     let Some(sep) = source.find("://") else {
         return false;
     };
-    let scheme = source[..sep].as_bytes();
+    let scheme = &source.as_bytes()[..sep];
     !scheme.is_empty() && scheme[0].is_ascii_alphabetic() && scheme.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
 }
 
@@ -908,7 +908,7 @@ fn xray_outbound(n: &Map<String, Value>, tag: &str) -> Value {
     json!({"tag": tag, "protocol": protocol, "settings": settings, "streamSettings": stream})
 }
 
-fn proxy(n: &Map<String, Value>, driver: &str, tag: &str) -> Value {
+pub(crate) fn proxy(n: &Map<String, Value>, driver: &str, tag: &str) -> Value {
     if driver == "xray" {
         return xray_outbound(n, tag);
     }
