@@ -76,6 +76,7 @@
     .router-step:last-child, .router-plugin-row:last-child { border-bottom: 0; }
     .router-step-main, .router-plugin-main { min-width: 0; font-family: var(--veer-mono); font-size: var(--veer-fs-sm); font-weight: 500; overflow-wrap: anywhere; }
     .router-step-detail, .router-plugin-detail { min-width: 0; color: var(--veer-muted); font-size: var(--veer-fs-sm); overflow-wrap: anywhere; }
+    .router-error-banner { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: color-mix(in srgb, var(--veer-danger, #dc2626) 8%, transparent); color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); word-break: break-word; }
     @media (max-width: 960px) {
       .router-section { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .router-output-grid { grid-template-columns: minmax(0, 1fr); }
@@ -91,12 +92,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
 
       const messages = {
         'zh-CN': {
@@ -178,6 +179,12 @@
           'toast.defaultLoaded': '还没有保存配置，已使用默认值。',
           'empty.status': '还没有状态。点击刷新或应用。',
           'empty.steps': '还没有执行步骤。',
+          'error.bridgeInvalid': 'LAN Bridge 名称无效（1-15 字符，不含空格、斜杠或冒号）。',
+          'error.mtuRange': 'LAN MTU 必须是 576 到 65535 之间的整数。',
+          'error.cidrInvalid': '网关 CIDR 格式无效（如 192.168.100.1/24）。',
+          'error.macInvalid': '指定 MAC 必须是有效的单播 MAC 地址（如 02:11:22:33:44:55）。',
+          'error.readOnly': '当前为只读模式，无法修改路由器配置。',
+          'error.lastError': '最近错误',
           'stat.phase': '阶段',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -284,6 +291,12 @@
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
           'empty.status': 'No status yet. Refresh or apply first.',
           'empty.steps': 'No executed steps yet.',
+          'error.bridgeInvalid': 'Invalid LAN bridge name (1-15 characters, no spaces, slashes, or colons).',
+          'error.mtuRange': 'LAN MTU must be an integer between 576 and 65535.',
+          'error.cidrInvalid': 'Gateway addresses must use CIDR notation (e.g. 192.168.100.1/24).',
+          'error.macInvalid': 'Manual MAC must be a valid unicast MAC address (e.g. 02:11:22:33:44:55).',
+          'error.readOnly': 'Read-only mode is active; router changes are disabled.',
+          'error.lastError': 'Last Error',
           'stat.phase': 'Phase',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -364,7 +377,7 @@
       const lanBridge = mono(input('br-lan', 'br-lan'));
       const lanPorts = mono(input('', 'eth1, eth2, eth3'));
       const lanAddresses = mono(input('192.168.100.1/24', '192.168.100.1/24, fd00:100::1/64'));
-      const lanMtu = input('1500', '1500', 'number');
+      const lanMtu = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '1500', placeholder: '1500', min: '576', max: '65535', step: '1' } });
       const autoNAT = checkbox(true);
       const lanDHCPv4 = checkbox(true);
       const lanDNSMode = select([['auto', 'value.dnsAuto'], ['manual', 'value.dnsManual'], ['disabled', 'value.dnsDisabled']]);
@@ -491,9 +504,34 @@
         if (event.key === 'Escape') closeProtocolMenu();
       });
       function csv(value) { return value.split(',').map((item) => item.trim()).filter(Boolean); }
+      function validIface(name) {
+        return !!name && name.length <= 15 && name !== '.' && name !== '..' && !/[\s/\\:]/.test(name);
+      }
+      function parseLanMtu() {
+        if (lanMtu.validity && lanMtu.validity.badInput) throw new Error(T('error.mtuRange'));
+        const raw = String(lanMtu.value == null ? '' : lanMtu.value).trim();
+        if (!raw) return 1500;
+        if (!/^-?\d+$/.test(raw)) throw new Error(T('error.mtuRange'));
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < 576 || parsed > 65535) throw new Error(T('error.mtuRange'));
+        return parsed;
+      }
       let pppoePasswordStored = false;
       function payload() {
         const isPPPoE = wanMode.value === 'pppoe';
+        const bridge = lanBridge.value.trim() || 'br-lan';
+        if (!validIface(bridge)) throw new Error(T('error.bridgeInvalid'));
+        const parsedMtu = parseLanMtu();
+        const addrs = csv(lanAddresses.value);
+        if (addrs.some(function (cidr) { return !/^[^\s/]+\/\d{1,3}$/.test(cidr); })) {
+          throw new Error(T('error.cidrInvalid'));
+        }
+        const macVal = pppoeMacAddress.value.trim();
+        if (isPPPoE && !pppoeRandomMac.checked) {
+          if (!/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macVal)) throw new Error(T('error.macInvalid'));
+          const first = parseInt(macVal.slice(0, 2), 16);
+          if ((first & 1) !== 0 || macVal.replace(/[:-]/g, '') === '000000000000') throw new Error(T('error.macInvalid'));
+        }
         const data = {
           wan: {
             mode: wanMode.value,
@@ -501,10 +539,10 @@
             egress_interface: isPPPoE ? '' : wanEgress.value.trim()
           },
           lan: {
-            bridge: lanBridge.value.trim() || 'br-lan',
+            bridge: bridge,
             ports: csv(lanPorts.value),
-            addresses: csv(lanAddresses.value),
-            mtu: Number(lanMtu.value || 1500),
+            addresses: addrs,
+            mtu: parsedMtu,
             auto_egress_nat: autoNAT.checked,
             dhcpv4_enabled: lanDHCPv4.checked,
             dns_mode: lanDNSMode.value || 'auto',
@@ -518,7 +556,7 @@
           data.wan.pppoe = {
             interface: pppoeInterface.value.trim(),
             mac_mode: pppoeRandomMac.checked ? 'random' : 'manual',
-            mac_address: pppoeMacAddress.value.trim(),
+            mac_address: macVal,
             username: pppoeUsername.value.trim(),
             password: pppoePassword.value || (pppoePasswordStored ? '__redacted__' : ''),
             service: pppoeService.value.trim(),
@@ -550,7 +588,24 @@
       // Refreshing the status still works: refresh_status is a
       // read_only "plugin" action that changes no network state.
       function readOnly() { return F.readOnly === true; }
+      function syncFormControls() {
+        const locked = readOnly() || !!pendingButton;
+        const isPPPoE = wanMode.value === 'pppoe';
+        [wanMode, wanSource, lanBridge, lanPorts, lanAddresses, lanMtu, autoNAT, lanDHCPv4, lanDNSMode, lanDNSServers, natType, redirectMode].forEach(function (control) {
+          control.disabled = locked;
+        });
+        if (protocolButton) {
+          protocolButton.disabled = locked;
+          if (locked) closeProtocolMenu();
+        }
+        wanEgress.disabled = locked || isPPPoE;
+        [pppoeInterface, pppoeRandomMac, pppoeUsername, pppoePassword, pppoeService, pppoeAuth, pppoeIPv6, pppoePD, pppoeTunnel, pppoeRedial].forEach(function (control) {
+          control.disabled = locked || !isPPPoE;
+        });
+        pppoeMacAddress.disabled = locked || !isPPPoE || pppoeRandomMac.checked;
+      }
       function syncActionButtons() {
+        syncFormControls();
         if (!applyButton) return;
         const runtime = routerRuntimeState();
         [saveButton, loadButton, refreshButton].forEach(function (button) {
@@ -626,9 +681,19 @@
 
       async function saveConfig(options) {
         options = options || {};
+        if (readOnly()) {
+          const err = new Error(T('error.readOnly'));
+          if (!options.silent) notifyError(err);
+          throw err;
+        }
         setStatus('status.saving');
         try {
-          await F.data.upsert('config', CONFIG_KEY, payload(), { enabled: true });
+          const body = payload();
+          await F.data.upsert('config', CONFIG_KEY, body, { enabled: true });
+          if (pppoePassword.value) {
+            pppoePasswordStored = true;
+            pppoePassword.value = '';
+          }
           setStatus('status.saved');
           if (!options.silent) notify(T('toast.saved'));
         } catch (e) {
@@ -714,8 +779,15 @@
       async function refreshStatus() {
         setStatus('status.refreshing');
         try {
-          lastStatus = await F.action('refresh_status', payload());
-          await loadStatusOnly();
+          const response = await F.action('refresh_status', {});
+          const live = response && response.result ? response.result : response;
+          if (live && typeof live === 'object' && live.phase) {
+            lastStatus = live;
+            renderStatus();
+            renderTopology();
+          } else {
+            await loadStatusOnly();
+          }
           setStatus('status.idle');
         } catch (e) {
           setStatus('status.failed');
@@ -725,10 +797,16 @@
         }
       }
       async function applyRouter(button) {
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          lastStatus = await F.action('apply_router', payload());
+          const body = payload();
+          lastStatus = await F.action('apply_router', body);
+          if (pppoePassword.value) {
+            pppoePasswordStored = true;
+            pppoePassword.value = '';
+          }
           await loadStatusOnly();
           setStatus('status.applied');
           notify(T('toast.applied'));
@@ -742,6 +820,7 @@
         }
       }
       async function teardownRouter(button) {
+        if (readOnly() || pendingButton) return;
         try {
           const confirmed = await F.confirm({
             title: T('confirm.teardownTitle'),
@@ -750,7 +829,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly() || pendingButton) return;
         } catch (e) {
           notifyError(e);
           return;
@@ -758,7 +837,7 @@
         setBusy(button, true, T('status.tearing'));
         setStatus('status.tearing');
         try {
-          lastStatus = await F.action('teardown_router', payload());
+          lastStatus = await F.action('teardown_router', {});
           await loadStatusOnly();
           setStatus('status.deleted');
           notify(T('toast.deleted'));
@@ -800,6 +879,9 @@
           F.stat(T('stat.egress'), lastStatus.wan_egress_interface || '—'),
           timeStat(T('stat.updated'), lastStatus.updated_at)
         ]));
+        if (lastStatus.last_error) {
+          statusBody.appendChild(F.h('div', { className: 'router-error-banner', text: T('error.lastError') + ': ' + lastStatus.last_error }));
+        }
         const stepGroups = [
           ['steps.apply', lastStatus.steps],
           ['steps.rollback', lastStatus.rollback_steps],
@@ -857,18 +939,7 @@
         const isPPPoE = wanMode.value === 'pppoe';
         existingFields.hidden = isPPPoE;
         pppoeFields.hidden = !isPPPoE;
-        wanEgress.disabled = isPPPoE;
-        pppoeInterface.disabled = !isPPPoE;
-        pppoeRandomMac.disabled = !isPPPoE;
-        pppoeMacAddress.disabled = !isPPPoE || pppoeRandomMac.checked;
-        pppoeUsername.disabled = !isPPPoE;
-        pppoePassword.disabled = !isPPPoE;
-        pppoeService.disabled = !isPPPoE;
-        pppoeAuth.disabled = !isPPPoE;
-        pppoeIPv6.disabled = !isPPPoE;
-        pppoePD.disabled = !isPPPoE;
-        pppoeTunnel.disabled = !isPPPoE;
-        pppoeRedial.disabled = !isPPPoE;
+        syncFormControls();
         renderTopology();
         F.requestResize();
       }
