@@ -19,6 +19,7 @@
       "control.blobs.v1",
       "control.dns_client.v1",
       "control.http_client.v1",
+      "control.read_only.v1",
       "control.workers"
     ]
   },
@@ -220,7 +221,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "f7737a96d01e5925c2c950dda55743c511f59dcb2b81c5f09f51ae6fec7b8b5e",
+        "sha256": "4df8cf9a3ef248876de3013c6c1aff0f82d04378ea8958bbbc369f56d4b0b27b",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

@@ -217,6 +217,9 @@
           'error.groupRequired': '请选择上游组。',
           'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
           'error.domainsMax': '最多 2000 个域名。',
+          'error.ttlOrder': '最小 TTL 不能大于最大 TTL。',
+          'error.maxInterfaces': '监听接口最多 16 个。',
+          'error.maxServers': '单个上游组最多 4 台服务器。',
           'confirm.deleteRuleTitle': '删除规则集',
           'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和下载的列表都不再生效。',
           'toast.ruleSaved': '规则集已保存。',
@@ -393,6 +396,9 @@
           'error.groupRequired': 'Choose an upstream group.',
           'error.url': 'The subscription URL must start with http:// or https://.',
           'error.domainsMax': 'At most 2000 domains.',
+          'error.ttlOrder': 'Minimum TTL must not be larger than maximum TTL.',
+          'error.maxInterfaces': 'At most 16 listen interfaces are allowed.',
+          'error.maxServers': 'At most 4 servers are allowed in one upstream group.',
           'confirm.deleteRuleTitle': 'Delete rule set?',
           'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its downloaded list no longer apply.',
           'toast.ruleSaved': 'Rule set saved.',
@@ -749,7 +755,11 @@
       // A number field: its default when empty, an error outside its range.
       function wholeNumber(name) {
         const spec = numberFields[name];
-        const text = numberInputs[name].value.trim();
+        const el = numberInputs[name];
+        if (el.validity && el.validity.badInput) {
+          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+        }
+        const text = el.value.trim();
         if (text === '') return spec.fallback;
         const value = Number(text);
         if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
@@ -758,7 +768,7 @@
         return value;
       }
       async function saveRecord(button, resource, data, toastKey) {
-        if (pendingButton) return;
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.saving'));
         setStatus('status.saving');
         try {
@@ -776,15 +786,21 @@
         loadStatus();
       }
       function saveSettings() {
+        if (readOnly()) return;
         let data;
         try {
+          const listenInterfaces = words(interfacesInput.value);
+          if (listenInterfaces.length > 16) throw new Error(T('error.maxInterfaces'));
+          const minTtl = wholeNumber('min_ttl');
+          const maxTtl = wholeNumber('max_ttl');
+          if (minTtl > maxTtl) throw new Error(T('error.ttlOrder'));
           data = Object.assign({}, settingsRecord && settingsRecord.data || {}, {
             enabled: enabledInput.checked,
-            listen_interfaces: words(interfacesInput.value),
+            listen_interfaces: listenInterfaces,
             port: wholeNumber('port'),
             cache_entries: wholeNumber('cache_entries'),
-            min_ttl: wholeNumber('min_ttl'),
-            max_ttl: wholeNumber('max_ttl'),
+            min_ttl: minTtl,
+            max_ttl: maxTtl,
             negative_max_ttl: wholeNumber('negative_max_ttl'),
             local_ttl: wholeNumber('local_ttl'),
             block_response: blockResponseSelect.value === 'nxdomain' ? 'nxdomain' : 'zero'
@@ -796,10 +812,13 @@
         saveRecord(saveSettingsButton, 'settings', data, 'toast.settingsSaved');
       }
       function saveUpstreams() {
+        if (readOnly()) return;
         let data;
         try {
+          const servers = words(serversInput.value);
+          if (servers.length > 4) throw new Error(T('error.maxServers'));
           data = Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
-            servers: words(serversInput.value),
+            servers,
             strategy: strategySelect.value === 'order' ? 'order' : 'race',
             timeout_ms: wholeNumber('timeout_ms'),
             interface: upstreamInterfaceInput.value.trim()
@@ -841,7 +860,7 @@
         F.requestResize();
       }
       async function saveHost() {
-        if (!editing || pendingButton) return;
+        if (readOnly() || !editing || pendingButton) return;
         const name = hostNameInput.value.trim();
         const addresses = words(hostAddressesInput.value);
         editorError = !name ? T('error.nameRequired') : (!addresses.length ? T('error.addressesRequired') : '');
@@ -875,6 +894,7 @@
         loadStatus();
       }
       async function deleteHost(record) {
+        if (readOnly() || pendingButton) return;
         const name = hostName(record);
         try {
           const confirmed = await F.confirm({
@@ -884,7 +904,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly()) return;
           await F.data.delete('hosts', record.key);
           if (editing && editing.key === record.key) closeEditor();
           notify(T('toast.hostDeleted', { name }));
@@ -921,7 +941,10 @@
         ])]);
       }
       function rowButton(labelKey, handler, danger) {
-        const button = F.button(T(labelKey), handler, true);
+        const button = F.button(T(labelKey), function () {
+          if (readOnly() || pendingButton) return;
+          return handler();
+        }, true);
         F.setButtonState(button, {
           label: T(labelKey),
           disabled: readOnly(),
@@ -986,7 +1009,7 @@
         F.requestResize();
       }
       async function saveGroup() {
-        if (!groupEditing || pendingButton) return;
+        if (readOnly() || !groupEditing || pendingButton) return;
         const key = groupEditing.key || groupKeyInput.value.trim().toLowerCase();
         const servers = words(groupServersInput.value);
         let timeout;
@@ -999,6 +1022,7 @@
         if (!groupError && !validGroupKey(key)) groupError = T('error.groupKey');
         if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = T('error.groupTaken', { name: key });
         if (!groupError && !servers.length) groupError = T('error.serversRequired');
+        if (!groupError && servers.length > 4) groupError = T('error.maxServers');
         if (groupError) {
           renderGroupEditor();
           return;
@@ -1028,6 +1052,7 @@
         loadStatus();
       }
       async function deleteGroup(record) {
+        if (readOnly() || pendingButton) return;
         try {
           const confirmed = await F.confirm({
             title: T('confirm.deleteGroupTitle'),
@@ -1036,7 +1061,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly()) return;
           await F.data.delete('upstreams', record.key);
           if (groupEditing && groupEditing.key === record.key) closeGroupEditor();
           notify(T('toast.groupDeleted', { name: record.key }));
@@ -1129,7 +1154,7 @@
         F.requestResize();
       }
       async function saveRule() {
-        if (!ruleEditing || pendingButton) return;
+        if (readOnly() || !ruleEditing || pendingButton) return;
         const name = ruleNameInput.value.trim();
         const action = ruleActionSelect.value;
         const domains = ruleDomainsInput.value.split('\n').map(function (line) { return line.trim(); }).filter(Boolean);
@@ -1144,7 +1169,7 @@
         if (!ruleError && !name) ruleError = T('error.nameRequired');
         if (!ruleError && !domains.length && !url) ruleError = T('error.domainsOrUrl');
         if (!ruleError && domains.length > MAX_DOMAINS) ruleError = T('error.domainsMax');
-        if (!ruleError && url && !/^https?:\/\/[^\s\/]+/i.test(url)) ruleError = T('error.url');
+        if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = T('error.url');
         if (!ruleError && action === 'forward' && !ruleGroupSelect.value) ruleError = T('error.groupRequired');
         if (ruleError) {
           renderRuleEditor();
@@ -1173,6 +1198,7 @@
         loadStatus();
       }
       async function deleteRule(record) {
+        if (readOnly() || pendingButton) return;
         const name = ruleName(record);
         try {
           const confirmed = await F.confirm({
@@ -1182,7 +1208,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly()) return;
           await F.data.delete('rules', record.key);
           if (ruleEditing && ruleEditing.key === record.key) closeRuleEditor();
           notify(T('toast.ruleDeleted', { name }));
@@ -1193,6 +1219,7 @@
         loadStatus();
       }
       async function refreshLists(key) {
+        if (readOnly()) return;
         await runTask(refreshListsButton, T('action.refreshLists'), async function () {
           try {
             // An apply action returns no result over HTTP: the list states
@@ -1218,7 +1245,7 @@
         const parts = [];
         if (state.revision) parts.push(F.h('span', { text: T('list.ok', { count: count(state.entries), time: when(state.fetched_at) }) }));
         if (state.state === 'error') parts.push(F.h('span', { className: 'dns-error-text', text: T('list.error', { error: String(state.error || '') }) }));
-        if (state.next_at) parts.push(F.h('span', { className: F.classes.description, text: T('list.next', { time: when(state.next_at) }) }));
+        if (ruleEnabled(record) && state.next_at) parts.push(F.h('span', { className: F.classes.description, text: T('list.next', { time: when(state.next_at) }) }));
         return F.h('div', { className: F.classes.stack + ' dns-list-state' }, parts);
       }
       function ruleHits(key) {
@@ -1245,7 +1272,7 @@
             const domains = Array.isArray(data.domains) ? data.domains.length : 0;
             const entries = state && state.revision ? count(domains) + ' + ' + count(state.entries) : count(domains);
             const buttons = [];
-            if (data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
+            if (enabled && data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
             buttons.push(rowButton('action.edit', function () { openRuleEditor(record); }));
             buttons.push(rowButton('action.delete', function () { deleteRule(record); }, true));
             return [
@@ -1295,7 +1322,10 @@
         const cache = stats && stats.cache ? count(stats.cache.entries) + ' / ' + count(stats.cache.capacity) : '—';
         let answered = 0;
         let total = 0;
-        (stats && Array.isArray(stats.upstreams) ? stats.upstreams : []).forEach(function (server) {
+        const allServers = stats && Array.isArray(stats.groups) && stats.groups.length
+          ? stats.groups.reduce(function (acc, group) { return acc.concat(Array.isArray(group.upstreams) ? group.upstreams : []); }, [])
+          : (stats && Array.isArray(stats.upstreams) ? stats.upstreams : []);
+        allServers.forEach(function (server) {
           answered += Number(server.answered || 0);
           total += Number(server.answered || 0) * Number(server.average_ms || 0);
         });
@@ -1335,7 +1365,7 @@
         }
         const problems = Array.isArray(record.problems) ? record.problems : [];
         if (problems.length) {
-          listenBody.appendChild(textNode('h3', { className: 'dns-section-title' }, 'listen.problems'));
+          listenBody.appendChild(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
           problems.forEach(function (problem) { listenBody.appendChild(note(String(problem))); });
         }
       }
@@ -1412,6 +1442,7 @@
       // ---- lookup -------------------------------------------------------
 
       async function lookup() {
+        if (pendingButton) return;
         const name = lookupNameInput.value.trim();
         lookupResult = null;
         lookupError = name ? '' : T('error.lookupName');

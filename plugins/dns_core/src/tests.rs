@@ -421,5 +421,72 @@ fn a_service_that_ends_is_started_again_after_a_delay_that_grows() {
     assert_eq!(f.ask(9, "nas.lan"), ["192.168.1.10"]);
 }
 
+#[test]
+fn hardening_validation_utf8_blob_key_overflow_and_read_only() {
+    // 1. Multi-byte UTF-8 key never panics in blob_key and respects 64-byte bound.
+    let long_utf8 = "广告规则".repeat(12);
+    let bkey = lists::blob_key(&long_utf8);
+    assert!(bkey.len() <= 64 && bkey.starts_with("list-"));
+
+    // 2. content_range rejects invalid total < last + 1 and u64::MAX ranges safely.
+    assert!(lists::content_range("bytes 0-100/50").is_none());
+    assert!(lists::content_range("bytes 0-18446744073709551615/10").is_none());
+    assert_eq!(lists::content_range("bytes 0-9/10"), Some((0, 9, Some(10))));
+    assert_eq!(lists::resolve_url("https://a.example/dir/list.txt?v=1", "?v=2#frag").as_deref(), Some("https://a.example/dir/list.txt?v=2"));
+
+    // 3. valid_url rejects malformed authorities & bad ports.
+    for bad in ["http://:80/list", "http://[]/list", "http://[fe80::1/list", "http://a.example:99999/list", "http://2001:db8::1/list", "https://a.example/x#y"] {
+        assert!(!config::valid_url(bad), "{bad}");
+    }
+    for good in ["https://lists.example/ads.txt", "http://[2001:db8::1]:8080/list", "http://192.0.2.1/list?k=1"] {
+        assert!(config::valid_url(good), "{good}");
+    }
+
+    // 4. IPv4-mapped IPv6 addresses are unwrapped in parse_server and hosts.
+    for bad in ["::ffff:0.0.0.0", "::ffff:224.0.0.1", "::ffff:255.255.255.255"] {
+        assert!(config::parse_server(bad).is_err(), "{bad}");
+    }
+    assert!(config::Settings::from_record(&json!({"listen_interfaces": [123]})).is_err());
+    let (hosts, problems) = config::hosts_from_records(&[
+        json!({"key": "b", "enabled": true, "data": {"name": "b.lan", "addresses": ["192.168.1.50"]}}),
+        json!({"key": "a", "enabled": true, "data": {"name": "a.lan", "addresses": ["192.168.1.50"]}}),
+        json!({"key": "c", "enabled": true, "data": {"name": "c.lan", "addresses": "192.168.1.51"}}),
+        json!({"key": "d", "enabled": true, "data": {"name": "d.lan", "addresses": ["::ffff:0.0.0.0"]}}),
+    ]);
+    assert_eq!(problems.len(), 2);
+    let ptr_name = wire::name_from_text("50.1.168.192.in-addr.arpa").unwrap();
+    let Some(wire::LocalData::Ptr(ptr_wire)) = hosts.answer(&ptr_name, wire::TYPE_PTR) else {
+        panic!("expected deterministic PTR answer");
+    };
+    assert_eq!(ptr_wire, wire::name_from_text("a.lan").unwrap().as_slice());
+
+    // 5. read_blob rejects oversized header counts without OOM.
+    let fake = FakeHost::new();
+    let mut bad_header = Vec::new();
+    bad_header.extend_from_slice(rules::BLOB_MAGIC);
+    bad_header.extend_from_slice(&(lists::MAX_ENTRIES as u32 + 1).to_le_bytes());
+    bad_header.extend_from_slice(&0u32.to_le_bytes());
+    bad_header.extend_from_slice(&0u32.to_le_bytes());
+    let hex_hdr = lists::hex_encode(&bad_header);
+    fake.adapter("blob.read", move |_| Ok(json!({"payload_hex": hex_hdr, "eof": true, "blob": {"bytes": 16}})));
+    assert!(lists::read_blob(&fake.host(), "list-bad").unwrap_err().contains("limit"));
+
+    // 6. Read-only mode blocks flush_cache and refresh_lists while allowing status and lookup (with blank type defaulting to A).
+    let mut f = fixture();
+    f.running();
+    let run_ro = |f: &mut Fixture, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        f.h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    assert!(run_ro(&mut f, "flush_cache", json!({})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut f, "refresh_lists", json!({})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut f, "status", json!({})).is_ok());
+    let Outcome::Value(found) = run_ro(&mut f, "lookup", json!({"name": "nas.lan", "type": "   "})).unwrap() else {
+        panic!("expected lookup value");
+    };
+    assert_eq!(found["type"], "A");
+    assert_eq!(found["answers"][0]["data"], "192.168.1.10");
+}
+
 #[path = "list_tests.rs"]
 mod list_tests;

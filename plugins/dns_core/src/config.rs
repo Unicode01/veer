@@ -71,7 +71,10 @@ impl Settings {
             bail!("listen_interfaces must be a list of interface names");
         }
         for value in js::array(interfaces) {
-            let name = iface_name(&js::text(&value), "listen interface")?;
+            let Some(raw) = value.as_str() else {
+                bail!("listen_interfaces must contain only interface names");
+            };
+            let name = iface_name(raw, "listen interface")?;
             if !listen_interfaces.contains(&name) {
                 listen_interfaces.push(name);
             }
@@ -139,6 +142,13 @@ impl Default for Upstream {
     }
 }
 
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// A server as people write it: `223.5.5.5`, `223.5.5.5:5353`,
 /// `2400:3200::1`, `[2400:3200::1]:53`.
 pub fn parse_server(text: &str) -> Result<SocketAddr> {
@@ -150,7 +160,7 @@ pub fn parse_server(text: &str) -> Result<SocketAddr> {
             Err(_) => bail!("{text:?} is not an IP address or address:port"),
         },
     };
-    let ip = address.ip();
+    let ip = canonical_ip(address.ip());
     let link_local = matches!(ip, IpAddr::V6(v6) if is_link_local(&v6));
     let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
     if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() || link_local || broadcast {
@@ -205,12 +215,20 @@ pub struct Group {
 pub fn groups_from_records(records: &[Value]) -> Result<Vec<Group>> {
     let mut groups = vec![Group { key: DEFAULT_GROUP.to_string(), upstream: Upstream::default() }];
     let mut others: Vec<(String, &Value)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for record in records.iter().filter(|record| !record.is_null()) {
         let key = js::text(g(record, "key"));
+        if key.is_empty() {
+            bail!("upstream group key must not be empty");
+        }
+        if !seen.insert(key.clone()) {
+            bail!("duplicate upstream group {key}");
+        }
+        let data = g(record, "data");
         if key == DEFAULT_GROUP {
-            groups[0].upstream = Upstream::from_record(g(record, "data"))?;
-        } else if !js::is_false(g(record, "enabled")) {
-            others.push((key, g(record, "data")));
+            groups[0].upstream = Upstream::from_record(data)?;
+        } else if !js::is_false(g(record, "enabled")) && !js::is_false(g(data, "enabled")) {
+            others.push((key, data));
         }
     }
     others.sort_by(|a, b| a.0.cmp(&b.0));
@@ -242,14 +260,50 @@ pub struct RuleRecord {
     pub interface: String,
 }
 
-/// An `http` or `https` address with a host, without spaces.
+/// An `http` or `https` address with a valid host (and optional port), without spaces or fragments.
 pub fn valid_url(url: &str) -> bool {
+    if url.len() > MAX_URL || url.contains('#') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let lower = url.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    url.len() <= MAX_URL && !host.is_empty() && !host.contains('@') && !url.chars().any(|c| c.is_whitespace() || c.is_control()) && !url.contains('#')
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail {
+            "" => (v6, None),
+            t => match t.strip_prefix(':') {
+                Some(p) => (v6, Some(p)),
+                None => return false,
+            },
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(p) = port_str {
+        if p.is_empty() || p.parse::<u16>().is_err_and(|_| true) || p.parse::<u16>().unwrap_or(0) == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 impl RuleRecord {
@@ -332,25 +386,41 @@ pub fn rules_from_records(records: &[Value]) -> Result<Vec<RuleRecord>> {
 pub fn hosts_from_records(records: &[Value]) -> (Hosts, Vec<String>) {
     let mut hosts = Hosts::default();
     let mut problems = Vec::new();
+    let mut valid: Vec<(String, String, Vec<IpAddr>)> = Vec::new();
     for record in records.iter().filter(|record| !record.is_null() && !js::is_false(g(record, "enabled"))) {
         let data = g(record, "data");
         if js::is_false(g(data, "enabled")) {
             continue;
         }
+        let key = js::text(g(record, "key"));
         let name = js::text(g(data, "name"));
+        let raw_addrs = g(data, "addresses");
+        if !raw_addrs.is_null() && !raw_addrs.is_array() {
+            problems.push(format!("{name}: addresses must be a list"));
+            continue;
+        }
         let mut addresses = Vec::new();
         let mut bad = None;
-        for value in js::array(g(data, "addresses")) {
+        for value in js::array(raw_addrs) {
             match js::text(&value).parse::<IpAddr>() {
-                Ok(address) if !address.is_unspecified() => addresses.push(address),
+                Ok(address) if !canonical_ip(address).is_unspecified() => addresses.push(address),
                 _ => bad = Some(js::text(&value)),
             }
         }
-        let added = match bad {
-            Some(text) => Err(format!("{name}: {text:?} is not an IP address")),
-            None => hosts.add(&name, &addresses),
-        };
-        if let Err(problem) = added {
+        if let Some(text) = bad {
+            problems.push(format!("{name}: {text:?} is not an IP address"));
+        } else {
+            let mut probe = Hosts::default();
+            if let Err(problem) = probe.add(&name, &addresses) {
+                problems.push(problem);
+            } else {
+                valid.push((key, name, addresses));
+            }
+        }
+    }
+    valid.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name, addresses) in valid {
+        if let Err(problem) = hosts.add(&name, &addresses) {
             problems.push(problem);
         }
     }

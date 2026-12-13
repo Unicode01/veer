@@ -568,7 +568,7 @@ pub fn decode_blob(bytes: &[u8]) -> Option<ListTable> {
     if bytes.len() != BLOB_HEADER + 8 * (entries + exceptions) {
         return None;
     }
-    let values: Vec<u64> = bytes[BLOB_HEADER..].chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap_or_default())).collect();
+    let values: Vec<u64> = bytes[BLOB_HEADER..].as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
     if checksum(&values[..entries], &values[entries..]) != sum {
         return None;
     }

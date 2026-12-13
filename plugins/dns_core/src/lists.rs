@@ -50,7 +50,11 @@ pub fn blob_key(rule: &str) -> String {
     if key.len() <= 64 {
         return key;
     }
-    format!("list-{}-{:016x}", &rule[..40], fnv64(rule.as_bytes()))
+    let mut end = rule.len().min(40);
+    while end > 0 && !rule.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("list-{}-{:016x}", &rule[..end], fnv64(rule.as_bytes()))
 }
 
 pub fn fnv64(bytes: &[u8]) -> u64 {
@@ -75,11 +79,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let digit = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    bytes.chunks_exact(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+    pairs.iter().map(|&[hi, lo]| Some((digit(hi)? << 4) | digit(lo)?)).collect()
 }
 
 /// Gives the memory a download freed back to the system. glibc keeps freed
@@ -163,14 +167,26 @@ pub fn content_range(text: &str) -> Option<(u64, u64, Option<u64>)> {
     }
     let total = match total.trim() {
         "*" => None,
-        number => Some(number.parse().ok()?),
+        number => {
+            let n: u64 = number.parse().ok()?;
+            if last.checked_add(1).is_none_or(|end| n < end) {
+                return None;
+            }
+            Some(n)
+        }
     };
     Some((first, last, total))
 }
 
+fn content_range_total(text: &str) -> Option<u64> {
+    let rest = text.trim().strip_prefix("bytes")?.trim_start();
+    let (_, total) = rest.split_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
 /// The address `location` points to, seen from `base`.
 pub fn resolve_url(base: &str, location: &str) -> Option<String> {
-    let location = location.trim();
+    let location = location.trim().split('#').next().unwrap_or("").trim();
     let lower = location.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Some(location.to_string());
@@ -179,15 +195,20 @@ pub fn resolve_url(base: &str, location: &str) -> Option<String> {
     if let Some(network) = location.strip_prefix("//") {
         return Some(format!("{scheme}://{network}"));
     }
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let origin = format!("{scheme}://{}", &rest[..authority_end]);
     if location.starts_with('/') {
         return Some(format!("{origin}{location}"));
     }
+    if location.starts_with('?') {
+        let path = rest[authority_end..].split(['?', '#']).next().unwrap_or("");
+        let path = if path.is_empty() { "/" } else { path };
+        return Some(format!("{origin}{path}{location}"));
+    }
     if location.contains("://") || location.is_empty() {
         return None;
     }
-    let path = rest[authority_end..].split('?').next().unwrap_or("");
+    let path = rest[authority_end..].split(['?', '#']).next().unwrap_or("");
     let directory = match path.rfind('/') {
         Some(at) => &path[..=at],
         None => "/",
@@ -198,7 +219,7 @@ pub fn resolve_url(base: &str, location: &str) -> Option<String> {
 /// The host part of an address, without port or brackets.
 pub fn url_host(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if let Some(bracketed) = authority.strip_prefix('[') {
         return bracketed.split(']').next().unwrap_or("").to_string();
     }
@@ -374,7 +395,7 @@ impl Download {
                 if self.redirects > MAX_REDIRECTS {
                     return self.fail(format!("more than {MAX_REDIRECTS} redirects"));
                 }
-                match resolve_url(&self.url, &location) {
+                match resolve_url(&self.url, &location).filter(|u| crate::config::valid_url(u)) {
                     Some(next) => {
                         self.url = next;
                         Step::More
@@ -387,7 +408,11 @@ impl Download {
                 let Some((first, last, total)) = content_range(&header(&response, "Content-Range")) else {
                     return self.fail("a partial response without a valid Content-Range");
                 };
-                if first != self.offset || body.len() as u64 != last - first + 1 {
+                if total.is_some_and(|t| t > MAX_TEXT) {
+                    return self.fail(format!("the list is larger than {} MiB", MAX_TEXT >> 20));
+                }
+                let expected = last.checked_sub(first).and_then(|diff| diff.checked_add(1));
+                if first != self.offset || expected != Some(body.len() as u64) {
                     return self.fail(format!("the server sent bytes {first}-{last} for a request from byte {}", self.offset));
                 }
                 let seen = Validator::of(&response);
@@ -427,7 +452,8 @@ impl Download {
             // Past the end: nothing more to read, unless the file is
             // another one now (it shrank).
             416 => {
-                if self.validator.as_ref().is_some_and(|validator| validator.differs(&Validator::of(&response))) {
+                let shrank = content_range_total(&header(&response, "Content-Range")).is_some_and(|total| total < self.offset);
+                if shrank || self.validator.as_ref().is_some_and(|validator| validator.differs(&Validator::of(&response))) {
                     return self.restart().unwrap_or(Step::More);
                 }
                 self.received = true;
@@ -570,17 +596,24 @@ pub fn read_blob(host: &Host, key: &str) -> Result<ListTable, String> {
         carry.extend_from_slice(&bytes);
         if counts.is_none() && carry.len() >= BLOB_HEADER {
             let (entries, exceptions, sum) = read_blob_header(&carry).ok_or("the stored list has no valid header")?;
+            let total_entries = entries.checked_add(exceptions).filter(|&n| n <= MAX_ENTRIES).ok_or("the stored list exceeds the entry limit")?;
+            let expected_bytes = (BLOB_HEADER as u64).checked_add((total_entries as u64).checked_mul(8).ok_or("the stored list has the wrong size")?).ok_or("the stored list has the wrong size")?;
             let stored = g(g(&part, "blob"), "bytes").as_u64().unwrap_or(0);
-            if stored != (BLOB_HEADER + 8 * (entries + exceptions)) as u64 {
+            if stored != expected_bytes {
                 return Err("the stored list has the wrong size".to_string());
             }
-            values.reserve_exact(entries + exceptions);
+            values.reserve_exact(total_entries);
             counts = Some((entries, exceptions, sum));
             carry.drain(..BLOB_HEADER);
         }
-        if counts.is_some() {
-            let whole = carry.len() / 8 * 8;
-            values.extend(carry[..whole].chunks_exact(8).map(|chunk| u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]])));
+        if let Some((entries, exceptions, _)) = counts {
+            let max_total = entries + exceptions;
+            let (chunks, _) = carry.as_chunks::<8>();
+            let whole = chunks.len() * 8;
+            if values.len().saturating_add(chunks.len()) > max_total {
+                return Err("the stored list has the wrong size".to_string());
+            }
+            values.extend(chunks.iter().copied().map(u64::from_le_bytes));
             carry.drain(..whole);
         }
         if js::is_true(g(&part, "eof")) || bytes.is_empty() {

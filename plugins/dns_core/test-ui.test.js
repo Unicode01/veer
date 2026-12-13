@@ -130,3 +130,19 @@ test('DNS page sends forward rule sets to a group and turns its new buttons off 
   assert.match(source, /rowButton\('action\.delete', function \(\) \{ deleteRule\(record\); \}, true\)/);
   assert.match(source, /rowButton\('action\.delete', function \(\) \{ deleteGroup\(record\); \}, true\)/);
 });
+
+test('DNS UI defines complete zh-CN/en-US parity and guards badInput, TTL order, multi-group latency and DOM leaks', () => {
+  const { messages } = pageFunctions('const messages = {', '// What the plugin uses', ['messages']);
+  assert.deepEqual(Object.keys(messages).sort(), ['en-US', 'zh-CN']);
+  assert.deepEqual(Object.keys(messages['zh-CN']).sort(), Object.keys(messages['en-US']).sort());
+  const ph = (s) => [...String(s).matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort().join(',');
+  for (const [k, zh] of Object.entries(messages['zh-CN'])) {
+    assert.equal(ph(messages['en-US'][k]), ph(zh), 'placeholder mismatch for ' + k);
+  }
+  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  assert.match(source, /el\.validity && el\.validity\.badInput/);
+  assert.match(source, /if \(minTtl > maxTtl\) throw new Error/);
+  assert.match(source, /if \(enabled && data\.url\) buttons\.push\(rowButton\('action\.update'/);
+  assert.doesNotMatch(source, /listenBody\.appendChild\(textNode\(/);
+  assert.match(source, /stats\.groups\.reduce/);
+});

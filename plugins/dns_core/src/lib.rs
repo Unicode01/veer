@@ -194,7 +194,11 @@ impl Plugin for DnsCore {
             }
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
-                match js::text(g(g(ctx, "action"), "id")).as_str() {
+                let id = js::text(g(g(ctx, "action"), "id"));
+                if msg.request_read_only() && matches!(id.as_str(), "flush_cache" | "refresh_lists") {
+                    bail!("read-only mode is on; run `veer readonly off` on the host before calling {id}");
+                }
+                match id.as_str() {
                     "status" => self.status(host),
                     "lookup" => self.lookup(&payload),
                     "flush_cache" => {
@@ -367,8 +371,10 @@ impl DnsCore {
             self.service = None;
             self.interfaces.clear();
             self.lists.clear();
+            self.forced.clear();
+            self.tried.clear();
             self.job = None;
-            for timer in [RETRY_TIMER, RESTART_TIMER, LISTS_TIMER] {
+            for timer in [ADDRESS_TIMER, RETRY_TIMER, RESTART_TIMER, LISTS_TIMER, lists::STEP_TIMER] {
                 host.timer_clear(timer)?;
             }
             return set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true);
@@ -390,7 +396,10 @@ impl DnsCore {
             }
         }
         let servers = groups.iter().flat_map(|group| group.upstream.servers.iter());
-        if let Some(own) = servers.clone().find(|server| listen.iter().any(|entry| entry.address.ip() == server.ip() && entry.address.port() == server.port())) {
+        if let Some(own) = servers
+            .clone()
+            .find(|server| listen.iter().any(|entry| config::canonical_ip(entry.address.ip()) == config::canonical_ip(server.ip()) && entry.address.port() == server.port()))
+        {
             bail!("upstream server {own} is this server's own address");
         }
         if settings.listen_interfaces.is_empty() {
@@ -524,7 +533,7 @@ impl DnsCore {
         }
         match number(state, "checked_at") {
             0 => now,
-            checked => checked + subscription.interval_hours * 3_600_000,
+            checked => checked.saturating_add(subscription.interval_hours.saturating_mul(3_600_000)),
         }
     }
 
@@ -635,7 +644,7 @@ impl DnsCore {
                 .ok()
                 .and_then(|records| records.into_iter().find(|record| record.key == key))
                 .map_or(24, |record| record.interval_hours);
-            let next_ok = now + interval_hours * 3_600_000;
+            let next_ok = now.saturating_add(interval_hours.saturating_mul(3_600_000));
             state["checked_at"] = json!(now);
             match finished {
                 Finished::Unchanged => {
@@ -663,10 +672,13 @@ impl DnsCore {
                     state["state"] = json!("error");
                     state["failures"] = json!(failures);
                     state["error"] = json!(error);
-                    state["next_at"] = json!(now + lists::retry_delay_ms(failures));
+                    state["next_at"] = json!(now.saturating_add(lists::retry_delay_ms(failures)));
                 }
             }
             set_record_if_changed(host, "list_state", key, &state, true)?;
+        } else if matches!(finished, Finished::Fetched { .. }) && js::text(g(&state, "url_hash")).is_empty() {
+            // The rule set was deleted or its subscription removed while the worker wrote the blob.
+            let _ = host.call("blob.delete", json!([{"key": lists::blob_key(key)}]));
         }
         self.apply(host)?;
         // The table this one replaced has been dropped by the service.
@@ -684,6 +696,9 @@ impl DnsCore {
         let keys: Vec<String> =
             records.iter().filter(|record| record.enabled && !record.url.is_empty() && (wanted.is_empty() || record.key == wanted)).map(|record| record.key.clone()).collect();
         if !wanted.is_empty() && keys.is_empty() {
+            if records.iter().any(|record| record.key == wanted && !record.enabled && !record.url.is_empty()) {
+                bail!("rule set {wanted} is disabled");
+            }
             bail!("rule set {wanted} has no subscription");
         }
         for key in keys {
@@ -727,8 +742,9 @@ impl DnsCore {
         let Some(wire_name) = wire::name_from_text(&name).filter(|wire_name| wire_name.len() > 1) else {
             bail!("{name:?} is not a host name");
         };
-        let type_text = js::text(js::or(g(payload, "type"), &json!("A")));
-        let Some(qtype) = wire::type_from_text(&type_text) else {
+        let raw_type = js::text(g(payload, "type"));
+        let type_text = if raw_type.trim().is_empty() { "A" } else { raw_type.trim() };
+        let Some(qtype) = wire::type_from_text(type_text) else {
             bail!("{type_text:?} is not a record type");
         };
         let Some(service) = self.service.as_ref().filter(|service| service.is_running()) else {

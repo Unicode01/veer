@@ -153,9 +153,13 @@ struct Client {
     writing: bool,
 }
 
-fn push_frame(output: &mut Vec<u8>, message: &[u8]) {
-    output.extend_from_slice(&(message.len() as u16).to_be_bytes());
+fn push_frame(output: &mut Vec<u8>, message: &[u8]) -> bool {
+    let Ok(len) = u16::try_from(message.len()) else {
+        return false;
+    };
+    output.extend_from_slice(&len.to_be_bytes());
     output.extend_from_slice(message);
+    true
 }
 
 impl Client {
@@ -172,6 +176,9 @@ impl Client {
         }
         if self.sent == self.output.len() {
             self.output.clear();
+            self.sent = 0;
+        } else if self.sent >= 65_536 {
+            self.output.drain(..self.sent);
             self.sent = 0;
         }
         if self.output.len() - self.sent > CLIENT_OUTPUT_LIMIT {
@@ -392,7 +399,7 @@ enum Step<'a> {
     /// The answer is in `Server::out`.
     Answered(Source),
     /// To the upstream group with this index.
-    Forward(Query<'a>, usize),
+    Forward(Box<Query<'a>>, usize),
     Dropped,
 }
 
@@ -627,6 +634,14 @@ impl Server {
         }
         let rules_changed = config.rules != self.config.rules;
         if rules_changed {
+            // Abort in-flight queries so pre-rule upstream answers cannot
+            // coalesce with post-rule requests or poison the cleared cache.
+            let ended: Vec<u64> = self.queries.keys().copied().collect();
+            for query in ended {
+                if let Some(pending) = self.queries.remove(&query) {
+                    self.fail(pending, now);
+                }
+            }
             // Counts follow their rule set by key.
             let old: HashMap<&str, u64> = self.config.rules.sets.iter().zip(&self.stats.rule_hits).map(|(set, hits)| (set.key.as_str(), *hits)).collect();
             self.stats.rule_hits = config.rules.sets.iter().map(|set| old.get(set.key.as_str()).copied().unwrap_or(0)).collect();
@@ -736,7 +751,7 @@ impl Server {
                     "answered": server.answered,
                     "failed": server.failed,
                     "timeouts": server.timeouts,
-                    "average_ms": if server.answered == 0 { 0.0 } else { (server.total_micros / server.answered) as f64 / 1000.0 },
+                    "average_ms": server.total_micros.checked_div(server.answered).map_or(0.0, |avg| avg as f64 / 1000.0),
                     "last_ms": server.last_micros as f64 / 1000.0,
                     "demoted": server.demoted(now),
                     })
@@ -845,7 +860,7 @@ impl Server {
                     return Step::Answered(Source::Blocked);
                 }
             }
-            return Step::Forward(query, group);
+            return Step::Forward(Box::new(query), group);
         };
         if udp && self.out.len() > asker.udp_limit() {
             wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
@@ -966,10 +981,13 @@ impl Server {
                         self.forward(&query, group, waiter, now).is_some()
                     }
                 };
-                if answered {
-                    push_frame(&mut client.output, &self.out);
+                if answered && !push_frame(&mut client.output, &self.out) {
+                    return false;
                 }
                 at += 2 + len;
+                if client.output.len() - client.sent > CLIENT_OUTPUT_LIMIT {
+                    return false;
+                }
             }
             client.input.drain(..at);
         }
@@ -980,8 +998,7 @@ impl Server {
         let Some(client) = self.clients.get_mut(&token) else {
             return;
         };
-        push_frame(&mut client.output, &self.out);
-        if !client.flush(self.poll.registry(), token) {
+        if !push_frame(&mut client.output, &self.out) || !client.flush(self.poll.registry(), token) {
             self.close_client(token);
         }
     }
