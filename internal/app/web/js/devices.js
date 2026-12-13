@@ -4,6 +4,12 @@
 
   // docs/DEVICES.md 7.3: two lists closer than this keep the last rates.
   const MIN_RATE_INTERVAL_MS = 1000;
+  // docs/DEVICES.md 8.3: limits in Mbit/s on the page, kbit/s in the API
+  // (at most 10,000,000 kbit/s).
+  const LIMIT_MAX_MBIT = 10000;
+  // docs/DEVICES.md 8.4: the managed networks are read again after this.
+  const MANAGED_NETWORKS_TTL_MS = 60000;
+  const IPV4_PATTERN = /^\d{1,3}(\.\d{1,3}){3}$/;
 
   function emptyRates() {
     return { at: 0, samples: new Map(), rates: new Map() };
@@ -39,6 +45,64 @@
   app.deviceDisplayName = function deviceDisplayName(device) {
     if (!device) return '';
     return String(device.hostname || (device.reservation && device.reservation.remark) || '');
+  };
+
+  // A limit field as kbit/s: empty or 0 is no limit. Returns { kbps } or
+  // { error } with an i18n key.
+  app.parseDeviceLimitMbit = function parseDeviceLimitMbit(text) {
+    const value = String(text == null ? '' : text).trim();
+    if (!value) return { kbps: 0 };
+    if (!/^\d+(\.\d+)?$/.test(value)) return { error: 'devices.limit.invalid' };
+    const mbit = Number(value);
+    const kbps = Math.round(mbit * 1000);
+    if (mbit > LIMIT_MAX_MBIT || (mbit > 0 && kbps === 0)) return { error: 'devices.limit.range' };
+    return { kbps };
+  };
+
+  // kbit/s as Mbit/s, at most three decimals: 10000 -> "10", 1500 -> "1.5".
+  app.formatDeviceMbit = function formatDeviceMbit(kbps) {
+    return String(Number(((Number(kbps) || 0) / 1000).toFixed(3)));
+  };
+
+  // The managed network a device sits on, by its lease's bridge or the
+  // interface it is seen on: only core managed networks have reservations.
+  app.deviceManagedNetwork = function deviceManagedNetwork(device, networks) {
+    if (!device) return null;
+    const names = [device.lease && device.lease.interface, device.interface].filter(Boolean);
+    if (!names.length) return null;
+    return (networks || []).find((network) => network && network.bridge && network.enabled !== false &&
+      network.ipv4_enabled !== false && names.includes(network.bridge)) || null;
+  };
+
+  // The address "固定 IP" offers: the lease's, else the first IPv4 address.
+  app.deviceReservationAddress = function deviceReservationAddress(device) {
+    if (!device) return '';
+    if (device.lease && device.lease.address) return device.lease.address;
+    return (device.addresses || []).find((address) => IPV4_PATTERN.test(address)) || '';
+  };
+
+  // The row's actions (docs/DEVICES.md 8.3): limit, block or unblock and
+  // clear while the table is on; reserve on a core managed network.
+  app.deviceActions = function deviceActions(device, context) {
+    const ctx = context || {};
+    const actions = [];
+    if (!device) return actions;
+    if (ctx.enabled) {
+      actions.push('limit', device.blocked ? 'unblock' : 'block');
+      if (device.blocked || Number(device.upload_kbps) > 0 || Number(device.download_kbps) > 0) actions.push('clear');
+    }
+    if (!device.reservation && app.deviceManagedNetwork(device, ctx.networks) && app.deviceReservationAddress(device)) actions.push('reserve');
+    return actions;
+  };
+
+  // The policy badge next to online/offline: { kind, limits } or null.
+  app.devicePolicyState = function devicePolicyState(device) {
+    if (!device) return null;
+    if (device.blocked) return { kind: 'blocked' };
+    const limits = [];
+    if (Number(device.upload_kbps) > 0) limits.push('↑' + app.formatDeviceMbit(device.upload_kbps));
+    if (Number(device.download_kbps) > 0) limits.push('↓' + app.formatDeviceMbit(device.download_kbps));
+    return limits.length ? { kind: 'limited', limits: limits.join(' ') } : null;
   };
 
   // Counters, rates and connections exist only for devices the terminal
@@ -121,6 +185,39 @@
     cell.appendChild(app.createNode('span', { text: '↑ ' + app.formatBytes(Number(device.upload_bytes) || 0) }));
     cell.appendChild(app.createNode('span', { text: '↓ ' + app.formatBytes(Number(device.download_bytes) || 0) }));
     return cell;
+  }
+
+  function deviceLabel(device) {
+    return app.deviceDisplayName(device) || device.mac;
+  }
+
+  function statusCell(device) {
+    const wrap = app.createNode('span', { className: 'device-status' });
+    wrap.appendChild(app.createBadgeNode(device.online ? 'badge-running' : 'badge-stopped', app.t(device.online ? 'devices.status.online' : 'devices.status.offline')));
+    const policy = app.state.devices.enabled ? app.devicePolicyState(device) : null;
+    if (policy && policy.kind === 'blocked') wrap.appendChild(app.createBadgeNode('badge-error', app.t('devices.policy.blocked')));
+    else if (policy) wrap.appendChild(app.createBadgeNode('badge-warning', app.t('devices.policy.limited', { limits: policy.limits })));
+    return app.createCell(wrap);
+  }
+
+  function actionsCell(device) {
+    const st = app.state.devices;
+    const actions = app.deviceActions(device, { enabled: !!st.enabled, networks: st.managedNetworks });
+    if (!actions.length) return app.createCell(dash(), 'cell-actions');
+    const pending = app.isRowPending('device', device.mac);
+    const readOnly = app.state.readOnly === true;
+    const dropdown = app.createActionDropdown(actions.map((action) => ({
+      className: 'btn-device-action',
+      text: app.t('devices.action.' + action),
+      dataset: { deviceAction: action, mac: device.mac },
+      disabled: pending
+    })), pending || readOnly);
+    if (readOnly) {
+      dropdown.title = app.t('devices.readOnly');
+      const trigger = dropdown.querySelector('.action-dropdown-trigger');
+      if (trigger) trigger.title = app.t('devices.readOnly');
+    }
+    return app.createCell(dropdown, 'cell-actions');
   }
 
   function kpi(label, value) {
@@ -208,16 +305,32 @@
       row.appendChild(app.createCell(counted(device) && device.connections != null
         ? app.createNode('span', { className: 'mono', text: Number(device.connections).toLocaleString() })
         : dash(), 'device-connections'));
-      row.appendChild(app.createCell(app.createBadgeNode(device.online ? 'badge-running' : 'badge-stopped', app.t(device.online ? 'devices.status.online' : 'devices.status.offline'))));
+      row.appendChild(statusCell(device));
+      row.appendChild(actionsCell(device));
       fragment.appendChild(row);
     });
     el.devicesBody.appendChild(fragment);
   };
 
+  // docs/DEVICES.md 8.4: which bridges are core managed networks.
+  async function refreshManagedNetworks() {
+    const st = app.state.devices;
+    const now = Date.now();
+    if (st.managedNetworksAt && now - st.managedNetworksAt < MANAGED_NETWORKS_TTL_MS) return;
+    st.managedNetworksAt = now;
+    try {
+      const list = await app.apiCall('GET', '/api/managed-networks');
+      st.managedNetworks = Array.isArray(list) ? list : [];
+    } catch (e) {
+      st.managedNetworksAt = 0;
+      if (e.message !== 'unauthorized') console.error('load managed networks:', e);
+    }
+  }
+
   app.loadDevices = async function loadDevices() {
     const st = app.state.devices;
     try {
-      const list = await app.apiCall('GET', '/api/devices?connections=1');
+      const [list] = await Promise.all([app.apiCall('GET', '/api/devices?connections=1'), refreshManagedNetworks()]);
       const at = Number(list && list.sampled_at_ms) || 0;
       // A late answer to an older request: keep the newer list.
       if (at && st.rates.at && at < st.rates.at) return;
@@ -231,7 +344,163 @@
     }
   };
 
-  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, rates: emptyRates() }, app.state.devices || {});
+  // ---- actions (docs/DEVICES.md 8) ----
+
+  function findDevice(mac) {
+    return (app.state.devices.data || []).find((device) => device.mac === mac) || null;
+  }
+
+  function errorMessage(e, action) {
+    return app.getValidationIssueMessage(e.payload, [action]) || app.translateValidationMessage(e.message);
+  }
+
+  // Runs one write for a row: the row's menu is off meanwhile, the list is
+  // read again after. Returns { value } on success, null after an error
+  // (shown as a toast unless onError takes it).
+  async function runRowAction(device, task, onError) {
+    app.setRowPending('device', device.mac, true);
+    app.renderDevicesTable();
+    try {
+      return { value: await task() };
+    } catch (e) {
+      if (e.message === 'unauthorized') return null;
+      if (typeof onError === 'function') onError(e);
+      else app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+      return null;
+    } finally {
+      app.setRowPending('device', device.mac, false);
+      await app.loadDevices();
+    }
+  }
+
+  // The API replaces the whole policy: the fields not changed keep their
+  // values.
+  function putPolicy(device, changes, onError) {
+    const policy = Object.assign({
+      upload_kbps: Number(device.upload_kbps) || 0,
+      download_kbps: Number(device.download_kbps) || 0,
+      blocked: !!device.blocked
+    }, changes);
+    return runRowAction(device, () => app.apiCall('PUT', '/api/devices/' + device.mac + '/policy', policy), onError);
+  }
+
+  async function blockDevice(device) {
+    const ok = await app.confirmAction({
+      title: app.t('devices.block.title'),
+      message: app.t('devices.block.message', { name: deviceLabel(device) }),
+      confirmText: app.t('devices.action.block'),
+      danger: true
+    });
+    if (!ok) return;
+    const done = await putPolicy(device, { blocked: true });
+    if (!done) return;
+    const evicted = done.value && done.value.evicted;
+    app.notify('success', evicted == null
+      ? app.t('devices.toast.blocked', { name: deviceLabel(device) })
+      : app.t('devices.toast.blockedEvicted', { name: deviceLabel(device), count: Number(evicted).toLocaleString() }));
+  }
+
+  async function unblockDevice(device) {
+    if (await putPolicy(device, { blocked: false })) app.notify('success', app.t('devices.toast.unblocked', { name: deviceLabel(device) }));
+  }
+
+  async function clearDevicePolicy(device) {
+    const done = await runRowAction(device, () => app.apiCall('DELETE', '/api/devices/' + device.mac + '/policy'));
+    if (done) app.notify('success', app.t('devices.toast.cleared', { name: deviceLabel(device) }));
+  }
+
+  async function reserveDevice(device) {
+    const network = app.deviceManagedNetwork(device, app.state.devices.managedNetworks);
+    const address = app.deviceReservationAddress(device);
+    if (!network || !address) return;
+    const ok = await app.confirmAction({
+      title: app.t('devices.reserve.title'),
+      message: app.t('devices.reserve.message', { address, name: deviceLabel(device), network: network.name || network.bridge }),
+      confirmText: app.t('devices.action.reserve')
+    });
+    if (!ok) return;
+    const done = await runRowAction(device, () => app.apiCall('POST', '/api/managed-network-reservations', {
+      managed_network_id: network.id,
+      mac_address: device.mac,
+      ipv4_address: address,
+      remark: app.deviceDisplayName(device)
+    }), (e) => app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'create') })));
+    if (done) app.notify('success', app.t('toast.created', { item: app.t('noun.managedNetworkReservation') }));
+  }
+
+  // The limit dialog.
+  let limitDevice = null;
+  let limitFocusReturn = null;
+
+  function openLimitDialog(device) {
+    const el = app.el;
+    if (!el.deviceLimitModal) return;
+    limitDevice = device.mac;
+    limitFocusReturn = document.activeElement;
+    el.deviceLimitTarget.textContent = deviceLabel(device);
+    el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
+    el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';
+    showLimitError('');
+    el.deviceLimitSubmitBtn.disabled = false;
+    el.deviceLimitModal.classList.add('active');
+    el.deviceLimitModal.setAttribute('aria-hidden', 'false');
+    el.deviceLimitUpload.focus();
+  }
+
+  function closeLimitDialog() {
+    const el = app.el;
+    if (!el.deviceLimitModal || !el.deviceLimitModal.classList.contains('active')) return;
+    el.deviceLimitModal.classList.remove('active');
+    el.deviceLimitModal.setAttribute('aria-hidden', 'true');
+    limitDevice = null;
+    if (limitFocusReturn && typeof limitFocusReturn.focus === 'function') limitFocusReturn.focus();
+    limitFocusReturn = null;
+  }
+
+  function showLimitError(message) {
+    app.el.deviceLimitError.textContent = message;
+    app.el.deviceLimitError.hidden = !message;
+  }
+
+  async function submitLimit() {
+    const el = app.el;
+    const device = limitDevice && findDevice(limitDevice);
+    if (!device || app.state.readOnly === true) return closeLimitDialog();
+    if (app.isRowPending('device', device.mac)) return undefined;
+    const up = app.parseDeviceLimitMbit(el.deviceLimitUpload.value);
+    const down = app.parseDeviceLimitMbit(el.deviceLimitDownload.value);
+    const bad = up.error || down.error;
+    if (bad) {
+      showLimitError(app.t(bad));
+      (up.error ? el.deviceLimitUpload : el.deviceLimitDownload).focus();
+      return;
+    }
+    el.deviceLimitSubmitBtn.disabled = true;
+    let failed = false;
+    const done = await putPolicy(device, { upload_kbps: up.kbps, download_kbps: down.kbps }, (e) => {
+      failed = true;
+      showLimitError(app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+    });
+    el.deviceLimitSubmitBtn.disabled = false;
+    if (failed || !done) return;
+    closeLimitDialog();
+    app.notify('success', app.t('devices.toast.limited', { name: deviceLabel(device) }));
+  }
+
+  function runDeviceAction(button) {
+    const device = findDevice(button.dataset.mac);
+    if (!device || app.state.readOnly === true || app.isRowPending('device', device.mac)) return;
+    switch (button.dataset.deviceAction) {
+      case 'limit': return openLimitDialog(device);
+      case 'block': return blockDevice(device);
+      case 'unblock': return unblockDevice(device);
+      case 'clear': return clearDevicePolicy(device);
+      case 'reserve': return reserveDevice(device);
+      default: return undefined;
+    }
+  }
+
+  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0 }, app.state.devices || {});
   Object.assign(app.el, {
     devicesBody: app.$('devicesBody'),
     devicesKpis: app.$('devicesKpis'),
@@ -240,8 +509,39 @@
     devicesFilterMeta: app.$('devicesFilterMeta'),
     clearDevicesFilter: app.$('clearDevicesFilter'),
     devicesPagination: app.$('devicesPagination'),
-    noDevices: app.$('noDevices')
+    noDevices: app.$('noDevices'),
+    deviceLimitModal: app.$('deviceLimitModal'),
+    deviceLimitForm: app.$('deviceLimitForm'),
+    deviceLimitTarget: app.$('deviceLimitTarget'),
+    deviceLimitUpload: app.$('deviceLimitUpload'),
+    deviceLimitDownload: app.$('deviceLimitDownload'),
+    deviceLimitError: app.$('deviceLimitError'),
+    deviceLimitCancelBtn: app.$('deviceLimitCancelBtn'),
+    deviceLimitSubmitBtn: app.$('deviceLimitSubmitBtn')
   });
+  if (app.el.devicesBody) {
+    app.el.devicesBody.addEventListener('click', (e) => {
+      const button = e.target.closest('.btn-device-action');
+      if (button && !button.disabled) runDeviceAction(button);
+    });
+  }
+  if (app.el.deviceLimitForm) {
+    app.el.deviceLimitForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitLimit();
+    });
+    app.el.deviceLimitForm.addEventListener('input', () => showLimitError(''));
+    app.el.deviceLimitCancelBtn.addEventListener('click', closeLimitDialog);
+    app.el.deviceLimitModal.addEventListener('click', (e) => {
+      if (e.target === app.el.deviceLimitModal) closeLimitDialog();
+    });
+    app.el.deviceLimitModal.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeLimitDialog();
+      }
+    });
+  }
   if (app.paginationConfig) {
     app.paginationConfig.devices = { container: app.el.devicesPagination, pageSizes: [25, 50, 100], render: () => app.renderDevicesTable() };
   }

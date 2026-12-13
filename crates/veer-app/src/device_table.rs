@@ -371,6 +371,9 @@ pub struct DeviceView {
     /// Its live flows in the dataplane, when the list counted them
     /// (docs/DEVICES.md 7.4): devices of the terminal table only.
     pub connections: Option<u64>,
+    /// The flow entries a policy write that blocked the device removed
+    /// (docs/DEVICES.md 8.2); only when it did evict.
+    pub evicted: Option<u64>,
 }
 
 /// The DHCPv4 lease a device holds.
@@ -423,6 +426,9 @@ impl DeviceView {
         });
         if let Some(connections) = self.connections {
             out["connections"] = serde_json::json!(connections);
+        }
+        if let Some(evicted) = self.evicted {
+            out["evicted"] = serde_json::json!(evicted);
         }
         if let Some(lease) = &self.lease {
             out["lease"] = serde_json::json!({
@@ -892,23 +898,33 @@ impl DeviceTable {
 
     /// `PUT /api/devices/{device}/policy`.
     pub fn put_policy(&self, net: &dyn DeviceNetwork, device: &str, policy: DevicePolicy, now: i64) -> Result<DeviceView, DeviceTableError> {
+        self.put_policy_change(net, device, policy, now).map(|(view, _)| view)
+    }
+
+    /// [`Self::put_policy`], also saying whether the write blocked a device
+    /// that was not blocked before (docs/DEVICES.md 8.2). The flag is in
+    /// the dataplane when this returns.
+    pub fn put_policy_change(&self, net: &dyn DeviceNetwork, device: &str, policy: DevicePolicy, now: i64) -> Result<(DeviceView, bool), DeviceTableError> {
         let device = parse_device_ref(device)?;
         if !self.enabled {
             return Err(DeviceTableError::Disabled);
         }
         let mut st = self.state.lock();
         let mac = DeviceTable::resolve(&st, net, device)?;
-        match st.devices.get_mut(&mac) {
+        let newly_blocked = match st.devices.get_mut(&mac) {
             Some(entry) => {
+                let was_blocked = entry.policy.blocked;
                 entry.policy = policy;
                 let index = entry.index;
                 st.map_op("write policy", |maps| maps.write_state(index, &policy.state()))?;
+                policy.blocked && !was_blocked
             }
             None => {
                 st.register(mac, policy, now)?;
+                policy.blocked
             }
-        }
-        self.finish_policy_change(&mut st, net, mac)
+        };
+        Ok((self.finish_policy_change(&mut st, net, mac)?, newly_blocked))
     }
 
     /// `DELETE /api/devices/{device}/policy`.
@@ -1125,8 +1141,25 @@ impl crate::procmgr::ProcessManager {
         if table.enabled() {
             self.attach_device_table_maps(table);
         }
-        let view = table.put_policy(host_device_network().as_ref(), device, policy, unix_now())?;
-        Ok(self.inventory_view(view))
+        let (view, newly_blocked) = table.put_policy_change(host_device_network().as_ref(), device, policy, unix_now())?;
+        let evicted = if newly_blocked { self.evict_blocked_device(&view.mac) } else { None };
+        let mut view = self.inventory_view(view);
+        view.evicted = evicted;
+        Ok(view)
+    }
+
+    /// docs/DEVICES.md 8.2: a device just blocked loses its flows, so its
+    /// connections end instead of resuming after an unblock. Runs after the
+    /// flag is in the dataplane (a packet meanwhile is dropped, it builds no
+    /// entry). A failure only logs: the block holds either way.
+    fn evict_blocked_device(&self, mac: &[u8; 6]) -> Option<u64> {
+        match self.evict_dataplane_flows(&serde_json::json!({ "client_mac": format_mac(mac) })) {
+            Ok(result) => Some(result.flows.max(0) as u64),
+            Err(err) => {
+                log::printf!("devices: evict the flows of blocked device {}: {err:#}", format_mac(mac));
+                None
+            }
+        }
     }
 
     /// `DELETE /api/devices/{device}/policy`.

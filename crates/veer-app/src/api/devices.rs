@@ -237,6 +237,82 @@ mod tests {
         }
     }
 
+    /// A kernel runtime that only evicts flows, and says how often.
+    struct EvictingRuntime {
+        evictions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::dataplane_policy::KernelPolicyRuntime for EvictingRuntime {
+        fn evict_flows(&self, _filter: &crate::dataplane_policy::FlowEvictFilter) -> anyhow::Result<crate::dataplane_policy::FlowEvictResult> {
+            self.evictions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::dataplane_policy::FlowEvictResult { flows: 3 })
+        }
+    }
+
+    impl crate::kernel_runtime::KernelRuleRuntime for EvictingRuntime {
+        fn available(&self) -> (bool, String) {
+            (true, String::new())
+        }
+        fn reconcile(&self, _rules: &[crate::model::Rule]) -> anyhow::Result<crate::kernel_runtime::KernelRuleApplyResults> {
+            Ok(Default::default())
+        }
+        fn snapshot_stats(&self) -> anyhow::Result<crate::kernel_runtime::KernelRuleStatsSnapshot> {
+            Ok(Default::default())
+        }
+        fn maintain(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn snapshot_assignments(&self) -> std::collections::BTreeMap<i64, String> {
+            Default::default()
+        }
+        fn close(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn as_policy(&self) -> Option<&dyn crate::dataplane_policy::KernelPolicyRuntime> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn a_block_evicts_the_flows_of_the_device_once() {
+        // docs/DEVICES.md 8.2. The MAC resolves through the neighbour table
+        // of the platform: Linux only; elsewhere the block stands and only
+        // logs that it could not evict.
+        let db = open_test_db();
+        let runtime = Arc::new(EvictingRuntime { evictions: Default::default() });
+        let pm = Arc::new(ProcessManager {
+            db: Some(db.db.clone()),
+            device_table: Some(DeviceTable::with_capacity(true, Some(db.db.clone()), 8, 1)),
+            kernel_runtime: Some(runtime.clone()),
+            ..ProcessManager::bare()
+        });
+        let evictions = || runtime.evictions.load(std::sync::atomic::Ordering::SeqCst);
+        let put = |body: &str| {
+            let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", body);
+            assert_eq!(code, 200, "{body}");
+            body
+        };
+        let body = put(r#"{"upload_kbps":1000}"#);
+        assert!(body.get("evicted").is_none(), "{body}");
+        let body = put(r#"{"upload_kbps":1000,"blocked":true}"#);
+        assert_eq!(body["blocked"], true);
+        if cfg!(target_os = "linux") {
+            assert_eq!((evictions(), body["evicted"].as_u64()), (1, Some(3)), "{body}");
+        } else {
+            assert_eq!(evictions(), 0);
+            assert!(body.get("evicted").is_none(), "{body}");
+        }
+        let calls = evictions();
+        // Already blocked, a new limit, an unblock: no eviction.
+        for body in [r#"{"upload_kbps":1000,"blocked":true}"#, r#"{"blocked":true}"#, r#"{"upload_kbps":1000}"#] {
+            let body = put(body);
+            assert!(body.get("evicted").is_none(), "{body}");
+        }
+        let (code, _) = call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:01/policy", "");
+        assert_eq!(code, 200);
+        assert_eq!(evictions(), calls);
+    }
+
     /// A kernel runtime that only counts flows by terminal index.
     struct TerminalFlows {
         /// None: an engine that keeps no terminals.

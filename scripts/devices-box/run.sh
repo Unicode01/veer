@@ -11,11 +11,15 @@
 #   rates      rates.sh: connection counts against connections held open,
 #              the page's rates against the wire, the daemon's CPU while
 #              the page polls (docs/DEVICES.md 7.7); about 9 minutes
+#   block      block.sh: a block cuts live TCP and UDP within a second and
+#              tears the connections down, an unblock lets new ones in at
+#              once, a 10 Mbit/s limit set through the API (docs/DEVICES.md
+#              8.6); about 2 minutes
 #
 # Staged next to this file:
 #
 #   inventory.sh, dhcpclient.py, this directory's files
-#   rates.sh, rates.py, flows.py
+#   rates.sh, rates.py, flows.py, block.sh
 #   netns_wrap.sh                crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                         the daemon (static musl build, with its eBPF
 #                                objects: VEER_EBPF_OBJECT_DIR at build time)
@@ -24,9 +28,9 @@
 #                                machine's triple (the probe plugin)
 #
 # The machine needs python3 (with sqlite3), curl and ping; rates also
-# iperf3 and ethtool.
+# iperf3 and ethtool; block iperf3.
 #
-# usage: run.sh [inventory|rates]
+# usage: run.sh [inventory|rates|block]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -36,8 +40,9 @@ RUN=${1:-inventory}
 case $RUN in
 inventory) SCRIPT=inventory.sh ;;
 rates) SCRIPT=rates.sh ;;
+block) SCRIPT=block.sh ;;
 *)
-	echo "usage: run.sh [inventory|rates]"
+	echo "usage: run.sh [inventory|rates|block]"
 	exit 2
 	;;
 esac

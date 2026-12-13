@@ -86,6 +86,27 @@
         </div>
     </div>
 
+    <div id="deviceLimitModal" class="modal device-limit-modal" aria-hidden="true">
+        <form id="deviceLimitForm" class="modal-content device-limit-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceLimitTitle" aria-describedby="deviceLimitHint" novalidate>
+            <h2 id="deviceLimitTitle" data-i18n="devices.limit.title">Rate limit</h2>
+            <p id="deviceLimitTarget" class="device-limit-target mono"></p>
+            <label class="device-limit-field" for="deviceLimitUpload">
+                <span data-i18n="devices.limit.upload">Upload (Mbit/s)</span>
+                <input type="text" id="deviceLimitUpload" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-placeholder="devices.limit.unlimited" placeholder="No limit">
+            </label>
+            <label class="device-limit-field" for="deviceLimitDownload">
+                <span data-i18n="devices.limit.download">Download (Mbit/s)</span>
+                <input type="text" id="deviceLimitDownload" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-placeholder="devices.limit.unlimited" placeholder="No limit">
+            </label>
+            <p id="deviceLimitHint" class="device-limit-hint" data-i18n="devices.limit.hint">Empty or 0: no limit. Applies to IPv4 traffic through Egress NAT only.</p>
+            <p id="deviceLimitError" class="device-limit-error" role="alert" hidden></p>
+            <div class="confirm-actions">
+                <button type="button" id="deviceLimitCancelBtn" class="btn-cancel" data-i18n="common.cancel">Cancel</button>
+                <button type="submit" id="deviceLimitSubmitBtn" data-i18n="common.save">Save</button>
+            </div>
+        </form>
+    </div>
+
     <div id="pluginManagerModal" class="modal plugin-manager-modal" aria-hidden="true">
         <div class="modal-content plugin-manager-dialog" role="dialog" aria-modal="true" aria-labelledby="pluginManagerTitle" aria-describedby="pluginManagerMeta">
             <div class="plugin-manager-header">
@@ -1088,6 +1109,7 @@
                                 <th class="sortable" data-table="devices" data-sort="total" data-i18n="devices.col.total">Total</th>
                                 <th class="sortable" data-table="devices" data-sort="connections" data-i18n="devices.col.connections">Connections</th>
                                 <th class="sortable" data-table="devices" data-sort="online" data-i18n="common.status">Status</th>
+                                <th data-i18n="common.actions">Actions</th>
                             </tr>
                         </thead>
                         <tbody id="devicesBody"></tbody>
@@ -1280,21 +1302,21 @@
     </div>
 
     <script defer src="js/core.js?v=20261102-5"></script>
-    <script defer src="js/i18n.js?v=20261213-1"></script>
+    <script defer src="js/i18n.js?v=20261214-1"></script>
     <script defer src="js/ui.js?v=20261213-1"></script>
     <script defer src="js/rules.js?v=20261102-3"></script>
     <script defer src="js/sites.js?v=20261102-2"></script>
     <script defer src="js/ranges.js?v=20261102-2"></script>
     <script defer src="js/egress_nats.js?v=20261102-2"></script>
     <script defer src="js/ipv6_assignments.js?v=20261102-2"></script>
-    <script defer src="js/devices.js?v=20261213-1"></script>
+    <script defer src="js/devices.js?v=20261214-1"></script>
     <script defer src="js/managed_networks.js?v=20261102-3"></script>
     <script defer src="js/workers.js?v=20261102-2"></script>
     <script defer src="js/plugins.js?v=20261102-55"></script>
     <script defer src="js/plugin_manager.js?v=20261102-3"></script>
     <script defer src="js/stats.js?v=20261102-4"></script>
     <script defer src="js/patchbay.js?v=20261213-1"></script>
-    <script defer src="js/auth.js?v=20261120-3"></script>
+    <script defer src="js/auth.js?v=20261214-1"></script>
     <script defer src="js/init.js?v=20261213-1"></script>
 </body>
 </html>
