@@ -23,6 +23,9 @@ pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
 pub mod dataplane_policy;
+pub mod device_inventory;
+#[cfg(target_os = "linux")]
+pub mod device_inventory_linux;
 pub mod device_table;
 #[cfg(target_os = "linux")]
 pub mod device_table_linux;
@@ -172,6 +175,7 @@ pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
 pub mod plugin_control_dataplane_policy;
+pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;

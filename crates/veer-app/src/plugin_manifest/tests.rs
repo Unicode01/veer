@@ -388,3 +388,17 @@ fn pipeline_attachment_decodes_flow_cache() {
     decoder.decode(&mut spec).unwrap();
     assert_eq!(spec.flow_cache, "new_flows");
 }
+
+/// `devices.read` is a control permission of its own (docs/DEVICES.md 6.8).
+#[test]
+fn devices_read_is_a_control_permission() {
+    assert!(valid_plugin_control_permission("devices.read"));
+    assert!(!valid_plugin_control_permission("devices.write"));
+    assert!(!valid_plugin_control_permission("devices"));
+    let mut control = crate::model::PluginControl { main: "control.js".to_string(), permissions: vec!["devices.read".to_string()].into(), ..Default::default() };
+    normalize_plugin_control(&mut control).unwrap_or_else(|err| panic!("devices.read: {err:#}"));
+    assert_eq!(control.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["devices.read"]);
+    let mut control = crate::model::PluginControl { main: "control.js".to_string(), permissions: vec!["devices.write".to_string()].into(), ..Default::default() };
+    let err = normalize_plugin_control(&mut control).unwrap_err();
+    assert!(format!("{err:#}").starts_with("permission \"devices.write\" must be one of"), "{err:#}");
+}

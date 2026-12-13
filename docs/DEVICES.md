@@ -1,6 +1,6 @@
 # 终端表
 
-状态：2c（数据面终端表、按终端限速和断流的接口）设计，实现中。终端清单（4a）和终端页面（4b、4c）在这份文档上续写。
+状态：2c（数据面终端表、按终端限速和断流的接口）已完成，见第 1 到 5 节；终端清单（4a）见第 6 节；终端页面（4b、4c）在这份文档上续写。
 
 ## 1. 目标与范围
 
@@ -277,3 +277,140 @@ clang 14、18、21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × �
 - 快路径函数编两份（带终端表和不带），按开关选一份：没有变化，两份仍在同一个程序里，寄存器分配照样互相影响。
 
 要让关闭时和基线逐条指令相同，带终端表的代码就不能和原有代码编进同一个程序。连接缓存的入口程序里除了快路径还内联着已有连接的处理函数，这些函数也有终端表的判断，所以只能整个对象再编一份不带终端表的，按开关选一份加载：二进制多约 8 MB，和“每个引擎一个对象、设置在加载时折叠”的做法相反。这一步没有做。
+
+## 6. 终端清单（4a）
+
+### 6.1 目标
+
+`GET /api/devices` 列出路由器知道的每一台 LAN 终端，不管终端表（`device_table`）开没开；插件用 `devices.list` 拿到同一份清单。终端表仍然只负责计数、限速和断流：它关着的时候清单照样有名字、地址、端口和在线状态，只是计数为 0、策略不能写。
+
+### 6.2 来源
+
+五处，都按 MAC 合并：
+
+| 来源 | 带来什么 |
+|---|---|
+| 终端表（开启时），否则数据库里存着的终端 | 计数、策略、首次和最后见到的时间 |
+| LAN 接口的邻居表（IPv4 和 IPv6） | 所在接口、地址、是否在线 |
+| DHCPv4 租约（各 LAN 的 DHCP 服务内存里） | 租到的地址、到期时间、主机名 |
+| DHCPv4 保留（LAN 配置） | 保留的地址、备注 |
+| 网桥转发表 | 所在的网桥成员口 |
+
+清单的 LAN 接口是两组的并集：已启用的 Egress NAT 条目的 `parent_interface`（终端表登记用的那一组，第 3.2 节），以及开着 DHCPv4 服务的网桥。终端表的登记范围不变，只有第一组。
+
+清单是按需算的：每次调用读一遍邻居表（每个 LAN 接口、每个地址族一次 dump）、一遍网桥转发表、各 DHCP 服务的租约。没有常驻的线程、定时器和缓存，没人调用时没有开销。
+
+### 6.3 合并规则
+
+- 终端集合是各来源里出现过的单播 MAC 的并集，按 MAC 排序输出。
+- `interface`、`addresses`、`online` 只取自邻居表（状态不是 INCOMPLETE、FAILED 的表项，与第 3.2 节相同）：`online` 为真就是这台终端在某个 LAN 接口上有这样的表项。一个 MAC 的 IPv4 地址和所有 IPv6 地址（链路本地、全球单播、临时地址）都归到这一台终端，`addresses` 里 IPv4 在前，IPv6 在后，各自按地址排序。终端在两个 LAN 接口上都有表项时，`interface` 取名字排序在前的那个。
+- `port`：`interface` 是网桥时，转发表里这个网桥学到这个 MAC 的成员口（不算 permanent 表项和设备自己的地址过滤表项；有多条时取最近更新的）。不是网桥或没学到时为空。
+- 租约：只算已经 ACK 过、没有到期的租约，OFFER 阶段占住的地址不算。租约的 MAC 是报文里的 `chaddr`。一个 MAC 有多条租约（两个 LAN，或换过 client id）时，选所在网桥等于 `interface` 的那条，没有就选最晚到期的。
+- 保留：一个 MAC 在多个 LAN 上都有保留时，选所在网桥等于 `interface` 的那条，没有就选网桥名排序在前的。
+- `hostname`：选中的租约里的主机名；它没有就取这个 MAC 其他租约里最晚到期的那个非空主机名。
+- 终端表里没有的终端（只从邻居、租约或保留来的）：计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，邻居表里的终端在列出时登记进终端表（原有行为）；只在租约或保留里出现的不登记，不占编号。给它写策略（`PUT`，按 MAC）照常登记。
+- `sources` 按固定顺序列出这台终端来自哪些来源：`table`、`neighbour`、`lease`、`reservation`。
+
+### 6.4 在线状态怎么保持准确
+
+内核只在用到一条邻居表项时才确认它，而数据面的快路径不经过内核的邻居层，所以一台离开的终端的表项会停在 STALE，一台正在用的终端也可能长期是 STALE。
+
+数据面挂着的网桥上已经有保活（最长 60 秒一次，让内核确认 STALE 表项，见 `kernel_bridge_neighbor_keepalive_linux.rs`）。清单再补一步：列出时让内核确认各 LAN 接口上的 STALE 表项（同一个做法，`NTF_USE`），整个进程最多 30 秒做一次。内核随后探测：有回应的回到 REACHABLE，没有回应的大约 8 秒后变成 FAILED，从清单的在线终端里消失。
+
+所以页面开着（或插件在轮询）时，离开的终端会变成离线，没人看时不发探测。要多久取决于终端离开时表项的状态：已经是 STALE 的，下一次确认（最多等 30 秒）之后大约 8 秒；还是 REACHABLE 的（刚有过往来，比如刚续过租），内核要先等它的可达时间过去（默认 15 到 45 秒之间随机）才变成 STALE，再等下一次确认，最长约 85 秒。测试机上一台刚 ping 过路由器的终端拔线后 71 秒变成离线（第 6.9 节）。STALE 表项在探测有结果之前算在线，避免空闲的终端一闪一闪。
+
+### 6.5 DHCPv4 租约多记的内容
+
+租约原来只记地址和到期时间。现在多记：
+
+- MAC：请求报文的 `chaddr`（租约的键是 client id，没有 client id 时才是 `chaddr`，所以要单独记）。
+- 主机名：请求报文的 option 12。去掉结尾的 NUL 之后必须是 1 到 63 字节的合法 UTF-8，不含控制字符，否则当作没有。续租报文不带 option 12 时保留原来的主机名。
+- 是否已 ACK。
+
+主机名是终端自己报的，不可信：接口原样给出，页面只能当文本显示；用它生成域名的一方要自己按域名规则再检查。
+
+### 6.6 租约跨重启保存
+
+租约只在内存里，daemon 重启（包括热更新）后是空的，终端要到续租（租期 24 小时，一半时续租）才重新出现在租约里，主机名在这之前一直是空的。所以租约要保存：
+
+- core 数据库加一张表 `dhcpv4_leases`：网桥、client key（十六进制）、MAC、地址、主机名、到期时间（Unix 秒），主键是（网桥，client key）。
+- daemon 正常退出（包括热更新）时把所有已 ACK、未到期的租约写一遍，一个事务，整表替换。不做周期写入，空闲时没有磁盘 I/O；daemon 崩溃会丢掉上次保存以来的新租约，和今天重启后的情形一样。
+- 启动时读这张表，在 DHCP 服务开始应答之前交给它：某个网桥的服务建起来时装入这个网桥的租约。已到期的丢弃；到期时间比现在晚 24 小时以上的（时钟跳过）截到 24 小时；两条租约占同一个地址时只留先读到的一条。
+- 装入的租约和运行中产生的租约没有区别：地址被占住直到到期，池子或保留改了之后不再合用的租约在这个终端下次请求时按原有逻辑换掉。
+
+这也让重启后的地址分配更稳：没续租的终端的地址不会被分给别人。
+
+### 6.7 接口
+
+`GET /api/devices` 的每个终端对象在原有字段之外增加：
+
+```json
+{
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "interface": "br-lan",
+  "port": "lan2",
+  "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
+  "online": true,
+  "hostname": "printer",
+  "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
+  "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
+  "sources": ["table", "neighbour", "lease", "reservation"]
+}
+```
+
+- `port`、`hostname` 没有时是空串；`lease`、`reservation` 没有时省略。
+- 原有字段的含义不变：`interface`、`addresses` 仍取自当前邻居表，终端不在线时为空；`enabled` 仍表示终端表是否开启。
+- 终端表关闭时，原来只列数据库里存着的终端，现在列出合并后的全部终端。
+- `PUT`、`DELETE /api/devices/{device}/policy` 返回的终端对象带同样的字段。`{device}` 给 IP 地址时的解析不变（按邻居表）。
+
+### 6.8 插件接口 `devices.list`
+
+`devices.list()` 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`devices`）。需要新权限 `devices.read`：清单里有 LAN 上每台设备的 MAC、地址和主机名，不能随别的权限附带给出。SDK 契约版本加一。
+
+没有事件：要跟踪变化的插件自己按需调用。调用会触发第 6.4 节的探测（进程级 30 秒一次的限制对 API 和插件一起算）。
+
+### 6.9 测试与验收（4a）
+
+验收标准：租约、保留、邻居三处来源合并正确；一台终端的多个 IPv6 地址归到同一项。
+
+#### 测试机验收
+
+脚本 `scripts/devices-box`（`run.sh inventory`，约 4 分钟），测试机 Debian 12、内核 6.12.117，用带 4a 的 release daemon。拓扑：
+
+- lan_core 的 LAN `br-lan`（192.168.1.1/24、2001:db8:1::1/64，开 DHCPv4），成员口 lan0、lan1、lan3；
+- core 托管网络 `br-m`（192.168.50.1/24，开 DHCPv4），成员口 lan2，两条保留：c2 的 MAC → 192.168.50.20（备注 printer），一个不存在的 MAC → 192.168.50.21（备注 absent）；
+- 每个成员口后面一个终端 netns，MAC 固定，用脚本自带的 DHCPv4 客户端（`dhcpclient.py`，只用标准库）。
+
+终端：
+
+- c0（lan0）租约带主机名 laptop-a，另外手配两个 IPv6 地址 2001:db8:1::a、::b，各从这个源地址 ping 一次路由器；
+- c1（lan1）租约带主机名 phone-b，client id 不是自己的 MAC；
+- c3（lan3）只发 DISCOVER，拿到 OFFER 但不请求；
+- c2（lan2）租约带主机名 printer-c，应拿到保留的地址。
+
+探针插件是 SDK 的 echo 示例，声明 `devices.read`，用它的 `host_call` 动作转调 `devices.list`。
+
+结果：53 项检查全部通过，daemon 日志没有 panic，测完宿主上只剩 lo 和 ens18。
+
+- 终端表关闭时：清单正好是 c0、c1、c2 和只有保留的那台，按 MAC 排序；只拿到 OFFER 的 c3 不在里面。`enabled` 为 false。
+- c0：在 br-lan 上、端口 lan0、在线；`addresses` 依次是租到的 IPv4、2001:db8:1::a、2001:db8:1::b，后面只有链路本地地址；主机名 laptop-a，租约的接口和地址正确；`sources` 是 neighbour、lease，没有 reservation。
+- c1：client id 不是 MAC 也能按 MAC 合并，端口 lan1，主机名 phone-b，第一个地址就是租约地址。
+- c2：在 br-m 上、端口 lan2，租到保留的 192.168.50.20；保留的接口、地址、备注都在；`sources` 是 neighbour、lease、reservation。
+- 只有保留的终端：离线，接口、地址、端口、主机名为空，没有租约，计数为 0，`first_seen` 为空，`sources` 只有 reservation。
+- 正常停止时 `dhcpv4_leases` 表里正好三行（两个网桥，各带 MAC 和主机名）。终端表打开后冷启动，日志 "restored 2 of 2 saved lease(s)"（br-lan）和 "restored 1 of 1"（br-m）；任何终端续租之前，清单里主机名和租约就都在。这时邻居表里的三台终端 `sources` 多了 table，`first_seen` 有值；只有保留的那台不登记进终端表。
+- c0 用不带主机名的报文续租：地址不变，主机名仍是 laptop-a。
+- `devices.list`（经探针插件）与 `GET /api/devices` 返回相同的终端、主机名、接口、端口、来源、租约和保留。
+- 热重启后：日志再出现两条 restored，清单与冷启动后相同。
+- c1 拔线（netns 里 eth0 down），每 2 秒列一次：两次运行分别在 71 秒、39 秒后显示离线（它刚 ping 过路由器，表项还是 REACHABLE，见第 6.4 节），之后仍以 table、lease 两个来源留在清单里，主机名还在。
+- 一次 `GET /api/devices`（4 台终端、2 个 LAN 网桥，第一次之后）：20 次的中位数 1.36 ms，最大 1.89 ms（curl 的总时间，含 HTTP）。
+
+#### 自动测试
+
+- 测试机（Linux，root，私有 netns 里）：
+  - veer_app 单元 2021 项、veer_netservice 81 项（包括只在 Linux 跑的 `manager_restores_saved_leases_when_the_server_is_created`）、veer_managednet 49 项、veer_store 9 项、db_schema_test 13 项，全部通过；
+  - veer_netservice 和 veer_managednet 的特权测试 4 + 8 项通过；
+  - 新的 root 测试 `root_device_inventory_merges_neighbours_and_the_learned_port` 通过；
+  - 相关的 root 组：root_device_table 3、hot_restart 22、root_egress_nat 14、root_plugin_control 5、root_plugin_host 2、root_plugin_lan 2、root_ipv6_assignment 2、root_policy_egress 3，全部通过。veer_managednet 的 Go 夹具测试和 root_plugin_lan 第一次失败，原因是测试机上没放夹具文件和 wan_core 插件，补上后通过。
+- Windows：`riir_test --workspace` 2317 项通过、0 失败（4a 之前 2284 项）；clippy（`-D clippy::correctness`）通过。
+
+没有跑的：插件 gate；XDP 引擎下的清单（清单不读数据面，只读邻居表、网桥转发表和 DHCP 服务，与引擎无关）。

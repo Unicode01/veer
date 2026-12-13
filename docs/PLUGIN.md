@@ -1160,6 +1160,17 @@ let items = host.call("net.qdisc.list", json!([{"interface": "eth0", "stats": tr
 let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
 ```
 
+### 终端清单（`devices.list`）
+
+```rust
+let list = host.call("devices.list", json!([]))?;
+```
+
+- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`devices`），字段见 [API.md](API.md) 第 11.1 节：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。
+- 需要 `devices.read` 权限。清单里有 LAN 上每台设备的 MAC、地址和主机名，这个权限不随其他权限附带。
+- 没有对应的事件，要跟踪变化的插件按需调用。调用会让内核确认 LAN 接口上过期的邻居，整个进程 30 秒最多一次，与 API 一起算。
+- 不需要额外的 feature；SDK 契约版本 26 起提供。
+
 ### 受控 network namespace 与 TUN/TAP
 
 插件不能直接调用 `setns`、打开 `/dev/net/tun` 或获得设备 FD。主进程提供 `net.namespace.get/list/ensure/delete/release/owned` 与 `net.tuntap.ensure/close/read/write/list/owned`；只有插件创建且持有 ownership 的 namespace 可以删除，使用白名单内已有 namespace 不会自动取得所有权。`net.link/addr/route/rule/neigh` 请求以及 `net.l2/udp/socket` 请求都可带 `namespace`；Socket 和 Raw L2 FD 在目标 namespace 内创建，之后由宿主持有。批量路由、规则或邻居事务的所有成员必须位于同一 namespace，避免伪装成跨 namespace 原子提交。

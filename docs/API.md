@@ -401,7 +401,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 ### 终端表
 
-- `GET /api/devices`：LAN 上的终端（按 MAC）及其计数、限速和断流状态。
+- `GET /api/devices`：路由器知道的 LAN 终端（按 MAC），合并终端表、邻居表、DHCPv4 租约和保留地址，带计数、限速和断流状态。
 - `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
 - `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
 
@@ -2020,7 +2020,13 @@ perf report
     {
       "mac": "aa:bb:cc:dd:ee:ff",
       "interface": "br-lan",
-      "addresses": ["192.168.1.50", "fe80::a8bb:ccff:fedd:eeff"],
+      "port": "lan2",
+      "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
+      "online": true,
+      "hostname": "printer",
+      "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
+      "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
+      "sources": ["table", "neighbour", "lease", "reservation"],
       "upload_bytes": 18234112,
       "download_bytes": 902113280,
       "upload_packets": 91200,
@@ -2037,11 +2043,18 @@ perf report
 }
 ```
 
-- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。
+- 列表合并四个来源，按 MAC 排序：终端表（开启时）或数据库里存着的终端、LAN 接口的邻居表、DHCPv4 服务器已确认且未过期的租约、托管网络的 DHCPv4 保留地址。LAN 接口是 Egress NAT 的入口接口加上开了 DHCPv4 的网桥。合并规则见 [DEVICES.md](DEVICES.md) 第 6 节。
+- `sources` 列出终端来自哪些来源，顺序固定为 `table`、`neighbour`、`lease`、`reservation`。
+- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。`addresses` 先 IPv4 后 IPv6，各自按地址排序。`online` 表示某个 LAN 接口的邻居表里有它。
+- `port` 是 `interface` 为网桥时，网桥学到该终端所在的成员端口；不是网桥或没学到时为空串。
+- `hostname` 是终端在 DHCPv4 请求里带的主机名（选项 12），没有时为空串。
+- `lease` 是终端的 DHCPv4 租约（`interface` 是 DHCPv4 服务器所在的网桥），`reservation` 是它的保留地址；没有时省略这两个字段。
+- 不在终端表里的终端计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，LAN 接口邻居表里的终端照旧登记进终端表；只出现在租约或保留地址里的终端不登记。
+- 列表时会先让内核确认 LAN 接口上过期（STALE）的邻居，整个进程 30 秒最多一次（API 和插件的 `devices.list` 一起算）。
 - 计数是累计值：数据库里保存的基数加上本次运行数据面里的数。字节数是线路上的 IPv4 字节数，包数是线路上的包数（GSO 大包按分段计）；`*_dropped` 是因断流或超限丢弃的包数。
 - `upload_kbps`、`download_kbps` 为 0 表示不限速。
 - `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
-- 终端表关闭时 `enabled` 为 `false`，`devices` 列出数据库里存着的终端和策略，计数是上次保存的值。
+- 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
 
 ### 11.2 设置终端策略
 
@@ -2053,7 +2066,7 @@ perf report
 { "upload_kbps": 0, "download_kbps": 10000, "blocked": false }
 ```
 
-整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1）。
+整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1，带同样的合并字段）。
 
 | 状态 | 情况 |
 |---|---|

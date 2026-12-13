@@ -167,4 +167,71 @@ mod tests {
         let (code, _) = call(None, None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", "{}");
         assert_eq!(code, 409);
     }
+
+    /// A managed network runtime with one lease and one reservation.
+    struct LeaseRuntime;
+
+    impl crate::managed_network_runtime::ManagedNetworkRuntime for LeaseRuntime {
+        fn reconcile(&self, _items: &[crate::model::ManagedNetwork], _reservations: &[crate::model::ManagedNetworkReservation]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn snapshot_status(&self) -> std::collections::BTreeMap<i64, crate::managed_network_runtime::ManagedNetworkRuntimeStatus> {
+            Default::default()
+        }
+        fn close(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn dhcpv4_leases(&self) -> Vec<crate::managed_network_runtime::ManagedNetworkDHCPv4LeaseRecord> {
+            vec![crate::managed_network_runtime::ManagedNetworkDHCPv4LeaseRecord {
+                bridge: "br-lan".into(),
+                client_key: vec![1],
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                ip: "192.168.1.50".into(),
+                hostname: "phone".into(),
+                expires_at: 1_800_000_000,
+            }]
+        }
+        fn dhcpv4_configs(&self) -> Vec<crate::managed_network_runtime::ManagedNetworkDHCPv4Config> {
+            vec![crate::managed_network_runtime::ManagedNetworkDHCPv4Config {
+                bridge: "br-lan".into(),
+                reservations: vec![veer_managednet::DHCPv4Reservation { mac_address: "AA:BB:CC:DD:EE:01".into(), ipv4_address: "192.168.1.20".into(), remark: "printer".into() }],
+                ..Default::default()
+            }]
+        }
+    }
+
+    #[test]
+    fn the_list_merges_the_inventory_whether_or_not_the_table_is_on() {
+        for enabled in [false, true] {
+            let db = open_test_db();
+            let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), device_table: Some(DeviceTable::with_capacity(enabled, Some(db.db.clone()), 8, 1)), managed_network_runtime: Some(Arc::new(LeaseRuntime)), ..ProcessManager::bare() });
+            if enabled {
+                let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", r#"{"blocked":true}"#);
+                assert_eq!(code, 200, "{body}");
+                // The policy answer carries the inventory fields.
+                assert_eq!(body["reservation"], serde_json::json!({"interface": "br-lan", "address": "192.168.1.20", "remark": "printer"}));
+                assert_eq!(body["sources"], serde_json::json!(["table", "reservation"]));
+            } else {
+                veer_store::upsert_device(&db.db, &veer_store::DeviceRecord { mac: "aa:bb:cc:dd:ee:01".into(), device_index: 1, blocked: true, ..Default::default() }).unwrap();
+            }
+            let (code, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+            assert_eq!((code, body["enabled"].as_bool()), (200, Some(enabled)), "{body}");
+            let devices = body["devices"].as_array().cloned().unwrap_or_default();
+            assert_eq!(devices.len(), 2, "{body}");
+            let stored = &devices[0];
+            assert_eq!((stored["mac"].as_str(), stored["blocked"].as_bool()), (Some("aa:bb:cc:dd:ee:01"), Some(true)));
+            assert_eq!(stored["sources"], serde_json::json!(["table", "reservation"]));
+            assert_eq!(stored["reservation"]["remark"], "printer");
+            assert!(stored.get("lease").is_none());
+            assert_eq!((stored["online"].as_bool(), stored["port"].as_str(), stored["hostname"].as_str()), (Some(false), Some(""), Some("")));
+            let leased = &devices[1];
+            assert_eq!(leased["mac"], "aa:bb:cc:dd:ee:02");
+            assert_eq!(leased["sources"], serde_json::json!(["lease"]));
+            assert_eq!(leased["hostname"], "phone");
+            assert_eq!(leased["lease"], serde_json::json!({"interface": "br-lan", "address": "192.168.1.50", "expires_at": "2027-01-15T08:00:00Z"}));
+            assert!(leased.get("reservation").is_none());
+            assert_eq!((leased["upload_bytes"].as_u64(), leased["first_seen"].as_str(), leased["interface"].as_str()), (Some(0), Some(""), Some("")));
+            assert_eq!(leased["addresses"], serde_json::json!([]));
+        }
+    }
 }

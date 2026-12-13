@@ -17,7 +17,7 @@ use veer_sys::netlink::{self, Addr, Bridge, Link, LinkAttrs, LinkKind};
 use veer_sys::nlretry;
 
 use crate::gostd::{filepath, path_error};
-use crate::runtime::{DHCPv4Config, DHCPv4RuntimeState, IPv4AddressSpec, InterfaceSpec, NetOps};
+use crate::runtime::{DHCPv4Config, DHCPv4LeaseRecord, DHCPv4RuntimeState, IPv4AddressSpec, InterfaceSpec, NetOps};
 use crate::types::{normalize_managed_network_bridge_mode, BRIDGE_MODE_CREATE, BRIDGE_MODE_EXISTING};
 
 struct LinuxNetOps {
@@ -92,6 +92,14 @@ impl NetOps for LinuxNetOps {
 
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, DHCPv4RuntimeState> {
         self.dhcpv4.snapshot()
+    }
+
+    fn snapshot_managed_network_dhcpv4_leases(&self) -> Vec<DHCPv4LeaseRecord> {
+        self.dhcpv4.leases()
+    }
+
+    fn restore_managed_network_dhcpv4_leases(&self, records: Vec<DHCPv4LeaseRecord>) {
+        self.dhcpv4.restore(records);
     }
 }
 

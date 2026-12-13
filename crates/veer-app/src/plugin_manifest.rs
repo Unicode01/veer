@@ -1593,6 +1593,7 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
             | "crypto"
             | "dataplane.accounting_read"
             | "dataplane.flow_evict"
+            | "devices.read"
             | "ebpf.load"
             | "ebpf.map_read"
             | "ebpf.map_write"

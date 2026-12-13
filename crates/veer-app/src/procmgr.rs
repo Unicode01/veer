@@ -683,6 +683,9 @@ pub struct ProcessManager {
     pub device_table: Option<crate::device_table::DeviceTable>,
     /// The last kernel memory view (crate::kernel_memory); locks itself.
     pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
+    /// The device inventory's LAN interfaces and probe pacing
+    /// (crate::device_inventory); locks itself.
+    pub device_inventory: crate::device_inventory::DeviceInventoryState,
 
     /// Go `mu` and everything it guarded.
     pub state: Mutex<PmState>,
@@ -748,6 +751,7 @@ impl ProcessManager {
             plugin_mutation_gate: PluginMutationGate::default(),
             device_table: None,
             kernel_memory: Default::default(),
+            device_inventory: Default::default(),
             state: Mutex::new(PmState::default()),
             redistribute_mu: Mutex::new(()),
             dataplane_reconcile_mu: Mutex::new(()),
@@ -831,6 +835,9 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     });
     pm.state.lock().kernel_stats.kernel_stats_snapshot = empty_kernel_rule_stats_snapshot();
     pm.install_device_table_hook();
+    // Before anything reconciles the managed networks: each DHCPv4 server
+    // has its saved leases before it answers anything.
+    pm.restore_dhcpv4_leases();
 
     // Before the control runtime, which prepares the plugin cgroups: the
     // handed-over workers are in there.

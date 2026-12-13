@@ -1,5 +1,5 @@
 {
-  "version": 25,
+  "version": 26,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -486,6 +486,21 @@
         "method": "dataplane.flows.evict",
         "permissions": [
           "dataplane.flow_evict"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "devices.list",
+        "permissions": [
+          "devices.read"
         ],
         "phases": [
           "runtime"
@@ -3209,6 +3224,7 @@
     "dataplane.accounting.read",
     "dataplane.egressTargets.list",
     "dataplane.flows.evict",
+    "devices.list",
     "ebpf.loadObject",
     "ebpf.mapClear",
     "ebpf.mapDelete",

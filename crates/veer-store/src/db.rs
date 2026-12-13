@@ -345,6 +345,21 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
             ("last_seen", "TEXT NOT NULL DEFAULT ''"),
         ],
     ),
+    // The DHCPv4 leases (docs/DEVICES.md 6.6): written when the daemon
+    // stops, read when it starts. The key (bridge, client_key) is a table
+    // constraint, which the column list can only carry after the last
+    // column; the table is new, so no ALTER ever adds that column.
+    (
+        "dhcpv4_leases",
+        &[
+            ("bridge", "TEXT NOT NULL DEFAULT ''"),
+            ("client_key", "TEXT NOT NULL DEFAULT ''"),
+            ("mac", "TEXT NOT NULL DEFAULT ''"),
+            ("ip", "TEXT NOT NULL DEFAULT ''"),
+            ("hostname", "TEXT NOT NULL DEFAULT ''"),
+            ("expires_at", "INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bridge, client_key)"),
+        ],
+    ),
 ];
 
 /// Go `SchemaIndexes`.
@@ -944,7 +959,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 20);
+        assert_eq!(SCHEMA.len(), 21);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

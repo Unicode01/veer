@@ -53,6 +53,7 @@
     "dataplane.flows.evict",
     "dataplane.accounting.read",
     "dataplane.egressTargets.list",
+    "devices.list",
     "net.qdisc.list",
     "net.qdisc.replace",
     "net.qdisc.delete"

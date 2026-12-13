@@ -464,6 +464,8 @@ pub struct PluginControlControllers {
     /// Flow eviction, policy accounting and egress targets
     /// (crate::dataplane_policy).
     pub dataplane_policy: Option<Arc<dyn crate::dataplane_policy::DataplanePolicyController>>,
+    /// The device inventory (crate::plugin_control_devices).
+    pub devices: Option<Arc<dyn crate::plugin_control_devices::DeviceInventoryController>>,
 }
 
 // ---- the manager ----

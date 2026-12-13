@@ -345,7 +345,8 @@ pub struct DeviceEntry {
     pub last_seen: i64,
 }
 
-/// A device as the API shows it.
+/// A device as the API shows it. The fields after `last_seen` come from
+/// the device inventory (crate::device_inventory, docs/DEVICES.md 6.7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceView {
     pub mac: [u8; 6],
@@ -355,15 +356,56 @@ pub struct DeviceView {
     pub policy: DevicePolicy,
     pub first_seen: String,
     pub last_seen: String,
+    /// The bridge member port the device is behind, when `interface` is a
+    /// bridge that learned it.
+    pub port: String,
+    /// Whether a LAN interface has a neighbour entry for the device.
+    pub online: bool,
+    /// The host name of its DHCPv4 lease, as the device sent it.
+    pub hostname: String,
+    pub lease: Option<DeviceLease>,
+    pub reservation: Option<DeviceReservation>,
+    /// Where the device is known from: `table`, `neighbour`, `lease`,
+    /// `reservation`, in that order.
+    pub sources: Vec<&'static str>,
 }
+
+/// The DHCPv4 lease a device holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLease {
+    /// The bridge of the DHCPv4 server.
+    pub interface: String,
+    pub address: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+/// The DHCPv4 reservation of a device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceReservation {
+    /// The bridge of the managed network.
+    pub interface: String,
+    pub address: String,
+    pub remark: String,
+}
+
+/// Where a device is known from (`DeviceView::sources`).
+pub const DEVICE_SOURCE_TABLE: &str = "table";
+pub const DEVICE_SOURCE_NEIGHBOUR: &str = "neighbour";
+pub const DEVICE_SOURCE_LEASE: &str = "lease";
+pub const DEVICE_SOURCE_RESERVATION: &str = "reservation";
 
 impl DeviceView {
     pub fn to_json(&self) -> serde_json::Value {
         let c = &self.counters;
-        serde_json::json!({
+        let mut out = serde_json::json!({
             "mac": format_mac(&self.mac),
             "interface": self.interface,
+            "port": self.port,
             "addresses": self.addresses,
+            "online": self.online,
+            "hostname": self.hostname,
+            "sources": self.sources,
             "upload_bytes": c.bytes[TERMINAL_UP],
             "download_bytes": c.bytes[TERMINAL_DOWN],
             "upload_packets": c.packets[TERMINAL_UP],
@@ -375,18 +417,33 @@ impl DeviceView {
             "blocked": self.policy.blocked,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
-        })
+        });
+        if let Some(lease) = &self.lease {
+            out["lease"] = serde_json::json!({
+                "interface": lease.interface,
+                "address": lease.address,
+                "expires_at": format_unix(lease.expires_at),
+            });
+        }
+        if let Some(reservation) = &self.reservation {
+            out["reservation"] = serde_json::json!({
+                "interface": reservation.interface,
+                "address": reservation.address,
+                "remark": reservation.remark,
+            });
+        }
+        out
     }
 
     fn from_record(record: &DeviceRecord) -> Option<DeviceView> {
         Some(DeviceView {
             mac: parse_mac(&record.mac)?,
-            interface: String::new(),
-            addresses: Vec::new(),
             counters: record_counters(record),
             policy: record_policy(record),
             first_seen: record.first_seen.clone(),
             last_seen: record.last_seen.clone(),
+            sources: vec![DEVICE_SOURCE_TABLE],
+            ..Default::default()
         })
     }
 }
@@ -408,7 +465,7 @@ impl DeviceList {
     }
 }
 
-fn format_unix(sec: i64) -> String {
+pub(crate) fn format_unix(sec: i64) -> String {
     if sec <= 0 {
         return String::new();
     }
@@ -635,6 +692,8 @@ impl DeviceTableState {
             policy: entry.policy,
             first_seen: format_unix(entry.first_seen),
             last_seen: format_unix(entry.last_seen),
+            sources: vec![DEVICE_SOURCE_TABLE],
+            ..Default::default()
         }
     }
 }
@@ -997,17 +1056,13 @@ impl crate::procmgr::ProcessManager {
         }
     }
 
-    /// `GET /api/devices`.
+    /// `GET /api/devices`: the device inventory (crate::device_inventory),
+    /// whether or not the table is on.
     pub fn list_devices(&self) -> Result<DeviceList, DeviceTableError> {
-        match &self.device_table {
-            Some(table) => {
-                if table.enabled() {
-                    self.attach_device_table_maps(table);
-                }
-                table.list(host_device_network().as_ref(), unix_now())
-            }
-            None => DeviceTable::new(false, self.db.clone()).list(&NoDeviceNetwork, 0),
+        if let Some(table) = self.enabled_device_table() {
+            self.attach_device_table_maps(table);
         }
+        self.inventory_list(true)
     }
 
     /// `PUT /api/devices/{device}/policy`.
@@ -1019,7 +1074,8 @@ impl crate::procmgr::ProcessManager {
         if table.enabled() {
             self.attach_device_table_maps(table);
         }
-        table.put_policy(host_device_network().as_ref(), device, policy, unix_now())
+        let view = table.put_policy(host_device_network().as_ref(), device, policy, unix_now())?;
+        Ok(self.inventory_view(view))
     }
 
     /// `DELETE /api/devices/{device}/policy`.
@@ -1031,7 +1087,8 @@ impl crate::procmgr::ProcessManager {
         if table.enabled() {
             self.attach_device_table_maps(table);
         }
-        table.delete_policy(host_device_network().as_ref(), device)
+        let view = table.delete_policy(host_device_network().as_ref(), device)?;
+        Ok(self.inventory_view(view))
     }
 
     /// Stores every device (the daemon stops).

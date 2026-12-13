@@ -37,6 +37,7 @@ pub const DHCPV4_MAGIC_COOKIE: u32 = 0x6382_5363;
 pub const DHCPV4_OPTION_SUBNET_MASK: u8 = 1;
 pub const DHCPV4_OPTION_ROUTER: u8 = 3;
 pub const DHCPV4_OPTION_DNS: u8 = 6;
+pub const DHCPV4_OPTION_HOST_NAME: u8 = 12;
 pub const DHCPV4_OPTION_REQUESTED_IP: u8 = 50;
 pub const DHCPV4_OPTION_LEASE_TIME: u8 = 51;
 pub const DHCPV4_OPTION_MESSAGE_TYPE: u8 = 53;
@@ -64,6 +65,8 @@ pub(crate) const DHCPV4_TROUBLE_LOG_EVERY: Duration = Duration::from_secs(5 * 60
 pub const DHCPV4_MIN_MESSAGE_SIZE: usize = 300;
 pub(crate) const DHCPV4_MAX_MESSAGE_SIZE: usize = 2048;
 pub(crate) const DHCPV4_MAX_ACTIVE_LEASES: usize = MAX_DHCPV4_POOL_ADDRESSES;
+/// The longest host name (option 12) a lease keeps, in bytes.
+pub const DHCPV4_MAX_HOST_NAME_BYTES: usize = 63;
 pub const IPV4_PROTOCOL_UDP: u8 = 17;
 
 pub(crate) const DHCPV4_BROADCAST_IP: Ipv4Addr = Ipv4Addr::BROADCAST;
@@ -102,6 +105,9 @@ pub struct DHCPv4Message {
     pub server_id: Option<IpAddr>,
     pub dns_servers: Vec<IpAddr>,
     pub client_id: Vec<u8>,
+    /// Option 12 as [`parse_dhcpv4_host_name`] accepts it; empty when
+    /// absent or not acceptable. Not in Go.
+    pub hostname: String,
 }
 
 /// The socket a request came in on (Go `managedNetworkDHCPv4State`).
@@ -129,6 +135,33 @@ pub(crate) struct DHCPv4Reply {
 pub(crate) struct DHCPv4Lease {
     pub ip: String,
     pub expires_at: Instant,
+    /// The client's `chaddr` (lowercase `aa:bb:cc:dd:ee:ff`): the lease's
+    /// key is the client id when there is one, so the MAC is kept apart.
+    pub mac: String,
+    /// The client's host name (option 12), empty when it never sent one.
+    pub hostname: String,
+    /// Whether the address was ACKed to the client, not only offered.
+    pub acked: bool,
+}
+
+/// A lease as the device inventory lists it and the store keeps it across
+/// restarts (docs/DEVICES.md 6.5, 6.6). Not in Go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DHCPv4LeaseRecord {
+    pub bridge: String,
+    /// The lease's key: `id:` + option 61, else `mac:` + chaddr (bytes).
+    pub client_key: Vec<u8>,
+    /// Lowercase `aa:bb:cc:dd:ee:ff`.
+    pub mac: String,
+    pub ip: String,
+    pub hostname: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Unix seconds now.
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// Go `errDHCPv4NAK`, or another allocation error.
@@ -246,10 +279,27 @@ pub fn parse_dhcpv4_message(packet: &[u8]) -> anyhow::Result<DHCPv4Message> {
                 msg.dns_servers.extend(value.chunks(4).map(|chunk| IpAddr::V4(ipv4_at(chunk, 0))));
             }
             DHCPV4_OPTION_CLIENT_ID => msg.client_id = value.to_vec(),
+            DHCPV4_OPTION_HOST_NAME => msg.hostname = parse_dhcpv4_host_name(value),
             _ => {}
         }
     }
     Ok(msg)
+}
+
+/// Option 12 as a lease keeps it: without trailing NULs, 1 to 63 bytes of
+/// UTF-8 without control characters; anything else counts as no name. The
+/// client chooses it, so whoever turns it into a domain name has to check
+/// it against the rules for those.
+pub fn parse_dhcpv4_host_name(value: &[u8]) -> String {
+    let end = value.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
+    let value = &value[..end];
+    if value.is_empty() || value.len() > DHCPV4_MAX_HOST_NAME_BYTES {
+        return String::new();
+    }
+    match std::str::from_utf8(value) {
+        Ok(name) if !name.chars().any(char::is_control) => name.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// Go `buildManagedNetworkDHCPv4Option` (exported as `BuildDHCPv4Option`).
@@ -778,6 +828,17 @@ impl ManagedNetworkDHCPv4Server {
         DHCPv4RuntimeState { status: status.into(), detail, reply_count }
     }
 
+    /// The ACKed leases that have not expired, with wall-clock expiry.
+    pub(crate) fn lease_records(&self) -> Vec<DHCPv4LeaseRecord> {
+        let state = self.lock();
+        state.lease_records(&state.config.bridge, Instant::now(), unix_now())
+    }
+
+    /// Takes saved leases back; how many were taken.
+    pub(crate) fn load_lease_records(&self, records: &[DHCPv4LeaseRecord]) -> usize {
+        self.lock().load_lease_records(records, Instant::now(), unix_now())
+    }
+
     /// Go `handleMessage` up to the write: the reply to send for frame, if
     /// any. Errors are those Go's `handleMessage` returned before writing.
     pub(crate) fn handle_message(&self, state: &DHCPv4State, frame: &DHCPv4Frame) -> anyhow::Result<Option<DHCPv4Reply>> {
@@ -853,7 +914,7 @@ impl ManagedNetworkDHCPv4Server {
             if strict && !requested.is_empty() && requested != reserved_ip {
                 return Err(AllocError::Nak);
             }
-            state.store_lease_locked(&client_key, &reserved_ip, now, lifetime);
+            state.store_lease_locked(&client_key, &reserved_ip, now, lifetime, msg, strict);
             return Ok(reserved_ip);
         }
         if let Some(lease_ip) = state.leases.get(&client_key).map(|lease| lease.ip.clone()) {
@@ -871,7 +932,7 @@ impl ManagedNetworkDHCPv4Server {
                     }
                     chosen = requested.clone();
                 }
-                state.store_lease_locked(&client_key, &chosen, now, lifetime);
+                state.store_lease_locked(&client_key, &chosen, now, lifetime, msg, strict);
                 return Ok(chosen);
             }
             state.delete_lease_locked(&client_key);
@@ -881,7 +942,7 @@ impl ManagedNetworkDHCPv4Server {
                 && !managed_network_dhcpv4_ip_reserved(config, &requested)
                 && !state.owned_by_other(&requested, &client_key);
             if free {
-                state.store_lease_locked(&client_key, &requested, now, lifetime);
+                state.store_lease_locked(&client_key, &requested, now, lifetime, msg, strict);
                 return Ok(requested);
             }
             if strict {
@@ -896,7 +957,7 @@ impl ManagedNetworkDHCPv4Server {
             if managed_network_dhcpv4_ip_reserved(config, &ip) || state.owned_by_other(&ip, &client_key) {
                 continue;
             }
-            state.store_lease_locked(&client_key, &ip, now, lifetime);
+            state.store_lease_locked(&client_key, &ip, now, lifetime, msg, strict);
             return Ok(ip);
         }
         if strict {
@@ -923,12 +984,22 @@ impl ServerState {
         self.ip_owners.get(ip).is_some_and(|owner| owner.as_slice() != client_key)
     }
 
-    /// Go `storeLeaseLocked`.
-    pub(crate) fn store_lease_locked(&mut self, client_key: &[u8], ip: &str, now: Instant, lifetime: Duration) {
+    /// Go `storeLeaseLocked`, recording also the client's MAC and host name
+    /// from msg and whether the address is ACKed: an ACK, or an earlier ACK
+    /// of the same address to this client. A request without a host name
+    /// keeps the one the client sent before.
+    pub(crate) fn store_lease_locked(&mut self, client_key: &[u8], ip: &str, now: Instant, lifetime: Duration, msg: &DHCPv4Message, ack: bool) {
         if client_key.is_empty() || ip.trim().is_empty() {
             return;
         }
         let lifetime = if lifetime.is_zero() { DHCPV4_OFFER_HOLD_TIME } else { lifetime };
+        let previous = self.leases.get(client_key);
+        let acked = ack || previous.is_some_and(|lease| lease.acked && lease.ip == ip);
+        let hostname = match previous {
+            Some(lease) if msg.hostname.is_empty() => lease.hostname.clone(),
+            _ => msg.hostname.clone(),
+        };
+        let mac = managed_network_dhcpv4_client_mac(msg);
         if let Some(current) = self.leases.get(client_key).map(|lease| lease.ip.clone()) {
             if !current.is_empty() && current != ip && self.ip_owners.get(&current).map(Vec::as_slice) == Some(client_key) {
                 self.ip_owners.remove(&current);
@@ -940,8 +1011,58 @@ impl ServerState {
                 self.ip_owners.remove(ip);
             }
         }
-        self.leases.insert(client_key.to_vec(), DHCPv4Lease { ip: ip.to_string(), expires_at: now + lifetime });
+        self.leases.insert(client_key.to_vec(), DHCPv4Lease { ip: ip.to_string(), expires_at: now + lifetime, mac, hostname, acked });
         self.ip_owners.insert(ip.to_string(), client_key.to_vec());
+    }
+
+    /// The ACKed leases that have not expired at now (`now_unix` is the
+    /// same moment on the wall clock), sorted by client key.
+    pub(crate) fn lease_records(&self, bridge: &str, now: Instant, now_unix: i64) -> Vec<DHCPv4LeaseRecord> {
+        let mut out: Vec<DHCPv4LeaseRecord> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| lease.acked && now < lease.expires_at)
+            .map(|(key, lease)| DHCPv4LeaseRecord {
+                bridge: bridge.to_string(),
+                client_key: key.clone(),
+                mac: lease.mac.clone(),
+                ip: lease.ip.clone(),
+                hostname: lease.hostname.clone(),
+                expires_at: now_unix.saturating_add((lease.expires_at.saturating_duration_since(now) + Duration::from_millis(500)).as_secs() as i64),
+            })
+            .collect();
+        out.sort_by(|a, b| a.client_key.cmp(&b.client_key));
+        out
+    }
+
+    /// Takes saved leases back (docs/DEVICES.md 6.6) as ACKed leases: an
+    /// expired one is dropped, one expiring more than a lease time from
+    /// now (the clock jumped) is cut to a lease time, and of two for one
+    /// address or one client the first is kept. A lease already held is
+    /// never replaced.
+    pub(crate) fn load_lease_records(&mut self, records: &[DHCPv4LeaseRecord], now: Instant, now_unix: i64) -> usize {
+        let mut loaded = 0;
+        for record in records {
+            if record.expires_at <= now_unix || record.client_key.is_empty() || self.leases.contains_key(&record.client_key) {
+                continue;
+            }
+            let Some(ip) = opt_to4(parse_ip_literal(&record.ip).as_ref()).map(|ip| ip.to_string()) else { continue };
+            if self.ip_owners.contains_key(&ip) || self.leases.len() >= DHCPV4_MAX_ACTIVE_LEASES {
+                continue;
+            }
+            let remaining = Duration::from_secs((record.expires_at - now_unix) as u64).min(DHCPV4_LEASE_TIME);
+            let lease = DHCPv4Lease {
+                ip: ip.clone(),
+                expires_at: now + remaining,
+                mac: record.mac.clone(),
+                hostname: parse_dhcpv4_host_name(record.hostname.as_bytes()),
+                acked: true,
+            };
+            self.leases.insert(record.client_key.clone(), lease);
+            self.ip_owners.insert(ip, record.client_key.clone());
+            loaded += 1;
+        }
+        loaded
     }
 
     /// Go `deleteLeaseLocked`.
@@ -971,6 +1092,23 @@ impl ServerState {
             }
             false
         });
+    }
+}
+
+/// Saved leases by bridge, held until the bridge's server is created, so
+/// that it has them before it answers anything.
+#[derive(Debug, Default)]
+pub(crate) struct PendingLeases(HashMap<String, Vec<DHCPv4LeaseRecord>>);
+
+impl PendingLeases {
+    pub(crate) fn hold(&mut self, records: Vec<DHCPv4LeaseRecord>) {
+        for record in records {
+            self.0.entry(record.bridge.clone()).or_default().push(record);
+        }
+    }
+
+    pub(crate) fn take(&mut self, bridge: &str) -> Vec<DHCPv4LeaseRecord> {
+        self.0.remove(bridge).unwrap_or_default()
     }
 }
 
@@ -1210,6 +1348,9 @@ mod linux {
     #[derive(Default)]
     pub struct DHCPv4Manager {
         servers: Mutex<HashMap<String, Arc<ManagedNetworkDHCPv4Server>>>,
+        /// Saved leases of bridges without a server yet. Locked after
+        /// `servers`.
+        pending: Mutex<PendingLeases>,
     }
 
     impl DHCPv4Manager {
@@ -1237,6 +1378,11 @@ mod linux {
                 return Ok(());
             }
             let server = ManagedNetworkDHCPv4Server::new(config.clone());
+            let restored = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take(&config.bridge);
+            if !restored.is_empty() {
+                let loaded = server.load_lease_records(&restored);
+                veer_gocompat::log::printf!("network service: dhcpv4 on {}: restored {loaded} of {} saved lease(s)", config.bridge, restored.len());
+            }
             servers.insert(config.bridge.clone(), server.clone());
             server.start();
             drop(servers);
@@ -1260,6 +1406,29 @@ mod linux {
         pub fn snapshot(&self) -> HashMap<String, DHCPv4RuntimeState> {
             let servers: Vec<_> = self.lock().iter().map(|(bridge, server)| (bridge.clone(), server.clone())).collect();
             servers.into_iter().map(|(bridge, server)| (bridge, server.snapshot_status())).collect()
+        }
+
+        /// The ACKed, unexpired leases of every server, by bridge then
+        /// client key.
+        pub fn leases(&self) -> Vec<DHCPv4LeaseRecord> {
+            let mut servers: Vec<_> = self.lock().iter().map(|(bridge, server)| (bridge.clone(), server.clone())).collect();
+            servers.sort_by(|a, b| a.0.cmp(&b.0));
+            servers.into_iter().flat_map(|(_, server)| server.lease_records()).collect()
+        }
+
+        /// Saved leases (docs/DEVICES.md 6.6): each bridge's are loaded
+        /// when `ensure` creates its server, before the server answers
+        /// anything; a server that runs already takes them at once.
+        pub fn restore(&self, records: Vec<DHCPv4LeaseRecord>) {
+            let servers = self.lock();
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.hold(records);
+            for (bridge, server) in servers.iter() {
+                let restored = pending.take(bridge);
+                if !restored.is_empty() {
+                    server.load_lease_records(&restored);
+                }
+            }
         }
 
         pub fn close(&self) -> anyhow::Result<()> {

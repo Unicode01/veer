@@ -88,6 +88,11 @@ impl ProcessManager {
         if let Some(rt) = &self.ipv6_runtime {
             log_shutdown_step("stop ipv6 assignment runtime", || rt.close());
         }
+        if self.managed_network_runtime.is_some() && self.db.is_some() {
+            // Before the managed network runtime closes: that stops the
+            // DHCPv4 servers, which hold the leases.
+            log_shutdown_step("save dhcpv4 leases", || self.save_dhcpv4_leases());
+        }
         if let Some(rt) = &self.managed_network_runtime {
             log_shutdown_step("stop managed network runtime", || rt.close());
         }

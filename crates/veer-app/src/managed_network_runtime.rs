@@ -34,6 +34,7 @@ pub type ManagedNetworkDHCPv4Config = veer_managednet::DHCPv4Config;
 pub type ManagedNetworkInterfaceSpec = veer_managednet::InterfaceSpec;
 pub type ManagedNetworkDHCPv4RuntimeState = veer_managednet::DHCPv4RuntimeState;
 pub type ManagedNetworkIPv4Plan = veer_managednet::IPv4Plan;
+pub type ManagedNetworkDHCPv4LeaseRecord = veer_managednet::DHCPv4LeaseRecord;
 pub use veer_managednet::NetOps as ManagedNetworkNetOps;
 
 /// Go `managedNetworkRuntime`. The calls block (netlink, sysctls, DHCPv4
@@ -42,6 +43,19 @@ pub trait ManagedNetworkRuntime: Send + Sync {
     fn reconcile(&self, items: &[ManagedNetwork], reservations: &[ManagedNetworkReservation]) -> Result<()>;
     fn snapshot_status(&self) -> BTreeMap<i64, ManagedNetworkRuntimeStatus>;
     fn close(&self) -> Result<()>;
+    /// The ACKed, unexpired DHCPv4 leases of every bridge (the device
+    /// inventory, and the store at shutdown). Not in Go.
+    fn dhcpv4_leases(&self) -> Vec<ManagedNetworkDHCPv4LeaseRecord> {
+        Vec::new()
+    }
+    /// Saved DHCPv4 leases: each bridge's are loaded into its server when
+    /// the server is created, before it answers anything. Not in Go.
+    fn restore_dhcpv4_leases(&self, _records: Vec<ManagedNetworkDHCPv4LeaseRecord>) {}
+    /// The DHCPv4 configs (bridge, reservations) the runtime applies. Not
+    /// in Go.
+    fn dhcpv4_configs(&self) -> Vec<ManagedNetworkDHCPv4Config> {
+        Vec::new()
+    }
 }
 
 /// Go `managedNetworkRuntimeAdapter`.
@@ -75,6 +89,20 @@ impl ManagedNetworkRuntime for ManagedNetworkRuntimeAdapter {
             Some(inner) => inner.close(),
             None => Ok(()),
         }
+    }
+
+    fn dhcpv4_leases(&self) -> Vec<ManagedNetworkDHCPv4LeaseRecord> {
+        self.inner.as_ref().map(|inner| inner.dhcpv4_leases()).unwrap_or_default()
+    }
+
+    fn restore_dhcpv4_leases(&self, records: Vec<ManagedNetworkDHCPv4LeaseRecord>) {
+        if let Some(inner) = &self.inner {
+            inner.restore_dhcpv4_leases(records);
+        }
+    }
+
+    fn dhcpv4_configs(&self) -> Vec<ManagedNetworkDHCPv4Config> {
+        self.inner.as_ref().map(|inner| inner.dhcpv4_configs()).unwrap_or_default()
     }
 }
 
