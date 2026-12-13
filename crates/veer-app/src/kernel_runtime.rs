@@ -176,6 +176,13 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// `parent` is its parent handle (`TC_H_ROOT` for the link's root). The
     /// netlink monitor calls it for every qdisc event, like `note_bridge_fdb`.
     fn note_bridge_qdisc(&self, _link_index: i32, _parent: u32) {}
+    /// Not in Go: the live flows by terminal-table index (flows that count
+    /// toward the rules' live connections and carry a terminal), read from
+    /// the flow maps on demand (docs/DEVICES.md 7.4). None when the engine
+    /// keeps no terminal in its flows.
+    fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
+        Ok(None)
+    }
 
     /// `rt.(kernelReconcileProgressRuntime)`.
     fn as_reconcile_progress(&self) -> Option<&dyn KernelReconcileProgressRuntime> {

@@ -15,10 +15,12 @@ fn write_device_error(w: &mut ResponseWriter, err: &DeviceTableError) {
     write_error(w, err.status(), &err.message());
 }
 
-/// `GET /api/devices`.
-pub fn handle_list_devices(w: &mut ResponseWriter, _r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
+/// `GET /api/devices`; `?connections=1` adds each device's live flows
+/// (docs/DEVICES.md 7.4).
+pub fn handle_list_devices(w: &mut ResponseWriter, r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
+    let connections = matches!(r.query().get("connections").as_str(), "1" | "true");
     let list = match pm {
-        Some(pm) => pm.list_devices(),
+        Some(pm) => pm.list_devices(connections),
         None => DeviceTable::new(false, db.cloned()).list(&NoDeviceNetwork, 0),
     };
     match list {
@@ -85,7 +87,7 @@ mod tests {
             req.header.set("Content-Type", "application/json");
         }
         let mut rec = ResponseWriter::for_request(&req);
-        if path == "/api/devices" {
+        if path.split('?').next() == Some("/api/devices") {
             handle_list_devices(&mut rec, &mut req, db, pm);
         } else {
             handle_device_route(&mut rec, &mut req, pm);
@@ -233,5 +235,100 @@ mod tests {
             assert_eq!((leased["upload_bytes"].as_u64(), leased["first_seen"].as_str(), leased["interface"].as_str()), (Some(0), Some(""), Some("")));
             assert_eq!(leased["addresses"], serde_json::json!([]));
         }
+    }
+
+    /// A kernel runtime that only counts flows by terminal index.
+    struct TerminalFlows {
+        /// None: an engine that keeps no terminals.
+        counts: Option<std::collections::BTreeMap<u32, u64>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::kernel_runtime::KernelRuleRuntime for TerminalFlows {
+        fn available(&self) -> (bool, String) {
+            (true, String::new())
+        }
+        fn reconcile(&self, _rules: &[crate::model::Rule]) -> anyhow::Result<crate::kernel_runtime::KernelRuleApplyResults> {
+            Ok(Default::default())
+        }
+        fn snapshot_stats(&self) -> anyhow::Result<crate::kernel_runtime::KernelRuleStatsSnapshot> {
+            Ok(Default::default())
+        }
+        fn maintain(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn snapshot_assignments(&self) -> std::collections::BTreeMap<i64, String> {
+            Default::default()
+        }
+        fn close(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn count_flows_by_terminal(&self) -> anyhow::Result<Option<std::collections::BTreeMap<u32, u64>>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.counts.clone())
+        }
+    }
+
+    #[test]
+    fn connections_are_counted_on_request_and_kept_five_seconds() {
+        let db = open_test_db();
+        let table = DeviceTable::with_capacity(true, Some(db.db.clone()), 8, 1);
+        let runtime = Arc::new(TerminalFlows { counts: Some([(1, 3), (7, 9)].into_iter().collect()), calls: Default::default() });
+        let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), device_table: Some(table), kernel_runtime: Some(runtime.clone()), ..ProcessManager::bare() });
+        for mac in ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"] {
+            let (code, body) = call(Some(&pm), None, "PUT", &format!("/api/devices/{mac}/policy"), r#"{"blocked":true}"#);
+            assert_eq!(code, 200, "{body}");
+        }
+        let indices = pm.device_table.as_ref().unwrap().snapshot_indices();
+        assert_eq!(indices.values().copied().collect::<Vec<_>>(), vec![1, 2], "{indices:?}");
+
+        // Without the parameter: the sample time, no count.
+        let before = crate::device_table::unix_now_ms();
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+        assert_eq!(code, 200);
+        assert!(body["sampled_at_ms"].as_i64().unwrap() >= before, "{body}");
+        assert!(body.get("connections_sampled_at_ms").is_none(), "{body}");
+        assert!(body["devices"].as_array().unwrap().iter().all(|device| device.get("connections").is_none()), "{body}");
+        assert_eq!(runtime.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // With it: each device of the table, 0 when it has no flow; a
+        // terminal index no device holds is left out.
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices?connections=1", "");
+        assert_eq!(code, 200);
+        assert!(body["connections_sampled_at_ms"].as_i64().unwrap() >= before, "{body}");
+        let counts: Vec<(String, u64)> = body["devices"].as_array().unwrap().iter().map(|d| (d["mac"].as_str().unwrap().to_string(), d["connections"].as_u64().unwrap())).collect();
+        assert_eq!(counts, vec![("aa:bb:cc:dd:ee:01".to_string(), 3), ("aa:bb:cc:dd:ee:02".to_string(), 0)]);
+        let first = body["connections_sampled_at_ms"].clone();
+
+        // A second list within 5 s reuses the count.
+        let (_, body) = call(Some(&pm), None, "GET", "/api/devices?connections=true", "");
+        assert_eq!((body["connections_sampled_at_ms"].clone(), runtime.calls.load(std::sync::atomic::Ordering::SeqCst)), (first, 1));
+        assert_eq!(body["devices"][0]["connections"], 3);
+    }
+
+    #[test]
+    fn connections_need_the_table_and_a_runtime_that_counts() {
+        // The table off: no count, no sample time.
+        let db = open_test_db();
+        let runtime = Arc::new(TerminalFlows { counts: Some([(1, 3)].into_iter().collect()), calls: Default::default() });
+        let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), device_table: Some(DeviceTable::with_capacity(false, Some(db.db.clone()), 8, 1)), kernel_runtime: Some(runtime.clone()), ..ProcessManager::bare() });
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices?connections=1", "");
+        assert_eq!((code, body["sampled_at_ms"].as_i64()), (200, Some(0)), "{body}");
+        assert!(body.get("connections_sampled_at_ms").is_none(), "{body}");
+        assert_eq!(runtime.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The table on, a runtime that keeps no terminals: no count.
+        let db = open_test_db();
+        let pm = Arc::new(ProcessManager {
+            db: Some(db.db.clone()),
+            device_table: Some(DeviceTable::with_capacity(true, Some(db.db.clone()), 8, 1)),
+            kernel_runtime: Some(Arc::new(TerminalFlows { counts: None, calls: Default::default() })),
+            ..ProcessManager::bare()
+        });
+        let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", r#"{"blocked":true}"#);
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices?connections=1", "");
+        assert_eq!(code, 200);
+        assert!(body.get("connections_sampled_at_ms").is_none(), "{body}");
     }
 }

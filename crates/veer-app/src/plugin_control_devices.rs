@@ -24,7 +24,7 @@ pub struct ProcessManagerDevices(pub std::sync::Weak<crate::procmgr::ProcessMana
 impl DeviceInventoryController for ProcessManagerDevices {
     fn list_devices(&self) -> anyhow::Result<serde_json::Value> {
         let pm = self.0.upgrade().ok_or_else(|| anyhow::anyhow!("process manager is unavailable"))?;
-        pm.list_devices().map(|list| list.to_json()).map_err(|err| anyhow::anyhow!("{}", err.message()))
+        pm.list_devices(false).map(|list| list.to_json()).map_err(|err| anyhow::anyhow!("{}", err.message()))
     }
 }
 

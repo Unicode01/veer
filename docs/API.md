@@ -2010,12 +2010,14 @@ perf report
 
 ### 11.1 获取终端列表
 
-`GET /api/devices`
+`GET /api/devices`，`GET /api/devices?connections=1`
 
 ```json
 {
   "enabled": true,
   "capacity": 4095,
+  "sampled_at_ms": 1765596067123,
+  "connections_sampled_at_ms": 1765596065010,
   "devices": [
     {
       "mac": "aa:bb:cc:dd:ee:ff",
@@ -2036,6 +2038,7 @@ perf report
       "upload_kbps": 0,
       "download_kbps": 10000,
       "blocked": false,
+      "connections": 37,
       "first_seen": "2026-12-13T02:10:00Z",
       "last_seen": "2026-12-13T03:41:07Z"
     }
@@ -2055,6 +2058,8 @@ perf report
 - `upload_kbps`、`download_kbps` 为 0 表示不限速。
 - `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
 - 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
+- `sampled_at_ms` 是读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。算速率时用两次列表的计数差除以两次 `sampled_at_ms` 的差，不要用客户端收到响应的时间。
+- 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
 
 ### 11.2 设置终端策略
 

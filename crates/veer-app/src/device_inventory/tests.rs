@@ -298,6 +298,38 @@ fn devices_are_sorted_by_mac() {
 }
 
 #[test]
+fn counted_connections_serve_five_seconds_and_a_failed_count_is_not_kept() {
+    let state = DeviceInventoryState::default();
+    let start = Instant::now();
+    let mut calls = 0;
+    let mut count = |value: Option<u64>| {
+        calls += 1;
+        value.map(|value| BTreeMap::from([(1u32, value)]))
+    };
+    assert_eq!(state.connections(start, || count(None)), None);
+    let (at, first) = state.connections(start, || count(Some(4))).expect("counted");
+    assert_eq!(first, BTreeMap::from([(1, 4)]));
+    assert!(at > 0);
+    let again = state.connections(start + Duration::from_millis(4_900), || count(Some(5))).expect("kept");
+    assert_eq!(again, (at, BTreeMap::from([(1, 4)])));
+    let fresh = state.connections(start + INVENTORY_CONNECTIONS_TTL, || count(Some(6))).expect("recounted");
+    assert_eq!(fresh.1, BTreeMap::from([(1, 6)]));
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn the_list_json_has_the_sample_times() {
+    let list = DeviceList { enabled: true, devices: vec![DeviceView { mac: A, connections: Some(2), ..Default::default() }, DeviceView { mac: B, ..Default::default() }], sampled_at_ms: 1_700_000_000_123, connections_sampled_at_ms: 0 };
+    let json = list.to_json();
+    assert_eq!(json["sampled_at_ms"], 1_700_000_000_123i64);
+    assert!(json.get("connections_sampled_at_ms").is_none());
+    assert_eq!(json["devices"][0]["connections"], 2);
+    assert!(json["devices"][1].get("connections").is_none());
+    let json = DeviceList { connections_sampled_at_ms: 1_700_000_000_456, ..list }.to_json();
+    assert_eq!(json["connections_sampled_at_ms"], 1_700_000_000_456i64);
+}
+
+#[test]
 fn the_json_has_the_inventory_fields() {
     let view = DeviceView {
         mac: A,

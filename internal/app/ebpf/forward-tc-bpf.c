@@ -5528,7 +5528,9 @@ drop:
  * the fast-path window: translate and send it without the reply entry lookup,
  * refresh or close tracking, which only SYN/FIN/RST or a stale window need.
  * front_flow is a checked copy; live, if set, the active-bank entry it was
- * copied from, which keeps the fast-path record.
+ * copied from, which keeps the fast-path record. A packet this path sends
+ * counts into its terminal here (the dispatcher calls it before any handler
+ * has), so a caller counts only the packets it returns to the slow path.
  */
 static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, const struct flow_value_v4 *front_flow, struct flow_value_v4 *live, __u64 now, __u32 nat_cfg_flags)
 {
@@ -5603,6 +5605,8 @@ static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, co
 		if (action != FORWARD_TC_MTU_FITS)
 			return action;
 	}
+	if (!terminal_admit(skb, ctx, &front_flow->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
 	if (prefer_reply_l2_cache(nat_cfg_flags)) {
 		struct flow_key_v4 reply_key = {};
 
@@ -5655,14 +5659,14 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	build_front_flow_key(skb, ctx, front_key);
 	if (copy_flow_v4(front_flow, front_key, front_value) < 0)
 		return TC_ACT_SHOT;
-	if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
-		return TC_ACT_SHOT;
 	if (try_fast) {
 		fast = try_egress_nat_forward_fast(skb, ctx, rule, front_value,
 			flow_bank == FORWARD_TC_FLOW_BANK_ACTIVE ? front_flow : 0, now, nat_cfg_flags);
 		if (fast != FORWARD_TC_SLOW_PATH)
 			return fast;
 	}
+	if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
 	if (!flow_matches_rule_v4(front_value, rule)) {
 		if (delete_flow_v4_session_in_bank(flow_bank, front_key, front_value->session_id) == 0)
 			drop_kernel_flow_occupancy();
@@ -6006,13 +6010,28 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct __sk_buff 
 	if (front_flow && !is_egress_nat_flow(front_value))
 		return TC_ACT_OK;
 	if (front_flow && is_full_cone_front_flow(front_value)) {
+		if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
+			return TC_ACT_SHOT;
 		if (front_value->nat_addr == 0)
 			front_value->nat_addr = rule->nat_addr;
+		/* Follows terminal_ids as handle_egress_nat_forward_existing does. */
+		if (FORWARD_TERMINALS_ON) {
+			__u32 terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+
+			if (terminal != front_value->terminal) {
+				front_value->terminal = terminal;
+				front_flow->terminal = terminal;
+			}
+		}
 
 		build_reply_flow_key_from_front(rule, front_value, ctx->proto, &reply_or_nat.flow);
 		reply_flow = lookup_flow_v4_in_bank(flow_bank, &reply_or_nat.flow);
 		if (copy_flow_v4_session(reply_flow, front_value->session_id, reply_value) == 0 && is_full_cone_reply_flow(reply_value)) {
-			/* reply_value holds the flow's reply entry. */
+			/* reply_value holds the flow's reply entry; it names the front entry's terminal. */
+			if (FORWARD_TERMINALS_ON && reply_flow && reply_value->terminal != front_value->terminal) {
+				reply_value->terminal = front_value->terminal;
+				reply_flow->terminal = front_value->terminal;
+			}
 		} else {
 			init_fullnat_reply_value(reply_value, front_value, now);
 			if (is_datagram_proto(ctx->proto)) {

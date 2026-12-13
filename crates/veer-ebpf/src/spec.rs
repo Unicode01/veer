@@ -731,14 +731,14 @@ mod tests {
             // Since the NAT keys moved to scratch memory (scratch_keys),
             // clang 14, 18 and 21 all merge two of the egress NAT program's
             // inlined fragment records (remember_ipv4_fragment): 218. The
-            // terminal table adds 49 reads of its own setting and, in each
-            // of the 27 places its limiter is inlined, a clock call of its
-            // own (terminal_admit): 245.
+            // terminal table adds 61 reads of its own setting and, in each
+            // of the 37 places its limiter is inlined, a clock call of its
+            // own (terminal_admit): 255. Clang 14, 18 and 21 agree.
             let settings = fold::LoadSettings { traffic_stats: stats, terminals };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 405);
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 417);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 245);
+            assert_eq!(spec.use_coarse_clock(), 255);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // either setting is left.
             for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE] {
@@ -762,10 +762,10 @@ mod tests {
         crate::capacity::apply_terminal_capacities(&mut sized, false).unwrap();
         assert_eq!(sizes(&sized), [1, 1, 1]);
         // Each setting folds on its own: the terminal table's reads are its
-        // 49, and folding the traffic statistics leaves them in place.
+        // 61, and folding the traffic statistics leaves them in place.
         let mut only_terminals = spec.clone();
         assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 356);
-        assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 49);
+        assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 61);
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
         // The phase 1 table's raw instruction counts (forward_ingress 2569,
         // forward_egress_pipeline 20951) depend on the clang that built the

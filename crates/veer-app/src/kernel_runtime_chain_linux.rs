@@ -692,6 +692,20 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    /// The engines' counts summed; None when no engine keeps terminals.
+    fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
+        let mut out: Option<BTreeMap<u32, u64>> = None;
+        for item in &self.entries {
+            if let Some(counts) = item.rt.count_flows_by_terminal()? {
+                let total = out.get_or_insert_with(BTreeMap::new);
+                for (terminal, count) in counts {
+                    *total.entry(terminal).or_default() += count;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Go `SnapshotAssignments`.
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
         let _st = self.state.lock();

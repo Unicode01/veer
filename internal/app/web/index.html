@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261102-60">
+    <link rel="stylesheet" href="style.css?v=20261213-1">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -150,6 +150,7 @@
             <button id="tab-managed-networks-button" class="tab" data-tab="managed-networks" data-i18n="tab.managedNetworks" role="tab" aria-selected="false" aria-controls="tab-managed-networks" tabindex="-1">Managed Networks</button>
             <button id="tab-egress-nats-button" class="tab" data-tab="egress-nats" data-i18n="tab.egressNATs" role="tab" aria-selected="false" aria-controls="tab-egress-nats" tabindex="-1">Egress NAT</button>
             <button id="tab-ipv6-assignments-button" class="tab" data-tab="ipv6-assignments" data-i18n="tab.ipv6Assignments" role="tab" aria-selected="false" aria-controls="tab-ipv6-assignments" tabindex="-1">IPv6 Assignments</button>
+            <button id="tab-devices-button" class="tab" data-tab="devices" data-i18n="tab.devices" role="tab" aria-selected="false" aria-controls="tab-devices" tabindex="-1">Devices</button>
             <button id="tab-plugins-button" class="tab" data-tab="plugins" data-i18n="tab.plugins" role="tab" aria-selected="false" aria-controls="tab-plugins" tabindex="-1">Plugins</button>
             <button id="tab-diagnostics-button" class="tab" data-tab="diagnostics" data-i18n="tab.diagnostics" role="tab" aria-selected="false" aria-controls="tab-diagnostics" tabindex="-1">Diagnostics</button>
         </div>
@@ -1063,6 +1064,42 @@
             </section>
         </div>
 
+        <div id="tab-devices" class="tab-content" role="tabpanel" aria-labelledby="tab-devices-button">
+            <p id="devicesNotice" class="devices-notice" hidden data-i18n="devices.notice.tableOff">The device table is off: set device_table: true in the configuration and restart to see rates, totals and connections.</p>
+            <div id="devicesKpis" class="kpi-strip devices-kpis"></div>
+            <section class="rule-list">
+                <h2 data-i18n="devices.list.title">Devices</h2>
+                <div class="table-toolbar">
+                    <div class="table-toolbar-main">
+                        <input type="search" id="devicesSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="devicesTable" data-i18n-placeholder="search.devices.placeholder" placeholder="Search name, MAC, address, port...">
+                        <p id="devicesFilterMeta" class="table-meta"></p>
+                    </div>
+                    <button type="button" id="clearDevicesFilter" class="mini-btn" hidden data-i18n="filter.reset">Reset View</button>
+                </div>
+                <div class="table-scroll">
+                    <table id="devicesTable">
+                        <thead>
+                            <tr>
+                                <th class="sortable" data-table="devices" data-sort="name" data-i18n="devices.col.device">Device</th>
+                                <th class="sortable" data-table="devices" data-sort="address" data-i18n="devices.col.addresses">Addresses</th>
+                                <th class="sortable" data-table="devices" data-sort="interface" data-i18n="devices.col.interface">Interface</th>
+                                <th class="sortable" data-table="devices" data-sort="up" data-i18n="devices.col.upload">Upload</th>
+                                <th class="sortable" data-table="devices" data-sort="down" data-i18n="devices.col.download">Download</th>
+                                <th class="sortable" data-table="devices" data-sort="total" data-i18n="devices.col.total">Total</th>
+                                <th class="sortable" data-table="devices" data-sort="connections" data-i18n="devices.col.connections">Connections</th>
+                                <th class="sortable" data-table="devices" data-sort="online" data-i18n="common.status">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="devicesBody"></tbody>
+                    </table>
+                </div>
+                <div id="devicesPagination" class="table-pagination" hidden></div>
+                <div id="noDevices" class="empty-hint">
+                    <p class="empty-title" data-i18n="devices.list.empty">No devices yet.</p>
+                </div>
+            </section>
+        </div>
+
         <div id="tab-diagnostics" class="tab-content" role="tabpanel" aria-labelledby="tab-diagnostics-button">
             <section class="rule-list">
                 <div class="section-heading-row">
@@ -1243,20 +1280,21 @@
     </div>
 
     <script defer src="js/core.js?v=20261102-5"></script>
-    <script defer src="js/i18n.js?v=20261102-60"></script>
-    <script defer src="js/ui.js?v=20261102-3"></script>
+    <script defer src="js/i18n.js?v=20261213-1"></script>
+    <script defer src="js/ui.js?v=20261213-1"></script>
     <script defer src="js/rules.js?v=20261102-3"></script>
     <script defer src="js/sites.js?v=20261102-2"></script>
     <script defer src="js/ranges.js?v=20261102-2"></script>
     <script defer src="js/egress_nats.js?v=20261102-2"></script>
     <script defer src="js/ipv6_assignments.js?v=20261102-2"></script>
+    <script defer src="js/devices.js?v=20261213-1"></script>
     <script defer src="js/managed_networks.js?v=20261102-3"></script>
     <script defer src="js/workers.js?v=20261102-2"></script>
     <script defer src="js/plugins.js?v=20261102-55"></script>
     <script defer src="js/plugin_manager.js?v=20261102-3"></script>
     <script defer src="js/stats.js?v=20261102-4"></script>
-    <script defer src="js/patchbay.js?v=20261102-58"></script>
+    <script defer src="js/patchbay.js?v=20261213-1"></script>
     <script defer src="js/auth.js?v=20261120-3"></script>
-    <script defer src="js/init.js?v=20261102-4"></script>
+    <script defer src="js/init.js?v=20261213-1"></script>
 </body>
 </html>

@@ -2241,6 +2241,93 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
 });
 
+test('devices page shows rates from two samples, connections and host names as text', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const MiB = 1024 * 1024;
+  const hostile = '<img src=x onerror="window.devicePwned=1">phone';
+  let sample = 0;
+  const list = () => {
+    const at = 1765000000000 + sample * 5000;
+    const grow = sample;
+    return {
+      enabled: true, capacity: 4095, sampled_at_ms: at, connections_sampled_at_ms: at,
+      devices: [
+        { mac: '02:00:00:00:00:0b', hostname: '', reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, sources: ['table', 'reservation'], upload_bytes: 4096 + grow * 5 * 2048, download_bytes: 8192 + grow * 5 * 10240, connections: 3 },
+        { mac: '02:00:00:00:00:0c', hostname: 'tv', addresses: [], interface: 'br-lan', port: '', online: false, sources: ['lease'], upload_bytes: 0, download_bytes: 0 },
+        { mac: '02:00:00:00:00:0a', hostname: hostile, addresses: ['192.168.1.10', '2001:db8:1::a', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table', 'lease', 'neighbour'], upload_bytes: 6 * MiB + grow * 5 * 2 * MiB, download_bytes: 9 * MiB + grow * 5 * 3 * MiB, connections: 12 }
+      ]
+    };
+  };
+  let off = false;
+  await page.route(/\/api\/devices(\?|$)/, (route) => {
+    expect(new URL(route.request().url()).searchParams.get('connections')).toBe('1');
+    return route.fulfill({ json: off ? { enabled: false, capacity: 0, sampled_at_ms: 0, devices: list().devices.map((d) => Object.assign({}, d, { upload_bytes: 0, download_bytes: 0, connections: undefined })) } : list() });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const panel = page.locator('#tab-devices');
+  await expect(panel).toBeVisible();
+  await expect(page).toHaveURL(/#devices$/);
+  await expect(page.locator('#pageTitle')).toHaveText(zh ? '终端' : 'Devices');
+  const rows = page.locator('#devicesBody tr');
+  await expect(rows).toHaveCount(3);
+  // One sample: no rate yet.
+  await expect(rows.first().locator('td.device-rate').first()).toHaveText('-');
+
+  sample = 1;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  // The fastest device first; the host name is text, never markup.
+  const first = rows.first();
+  await expect(first).toHaveAttribute('data-mac', '02:00:00:00:00:0a');
+  await expect(first.locator('.device-name')).toHaveText(hostile);
+  await expect(page.locator('#devicesBody img')).toHaveCount(0);
+  expect(await page.evaluate(() => window.devicePwned)).toBeUndefined();
+  await expect(first.locator('td.device-rate').nth(0)).toHaveText('2.0 MB/s');
+  await expect(first.locator('td.device-rate').nth(1)).toHaveText('3.0 MB/s');
+  await expect(first.locator('.device-more')).toHaveText('+2');
+  await expect(first.locator('td.device-connections')).toHaveText('12');
+  const printer = rows.nth(1);
+  await expect(printer.locator('.device-name')).toHaveText('printer');
+  await expect(printer.locator('td.device-rate').nth(0)).toHaveText('2.0 KB/s');
+  await expect(printer.locator('td.device-connections')).toHaveText('3');
+  // A lease-only device is not counted.
+  const tv = rows.nth(2);
+  await expect(tv.locator('td.device-rate').nth(0)).toHaveText('-');
+  await expect(tv.locator('td.device-connections')).toHaveText('-');
+  await expect(tv.locator('.badge')).toHaveText(zh ? '离线' : 'Offline');
+  const kpis = page.locator('#devicesKpis .kpi-value');
+  await expect(kpis.nth(0)).toHaveText('2 / 3');
+  await expect(kpis.nth(3)).toHaveText('15');
+  await expect(page.locator('#devicesNotice')).toBeHidden();
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page.png'), fullPage: true });
+
+  // Search and a column sort.
+  await page.locator('#devicesSearchInput').fill('lan1');
+  await expect(rows).toHaveCount(1);
+  await page.locator('#clearDevicesFilter').click();
+  await expect(rows).toHaveCount(3);
+  await page.locator('#devicesTable th[data-sort="connections"]').click();
+  await expect(rows.first()).toHaveAttribute('data-mac', '02:00:00:00:00:0c');
+
+  // The table off: the notice, and no rate, total or connection.
+  off = true;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(page.locator('#devicesNotice')).toBeVisible();
+  await expect(page.locator('#devicesNotice')).toContainText('device_table: true');
+  await expect(page.locator('#devicesBody td.device-connections')).toHaveText(['-', '-', '-']);
+  await expect(kpis.nth(1)).toHaveText('-');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page-table-off.png'), fullPage: true });
+
+  // The page has its own address.
+  await page.evaluate(() => { window.location.hash = '#rules'; });
+  await expect(page.locator('#tab-rules')).toBeVisible();
+  await page.evaluate(() => { window.location.hash = '#devices'; });
+  await expect(panel).toBeVisible();
+});
+
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/rules', async (route) => {

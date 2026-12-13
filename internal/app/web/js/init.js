@@ -265,6 +265,7 @@
   bindSearchInput(app.el.managedNetworkReservationsSearchInput, 'managedNetworkReservations', () => app.renderManagedNetworkReservationsTable());
   bindSearchInput(app.el.egressNATsSearchInput, 'egressNATs', () => app.renderEgressNATsTable());
   bindSearchInput(app.el.ipv6AssignmentsSearchInput, 'ipv6Assignments', () => app.renderIPv6AssignmentsTable());
+  bindSearchInput(app.el.devicesSearchInput, 'devices', () => app.renderDevicesTable());
   bindSearchInput(app.el.workersSearchInput, 'workers', () => app.renderWorkersTable());
   bindSearchInput(app.el.pluginsSearchInput, 'plugins', () => app.renderPluginsTable());
 
@@ -645,6 +646,7 @@
         else if (table === 'managedNetworks') app.renderManagedNetworksTable();
         else if (table === 'egressNATs') app.renderEgressNATsTable();
         else if (table === 'ipv6Assignments') app.renderIPv6AssignmentsTable();
+        else if (table === 'devices') app.renderDevicesTable();
         else if (table === 'workers') app.renderWorkersTable();
         else if (table === 'plugins') app.renderPluginsTable();
         else if (table === 'ruleStats') app.loadRuleStats();

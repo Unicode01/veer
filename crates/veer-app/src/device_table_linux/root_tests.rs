@@ -3,14 +3,15 @@
 //! off, and a [`DeviceTable`] programming its maps. They cover a flow that
 //! exists before its device is registered taking the device's index within
 //! about a second, counters of both directions, blocking, a rate limit's
-//! drops, the off setting's one-entry maps, and a policy that is in the maps
-//! before the programs attach.
+//! drops, every packet of an existing flow counted once across fast-path
+//! windows for both NAT types, the off setting's one-entry maps, and a
+//! policy that is in the maps before the programs attach.
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use veer_ebpf::hotrestart::names;
@@ -19,34 +20,46 @@ use super::{terminal_maps_identity, CollectionTerminalMaps, NetlinkDeviceNetwork
 use crate::core_dataplane_test_support::*;
 use crate::dataplane_perf_test_support::*;
 use crate::device_table::{format_mac, parse_mac, unix_now, DeviceCounters, DevicePolicy, DeviceTable, NoDeviceNetwork, TerminalMaps};
-use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_SYMMETRIC};
+use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_FULL_CONE, EGRESS_NAT_TYPE_SYMMETRIC};
 use crate::kernel_runtime::{KernelRuleRuntime, KERNEL_ENGINE_TC};
-use crate::kernel_runtime_linux::{lookup_kernel_collection_pieces, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_EGRESS_NAT, KERNEL_FLOW_FLAG_FRONT_ENTRY};
+use crate::kernel_runtime_linux::{
+    lookup_kernel_collection_pieces, KernelTCAttachmentProgramMode, TcFlowKeyV4, TcFlowValueV4, KERNEL_DIAG_MAP_NAME, KERNEL_FLOW_FLAG_EGRESS_NAT,
+    KERNEL_FLOW_FLAG_FRONT_ENTRY,
+};
+use crate::kernel_tc_flow_cache_linux::prog_test_support::flow_cache_hits_for_test;
 use crate::model::{Config, EgressNAT, Rule};
 
 const BULK_PORT: u16 = 24011;
+const ECHO_PORT: u16 = 24012;
 
 fn egress_nat_rule(t: &EgressNATIntegrationTopology) -> Rule {
+    egress_nat_rule_of(t, "tcp", EGRESS_NAT_TYPE_SYMMETRIC)
+}
+
+fn egress_nat_rule_of(t: &EgressNATIntegrationTopology, proto: &str, nat_type: &str) -> Rule {
     build_egress_nat_synthetic_rule(
         &EgressNAT {
             id: 1,
             parent_interface: t.bridge_if.clone(),
             out_interface: t.uplink_host_if.clone(),
             out_source_ip: EGRESS_NAT_UPLINK_ADDR.into(),
-            protocol: "tcp".into(),
-            nat_type: EGRESS_NAT_TYPE_SYMMETRIC.into(),
+            protocol: proto.into(),
+            nat_type: nat_type.into(),
             enabled: true,
             ..Default::default()
         },
         &t.child_host_if,
         1,
-        "tcp",
+        proto,
     )
 }
 
 fn tc_running(t: &EgressNATIntegrationTopology, device_table: bool) -> (Tc, Rule) {
+    tc_running_rule(device_table, egress_nat_rule(t))
+}
+
+fn tc_running_rule(device_table: bool, rule: Rule) -> (Tc, Rule) {
     let rt = Tc::new(&Config { device_table, ..Default::default() });
-    let rule = egress_nat_rule(t);
     let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
     let result = results.get(&rule.id).cloned().unwrap_or_default();
     assert!(result.running && result.engine == KERNEL_ENGINE_TC && result.error.is_empty(), "egress NAT = {result:?}, want running tc");
@@ -222,6 +235,160 @@ fn root_device_table_follows_counts_blocks_and_limits_egress_nat_flows() {
     table.delete_policy(&net, EGRESS_NAT_CLIENT_ADDR).expect("unlimit");
     let got = bulk_download(&t, 2 << 20, 3);
     assert_eq!(got, 2 << 20, "the whole download without the limit");
+}
+
+/// A UDP echo on the backend for `secs` seconds; the datagrams it echoed.
+fn udp_echo(t: &EgressNATIntegrationTopology, secs: u64) -> std::thread::JoinHandle<usize> {
+    let addr: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{ECHO_PORT}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let echo = spawn_in_named_netns(&t.backend_ns, move || {
+        let sock = UdpSocket::bind(addr).expect("echo socket");
+        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut echoed = 0;
+        while Instant::now() < deadline {
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if sock.send_to(&buf[..n], from).is_ok() {
+                    echoed += 1;
+                }
+            }
+        }
+        echoed
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    echo
+}
+
+/// From a new client socket: `count` datagrams `gap` apart, each waiting for
+/// its echo; the echoes that came back.
+fn udp_round_trips(t: &EgressNATIntegrationTopology, count: usize, gap: Duration) -> usize {
+    let target: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{ECHO_PORT}").parse().unwrap();
+    in_named_netns(&t.client_ns, move || {
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("client socket");
+        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut back = 0;
+        for i in 0..count {
+            if i > 0 {
+                std::thread::sleep(gap);
+            }
+            sock.send_to(&[0x5a; 512], target).expect("send");
+            if sock.recv(&mut buf).is_ok() {
+                back += 1;
+            }
+        }
+        back
+    })
+}
+
+/// docs/DEVICES.md 2.5: each packet of an existing flow counts once in each
+/// direction, the one that reopens the fast-path window and the first one
+/// the dispatcher's fast path sends after it too: 20 datagrams 200 ms apart
+/// cross four windows. The flow cache (on by default) serves the others,
+/// which the test checks, as that is what makes the dispatcher's fast path
+/// carry a packet.
+fn counts_every_packet_across_fast_path_windows(nat_type: &str) {
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    let (rt, _rule) = tc_running_rule(true, egress_nat_rule_of(&t, "udp", nat_type));
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::DispatchV4, "attachment mode");
+    let coll = rt.coll();
+    let diag = coll.maps.get(KERNEL_DIAG_MAP_NAME).expect("diag map");
+    let echo = udp_echo(&t, 12);
+    // The client's first datagram puts it in the bridge's neighbour table.
+    assert_eq!(udp_round_trips(&t, 1, Duration::ZERO), 1, "the echo answers before the table is on");
+    let table = table_on(&rt, &t);
+    let mac = client_mac(&t);
+    assert!(table.snapshot_indices().contains_key(&mac), "the client is registered from the bridge's neighbour table");
+    let before = device_counters(&table, mac);
+    let hits_before = flow_cache_hits_for_test(diag);
+    let back = udp_round_trips(&t, 20, Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(50));
+    let after = device_counters(&table, mac);
+    let hits = flow_cache_hits_for_test(diag) - hits_before;
+    eprintln!("{nat_type}: {back} echoes, {hits} flow cache hits; {before:?} -> {after:?}");
+    assert_eq!(back, 20, "every datagram came back");
+    assert!(hits >= 20, "the flow cache served most of the 40 packets: {hits} hits");
+    assert_eq!(after.packets[0] - before.packets[0], 20, "upload packets ({nat_type})");
+    assert_eq!(after.packets[1] - before.packets[1], 20, "download packets ({nat_type})");
+    assert_eq!(after.bytes[0] - before.bytes[0], 20 * (20 + 8 + 512), "upload IPv4 bytes ({nat_type})");
+    assert_eq!(after.dropped, before.dropped, "nothing dropped");
+    assert_eq!(echo.join().unwrap(), 21);
+    rt.close().expect("close the runtime");
+}
+
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_counts_every_packet_across_fast_path_windows_symmetric() {
+    counts_every_packet_across_fast_path_windows(EGRESS_NAT_TYPE_SYMMETRIC);
+}
+
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_counts_every_packet_across_fast_path_windows_full_cone() {
+    counts_every_packet_across_fast_path_windows(EGRESS_NAT_TYPE_FULL_CONE);
+}
+
+/// docs/DEVICES.md 7.4: the live connections of each device, counted by
+/// terminal index over the flow table, match the connections it holds.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_counts_live_connections_by_terminal() {
+    const CONNECTIONS: usize = 3;
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    let (rt, rule) = tc_running(&t, true);
+    let table = table_on(&rt, &t);
+    let index = *table.snapshot_indices().get(&client_mac(&t)).expect("the client is registered from the bridge's neighbour table");
+    assert_eq!(rt.count_flows_by_terminal().expect("count").expect("the TC runtime counts"), Default::default(), "no flow yet");
+
+    let target: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{BULK_PORT}").parse().unwrap();
+    let (done, wait_done) = std::sync::mpsc::channel::<()>();
+    let server = spawn_in_named_netns(&t.backend_ns, move || {
+        let listener = TcpListener::bind(target).expect("listener");
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut held = Vec::new();
+        while held.len() < CONNECTIONS && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    conn.set_nonblocking(false).unwrap();
+                    conn.write_all(b"x").expect("greet");
+                    held.push(conn);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let _ = wait_done.recv_timeout(Duration::from_secs(20));
+        held.len()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let conns: Vec<TcpStream> = in_named_netns(&t.client_ns, move || {
+        (0..CONNECTIONS)
+            .map(|_| {
+                let mut conn = TcpStream::connect_timeout(&target, Duration::from_secs(2)).expect("connect");
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut byte = [0u8; 1];
+                conn.read_exact(&mut byte).expect("greeting");
+                conn.write_all(b"y").expect("answer");
+                conn
+            })
+            .collect()
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let counts = loop {
+        let counts = rt.count_flows_by_terminal().expect("count").expect("the TC runtime counts");
+        if counts.get(&index).copied() == Some(CONNECTIONS as u64) {
+            break counts;
+        }
+        assert!(Instant::now() < deadline, "terminal {index}: {counts:?}, want {CONNECTIONS}; entries {:?}", flow_terminals(&rt, &rule));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(counts.len(), 1, "only the client's index has flows: {counts:?}");
+
+    drop(conns);
+    let _ = done.send(());
+    assert_eq!(server.join().expect("server"), CONNECTIONS);
 }
 
 #[test]

@@ -368,6 +368,9 @@ pub struct DeviceView {
     /// Where the device is known from: `table`, `neighbour`, `lease`,
     /// `reservation`, in that order.
     pub sources: Vec<&'static str>,
+    /// Its live flows in the dataplane, when the list counted them
+    /// (docs/DEVICES.md 7.4): devices of the terminal table only.
+    pub connections: Option<u64>,
 }
 
 /// The DHCPv4 lease a device holds.
@@ -418,6 +421,9 @@ impl DeviceView {
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
         });
+        if let Some(connections) = self.connections {
+            out["connections"] = serde_json::json!(connections);
+        }
         if let Some(lease) = &self.lease {
             out["lease"] = serde_json::json!({
                 "interface": lease.interface,
@@ -453,15 +459,26 @@ impl DeviceView {
 pub struct DeviceList {
     pub enabled: bool,
     pub devices: Vec<DeviceView>,
+    /// When the counters were read, Unix milliseconds; 0 with the table
+    /// off (docs/DEVICES.md 7.3).
+    pub sampled_at_ms: i64,
+    /// When the connections were counted, Unix milliseconds; 0 when the
+    /// list did not count them (7.4).
+    pub connections_sampled_at_ms: i64,
 }
 
 impl DeviceList {
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut out = serde_json::json!({
             "enabled": self.enabled,
             "capacity": DEVICE_TABLE_CAPACITY,
+            "sampled_at_ms": self.sampled_at_ms,
             "devices": self.devices.iter().map(DeviceView::to_json).collect::<Vec<_>>(),
-        })
+        });
+        if self.connections_sampled_at_ms > 0 {
+            out["connections_sampled_at_ms"] = serde_json::json!(self.connections_sampled_at_ms);
+        }
+        out
     }
 }
 
@@ -843,7 +860,7 @@ impl DeviceTable {
                 Some(db) => veer_store::get_devices(db).map_err(|err| DeviceTableError::Internal(format!("read devices: {err:#}")))?,
                 None => Vec::new(),
             };
-            return Ok(DeviceList { enabled: false, devices: records.iter().filter_map(DeviceView::from_record).collect() });
+            return Ok(DeviceList { enabled: false, devices: records.iter().filter_map(DeviceView::from_record).collect(), ..Default::default() });
         }
         let mut st = self.state.lock();
         // Entries an event never brought (a lost netlink message) join here.
@@ -853,9 +870,10 @@ impl DeviceTable {
                 st.note(*mac, now);
             }
         }
+        let sampled_at_ms = unix_now_ms();
         let totals = st.read_totals(now);
         let devices = st.devices.values().map(|entry| st.view(entry, totals.get(&entry.mac).copied().unwrap_or_default(), &neighbours)).collect();
-        Ok(DeviceList { enabled: true, devices })
+        Ok(DeviceList { enabled: true, devices, sampled_at_ms, connections_sampled_at_ms: 0 })
     }
 
     fn resolve(st: &DeviceTableState, net: &dyn DeviceNetwork, device: DeviceRef) -> Result<[u8; 6], DeviceTableError> {
@@ -946,7 +964,7 @@ impl DeviceTable {
         Ok(())
     }
 
-    /// The devices and the indices they hold, for tests.
+    /// The devices and the indices they hold.
     pub fn snapshot_indices(&self) -> BTreeMap<[u8; 6], u32> {
         self.state.lock().devices.values().map(|e| (e.mac, e.index)).collect()
     }
@@ -970,6 +988,11 @@ pub fn new_device_table(cfg: &crate::model::Config, db: Option<Db>) -> DeviceTab
 /// Unix seconds now.
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Unix milliseconds now.
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// The host's links and neighbours.
@@ -1057,12 +1080,40 @@ impl crate::procmgr::ProcessManager {
     }
 
     /// `GET /api/devices`: the device inventory (crate::device_inventory),
-    /// whether or not the table is on.
-    pub fn list_devices(&self) -> Result<DeviceList, DeviceTableError> {
+    /// whether or not the table is on; with `connections`, each device of
+    /// the table carries its live flows (docs/DEVICES.md 7.4).
+    pub fn list_devices(&self, connections: bool) -> Result<DeviceList, DeviceTableError> {
         if let Some(table) = self.enabled_device_table() {
             self.attach_device_table_maps(table);
         }
-        self.inventory_list(true)
+        let mut list = self.inventory_list(true)?;
+        if connections {
+            self.attach_device_connections(&mut list);
+        }
+        Ok(list)
+    }
+
+    /// Gives each device of the terminal table its live flows: the kernel
+    /// runtime counts them by terminal index at most every
+    /// [`crate::device_inventory::INVENTORY_CONNECTIONS_TTL`].
+    fn attach_device_connections(&self, list: &mut DeviceList) {
+        let Some(table) = self.enabled_device_table() else { return };
+        let Some(runtime) = self.kernel_runtime.as_ref() else { return };
+        let counted = self.device_inventory.connections(std::time::Instant::now(), || match runtime.count_flows_by_terminal() {
+            Ok(counts) => counts,
+            Err(err) => {
+                log::printf!("devices: count the flows by device: {err:#}");
+                None
+            }
+        });
+        let Some((sampled_at_ms, by_index)) = counted else { return };
+        let indices = table.snapshot_indices();
+        for device in &mut list.devices {
+            if let Some(index) = indices.get(&device.mac) {
+                device.connections = Some(by_index.get(index).copied().unwrap_or(0));
+            }
+        }
+        list.connections_sampled_at_ms = sampled_at_ms;
     }
 
     /// `PUT /api/devices/{device}/policy`.

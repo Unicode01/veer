@@ -2470,3 +2470,57 @@ tr.row-pending td {
     .patchbay .table-toolbar-main { flex-basis: 100%; }
     .status-chips { gap: 2px; }
 }
+
+/* Devices page (docs/DEVICES.md 7.5) */
+.devices-notice {
+    margin: 0 0 16px;
+    padding: 8px 10px;
+    border: 1px solid var(--warning-border);
+    border-radius: var(--r-md);
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    font-size: var(--fs-sm);
+    line-height: 1.5;
+}
+
+.devices-kpis {
+    margin-bottom: 20px;
+}
+
+.device-cell {
+    min-width: 0;
+}
+
+.device-name {
+    display: block;
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.device-sub {
+    display: block;
+    color: var(--ink-3);
+    font-size: var(--fs-xs);
+}
+
+.device-addresses {
+    white-space: nowrap;
+}
+
+.device-more {
+    margin-left: 6px;
+    color: var(--ink-3);
+    font-size: var(--fs-xs);
+}
+
+.device-total span {
+    display: block;
+    white-space: nowrap;
+}
+
+.device-rate,
+.device-connections {
+    white-space: nowrap;
+}

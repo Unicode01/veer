@@ -35,6 +35,9 @@ use crate::plugin_package_trust::{hex_decode, hex_encode};
 /// often for the whole process (docs/DEVICES.md 6.4).
 pub const INVENTORY_CONFIRM_EVERY: Duration = Duration::from_secs(30);
 
+/// How long counted connections serve later lists (docs/DEVICES.md 7.4).
+pub const INVENTORY_CONNECTIONS_TTL: Duration = Duration::from_secs(5);
+
 /// A link of the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InventoryLink {
@@ -312,7 +315,7 @@ pub fn collect_inventory(sources: &InventorySources<'_>, host: &dyn InventoryHos
         fdb: &fdb,
         names: &interface_names,
     });
-    Ok(DeviceList { enabled: list.enabled, devices })
+    Ok(DeviceList { enabled: list.enabled, devices, sampled_at_ms: list.sampled_at_ms, connections_sampled_at_ms: 0 })
 }
 
 /// The process's inventory state: the egress NAT parents the last
@@ -322,6 +325,16 @@ pub fn collect_inventory(sources: &InventorySources<'_>, host: &dyn InventoryHos
 pub struct DeviceInventoryState {
     egress_lan: Mutex<Vec<String>>,
     confirmed_at: Mutex<Option<Instant>>,
+    /// The last count of live flows by terminal index: when, its Unix
+    /// milliseconds, the counts.
+    connections: Mutex<Option<CountedConnections>>,
+}
+
+#[derive(Debug, Clone)]
+struct CountedConnections {
+    at: Instant,
+    sampled_at_ms: i64,
+    by_index: BTreeMap<u32, u64>,
 }
 
 impl DeviceInventoryState {
@@ -342,6 +355,22 @@ impl DeviceInventoryState {
         }
         *at = Some(now);
         true
+    }
+
+    /// The live flows by terminal index and when they were counted (Unix
+    /// milliseconds): the last count while it is younger than
+    /// [`INVENTORY_CONNECTIONS_TTL`], else a new one from `count`. Callers
+    /// at the same time wait for one count; a failed count (None) is not
+    /// kept.
+    pub fn connections(&self, now: Instant, count: impl FnOnce() -> Option<BTreeMap<u32, u64>>) -> Option<(i64, BTreeMap<u32, u64>)> {
+        let mut last = self.connections.lock();
+        if let Some(last) = last.as_ref().filter(|last| now.saturating_duration_since(last.at) < INVENTORY_CONNECTIONS_TTL) {
+            return Some((last.sampled_at_ms, last.by_index.clone()));
+        }
+        let by_index = count()?;
+        let sampled_at_ms = crate::device_table::unix_now_ms();
+        *last = Some(CountedConnections { at: now, sampled_at_ms, by_index: by_index.clone() });
+        Some((sampled_at_ms, by_index))
     }
 }
 

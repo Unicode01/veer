@@ -1382,6 +1382,19 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
     }
 
+    /// Both IPv4 flow banks; the IPv6 flows carry no terminal.
+    fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
+        let source = self.state.lock().coll.clone();
+        let Some(source) = source else { return Ok(None) };
+        let snapshot = snapshot_kernel_runtime_maps(Some(source.as_ref()), false, false)?;
+        let refs = snapshot.refs();
+        let mut out = BTreeMap::new();
+        for flows in [refs.flows_v4, refs.flows_old_v4].into_iter().flatten() {
+            crate::kernel_runtime_view_linux::count_tc_flows_by_terminal(flows, &mut out)?;
+        }
+        Ok(Some(out))
+    }
+
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
         let st = self.state.lock();
         st.prepared_rules.iter().map(|item| (item.rule.id, KERNEL_ENGINE_TC.to_string())).collect()

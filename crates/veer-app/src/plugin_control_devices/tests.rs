@@ -61,7 +61,7 @@ fn devices_list_answers_the_api_object() {
     let _closer = Closer(rt.clone());
     let host = runtime_test_host(&rt, &plugin(&["devices.read"]), false);
     let got = run_test_js(&host, "devices.list()").unwrap().json.expect("a JSON result");
-    let want = crate::dataplane_policy::go_value_from_serde(&pm.list_devices().unwrap().to_json());
+    let want = crate::dataplane_policy::go_value_from_serde(&pm.list_devices(false).unwrap().to_json());
     // The script hands numbers back as floats: compare the JSON text.
     let text = |value: &veer_gocompat::json::GoValue| String::from_utf8(veer_gocompat::json::marshal(value).unwrap()).unwrap();
     assert_eq!(text(&got), text(&want));
