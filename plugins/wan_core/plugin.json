@@ -15,6 +15,7 @@
       "control.net_admin",
       "control.net_events.v1",
       "control.net_policy.v1",
+      "control.read_only.v1",
       "control.typed_services.v1",
       "ui.capabilities.v1"
     ]
@@ -178,7 +179,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "36f6003ad3d64911ee7dd22e99934a87f162f63c8e18d507cf066f8647ee9f87",
+        "sha256": "8f5c0214f5718d65853a929cc7292bd346c6f6dfd1aed8abaaee252f6d7ec588",
         "page": "wan",
         "page_title": "WAN",
         "resources": [

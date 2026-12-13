@@ -386,20 +386,21 @@ fn a_burst_of_events_arms_the_repair_once_and_does_not_postpone_it() {
 
 #[test]
 fn the_full_apply_after_a_link_event_repairs_boundary_drift() {
-    let drifts: Vec<(&str, Box<dyn Fn(&mut Kernel)>)> = vec![
-        ("deleted", Box::new(|k| k.delete(LOCAL).unwrap())),
-        ("local_down", Box::new(|k| k.links.get_mut(LOCAL).unwrap().up = false)),
-        ("pipeline_down", Box::new(|k| k.links.get_mut(PIPE).unwrap().up = false)),
-        ("mtu", Box::new(|k| k.links.get_mut(LOCAL).unwrap().mtu = 1400)),
-        ("arp", Box::new(|k| k.links.get_mut(LOCAL).unwrap().arp = true)),
-        ("address", Box::new(|k| k.links.get_mut(LOCAL).unwrap().addresses.retain(|a| a != "192.0.2.2/32"))),
-        ("gso", Box::new(|k| k.links.get_mut(LOCAL).unwrap().gso_max_size = 65536)),
+    type Drift = fn(&mut Kernel);
+    let drifts: Vec<(&str, Drift)> = vec![
+        ("deleted", |k| k.delete(LOCAL).unwrap()),
+        ("local_down", |k| k.links.get_mut(LOCAL).unwrap().up = false),
+        ("pipeline_down", |k| k.links.get_mut(PIPE).unwrap().up = false),
+        ("mtu", |k| k.links.get_mut(LOCAL).unwrap().mtu = 1400),
+        ("arp", |k| k.links.get_mut(LOCAL).unwrap().arp = true),
+        ("address", |k| k.links.get_mut(LOCAL).unwrap().addresses.retain(|a| a != "192.0.2.2/32")),
+        ("gso", |k| k.links.get_mut(LOCAL).unwrap().gso_max_size = 65536),
         (
             "replaced",
-            Box::new(|k| {
+            |k| {
                 k.delete(LOCAL).unwrap();
                 k.ensure_veth(&json!({"host": LOCAL, "peer": PIPE, "mtu": 1492, "up": true})).unwrap();
-            }),
+            },
         ),
     ];
     for (name, drift) in drifts {
@@ -437,7 +438,7 @@ fn route_rule_static_neighbor_and_offload_events_run_a_full_apply() {
             Box::new(|k| {
                 k.links.get_mut(PIPE).unwrap().offloads.insert("gro".to_string(), true);
             }),
-            Box::new(|k| k.links[PIPE].offloads["gro"] == false),
+            Box::new(|k| !k.links[PIPE].offloads["gro"]),
         ),
     ];
     for (topic, drift, repaired) in drifts {
@@ -631,4 +632,103 @@ fn derived_pipeline_names_match_the_scripts() {
     // Values the JavaScript implementation produced.
     assert_eq!(derived_pipeline_interface("veerlocal0", "default"), format!("veerp{:08x}", js::fnv1a("veerlocal0|default")));
     assert!(derived_pipeline_interface("veerlocal0", "default").len() <= 15);
+}
+
+#[test]
+fn read_only_mode_blocks_mutating_actions() {
+    let mut f = Fixture::new(session());
+    for action in ["apply_session", "prepare_handoff", "teardown"] {
+        let ctx = json!({"kind": "action", "action": {"id": action}, "payload": {"key": "default"}, "request": {"source": "api", "read_only": true}});
+        let err = f.h.run(veer_plugin::MsgKind::Action, "onAction", ctx).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{action}: {err}");
+    }
+}
+
+#[test]
+fn validation_rejects_bad_interfaces_cidrs_mtu_and_reserved_routing_tables() {
+    let mut f = Fixture::new(session());
+    for bad in [
+        json!({"key": "bad1", "local_interface": "veer:bad", "handoff_mode": "direct"}),
+        json!({"key": "bad2", "local_interface": "..", "handoff_mode": "direct"}),
+        json!({"key": "bad3", "local_interface": "veerlocal2", "handoff_mode": "direct", "addresses": ["not-a-cidr"]}),
+        json!({"key": "bad4", "local_interface": "veerlocal2", "handoff_mode": "direct", "routes": [{"dst": "bad-dst"}]}),
+        json!({"key": "bad5", "local_interface": "veerlocal2", "handoff_mode": "direct", "mtu": 500}),
+        json!({"key": "bad6", "local_interface": "veerlocal2", "handoff_mode": "direct", "route_metric": -1}),
+        json!({"key": "bad7", "local_interface": "veerlocal2", "handoff_mode": "direct", "ipv6_route_table": 254}),
+        json!({"key": "bad8", "local_interface": "veerlocal2", "handoff_mode": "direct", "ipv6_route_table": 255}),
+        json!({"key": "bad9", "local_interface": "veerlocal2", "handoff_mode": "direct", "ipv6_route_table": -5}),
+        json!({"key": "bad10", "local_interface": "veerlocal2", "handoff_mode": "direct", "ipv6_rule_priority": 40000}),
+    ] {
+        assert!(f.h.action("prepare_handoff", bad.clone()).is_err(), "{bad}");
+    }
+    // Explicit 0 means auto-allocate routing identity (not table 1 / priority 1).
+    let prepared = f.h.query(
+        "prepare_handoff",
+        json!({"key": "auto0", "local_interface": "veerauto0", "handoff_mode": "direct", "ipv6_route_table": 0, "ipv6_rule_priority": 0}),
+    );
+    assert_eq!(prepared["phase"], "prepared");
+    let stored = f.h.fake.data("profiles", "auto0");
+    assert!(stored["ipv6_route_table"].as_i64().unwrap_or(0) >= AUTO_ROUTE_TABLE_BASE);
+    assert!(stored["ipv6_rule_priority"].as_i64().unwrap_or(0) >= AUTO_RULE_PRIORITY_BASE);
+    // Non-link-local IPv6 addresses are rejected by ipv6_link_local_cidr.
+    assert_eq!(ipv6_link_local_cidr("2001:db8::1"), "");
+    assert_eq!(ipv6_link_local_cidr("fe80::2"), "fe80::2/64");
+}
+
+#[test]
+fn teardown_cleans_up_rules_after_profile_edit_and_unrelated_events_are_ignored() {
+    let mut f = Fixture::new(session());
+    assert!(!f.k.lock().unwrap().rules.is_empty());
+    // Another plugin's profiles event must not wake wan_core.
+    assert!(f.event("resource.changed", json!({"plugin_id": "vpn_core", "resource_id": "profiles", "operation": "update", "key": "default"})).is_empty());
+
+    // Edit profile to point at a different interface, then skip session while down, then tear down.
+    f.h.fake.edit_record("profiles", "default", |data| data["local_interface"] = json!("veerlocal9"));
+    let mut down = session();
+    down["usable"] = json!(false);
+    down["state"] = json!("down");
+    f.h.action("apply_session", down.clone()).unwrap();
+    assert_eq!(f.status()["phase"], "skipped");
+    assert_eq!(f.status()["managed_link"], true, "skipped session keeps managed_link ownership for old boundary");
+
+    f.h.action("teardown", json!({"key": "default", "forget": true})).unwrap();
+    assert!(f.k.lock().unwrap().rules.is_empty(), "teardown must delete previously installed rules even if profile changed");
+    assert!(f.link(LOCAL, |_| ()).is_none(), "teardown must delete old managed link");
+    assert!(f.h.fake.data("status", "default").is_null(), "forget: true removes status/session/profile records");
+}
+
+#[test]
+fn teardown_marks_delete_partial_when_unmanaged_arp_restore_fails() {
+    let mut f = Fixture::new(session());
+    // Simulate a non-managed link whose ARP was disabled by the plugin, then fail setARP during teardown.
+    f.h.fake.edit_record("status", "default", |data| {
+        data["managed_link"] = json!(false);
+        data["arp_disabled_by_plugin"] = json!(true);
+        data["original_arp"] = json!(true);
+    });
+    f.h.fake.adapter("net.link.setARP", |_| Err("EPERM".to_string()));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    let status = f.status();
+    assert_eq!(status["phase"], "delete_partial", "{status}");
+    assert_eq!(status["link_delete_skipped"], true);
+    assert!(status["link_delete_skip_reason"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(status["last_error"].as_str().is_some_and(|s| s.contains("restore ARP")));
+}
+
+#[test]
+fn disabled_session_error_does_not_abort_other_sessions() {
+    let mut f = Fixture::new(session());
+    // Insert a corrupted disabled session alongside a healthy enabled session.
+    f.h.fake.host().resources_set("profiles", "bad_disabled", &json!({"local_interface": "veer:bad", "handoff_mode": "direct"}), true).unwrap();
+    f.h.fake.host().resources_set("sessions", "bad_disabled", &json!({"state": "down", "usable": false}), false).unwrap();
+    let mut second = session();
+    second["key"] = json!("second");
+    second["local_interface"] = json!("veerlocal1");
+    second["pipeline_interface"] = json!("veerpipe1");
+    f.h.fake.host().resources_set("sessions", "second", &second, true).unwrap();
+
+    // onReconcile applies all sessions without letting bad_disabled abort second.
+    f.h.reconcile().unwrap();
+    assert_eq!(f.h.fake.data("status", "bad_disabled")["phase"], "error");
+    assert_eq!(f.h.fake.data("status", "second")["phase"], "applied");
 }
