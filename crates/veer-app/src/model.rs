@@ -272,6 +272,10 @@ veer_gocompat::go_json_struct! {
         pub kernel_nat_port_max: i64 => "kernel_nat_port_max" as "int",
         pub kernel_tc_flow_cache_setting: Option<Box<bool>> => "kernel_tc_flow_cache" [omitempty],
         pub xdp_generic_setting: Option<Box<bool>> => "xdp_generic" [omitempty],
+        /// The terminal table: per-device counters, rate limits and
+        /// blocking on the TC engine (docs/DEVICES.md). Read at start. Not
+        /// in Go.
+        pub device_table: bool => "device_table" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -903,6 +907,9 @@ veer_gocompat::go_json_struct! {
         pub tc_diagnostics: bool => "tc_diagnostics",
         pub tc_diagnostics_verbose: bool => "tc_diagnostics_verbose",
         pub kernel_tc_flow_cache: bool => "kernel_tc_flow_cache",
+        /// Whether the TC dataplane runs with the terminal table
+        /// (docs/DEVICES.md). Not in Go.
+        pub device_table: bool => "device_table" [omitempty],
         pub kernel_map_profile: String => "kernel_map_profile" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",

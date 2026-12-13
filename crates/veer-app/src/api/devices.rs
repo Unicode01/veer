@@ -1,0 +1,170 @@
+//! `/api/devices` and `/api/devices/{device}/policy`: the terminal table
+//! (crate::device_table, docs/DEVICES.md).
+
+use veer_gocompat::json::{self, GoValue};
+
+use super::support::{write_error, Pm};
+use super::{method_not_allowed, write_json};
+use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
+use crate::dataplane_policy::go_value_from_serde;
+use crate::device_table::{parse_policy_body, DeviceTable, DeviceTableError, NoDeviceNetwork};
+use crate::gohttp::{Request, ResponseWriter};
+use veer_store::Db;
+
+fn write_device_error(w: &mut ResponseWriter, err: &DeviceTableError) {
+    write_error(w, err.status(), &err.message());
+}
+
+/// `GET /api/devices`.
+pub fn handle_list_devices(w: &mut ResponseWriter, _r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
+    let list = match pm {
+        Some(pm) => pm.list_devices(),
+        None => DeviceTable::new(false, db.cloned()).list(&NoDeviceNetwork, 0),
+    };
+    match list {
+        Ok(list) => write_json(w, 200, &go_value_from_serde(&list.to_json())),
+        Err(err) => write_device_error(w, &err),
+    }
+}
+
+/// `/api/devices/{device}/policy`: PUT and DELETE.
+pub fn handle_device_route(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>) {
+    let rest = r.url.path.strip_prefix("/api/devices/").unwrap_or_default().to_string();
+    let Some(device) = rest.strip_suffix("/policy").filter(|device| !device.is_empty() && !device.contains('/')) else {
+        return write_error(w, 404, "not found");
+    };
+    match r.method.as_str() {
+        "PUT" => {
+            let mut body = GoValue::Nil;
+            if decode_json_request_body(w, r, &mut body, API_JSON_BODY_MAX_BYTES).is_err() {
+                return write_error(w, 400, "invalid request body");
+            }
+            let request: serde_json::Value = match json::marshal(&body).ok().and_then(|raw| serde_json::from_slice(&raw).ok()) {
+                Some(request) => request,
+                None => return write_error(w, 400, "invalid request body"),
+            };
+            let policy = match parse_policy_body(&request) {
+                Ok(policy) => policy,
+                Err(err) => return write_device_error(w, &err),
+            };
+            let result = match pm {
+                Some(pm) => pm.put_device_policy(device, policy),
+                None => crate::device_table::parse_device_ref(device).and(Err(DeviceTableError::Disabled)),
+            };
+            match result {
+                Ok(view) => write_json(w, 200, &go_value_from_serde(&view.to_json())),
+                Err(err) => write_device_error(w, &err),
+            }
+        }
+        "DELETE" => {
+            let result = match pm {
+                Some(pm) => pm.delete_device_policy(device),
+                None => crate::device_table::parse_device_ref(device).and(Err(DeviceTableError::Disabled)),
+            };
+            match result {
+                Ok(view) => write_json(w, 200, &go_value_from_serde(&view.to_json())),
+                Err(err) => write_device_error(w, &err),
+            }
+        }
+        _ => method_not_allowed(w),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::db::test_support::open_test_db;
+    use crate::device_table::DeviceTable;
+    use crate::procmgr::ProcessManager;
+
+    fn call(pm: Option<&Arc<ProcessManager>>, db: Option<&Db>, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        let mut req = Request::new(method, path, body.as_bytes().to_vec());
+        if !body.is_empty() {
+            req.header.set("Content-Type", "application/json");
+        }
+        let mut rec = ResponseWriter::for_request(&req);
+        if path == "/api/devices" {
+            handle_list_devices(&mut rec, &mut req, db, pm);
+        } else {
+            handle_device_route(&mut rec, &mut req, pm);
+        }
+        (rec.code(), serde_json::from_slice(rec.body()).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn manager(enabled: bool, capacity: u32) -> (Arc<ProcessManager>, crate::db::test_support::TestDb) {
+        let db = open_test_db();
+        let table = DeviceTable::with_capacity(enabled, Some(db.db.clone()), capacity, 1);
+        let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), device_table: Some(table), ..ProcessManager::bare() });
+        (pm, db)
+    }
+
+    #[test]
+    fn policies_are_set_listed_and_cleared() {
+        let (pm, _db) = manager(true, 1);
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+        assert_eq!((code, body["enabled"].as_bool(), body["capacity"].as_u64()), (200, Some(true), Some(4095)));
+        assert_eq!(body["devices"], serde_json::json!([]));
+
+        let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/AA-BB-CC-DD-EE-01/policy", r#"{"download_kbps":10000}"#);
+        assert_eq!(code, 200, "{body}");
+        assert_eq!((body["mac"].as_str(), body["download_kbps"].as_u64(), body["upload_kbps"].as_u64()), (Some("aa:bb:cc:dd:ee:01"), Some(10_000), Some(0)));
+        assert_eq!(body["blocked"], false);
+        assert_eq!(body["addresses"], serde_json::json!([]));
+
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+        assert_eq!(code, 200);
+        assert_eq!(body["devices"][0]["download_kbps"], 10_000);
+
+        // One index, taken by a device with a policy.
+        let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:02/policy", r#"{"blocked":true}"#);
+        assert_eq!((code, body["error"].is_string()), (507, true), "{body}");
+
+        let (code, body) = call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:01/policy", "");
+        assert_eq!((code, body["download_kbps"].as_u64()), (200, Some(0)), "{body}");
+        let (code, _) = call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:03/policy", "");
+        assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn bad_requests_are_refused() {
+        let (pm, _db) = manager(true, 8);
+        for (method, path, body, want) in [
+            ("PUT", "/api/devices/01:00:5e:00:00:01/policy", "{}", 400),
+            ("PUT", "/api/devices/not-a-device/policy", "{}", 400),
+            ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", r#"{"upload_kbps":10000001}"#, 400),
+            ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", r#"{"blocked":"yes"}"#, 400),
+            ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", "{", 400),
+            ("PUT", "/api/devices/192.168.1.50/policy", "{}", 404),
+            ("DELETE", "/api/devices/192.168.1.50/policy", "", 404),
+            ("PUT", "/api/devices/aa:bb:cc:dd:ee:01", "{}", 404),
+            ("PUT", "/api/devices//policy", "{}", 404),
+            ("POST", "/api/devices/aa:bb:cc:dd:ee:01/policy", "{}", 405),
+        ] {
+            let (code, body) = call(Some(&pm), None, method, path, body);
+            assert_eq!(code, want, "{method} {path}: {body}");
+            if code != 405 {
+                assert!(body["error"].is_string(), "{method} {path}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_off_table_lists_the_store_and_refuses_writes() {
+        let (pm, db) = manager(false, 8);
+        veer_store::upsert_device(&db.db, &veer_store::DeviceRecord { mac: "aa:bb:cc:dd:ee:01".into(), device_index: 3, blocked: true, upload_bytes: 9, ..Default::default() }).unwrap();
+        let (code, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+        assert_eq!((code, body["enabled"].as_bool()), (200, Some(false)));
+        assert_eq!((body["devices"][0]["blocked"].as_bool(), body["devices"][0]["upload_bytes"].as_u64()), (Some(true), Some(9)));
+        let (code, _) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", "{}");
+        assert_eq!(code, 409);
+        let (code, _) = call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:01/policy", "");
+        assert_eq!(code, 409);
+        // No manager: the store, read-only.
+        let (code, body) = call(None, Some(&db.db), "GET", "/api/devices", "");
+        assert_eq!((code, body["devices"].as_array().map(Vec::len)), (200, Some(1)));
+        let (code, _) = call(None, None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy", "{}");
+        assert_eq!(code, 409);
+    }
+}

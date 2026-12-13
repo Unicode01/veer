@@ -253,7 +253,7 @@ veer network repair                              # network status / reload / per
 veer plugin list                                 # show、enable、disable、logs
 veer plugin action wan_core refresh --data '{}'
 veer plugin records wan_core profiles            # record-set、record-delete
-veer show workers                                # interfaces、runtime、egress-targets、stats rules ...
+veer show workers                                # interfaces、runtime、egress-targets、devices、stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
@@ -397,6 +397,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex` 驱逐活跃 flow，返回 `{"flows": n}`。
 
 详见 `docs/PLUGIN.md` 的“策略记录 ABI v1”和“活跃 flow 驱逐”。
+
+### 终端表
+
+- `GET /api/devices`：LAN 上的终端（按 MAC）及其计数、限速和断流状态。
+- `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
+- `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
+
+需要配置 `device_table: true`，见第 11 节和 [DEVICES.md](DEVICES.md)。
 
 ### 统计
 
@@ -933,6 +941,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
   "traffic_stats": true,
   "tc_diagnostics": false,
   "kernel_tc_flow_cache": true,
+  "device_table": true,
   "kernel_tcp_established_idle_timeout_seconds": 0,
   "kernel_tcp_established_idle_timeout_mode": "auto",
   "active_rule_count": 12,
@@ -963,6 +972,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 `nat_port_min` / `nat_port_max` 是内核 NAT 实际分配端口的范围：配置的 `kernel_nat_port_min` / `kernel_nat_port_max` 去掉宿主临时端口范围后剩下的较大一段（上例是 Linux 默认临时端口 32768–60999 下的默认值），避免 NAT 映射收走宿主自己连接的回包。
 
 TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配置值（未配置时默认 `true`）；TC 引擎的 `flow_cache` 为 `true` 表示核心程序正在写入并使用连接表项里的快路径记录（`diag_flow_cache_hit` 是直接从记录发出的包数），配置开启却未生效时 `flow_cache_disabled_by` 给出原因所在的实验特性（`kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast`）。流量统计不影响缓存：上例同时开启了两者，从记录发出的包也计入规则流量。
+
+`device_table` 为 `true` 表示配置里开启了终端表（`device_table`，启动时读取，见 [DEVICES.md](DEVICES.md)），不代表 TC 数据面已经加载成功；关闭时省略这个字段。
 
 已建立 TCP idle timeout 的字段分两层理解：
 
@@ -1936,6 +1947,70 @@ perf report
 
 - 按需拿实时连接数
 - 避免每轮都重新拉整张统计表
+
+## 11. 终端表接口
+
+终端表按 MAC 地址记录 LAN 上的终端，在 TC 数据面里按终端计数、限速和断流，只管经路由器上网的 IPv4 Egress NAT 流量。它要配置 `device_table: true`（启动时读取）；设计、范围和限制见 [DEVICES.md](DEVICES.md)。读接口在只读模式下照常，写接口返回 423。错误响应和其他接口一样是 `{"error": "..."}`。
+
+### 11.1 获取终端列表
+
+`GET /api/devices`
+
+```json
+{
+  "enabled": true,
+  "capacity": 4095,
+  "devices": [
+    {
+      "mac": "aa:bb:cc:dd:ee:ff",
+      "interface": "br-lan",
+      "addresses": ["192.168.1.50", "fe80::a8bb:ccff:fedd:eeff"],
+      "upload_bytes": 18234112,
+      "download_bytes": 902113280,
+      "upload_packets": 91200,
+      "download_packets": 640100,
+      "upload_dropped": 0,
+      "download_dropped": 312,
+      "upload_kbps": 0,
+      "download_kbps": 10000,
+      "blocked": false,
+      "first_seen": "2026-12-13T02:10:00Z",
+      "last_seen": "2026-12-13T03:41:07Z"
+    }
+  ]
+}
+```
+
+- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。
+- 计数是累计值：数据库里保存的基数加上本次运行数据面里的数。字节数是线路上的 IPv4 字节数，包数是线路上的包数（GSO 大包按分段计）；`*_dropped` 是因断流或超限丢弃的包数。
+- `upload_kbps`、`download_kbps` 为 0 表示不限速。
+- `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
+- 终端表关闭时 `enabled` 为 `false`，`devices` 列出数据库里存着的终端和策略，计数是上次保存的值。
+
+### 11.2 设置终端策略
+
+`PUT /api/devices/{device}/policy`
+
+`{device}` 是 MAC 地址（`aa:bb:cc:dd:ee:ff`，不分大小写，也接受 `-` 分隔），或者一个 IP 地址：按当前邻居表在 LAN 接口上解析成 MAC，策略记在 MAC 上。
+
+```json
+{ "upload_kbps": 0, "download_kbps": 10000, "blocked": false }
+```
+
+整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1）。
+
+| 状态 | 情况 |
+|---|---|
+| 400 | MAC 或 IP 格式不对，速率超出范围，MAC 不是单播地址，请求体不是 JSON 对象 |
+| 404 | IP 在 LAN 接口的邻居表里找不到 |
+| 409 | 终端表没有开启 |
+| 507 | 终端表已满，且每个终端都带策略 |
+
+### 11.3 清除终端策略
+
+`DELETE /api/devices/{device}/policy`
+
+清掉该终端的限速和断流，终端和计数保留。成功返回 200 和该终端的对象。`{device}` 同 11.2；终端不在表里返回 404，终端表没有开启返回 409。
 
 ## 对接建议
 

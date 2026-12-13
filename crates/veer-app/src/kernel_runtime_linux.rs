@@ -64,6 +64,7 @@ use crate::ip_family::{
     parse_kernel_inbound_ip, select_kernel_auto_source_ip, split_kernel_usable_source_ips, IP_FAMILY_IPV4, IP_FAMILY_IPV6,
 };
 use crate::kernel_capacity::{normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit};
+use crate::kernel_load_settings_linux::KernelLoadSettings;
 use crate::kernel_runtime::{
     KernelReconcileGate, KernelReconcileProgressRuntime, KernelRuleApplyResult,
     KernelRuleApplyResults, KernelRuleRuntime, KernelRuleRuntimeWithPluginCatalog, KernelRuleStats, KernelRuleStatsSnapshot,
@@ -363,7 +364,10 @@ veer_ebpf::pod! {
         pub client_port: u16,
         pub nat_port: u16,
         pub flags: u16,
-        pub pad: u32,
+        /// The flow's device in the terminal table, 0 for none
+        /// (docs/DEVICES.md). Records Rust builds from scratch leave it 0;
+        /// copies keep it.
+        pub terminal: u32,
         pub last_seen_ns: u64,
         pub front_close_seen_ns: u64,
         pub rule_revision: u64,
@@ -804,6 +808,8 @@ pub struct TcRuntimeConf {
     pub nat_port_min: i64,
     pub nat_port_max: i64,
     pub enable_traffic_stats: bool,
+    /// The terminal table (config `device_table`, docs/DEVICES.md).
+    pub enable_device_table: bool,
     pub enable_diagnostics: bool,
     pub enable_diag_verbose: bool,
     pub enable_redirect_neigh_fast: bool,
@@ -819,6 +825,11 @@ pub struct TcRuntimeConf {
 }
 
 impl TcRuntimeConf {
+    /// The load-time settings of the TC object.
+    pub fn load_settings(&self) -> KernelLoadSettings {
+        KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table }
+    }
+
     /// Go `useTCX`: whether the core programs attach through tcx.
     pub fn use_tcx(&self) -> bool {
         self.tcx_allowed && kernel_tcx_supported()
@@ -906,6 +917,9 @@ pub struct TcRuntimeState {
     /// targets.
     pub egress_target_flows_checked: bool,
     pub egress_target_error_log: BTreeSet<String>,
+    /// Called with each new collection before its programs attach
+    /// (crate::device_table); set only while the terminal table is on.
+    pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
 }
 
 /// Go `linuxKernelRuleRuntime`, the TC engine.
@@ -943,6 +957,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         conf.nat_map_limit = cfg.kernel_nat_map_limit;
         (nat_port_min, nat_port_max) = (cfg.kernel_nat_port_min, cfg.kernel_nat_port_max);
         conf.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
+        conf.enable_device_table = cfg.device_table;
         conf.enable_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG);
         conf.enable_diag_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
         conf.enable_redirect_neigh_fast = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_REDIRECT_NEIGH_FAST);
@@ -1050,7 +1065,7 @@ impl LinuxKernelRuleRuntime {
             log::printf!("kernel dataplane unavailable: {reason}");
             return (false, reason);
         }
-        let spec = match load_embedded_kernel_collection_spec(self.conf.enable_traffic_stats) {
+        let spec = match load_embedded_kernel_collection_spec_with_settings(self.conf.load_settings()) {
             Ok(spec) => spec,
             Err(err) => {
                 let reason = format!("{err:#}");
@@ -1073,6 +1088,9 @@ impl LinuxKernelRuleRuntime {
         let mut reason = "embedded tc eBPF object available".to_string();
         if conf.enable_traffic_stats {
             reason.push_str("; kernel_traffic_stats experimental path enabled");
+        }
+        if conf.enable_device_table {
+            reason.push_str("; device_table enabled");
         }
         if conf.enable_diagnostics {
             reason.push_str("; kernel_tc_diag experimental path enabled");
@@ -1391,6 +1409,19 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
 
     fn plugin_map_controllers(&self) -> crate::plugin_ebpf_maps::PluginEBPFMapControllers<'_> {
         self.plugin_map_controllers_of_engine()
+    }
+
+    fn device_table_collection(&self) -> Option<Arc<Collection>> {
+        if !self.conf.enable_device_table {
+            return None;
+        }
+        self.state.lock().coll.clone()
+    }
+
+    fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
+        if self.conf.enable_device_table {
+            self.state.lock().device_table_hook = Some(hook);
+        }
     }
 
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
@@ -1876,7 +1907,7 @@ impl TcRuntimeState {
     ) -> KernelRuleApplyResults {
         let conf = self.conf.clone();
         let rules = plan.rules;
-        let mut spec = match load_embedded_kernel_collection_spec(conf.enable_traffic_stats) {
+        let mut spec = match load_embedded_kernel_collection_spec_with_settings(conf.load_settings()) {
             Ok(spec) => spec,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -2014,6 +2045,13 @@ impl TcRuntimeState {
                     plan.tc_flow_migration_flags |= TC_FLOW_MIGRATION_FLAG_V6_OLD;
                 }
             }
+            // The terminal table carries over too: its devices, limits and
+            // counters belong to the process, not to one collection.
+            for name in [names::TERMINAL_IDS, names::TERMINALS, names::TERMINAL_STATS] {
+                if coll_map(old, name).is_some() {
+                    live_replacements.push((name, name));
+                }
+            }
             if let Some(stats_map) = coll_map(old, KERNEL_STATS_MAP_NAME) {
                 if kernel_map_reusable_with_capacity(Some(stats_map), desired_capacities.rules) {
                     live_replacements.push((KERNEL_STATS_MAP_NAME, KERNEL_STATS_MAP_NAME));
@@ -2028,7 +2066,7 @@ impl TcRuntimeState {
                 }
             }
         } else {
-            match kernel_tc_hot_restart_object_hash(conf.enable_traffic_stats) {
+            match kernel_tc_hot_restart_object_hash(conf.load_settings()) {
                 Err(hash_err) => {
                     log::printf!(
                         "kernel dataplane hot restart: tc handoff unavailable because current object fingerprint could not be calculated; falling back to fresh maps (cold restart): {hash_err:#}"
@@ -2289,6 +2327,12 @@ impl TcRuntimeState {
         // their targets.
         if let Err(err) = crate::kernel_policy_linux::sync_kernel_egress_targets_map(pieces.egress_targets_v4, &self.egress_target_prepared) {
             log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
+        }
+        // Before the programs attach as well: the terminal table's devices,
+        // so a blocked or limited device finds its policy from the first
+        // packet (and the flows kept across a restart their device).
+        if let Some(hook) = &self.device_table_hook {
+            hook(coll);
         }
         if let Err(err) = sync_kernel_if_parent_map(coll_map(coll, KERNEL_IF_PARENT_MAP_NAME), Some(plan.parent_if_map)) {
             let msg = format!("sync kernel reply parent map: {err:#}");
@@ -2869,7 +2913,7 @@ impl TcRuntimeState {
         if self.attachments.is_empty() {
             return false;
         }
-        let object_hash = match kernel_tc_hot_restart_object_hash(self.conf.enable_traffic_stats) {
+        let object_hash = match kernel_tc_hot_restart_object_hash(self.conf.load_settings()) {
             Ok(hash) => hash,
             Err(err) => {
                 log::printf!("kernel dataplane hot restart: fingerprint tc object failed, falling back to full cleanup: {err:#}");
@@ -4039,20 +4083,30 @@ pub fn order_kernel_flow_purge_candidates(stale: Vec<StaleKernelFlow>) -> Vec<St
 // ---- the embedded object and its pieces ----
 
 /// Go `loadEmbeddedKernelCollectionSpec`: the embedded object with the
-/// load-time setting and, where the kernel has it, the coarse clock.
+/// load-time setting and, where the kernel has it, the coarse clock. The
+/// terminal table stays off; [`load_embedded_kernel_collection_spec_with_settings`]
+/// takes every setting.
 pub fn load_embedded_kernel_collection_spec(enable_traffic_stats: bool) -> Result<CollectionSpec> {
-    load_kernel_collection_spec_from_bytes(EMBEDDED_FORWARD_TC_OBJECT, enable_traffic_stats)
+    load_embedded_kernel_collection_spec_with_settings(KernelLoadSettings::traffic_stats(enable_traffic_stats))
+}
+
+/// The embedded object with the given load-time settings.
+pub fn load_embedded_kernel_collection_spec_with_settings(settings: KernelLoadSettings) -> Result<CollectionSpec> {
+    load_kernel_collection_spec_from_bytes(EMBEDDED_FORWARD_TC_OBJECT, settings)
 }
 
 /// `loadEmbeddedKernelCollectionSpec` for the given object bytes (tests
-/// load the object from disk).
-pub fn load_kernel_collection_spec_from_bytes(object: &[u8], enable_traffic_stats: bool) -> Result<CollectionSpec> {
+/// load the object from disk). The terminal table's maps get one entry
+/// each while it is off.
+pub fn load_kernel_collection_spec_from_bytes(object: &[u8], settings: KernelLoadSettings) -> Result<CollectionSpec> {
     if object.is_empty() {
         return Err(anyhow!("embedded tc eBPF object is empty; build {KERNEL_TC_OBJECT_NAME} before compiling"));
     }
     let mut spec =
         CollectionSpec::from_bytes(object).map_err(|err| anyhow::Error::from(err).context("load embedded tc eBPF object"))?;
-    spec.set_kernel_load_settings(enable_traffic_stats).map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
+    spec.set_kernel_load_settings(settings).map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
+    veer_ebpf::capacity::apply_terminal_capacities(&mut spec, settings.terminals)
+        .map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
     if kernel_coarse_clock_supported() {
         spec.use_coarse_clock();
     }
@@ -6119,7 +6173,7 @@ mod tests {
 
     #[test]
     fn an_empty_embedded_object_reports_like_go() {
-        let err = load_kernel_collection_spec_from_bytes(&[], false).unwrap_err();
+        let err = load_kernel_collection_spec_from_bytes(&[], Default::default()).unwrap_err();
         assert_eq!(format!("{err:#}"), "embedded tc eBPF object is empty; build internal/app/ebpf/forward-tc-bpf.o before compiling");
     }
 
@@ -6277,6 +6331,24 @@ mod tests {
             let Some(_) = embedded_spec() else { return };
             let spec = load_embedded_kernel_collection_spec(enable_traffic_stats).unwrap();
             validate_kernel_collection_spec(Some(&spec)).unwrap();
+        }
+    }
+
+    /// The terminal table's setting folds into the object, and its maps
+    /// get one entry each while it is off.
+    #[test]
+    fn the_device_table_setting_folds_and_sizes_its_maps() {
+        let Some(_) = embedded_spec() else { return };
+        for terminals in [false, true] {
+            let settings = KernelLoadSettings { traffic_stats: false, terminals };
+            let spec = load_embedded_kernel_collection_spec_with_settings(settings).unwrap();
+            validate_kernel_collection_spec(Some(&spec)).unwrap();
+            let value = spec.variable_value(veer_ebpf::fold::TERMINALS_VARIABLE).expect("the load-time setting");
+            assert_eq!(value, &(terminals as u32).to_ne_bytes());
+            let sizes: Vec<u32> = [names::TERMINAL_IDS, names::TERMINALS, names::TERMINAL_STATS].iter().map(|name| spec.maps[*name].max_entries).collect();
+            assert_eq!(sizes, if terminals { vec![4095, 4096, 4096] } else { vec![1, 1, 1] });
+            let conf = TcRuntimeConf { enable_device_table: terminals, ..Default::default() };
+            assert_eq!(conf.load_settings(), settings);
         }
     }
 

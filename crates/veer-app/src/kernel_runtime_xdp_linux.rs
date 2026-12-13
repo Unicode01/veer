@@ -167,11 +167,19 @@ pub const XDP_FLOW_MIGRATION_FLAG_V6_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_
 /// veth must not see (GRO'd or segmented skbs).
 pub const XDP_GENERIC_UNSAFE_OFFLOAD_FEATURES: &[&str] = &["rx", "tx", "sg", "tso", "gso", "gro", "lro", "ufo"];
 
+/// Why egress NAT does not take the XDP engine while the terminal table is
+/// on (docs/DEVICES.md 3.5).
+pub const XDP_EGRESS_NAT_DEVICE_TABLE_REASON: &str =
+    "xdp dataplane egress nat takeover is off while device_table is enabled: the device table runs on the tc engine";
+
 /// Go `xdpPrepareOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XdpPrepareOptions {
     pub enable_bridge: bool,
     pub enable_traffic_stats: bool,
+    /// The TC object carries the terminal table (config `device_table`),
+    /// which this engine does not have: egress NAT entries stay on TC.
+    pub device_table: bool,
 }
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
@@ -370,6 +378,7 @@ pub fn new_xdp_kernel_rule_runtime(cfg: Option<&Config>) -> XdpKernelRuleRuntime
     if let Some(cfg) = cfg {
         conf.prepare_options.enable_bridge = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_BRIDGE_XDP);
         conf.prepare_options.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
+        conf.prepare_options.device_table = cfg.device_table;
         conf.rules_map_limit = cfg.kernel_rules_map_limit;
         conf.flows_map_limit = cfg.kernel_flows_map_limit;
         conf.nat_map_limit = cfg.kernel_nat_map_limit;
@@ -2181,7 +2190,7 @@ pub fn load_xdp_collection_spec_from_bytes(object: &[u8], enable_traffic_stats: 
         return Err(anyhow!("embedded xdp eBPF object is empty; build {KERNEL_XDP_OBJECT_NAME} before compiling"));
     }
     let mut spec = CollectionSpec::from_bytes(object).map_err(|err| anyhow::Error::from(err).context("load embedded xdp eBPF object"))?;
-    crate::kernel_load_settings_linux::set_kernel_load_settings(&mut spec, enable_traffic_stats)
+    crate::kernel_load_settings_linux::set_kernel_load_settings(&mut spec, crate::kernel_load_settings_linux::KernelLoadSettings::traffic_stats(enable_traffic_stats))
         .map_err(|err| err.context("embedded xdp eBPF object"))?;
     Ok(spec)
 }
@@ -3232,6 +3241,9 @@ pub fn prepare_xdp_kernel_rule(rule: &Rule, opts: &XdpPrepareOptions) -> Result<
 /// the redirect stays on the FIB path and the program resolves the next
 /// hop per packet.
 pub fn prepare_xdp_egress_nat_rule(rule: &Rule, opts: &XdpPrepareOptions, in_link: &Link, out_link: &Link) -> Result<Vec<PreparedXDPKernelRule>> {
+    if opts.device_table {
+        return Err(anyhow!("{XDP_EGRESS_NAT_DEVICE_TABLE_REASON}"));
+    }
     let in_addr = parse_kernel_inbound_ipv4_uint32(&rule.in_ip).map_err(|err| err.context(format!("parse inbound ip {}", quote(&rule.in_ip))))?;
     if in_addr != 0 {
         return Err(anyhow!("xdp dataplane egress nat takeover requires wildcard inbound IPv4 0.0.0.0"));

@@ -57,6 +57,11 @@ pub mod names {
         &["tc_prog_chain_v4", "tc_egress_nat_new_chain_v4", "tc_plugin_hooks_v4", "tc_icmp_error_chain_v4", "tc_fragment_chain_v4"];
     pub const XDP_PROG_CHAIN: &str = "xdp_prog_chain";
     pub const XDP_PLUGIN_HOOKS: &str = "xdp_plugin_hooks";
+    /// The terminal table of the TC object (docs/DEVICES.md). A hot restart
+    /// never preserves it: the successor programs its own.
+    pub const TERMINAL_IDS: &str = "terminal_ids";
+    pub const TERMINALS: &str = "terminals";
+    pub const TERMINAL_STATS: &str = "terminal_stats";
 }
 
 use names::*;

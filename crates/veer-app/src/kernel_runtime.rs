@@ -113,6 +113,10 @@ impl KernelRuleApplyResult {
 /// Go `map[int64]kernelRuleApplyResult`: results by rule ID.
 pub type KernelRuleApplyResults = BTreeMap<i64, KernelRuleApplyResult>;
 
+/// See [`KernelRuleRuntime::set_device_table_hook`].
+#[cfg(target_os = "linux")]
+pub type DeviceTableHook = Arc<dyn Fn(&Arc<veer_ebpf::Collection>) + Send + Sync>;
+
 /// Go `kernelRuleStats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KernelRuleStats {
@@ -257,6 +261,19 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
         Vec::new()
     }
+    /// The TC engine's collection while it runs with the terminal table
+    /// (crate::device_table): the device table manager programs its maps.
+    /// It waits for a reconcile in progress.
+    #[cfg(target_os = "linux")]
+    fn device_table_collection(&self) -> Option<Arc<veer_ebpf::Collection>> {
+        None
+    }
+    /// Has the TC engine call `hook` with each collection it builds while
+    /// it runs with the terminal table, before the collection's programs
+    /// attach: the devices' limits and blocks are in the maps before the
+    /// first packet meets them.
+    #[cfg(target_os = "linux")]
+    fn set_device_table_hook(&self, _hook: DeviceTableHook) {}
     /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
     /// the TC engine.
     fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {

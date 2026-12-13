@@ -325,6 +325,26 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
             ("expires_unix", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
+    // The terminal table (docs/DEVICES.md 3.3): written when a policy
+    // changes and when the daemon stops, never periodically.
+    (
+        "devices",
+        &[
+            ("mac", "TEXT PRIMARY KEY"),
+            ("device_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_kbps", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_kbps", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocked", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_packets", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_packets", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_dropped", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_dropped", "INTEGER NOT NULL DEFAULT 0"),
+            ("first_seen", "TEXT NOT NULL DEFAULT ''"),
+            ("last_seen", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    ),
 ];
 
 /// Go `SchemaIndexes`.
@@ -924,7 +944,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 19);
+        assert_eq!(SCHEMA.len(), 20);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

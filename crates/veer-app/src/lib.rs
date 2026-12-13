@@ -23,6 +23,9 @@ pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
 pub mod dataplane_policy;
+pub mod device_table;
+#[cfg(target_os = "linux")]
+pub mod device_table_linux;
 pub mod effective_network_plan;
 pub mod egress_nat;
 pub mod db;

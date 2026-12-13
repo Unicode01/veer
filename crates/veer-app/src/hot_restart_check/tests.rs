@@ -217,6 +217,10 @@ fn hot_restart_check_traffic_stats_reads_config_without_touching_it() {
     std::fs::write(&path, br#"{"experimental_features":{"kernel_traffic_stats":true}}"#).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(hot_restart_check_traffic_stats(&path).unwrap(), (true, true));
+    std::fs::write(&path, br#"{"device_table":true}"#).unwrap();
+    let (settings, found) = hot_restart_check_settings(&path).unwrap();
+    assert!(found && settings.terminals && !settings.traffic_stats, "{settings:?}");
+    std::fs::write(&path, br#"{"experimental_features":{"kernel_traffic_stats":true}}"#).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644, "the check left the mode unchanged");
     assert_eq!(hot_restart_check_traffic_stats(&format!("{dir}/missing.json")).unwrap(), (false, false));
     std::fs::write(&path, b"{").unwrap();

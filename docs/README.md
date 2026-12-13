@@ -267,6 +267,7 @@ Authorization: Bearer <web_token>
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
+- `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.md)。启动时读取，改动后重启（热重启即可）生效
 - `web_tls`：管理面使用 HTTPS，`deploy.sh` 新安装写为 `true`；配置里没有这一项时按 `false` 处理，所以升级前的配置继续用明文 HTTP。`web_tls_cert_file` / `web_tls_key_file`：自备证书和私钥（PEM，相对路径相对安装目录），两项须同时设置；不设时使用自签证书。见下文“管理面 HTTPS”
 - `experimental_features`：实验特性开关，默认都应保持关闭，按需验证后再开
 
@@ -371,6 +372,9 @@ TC 与 XDP 选择建议：
 - `XDP` 可用但应按目标拓扑单独验证
 - `xdp_generic` 默认开启：XDP 转发引擎在 veth 和 bridge 成员口上优先用 generic 模式，其他接口先试原生模式；用了 XDP 转发引擎、网卡又没有原生 XDP 时，会以 generic 模式挂载，而不是退回 TC。只想在原生 XDP 网卡上用 XDP 时设为 `false`
 - `bridge_xdp`、`kernel_tc_*` 系列开关都属于实验路径
+- 开启 `device_table` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（终端表只在 TC 引擎上），运行时视图的回退原因里写明
+
+终端表（`device_table: true`）：TC 数据面按 LAN 终端的 MAC 地址给经路由器上网的 IPv4 Egress NAT 连接记上终端编号，每个终端上行、下行各计字节、包数和丢包数，可以分别限速（超出的包丢弃）或整体断流。LAN 接口是 Egress NAT 条目的 `parent_interface`，daemon 跟着这些接口的邻居表登记终端；计数只在接口查询时读取，策略变更和 daemon 退出时写入数据库，空闲时没有周期任务和磁盘写入。IPv6、端口转发、终端与路由器本机之间的流量和 XDP 引擎上的流量不在范围内。范围、开销和限制见 [DEVICES.md](DEVICES.md)。
 
 后端在 Egress NAT 之后、经用户态透明代理访问时（透明共享建站，以及走用户态的透明规则和范围），宿主会以客户端的地址去连后端，后端的回包因此发往客户端的地址。TC 路径在新建 NAT 映射之前检查本机是否已有这条连接的 socket：只有本地地址正好是该目的地址、对端正好是该来源的 socket 才算。命中时把包交给宿主协议栈，再由透明代理的策略路由送到 socket，不做转换。监听通配地址的服务（例如 `0.0.0.0:53`）不受影响，虚拟机自己的出站流量照常转换。虚拟机新建 TCP 连接的首包是 SYN，不做这次查找，只有非 SYN 的 TCP 首包和新的 UDP 流才查。XDP 路径没有这项检查。
 

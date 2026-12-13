@@ -129,6 +129,13 @@ struct flow_value_v4 {
 	__u16 client_port;
 	__u16 nat_port;
 	__u16 flags;
+	/*
+	 * The LAN device an egress NAT flow belongs to: its index in terminals,
+	 * 0 for none. Both entries of the flow carry it, so neither direction
+	 * looks the device up by address again. It takes the four bytes that
+	 * were padding, which every writer has always zeroed.
+	 */
+	__u32 terminal;
 	__u64 last_seen_ns;
 	__u64 front_close_seen_ns;
 	__u64 rule_revision;
@@ -403,6 +410,9 @@ struct forward_vlan_hdr {
  */
 volatile const __u32 forward_load_traffic_stats = 0;
 #define FORWARD_TRAFFIC_STATS_ON (forward_load_traffic_stats != 0)
+/* The terminal table: per-device counters, rate limits and blocking. */
+volatile const __u32 forward_load_terminals = 0;
+#define FORWARD_TERMINALS_ON (forward_load_terminals != 0)
 
 #ifndef FORWARD_TC_PREFER_REDIRECT_NEIGH
 #define FORWARD_TC_PREFER_REDIRECT_NEIGH 0
@@ -1026,6 +1036,74 @@ struct bpf_map_def SEC("maps") tc_bridge_ports = {
 };
 
 /*
+ * The terminal table (FORWARD_TERMINALS_ON): the devices behind the LAN
+ * interfaces, by MAC address. User space gives each device an index in
+ * terminal_ids; terminals holds what applies to it (blocked, a rate limit
+ * for each direction) and terminal_stats what it sent and received. A flow
+ * learns its device's index from the source MAC of the packet that opens it
+ * (terminal_of_source) and keeps it in both of its entries, so a packet
+ * costs two array lookups and no lookup by address. Index 0 stands for no
+ * device, which leaves 4095; the loader gives all three maps one entry while
+ * the setting is off.
+ */
+struct terminal_id_key {
+	__u8 mac[ETH_ALEN];
+	__u16 pad;
+};
+
+struct bpf_map_def SEC("maps") terminal_ids = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(struct terminal_id_key),
+	.value_size = sizeof(__u32),
+	.max_entries = 4095,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+#define FORWARD_TERMINAL_UP 0
+#define FORWARD_TERMINAL_DOWN 1
+#define FORWARD_TERMINAL_FLAG_BLOCKED 0x1U
+
+/*
+ * A rate limit without a lock: tat_ns is when the bytes let through so far
+ * are paid for at the limit's rate, cost_q16 the nanoseconds one byte costs
+ * (16 fractional bits, 0 for no limit). A packet passes while tat_ns is no
+ * more than burst_ns ahead of the clock, and then moves it by its own cost.
+ * Two CPUs that pass a packet at once both add theirs (an atomic add); the
+ * store that restarts an idle limit may lose one packet's cost to a race.
+ */
+struct terminal_limit {
+	__u64 cost_q16;
+	__u64 burst_ns;
+	__u64 tat_ns;
+};
+
+struct terminal_state {
+	__u32 flags;
+	__u32 pad;
+	struct terminal_limit limit[2];
+};
+
+struct terminal_stats {
+	__u64 bytes[2];
+	__u64 packets[2];
+	__u64 dropped[2];
+};
+
+struct bpf_map_def SEC("maps") terminals = {
+	.type = BPF_MAP_TYPE_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct terminal_state),
+	.max_entries = 4096,
+};
+
+struct bpf_map_def SEC("maps") terminal_stats = {
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct terminal_stats),
+	.max_entries = 4096,
+};
+
+/*
  * Keys and values the NAT paths and the next-hop cache build for map calls.
  * They live here rather than on the stack: 5.15 verifiers do not count a
  * store narrower than 8 bytes as a write of its stack slot, so paths that
@@ -1039,7 +1117,8 @@ struct bpf_map_def SEC("maps") tc_bridge_ports = {
  * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
  * nat_key handle_egress_nat_forward_existing's, which it holds across the
  * fast path and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's
- * and bridge_port_key flow_fast_out_ifindex's.
+ * and bridge_port_key flow_fast_out_ifindex's, terminal_key
+ * terminal_of_source's.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
@@ -1050,6 +1129,7 @@ struct tc_scratch_keys {
 	struct nat_peer_key_v4 nat_key;
 	union flow_nat_key_v6 reply_or_nat_v6;
 	struct tc_bridge_port_key bridge_port_key;
+	struct terminal_id_key terminal_key;
 };
 
 struct bpf_map_def SEC("maps") scratch_keys = {
@@ -2439,6 +2519,20 @@ static __always_inline __u32 tc_skb_len(struct __sk_buff *skb)
 {
 	asm volatile("" : "+r"(skb));
 	return skb->len;
+}
+
+/* skb->gso_segs, read the same way. */
+static __always_inline __u32 tc_skb_gso_segs(struct __sk_buff *skb)
+{
+	asm volatile("" : "+r"(skb));
+	return skb->gso_segs;
+}
+
+/* skb->gso_size, read the same way. */
+static __always_inline __u32 tc_skb_gso_size(struct __sk_buff *skb)
+{
+	asm volatile("" : "+r"(skb));
+	return skb->gso_size;
 }
 
 /* An IPv4 fragment other than the first, which has no L4 header to parse. */
@@ -5325,6 +5419,101 @@ static __always_inline const struct tc_l2_value_v4 *fullnat_reply_fast_hop_v6(st
 }
 
 /*
+ * The packets a packet puts on the wire, at least one: a GSO packet goes
+ * out as its segments. Where nobody has counted them yet (a packet from a
+ * virtual machine's interface) they follow from the segment size. headers
+ * is the length of the IPv4 and transport headers.
+ */
+static __always_inline __u32 terminal_packet_segs(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 headers)
+{
+	__u32 segs = tc_skb_gso_segs(skb);
+	__u32 gso_size;
+
+	if (segs != 0)
+		return segs;
+	gso_size = tc_skb_gso_size(skb);
+	if (gso_size == 0 || ctx->tot_len <= headers)
+		return 1;
+	return (ctx->tot_len - headers + gso_size - 1) / gso_size;
+}
+
+/*
+ * The terminal a packet from the LAN comes from, by its source MAC; 0 for a
+ * device user space has not listed, or a packet without an Ethernet header.
+ * The key is built in scratch memory for the reason given at struct
+ * tc_scratch_keys.
+ */
+static __always_inline __u32 terminal_of_source(struct __sk_buff *skb, const struct packet_ctx *ctx, struct tc_scratch_keys *keys)
+{
+	const struct ethhdr *eth;
+	const __u32 *index;
+
+	if (!FORWARD_TERMINALS_ON || !keys || ctx->l3_off < (int)sizeof(*eth))
+		return 0;
+	eth = tc_packet_ptr(skb, 0, sizeof(*eth));
+	if (!eth)
+		return 0;
+	__builtin_memcpy(keys->terminal_key.mac, eth->h_source, ETH_ALEN);
+	keys->terminal_key.pad = 0;
+	index = bpf_map_lookup_elem(&terminal_ids, &keys->terminal_key);
+	return index ? *index : 0;
+}
+
+/*
+ * Counts a packet of a flow into its terminal and says whether it may pass:
+ * not when the terminal is blocked or over its limit for the direction (see
+ * struct terminal_limit). terminal points at the flow entry's field or a
+ * copy of it in map memory, which serves as the lookup key where it lies.
+ * A limit reads the clock here rather than take the caller's reading: a
+ * value the flow cache's fast paths had to keep for this call cost them
+ * stack slots with the setting off too, where the call itself folds away.
+ */
+static __always_inline int terminal_admit(struct __sk_buff *skb, const struct packet_ctx *ctx, const __u32 *terminal, __u32 direction)
+{
+	struct terminal_state *state;
+	struct terminal_stats *stats;
+	struct terminal_limit *limit;
+	__u32 headers;
+	__u32 segs;
+	__u64 bytes;
+	__u64 cost;
+	__u64 now;
+	__u64 tat;
+
+	if (!FORWARD_TERMINALS_ON || *terminal == 0)
+		return 1;
+	state = bpf_map_lookup_elem(&terminals, terminal);
+	stats = bpf_map_lookup_elem(&terminal_stats, terminal);
+	if (!state || !stats)
+		return 1;
+	headers = (__u32)(ctx->l4_off - ctx->l3_off) + ctx->l4_hdr_len;
+	segs = terminal_packet_segs(skb, ctx, headers);
+	if ((state->flags & FORWARD_TERMINAL_FLAG_BLOCKED) != 0)
+		goto drop;
+	/* The IPv4 bytes on the wire: each segment carries the headers. */
+	bytes = ctx->tot_len + (__u64)(segs - 1) * headers;
+	limit = &state->limit[direction];
+	cost = limit->cost_q16;
+	if (cost != 0) {
+		now = bpf_ktime_get_ns();
+		cost = (cost * bytes) >> 16;
+		tat = limit->tat_ns;
+		if (tat <= now)
+			limit->tat_ns = now + cost;
+		else if (tat - now > limit->burst_ns)
+			goto drop;
+		else
+			__sync_fetch_and_add(&limit->tat_ns, cost);
+	}
+	stats->bytes[direction] += bytes;
+	stats->packets[direction] += segs;
+	return 1;
+drop:
+	stats->dropped[direction] += segs;
+	return 0;
+}
+
+/*
  * Established egress NAT traffic whose front entry took the full path within
  * the fast-path window: translate and send it without the reply entry lookup,
  * refresh or close tracking, which only SYN/FIN/RST or a stale window need.
@@ -5456,6 +5645,8 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	build_front_flow_key(skb, ctx, front_key);
 	if (copy_flow_v4(front_flow, front_key, front_value) < 0)
 		return TC_ACT_SHOT;
+	if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
 	if (try_fast) {
 		fast = try_egress_nat_forward_fast(skb, ctx, rule, front_value,
 			flow_bank == FORWARD_TC_FLOW_BANK_ACTIVE ? front_flow : 0, now, nat_cfg_flags);
@@ -5471,11 +5662,29 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 
 	if (front_value->nat_addr == 0)
 		front_value->nat_addr = rule->nat_addr;
+	/*
+	 * The flow follows terminal_ids each time its pair is checked, once a
+	 * fast-path window: a flow opened before user space listed its device
+	 * learns the index here, and one that names an index user space has
+	 * since given to another device lets go of it.
+	 */
+	if (FORWARD_TERMINALS_ON) {
+		__u32 terminal = terminal_of_source(skb, ctx, keys);
+
+		if (terminal != front_value->terminal) {
+			front_value->terminal = terminal;
+			front_flow->terminal = terminal;
+		}
+	}
 
 	build_reply_flow_key_from_front(rule, front_value, ctx->proto, reply_key);
 	reply_flow = lookup_flow_v4_in_bank(flow_bank, reply_key);
 	if (copy_flow_v4_session(reply_flow, front_value->session_id, reply_value) == 0 && is_fullnat_reply_flow(reply_value)) {
-		/* reply_value holds the flow's reply entry. */
+		/* reply_value holds the flow's reply entry; it names the front entry's terminal. */
+		if (FORWARD_TERMINALS_ON && reply_flow && reply_value->terminal != front_value->terminal) {
+			reply_value->terminal = front_value->terminal;
+			reply_flow->terminal = front_value->terminal;
+		}
 	} else {
 		init_fullnat_reply_value(reply_value, front_value, now);
 		if (is_datagram_proto(ctx->proto)) {
@@ -5579,6 +5788,12 @@ static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, 
 		return TC_ACT_SHOT;
 	__builtin_memset(front_value, 0, sizeof(*front_value));
 	__builtin_memset(reply_value, 0, sizeof(*reply_value));
+	/* Ahead of the port probe: code behind it is verified once per attempt. */
+	if (FORWARD_TERMINALS_ON) {
+		front_value->terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+		if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
+			return TC_ACT_SHOT;
+	}
 
 	if (reserve_nat_peer(skb, rule, ctx, bpf_ntohl(ctx->dst_addr), ctx->dst_port, &nat_key, &nat_port, session_id) < 0)
 		return TC_ACT_SHOT;
@@ -5658,6 +5873,12 @@ static __always_inline int handle_egress_nat_forward_full_cone_new(struct __sk_b
 		return TC_ACT_SHOT;
 	__builtin_memset(front_value, 0, sizeof(*front_value));
 	__builtin_memset(reply_value, 0, sizeof(*reply_value));
+	/* See handle_egress_nat_forward_new. */
+	if (FORWARD_TERMINALS_ON) {
+		front_value->terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+		if (!terminal_admit(skb, ctx, &front_value->terminal, FORWARD_TERMINAL_UP))
+			return TC_ACT_SHOT;
+	}
 
 	if (reserve_nat_port_fullcone(rule, ctx, &nat_key, &nat_port, session_id) < 0)
 		return TC_ACT_SHOT;
@@ -6157,6 +6378,8 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 	if (!flow_live)
 		*reply_value = *flow;
 	else if (copy_flow_v4(flow, reply_key, reply_value) < 0)
+		return TC_ACT_SHOT;
+	if (!terminal_admit(skb, ctx, &reply_value->terminal, FORWARD_TERMINAL_DOWN))
 		return TC_ACT_SHOT;
 	fast = try_fullnat_reply_fast(skb, ctx, reply_key, reply_value, bank, now, nat_cfg_flags);
 	if (fast != FORWARD_TC_SLOW_PATH)
@@ -7250,6 +7473,8 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	read_flow_fast_hop_v4(&flow->fast, &hop);
 	if (!flow_fast_read_end_v4(flow, &read))
 		return FORWARD_TC_SLOW_PATH;
+	if (!terminal_admit(skb, &ctx, &flow->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, FORWARD_GET_PAYLOAD_LEN(&ctx), 0);
 	if (rewrite_l4_snat(skb, &ctx, nat_addr, nat_port) < 0)
@@ -7307,6 +7532,8 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	read_flow_fast_hop_v4(&flow->fast, &hop);
 	if (!flow_fast_read_end_v4(flow, &read))
 		return FORWARD_TC_SLOW_PATH;
+	if (!terminal_admit(skb, &ctx, &flow->terminal, FORWARD_TERMINAL_DOWN))
+		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, 0, FORWARD_GET_PAYLOAD_LEN(&ctx));
 	if (!full_cone && rewrite_l4_snat(skb, &ctx, front_addr, front_port) < 0)

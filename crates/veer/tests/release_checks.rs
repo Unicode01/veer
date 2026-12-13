@@ -4,7 +4,8 @@
 //! - `embedded_kernel_map_abis`: Go TestEmbeddedKernelMapABIs
 //!   (internal/app/kernel_map_abi_linux_test.go), the map key and value
 //!   sizes of the eBPF objects just compiled against the Rust mirror types,
-//!   for the tc and xdp objects with traffic stats off and on;
+//!   for the tc and xdp objects with traffic stats off and on (and the tc
+//!   object with the terminal table on);
 //! - `bundled_stable_plugin_catalog_is_valid`: Go
 //!   TestBundledStablePluginCatalogIsValid (plugin_runtime_test.go), every
 //!   stable bundled plugin loads into the catalog as active.
@@ -22,7 +23,8 @@ mod linux {
     use std::path::PathBuf;
 
     use veer_app::kernel_map_abi_linux::{tc_kernel_map_abi_contracts, validate_kernel_map_abi_contracts, xdp_kernel_map_abi_contracts};
-    use veer_app::kernel_runtime_linux::{load_embedded_kernel_collection_spec, EMBEDDED_FORWARD_TC_OBJECT};
+    use veer_app::kernel_load_settings_linux::KernelLoadSettings;
+    use veer_app::kernel_runtime_linux::{load_embedded_kernel_collection_spec, load_embedded_kernel_collection_spec_with_settings, EMBEDDED_FORWARD_TC_OBJECT};
     use veer_app::kernel_runtime_xdp_linux::{load_embedded_xdp_collection_spec, EMBEDDED_FORWARD_XDP_OBJECT};
     use veer_app::model::Config;
     use veer_app::plugin_dataplane::load_plugin_catalog_with_control_registration;
@@ -41,6 +43,13 @@ mod linux {
             let spec = load_embedded_xdp_collection_spec(enable_traffic_stats).unwrap_or_else(|err| panic!("xdp-{name}: load embedded object: {err:#}"));
             if let Err(err) = validate_kernel_map_abi_contracts(Some(&spec), "xdp", &xdp_kernel_map_abi_contracts()) {
                 panic!("xdp-{name}: {err:#}");
+            }
+            // The tc object with the terminal table (device_table) as well.
+            let settings = KernelLoadSettings { traffic_stats: enable_traffic_stats, terminals: true };
+            let spec = load_embedded_kernel_collection_spec_with_settings(settings)
+                .unwrap_or_else(|err| panic!("tc-{name}-devices: load embedded object: {err:#}"));
+            if let Err(err) = validate_kernel_map_abi_contracts(Some(&spec), "tc", &tc_kernel_map_abi_contracts()) {
+                panic!("tc-{name}-devices: {err:#}");
             }
         }
     }

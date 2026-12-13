@@ -416,6 +416,13 @@ impl ProcessManager {
         {
             runtime.note_bridge_fdb(update.ty == netlink::nl::RTM_DELNEIGH, &entry);
         }
+        self.note_device_neighbour(
+            update.ty == netlink::nl::RTM_DELNEIGH,
+            update.neigh.link_index,
+            update.neigh.family,
+            update.neigh.state,
+            update.neigh.hardware_addr.as_deref(),
+        );
         let source = if update.neigh.family == AF_BRIDGE { "fdb" } else { "neighbor" };
         self.handle_kernel_netlink_recovery_trigger(kernel_netlink_recovery_trigger_from_neigh_update(source, &update));
     }

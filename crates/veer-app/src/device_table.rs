@@ -1,0 +1,1047 @@
+//! The terminal table (docs/DEVICES.md): the devices behind the LAN
+//! interfaces, by MAC address, each with an index in the TC dataplane's
+//! `terminal_ids` / `terminals` / `terminal_stats` maps, a policy (a rate
+//! limit per direction, blocked) and counters.
+//!
+//! The table follows the neighbour table of the LAN interfaces (the parent
+//! interfaces of the egress NAT entries the kernel runtime runs): the
+//! daemon's netlink monitor hands it neighbour events, and a device it
+//! already knows costs a memory update only. Counters are read when the API
+//! asks; the store is written when a policy changes and when the daemon
+//! stops, never on a timer.
+//!
+//! The logic here is portable and runs against the [`TerminalMaps`] and
+//! [`DeviceNetwork`] traits; crate::device_table_linux has the eBPF maps
+//! and netlink behind them.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::Result;
+use veer_gocompat::log;
+use veer_gocompat::time::{GoTime, RFC3339};
+use veer_store::{DeviceRecord, Db};
+
+use crate::gosync::Mutex;
+
+/// Devices the table holds: index 0 stands for "no device".
+pub const DEVICE_TABLE_CAPACITY: u32 = 4095;
+/// A rate limit lets a burst of this many milliseconds at its rate through
+/// (docs/DEVICES.md 3.4). It has to cover a TCP sender's retransmission
+/// timeout (at least 200 ms on Linux, 300 ms on Windows): a sender that
+/// lost a whole flight to the limit sends nothing for that long, and the
+/// limit gives back only as much of the pause as the burst holds. Measured
+/// on the test box at 10 Mbit/s and 0.1 ms round trip: 100 ms carried 49%
+/// to 88% of the limit, 200 ms 94% to 99%, 400 ms 99% to 101%...
+pub const DEVICE_LIMIT_BURST_MS: u64 = 400;
+/// ...and never less than this many bytes.
+pub const DEVICE_LIMIT_BURST_BYTES: u64 = 65_536;
+/// The highest rate limit the API takes, in kbit/s.
+pub const DEVICE_LIMIT_MAX_KBPS: u64 = 10_000_000;
+/// Recycled indices kept queued once every index has been used, so the
+/// index of a device just recycled is not given to the next new device at
+/// once: a download-only flow still carrying it gets time to drop it
+/// (docs/DEVICES.md 2.4, 3.2).
+pub const DEVICE_RECYCLE_RESERVE: usize = 16;
+
+/// `terminals` flags bit: drop every packet of the device.
+pub const TERMINAL_FLAG_BLOCKED: u32 = 0x1;
+/// Directions in `terminals` and `terminal_stats`.
+pub const TERMINAL_UP: usize = 0;
+pub const TERMINAL_DOWN: usize = 1;
+
+/// Neighbour states that are not a device (linux/neighbour.h).
+pub const NUD_INCOMPLETE: i32 = 0x01;
+pub const NUD_FAILED: i32 = 0x20;
+
+veer_ebpf::pod! {
+    /// struct terminal_id_key (8 bytes).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TerminalIdKey {
+        pub mac: [u8; 6],
+        pub pad: u16,
+    }
+}
+
+veer_ebpf::pod! {
+    /// struct terminal_limit (24 bytes).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TerminalLimit {
+        pub cost_q16: u64,
+        pub burst_ns: u64,
+        pub tat_ns: u64,
+    }
+}
+
+veer_ebpf::pod! {
+    /// struct terminal_state (56 bytes): `limit` by direction.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TerminalStateValue {
+        pub flags: u32,
+        pub pad: u32,
+        pub limit: [TerminalLimit; 2],
+    }
+}
+
+veer_ebpf::pod! {
+    /// struct terminal_stats (per CPU, 48 bytes), by direction.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TerminalStatsValue {
+        pub bytes: [u64; 2],
+        pub packets: [u64; 2],
+        pub dropped: [u64; 2],
+    }
+}
+
+/// A device's counters, by direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCounters {
+    pub bytes: [u64; 2],
+    pub packets: [u64; 2],
+    pub dropped: [u64; 2],
+}
+
+impl DeviceCounters {
+    pub fn add(&self, other: &DeviceCounters) -> DeviceCounters {
+        let sum = |a: [u64; 2], b: [u64; 2]| [a[0].wrapping_add(b[0]), a[1].wrapping_add(b[1])];
+        DeviceCounters { bytes: sum(self.bytes, other.bytes), packets: sum(self.packets, other.packets), dropped: sum(self.dropped, other.dropped) }
+    }
+
+    /// The sum of the per-CPU values of one device.
+    pub fn sum_per_cpu(values: &[TerminalStatsValue]) -> DeviceCounters {
+        values.iter().fold(DeviceCounters::default(), |acc, value| {
+            acc.add(&DeviceCounters { bytes: value.bytes, packets: value.packets, dropped: value.dropped })
+        })
+    }
+}
+
+/// What applies to a device. Rates in kbit/s, 0 for no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevicePolicy {
+    pub upload_kbps: u64,
+    pub download_kbps: u64,
+    pub blocked: bool,
+}
+
+impl DevicePolicy {
+    /// Whether the device has a limit or is blocked: such devices are never
+    /// recycled.
+    pub fn is_set(&self) -> bool {
+        self.upload_kbps != 0 || self.download_kbps != 0 || self.blocked
+    }
+
+    /// The `terminals` value: both limits idle (`tat_ns` 0).
+    pub fn state(&self) -> TerminalStateValue {
+        let limit = |kbps: u64| TerminalLimit { cost_q16: limit_cost_q16(kbps), burst_ns: limit_burst_ns(kbps), tat_ns: 0 };
+        TerminalStateValue {
+            flags: if self.blocked { TERMINAL_FLAG_BLOCKED } else { 0 },
+            pad: 0,
+            limit: [limit(self.upload_kbps), limit(self.download_kbps)],
+        }
+    }
+}
+
+/// Nanoseconds one byte costs at `kbps`, with 16 fractional bits; 0 for no
+/// limit.
+pub fn limit_cost_q16(kbps: u64) -> u64 {
+    if kbps == 0 {
+        return 0;
+    }
+    (8_000_000u64 << 16) / kbps
+}
+
+/// How far a limit's clock may run ahead: [`DEVICE_LIMIT_BURST_MS`] at the
+/// rate, and no less than [`DEVICE_LIMIT_BURST_BYTES`] at it; 0 for no
+/// limit.
+pub fn limit_burst_ns(kbps: u64) -> u64 {
+    if kbps == 0 {
+        return 0;
+    }
+    let by_time = DEVICE_LIMIT_BURST_MS * 1_000_000;
+    let by_bytes = DEVICE_LIMIT_BURST_BYTES * 8_000_000 / kbps;
+    by_time.max(by_bytes)
+}
+
+// ---- addresses ----
+
+/// `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff`, any case.
+pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let text = text.trim();
+    let separator = if text.contains('-') { '-' } else { ':' };
+    let parts: Vec<&str> = text.split(separator).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 {
+            return None;
+        }
+        *slot = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// Lowercase `aa:bb:cc:dd:ee:ff`.
+pub fn format_mac(mac: &[u8; 6]) -> String {
+    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+/// A unicast address other than all zeros.
+pub fn mac_is_unicast(mac: &[u8; 6]) -> bool {
+    mac[0] & 0x01 == 0 && *mac != [0u8; 6]
+}
+
+/// The `{device}` of the API paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceRef {
+    Mac([u8; 6]),
+    Ip(IpAddr),
+}
+
+pub fn parse_device_ref(text: &str) -> Result<DeviceRef, DeviceTableError> {
+    if let Some(mac) = parse_mac(text) {
+        if !mac_is_unicast(&mac) {
+            return Err(DeviceTableError::Invalid(format!("{} is not a unicast MAC address", format_mac(&mac))));
+        }
+        return Ok(DeviceRef::Mac(mac));
+    }
+    match text.trim().parse::<IpAddr>() {
+        Ok(ip) => Ok(DeviceRef::Ip(ip)),
+        Err(_) => Err(DeviceTableError::Invalid(format!("device {text:?} is neither a MAC address nor an IP address"))),
+    }
+}
+
+/// The device a neighbour entry stands for, if any: an IPv4 or IPv6 entry
+/// with a unicast link-layer address that is not INCOMPLETE or FAILED.
+pub fn neighbour_device_mac(family: i32, state: i32, hardware_addr: Option<&[u8]>) -> Option<[u8; 6]> {
+    const AF_INET: i32 = 2;
+    const AF_INET6: i32 = 10;
+    if family != AF_INET && family != AF_INET6 {
+        return None;
+    }
+    if state & (NUD_INCOMPLETE | NUD_FAILED) != 0 {
+        return None;
+    }
+    let mac: [u8; 6] = hardware_addr?.try_into().ok()?;
+    mac_is_unicast(&mac).then_some(mac)
+}
+
+// ---- errors ----
+
+/// Why an API call failed, with its HTTP status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceTableError {
+    /// 400.
+    Invalid(String),
+    /// 404.
+    NotFound(String),
+    /// 409.
+    Disabled,
+    /// 507.
+    Full,
+    /// 500.
+    Internal(String),
+}
+
+impl DeviceTableError {
+    pub fn status(&self) -> u16 {
+        match self {
+            DeviceTableError::Invalid(_) => 400,
+            DeviceTableError::NotFound(_) => 404,
+            DeviceTableError::Disabled => 409,
+            DeviceTableError::Full => 507,
+            DeviceTableError::Internal(_) => 500,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            DeviceTableError::Invalid(text) | DeviceTableError::NotFound(text) | DeviceTableError::Internal(text) => text.clone(),
+            DeviceTableError::Disabled => "the device table is off (config device_table)".into(),
+            DeviceTableError::Full => format!("the device table is full: all {DEVICE_TABLE_CAPACITY} devices have a policy"),
+        }
+    }
+}
+
+/// Reads a policy body: `upload_kbps`, `download_kbps` (0 to
+/// [`DEVICE_LIMIT_MAX_KBPS`]) and `blocked`; a field left out is 0 or false.
+pub fn parse_policy_body(body: &serde_json::Value) -> Result<DevicePolicy, DeviceTableError> {
+    let Some(fields) = body.as_object() else {
+        return Err(DeviceTableError::Invalid("invalid request body".into()));
+    };
+    let rate = |name: &str| -> Result<u64, DeviceTableError> {
+        match fields.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(0),
+            Some(value) => match value.as_u64() {
+                Some(kbps) if kbps <= DEVICE_LIMIT_MAX_KBPS => Ok(kbps),
+                _ => Err(DeviceTableError::Invalid(format!("{name} must be an integer from 0 to {DEVICE_LIMIT_MAX_KBPS}"))),
+            },
+        }
+    };
+    let blocked = match fields.get("blocked") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(blocked)) => *blocked,
+        Some(_) => return Err(DeviceTableError::Invalid("blocked must be a boolean".into())),
+    };
+    Ok(DevicePolicy { upload_kbps: rate("upload_kbps")?, download_kbps: rate("download_kbps")?, blocked })
+}
+
+// ---- what the table runs against ----
+
+/// The three dataplane maps.
+pub trait TerminalMaps: Send {
+    fn write_state(&self, index: u32, value: &TerminalStateValue) -> Result<()>;
+    fn write_id(&self, mac: &[u8; 6], index: u32) -> Result<()>;
+    /// A missing key is no error.
+    fn delete_id(&self, mac: &[u8; 6]) -> Result<()>;
+    fn clear_stats(&self, index: u32) -> Result<()>;
+    /// The sum over the possible CPUs.
+    fn read_stats(&self, index: u32) -> Result<DeviceCounters>;
+}
+
+/// One neighbour entry that is a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceNeighbour {
+    pub mac: [u8; 6],
+    pub ip: Option<IpAddr>,
+}
+
+/// The host's links and neighbour tables.
+pub trait DeviceNetwork {
+    fn link_index(&self, name: &str) -> Option<i32>;
+    /// The entries of one interface that are devices (IPv4 and IPv6).
+    fn neighbours(&self, ifindex: i32) -> Vec<DeviceNeighbour>;
+}
+
+/// A network with no links (other systems, and tests that need none).
+pub struct NoDeviceNetwork;
+
+impl DeviceNetwork for NoDeviceNetwork {
+    fn link_index(&self, _name: &str) -> Option<i32> {
+        None
+    }
+
+    fn neighbours(&self, _ifindex: i32) -> Vec<DeviceNeighbour> {
+        Vec::new()
+    }
+}
+
+// ---- the table ----
+
+/// One device in memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceEntry {
+    pub mac: [u8; 6],
+    pub index: u32,
+    pub policy: DevicePolicy,
+    /// Counters from the store and from maps this process no longer uses.
+    pub base: DeviceCounters,
+    /// The current maps' counters when last read.
+    pub seen: DeviceCounters,
+    /// Unix seconds.
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
+/// A device as the API shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceView {
+    pub mac: [u8; 6],
+    pub interface: String,
+    pub addresses: Vec<String>,
+    pub counters: DeviceCounters,
+    pub policy: DevicePolicy,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
+impl DeviceView {
+    pub fn to_json(&self) -> serde_json::Value {
+        let c = &self.counters;
+        serde_json::json!({
+            "mac": format_mac(&self.mac),
+            "interface": self.interface,
+            "addresses": self.addresses,
+            "upload_bytes": c.bytes[TERMINAL_UP],
+            "download_bytes": c.bytes[TERMINAL_DOWN],
+            "upload_packets": c.packets[TERMINAL_UP],
+            "download_packets": c.packets[TERMINAL_DOWN],
+            "upload_dropped": c.dropped[TERMINAL_UP],
+            "download_dropped": c.dropped[TERMINAL_DOWN],
+            "upload_kbps": self.policy.upload_kbps,
+            "download_kbps": self.policy.download_kbps,
+            "blocked": self.policy.blocked,
+            "first_seen": self.first_seen,
+            "last_seen": self.last_seen,
+        })
+    }
+
+    fn from_record(record: &DeviceRecord) -> Option<DeviceView> {
+        Some(DeviceView {
+            mac: parse_mac(&record.mac)?,
+            interface: String::new(),
+            addresses: Vec::new(),
+            counters: record_counters(record),
+            policy: record_policy(record),
+            first_seen: record.first_seen.clone(),
+            last_seen: record.last_seen.clone(),
+        })
+    }
+}
+
+/// `GET /api/devices`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceList {
+    pub enabled: bool,
+    pub devices: Vec<DeviceView>,
+}
+
+impl DeviceList {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "capacity": DEVICE_TABLE_CAPACITY,
+            "devices": self.devices.iter().map(DeviceView::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn format_unix(sec: i64) -> String {
+    if sec <= 0 {
+        return String::new();
+    }
+    GoTime::unix(sec, 0).utc().format_rfc3339()
+}
+
+fn parse_unix(text: &str) -> i64 {
+    GoTime::parse(RFC3339, text).map(|t| t.unix_sec()).unwrap_or(0)
+}
+
+fn record_counters(record: &DeviceRecord) -> DeviceCounters {
+    DeviceCounters {
+        bytes: [record.upload_bytes, record.download_bytes],
+        packets: [record.upload_packets, record.download_packets],
+        dropped: [record.upload_dropped, record.download_dropped],
+    }
+}
+
+fn record_policy(record: &DeviceRecord) -> DevicePolicy {
+    let rate = |kbps: i64| (kbps.max(0) as u64).min(DEVICE_LIMIT_MAX_KBPS);
+    DevicePolicy { upload_kbps: rate(record.upload_kbps), download_kbps: rate(record.download_kbps), blocked: record.blocked }
+}
+
+fn entry_record(entry: &DeviceEntry, totals: &DeviceCounters) -> DeviceRecord {
+    DeviceRecord {
+        mac: format_mac(&entry.mac),
+        device_index: entry.index as i64,
+        upload_kbps: entry.policy.upload_kbps as i64,
+        download_kbps: entry.policy.download_kbps as i64,
+        blocked: entry.policy.blocked,
+        upload_bytes: totals.bytes[TERMINAL_UP],
+        download_bytes: totals.bytes[TERMINAL_DOWN],
+        upload_packets: totals.packets[TERMINAL_UP],
+        download_packets: totals.packets[TERMINAL_DOWN],
+        upload_dropped: totals.dropped[TERMINAL_UP],
+        download_dropped: totals.dropped[TERMINAL_DOWN],
+        first_seen: format_unix(entry.first_seen),
+        last_seen: format_unix(entry.last_seen),
+    }
+}
+
+struct AttachedMaps {
+    identity: Vec<u32>,
+    maps: Box<dyn TerminalMaps>,
+}
+
+/// Everything behind the table's lock.
+struct DeviceTableState {
+    capacity: u32,
+    reserve: usize,
+    devices: BTreeMap<[u8; 6], DeviceEntry>,
+    /// The device holding each index (slot 0 unused).
+    owners: Vec<Option<[u8; 6]>>,
+    /// The next index to try that may never have been used.
+    fresh: u32,
+    /// Recycled indices, the earliest recycled first.
+    free: VecDeque<u32>,
+    maps: Option<AttachedMaps>,
+    /// LAN interfaces by ifindex.
+    lan: BTreeMap<i32, String>,
+    full_logged: bool,
+}
+
+impl DeviceTableState {
+    fn new(capacity: u32, reserve: usize) -> DeviceTableState {
+        DeviceTableState {
+            capacity,
+            reserve,
+            devices: BTreeMap::new(),
+            owners: vec![None; capacity as usize + 1],
+            fresh: 1,
+            free: VecDeque::new(),
+            maps: None,
+            lan: BTreeMap::new(),
+            full_logged: false,
+        }
+    }
+
+    fn map_op(&self, what: &str, op: impl FnOnce(&dyn TerminalMaps) -> Result<()>) -> Result<(), DeviceTableError> {
+        match &self.maps {
+            Some(attached) => op(attached.maps.as_ref()).map_err(|err| DeviceTableError::Internal(format!("device table: {what}: {err:#}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The current maps' counters of a device (zero without maps).
+    fn current(&self, index: u32) -> DeviceCounters {
+        match &self.maps {
+            Some(attached) if index != 0 => attached.maps.read_stats(index).unwrap_or_else(|err| {
+                log::printf!("device table: read counters of index {index}: {err:#}");
+                DeviceCounters::default()
+            }),
+            _ => DeviceCounters::default(),
+        }
+    }
+
+    /// An index for a new device: one never used, else the earliest
+    /// recycled one, recycling devices without a policy (least recently seen
+    /// first) to keep [`DEVICE_RECYCLE_RESERVE`] queued behind it.
+    fn allocate(&mut self) -> Option<u32> {
+        while self.fresh <= self.capacity {
+            let index = self.fresh;
+            self.fresh += 1;
+            if self.owners[index as usize].is_none() {
+                return Some(index);
+            }
+        }
+        if self.free.len() <= self.reserve {
+            self.recycle(self.reserve + 1 - self.free.len());
+        }
+        self.free.pop_front()
+    }
+
+    /// Takes up to `count` devices without a policy out of the table:
+    /// `terminal_ids` first, then their state and counters.
+    fn recycle(&mut self, count: usize) {
+        let mut candidates: Vec<(i64, u32, [u8; 6])> =
+            self.devices.values().filter(|e| !e.policy.is_set() && e.index != 0).map(|e| (e.last_seen, e.index, e.mac)).collect();
+        candidates.sort();
+        for (_, index, mac) in candidates.into_iter().take(count) {
+            if let Err(err) = self.map_op("recycle", |maps| {
+                maps.delete_id(&mac)?;
+                maps.write_state(index, &TerminalStateValue::default())?;
+                maps.clear_stats(index)
+            }) {
+                log::printf!("{}", err.message());
+            }
+            self.devices.remove(&mac);
+            self.owners[index as usize] = None;
+            self.free.push_back(index);
+        }
+    }
+
+    /// Adds a device: its state, then its id, so an index in `terminal_ids`
+    /// always finds its own device's state.
+    fn register(&mut self, mac: [u8; 6], policy: DevicePolicy, now: i64) -> Result<&mut DeviceEntry, DeviceTableError> {
+        let Some(index) = self.allocate() else {
+            return Err(DeviceTableError::Full);
+        };
+        self.owners[index as usize] = Some(mac);
+        let entry = DeviceEntry { mac, index, policy, first_seen: now, last_seen: now, ..Default::default() };
+        let programmed = self.map_op("register", |maps| {
+            maps.clear_stats(index)?;
+            maps.write_state(index, &policy.state())?;
+            maps.write_id(&mac, index)
+        });
+        self.devices.insert(mac, entry);
+        programmed?;
+        Ok(self.devices.get_mut(&mac).expect("just inserted"))
+    }
+
+    /// A neighbour entry on a LAN interface: a device the table knows only
+    /// moves its last-seen time; a new one is registered.
+    fn note(&mut self, mac: [u8; 6], now: i64) {
+        if let Some(entry) = self.devices.get_mut(&mac) {
+            entry.last_seen = now;
+            return;
+        }
+        match self.register(mac, DevicePolicy::default(), now) {
+            Ok(_) => {}
+            Err(DeviceTableError::Full) => {
+                if !self.full_logged {
+                    self.full_logged = true;
+                    log::printf!("device table: full, every device has a policy; {} is not registered", format_mac(&mac));
+                }
+            }
+            Err(err) => log::printf!("{}", err.message()),
+        }
+    }
+
+    /// Every device written to `maps`, state before id.
+    fn program_all(&self) {
+        for entry in self.devices.values() {
+            if let Err(err) = self.map_op("program", |maps| {
+                maps.write_state(entry.index, &entry.policy.state())?;
+                maps.write_id(&entry.mac, entry.index)
+            }) {
+                log::printf!("{}", err.message());
+            }
+        }
+    }
+
+    /// Reads every device's counters, moving its last-seen time when they
+    /// moved; the totals by MAC.
+    fn read_totals(&mut self, now: i64) -> BTreeMap<[u8; 6], DeviceCounters> {
+        let current: Vec<([u8; 6], DeviceCounters)> = self.devices.values().map(|e| (e.mac, self.current(e.index))).collect();
+        let mut totals = BTreeMap::new();
+        for (mac, counters) in current {
+            let entry = self.devices.get_mut(&mac).expect("device");
+            if counters != entry.seen {
+                entry.seen = counters;
+                if now > 0 {
+                    entry.last_seen = now;
+                }
+            }
+            totals.insert(mac, entry.base.add(&counters));
+        }
+        totals
+    }
+
+    fn neighbour_index(&self, net: &dyn DeviceNetwork) -> BTreeMap<[u8; 6], (String, Vec<String>)> {
+        let mut out: BTreeMap<[u8; 6], (String, Vec<String>)> = BTreeMap::new();
+        for (ifindex, name) in &self.lan {
+            for neighbour in net.neighbours(*ifindex) {
+                let item = out.entry(neighbour.mac).or_insert_with(|| (name.clone(), Vec::new()));
+                if let Some(ip) = neighbour.ip {
+                    let ip = ip.to_string();
+                    if !item.1.contains(&ip) {
+                        item.1.push(ip);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn view(&self, entry: &DeviceEntry, totals: DeviceCounters, neighbours: &BTreeMap<[u8; 6], (String, Vec<String>)>) -> DeviceView {
+        let (interface, addresses) = neighbours.get(&entry.mac).cloned().unwrap_or_default();
+        DeviceView {
+            mac: entry.mac,
+            interface,
+            addresses,
+            counters: totals,
+            policy: entry.policy,
+            first_seen: format_unix(entry.first_seen),
+            last_seen: format_unix(entry.last_seen),
+        }
+    }
+}
+
+/// The process's terminal table.
+pub struct DeviceTable {
+    enabled: bool,
+    db: Option<Db>,
+    /// Whether the table holds every stored device: not after a start that
+    /// could not read the store, and then a save adds to the stored rows
+    /// instead of replacing them.
+    store_read: AtomicBool,
+    state: Mutex<DeviceTableState>,
+}
+
+impl DeviceTable {
+    /// The table of a daemon; `enabled` is config `device_table` on a
+    /// system with the TC dataplane.
+    pub fn new(enabled: bool, db: Option<Db>) -> DeviceTable {
+        DeviceTable::with_capacity(enabled, db, DEVICE_TABLE_CAPACITY, DEVICE_RECYCLE_RESERVE)
+    }
+
+    /// [`DeviceTable::new`] with another size (tests).
+    pub fn with_capacity(enabled: bool, db: Option<Db>, capacity: u32, reserve: usize) -> DeviceTable {
+        DeviceTable { enabled, db, store_read: AtomicBool::new(true), state: Mutex::new(DeviceTableState::new(capacity, reserve)) }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Takes the stored devices at start: indices as they were (an index
+    /// out of range or taken twice gets a new one if the device has a
+    /// policy, else the device is dropped), counters as the base.
+    pub fn load(&self, records: &[DeviceRecord]) {
+        let mut st = self.state.lock();
+        let mut pending = Vec::new();
+        for record in records {
+            let Some(mac) = parse_mac(&record.mac) else { continue };
+            if !mac_is_unicast(&mac) || st.devices.contains_key(&mac) {
+                continue;
+            }
+            let entry = DeviceEntry {
+                mac,
+                index: 0,
+                policy: record_policy(record),
+                base: record_counters(record),
+                seen: DeviceCounters::default(),
+                first_seen: parse_unix(&record.first_seen),
+                last_seen: parse_unix(&record.last_seen),
+            };
+            let index = record.device_index;
+            if index >= 1 && index <= st.capacity as i64 && st.owners[index as usize].is_none() {
+                st.owners[index as usize] = Some(mac);
+                st.devices.insert(mac, DeviceEntry { index: index as u32, ..entry });
+            } else if entry.policy.is_set() {
+                pending.push(entry);
+            }
+        }
+        for entry in pending {
+            if let Some(index) = st.allocate() {
+                st.owners[index as usize] = Some(entry.mac);
+                st.devices.insert(entry.mac, DeviceEntry { index, ..entry });
+            }
+        }
+    }
+
+    /// Loads the stored devices from the core database.
+    pub fn load_from_store(&self) -> Result<()> {
+        let Some(db) = &self.db else { return Ok(()) };
+        let records = match veer_store::get_devices(db) {
+            Ok(records) => records,
+            Err(err) => {
+                self.store_read.store(false, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+        self.load(&records);
+        Ok(())
+    }
+
+    /// Uses the dataplane maps `identity` names, made by `make` when they
+    /// are not the maps in use. Counters of the maps it replaces become the
+    /// devices' base; every device is written to the new maps.
+    pub fn attach_maps(&self, identity: Vec<u32>, make: impl FnOnce() -> Result<Box<dyn TerminalMaps>>) -> Result<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        let mut st = self.state.lock();
+        if st.maps.as_ref().is_some_and(|attached| attached.identity == identity) {
+            return Ok(false);
+        }
+        let maps = make()?;
+        let current: Vec<([u8; 6], DeviceCounters)> = st.devices.values().map(|e| (e.mac, st.current(e.index))).collect();
+        for (mac, counters) in current {
+            let entry = st.devices.get_mut(&mac).expect("device");
+            entry.base = entry.base.add(&counters);
+            entry.seen = DeviceCounters::default();
+        }
+        st.maps = Some(AttachedMaps { identity, maps });
+        st.program_all();
+        Ok(true)
+    }
+
+    /// The LAN interfaces by name; the neighbours of interfaces new to the
+    /// table are registered.
+    pub fn set_lan_interfaces(&self, names: &[String], net: &dyn DeviceNetwork, now: i64) {
+        if !self.enabled {
+            return;
+        }
+        let mut lan = BTreeMap::new();
+        for name in names {
+            if let Some(ifindex) = net.link_index(name) {
+                lan.insert(ifindex, name.clone());
+            }
+        }
+        let mut st = self.state.lock();
+        if st.lan == lan {
+            return;
+        }
+        let added: Vec<i32> = lan.keys().filter(|ifindex| !st.lan.contains_key(ifindex)).copied().collect();
+        st.lan = lan;
+        for ifindex in added {
+            for neighbour in net.neighbours(ifindex) {
+                st.note(neighbour.mac, now);
+            }
+        }
+    }
+
+    /// A neighbour event (a new or changed entry that is a device, see
+    /// [`neighbour_device_mac`]). A known device costs a memory update.
+    pub fn note_neighbour(&self, ifindex: i32, mac: [u8; 6], now: i64) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.state.lock();
+        if !st.lan.contains_key(&ifindex) {
+            return;
+        }
+        st.note(mac, now);
+    }
+
+    /// `GET /api/devices`. With the table off, the stored devices.
+    pub fn list(&self, net: &dyn DeviceNetwork, now: i64) -> Result<DeviceList, DeviceTableError> {
+        if !self.enabled {
+            let records = match &self.db {
+                Some(db) => veer_store::get_devices(db).map_err(|err| DeviceTableError::Internal(format!("read devices: {err:#}")))?,
+                None => Vec::new(),
+            };
+            return Ok(DeviceList { enabled: false, devices: records.iter().filter_map(DeviceView::from_record).collect() });
+        }
+        let mut st = self.state.lock();
+        // Entries an event never brought (a lost netlink message) join here.
+        let neighbours = st.neighbour_index(net);
+        for mac in neighbours.keys() {
+            if !st.devices.contains_key(mac) {
+                st.note(*mac, now);
+            }
+        }
+        let totals = st.read_totals(now);
+        let devices = st.devices.values().map(|entry| st.view(entry, totals.get(&entry.mac).copied().unwrap_or_default(), &neighbours)).collect();
+        Ok(DeviceList { enabled: true, devices })
+    }
+
+    fn resolve(st: &DeviceTableState, net: &dyn DeviceNetwork, device: DeviceRef) -> Result<[u8; 6], DeviceTableError> {
+        match device {
+            DeviceRef::Mac(mac) => Ok(mac),
+            DeviceRef::Ip(ip) => {
+                for ifindex in st.lan.keys() {
+                    if let Some(neighbour) = net.neighbours(*ifindex).into_iter().find(|n| n.ip == Some(ip)) {
+                        return Ok(neighbour.mac);
+                    }
+                }
+                Err(DeviceTableError::NotFound(format!("no device has address {ip} on the LAN interfaces")))
+            }
+        }
+    }
+
+    /// `PUT /api/devices/{device}/policy`.
+    pub fn put_policy(&self, net: &dyn DeviceNetwork, device: &str, policy: DevicePolicy, now: i64) -> Result<DeviceView, DeviceTableError> {
+        let device = parse_device_ref(device)?;
+        if !self.enabled {
+            return Err(DeviceTableError::Disabled);
+        }
+        let mut st = self.state.lock();
+        let mac = DeviceTable::resolve(&st, net, device)?;
+        match st.devices.get_mut(&mac) {
+            Some(entry) => {
+                entry.policy = policy;
+                let index = entry.index;
+                st.map_op("write policy", |maps| maps.write_state(index, &policy.state()))?;
+            }
+            None => {
+                st.register(mac, policy, now)?;
+            }
+        }
+        self.finish_policy_change(&mut st, net, mac)
+    }
+
+    /// `DELETE /api/devices/{device}/policy`.
+    pub fn delete_policy(&self, net: &dyn DeviceNetwork, device: &str) -> Result<DeviceView, DeviceTableError> {
+        let device = parse_device_ref(device)?;
+        if !self.enabled {
+            return Err(DeviceTableError::Disabled);
+        }
+        let mut st = self.state.lock();
+        let mac = DeviceTable::resolve(&st, net, device)?;
+        let Some(entry) = st.devices.get_mut(&mac) else {
+            return Err(DeviceTableError::NotFound(format!("device {} is not in the device table", format_mac(&mac))));
+        };
+        entry.policy = DevicePolicy::default();
+        let index = entry.index;
+        st.map_op("clear policy", |maps| maps.write_state(index, &DevicePolicy::default().state()))?;
+        self.finish_policy_change(&mut st, net, mac)
+    }
+
+    /// Stores the changed device and answers with it.
+    fn finish_policy_change(&self, st: &mut DeviceTableState, net: &dyn DeviceNetwork, mac: [u8; 6]) -> Result<DeviceView, DeviceTableError> {
+        let entry = st.devices.get(&mac).cloned().expect("device");
+        let current = st.current(entry.index);
+        let totals = entry.base.add(&current);
+        if let Some(db) = &self.db {
+            veer_store::upsert_device(db, &entry_record(&entry, &totals)).map_err(|err| DeviceTableError::Internal(format!("store device: {err:#}")))?;
+        }
+        let neighbours = st.neighbour_index(net);
+        Ok(st.view(&entry, totals, &neighbours))
+    }
+
+    /// Every device as the store keeps it, counters read now.
+    pub fn records(&self) -> Vec<DeviceRecord> {
+        let mut st = self.state.lock();
+        let totals = st.read_totals(0);
+        st.devices.values().map(|entry| entry_record(entry, totals.get(&entry.mac).unwrap_or(&DeviceCounters::default()))).collect()
+    }
+
+    /// Writes every device to the store in one transaction (the daemon
+    /// stops). Nothing while the table is off.
+    pub fn save(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(db) = &self.db else { return Ok(()) };
+        let records = self.records();
+        if self.store_read.load(Ordering::Relaxed) {
+            return veer_store::replace_devices(db, &records);
+        }
+        for record in &records {
+            veer_store::upsert_device(db, record)?;
+        }
+        Ok(())
+    }
+
+    /// The devices and the indices they hold, for tests.
+    pub fn snapshot_indices(&self) -> BTreeMap<[u8; 6], u32> {
+        self.state.lock().devices.values().map(|e| (e.mac, e.index)).collect()
+    }
+}
+
+// ---- the process manager's side ----
+
+/// The table of a daemon: on when config `device_table` asks for it on
+/// Linux; the stored devices loaded.
+pub fn new_device_table(cfg: &crate::model::Config, db: Option<Db>) -> DeviceTable {
+    let enabled = cfg!(target_os = "linux") && cfg.device_table;
+    let table = DeviceTable::new(enabled, db);
+    if enabled {
+        if let Err(err) = table.load_from_store() {
+            log::printf!("device table: load stored devices: {err:#}");
+        }
+    }
+    table
+}
+
+/// Unix seconds now.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The host's links and neighbours.
+pub fn host_device_network() -> Box<dyn DeviceNetwork> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(crate::device_table_linux::NetlinkDeviceNetwork)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(NoDeviceNetwork)
+    }
+}
+
+/// Programs `coll`'s terminal maps unless the table already uses them.
+#[cfg(target_os = "linux")]
+fn attach_device_table_collection(table: &DeviceTable, coll: &veer_ebpf::Collection) {
+    let identity = match crate::device_table_linux::terminal_maps_identity(coll) {
+        Ok(identity) => identity,
+        Err(err) => {
+            log::printf!("device table: {err:#}");
+            return;
+        }
+    };
+    let make = || -> Result<Box<dyn TerminalMaps>> { Ok(Box::new(crate::device_table_linux::CollectionTerminalMaps::from_collection(coll)?)) };
+    match table.attach_maps(identity, make) {
+        Ok(true) => log::printf!("device table: programmed the dataplane maps"),
+        Ok(false) => {}
+        Err(err) => log::printf!("device table: {err:#}"),
+    }
+}
+
+impl crate::procmgr::ProcessManager {
+    fn enabled_device_table(&self) -> Option<&DeviceTable> {
+        self.device_table.as_ref().filter(|table| table.enabled())
+    }
+
+    /// Follows the TC collection's terminal maps (a collection built from
+    /// scratch has new ones).
+    fn attach_device_table_maps(&self, table: &DeviceTable) {
+        #[cfg(target_os = "linux")]
+        if let Some(coll) = self.kernel_runtime.as_ref().and_then(|rt| rt.device_table_collection()) {
+            attach_device_table_collection(table, &coll);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = table;
+    }
+
+    /// Has the TC engine hand the table each collection it builds before
+    /// the collection's programs attach, so no packet meets programs whose
+    /// terminal maps are still empty (a blocked device would get through
+    /// until the next reconcile pass ended).
+    pub fn install_device_table_hook(self: &std::sync::Arc<Self>) {
+        #[cfg(target_os = "linux")]
+        if let (Some(_), Some(rt)) = (self.enabled_device_table(), self.kernel_runtime.as_ref()) {
+            let pm = std::sync::Arc::downgrade(self);
+            rt.set_device_table_hook(std::sync::Arc::new(move |coll| {
+                if let Some(pm) = pm.upgrade() {
+                    if let Some(table) = pm.enabled_device_table() {
+                        attach_device_table_collection(table, coll);
+                    }
+                }
+            }));
+        }
+    }
+
+    /// After a dataplane reconcile: the current maps, and `lan` (the parent
+    /// interfaces of the egress NAT entries the kernel runtime runs) as the
+    /// LAN interfaces.
+    pub fn sync_device_table(&self, lan: &[String]) {
+        let Some(table) = self.enabled_device_table() else { return };
+        self.attach_device_table_maps(table);
+        table.set_lan_interfaces(lan, host_device_network().as_ref(), unix_now());
+    }
+
+    /// A neighbour event from the netlink monitor.
+    pub fn note_device_neighbour(&self, deleted: bool, ifindex: i32, family: i32, state: i32, hardware_addr: Option<&[u8]>) {
+        let Some(table) = self.enabled_device_table() else { return };
+        if deleted {
+            return;
+        }
+        if let Some(mac) = neighbour_device_mac(family, state, hardware_addr) {
+            table.note_neighbour(ifindex, mac, unix_now());
+        }
+    }
+
+    /// `GET /api/devices`.
+    pub fn list_devices(&self) -> Result<DeviceList, DeviceTableError> {
+        match &self.device_table {
+            Some(table) => {
+                if table.enabled() {
+                    self.attach_device_table_maps(table);
+                }
+                table.list(host_device_network().as_ref(), unix_now())
+            }
+            None => DeviceTable::new(false, self.db.clone()).list(&NoDeviceNetwork, 0),
+        }
+    }
+
+    /// `PUT /api/devices/{device}/policy`.
+    pub fn put_device_policy(&self, device: &str, policy: DevicePolicy) -> Result<DeviceView, DeviceTableError> {
+        let Some(table) = &self.device_table else {
+            parse_device_ref(device)?;
+            return Err(DeviceTableError::Disabled);
+        };
+        if table.enabled() {
+            self.attach_device_table_maps(table);
+        }
+        table.put_policy(host_device_network().as_ref(), device, policy, unix_now())
+    }
+
+    /// `DELETE /api/devices/{device}/policy`.
+    pub fn delete_device_policy(&self, device: &str) -> Result<DeviceView, DeviceTableError> {
+        let Some(table) = &self.device_table else {
+            parse_device_ref(device)?;
+            return Err(DeviceTableError::Disabled);
+        };
+        if table.enabled() {
+            self.attach_device_table_maps(table);
+        }
+        table.delete_policy(host_device_network().as_ref(), device)
+    }
+
+    /// Stores every device (the daemon stops).
+    pub fn save_device_table(&self) -> Result<()> {
+        match self.enabled_device_table() {
+            Some(table) => table.save(),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

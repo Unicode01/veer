@@ -11,6 +11,7 @@
 mod goshim;
 
 pub mod db;
+pub mod db_devices;
 pub mod db_egress_nat;
 pub mod db_ipv6_assignments;
 pub mod db_managed_networks;
@@ -30,6 +31,7 @@ pub mod sql;
 pub mod types;
 
 pub use db::*;
+pub use db_devices::*;
 pub use db_egress_nat::*;
 pub use db_ipv6_assignments::*;
 pub use db_managed_networks::*;

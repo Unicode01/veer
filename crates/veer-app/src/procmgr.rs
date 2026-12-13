@@ -679,6 +679,8 @@ pub struct ProcessManager {
     pub plugin_runtime: OnceLock<Arc<dyn PluginDataplaneRuntime>>,
     pub plugin_catalog_cache: PluginCatalogCache,
     pub plugin_mutation_gate: PluginMutationGate,
+    /// The terminal table (crate::device_table); None in bare managers.
+    pub device_table: Option<crate::device_table::DeviceTable>,
 
     /// Go `mu` and everything it guarded.
     pub state: Mutex<PmState>,
@@ -742,6 +744,7 @@ impl ProcessManager {
             plugin_runtime: OnceLock::new(),
             plugin_catalog_cache: PluginCatalogCache::default(),
             plugin_mutation_gate: PluginMutationGate::default(),
+            device_table: None,
             state: Mutex::new(PmState::default()),
             redistribute_mu: Mutex::new(()),
             dataplane_reconcile_mu: Mutex::new(()),
@@ -819,10 +822,12 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         managed_network_runtime: new_managed_network_runtime(),
         ipv6_runtime: new_ipv6_assignment_runtime(),
         kernel_runtime: new_kernel_rule_runtime(&cfg),
+        device_table: Some(crate::device_table::new_device_table(&cfg, Some(db.clone()))),
         listener: Mutex::new(Some(ln)),
         ..ProcessManager::bare()
     });
     pm.state.lock().kernel_stats.kernel_stats_snapshot = empty_kernel_rule_stats_snapshot();
+    pm.install_device_table_hook();
 
     // Before the control runtime, which prepares the plugin cgroups: the
     // handed-over workers are in there.

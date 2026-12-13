@@ -73,6 +73,7 @@ impl ProcessManager {
             resp.configured_order = normalize_kernel_engine_order(&cfg.kernel_engine_order);
             resp.traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
             resp.kernel_tc_flow_cache = cfg.kernel_tc_flow_cache_enabled();
+            resp.device_table = cfg!(target_os = "linux") && cfg.device_table;
             resp.tc_diagnostics_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
             resp.tc_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG) || resp.tc_diagnostics_verbose;
             resp.kernel_rules_map_configured_limit = cfg.kernel_rules_map_limit;

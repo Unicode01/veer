@@ -131,6 +131,7 @@ mod linux {
     use veer_ebpf::capacity::{self, MapCapacities};
     use veer_ebpf::collection::{Collection, CollectionOptions};
     use veer_ebpf::error::{Error, Result};
+    use veer_ebpf::fold::{self, LoadSettings};
     use veer_ebpf::hotrestart::{self, names, LayoutRule, PinnedSource, TcPosition};
     use veer_ebpf::layout_copy::LayoutCopy;
     use veer_ebpf::link::{self, Anchor, Link, TcxOptions};
@@ -160,6 +161,29 @@ mod linux {
         }
     }
 
+    /// `--set name=value` (repeatable): further load-time settings to set
+    /// and fold in the TC object, after the traffic statistics one
+    /// (forward_load_terminals goes through the loader's LoadSettings).
+    fn extra_settings(args: &Args) -> Result<Vec<(String, u32)>> {
+        args.all("set")
+            .iter()
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').ok_or_else(|| err!("--set wants name=value, got {pair}"))?;
+                let value: u32 = value.parse().map_err(|_| err!("--set {name}: {value} is not a number"))?;
+                Ok((name.to_string(), value))
+            })
+            .collect()
+    }
+
+    fn apply_settings(spec: &mut CollectionSpec, settings: &[(String, u32)]) -> Result<usize> {
+        let mut folded = 0;
+        for (name, value) in settings {
+            spec.set_variable(name, &value.to_ne_bytes()).map_err(|e| e.context(format!("set eBPF setting {name}")))?;
+            folded += spec.fold_variable(name, *value as i64)?;
+        }
+        Ok(folded)
+    }
+
     fn kernel_release() -> String {
         std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
     }
@@ -183,11 +207,14 @@ mod linux {
 
     /// loadEmbeddedKernelCollectionSpec / loadEmbeddedXDPCollectionSpec,
     /// sized like the smoke test or the daemon's profile.
-    fn prepare(bytes: &[u8], traffic_stats: Option<bool>, coarse: bool, capacities: Option<MapCapacities>) -> Result<(CollectionSpec, usize, usize)> {
+    fn prepare(bytes: &[u8], settings: Option<LoadSettings>, coarse: bool, capacities: Option<MapCapacities>) -> Result<(CollectionSpec, usize, usize)> {
         let mut spec = CollectionSpec::from_bytes(bytes)?;
         let mut folded = 0;
-        if let Some(enabled) = traffic_stats {
-            folded = spec.set_kernel_load_settings(enabled)?;
+        if let Some(settings) = settings {
+            folded = spec.set_kernel_load_settings(settings)?;
+            if capacities.is_some() {
+                capacity::apply_terminal_capacities(&mut spec, settings.terminals)?;
+            }
         }
         let mut switched = 0;
         if coarse && features::features().ktime_get_coarse_ns {
@@ -249,14 +276,22 @@ mod linux {
         }
         print_features();
         let capacities = profile(args, "smoke")?;
+        let mut settings = extra_settings(args)?;
+        let suffix: String = settings.iter().map(|(name, value)| format!("-{}{value}", name.rsplit('_').next().unwrap_or(name))).collect();
+        // The terminal table is one of the loader's own settings, which
+        // also sizes its maps.
+        let terminals = settings.iter().any(|(name, value)| name == fold::TERMINALS_VARIABLE && *value != 0);
+        settings.retain(|(name, _)| name != fold::TERMINALS_VARIABLE);
         let mut ok = true;
         if let Some(path) = args.one("tc") {
             let bytes = read(path)?;
             for stats in stats_values(args) {
-                let case = format!("tc-s{}", stats as u8);
+                let case = format!("tc-s{}{suffix}", stats as u8);
                 ok &= run_case(&case, || {
                     let started = Instant::now();
-                    let (spec, folded, switched) = prepare(&bytes, Some(stats), true, Some(capacities))?;
+                    let load_settings = LoadSettings { traffic_stats: stats, terminals };
+                    let (mut spec, folded, switched) = prepare(&bytes, Some(load_settings), true, Some(capacities))?;
+                    let folded = folded + apply_settings(&mut spec, &settings)?;
                     let coll = Collection::new_with_options(&spec, &stats_opts())?;
                     let installed = chains::configure_tc(&coll, true)?;
                     chains::set_flow_migration_state(&coll, names::TC_FLOW_MIGRATION_STATE, 0)?;
@@ -272,7 +307,7 @@ mod linux {
                 let case = format!("xdp-s{}", stats as u8);
                 ok &= run_case(&case, || {
                     let started = Instant::now();
-                    let (spec, folded, switched) = prepare(&bytes, Some(stats), false, Some(capacities))?;
+                    let (spec, folded, switched) = prepare(&bytes, Some(LoadSettings::traffic_stats(stats)), false, Some(capacities))?;
                     let coll = Collection::new_with_options(&spec, &stats_opts())?;
                     let installed = chains::configure_xdp(&coll)?;
                     report(&case, &spec, &coll, folded, switched, started)?;
@@ -398,7 +433,7 @@ mod linux {
         let _stats = sys::enable_run_stats().map_err(|e| e.context("BPF_ENABLE_STATS"))?;
         if mode == "xdp" {
             let bytes = read(args.one("xdp").ok_or_else(|| err!("--xdp is required"))?)?;
-            let (spec, _, _) = prepare(&bytes, Some(false), false, Some(MapCapacities::SMOKE))?;
+            let (spec, _, _) = prepare(&bytes, Some(LoadSettings::default()), false, Some(MapCapacities::SMOKE))?;
             let coll = Collection::new_with_options(&spec, &CollectionOptions::kernel(HashMap::new()))?;
             chains::configure_xdp(&coll)?;
             let prog = coll.require_program("forward_xdp")?;
@@ -428,7 +463,7 @@ mod linux {
         }
 
         let bytes = read(args.one("tc").ok_or_else(|| err!("--tc is required"))?)?;
-        let (spec, _, _) = prepare(&bytes, Some(false), true, Some(MapCapacities::SMOKE))?;
+        let (spec, _, _) = prepare(&bytes, Some(LoadSettings::default()), true, Some(MapCapacities::SMOKE))?;
         let coll = Collection::new_with_options(&spec, &CollectionOptions::kernel(HashMap::new()))?;
         let pipeline = set == "pipeline";
         chains::configure_tc(&coll, pipeline)?;
@@ -652,7 +687,7 @@ mod linux {
         );
 
         let bytes = read(args.one("tc").ok_or_else(|| err!("--tc is required"))?)?;
-        let (spec, _, _) = prepare(&bytes, Some(stats), true, Some(desired))?;
+        let (spec, _, _) = prepare(&bytes, Some(LoadSettings::traffic_stats(stats)), true, Some(desired))?;
         let descriptors = state.descriptors();
         let comparisons = hotrestart::compare_replacements(&spec, &descriptors, hotrestart::FLEXIBLE_CAPACITY_MAPS, hotrestart::tc_layout_rule);
         let mut copies: Vec<LayoutCopy> = Vec::new();

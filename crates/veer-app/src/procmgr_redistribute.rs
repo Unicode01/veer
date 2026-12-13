@@ -378,6 +378,17 @@ impl ProcessManager {
             engines.insert(id, merged);
         }
 
+        // The terminal table's LAN interfaces: the parents of the egress NAT
+        // entries the kernel runtime took.
+        let device_table_lan: Option<Vec<String>> = self.device_table.as_ref().filter(|table| table.enabled()).map(|_| {
+            let names: std::collections::BTreeSet<String> = egress_nats
+                .iter()
+                .filter(|item| kernel_applied_egress_nats.contains_key(&item.id))
+                .map(|item| crate::config::go_trim_space(&item.parent_interface).to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            names.into_iter().collect()
+        });
         {
             let mut st = self.state.lock();
             if generation != st.reconcile.desired_generation || st.shutting_down {
@@ -416,6 +427,10 @@ impl ProcessManager {
             st.kernel_netlink.kernel_netlink_owner_retry_cooldown_until = cooldowns;
             let failures = sync_kernel_netlink_owner_retry_failures(&st.kernel_netlink.kernel_netlink_owner_retry_failures, &rule_plans, &range_plans, &egress_nat_plans);
             st.kernel_netlink.kernel_netlink_owner_retry_failures = failures;
+        }
+
+        if let Some(lan) = &device_table_lan {
+            self.sync_device_table(lan);
         }
 
         let (enabled_rules, enabled_ranges, mut rule_assignments, mut range_assignments) =

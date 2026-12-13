@@ -42,6 +42,14 @@ fn veth(index: i32) -> Link {
     link(netlink::LinkKind::Veth(Default::default()), index, 0)
 }
 
+#[test]
+fn egress_nat_stays_on_tc_while_the_device_table_is_on() {
+    let rule = Rule { id: 9, in_ip: "0.0.0.0".into(), protocol: "tcp".into(), ..Default::default() };
+    let opts = XdpPrepareOptions { device_table: true, ..Default::default() };
+    let err = prepare_xdp_egress_nat_rule(&rule, &opts, &veth(1), &veth(2)).unwrap_err();
+    assert_eq!(format!("{err:#}"), XDP_EGRESS_NAT_DEVICE_TABLE_REASON);
+}
+
 fn addr(literal: &str, family: &str) -> KernelPreparedAddr {
     kernel_prepared_addr_from_ip(parse_ip_literal(literal).as_ref(), family).unwrap()
 }
@@ -370,9 +378,10 @@ fn embedded_xdp_object_folds_the_setting_and_matches_the_map_abis() {
     }
     for enable in [false, true] {
         let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_XDP_OBJECT).unwrap();
-        let folded = spec.set_kernel_load_settings(enable).unwrap();
+        let settings = crate::kernel_load_settings_linux::KernelLoadSettings::traffic_stats(enable);
+        let folded = spec.set_kernel_load_settings(settings).unwrap();
         assert!(folded > 0, "no read of the setting was folded");
-        assert_eq!(spec.set_kernel_load_settings(enable).unwrap(), 0, "a second fold found reads left");
+        assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 0, "a second fold found reads left");
         let spec = load_embedded_xdp_collection_spec(enable).unwrap();
         crate::kernel_map_abi_linux::validate_kernel_map_abi_contracts(Some(&spec), "xdp", &xdp_kernel_map_abi_contracts()).unwrap();
     }
@@ -507,7 +516,9 @@ fn new_xdp_kernel_rule_runtime_takes_the_experimental_paths_and_limits() {
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_BRIDGE_XDP.into(), true);
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
     let rt = new_xdp_kernel_rule_runtime(Some(&cfg));
-    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true });
+    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true, device_table: false });
+    let rt = new_xdp_kernel_rule_runtime(Some(&Config { device_table: true, ..cfg.clone() }));
+    assert!(rt.conf.prepare_options.device_table);
     assert_eq!((rt.conf.rules_map_limit, rt.conf.flows_map_limit, rt.conf.nat_map_limit), (11, 22, 33));
     assert!(rt.as_engine_view().is_some() && rt.as_rule_support().is_some() && rt.as_reconcile_progress().is_some());
     assert!(rt.as_path_hold_releaser().is_none() && rt.as_with_plugin_catalog().is_none());

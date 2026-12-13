@@ -8,6 +8,7 @@
 
 use crate::err;
 use crate::error::Result;
+use crate::hotrestart::names;
 use crate::spec::CollectionSpec;
 
 /// kernelcap.OldBankPlaceholderEntries
@@ -143,6 +144,20 @@ pub fn apply_map_capacities(spec: &mut CollectionSpec, capacities: MapCapacities
         }
     }
     Ok(capacities)
+}
+
+/// The terminal table's maps hold one entry each while the setting is off
+/// (no program reaches them then); on, they keep the object's sizes (4095
+/// devices, 4096 slots with index 0 unused). Objects without the table are
+/// left alone.
+pub fn apply_terminal_capacities(spec: &mut CollectionSpec, terminals: bool) -> Result<()> {
+    if terminals {
+        return Ok(());
+    }
+    for name in [names::TERMINAL_IDS, names::TERMINALS, names::TERMINAL_STATS] {
+        set_collection_map_capacity(spec, name, 1, false, "terminal table")?;
+    }
+    Ok(())
 }
 
 /// MapReusableWithCapacity: a live map can stay when it holds at least the

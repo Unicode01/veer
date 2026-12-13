@@ -80,10 +80,15 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     // The running daemon: `hot-restart check` finds this process's maps
     // through its program fds.
     write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &st.runtime_metadata()).unwrap();
-    let checks = new_hot_restart_engine_checks(false, false).unwrap();
+    let checks = new_hot_restart_engine_checks(Default::default(), false).unwrap();
     let mut daemons = HotRestartLiveDaemons::default();
     let live = checks[0].run(&mut |pid| daemons.discover(pid));
     assert_eq!((live.source.as_str(), live.verdict.as_str()), (HOT_RESTART_SOURCE_RUNNING, HOT_RESTART_VERDICT_HOT), "{live:?}");
+    // A successor with the terminal table switched on adopts the same maps.
+    let with_table = crate::kernel_load_settings_linux::KernelLoadSettings { traffic_stats: false, terminals: true };
+    let checks_with_table = new_hot_restart_engine_checks(with_table, false).unwrap();
+    let live_with_table = checks_with_table[0].run(&mut |pid| daemons.discover(pid));
+    assert_eq!(live_with_table.verdict, HOT_RESTART_VERDICT_HOT, "{live_with_table:?}");
     let flows = live.maps.iter().find(|m| m.name == KERNEL_TC_FLOWS_OLD_MAP_NAME_V4).expect("flows_v4 adopted as the old bank");
     assert_eq!(flows.from, KERNEL_FLOWS_MAP_NAME);
     drop(daemons);
@@ -101,7 +106,7 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     assert!(engine_dir.join("programs").join(KERNEL_FORWARD_TRANSPARENT_PROGRAM_NAME).exists());
     let meta = read_kernel_hot_restart_metadata(KERNEL_ENGINE_TC).unwrap();
     assert_eq!((meta.format_version, meta.compat_mode.as_str(), meta.compat_token.as_str()), (2, "abi", "tc:base:v1"));
-    assert_eq!(meta.object_hash, kernel_tc_hot_restart_object_hash(false).unwrap());
+    assert_eq!(meta.object_hash, kernel_tc_hot_restart_object_hash(Default::default()).unwrap());
     assert_eq!(meta.owner_pid, std::process::id() as i64);
     assert_eq!(meta.tc_attachments.len(), 1);
     assert_eq!(meta.candidate_rules.as_slice()[0].rule_id, 7);
@@ -178,7 +183,7 @@ fn root_xdp_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     assert_eq!(meta.xdp_attachments.as_slice()[0].ifindex, 1);
     assert_eq!(meta.candidate_rules.as_slice()[0].rule_id, 3);
 
-    let checks = new_hot_restart_engine_checks(false, false).unwrap();
+    let checks = new_hot_restart_engine_checks(Default::default(), false).unwrap();
     let pinned = checks[1].run(&mut |_| panic!("no daemon runs"));
     assert_eq!((pinned.source.as_str(), pinned.verdict.as_str()), (HOT_RESTART_SOURCE_PINNED, HOT_RESTART_VERDICT_HOT), "{pinned:?}");
 
@@ -214,7 +219,7 @@ fn root_hot_restart_interop_with_go() {
     let _lock = ENV_LOCK.lock();
     let _ = veer_ebpf::features::remove_memlock();
     let spec = smoke_spec(load_embedded_kernel_collection_spec(false).unwrap());
-    let hash = kernel_tc_hot_restart_object_hash(false).unwrap();
+    let hash = kernel_tc_hot_restart_object_hash(Default::default()).unwrap();
     match phase.as_str() {
         "rust-adopt" => {
             let meta = read_kernel_hot_restart_metadata(KERNEL_ENGINE_TC).unwrap();

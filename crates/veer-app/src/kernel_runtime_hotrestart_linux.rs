@@ -37,7 +37,7 @@ use veer_gocompat::os::PathError;
 use crate::config::go_trim_space;
 use crate::kernel_capacity::KernelMapCapacities;
 use crate::kernel_dualstack_maps_linux::{KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V6};
-use crate::kernel_load_settings_linux::kernel_load_settings_tag;
+use crate::kernel_load_settings_linux::{kernel_load_settings_tag, KernelLoadSettings};
 use crate::kernel_rule_id::valid_kernel_dataplane_rule_id;
 use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
 use crate::kernel_runtime_linux::{
@@ -494,14 +494,16 @@ pub fn kernel_hot_restart_object_hash(object_bytes: &[u8], object_name: &str, se
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Go `kernelTCHotRestartObjectHash`.
-pub fn kernel_tc_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_TC_OBJECT, KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(enable_traffic_stats))
+/// Go `kernelTCHotRestartObjectHash`. Every load-time setting enters it
+/// (the terminal table included), while only traffic statistics enter the
+/// compat token: the terminal table leaves the flow layout as it is.
+pub fn kernel_tc_hot_restart_object_hash(settings: KernelLoadSettings) -> Result<String> {
+    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_TC_OBJECT, KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(settings))
 }
 
 /// Go `kernelXDPHotRestartObjectHash`.
 pub fn kernel_xdp_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_XDP_OBJECT, KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(enable_traffic_stats))
+    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_XDP_OBJECT, KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(KernelLoadSettings::traffic_stats(enable_traffic_stats)))
 }
 
 /// The fields of the metadata veer-ebpf's validation reads.

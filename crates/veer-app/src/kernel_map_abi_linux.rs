@@ -13,6 +13,7 @@ use anyhow::{anyhow, Result};
 use veer_ebpf::{CollectionSpec, Pod};
 use veer_gocompat::fmt::quote;
 
+use crate::device_table::{TerminalIdKey, TerminalStateValue, TerminalStatsValue};
 use crate::kernel_dualstack_maps_linux::{
     TcFlowKeyV6, TcFlowValueV6, TcNATPortKeyV6, TcRuleKeyV6, TcRuleValueV6, XdpFlowValueV6, XdpRuleValueV4, XdpRuleValueV6,
     KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6,
@@ -155,6 +156,9 @@ pub fn tc_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {
         C::of::<u32, TcRuleValueV4>(crate::kernel_runtime_linux::KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
         C::sized(crate::kernel_runtime_linux::KERNEL_TC_POLICY_MAP_NAME, 4, KERNEL_TC_POLICY_VALUE_V1_SIZE),
         C::of::<u32, crate::kernel_policy_linux::TcPolicyAccountingValue>(crate::kernel_runtime_linux::KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
+        C::of::<TerminalIdKey, u32>(veer_ebpf::hotrestart::names::TERMINAL_IDS),
+        C::of::<u32, TerminalStateValue>(veer_ebpf::hotrestart::names::TERMINALS),
+        C::of::<u32, TerminalStatsValue>(veer_ebpf::hotrestart::names::TERMINAL_STATS),
     ]
 }
 
@@ -307,7 +311,7 @@ mod tests {
             let c = contracts.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no contract for {name}"));
             (c.key_size, c.value_size)
         };
-        assert_eq!(tc.len(), 48);
+        assert_eq!(tc.len(), 51);
         assert_eq!(get(&tc, "rules_v4"), (12, 56));
         assert_eq!(get(&tc, "flows_v6"), (44, 168));
         assert_eq!(get(&tc, "nat_peers_v6"), (44, 16));
@@ -320,6 +324,9 @@ mod tests {
         assert_eq!(get(&tc, "egress_targets_v4"), (4, 56));
         assert_eq!(get(&tc, "tc_policy_v1"), (4, 16));
         assert_eq!(get(&tc, "tc_policy_accounting_v1"), (4, 32));
+        assert_eq!(get(&tc, "terminal_ids"), (8, 4));
+        assert_eq!(get(&tc, "terminals"), (4, 56));
+        assert_eq!(get(&tc, "terminal_stats"), (4, 48));
         assert_eq!(get(&tc, "tc_bridge_ports"), (12, 4));
         let xdp = xdp_kernel_map_abi_contracts();
         assert_eq!(xdp.len(), 31);

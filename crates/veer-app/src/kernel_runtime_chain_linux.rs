@@ -794,6 +794,16 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         self.plugin_map_controllers_of_ordered()
     }
 
+    fn device_table_collection(&self) -> Option<Arc<veer_ebpf::Collection>> {
+        self.entries.iter().find_map(|entry| entry.rt.device_table_collection())
+    }
+
+    fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
+        for entry in &self.entries {
+            entry.rt.set_device_table_hook(hook.clone());
+        }
+    }
+
     /// Go `pluginObjectRefs` (plugin_map_handoff_linux.go): every engine's
     /// objects and the XDP plugin dispatcher's.
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
