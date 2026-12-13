@@ -1,0 +1,396 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use veer_plugin::testing::{FakeHost, Harness};
+use veer_plugin::{json, MsgKind, Value};
+
+use crate::config::{Ipv4Cidr, PortRange, Settings};
+use crate::protocol::{
+    extract_xml_tag, matching_targets, parse_http_request, parse_msearch, parse_soap_action, render_root_desc_xml, xml_escape, HttpParse,
+    URN_WAN_IP_CONN_V1,
+};
+use crate::{Upnp, CLOCK_SHIFT_MS, EVENT_TIMER, EXPIRY_TIMER, RESTART_TIMER, TEST_BIND_OVERRIDES};
+
+const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json");
+
+struct TestEnv {
+    fake: Arc<FakeHost>,
+    links: Arc<Mutex<HashMap<String, Value>>>,
+    wans: Arc<Mutex<HashMap<String, Value>>>,
+    firewall_snap: Arc<Mutex<Option<Value>>>,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let fake = FakeHost::new();
+        let links = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let wans = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let firewall_snap = Arc::new(Mutex::new(None::<Value>));
+
+        let l_get = links.clone();
+        fake.adapter("net.link.get", move |args| {
+            let name = args.first().and_then(Value::as_str).unwrap_or("");
+            Ok(l_get.lock().unwrap().get(name).cloned().unwrap_or(Value::Null))
+        });
+        let l_list = links.clone();
+        fake.adapter("net.link.list", move |_args| {
+            Ok(Value::Array(l_list.lock().unwrap().values().cloned().collect()))
+        });
+        let w_get = wans.clone();
+        let fw_get = firewall_snap.clone();
+        fake.adapter("plugins.resources.get", move |args| {
+            let plugin = args.first().and_then(Value::as_str).unwrap_or("");
+            let res = args.get(1).and_then(Value::as_str).unwrap_or("");
+            let key = args.get(2).and_then(Value::as_str).unwrap_or("");
+            if plugin == "wan_core" && res == "status" {
+                Ok(w_get.lock().unwrap().get(key).cloned().unwrap_or(Value::Null))
+            } else if plugin == "firewall" && res == "snapshots" && key == "applied" {
+                Ok(fw_get.lock().unwrap().clone().unwrap_or(Value::Null))
+            } else {
+                Ok(Value::Null)
+            }
+        });
+        let w_list = wans.clone();
+        fake.adapter("plugins.resources.list", move |args| {
+            let plugin = args.first().and_then(Value::as_str).unwrap_or("");
+            let res = args.get(1).and_then(Value::as_str).unwrap_or("");
+            if plugin == "wan_core" && res == "status" {
+                Ok(Value::Array(w_list.lock().unwrap().values().cloned().collect()))
+            } else {
+                Ok(Value::Array(Vec::new()))
+            }
+        });
+        fake.adapter("crypto.randomBytes", |_args| Ok(json!({"hex": "0123456789abcdef0123456789abcdef"})));
+
+        TestEnv { fake, links, wans, firewall_snap }
+    }
+
+    fn set_wan(&self, key: &str, data: Value) {
+        self.wans.lock().unwrap().insert(key.to_string(), json!({"key": key, "enabled": true, "data": data}));
+    }
+
+    fn set_link(&self, name: &str, addresses: &[&str], up: bool) {
+        self.links
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), json!({"name": name, "up": up, "kind": "bridge", "addresses": addresses}));
+    }
+
+    fn harness(&self) -> Harness<Upnp> {
+        Harness::<Upnp>::load(MANIFEST, self.fake.clone())
+    }
+}
+
+fn http_exchange(addr: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect http");
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+fn soap_call(addr: SocketAddr, action: &str, body_inner: &str) -> String {
+    let xml = format!(
+        "<?xml version=\"1.0\"?>\
+         <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+         <s:Body><u:{action} xmlns:u=\"{URN_WAN_IP_CONN_V1}\">{body_inner}</u:{action}></s:Body>\
+         </s:Envelope>"
+    );
+    let req = format!(
+        "POST /ctl/IPConn HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: text/xml; charset=\"utf-8\"\r\n\
+         Content-Length: {}\r\n\
+         SOAPAction: \"{URN_WAN_IP_CONN_V1}#{action}\"\r\n\r\n{xml}",
+        xml.len()
+    );
+    http_exchange(addr, &req)
+}
+
+fn wait_for_post(fake: &Arc<FakeHost>, expected_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fake.posts().len() < expected_count {
+        assert!(Instant::now() < deadline, "timed out waiting for service post");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---- Pure config & protocol tests
+
+#[test]
+fn settings_port_ranges_and_cidr_whitelists_validate_boundaries() {
+    let r = PortRange::parse("1024-65535").unwrap();
+    assert!(r.contains(1024) && r.contains(8080) && !r.contains(80));
+    assert_eq!(PortRange::parse("8080").unwrap().to_string(), "8080");
+    assert!(PortRange::parse("0-100").is_err());
+    assert!(PortRange::parse("5000-4000").is_err());
+
+    let c = Ipv4Cidr::parse("192.168.1.0/24").unwrap();
+    assert!(c.contains(Ipv4Addr::new(192, 168, 1, 55)));
+    assert!(!c.contains(Ipv4Addr::new(192, 168, 2, 1)));
+    assert!(Ipv4Cidr::parse("192.168.1.1/33").is_err());
+    assert!(Ipv4Cidr::parse("not-an-ip").is_err());
+
+    let s = Settings::from_record(&json!({
+        "enabled": true,
+        "lan_interfaces": ["br-lan"],
+        "http_port": 49152,
+        "allowed_external_ports": ["10000-20000"],
+        "default_lease_seconds": 600,
+        "max_lease_seconds": 3600,
+        "allow_permanent_lease": false
+    }))
+    .unwrap();
+    assert_eq!(s.effective_lease_seconds(0), Some(600));
+    assert_eq!(s.effective_lease_seconds(99999), Some(3600));
+    assert_eq!(s.effective_lease_seconds(10), Some(60));
+    assert!(s.allows_external_port(15000));
+    assert!(!s.allows_external_port(80));
+
+    // Reject invalid boundaries
+    assert!(Settings::from_record(&json!({"http_port": 80})).is_err());
+    assert!(Settings::from_record(&json!({"max_mappings": 0})).is_err());
+    assert!(Settings::from_record(&json!({"default_lease_seconds": 7200, "max_lease_seconds": 3600})).is_err());
+    assert!(Settings::from_record(&json!({"allowed_external_ports": []})).is_err());
+}
+
+#[test]
+fn ssdp_and_soap_protocol_parsers_handle_valid_and_malformed_inputs() {
+    let raw = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
+    let parsed = parse_msearch(raw).unwrap();
+    assert_eq!(parsed.mx, 3);
+    assert_eq!(matching_targets(&parsed.st, "abc").len(), 1);
+    assert_eq!(matching_targets("ssdp:all", "abc").len(), 7);
+    assert!(parse_msearch(b"NOTIFY * HTTP/1.1\r\n").is_none());
+
+    let desc = render_root_desc_xml("Veer <Lab> & Router", "1234", Ipv4Addr::new(192, 168, 1, 1), 49152);
+    assert!(desc.contains("Veer &lt;Lab&gt; &amp; Router"));
+    assert!(desc.contains("http://192.168.1.1:49152/"));
+    assert_eq!(xml_escape("a<b>c\"d'e&f"), "a&lt;b&gt;c&quot;d&apos;e&amp;f");
+
+    let (svc, act) = parse_soap_action("\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"").unwrap();
+    assert_eq!(svc, URN_WAN_IP_CONN_V1);
+    assert_eq!(act, "AddPortMapping");
+
+    let soap = "<s:Body><u:AddPortMapping><NewExternalPort>3074</NewExternalPort><u:NewPortMappingDescription>Xbox &amp; Live</u:NewPortMappingDescription></u:AddPortMapping></s:Body>";
+    assert_eq!(extract_xml_tag(soap, "NewExternalPort").as_deref(), Some("3074"));
+    assert_eq!(extract_xml_tag(soap, "NewPortMappingDescription").as_deref(), Some("Xbox & Live"));
+    assert_eq!(extract_xml_tag("<NewRemoteHost/>", "NewRemoteHost").as_deref(), Some(""));
+
+    assert_eq!(parse_http_request(b"GET /rootDesc.xml HTTP/1.1\r\nHost: x\r\n"), HttpParse::Incomplete);
+    assert!(matches!(parse_http_request(b"GET /rootDesc.xml HTTP/1.1\r\nHost: x\r\n\r\n"), HttpParse::Complete(_)));
+}
+
+// ---- Full live ServiceThread + SSDP + SOAP + forward_rule_plans integration
+
+#[test]
+fn live_ssdp_soap_forward_plans_lease_expiry_and_revoke() {
+    // Bind ephemeral SSDP UDP and HTTP TCP ports on 127.0.0.1 for local test isolation.
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((Some(0), Some(0))));
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.77"}));
+    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    *env.firewall_snap.lock().unwrap() = Some(json!({
+        "key": "applied",
+        "data": {
+            "settings": {"interfaces": ["veerwan0"]},
+            "policies": [{"protocol": "any", "default_action": "drop"}]
+        }
+    }));
+
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "http_port": 49152,
+            "friendly_name": "Veer Test IGD",
+            "secure_mode": true,
+            "allowed_external_ports": ["10000-20000"],
+            "allowed_internal_ports": ["10000-20000"],
+            "default_lease_seconds": 120,
+            "max_lease_seconds": 600,
+            "allow_permanent_lease": false
+        }),
+        true,
+    );
+
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+
+    let st = env.fake.data("status", "default");
+    assert_eq!(st["state"], "running");
+    assert_eq!(st["wan_ip"], "203.0.113.77");
+    assert_eq!(st["ssdp_listening"], true);
+    // Firewall conflict warning must surface cleanly
+    assert!(st["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("firewall")));
+
+    let http_addr: SocketAddr = st["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    let ssdp_addr: SocketAddr = st["ssdp_address"].as_str().unwrap().parse().unwrap();
+
+    // 1. Real SSDP M-SEARCH UDP round-trip
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let msearch = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n";
+    udp.send_to(msearch.as_bytes(), ssdp_addr).unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = udp.recv_from(&mut buf).unwrap();
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    assert!(reply.starts_with("HTTP/1.1 200 OK"));
+    assert!(reply.contains(&format!("LOCATION: http://{http_addr}/rootDesc.xml")));
+
+    // 2. Real GET /rootDesc.xml and /WANIPCn.xml
+    let root_xml = http_exchange(http_addr, &format!("GET /rootDesc.xml HTTP/1.1\r\nHost: {http_addr}\r\n\r\n"));
+    assert!(root_xml.contains("200 OK"));
+    assert!(root_xml.contains("Veer Test IGD"));
+    let scpd_xml = http_exchange(http_addr, &format!("GET /WANIPCn.xml HTTP/1.1\r\nHost: {http_addr}\r\n\r\n"));
+    assert!(scpd_xml.contains("AddPortMapping"));
+
+    // 3. Real SOAP GetExternalIPAddress
+    let ext_ip = soap_call(http_addr, "GetExternalIPAddress", "");
+    assert!(ext_ip.contains("<NewExternalIPAddress>203.0.113.77</NewExternalIPAddress>"));
+
+    // 4. Policy rejections: privileged port & secure_mode spoofing another IP
+    let bad_port = soap_call(
+        http_addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>22</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>12000</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>ssh</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(bad_port.contains("500 Internal Server Error"));
+    assert!(bad_port.contains("<errorCode>501</errorCode>"));
+
+    let bad_client = soap_call(
+        http_addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15000</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>15000</NewInternalPort><NewInternalClient>192.168.1.99</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>spoof</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(bad_client.contains("<errorCode>718</errorCode>"));
+
+    // 5. Valid AddPortMapping (duration 0 clamped to default 120 s) -> service posts wake -> host creates forward_rule_plans!
+    let add_ok = soap_call(
+        http_addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15000</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>15001</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Game Lobby</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>",
+    );
+    assert!(add_ok.contains("200 OK"));
+    wait_for_post(&env.fake, 1);
+    let post_payload = env.fake.posts().last().unwrap().clone();
+    h.run(MsgKind::Wake, "onWake", json!({"payload": post_payload})).unwrap();
+
+    // Verify forward_rule_plans record and expiry timer
+    let plan = env.fake.data("forward_rule_plans", "upnp_udp_15000");
+    assert_eq!(plan["in_interface"], "veerwan0");
+    assert_eq!(plan["in_ip"], "203.0.113.77");
+    assert_eq!(plan["in_port"], 15000);
+    assert_eq!(plan["out_interface"], "br-lan");
+    assert_eq!(plan["out_ip"], "127.0.0.1");
+    assert_eq!(plan["out_port"], 15001);
+    assert_eq!(plan["protocol"], "udp");
+    assert_eq!(plan["tag"], "upnp");
+    assert!(env.fake.timer(EXPIRY_TIMER).is_some());
+
+    // Query via SOAP GetGenericPortMappingEntry
+    let entry = soap_call(http_addr, "GetGenericPortMappingEntry", "<NewPortMappingIndex>0</NewPortMappingIndex>");
+    assert!(entry.contains("<NewExternalPort>15000</NewExternalPort>"));
+    assert!(entry.contains("<NewPortMappingDescription>Game Lobby</NewPortMappingDescription>"));
+
+    // Read-only mode blocks revoke_mapping and clear_mappings, allows status
+    for action in ["revoke_mapping", "clear_mappings"] {
+        let ctx = json!({
+            "action": {"id": action, "runtime_update": "runtime_apply"},
+            "payload": {"key": "upnp_udp_15000"},
+            "request": {"source": "api", "read_only": true}
+        });
+        assert!(h.run(MsgKind::Action, "onAction", ctx).is_err());
+    }
+    let query_st = h.query("status", json!({}));
+    assert_eq!(query_st["mappings"].as_array().unwrap().len(), 1);
+
+    // 6. Manual revoke removes mapping & forward_rule_plans
+    h.action("revoke_mapping", json!({"key": "upnp_udp_15000"})).unwrap();
+    assert!(env.fake.record("forward_rule_plans", "upnp_udp_15000").is_none());
+    assert!(env.fake.record("mappings", "upnp_udp_15000").is_none());
+    assert!(env.fake.timer(EXPIRY_TIMER).is_none());
+
+    // 7. Add another mapping and verify automatic expiration cleans up forward_rule_plans
+    let add2 = soap_call(
+        http_addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>16000</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>16000</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Temp App</NewPortMappingDescription><NewLeaseDuration>60</NewLeaseDuration>",
+    );
+    assert!(add2.contains("200 OK"));
+    wait_for_post(&env.fake, 2);
+    let post2 = env.fake.posts().last().unwrap().clone();
+    h.run(MsgKind::Wake, "onWake", json!({"payload": post2})).unwrap();
+    assert!(env.fake.record("forward_rule_plans", "upnp_tcp_16000").is_some());
+
+    // Advance plugin wall clock past 60 s and fire EXPIRY_TIMER
+    CLOCK_SHIFT_MS.with(|c| c.set(120_000));
+    h.fire_timer(EXPIRY_TIMER).unwrap();
+    assert!(env.fake.record("forward_rule_plans", "upnp_tcp_16000").is_none());
+    assert!(env.fake.record("mappings", "upnp_tcp_16000").is_none());
+
+    // 8. Network address change debounces via EVENT_TIMER
+    h.emit("net.addr", json!({"operation": "add", "interface": "veerwan0", "cidr": "203.0.113.88/32"})).unwrap();
+    assert!(env.fake.timer(EVENT_TIMER).is_some());
+
+    // 9. Deactivate stops service thread and clears all timers
+    h.deactivate().unwrap();
+    assert!(env.fake.timers().is_empty());
+    assert_eq!(env.fake.data("status", "default")["state"], "disabled");
+
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+}
+
+#[test]
+fn soap_read_only_mode_rejects_mutations_and_service_panic_schedules_restart() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.10"}));
+    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "soap_read_only": true
+        }),
+        true,
+    );
+
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+
+    // Queries still work
+    let ext = soap_call(addr, "GetExternalIPAddress", "");
+    assert!(ext.contains("<NewExternalIPAddress>203.0.113.10</NewExternalIPAddress>"));
+
+    // Mutations rejected
+    let add = soap_call(
+        addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>12345</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>12345</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>blocked</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(add.contains("<errorCode>501</errorCode>"));
+    assert!(add.contains("read-only"));
+
+    // Simulated service thread panic wake schedules restart timer
+    h.run(MsgKind::Wake, "onWake", json!({"payload": {"service": "upnp", "event": "panicked", "message": "boom"}}))
+        .unwrap();
+    assert!(env.fake.timer(RESTART_TIMER).is_some());
+
+    h.deactivate().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}

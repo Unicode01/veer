@@ -1,0 +1,30 @@
+# UPnP IGD 内置插件设计文档
+
+- 插件 ID：`upnp`
+- 类型：`control`（原生 Rust 共享库，`worker: "dedicated"`）
+- 稳定性：`lab`
+
+## 1. 架构
+
+`upnp` 使用 Rust SDK 的 `veer_plugin::service::ServiceThread`（配合 `mio::Poll` + `socket2`）在独立 worker 进程中运行 SSDP 与 UPnP IGD SOAP 服务，不阻塞宿主或其他插件控制面：
+
+- **SSDP 监听**：绑定 `239.255.255.250:1900` 并在每个配置的 LAN 接口 IPv4 上加入组播组；应答 `M-SEARCH`（支持 `ssdp:all`、`upnp:rootdevice`、IGDv1/IGDv2 设备与 `WANIPConnection:1|2`），启动与周期发送 `ssdp:alive`，停用或重配时发送 `ssdp:byebye`。
+- **HTTP/SOAP 监听**：只绑定在配置的 LAN 接口 IPv4 地址的指定端口（默认 `49152`），绝不监听通配地址 `0.0.0.0` 或 WAN 接口。提供 `/rootDesc.xml`、`/WANIPCn.xml`、`/WANCfg.xml` 与 `/ctl/IPConn`、`/ctl/WANCfg` SOAP 控制端点。
+- **端口转发对接**：每条活跃映射通过宿主约定资源 `forward_rule_plans`（`plans.core.v1`）发布为 `upnp_<proto>_<ext_port>`，带 `apply = true` 立即下发到 Veer 核心转发引擎；租约过期、客户端 `DeletePortMapping`、UI 手动撤销或插件停用时立即删除对应 `forward_rule_plans` 记录。
+- **租约自动回收**：主实例按最早到期的租约时间设置一次性 `upnp_expiry` 定时器（无临时租约时零轮询），到期后同时清理服务线程内存表、`mappings` 与 `forward_rule_plans`。
+
+## 2. 安全边界与只读模式
+
+- **安全模式（`secure_mode` 默认开启）**：只允许客户端为自身来源 IPv4 申请或删除映射，防止内网主机篡改其他设备的端口映射。
+- **网段与端口白名单**：默认拒绝特权端口（白名单 `1024-65535`），客户端来源须落在 `allowed_client_cidrs`（留空则自动限制为绑定 LAN 接口所在子网）。
+- **租约收敛**：默认不允许永久租约（`allow_permanent_lease=false` 时将 `NewLeaseDuration=0` 规范为 `default_lease_seconds`，并将超长租约截断为 `max_lease_seconds`）。
+- **只读模式**：
+  - 宿主只读模式自动拦截 `settings` 写操作及 `revoke_mapping` / `clear_mappings` 动作（返回 423），插件 handler 亦做防御性 `msg.request_read_only()` 校验；`status` / `interfaces` 保持可用。
+  - 配置项提供 `soap_read_only` 开关，可在需要时拒绝所有局域网 SOAP 增删请求并保留查询。
+
+## 3. 宿主 SDK / 跨插件缺口记录
+
+以下能力受限于当前宿主 SDK 或现有防火墙插件接口，已在文档中列明且不改动 `crates/`：
+
+1. **宿主只读状态通知到后台服务线程**：当前 `plugin.host()` 未暴露全局只读标志，且没有 `readonly.changed` 系统事件；因此后台 `ServiceThread` 无法在未收到 `onAction` 时自动获知 `veer readonly on`。插件通过 `settings.soap_read_only` 提供显式 SOAP 只读开关。
+2. **防火墙动态按端口临时放行**：`plugins/firewall` 的端口规则采用草稿→应用→确认/回滚模型，未暴露跨插件动态单端口临时放行 action（仅开放 IP 集合 `set_add`/`set_del`）。当前 `upnp` 通过只读检查 `firewall/snapshots/applied` 在 WAN 口存在默认拒绝策略时在状态中发出明确告警，提示管理员放行 UPnP 公网端口白名单段。
