@@ -175,6 +175,17 @@ pub enum PluginLinkQdiscLease {
     Other(String),
 }
 
+/// Who created a link ([`PluginControlHost::plugin_link_owner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginLinkOwner {
+    /// No plugin: a link of the host or of the administrator.
+    Unowned,
+    /// This plugin.
+    Mine,
+    /// Another plugin.
+    Other(String),
+}
+
 /// The store a host method passes on (Go: `h.db`, possibly nil).
 pub fn as_store(db: &Option<Db>) -> Option<&dyn RuleStore> {
     db.as_ref().map(|db| db as &dyn RuleStore)
@@ -900,6 +911,19 @@ impl PluginControlHost {
         }
     }
 
+    /// Which plugin created the link, without refusing another plugin's
+    /// (the root qdisc lease is independent of who created the link).
+    pub fn plugin_link_owner(&self, namespace: &str, name: &str) -> Result<PluginLinkOwner> {
+        let Some(db) = self.db() else { return Err(anyhow!("plugin ownership store is unavailable")) };
+        let key = plugin_control_net_scoped_resource_key(namespace, name);
+        match veer_store::plugin_owned_resource_or_nil(&db, PLUGIN_OWNED_RESOURCE_TYPE_LINK, &key) {
+            Err(err) => Err(anyhow!("inspect link ownership: {err:#}")),
+            Ok(None) => Ok(PluginLinkOwner::Unowned),
+            Ok(Some(owned)) if owned.plugin_id == self.plugin().id() => Ok(PluginLinkOwner::Mine),
+            Ok(Some(owned)) => Ok(PluginLinkOwner::Other(owned.plugin_id)),
+        }
+    }
+
     /// Go `claimPluginOwnedResources`: stores the claims in one store
     /// transaction (duplicates once) and returns the ones it inserted or
     /// moved to a new device generation; a slot of another plugin fails all.
@@ -1016,7 +1040,18 @@ impl PluginControlHost {
     pub fn claim_plugin_link_mutations(&self, info: &PluginControlNetLinkInfo, originals: &BTreeMap<String, GoValue>, api: &str) -> Result<Vec<PluginOwnedResourceRef>> {
         let namespace = normalize_plugin_control_namespace(&info.namespace);
         let owned = self.plugin_owned_link_state(&namespace, &info.name, api)?;
-        if owned || originals.is_empty() {
+        if owned {
+            return Ok(Vec::new());
+        }
+        self.claim_plugin_link_mutation_leases(info, originals)
+    }
+
+    /// The leases of [`Self::claim_plugin_link_mutations`] without its
+    /// ownership check: the caller decided the link may be changed (the
+    /// root qdisc of another plugin's link, `net.qdisc.replace`).
+    pub fn claim_plugin_link_mutation_leases(&self, info: &PluginControlNetLinkInfo, originals: &BTreeMap<String, GoValue>) -> Result<Vec<PluginOwnedResourceRef>> {
+        let namespace = normalize_plugin_control_namespace(&info.namespace);
+        if originals.is_empty() {
             return Ok(Vec::new());
         }
         let namespace_identity = self.plugin_control_namespace_identity(&namespace)?;

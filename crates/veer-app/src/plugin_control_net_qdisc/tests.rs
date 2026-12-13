@@ -458,3 +458,178 @@ fn list_filters_by_access_and_shows_stats_on_request() {
         r#"{"items":[{"handle":"0:","ifindex":7,"interface":"eth0","kind":"noqueue","namespace":"host","owned":false,"stats":{"backlog_bytes":0,"backlog_packets":0,"bytes":0,"drops":0,"overlimits":0,"packets":0,"requeues":0}}]}"#
     );
 }
+
+// ---- a link another plugin created ----
+
+/// A host of plugin `id` over a shared store and admin.
+fn host_for(id: &str, admin: &Arc<PluginControlNetAdminTest>, db: &TestDb, operations: &[&str]) -> Arc<PluginControlHost> {
+    let mut plugin = LoadedPlugin::default();
+    plugin.plugin_manifest_id = id.into();
+    plugin.plugin_manifest__control = Some(Box::new(PluginControl {
+        main: "control.js".into(),
+        permissions: vec!["net.admin".to_string()].into(),
+        net_access: vec![access(&["veer*", "eth*"], operations)].into(),
+        ..Default::default()
+    }));
+    let host = PluginControlHost::new_unbound(plugin);
+    host.install().unwrap();
+    host.set_db(Some(db.db.clone()));
+    host.state.lock().net_admin = Some(admin.clone());
+    host
+}
+
+/// `owner` creates the link veer9 (as lan_core creates its bridges), `shaper`
+/// sets root qdiscs (as qos does).
+fn owner_and_shaper() -> (Arc<PluginControlNetAdminTest>, Arc<PluginControlHost>, Arc<PluginControlHost>, TestDb) {
+    let admin = Arc::new(PluginControlNetAdminTest::default());
+    let db = open_test_db();
+    let owner = host_for("lan_core", &admin, &db, &["link.create", "link.delete", "qdisc.read", "qdisc.write"]);
+    let shaper = host_for("qos", &admin, &db, &["qdisc.read", "qdisc.write"]);
+    call(&owner, "net.link.ensureDummy", r#"[{"name": "veer9"}]"#).unwrap();
+    (admin, owner, shaper, db)
+}
+
+const CAKE_VEER9: &str = r#"[{"interface": "veer9", "kind": "cake", "options": {"bandwidth_bps": 95000000, "ingress": true}}]"#;
+
+fn owned_in_list(host: &PluginControlHost, interface: &str) -> bool {
+    let listed = call(host, "net.qdisc.list", &format!(r#"[{{"interface": "{interface}"}}]"#)).unwrap();
+    assert!(listed.contains(r#""owned":true"#) || listed.contains(r#""owned":false"#), "{listed}");
+    listed.contains(r#""owned":true"#)
+}
+
+/// The root of another plugin's link is shaped under the lease rules of a
+/// link nobody owns; the link's owner cannot replace or delete it.
+#[test]
+fn another_plugins_link_is_shaped_under_the_lease_rules() {
+    let (admin, owner, shaper, db) = owner_and_shaper();
+    assert!(!owned_in_list(&shaper, "veer9"));
+    let got = call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    assert!(got.contains(r#""owned":true"#) && got.contains(r#""kind":"cake""#), "{got}");
+    assert_eq!(
+        leases(&db),
+        [
+            ("lan_core".to_string(), "net.link".to_string(), "veer9".to_string()),
+            ("qos".to_string(), "net.link.qdisc".to_string(), "veer9/qdisc".to_string()),
+        ]
+    );
+    let lease = veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().remove(0);
+    assert!(lease.metadata_json.contains(r#""original_ifindex":102"#), "{}", lease.metadata_json);
+    assert!(owned_in_list(&shaper, "veer9"));
+    // Changed in place, the lease stays.
+    call(&shaper, "net.qdisc.replace", r#"[{"interface": "veer9", "kind": "cake"}]"#).unwrap();
+    assert_eq!(veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().len(), 1);
+
+    // The link's owner: not its root, not to replace or delete.
+    assert!(!owned_in_list(&owner, "veer9"));
+    assert_eq!(call(&owner, "net.qdisc.replace", CAKE_VEER9).unwrap_err(), "net.qdisc.replace: the root qdisc of veer9 is owned by plugin qos");
+    assert_eq!(call(&owner, "net.qdisc.delete", r#"[{"interface": "veer9"}]"#).unwrap(), "false");
+    assert_eq!(admin.qdisc_root("veer9").kind, "cake");
+    assert_eq!(qdisc_calls(&admin), ["qdiscReplace:veer9:cake", "qdiscReplace:veer9:cake"]);
+
+    // Delete through the lease: the root and the lease go.
+    assert_eq!(call(&shaper, "net.qdisc.delete", r#"[{"interface": "veer9"}]"#).unwrap(), "true");
+    assert!(admin.qdisc_root("veer9").is_default());
+    assert!(veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().is_empty());
+    assert_eq!(call(&shaper, "net.qdisc.delete", r#"[{"interface": "veer9"}]"#).unwrap(), "false");
+
+    // A root nobody leased that is not the default: refused, as on a link
+    // nobody owns. The owner keeps today's rule on its own link.
+    admin.set_qdisc_root("veer9", "fq_codel", 0x8002_0000);
+    assert_eq!(
+        call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap_err(),
+        "net.qdisc.replace: veer9 has a root qdisc fq_codel 8002: that this plugin did not set; refusing to replace it"
+    );
+    call(&owner, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    assert!(owned_in_list(&owner, "veer9"));
+    assert!(!owned_in_list(&shaper, "veer9"));
+    assert_eq!(call(&shaper, "net.qdisc.delete", r#"[{"interface": "veer9"}]"#).unwrap(), "false");
+    assert_eq!(call(&owner, "net.qdisc.delete", r#"[{"interface": "veer9"}]"#).unwrap(), "true");
+    // The owner sets no lease on its own link.
+    assert_eq!(leases(&db), [("lan_core".to_string(), "net.link".to_string(), "veer9".to_string())]);
+}
+
+/// The no-longer-wanted error of before: nothing in net.qdisc.* says the
+/// link is another plugin's.
+#[test]
+fn no_link_ownership_error_comes_out_of_net_qdisc() {
+    let (_admin, _owner, shaper, _db) = owner_and_shaper();
+    for (method, args) in [
+        ("net.qdisc.list", r#"[{"interface": "veer9"}]"#),
+        ("net.qdisc.list", "[]"),
+        ("net.qdisc.replace", CAKE_VEER9),
+        ("net.qdisc.delete", r#"[{"interface": "veer9"}]"#),
+    ] {
+        let got = call(&shaper, method, args);
+        assert!(got.is_ok(), "{method}: {got:?}");
+        assert!(!got.unwrap().contains("is owned by plugin"), "{method}");
+    }
+}
+
+/// 6a and 6d (the shaper first): the shaper's cleanup restores its lease on
+/// the other plugin's link; the owner's cleanup then deletes the link.
+#[test]
+fn cleanup_restores_a_qdisc_lease_on_another_plugins_link() {
+    let (admin, _owner, shaper, db) = owner_and_shaper();
+    call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    let base: Arc<dyn PluginControlNetAdmin> = admin.clone();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "qos").unwrap();
+    assert!(admin.qdisc_root("veer9").is_default());
+    assert_eq!(leases(&db), [("lan_core".to_string(), "net.link".to_string(), "veer9".to_string())]);
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "lan_core").unwrap();
+    assert!(admin.calls().contains(&"delete:veer9".to_string()));
+    assert!(leases(&db).is_empty());
+    assert!(admin.qdiscs.lock().unwrap().is_empty());
+}
+
+/// 6b and 6d (the owner first): the owner's cleanup deletes the link while
+/// the shaper holds its qdisc lease; that lease is stale then and its
+/// cleanup only releases it.
+#[test]
+fn the_owner_cleans_up_first_and_the_stale_lease_goes_quietly() {
+    let (admin, _owner, shaper, db) = owner_and_shaper();
+    call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    let base: Arc<dyn PluginControlNetAdmin> = admin.clone();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "lan_core").unwrap();
+    assert!(admin.calls().contains(&"delete:veer9".to_string()));
+    // The kernel takes the root with the link.
+    admin.qdiscs.lock().unwrap().remove("veer9");
+    admin.get_errors.lock().unwrap().insert("veer9".into(), "link veer9 not found".into());
+    assert_eq!(leases(&db), [("qos".to_string(), "net.link.qdisc".to_string(), "veer9/qdisc".to_string())]);
+    let deletes = qdisc_calls(&admin).len();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "qos").unwrap();
+    assert!(leases(&db).is_empty());
+    assert_eq!(qdisc_calls(&admin).len(), deletes, "nothing to delete on a link that is gone");
+}
+
+/// 6b and 6c: the owner deletes its link with net.link.delete while the
+/// shaper holds the qdisc lease, then makes it again (another ifindex); the
+/// shaper's next replace claims again and owns the new root.
+#[test]
+fn the_owner_deletes_and_recreates_its_link() {
+    let (admin, owner, shaper, db) = owner_and_shaper();
+    call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    call(&owner, "net.link.delete", r#"["veer9"]"#).unwrap();
+    assert!(admin.calls().contains(&"delete:veer9".to_string()));
+    admin.qdiscs.lock().unwrap().remove("veer9");
+    admin.get_errors.lock().unwrap().insert("veer9".into(), "link veer9 not found".into());
+    assert_eq!(leases(&db), [("qos".to_string(), "net.link.qdisc".to_string(), "veer9/qdisc".to_string())]);
+
+    // Made again: the owner's link with a new ifindex.
+    call(&owner, "net.link.ensureDummy", r#"[{"name": "veer9"}]"#).unwrap();
+    admin.update_link_info(PluginControlNetLinkInfo { name: "veer9".into(), if_index: 302, kind: "dummy".into(), mac: "02:00:00:00:30:02".into(), ..Default::default() });
+    // The old lease covers nothing on the new link.
+    assert!(!owned_in_list(&shaper, "veer9"));
+    let got = call(&shaper, "net.qdisc.replace", CAKE_VEER9).unwrap();
+    assert!(got.contains(r#""owned":true"#), "{got}");
+    assert!(owned_in_list(&shaper, "veer9"));
+    let lease = veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().remove(0);
+    assert!(lease.metadata_json.contains(r#""original_ifindex":302"#), "{}", lease.metadata_json);
+    assert_eq!(call(&owner, "net.qdisc.replace", CAKE_VEER9).unwrap_err(), "net.qdisc.replace: the root qdisc of veer9 is owned by plugin qos");
+
+    // Both cleaned up: no lease and no root left on the link.
+    let base: Arc<dyn PluginControlNetAdmin> = admin.clone();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "qos").unwrap();
+    crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "lan_core").unwrap();
+    assert!(leases(&db).is_empty());
+    assert!(admin.qdisc_root("veer9").is_default());
+}

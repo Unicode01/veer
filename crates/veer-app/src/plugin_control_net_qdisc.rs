@@ -7,8 +7,11 @@
 //! property `qdisc`, original `"default"`): a plugin takes over only a root
 //! the kernel attached itself (handle major 0) or one it set before, the
 //! lease is written before the kernel is changed, and restoring it deletes
-//! the root (the kernel then attaches its default again). On a link the
-//! plugin created there is no lease and no check.
+//! the root (the kernel then attaches its default again). The lease does
+//! not depend on who created the link: a link another plugin created is
+//! shaped under the same rules as one nobody owns. On a link the plugin
+//! created itself there is no lease and no check, except that a root
+//! another plugin leased there is not its to replace or delete.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +27,7 @@ use crate::plugin_control_net::{
     first_string_object_field, net_namespace_object_field, plugin_net_mutation_error, require_any_net_access, require_net_access,
     validate_plugin_control_interface_name, PluginControlNetAdmin,
 };
-use crate::plugin_resource_ownership::{as_store, release_plugin_owned_resource_refs, PluginLinkQdiscLease, PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC};
+use crate::plugin_resource_ownership::{as_store, release_plugin_owned_resource_refs, PluginLinkOwner, PluginLinkQdiscLease, PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC};
 use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost};
 
 #[cfg(test)]
@@ -377,19 +380,18 @@ fn interface_field(obj: &hv::Object, api: &str, required: bool) -> HostResult<St
 
 impl PluginControlHost {
     /// Whether the plugin set the root `info` shows: on a link it created,
-    /// any whitelisted non-default root; elsewhere, one its valid lease
-    /// covers.
-    fn plugin_qdisc_owned(&self, admin: &dyn PluginControlNetAdmin, namespace: &str, info: &PluginControlNetQdiscInfo, api: &str) -> Result<bool> {
+    /// any whitelisted non-default root no other plugin holds the qdisc
+    /// lease of; elsewhere (nobody's or another plugin's link), one its
+    /// valid lease covers.
+    fn plugin_qdisc_owned(&self, admin: &dyn PluginControlNetAdmin, namespace: &str, info: &PluginControlNetQdiscInfo) -> Result<bool> {
         if !info.is_managed_kind() {
             return Ok(false);
         }
-        match self.plugin_owned_link_state(namespace, &info.interface, api) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            // Another plugin's link.
-            Err(_) => return Ok(false),
-        }
-        Ok(matches!(self.plugin_link_qdisc_lease(admin, namespace, &info.interface)?, PluginLinkQdiscLease::Mine))
+        let lease = self.plugin_link_qdisc_lease(admin, namespace, &info.interface)?;
+        Ok(match self.plugin_link_owner(namespace, &info.interface)? {
+            PluginLinkOwner::Mine => !matches!(lease, PluginLinkQdiscLease::Other(_)),
+            PluginLinkOwner::Unowned | PluginLinkOwner::Other(_) => matches!(lease, PluginLinkQdiscLease::Mine),
+        })
     }
 
     /// `net.qdisc.list({interface?, stats?, namespace?})` -> `{items}`: the
@@ -428,7 +430,7 @@ impl PluginControlHost {
                 continue;
             }
             item.namespace = namespace.clone();
-            let owned = match self.plugin_qdisc_owned(admin.as_ref(), &namespace, &item, API) {
+            let owned = match self.plugin_qdisc_owned(admin.as_ref(), &namespace, &item) {
                 Ok(owned) => owned,
                 Err(err) => return Err(api_error(API, &err)),
             };
@@ -476,18 +478,20 @@ impl PluginControlHost {
             Ok(items) => root_of(items, &interface),
             Err(err) => throwf!("{API}: inspect current qdisc: {err:#}"),
         };
-        let owned_link = match self.plugin_owned_link_state(&namespace, &interface, API) {
-            Ok(owned) => owned,
+        let owned_link = match self.plugin_link_owner(&namespace, &interface) {
+            Ok(owner) => owner == PluginLinkOwner::Mine,
             Err(err) => return Err(api_error(API, &err)),
         };
+        let lease = match self.plugin_link_qdisc_lease(admin.as_ref(), &namespace, &interface) {
+            Ok(lease) => lease,
+            Err(err) => throwf!("{API}: inspect qdisc ownership: {err:#}"),
+        };
+        // Even on a link this plugin created: a root another plugin leased
+        // there is that plugin's.
+        if let PluginLinkQdiscLease::Other(owner) = &lease {
+            throwf!("{API}: the root qdisc of {interface} is owned by plugin {owner}");
+        }
         if !owned_link {
-            let lease = match self.plugin_link_qdisc_lease(admin.as_ref(), &namespace, &interface) {
-                Ok(lease) => lease,
-                Err(err) => throwf!("{API}: inspect qdisc ownership: {err:#}"),
-            };
-            if let PluginLinkQdiscLease::Other(owner) = &lease {
-                throwf!("{API}: the root qdisc of {interface} is owned by plugin {owner}");
-            }
             let mine = matches!(lease, PluginLinkQdiscLease::Mine) && current.is_managed_kind();
             if !current.is_default() && !mine {
                 throwf!(
@@ -498,10 +502,15 @@ impl PluginControlHost {
             }
         }
         let originals = BTreeMap::from([(PLUGIN_CONTROL_NET_QDISC_PROPERTY.to_string(), GoValue::String(PLUGIN_CONTROL_NET_QDISC_ORIGINAL.into()))]);
-        // Lease first, kernel second; owned links get none.
-        let refs = match self.claim_plugin_link_mutations(&info, &originals, API) {
-            Ok(refs) => refs,
-            Err(err) => return Err(api_error(API, &err)),
+        // Lease first, kernel second; a link this plugin created gets none.
+        // The lease does not ask who created the link.
+        let refs = if owned_link {
+            Vec::new()
+        } else {
+            match self.claim_plugin_link_mutation_leases(&info, &originals) {
+                Ok(refs) => refs,
+                Err(err) => return Err(api_error(API, &err)),
+            }
         };
         let req = PluginControlNetQdiscRequest { namespace: namespace.clone(), interface: interface.clone(), kind, cake };
         if let Err(err) = qdisc.qdisc_replace(&req) {
@@ -542,17 +551,21 @@ impl PluginControlHost {
                 Err(err) => Err(api_error(API, &err)),
             }
         };
-        let owned_link = match self.plugin_owned_link_state(&namespace, &interface, API) {
-            Ok(owned) => owned,
-            Err(_) => return Ok(Value::Bool(false)),
+        let owned_link = match self.plugin_link_owner(&namespace, &interface) {
+            Ok(owner) => owner == PluginLinkOwner::Mine,
+            Err(err) => return Err(api_error(API, &err)),
         };
-        if owned_link {
-            return delete(&current).map(Value::Bool);
-        }
         let lease = match self.plugin_link_qdisc_lease(admin.as_ref(), &namespace, &interface) {
             Ok(lease) => lease,
             Err(err) => throwf!("{API}: inspect qdisc ownership: {err:#}"),
         };
+        if owned_link {
+            // A root another plugin leased on this plugin's link stays.
+            if matches!(lease, PluginLinkQdiscLease::Other(_)) {
+                return Ok(Value::Bool(false));
+            }
+            return delete(&current).map(Value::Bool);
+        }
         let deleted = match lease {
             PluginLinkQdiscLease::None | PluginLinkQdiscLease::Other(_) => return Ok(Value::Bool(false)),
             // The link was replaced since: its root is not this plugin's.

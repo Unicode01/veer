@@ -1142,6 +1142,80 @@ fn root_qdisc_refuses_a_hand_made_root() {
     });
 }
 
+/// A host of plugin `id` with the real admin, over `db`.
+fn qdisc_host_as(id: &str, db: &crate::db::test_support::TestDb, interfaces: &[&str], operations: &[&str]) -> std::sync::Arc<crate::plugin_control_runtime::PluginControlHost> {
+    let mut plugin = crate::model::LoadedPlugin::default();
+    plugin.plugin_manifest_id = id.into();
+    plugin.plugin_manifest__control = Some(Box::new(crate::model::PluginControl {
+        main: "control.js".into(),
+        permissions: ["net.admin"].iter().map(|p| p.to_string()).collect(),
+        net_access: vec![crate::model::PluginNetAccess {
+            interfaces: interfaces.iter().map(|i| i.to_string()).collect(),
+            operations: operations.iter().map(|o| o.to_string()).collect(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    }));
+    let host = crate::plugin_control_runtime::PluginControlHost::new_unbound(plugin);
+    host.install().unwrap();
+    host.set_db(Some(db.db.clone()));
+    host.state.lock().net_admin = Some(std::sync::Arc::new(LinuxPluginControlNetAdmin::default()));
+    host
+}
+
+/// A bridge plugin A created (as lan_core does) shaped by plugin B (as
+/// qos does): B's lease, A refused; A deletes the bridge while B holds a
+/// lease, which is stale then and cleans up quietly.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_on_another_plugins_bridge() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        let db = crate::db::test_support::open_test_db();
+        let owner = qdisc_host_as("lan_core", &db, &["qdbr*"], &["link.create", "link.delete", "qdisc.read", "qdisc.write"]);
+        let shaper = qdisc_host_as("qos", &db, &["qdbr*"], &["qdisc.read", "qdisc.write"]);
+        qdisc_host_call(&owner, "net.link.ensureBridge", serde_json::json!([{"name": "qdbr0", "up": true}])).unwrap();
+        let admin = LinuxPluginControlNetAdmin::default();
+        if !cake_available(&admin, "qdbr0") {
+            return;
+        }
+        // cake_available put a root the plugins did not set: take it away.
+        assert!(admin.qdisc_delete("qdbr0", qdisc_root_of(&admin, "qdbr0").handle).unwrap());
+        let owned = |host: &crate::plugin_control_runtime::PluginControlHost| {
+            let listed = qdisc_host_call(host, "net.qdisc.list", serde_json::json!([{"interface": "qdbr0"}])).unwrap();
+            listed["items"][0]["owned"].as_bool().unwrap_or_else(|| panic!("{listed}"))
+        };
+        let cake = serde_json::json!([{"interface": "qdbr0", "kind": "cake", "options": {"bandwidth_bps": 50_000_000, "ingress": true, "flow_mode": "dual-dsthost"}}]);
+        let item = qdisc_host_call(&shaper, "net.qdisc.replace", cake.clone()).unwrap();
+        assert_eq!(item["owned"], true, "{item}");
+        assert_eq!(tc_root("qdbr0")["kind"], "cake");
+        assert!(owned(&shaper));
+        assert!(!owned(&owner));
+        let err = qdisc_host_call(&owner, "net.qdisc.replace", cake.clone()).unwrap_err();
+        assert_eq!(err, "net.qdisc.replace: the root qdisc of qdbr0 is owned by plugin qos");
+        assert_eq!(qdisc_host_call(&owner, "net.qdisc.delete", serde_json::json!([{"interface": "qdbr0"}])).unwrap(), false);
+        assert_eq!(tc_root("qdbr0")["kind"], "cake");
+        assert_eq!(qdisc_host_call(&shaper, "net.qdisc.delete", serde_json::json!([{"interface": "qdbr0"}])).unwrap(), true);
+        assert_eq!(tc_root("qdbr0")["kind"], "noqueue");
+        assert!(veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().is_empty());
+
+        // A fresh lease, then the owner deletes its bridge.
+        qdisc_host_call(&shaper, "net.qdisc.replace", cake).unwrap();
+        qdisc_host_call(&owner, "net.link.delete", serde_json::json!(["qdbr0"])).unwrap();
+        assert!(netlink::link_by_name("qdbr0").is_err(), "the bridge is gone");
+        assert!(veer_store::get_plugin_owned_resources(&db.db, "lan_core").unwrap().is_empty());
+        assert_eq!(veer_store::get_plugin_owned_resources(&db.db, "qos").unwrap().len(), 1);
+        let base: std::sync::Arc<dyn crate::plugin_control_net::PluginControlNetAdmin> = std::sync::Arc::new(LinuxPluginControlNetAdmin::default());
+        crate::plugin_resource_ownership::cleanup_plugin_owned_resources(Some(&db.db), Some(&base), "qos").unwrap();
+        assert!(veer_store::get_plugin_owned_resources(&db.db, "").unwrap().is_empty());
+    });
+}
+
 /// Restores /proc/sys/kernel/modprobe when dropped.
 struct ModprobePath(String);
 
