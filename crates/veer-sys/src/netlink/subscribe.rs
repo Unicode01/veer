@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use super::addr::{self, AddrUpdate};
 use super::netns::{self, NsHandle};
 use super::nl::{self, IfInfomsg, NetlinkMessage, NetlinkRequest, NlMsghdr};
+use super::qdisc::{self, QdiscUpdate};
 use super::route::{self, RouteUpdate};
 use super::socket::NetlinkSocket;
 use super::{handle, neigh, DumpInterrupted, Errno, Link, NeighUpdate};
@@ -344,6 +345,32 @@ pub fn route_subscribe_with_options(tx: mpsc::Sender<RouteUpdate>, options: Subs
         }
     });
     spawn_reader(Arc::new(s), tx, options.error_callback, options.receive_timeout, handler, "route")
+}
+
+/// Qdisc notifications (`RTNLGRP_TC`): every qdisc added, changed or
+/// deleted on any link, `clsact` and child qdiscs included; the class and
+/// filter messages of the same group are skipped. Not in Go.
+pub fn qdisc_subscribe_with_options(tx: mpsc::Sender<QdiscUpdate>, options: SubscribeOptions<'_>) -> Result<Subscription> {
+    let s = open_subscription(&[nl::RTNLGRP_TC], &options)?;
+    if options.list_existing {
+        let mut req = NetlinkRequest::new(nl::RTM_GETQDISC, nl::NLM_F_DUMP);
+        req.add_data(nl::RequestData::Raw(qdisc::Tcmsg::default().serialize()));
+        s.send(&req)?;
+    }
+    let handler: Handler<QdiscUpdate> = Box::new(|m, report| {
+        if done_or_error(m, report) {
+            return Step::Skip;
+        }
+        match qdisc::qdisc_update(m.header.ty, &m.data) {
+            Some(Ok(update)) => Step::Deliver(update),
+            Some(Err(err)) => {
+                report(anyhow!("could not parse qdisc: {err:#}"));
+                Step::Skip
+            }
+            None => Step::Skip,
+        }
+    });
+    spawn_reader(Arc::new(s), tx, options.error_callback, options.receive_timeout, handler, "qdisc")
 }
 
 /// Go `netlink.NeighSubscribeWithOptions(ch, done, options)`: neighbours of

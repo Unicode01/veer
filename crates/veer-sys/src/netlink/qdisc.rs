@@ -462,6 +462,30 @@ pub fn qdisc_deserialize(m: &[u8]) -> Result<Qdisc> {
     Ok(q)
 }
 
+/// A qdisc notification of the `RTNLGRP_TC` group: `ty` is
+/// `RTM_NEWQDISC` (added or changed) or `RTM_DELQDISC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QdiscUpdate {
+    pub ty: u16,
+    pub qdisc: Qdisc,
+}
+
+impl QdiscUpdate {
+    /// The root qdisc of its link (not a child, `clsact` or `ingress`).
+    pub fn is_root(&self) -> bool {
+        self.qdisc.parent == TC_H_ROOT
+    }
+}
+
+/// The update one message of the `RTNLGRP_TC` group carries, or None for a
+/// message about a class or a filter (the group delivers those too).
+pub fn qdisc_update(ty: u16, data: &[u8]) -> Option<Result<QdiscUpdate>> {
+    if ty != nl::RTM_NEWQDISC && ty != nl::RTM_DELQDISC {
+        return None;
+    }
+    Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc }))
+}
+
 fn tcmsg_data(ifindex: i32, handle: u32, parent: u32) -> RequestData {
     RequestData::Raw(Tcmsg { ifindex, handle, parent, ..Default::default() }.serialize())
 }
@@ -722,6 +746,29 @@ mod tests {
         assert!(q.is_default() && q.kind == "noqueue" && q.options.is_empty() && q.app_stats.is_empty());
         assert_eq!(q.stats.unwrap().packets, 1 << 33);
         assert!(qdisc_deserialize(&[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn tc_group_messages_become_qdisc_updates_only_for_qdiscs() {
+        // linux/rtnetlink.h: RTNLGRP_TC = 4; classes 40..42, filters 44..46.
+        assert_eq!(nl::RTNLGRP_TC, 4);
+        let message = |handle: u32, parent: u32, kind: &[u8]| {
+            let mut m = Tcmsg { ifindex: 7, handle, parent, ..Default::default() }.serialize();
+            m.extend(attr(TCA_KIND, kind));
+            m
+        };
+        let cake = message(0x8001_0000, TC_H_ROOT, b"cake\0");
+        let added = qdisc_update(nl::RTM_NEWQDISC, &cake).unwrap().unwrap();
+        assert_eq!((added.ty, added.qdisc.ifindex, added.qdisc.kind.as_str(), added.is_root()), (nl::RTM_NEWQDISC, 7, "cake", true));
+        let deleted = qdisc_update(nl::RTM_DELQDISC, &cake).unwrap().unwrap();
+        assert!(deleted.ty == nl::RTM_DELQDISC && deleted.is_root());
+        // clsact and ingress hang below their own parent, not the root.
+        let clsact = qdisc_update(nl::RTM_NEWQDISC, &message(0xFFFF_0000, 0xFFFF_FFF1, b"clsact\0")).unwrap().unwrap();
+        assert!(!clsact.is_root());
+        for ty in [40u16, 41, 44, 45] {
+            assert!(qdisc_update(ty, &cake).is_none(), "message type {ty}");
+        }
+        assert!(qdisc_update(nl::RTM_NEWQDISC, &[0u8; 4]).unwrap().is_err());
     }
 
     #[cfg(target_endian = "little")]

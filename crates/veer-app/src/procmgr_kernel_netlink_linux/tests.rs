@@ -129,6 +129,7 @@ fn fake_kernel_netlink_subscriptions(links: Vec<mpsc::Receiver<LinkUpdate>>) -> 
         addr: Box::new(|_| None),
         neigh: Box::new(|_| None),
         route: Box::new(|_| None),
+        qdisc: Box::new(|_| None),
     };
     (subscriptions, calls)
 }
@@ -187,7 +188,7 @@ fn kernel_netlink_monitor_does_not_resubscribe_when_stopping() {
 
 #[test]
 fn kernel_netlink_monitor_without_subscriptions_returns() {
-    let subscriptions = KernelNetlinkSubscriptions { link: Box::new(|_| None), addr: Box::new(|_| None), neigh: Box::new(|_| None), route: Box::new(|_| None) };
+    let subscriptions = KernelNetlinkSubscriptions { link: Box::new(|_| None), addr: Box::new(|_| None), neigh: Box::new(|_| None), route: Box::new(|_| None), qdisc: Box::new(|_| None) };
     let pm = Arc::new(ProcessManager::bare());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), pm.clone().run_kernel_netlink_monitor_with(Arc::new(Latch::new()), subscriptions)).await }).unwrap();

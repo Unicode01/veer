@@ -1357,6 +1357,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, is_bridge);
     }
 
+    fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
+        self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
+    }
+
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
         let st = self.state.lock();
         st.prepared_rules.iter().map(|item| (item.rule.id, KERNEL_ENGINE_TC.to_string())).collect()

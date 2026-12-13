@@ -686,6 +686,12 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
+        for item in &self.entries {
+            item.rt.note_bridge_qdisc(link_index, parent);
+        }
+    }
+
     /// Go `SnapshotAssignments`.
     fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
         let _st = self.state.lock();

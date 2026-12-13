@@ -4,7 +4,7 @@
 //! RA servers and the plugins' `net.*` events, and opens a subscription
 //! that ended (ENOBUFS after a burst) again with backoff.
 //!
-//! The monitor is a tokio task selecting over the four subscriptions (the
+//! The monitor is a tokio task selecting over the five subscriptions (the
 //! veer-sys readers run on threads of their own); each event's handling
 //! looks links up and may take the manager's locks, so it runs on a
 //! blocking thread, one event at a time as in Go. The recovery loop
@@ -21,6 +21,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 use veer_sys::netlink::nl::{RTM_DELLINK, RTM_DELNEIGH, RTM_DELROUTE, RTM_NEWLINK, RTM_NEWROUTE};
 use veer_sys::netlink::subscribe::{self, LinkUpdate, SubscribeOptions, Subscription};
+use veer_sys::netlink::qdisc::QdiscUpdate;
 use veer_sys::netlink::{self, AddrUpdate, Link, NeighUpdate, RouteUpdate, AF_BRIDGE, AF_INET, AF_INET6};
 
 use crate::config::go_trim_space;
@@ -63,13 +64,15 @@ impl<T> KernelNetlinkFeed<T> {
 
 type Subscribe<T> = Box<dyn Fn(&Arc<Latch>) -> Option<KernelNetlinkFeed<T>> + Send + Sync>;
 
-/// Go `kernelNetlinkSubscriptions`: opens the monitor's four
-/// subscriptions; `None` means unavailable. Tests replace it.
+/// Go `kernelNetlinkSubscriptions`: opens the monitor's subscriptions;
+/// `None` means unavailable. Tests replace it. `qdisc` is not in Go: it
+/// lets the bridge port mirror see shaping put on a bridge at once.
 pub struct KernelNetlinkSubscriptions {
     pub link: Subscribe<LinkUpdate>,
     pub addr: Subscribe<AddrUpdate>,
     pub neigh: Subscribe<NeighUpdate>,
     pub route: Subscribe<RouteUpdate>,
+    pub qdisc: Subscribe<QdiscUpdate>,
 }
 
 /// Go `kernelNetlinkErrorCallback`: logs a subscription's errors unless the
@@ -115,6 +118,7 @@ pub fn kernel_netlink_subscribe() -> KernelNetlinkSubscriptions {
         addr: Box::new(|stop| open_feed("address", 16, stop, subscribe::addr_subscribe_with_options)),
         neigh: Box::new(|stop| open_feed("neighbor", 32, stop, subscribe::neigh_subscribe_with_options)),
         route: Box::new(|stop| open_feed("route", 32, stop, subscribe::route_subscribe_with_options)),
+        qdisc: Box::new(|stop| open_feed("qdisc", 16, stop, subscribe::qdisc_subscribe_with_options)),
     }
 }
 
@@ -202,7 +206,8 @@ impl ProcessManager {
         let mut addr = (subscribe.addr)(&stop);
         let mut neigh = (subscribe.neigh)(&stop);
         let mut route = (subscribe.route)(&stop);
-        if link.is_none() && addr.is_none() && neigh.is_none() && route.is_none() {
+        let mut qdisc = (subscribe.qdisc)(&stop);
+        if link.is_none() && addr.is_none() && neigh.is_none() && route.is_none() && qdisc.is_none() {
             return;
         }
         // Checks that would otherwise poll the interface inventory trust the
@@ -265,6 +270,13 @@ impl ProcessManager {
                         route = (subscribe.route)(&stop);
                         if route.is_some() {
                             lost.remove("route");
+                            restored = true;
+                        }
+                    }
+                    if lost.contains("qdisc") {
+                        qdisc = (subscribe.qdisc)(&stop);
+                        if qdisc.is_some() {
+                            lost.remove("qdisc");
                             restored = true;
                         }
                     }
@@ -335,6 +347,20 @@ impl ProcessManager {
                         }
                     }
                 },
+                update = recv_feed(&mut qdisc), if qdisc.is_some() => match update {
+                    None => {
+                        qdisc = None;
+                        ended!("qdisc");
+                    }
+                    Some(update) => {
+                        // Only a root qdisc can matter (to a bridge); the
+                        // check reads no kernel state.
+                        if update.is_root() {
+                            let pm = self.clone();
+                            let _ = tokio::task::spawn_blocking(move || pm.handle_kernel_netlink_qdisc_event(update)).await;
+                        }
+                    }
+                },
             }
         }
     }
@@ -357,6 +383,16 @@ impl ProcessManager {
         }
         self.handle_ipv6_assignment_link_update(&update);
         self.handle_kernel_netlink_recovery_trigger(kernel_netlink_recovery_trigger_from_link_update(&update));
+    }
+
+    /// A qdisc event, not in Go: the bridge port mirror makes a whole pass
+    /// when a root qdisc came or went on a bridge it knows (3.5 of
+    /// docs/plugins/qos/DESIGN.md). It blocks for that pass, never for a
+    /// reconcile.
+    fn handle_kernel_netlink_qdisc_event(&self, update: QdiscUpdate) {
+        if let Some(runtime) = self.kernel_runtime.as_deref() {
+            runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+        }
     }
 
     /// The address branch of Go's monitor loop. It blocks.

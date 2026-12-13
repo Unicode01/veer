@@ -22,8 +22,10 @@
 //! delivers ([`BridgePortMirror::note_fdb`]); a whole pass over the links
 //! and the databases ([`BridgePortMirror::resync`]) runs after a reconcile,
 //! when a bridge or a port is no longer as the last pass found it
-//! ([`BridgePortMirror::note_link`]), and every [`BRIDGE_PORT_RESYNC_EVERY`],
-//! which is what notices a qdisc or a filter someone put on a bridge. A
+//! ([`BridgePortMirror::note_link`]), when a root qdisc is added to or
+//! removed from a bridge ([`BridgePortMirror::note_qdisc`]), and every
+//! [`BRIDGE_PORT_RESYNC_EVERY`], which is what notices a filter or a
+//! program someone put on a bridge's egress. A
 //! station that moved to another port, and a bridge that stopped
 //! qualifying, retire the fast-path records at once
 //! (settle_kernel_tc_flow_cache); an entry that only aged out does not,
@@ -237,6 +239,15 @@ fn plan_retires_records(written: &BTreeMap<TcBridgePortKey, u32>, plan: &BTreeMa
     })
 }
 
+/// Whether a qdisc added to or deleted from `link_index` under `parent`
+/// can change what a pass decides: only a root qdisc (the bridge's own
+/// egress queue, [`bridge_egress_use`]) on a link the last pass marked as
+/// a bridge. Veer's own `clsact` (parent `TC_H_CLSACT`) and qdiscs on
+/// ports or other links do not.
+pub fn qdisc_event_starts_pass(links: &BTreeMap<i32, BridgeLinkMark>, link_index: i32, parent: u32) -> bool {
+    parent == veer_sys::netlink::qdisc::TC_H_ROOT && links.get(&link_index).is_some_and(|mark| mark.bridge.is_some())
+}
+
 struct MirrorMaps {
     /// The kernel ID of `ports`, which tells a new collection's map apart.
     id: u32,
@@ -291,6 +302,21 @@ impl BridgePortMirror {
         }
         let current = if deleted { None } else { netlink::link_by_index(link_index).ok().as_ref().and_then(bridge_link_mark) };
         if current != known {
+            self.resync_held(now);
+        }
+    }
+
+    /// One qdisc event (`RTNLGRP_TC`): a whole pass at once when a root
+    /// qdisc was added to, changed on or removed from a link the last pass
+    /// saw as a bridge, so that shaping put on a bridge takes its packets
+    /// back from the member ports without waiting for the next periodic
+    /// pass ([`qdisc_event_starts_pass`]).
+    pub fn note_qdisc(&self, now: &GoTime, link_index: i32, parent: u32) {
+        let starts = {
+            let st = self.state.lock();
+            st.maps.is_some() && qdisc_event_starts_pass(&st.links, link_index, parent)
+        };
+        if starts {
             self.resync_held(now);
         }
     }
@@ -592,6 +618,36 @@ mod tests {
         port.attrs.master_index = 10;
         port.attrs.name = "renamed0".into();
         assert_eq!(bridge_link_mark(&port), Some(plan.marks[&11]));
+    }
+
+    #[test]
+    fn only_a_root_qdisc_on_a_bridge_the_last_pass_saw_starts_a_pass() {
+        use veer_sys::netlink::qdisc::{TC_H_INGRESS, TC_H_ROOT};
+        let links = vec![bridge(10, "br-lan"), link(11, "lan0", 10, LinkKind::Device), link(16, "wan0", 0, LinkKind::Device), bridge(30, "br-shaped")];
+        // br-shaped is left out (cake on it), and is still marked as a bridge.
+        let egress = |index: i32| if index == 30 { "qdisc cake".to_string() } else { String::new() };
+        let marks = plan_bridge_ports(&links, &[], &egress, 16).marks;
+        assert!(qdisc_event_starts_pass(&marks, 10, TC_H_ROOT), "cake added to a mirrored bridge");
+        assert!(qdisc_event_starts_pass(&marks, 30, TC_H_ROOT), "cake removed from a bridge left out");
+        // Veer's own clsact (and an ingress qdisc) sit under their own parent.
+        const TC_H_CLSACT: u32 = TC_H_INGRESS;
+        assert!(!qdisc_event_starts_pass(&marks, 10, TC_H_CLSACT));
+        // A child qdisc of the bridge's root.
+        assert!(!qdisc_event_starts_pass(&marks, 10, 0x8001_0001));
+        // A member port, a link of no bridge, a link the last pass did not see.
+        assert!(!qdisc_event_starts_pass(&marks, 11, TC_H_ROOT));
+        assert!(!qdisc_event_starts_pass(&marks, 16, TC_H_ROOT));
+        assert!(!qdisc_event_starts_pass(&marks, 99, TC_H_ROOT));
+    }
+
+    #[test]
+    fn a_mirror_without_a_map_ignores_qdisc_events() {
+        let mirror = BridgePortMirror::default();
+        mirror.state.lock().links.insert(10, BridgeLinkMark { master_index: 0, up: true, mtu: 1500, bridge: Some((Some(false), Some(0))) });
+        let now = GoTime::now();
+        mirror.note_qdisc(&now, 10, veer_sys::netlink::qdisc::TC_H_ROOT);
+        // No pass ran: a pass sets the next one 30 s out.
+        assert!(mirror.state.lock().next_pass.is_zero());
     }
 
     #[test]

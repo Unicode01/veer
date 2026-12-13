@@ -168,6 +168,10 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// whether it is a bridge and names its master. The netlink monitor
     /// calls it for every link event, like `note_bridge_fdb`.
     fn note_bridge_link(&self, _link_index: i32, _deleted: bool, _master_index: i32, _is_bridge: bool) {}
+    /// Not in Go: a qdisc was added to, changed on or deleted from a link;
+    /// `parent` is its parent handle (`TC_H_ROOT` for the link's root). The
+    /// netlink monitor calls it for every qdisc event, like `note_bridge_fdb`.
+    fn note_bridge_qdisc(&self, _link_index: i32, _parent: u32) {}
 
     /// `rt.(kernelReconcileProgressRuntime)`.
     fn as_reconcile_progress(&self) -> Option<&dyn KernelReconcileProgressRuntime> {
