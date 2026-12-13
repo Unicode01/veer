@@ -14,6 +14,8 @@
     .veer-card > .local-section-title + .veer-collection-editor { margin-top: 8px; }
     .local-effective { display: grid; gap: 8px; }
     .local-addresses { display: flex; flex-wrap: wrap; gap: 8px; }
+    .local-errors { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: color-mix(in srgb, var(--veer-danger, #dc2626) 8%, transparent); }
+    .local-error-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); }
     .local-route-wrap { overflow-x: auto; }
     /* Route rows hold addresses and interface names. */
     .veer-collection-row .veer-input { font-family: var(--veer-mono); }
@@ -27,12 +29,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
 
       const messages = {
         'zh-CN': {
@@ -91,6 +93,9 @@
           'toast.deleted': '插件管理的本地边界已拆除。',
           'empty.status': '当前配置还没有运行时状态。',
           'error.keyRequired': '请输入新配置名。',
+          'error.localInterfaceInvalid': '本地接口名无效（1-15 字符，不含空格、斜杠或冒号）。',
+          'error.mtuRange': 'MTU 必须是 576 到 65535 之间的整数。',
+          'error.addressInvalid': '本地地址必须使用 CIDR 格式（如 192.0.2.2/32）。',
           'error.routeDestination': '每条静态路由都必须填写目标 CIDR。',
           'stat.phase': '阶段',
           'stat.local': '本地接口',
@@ -101,6 +106,7 @@
           'stat.updated': '更新时间',
           'effective.addresses': '实际地址',
           'effective.routes': '实际路由',
+          'effective.errors': '错误与清理提示',
           'value.yes': '是',
           'value.no': '否'
         },
@@ -160,6 +166,9 @@
           'toast.deleted': 'Plugin-managed local boundary removed.',
           'empty.status': 'This profile has no runtime state yet.',
           'error.keyRequired': 'Enter a new profile name.',
+          'error.localInterfaceInvalid': 'Invalid local interface name (1-15 characters, no spaces, slashes, or colons).',
+          'error.mtuRange': 'MTU must be an integer between 576 and 65535.',
+          'error.addressInvalid': 'Local addresses must use CIDR notation (e.g. 192.0.2.2/32).',
           'error.routeDestination': 'Every static route requires a destination CIDR.',
           'stat.phase': 'Phase',
           'stat.local': 'Local Interface',
@@ -170,6 +179,7 @@
           'stat.updated': 'Updated',
           'effective.addresses': 'Effective Addresses',
           'effective.routes': 'Effective Routes',
+          'effective.errors': 'Errors and Cleanup Notes',
           'value.yes': 'yes',
           'value.no': 'no'
         }
@@ -242,11 +252,16 @@
       // Read-only mode (VeerPluginHost.readOnly): the host refuses every
       // change from the panel, so the buttons that make one are off.
       function readOnly() { return F.readOnly === true; }
+      function syncFormControls() {
+        const locked = readOnly() || !!pendingButton;
+        [localInterface, mtu, addresses].forEach(function (control) { control.disabled = locked; });
+      }
       function syncActionButtons() {
+        syncFormControls();
         if (!applyButton) return;
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
-        const removable = !!lastStatusData && !['deleted', 'disabled'].includes(phase);
+        const removable = !!lastStatusData && phase !== '' && phase !== 'deleted';
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
@@ -280,7 +295,8 @@
       }
       function recordData(resource, key) {
         const record = records[resource].find(function (item) { return item && item.key === key; });
-        return record && record.data ? Object.assign({ updated_at: record.updated_at || '' }, record.data) : null;
+        if (!record || !record.data) return null;
+        return Object.assign({}, record.data, { updated_at: record.data.updated_at || record.updated_at || '' });
       }
       function selectedKey() {
         const key = profilePicker.value();
@@ -296,7 +312,7 @@
         defaultKey: 'default'
       });
       const localInterface = mono(input('veerlocal0', 'veerlocal0'));
-      const mtu = input('1492', '1492', 'number');
+      const mtu = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '1492', placeholder: '1492', min: '576', max: '65535', step: '1' } });
       const addresses = F.h('textarea', {
         className: F.classes.input + ' veer-mono',
         attrs: { rows: '3', placeholder: '192.0.2.2/32\n2001:db8::2/128' }
@@ -327,14 +343,34 @@
       F.onLocaleChange(refreshI18n);
       if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
+      function wholeNumberInRange(control, fallback, min, max, errorKey) {
+        if (control.validity && control.validity.badInput) throw new Error(T(errorKey));
+        const raw = String(control.value == null ? '' : control.value).trim();
+        if (!raw) return fallback;
+        if (!/^-?\d+$/.test(raw)) throw new Error(T(errorKey));
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new Error(T(errorKey));
+        return parsed;
+      }
+
       function payload() {
+        const key = selectedKey();
+        const iface = localInterface.value.trim() || 'veerlocal0';
+        if (iface.length > 15 || iface === '.' || iface === '..' || /[\s/\\:]/.test(iface)) {
+          throw new Error(T('error.localInterfaceInvalid'));
+        }
+        const parsedMtu = wholeNumberInRange(mtu, 1492, 576, 65535, 'error.mtuRange');
+        const addrList = addresses.value.split(/[\s,]+/).map(function (item) { return item.trim(); }).filter(Boolean);
+        if (addrList.some(function (cidr) { return !/^[^\s/]+\/\d{1,3}$/.test(cidr); })) {
+          throw new Error(T('error.addressInvalid'));
+        }
         const routes = routeEditor.values();
         if (routes.some(function (route) { return !route.dst; })) throw new Error(T('error.routeDestination'));
         return {
-          profile_key: selectedKey(),
-          local_interface: localInterface.value.trim() || 'veerlocal0',
-          mtu: Number(mtu.value || 1492),
-          addresses: addresses.value.split(/[\s,]+/).map(function (item) { return item.trim(); }).filter(Boolean),
+          profile_key: key,
+          local_interface: iface,
+          mtu: parsedMtu,
+          addresses: addrList,
           routes: routes
         };
       }
@@ -404,6 +440,7 @@
       }
 
       async function saveAndApply(button) {
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
@@ -422,6 +459,14 @@
       }
 
       async function teardown(button) {
+        if (readOnly() || pendingButton) return;
+        let key;
+        try {
+          key = selectedKey();
+        } catch (e) {
+          notifyError(e);
+          return;
+        }
         try {
           const confirmed = await F.confirm({
             title: T('confirm.teardownTitle'),
@@ -430,7 +475,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly() || pendingButton) return;
         } catch (e) {
           notifyError(e);
           return;
@@ -438,9 +483,8 @@
         setBusy(button, true, T('status.deleting'));
         setStatus('status.deleting');
         try {
-          const data = payload();
-          await F.action('teardown', data);
-          await loadSelection({ key: data.profile_key, silent: true });
+          await F.action('teardown', { profile_key: key, key: key });
+          await loadSelection({ key: key, silent: true });
           setStatus('status.deleted');
           notify(T('toast.deleted'));
         } catch (e) {
@@ -456,11 +500,27 @@
         routes = Array.isArray(routes) ? routes : [];
         if (!routes.length) return null;
         return F.h('div', { className: 'local-effective' }, [
-          textNode('h3', { className: 'local-section-title' }, 'effective.routes'),
+          F.h('h3', { className: 'local-section-title', text: T('effective.routes') }),
           F.h('div', { className: 'local-route-wrap' }, [F.table(
             [T('route.dst'), T('route.gateway'), T('route.dev'), T('route.src'), T('route.table'), T('route.metric')],
             routes.map(function (route) { return [route.dst, route.gateway, route.dev, route.src, route.table, route.metric]; })
           )])
+        ]);
+      }
+
+      function renderErrors(data) {
+        const items = [];
+        function push(value) {
+          const text = String(value || '').trim();
+          if (text && !items.includes(text)) items.push(text);
+        }
+        push(data.last_error);
+        push(data.link_delete_skip_reason);
+        if (Array.isArray(data.cleanup_errors)) data.cleanup_errors.forEach(push);
+        if (!items.length) return null;
+        return F.h('div', { className: 'local-effective local-errors' }, [
+          F.h('h3', { className: 'local-section-title', text: T('effective.errors') }),
+          F.h('ul', { className: 'local-error-list' }, items.map(function (item) { return F.h('li', { text: item }); }))
         ]);
       }
 
@@ -481,9 +541,11 @@
           F.stat(T('stat.managed'), data.managed_link === true ? T('value.yes') : T('value.no')),
           timeStat(T('stat.updated'), data.updated_at)
         ]));
+        const errorBlock = renderErrors(data);
+        if (errorBlock) stateBody.appendChild(errorBlock);
         if (Array.isArray(data.addresses) && data.addresses.length) {
           stateBody.appendChild(F.h('div', { className: 'local-effective' }, [
-            textNode('h3', { className: 'local-section-title' }, 'effective.addresses'),
+            F.h('h3', { className: 'local-section-title', text: T('effective.addresses') }),
             F.h('div', { className: 'local-addresses' }, data.addresses.map(function (value) { return F.badge(value); }))
           ]));
         }

@@ -14,6 +14,7 @@
       "control.native.v1",
       "control.net_admin",
       "control.net_events.v1",
+      "control.read_only.v1",
       "control.typed_services.v1",
       "ui.capabilities.v1"
     ]
@@ -146,7 +147,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "af0954ce18fedf94c3f031b21f8d897132b09470aeeeeb80c303b8da17e45c52",
+        "sha256": "a5859572b20172c527df62d1317bc49396172a123949c9b2731001fb656f6d3a",
         "page": "vtolocal",
         "page_title": "VToLocal",
         "resources": [
