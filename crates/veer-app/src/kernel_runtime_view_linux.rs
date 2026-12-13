@@ -420,6 +420,7 @@ impl LinuxKernelRuleRuntime {
             loaded: st.coll.is_some(),
             ipv6_maps: st.coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(st.coll.as_deref(), &actual, ipv6_wanted),
+            map_growth_backoff: kernel_map_growth_waits(st.map_growth_retry_at.as_ref(), &now),
             active_entries: st.prepared_rules.len() as i64,
             attachments: st.attachments.len() as i64,
             rules_map_capacity: actual.rules,
@@ -1727,7 +1728,7 @@ pub mod pending {
     // ---- 3b-5: pressure, degraded state, diagnostics (ported; re-exported here) ----
 
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_runtime_ipv6_maps_growth_ready, tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
+        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
     };
     pub use crate::kernel_runtime_diag_linux::{apply_kernel_runtime_diag_view, snapshot_kernel_runtime_diag_from_map, KernelRuntimeDiagSnapshot};
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;

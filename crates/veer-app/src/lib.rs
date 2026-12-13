@@ -251,6 +251,8 @@ pub(crate) mod core_dataplane_test_support;
 /// Root tests of `kernel_ipv6_maps` (the IPv6 maps on demand).
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_ipv6_maps_root_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_map_growth_root_tests;
 /// The firewall plugin program tests: BPF_PROG_TEST_RUN against
 /// plugins/firewall's firewall.o (group 4f).
 #[cfg(all(test, target_os = "linux"))]

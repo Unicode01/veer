@@ -814,6 +814,10 @@ veer_gocompat::go_json_struct! {
         /// and that bank is empty now: the monitor asks for the rebuild
         /// that sizes them. Not in Go.
         pub ipv6_maps_growth_ready: bool => "ipv6_maps_growth_ready" [omitempty],
+        /// A rebuild that was only to give this engine's maps the wanted
+        /// capacity left them short, and the next one waits (10 minutes).
+        /// Not in Go.
+        pub map_growth_backoff: bool => "map_growth_backoff" [omitempty],
         pub active_entries: i64 => "active_entries" as "int",
         pub attachments: i64 => "attachments" as "int",
         pub attachments_healthy: bool => "attachments_healthy",

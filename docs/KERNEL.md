@@ -105,7 +105,7 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 第一条 IPv6 规则到来时，引擎不在原地写入占位 map，而是重建一次（与 map 扩容同一条路径），日志和运行时视图的 `last_reconcile_mode` 为 `rebuild`，之后引擎的 `ipv6_maps` 为 `true`：
 
 - 旧 bank 空闲时（没有迁移中的 old bank），和每次重建一样，当前的 flow/NAT map 转为 old bank，新的 active map 按容量建好；IPv4 连接在 old bank 里继续命中，不断开。
-- 旧 bank 仍在排空时，IPv4 map 原样保留；IPv6 old bank 空闲就把占位 map 移入 IPv6 old bank、新建按容量的 IPv6 map（日志 `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`）。IPv6 old bank 也被占用时（只发生在先缩回占位又立即需要 IPv6 的情况）保留占位 map，引擎显示降级（`live_preserve`）；IPv6 old bank 排空后引擎视图的 `ipv6_maps_growth_ready` 变为 `true`，监控循环每 30 秒检查一次并触发重建（日志 `old IPv6 bank is empty and its IPv6 maps can be sized`），不必等 IPv4 bank 空闲，规则没有变化也会重建。
+- 旧 bank 仍在排空时，IPv4 map 原样保留；IPv6 old bank 空闲就把占位 map 移入 IPv6 old bank、新建按容量的 IPv6 map（日志 `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`）。IPv6 old bank 也被占用时（只发生在先缩回占位又立即需要 IPv6 的情况）保留占位 map，引擎显示降级（`live_preserve`）；IPv6 old bank 排空后引擎视图的 `ipv6_maps_growth_ready` 变为 `true`，监控循环每 30 秒检查一次并触发重建（日志 `old IPv6 bank is empty and its IPv6 maps can be sized`），不必等 IPv4 bank 空闲，规则没有变化也会重建。这样的重建之后 IPv6 map 仍是占位时，引擎视图的 `map_growth_backoff` 为 `true`，10 分钟内不再为此重建。
 
 运行中的 map 从不原地缩小：最后一条 IPv6 规则删除后，IPv6 map 保持原样，直到下次因其他原因重建时才换回占位 map（旧的进入 old bank 排空）。
 

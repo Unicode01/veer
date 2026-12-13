@@ -1009,6 +1009,8 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 热重启或实时更新会优先保留活动连接，因此可能暂时沿用容量较小的旧 map。此时 engine 会通过 `degraded` 和 `degraded_reason` 提示容量未达到当前期望值；旧 flow 排空后运行时可自愈，若需要立即扩容则应执行冷重启。`*_old_capacity_*` 非零表示迁移期旧 bank 仍参与容量统计。
 
+自愈由监控循环每 30 秒检查一次：引擎处于降级、flow 和 NAT map（含 old bank）里都没有条目时，规则没有变化也会重建一次，换上期望容量的新 map（日志 `degraded runtime is idle and eligible for fresh map growth`，随后引擎的 `last_reconcile_mode` 为 `rebuild`、`degraded` 消失）。这样的重建之后容量仍然不足时（例如内核拒绝了更大的 map，原有程序和 map 继续运行），引擎的 `map_growth_backoff` 为 `true`，10 分钟内不再为扩容而重建，规则变化引起的重建不受影响；其他时候该字段省略。
+
 ## 详细接口
 
 ## 1. 基础发现

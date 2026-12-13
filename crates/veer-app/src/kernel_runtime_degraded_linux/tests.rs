@@ -115,6 +115,30 @@ fn tc_kernel_runtime_degraded_state_uses_live_occupancy_for_adaptive_growth() {
     });
 }
 
+// A configured limit is what a rebuild gives the map: it does not grow with
+// the entries, with egress NAT or without (Go grew it whenever the egress
+// NAT floors were in use). No configured limit: the floors, and growth.
+#[test]
+fn tc_kernel_runtime_degraded_state_keeps_configured_limits_with_egress_nat() {
+    default_profile(|| {
+        let counts = KernelRuntimeMapCountSnapshot { flows_entries: 6, nat_entries: 3, ..Default::default() };
+        let actual = caps(16384, 8192, 8192);
+        let configured = tc_kernel_runtime_degraded_state(1, &actual, &counts, 0, 8192, 8192, true, true, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART);
+        assert!(!configured.active, "{configured:?}");
+        let larger = tc_kernel_runtime_degraded_state(1, &actual, &counts, 0, 32768, 32768, true, true, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART);
+        assert!(
+            larger.active
+                && larger.reason.starts_with("degraded: flows_v4 capacity=8192 below desired=32768, nat_ports_v4 capacity=8192 below desired=32768;"),
+            "{}",
+            larger.reason
+        );
+        let busy = KernelRuntimeMapCountSnapshot { flows_entries: 200000, nat_entries: 200000, ..Default::default() };
+        let unset =
+            tc_kernel_runtime_degraded_state(1, &caps(16384, 262144, 262144), &busy, 0, 0, 0, true, true, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE);
+        assert!(unset.active && unset.reason.contains("desired=524288"), "{}", unset.reason);
+    });
+}
+
 // TestKernelRuntimeCanGrowMapsWhenIdle.
 #[test]
 fn kernel_runtime_can_grow_maps_when_idle_follows_go() {
@@ -202,6 +226,35 @@ fn kernel_runtime_idle_degraded_rebuild_reason_sizes_ipv6_maps_with_busy_ipv4_ba
     assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&KernelEngineRuntimeView { ipv6_maps_growth_ready: false, ..view.clone() }), "");
     assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&KernelEngineRuntimeView { pressure_active: true, ..view.clone() }), "");
     assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&KernelEngineRuntimeView { degraded: false, ..view }), "");
+}
+
+// A rebuild that fell short is waited out: no reason for the monitor.
+#[test]
+fn kernel_runtime_idle_degraded_rebuild_reason_waits_after_a_growth_that_fell_short() {
+    let idle =
+        KernelEngineRuntimeView { name: KERNEL_ENGINE_TC.into(), loaded: true, active_entries: 8, degraded: true, ..Default::default() };
+    assert_ne!(kernel_runtime_idle_degraded_rebuild_reason(&idle), "");
+    assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&KernelEngineRuntimeView { map_growth_backoff: true, ..idle }), "");
+    let ipv6 = KernelEngineRuntimeView {
+        name: KERNEL_ENGINE_XDP.into(),
+        loaded: true,
+        active_entries: 8,
+        degraded: true,
+        flows_map_entries: 16,
+        ipv6_maps_growth_ready: true,
+        ..Default::default()
+    };
+    assert_ne!(kernel_runtime_idle_degraded_rebuild_reason(&ipv6), "");
+    assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&KernelEngineRuntimeView { map_growth_backoff: true, ..ipv6 }), "");
+}
+
+#[test]
+fn kernel_map_growth_waits_until_the_retry_time() {
+    let now = GoTime::now();
+    assert!(!kernel_map_growth_waits(None, &now));
+    assert!(kernel_map_growth_waits(Some(&now.add(KERNEL_MAP_GROWTH_RETRY_DELAY)), &now));
+    assert!(!kernel_map_growth_waits(Some(&now), &now), "the retry time itself is not waited for");
+    assert!(!kernel_map_growth_waits(Some(&now.add(GoDuration::from_secs(-1))), &now));
 }
 
 #[test]

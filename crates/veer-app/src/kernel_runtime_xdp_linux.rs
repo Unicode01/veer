@@ -346,6 +346,9 @@ pub struct XdpRuntimeState {
     pub last_bridge_log: BTreeSet<String>,
     pub last_reconcile_mode: String,
     pub degraded_source: String,
+    /// Set when a rebuild that was only to grow the maps fell short: no
+    /// such rebuild before this time (not in Go).
+    pub map_growth_retry_at: Option<GoTime>,
     pub state_log: KernelStateLogger,
     pub vanished_link_log: KernelStateLogger,
     pub pressure_state: KernelRuntimePressureState,
@@ -750,6 +753,7 @@ impl XdpKernelRuleRuntime {
             loaded: coll.is_some(),
             ipv6_maps: coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(coll.as_deref(), &actual, ipv6_wanted),
+            map_growth_backoff: kernel_map_growth_waits(st.map_growth_retry_at.as_ref(), &now),
             active_entries: st.prepared_rules.len() as i64,
             attachments: st.attachments.len() as i64,
             rules_map_capacity: actual.rules,
@@ -1036,19 +1040,18 @@ impl XdpRuntimeState {
         // withoutGoneLinks).
         let (required_if_indices, vanished_if_indices) = without_gone_xdp_links(&collect_xdp_interfaces(&prepared), &kernel_link_index_gone);
         self.log_vanished_xdp_links_locked(&vanished_if_indices);
-        // Placeholder IPv6 maps that can be sized now are not steady: the
-        // rebuild below sizes them (not in Go).
-        let same_prepared = self.same_prepared_rules_locked(&prepared, &required_if_indices)
-            && !kernel_runtime_ipv6_maps_growth_ready(
-                self.coll.as_deref(),
-                &self.current_map_capacities_locked(),
-                kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(&prepared)),
-            );
+        let unchanged = self.same_prepared_rules_locked(&prepared, &required_if_indices);
         let (desired_local, local_ipv4_err) = match build_kernel_egress_nat_local_inventory(rules) {
             Ok(inventory) => (inventory, None),
             Err(err) => (KernelEgressNATLocalInventory::default(), Some(err)),
         };
         let desired_local_macs = build_xdp_kernel_local_mac_map(&prepared);
+        // An unchanged entry set is steady unless a rebuild now gives the
+        // maps the capacity the engine wants. Go returned as steady first,
+        // so the rebuild its idle self-heal asked for never ran. Not while
+        // the local inventory cannot be built: that rebuild would fail.
+        let grow_maps = unchanged && local_ipv4_err.is_none() && self.begin_map_growth_rebuild_locked(&prepared);
+        let same_prepared = unchanged && !grow_maps;
         if let (Some(err), false) = (&local_ipv4_err, same_prepared) {
             let msg = format!("build xdp egress nat local IPv4 inventory: {err:#}");
             let results = self.fail_reconcile_locked(results, rules, &msg, Some(format!("xdp dataplane reconcile: {msg}")));
@@ -1110,17 +1113,8 @@ impl XdpRuntimeState {
             let log = format!("xdp dataplane reconcile: object validation failed: {msg}");
             return (self.fail_reconcile_locked(results, rules, &msg, Some(log)), None);
         }
-        let mut current_counts = self.current_runtime_map_counts_locked(&GoTime::now());
-        let mut current_nat_entries = current_counts.nat_entries;
-        if let Some(coll) = self.coll.clone() {
-            current_nat_entries = xdp_exact_nat_entries_for_preservation(
-                &kernel_runtime_map_refs_from_collection(Some(&coll)),
-                current_nat_entries,
-                "xdp dataplane reconcile",
-            );
-        }
-        current_counts.nat_entries = current_nat_entries;
-        let use_nat_maps = prepared_xdp_kernel_rules_need_nat_map(&prepared) || current_nat_entries > 0;
+        let (current_counts, use_nat_maps) = self.rebuild_counts_locked(&prepared);
+        let current_nat_entries = current_counts.nat_entries;
         let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
             &mut spec,
             conf.rules_map_limit,
@@ -1161,6 +1155,12 @@ impl XdpRuntimeState {
             results,
             metrics,
         );
+        if grow_maps {
+            self.end_map_growth_rebuild_locked(&prepared);
+        } else {
+            // A rebuild for other reasons: growth is judged afresh.
+            self.map_growth_retry_at = None;
+        }
         (results, None)
     }
 
@@ -3557,7 +3557,9 @@ pub mod pending {
 
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 
-    pub use crate::kernel_runtime_degraded_linux::{kernel_runtime_ipv6_maps_growth_ready, xdp_kernel_runtime_degraded_state};
+    pub use crate::kernel_runtime_degraded_linux::{
+        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, xdp_kernel_runtime_degraded_state,
+    };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,
         kernel_xdp_hot_restart_object_hash, kernel_xdp_hot_restart_validation_options, load_xdp_kernel_hot_restart_state,

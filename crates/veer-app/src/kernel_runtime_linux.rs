@@ -871,6 +871,9 @@ pub struct TcRuntimeState {
     pub last_skip_log: BTreeSet<String>,
     pub last_reconcile_mode: String,
     pub degraded_source: String,
+    /// Set when a rebuild that was only to grow the maps fell short: no
+    /// such rebuild before this time (not in Go).
+    pub map_growth_retry_at: Option<GoTime>,
     pub state_log: KernelStateLogger,
     pub vanished_link_log: KernelStateLogger,
     pub hairpin_log: KernelStateLogger,
@@ -1771,19 +1774,18 @@ impl TcRuntimeState {
             // Continue into the normal collection/attachment path with empty
             // rule maps.
         }
-        // Placeholder IPv6 maps that can be sized now are not steady: the
-        // rebuild below sizes them (not in Go).
-        let same_prepared = self.same_prepared_rules_locked(&prepared, &attachment_rule_sets)
-            && !kernel_runtime_ipv6_maps_growth_ready(
-                self.coll.as_deref(),
-                &self.current_map_capacities_locked(),
-                kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(&prepared)),
-            );
+        let unchanged = self.same_prepared_rules_locked(&prepared, &attachment_rule_sets);
         let (desired_local, local_ipv4_err) = match build_kernel_egress_nat_local_inventory(rules) {
             Ok(inventory) => (inventory, None),
             Err(err) => (KernelEgressNATLocalInventory::default(), Some(err)),
         };
         let desired_local_macs = build_kernel_local_mac_map(&prepared);
+        // An unchanged entry set is steady unless a rebuild now gives the
+        // maps the capacity the engine wants. Go returned as steady first,
+        // so the rebuild its idle self-heal asked for never ran. Not while
+        // the local inventory cannot be built: that rebuild would fail.
+        let grow_maps = unchanged && local_ipv4_err.is_none() && self.begin_map_growth_rebuild_locked(&prepared);
+        let same_prepared = unchanged && !grow_maps;
         if let (Some(err), false) = (&local_ipv4_err, same_prepared) {
             let msg = format!("build kernel egress nat local IPv4 inventory: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane reconcile: {msg}"));
@@ -1834,26 +1836,14 @@ impl TcRuntimeState {
             prepared_kernel_rules_need_egress_nat_auto_map_floors(&prepared),
         );
         let current_counts = self.current_runtime_map_counts_locked(&GoTime::now());
-        let adaptive_flows = normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0;
-        let adaptive_nat = normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0;
-        let desired_capacities = desired_kernel_map_capacities_with_occupancy(
-            rules_map_limit,
-            flows_map_limit,
-            nat_map_limit,
-            prepared.len() as i64,
-            to_kernel_cap_count_snapshot(&current_counts),
-            true,
-            adaptive_flows,
-            adaptive_nat,
-            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(&prepared)),
-        );
+        let desired_capacities = self.desired_map_capacities_locked(&prepared, &current_counts);
         let prefer_fresh_map_growth = self.should_prefer_fresh_map_growth_locked(&desired_capacities);
         if prefer_fresh_map_growth {
             log::printf!(
                 "kernel dataplane reconcile: flows/nat maps are idle and below desired capacity, rebuilding tc collection to clear degraded state"
             );
         }
-        if self.can_reconcile_in_place_locked(&desired_capacities) && !prefer_fresh_map_growth {
+        if self.can_reconcile_in_place_locked(&desired_capacities) && !prefer_fresh_map_growth && !grow_maps {
             let in_place = self.reconcile_in_place_locked(
                 &prepared,
                 attachment_rule_sets.clone(),
@@ -1906,6 +1896,12 @@ impl TcRuntimeState {
         );
         if let Some(state) = hot_restart_state.as_mut() {
             state.close_layout_copies();
+        }
+        if grow_maps {
+            self.end_map_growth_rebuild_locked(&prepared);
+        } else {
+            // A rebuild for other reasons: growth is judged afresh.
+            self.map_growth_retry_at = None;
         }
         results
     }

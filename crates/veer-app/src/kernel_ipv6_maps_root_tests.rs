@@ -27,7 +27,7 @@ use crate::model::{Config, Rule};
 
 const IPV6_MAPS: [&str; 4] = [KERNEL_RULES_MAP_NAME_V6, KERNEL_FLOWS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6];
 
-fn ipv4_rule(t: &DataplanePerfTopology) -> Rule {
+pub(crate) fn ipv4_rule(t: &DataplanePerfTopology) -> Rule {
     Rule {
         id: 1,
         in_interface: t.client_host_if.clone(),
@@ -68,7 +68,7 @@ fn assert_running(results: &KernelRuleApplyResults, rules: &[Rule], context: &st
     }
 }
 
-fn reconcile(rt: &Tc, rules: &[Rule], context: &str) {
+pub(crate) fn reconcile(rt: &Tc, rules: &[Rule], context: &str) {
     let results = rt.reconcile(rules).unwrap_or_else(|err| panic!("{context}: Reconcile() error = {err:#}"));
     assert_running(&results, rules, context);
 }
@@ -80,12 +80,12 @@ fn ipv6_map_sizes(rt: &Tc) -> Vec<u32> {
 }
 
 /// One IPv4 exchange through the IPv4 rule.
-fn ipv4_probe(t: &DataplanePerfTopology, context: &str) {
+pub(crate) fn ipv4_probe(t: &DataplanePerfTopology, context: &str) {
     let observed = run_xdp_fullnat_integration_probe(t, "tcp", DATAPLANE_PERF_FRONT_PORT, DATAPLANE_PERF_BACKEND_PORT);
     assert_eq!(observed, DATAPLANE_PERF_BACKEND_HOST, "{context}: IPv4 full-NAT backend observed source");
 }
 
-fn topology() -> DataplanePerfTopology {
+pub(crate) fn topology() -> DataplanePerfTopology {
     let t = setup_dataplane_perf_topology();
     seed_dataplane_perf_neighbors(&t);
     seed_tc_ipv6_integration_neighbors(&t);
