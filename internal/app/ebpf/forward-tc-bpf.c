@@ -3469,10 +3469,39 @@ static __always_inline int redirect_reply_l2_cache_v4(struct __sk_buff *skb, con
 }
 
 /*
- * remember: also record a successful FIB result in tc_l2_cache_v4 for the
- * fast paths, and drop a recorded next hop the FIB no longer confirms.
+ * The member port the bridge ifindex sends a station's frames on, where
+ * tc_bridge_ports has it; otherwise ifindex itself (see
+ * flow_fast_out_ifindex). The key is built in scratch memory for the reason
+ * given at struct tc_scratch_keys.
  */
-static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags, int remember)
+static __always_inline __u32 tc_bridge_port_of(__u32 ifindex, const __u8 *mac)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	const __u32 *port;
+
+	if (!keys)
+		return ifindex;
+	keys->bridge_port_key.ifindex = ifindex;
+	__builtin_memcpy(keys->bridge_port_key.mac, mac, ETH_ALEN);
+	keys->bridge_port_key.pad = 0;
+	port = bpf_map_lookup_elem(&tc_bridge_ports, &keys->bridge_port_key);
+	return port ? *port : ifindex;
+}
+
+/* redirect_ifindex_l2's how. */
+#define TC_REDIRECT_REMEMBER 0x1
+#define TC_REDIRECT_BRIDGE_PORT 0x2
+
+/*
+ * how, TC_REDIRECT_REMEMBER: also record a successful FIB result in
+ * tc_l2_cache_v4 for the fast paths, and drop a recorded next hop the FIB no
+ * longer confirms. TC_REDIRECT_BRIDGE_PORT: a next hop behind a bridge is
+ * sent straight to the member port tc_bridge_ports names for it, for a path
+ * that never reaches the flow cache (a transparent forward's packets toward
+ * the backend); the record keeps the bridge, which flow_fast_out_ifindex
+ * maps itself.
+ */
+static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags, int how)
 {
 	long act;
 
@@ -3513,8 +3542,10 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 		act = bpf_fib_lookup(skb, fib, sizeof(*fib), BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_OUTPUT);
 		if (act == BPF_FIB_LKUP_RET_SUCCESS) {
 			out_ifindex = fib->ifindex ? fib->ifindex : target->ifindex;
-			if (remember && ctx->l3_off != 0)
+			if ((how & TC_REDIRECT_REMEMBER) && ctx->l3_off != 0)
 				remember_tc_l2_v4(target, fib, out_ifindex, wire);
+			if (how & TC_REDIRECT_BRIDGE_PORT)
+				out_ifindex = tc_bridge_port_of(out_ifindex, fib->dmac);
 			if (rewrite_eth_addrs(skb, fib->dmac, fib->smac) < 0) {
 				tc_diag_redirect_drop();
 				return TC_ACT_SHOT;
@@ -3524,7 +3555,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 				return (int)act;
 		} else {
 			tc_diag_fib_non_success();
-			if (remember && act != BPF_FIB_LKUP_RET_FRAG_NEEDED)
+			if ((how & TC_REDIRECT_REMEMBER) && act != BPF_FIB_LKUP_RET_FRAG_NEEDED)
 				forget_tc_l2_v4(target);
 		}
 	}
@@ -3535,11 +3566,6 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 		return (int)act;
 	tc_diag_redirect_drop();
 	return TC_ACT_SHOT;
-}
-
-static __always_inline int redirect_ifindex(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags)
-{
-	return redirect_ifindex_l2(skb, ctx, target, nat_cfg_flags, 0);
 }
 
 /*
@@ -4734,7 +4760,8 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 	flow_key->src_port = ctx->src_port;
 	flow_key->dst_port = rule->backend_port;
 	{
-		int action = redirect_ifindex(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags);
+		/* No record serves these packets: see TC_REDIRECT_BRIDGE_PORT. */
+		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT);
 
 		if (close_complete && action == TC_ACT_REDIRECT &&
 			delete_flow_v4_session_in_bank(flow_bank, &close_key, close_session_id) == 0) {
@@ -5168,24 +5195,15 @@ static __always_inline struct flow_value_v4 *flow_fast_live_v4(struct flow_value
  * transmit path only to be queued on the member port the forwarding database
  * names for the MAC. Where tc_bridge_ports has that port, the record names it
  * and the fast path's packets go straight to it. The slow path keeps sending
- * through the bridge, so a record is at most one fast-path window behind a
- * station that moved (user space also retires the records, see
- * settle_kernel_tc_flow_cache), and a next hop the map does not have is
- * sent through the bridge as before. The key is built in scratch memory for
- * the reason given at struct tc_scratch_keys.
+ * through the bridge (but for a transparent forward's packets toward the
+ * backend, which no record serves: TC_REDIRECT_BRIDGE_PORT), so a record is
+ * at most one fast-path window behind a station that moved (user space also
+ * retires the records, see settle_kernel_tc_flow_cache), and a next hop the
+ * map does not have is sent through the bridge as before.
  */
 static __always_inline __u32 flow_fast_out_ifindex(const struct tc_l2_value_v4 *l2)
 {
-	struct tc_scratch_keys *keys = lookup_scratch_keys();
-	const __u32 *port;
-
-	if (!keys)
-		return l2->out_ifindex;
-	keys->bridge_port_key.ifindex = l2->out_ifindex;
-	__builtin_memcpy(keys->bridge_port_key.mac, l2->dmac, ETH_ALEN);
-	keys->bridge_port_key.pad = 0;
-	port = bpf_map_lookup_elem(&tc_bridge_ports, &keys->bridge_port_key);
-	return port ? *port : l2->out_ifindex;
+	return tc_bridge_port_of(l2->out_ifindex, l2->dmac);
 }
 
 /*

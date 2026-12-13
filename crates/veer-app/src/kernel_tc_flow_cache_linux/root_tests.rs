@@ -1465,3 +1465,147 @@ fn root_egress_nat_tc_flow_cache_sends_replies_straight_to_the_bridge_port() {
     // Whatever the records named, the stream got through.
     stream.wait();
 }
+
+// ---- port forwards to a backend behind a bridge (docs/README.md) ----
+
+const PORT_FORWARD_BRIDGE_FRONT_PORT: i64 = 18090;
+const PORT_FORWARD_BRIDGE_BACKEND_PORT: i64 = 19010;
+
+fn link_tx_packets(name: &str) -> u64 {
+    let link = veer_sys::netlink::link_by_name(name).unwrap_or_else(|err| panic!("resolve {name}: {err:#}"));
+    link.attrs().statistics.unwrap_or_else(|| panic!("{name} has no statistics")).tx_packets
+}
+
+/// One second of a port forward's traffic toward a backend behind a bridge.
+struct BridgedForwardSample {
+    /// Packets toward the backend entering the uplink.
+    forward: u64,
+    /// Packets the bridge device sent (its transmit path, which a packet
+    /// sent straight to the port skips).
+    bridge_tx: u64,
+    /// Packets the member port sent.
+    port_tx: u64,
+    /// Packets that left from fast-path records, both directions.
+    hits: u64,
+    /// Fast-path records keyed by the uplink: the forward direction's.
+    forward_records: usize,
+}
+
+impl std::fmt::Display for BridgedForwardSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} packets toward the guest, the bridge sent {} and the port {}; {} left from fast-path records; {} forward records",
+            self.forward, self.bridge_tx, self.port_tx, self.hits, self.forward_records
+        )
+    }
+}
+
+// A port forward toward a guest behind the LAN bridge sends the guest's
+// packets through the member port the bridge learned it on, not through
+// the bridge, for full NAT and transparent rules alike. A rule applied
+// while the bridge knows the guest names the port itself (its member path,
+// KERNEL_RULE_FLAG_BRIDGE_L2); one applied before keeps the bridge as its
+// out interface (its bridge path) until it is applied again. Each case
+// counts, over one second of a steady exchange, the packets toward the
+// guest that went through the bridge's transmit path and those the port
+// sent.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_port_forward_sends_straight_to_the_bridge_port() {
+    if !require_commands(&["ip", "bridge"]) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for transparent in [false, true] {
+        for member_path in [true, false] {
+            let case = format!("{} rule on its {} path", if transparent { "transparent" } else { "full NAT" }, if member_path { "member" } else { "bridge" });
+            let sample = port_forward_to_bridged_guest(transparent, member_path);
+            eprintln!("{case}: {sample}");
+            // Each fast-path window's first packets take the full path,
+            // which sends through the bridge on a bridge path.
+            if sample.forward < 50 || sample.bridge_tx * 10 > sample.forward || sample.port_tx * 10 < sample.forward * 9 {
+                failures.push(format!("{case}: {sample}; want the packets toward the guest sent by the port, not the bridge"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn port_forward_to_bridged_guest(transparent: bool, member_path: bool) -> BridgedForwardSample {
+    use crate::kernel_tc_bridge_ports_linux::bridge_fdb_entry;
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    // A host keeps its neighbour entry for a guest on the bridge, and the
+    // bridge's forwarding database names the port. The port learns nothing
+    // by itself, so only the static entry the test adds says where the
+    // guest is.
+    run_dataplane_perf_cmd(&["ip", "neigh", "del", EGRESS_NAT_CLIENT_ADDR, "dev", &topology.child_host_if]);
+    must_run_dataplane_perf_cmd(&["bridge", "link", "set", "dev", &topology.child_host_if, "learning", "off"]);
+    let guest_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    run_dataplane_perf_cmd(&["bridge", "fdb", "del", &guest_mac, "dev", &topology.child_host_if, "master"]);
+    let learn = || must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &guest_mac, "dev", &topology.child_host_if, "master", "static"]);
+    if member_path {
+        learn();
+    }
+    let backend = start_tcp_echo_backend(&topology.client_ns, &format!("{EGRESS_NAT_CLIENT_ADDR}:{PORT_FORWARD_BRIDGE_BACKEND_PORT}"));
+
+    let rt = Tc::new(&flow_cache_config());
+    let rule = Rule {
+        id: 1,
+        in_interface: topology.uplink_host_if.clone(),
+        in_ip: EGRESS_NAT_UPLINK_ADDR.into(),
+        in_port: PORT_FORWARD_BRIDGE_FRONT_PORT,
+        out_interface: topology.bridge_if.clone(),
+        out_ip: EGRESS_NAT_CLIENT_ADDR.into(),
+        out_port: PORT_FORWARD_BRIDGE_BACKEND_PORT,
+        protocol: "tcp".into(),
+        transparent,
+        enabled: true,
+        engine_preference: RULE_ENGINE_KERNEL.into(),
+        ..Default::default()
+    };
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "port forward result");
+    if !member_path {
+        // The bridge learns the guest after the rule was applied: the
+        // daemon's forwarding database event, as the netlink monitor
+        // passes it on.
+        learn();
+        let entry = veer_sys::netlink::Neigh {
+            link_index: link_index(&topology.child_host_if) as i32,
+            family: veer_sys::netlink::AF_BRIDGE,
+            state: veer_sys::netlink::neigh::NUD_NOARP,
+            flags: veer_sys::netlink::neigh::NTF_MASTER,
+            hardware_addr: Some(guest_mac.split(':').map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()),
+            master_index: link_index(&topology.bridge_if) as i32,
+            ..Default::default()
+        };
+        rt.note_bridge_fdb(false, &bridge_fdb_entry(&entry).expect("the guest's entry"));
+    }
+    let coll = rt.coll();
+    let (Some(flows), Some(diag)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_DIAG_MAP_NAME)) else {
+        panic!("flow or diag map is unavailable");
+    };
+
+    let target = format!("{EGRESS_NAT_UPLINK_ADDR}:{PORT_FORWARD_BRIDGE_FRONT_PORT}");
+    let client = start_tc_rule_mutation_steady_client_with_duration(&topology.backend_ns, &target, Duration::from_secs(3));
+    client.wait_ready();
+    // The first window's records.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let forward = open_ipv4_tcp_flow_counter(&topology.uplink_host_if, EGRESS_NAT_BACKEND_ADDR, EGRESS_NAT_UPLINK_ADDR);
+    let (bridge_before, port_before, hits_before) = (link_tx_packets(&topology.bridge_if), link_tx_packets(&topology.child_host_if), flow_cache_hits_for_test(diag));
+    std::thread::sleep(Duration::from_secs(1));
+    let sample = BridgedForwardSample {
+        bridge_tx: link_tx_packets(&topology.bridge_if) - bridge_before,
+        port_tx: link_tx_packets(&topology.child_host_if) - port_before,
+        hits: flow_cache_hits_for_test(diag) - hits_before,
+        forward: forward.close(),
+        forward_records: count(&flow_fast_tcp_records(flows), link_index(&topology.uplink_host_if)),
+    };
+    if let Err(err) = client.wait() {
+        panic!("steady client failed: {err}\nbackend logs:\n{}", backend.logs());
+    }
+    sample
+}
