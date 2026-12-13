@@ -268,6 +268,14 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn device_table_collection(&self) -> Option<Arc<veer_ebpf::Collection>> {
         None
     }
+    /// The collections the engines have loaded, with the engine's name, for
+    /// the owner labels of the kernel memory view (crate::kernel_memory).
+    /// Does not wait for a reconcile: an engine in the middle of one is
+    /// left out.
+    #[cfg(target_os = "linux")]
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<veer_ebpf::Collection>)> {
+        Vec::new()
+    }
     /// Has the TC engine call `hook` with each collection it builds while
     /// it runs with the terminal table, before the collection's programs
     /// attach: the devices' limits and blocks are in the maps before the

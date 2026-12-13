@@ -843,6 +843,7 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
         "tags" => "/api/tags".to_string(),
         "workers" => "/api/workers".to_string(),
         "runtime" => "/api/kernel/runtime".to_string(),
+        "kernel-memory" => "/api/kernel/memory".to_string(),
         "egress-targets" => "/api/egress-targets".to_string(),
         "devices" => "/api/devices".to_string(),
         "conns" => "/api/stats/current-conns".to_string(),
@@ -1267,7 +1268,7 @@ Examples:
 ";
 
 const SHOW_USAGE: &str = "Usage:
-  veer show interfaces | host-network | tags | workers | runtime
+  veer show interfaces | host-network | tags | workers | runtime | kernel-memory
   veer show egress-targets | devices | conns | plugin-sdk-contract
   veer show accounting [--groups 1,2]
   veer show stats rules | sites | ranges | egress-nats

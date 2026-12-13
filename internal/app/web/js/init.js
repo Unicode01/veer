@@ -18,6 +18,7 @@
     '/api/plugins': 'loadPlugins',
     '/api/workers': 'loadWorkers',
     '/api/kernel/runtime': 'loadKernelRuntime',
+    '/api/kernel/memory': 'loadKernelRuntime',
     '/api/rules/stats': 'loadRuleStats',
     '/api/sites/stats': 'loadSiteStats',
     '/api/ranges/stats': 'loadRangeStats',

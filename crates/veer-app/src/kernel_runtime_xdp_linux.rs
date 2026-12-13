@@ -896,6 +896,15 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
     fn as_xdp_plugin_yielder(&self) -> Option<&dyn crate::kernel_runtime::KernelXDPPluginYielder> {
         Some(self)
     }
+
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<Collection>)> {
+        // A reconcile holds the lock for seconds; other holders only briefly.
+        if self.reconciling.active() {
+            return Vec::new();
+        }
+        let coll = self.state.lock().coll.clone();
+        coll.map(|coll| (KERNEL_ENGINE_XDP.to_string(), coll)).into_iter().collect()
+    }
 }
 
 impl crate::kernel_runtime::KernelXDPPluginYielder for XdpKernelRuleRuntime {

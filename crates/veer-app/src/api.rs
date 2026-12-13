@@ -654,6 +654,7 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
         }
         workers::handle_dismiss_kernel_runtime_note(w, r, d.pm.as_ref())
     });
+    get_only(&mut mux, "/api/kernel/memory", &d, |w, r, d| workers::handle_kernel_memory(w, r, d.pm.as_ref()));
     get_only(&mut mux, "/api/rules/stats", &d, |w, r, d| stats::handle_list_rule_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/ranges/stats", &d, |w, r, d| stats::handle_list_range_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/egress-nats/stats", &d, |w, r, d| stats::handle_list_egress_nat_stats(w, r, d.db.as_ref(), d.pm.as_ref()));

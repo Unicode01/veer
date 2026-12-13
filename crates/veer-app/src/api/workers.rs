@@ -451,6 +451,17 @@ pub fn handle_kernel_runtime(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>
     write_json(w, 200, &view);
 }
 
+/// `GET /api/kernel/memory`: the kernel memory of the daemon's eBPF maps
+/// and programs and their run time when the kernel counts it
+/// (crate::kernel_memory), reused for 5 s. Not in Go.
+pub fn handle_kernel_memory(w: &mut ResponseWriter, _r: &mut Request, pm: Pm<'_>) {
+    let view = match pm {
+        Some(pm) => pm.snapshot_kernel_memory(),
+        None => crate::model::KernelMemoryResponse::default(),
+    };
+    write_json(w, 200, &view);
+}
+
 veer_gocompat::go_json_struct! {
     /// The body of `POST /api/kernel/runtime/dismiss-note`.
     #[derive(Debug, Clone, Default)]

@@ -1478,6 +1478,179 @@
     });
   }
 
+  // Kernel memory of the daemon's eBPF maps and programs (GET /api/kernel/memory) and their run time
+  // when the kernel counts it. The view is fetched with the runtime view while the diagnostics page is
+  // open; the CPU share and run rate come from two consecutive samples.
+  const kernelMemoryLargestMaps = 8;
+
+  function kernelMemoryState() {
+    if (!app.state.kernelMemory) app.state.kernelMemory = { data: null, cpuRate: null };
+    return app.state.kernelMemory;
+  }
+
+  function kernelMemoryCpuRate(previous, next) {
+    if (!previous || !next || !previous.bpf_stats_enabled || !next.bpf_stats_enabled) return null;
+    const elapsed = Number(next.sampled_at_ns || 0) - Number(previous.sampled_at_ns || 0);
+    const runTime = Number(next.run_time_ns || 0) - Number(previous.run_time_ns || 0);
+    const runs = Number(next.run_count || 0) - Number(previous.run_count || 0);
+    if (!(elapsed > 0) || runTime < 0 || runs < 0) return null;
+    return {
+      cpuShare: runTime / elapsed,
+      runsPerSecond: runs * 1e9 / elapsed,
+      averageNs: runs > 0 ? runTime / runs : 0
+    };
+  }
+
+  app.applyKernelMemory = function applyKernelMemory(data) {
+    const st = kernelMemoryState();
+    const previous = st.data && st.data.cpu;
+    const next = data && data.cpu;
+    const rate = kernelMemoryCpuRate(previous, next);
+    // A view served again from the daemon's 5 s reuse has the same sample time: keep the last rate.
+    const sameSample = previous && next && Number(previous.sampled_at_ns || 0) === Number(next.sampled_at_ns || 0);
+    if (rate) st.cpuRate = rate;
+    else if (!sameSample || !next || !next.bpf_stats_enabled) st.cpuRate = null;
+    st.data = data || null;
+  };
+
+  async function loadKernelMemory() {
+    try {
+      app.applyKernelMemory(await app.apiCall('GET', '/api/kernel/memory'));
+    } catch (e) {
+      if (e.message !== 'unauthorized') console.error('load kernel memory:', e);
+    }
+  }
+
+  function kernelCompactCount(value) {
+    const number = Number(value || 0);
+    if (number >= 1e6) return (number / 1e6).toFixed(1) + 'M';
+    if (number >= 1e4) return (number / 1e3).toFixed(1) + 'k';
+    return String(Math.round(number));
+  }
+
+  function kernelCpuShareLabel(share) {
+    const percent = Number(share || 0) * 100;
+    return percent.toFixed(percent < 10 ? 2 : 1) + '%';
+  }
+
+  function kernelMemoryMapLabel(map) {
+    const owner = String(map.owner || '').trim();
+    return String(map.name || ('#' + map.id)) + (owner ? ' (' + kernelEngineLabel(owner, app.state.kernelRuntime && app.state.kernelRuntime.data) + ')' : '');
+  }
+
+  function kernelMemoryMapRows(maps) {
+    return maps.map((map) => ({
+      label: kernelMemoryMapLabel(map),
+      value: app.formatBytes(map.bytes || 0),
+      hint: app.t('kernel.memory.capacity', { entries: Number(map.max_entries || 0) }),
+      mono: true
+    }));
+  }
+
+  function kernelMemoryPanelSections(memory) {
+    const maps = Array.isArray(memory.maps) ? memory.maps : [];
+    const largest = maps.slice(0, kernelMemoryLargestMaps);
+    const rest = maps.slice(kernelMemoryLargestMaps);
+    const footprint = memory.accuracy === 'footprint';
+    const sections = [
+      app.popoverSection({
+        className: 'kernel-memory-totals',
+        title: app.t('kernel.memory.totals'),
+        collapsible: false,
+        children: [app.popoverRows([
+          { label: app.t('kernel.memory.maps', { count: memory.map_count || 0 }), value: app.formatBytes(memory.map_bytes || 0) },
+          {
+            label: app.t('kernel.memory.programs', { count: memory.program_count || 0 }),
+            value: app.t('kernel.memory.programsValue', {
+              total: app.formatBytes(memory.program_bytes || 0),
+              translated: app.formatBytes(memory.program_translated_bytes || 0),
+              jited: app.formatBytes(memory.program_jited_bytes || 0)
+            })
+          },
+          {
+            label: app.t('kernel.memory.accuracy'),
+            value: app.t(footprint ? 'kernel.memory.accuracyFootprint' : 'kernel.memory.accuracyUsage'),
+            hint: footprint ? app.t('kernel.memory.estimateHint') : '',
+            tone: footprint ? 'warn' : ''
+          }
+        ])]
+      })
+    ];
+    if (largest.length) {
+      sections.push(app.popoverSection({
+        className: 'kernel-memory-maps',
+        title: app.t('kernel.memory.largestMaps'),
+        collapsible: false,
+        children: [app.popoverRows(kernelMemoryMapRows(largest))]
+      }));
+    }
+    if (rest.length) {
+      sections.push(app.popoverSection({
+        className: 'kernel-memory-other-maps',
+        title: app.t('kernel.memory.otherMaps'),
+        summary: String(rest.length) + ' · ' + app.formatBytes(rest.reduce((sum, map) => sum + Number(map.bytes || 0), 0)),
+        open: false,
+        children: [app.popoverRows(kernelMemoryMapRows(rest))]
+      }));
+    }
+    return sections;
+  }
+
+  function kernelMemorySummaryNode(memory) {
+    if (!memory || !(Number(memory.total_bytes || 0) > 0)) return null;
+    const footprint = memory.accuracy === 'footprint';
+    const button = app.createNode('button', {
+      className: 'kernel-runtime-detail-trigger kernel-memory-trigger',
+      text: app.t('kernel.memory.details'),
+      attrs: { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }
+    });
+    bindKernelRuntimePanel(button, (close) => {
+      const current = kernelMemoryState().data || memory;
+      return [
+        app.popoverHeader({ title: app.t('kernel.memory.title'), meta: app.formatBytes(current.total_bytes || 0), onClose: close }),
+        app.createNode('div', { className: 'popover-sections', children: kernelMemoryPanelSections(current) })
+      ];
+    }, app.t('kernel.memory.title'));
+    return kernelRuntimeSummaryInline([
+      app.createNode('span', { className: 'kernel-memory-total', text: app.t('kernel.memory.summary', { total: app.formatBytes(memory.total_bytes || 0) }) }),
+      footprint
+        ? app.createNode('span', { className: 'stat-pill kernel-memory-estimate', text: app.t('kernel.memory.estimate'), title: app.t('kernel.memory.estimateHint') })
+        : null,
+      app.createNode('span', {
+        className: 'stat-muted kernel-memory-split',
+        text: app.t('kernel.memory.split', { maps: app.formatBytes(memory.map_bytes || 0), programs: app.formatBytes(memory.program_bytes || 0) })
+      }),
+      button
+    ].filter(Boolean));
+  }
+
+  function kernelCpuSummaryNode(memory, rate) {
+    const cpu = memory && memory.cpu;
+    if (!cpu) return null;
+    if (!cpu.bpf_stats_enabled) {
+      return app.createNode('div', { className: 'stat-muted kernel-cpu-off', text: app.t('kernel.cpu.off') });
+    }
+    if (rate) {
+      return app.createNode('div', {
+        className: 'kernel-cpu-rate',
+        text: app.t('kernel.cpu.rate', {
+          share: kernelCpuShareLabel(rate.cpuShare),
+          runs: kernelCompactCount(rate.runsPerSecond),
+          avg: Math.round(rate.averageNs || 0)
+        })
+      });
+    }
+    const runs = Number(cpu.run_count || 0);
+    if (!(runs > 0)) return null;
+    return app.createNode('div', {
+      className: 'kernel-cpu-rate',
+      text: app.t('kernel.cpu.average', { avg: Math.round(Number(cpu.run_time_ns || 0) / runs) })
+    });
+  }
+
+  app.kernelMemoryCpuRate = kernelMemoryCpuRate;
+  app.kernelMemoryPanelSections = kernelMemoryPanelSections;
+
   function kernelRuntimeStatusDetailsNode(data) {
     const groups = kernelRuntimeStatusGroups(data);
     if (!groups.length) return null;
@@ -1775,13 +1948,17 @@
         rules: data.active_rule_count || 0,
         ranges: data.active_range_count || 0
       }),
-      kernelRuntimeSummaryInline([
-        kernelStatePill(!!data.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled'),
-        kernelFlowCachePill(data),
-        app.createNode('span', {
-          text: app.t(data.retry_pending ? 'kernel.retry.pending' : 'kernel.retry.idle')
-        })
-      ])
+      [
+        kernelRuntimeSummaryInline([
+          kernelStatePill(!!data.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled'),
+          kernelFlowCachePill(data),
+          app.createNode('span', {
+            text: app.t(data.retry_pending ? 'kernel.retry.pending' : 'kernel.retry.idle')
+          })
+        ]),
+        kernelMemorySummaryNode(kernelMemoryState().data),
+        kernelCpuSummaryNode(kernelMemoryState().data, kernelMemoryState().cpuRate)
+      ].filter(Boolean)
     ));
     summaryFragment.appendChild(kernelRuntimeSummaryCard(
       'kernel.summary.pressure',
@@ -2176,8 +2353,11 @@
   };
 
   app.loadKernelRuntime = async function loadKernelRuntime() {
+    // The memory view is only read for the diagnostics page, in step with the runtime view.
+    const memoryLoad = app.state.activeTab === 'diagnostics' ? loadKernelMemory() : Promise.resolve();
     try {
       app.state.kernelRuntime.data = await app.apiCall('GET', '/api/kernel/runtime');
+      await memoryLoad;
       app.applyKernelFeatureVisibility(app.state.kernelRuntime.data);
       syncKernelRuntimeDismissedNotes(app.state.kernelRuntime.data);
       app.renderKernelRuntime();

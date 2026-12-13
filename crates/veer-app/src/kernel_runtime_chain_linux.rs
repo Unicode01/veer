@@ -798,6 +798,10 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         self.entries.iter().find_map(|entry| entry.rt.device_table_collection())
     }
 
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<veer_ebpf::Collection>)> {
+        self.entries.iter().flat_map(|entry| entry.rt.loaded_engine_collections()).collect()
+    }
+
     fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
         for entry in &self.entries {
             entry.rt.set_device_table_hook(hook.clone());

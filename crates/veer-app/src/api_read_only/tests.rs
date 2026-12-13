@@ -234,6 +234,7 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     // Validation changes nothing.
     assert_ne!(f.tcp("POST", "/api/rules/validate", "{}").code(), 423);
     assert_eq!(f.tcp("GET", "/api/devices", "").code(), 200, "reads go on");
+    assert_eq!(f.tcp("GET", "/api/kernel/memory", "").code(), 200, "the kernel memory view is a read");
     // The session view tells the panel.
     let view: WebSessionView = json::from_slice(f.tcp("GET", "/api/auth/session", "").body()).unwrap();
     assert!(view.authenticated && view.read_only, "{view:?}");
@@ -435,6 +436,7 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/workers",
     "/api/kernel/runtime",
     "/api/kernel/runtime/dismiss-note",
+    "/api/kernel/memory",
     "/api/rules/stats",
     "/api/ranges/stats",
     "/api/egress-nats/stats",

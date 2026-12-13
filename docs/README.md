@@ -459,6 +459,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - attach 状态和 attach mode
 - map 占用、容量、自适应配置
 - degraded / pressure / retry / self-heal 状态
+- daemon 的 eBPF map 与程序占用的内核内存（`GET /api/kernel/memory`，按需读取）；内核已开启 `kernel.bpf_stats_enabled` 时还有 eBPF 程序的 CPU 占比、每秒次数和平均耗时，Veer 不替用户开启它
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
 

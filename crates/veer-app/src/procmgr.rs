@@ -681,6 +681,8 @@ pub struct ProcessManager {
     pub plugin_mutation_gate: PluginMutationGate,
     /// The terminal table (crate::device_table); None in bare managers.
     pub device_table: Option<crate::device_table::DeviceTable>,
+    /// The last kernel memory view (crate::kernel_memory); locks itself.
+    pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
 
     /// Go `mu` and everything it guarded.
     pub state: Mutex<PmState>,
@@ -745,6 +747,7 @@ impl ProcessManager {
             plugin_catalog_cache: PluginCatalogCache::default(),
             plugin_mutation_gate: PluginMutationGate::default(),
             device_table: None,
+            kernel_memory: Default::default(),
             state: Mutex::new(PmState::default()),
             redistribute_mu: Mutex::new(()),
             dataplane_reconcile_mu: Mutex::new(()),

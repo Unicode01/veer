@@ -2186,6 +2186,61 @@ test('manual dashboard refresh reports successful completion', async ({ page }, 
   await expect(refreshButton).toBeEnabled();
 });
 
+test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assignments card', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const runtime = {
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 2, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: []
+  };
+  const maps = [
+    ['flows_v4', 25200000, 'tc'], ['nat_peers_v4', 13600000, 'tc'], ['nat_ports_v4', 12600000, 'tc'], ['rules_v4', 6200000, 'tc'],
+    ['flows_v6', 4096, 'tc'], ['nat_ports_v6', 4096, 'tc'], ['fw_conntrack', 3100000, ''], ['dns_cache', 1100000, ''],
+    ['tc_prog_chain', 584, 'tc'], ['stats', 300000, 'tc']
+  ].sort((a, b) => b[1] - a[1]).map(([name, bytes, owner], i) => ({ name, id: i + 1, type: 'Hash', key_size: 16, value_size: 64, max_entries: 131072, bytes, owner }));
+  let cpu = { bpf_stats_enabled: true, run_time_ns: 2000000000, run_count: 10000000, sampled_at_ns: 5000000000 };
+  const memory = () => ({
+    kernel_release: '6.12.0-1-amd64', accuracy: 'usage', total_bytes: 63000000, map_count: maps.length, map_bytes: 62200000,
+    program_count: 40, program_bytes: 800000, program_translated_bytes: 500000, program_jited_bytes: 300000, scanned_fds: 180, maps, cpu
+  });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: memory() }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const card = page.locator('#kernelRuntimeSummary .kernel-runtime-card').nth(1);
+  const zh = testInfo.project.name.startsWith('desktop');
+  await expect(card).toContainText(zh ? '内核内存' : 'Kernel memory');
+  await expect(card.locator('.kernel-memory-estimate')).toHaveCount(0);
+  await expect(card.locator('.kernel-cpu-rate')).toContainText(zh ? 'eBPF 平均 200 ns' : 'eBPF average 200 ns/run');
+
+  // A second sample 5 s later gives the share of one CPU and the run rate.
+  cpu = { bpf_stats_enabled: true, run_time_ns: 2050000000, run_count: 10250000, sampled_at_ns: 10000000000 };
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(card.locator('.kernel-cpu-rate')).toContainText('1.00%');
+  await expect(card.locator('.kernel-cpu-rate')).toContainText('50.0k');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-card.png') });
+
+  await card.locator('.kernel-memory-trigger').click();
+  const panel = page.locator('.popover-sections').filter({ has: page.locator('.kernel-memory-maps') });
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.kernel-memory-maps dt')).toHaveCount(8);
+  await expect(panel.locator('.kernel-memory-maps dt').first()).toContainText('flows_v4');
+  await expect(panel.locator('.kernel-memory-other-maps')).not.toHaveAttribute('open', /.*/);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel.png') });
+  await page.keyboard.press('Escape');
+
+  // An older kernel with the statistic off: the estimate mark and the line naming the sysctl.
+  cpu = { bpf_stats_enabled: false };
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: Object.assign(memory(), { accuracy: 'footprint', kernel_release: '5.15.0-203-generic' }) }));
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(card.locator('.kernel-memory-estimate')).toBeVisible();
+  await expect(card.locator('.kernel-cpu-off')).toContainText('kernel.bpf_stats_enabled');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
+});
+
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/rules', async (route) => {

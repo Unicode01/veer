@@ -122,6 +122,12 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 
 预检不加载程序，verifier 拒绝新对象这类加载阶段的失败仍会在重启时回退。daemon 自本版本起在运行时元数据中记录兼容 token；更早的 daemon 没有记录，预检假定其 `kernel_traffic_stats` 与配置一致并给出提示。XDP 插件 dispatcher 的交接不在预检范围内。
 
+## 内核内存与 eBPF CPU
+
+诊断页“当前内核承载”卡片显示 daemon 全部 eBPF map 和程序占用的内核内存（map、程序指令和 JIT 机器码分开），“映射明细”列出最大的 map 及所属引擎（包括上文的 IPv6 占位 map），其余折叠。数据来自 `GET /api/kernel/memory`（见 [API](API.md) 9.4 节），只在诊断页打开时随运行时视图读取，结果复用 5 秒，数据面没有额外开销。内核 6.4 起 map 大小是实际占用；更早的内核是创建时的容量，卡片标为“估算”。
+
+`kernel.bpf_stats_enabled` 为 1 时，卡片再显示一行 eBPF CPU：两次刷新之间程序运行时间占单核的比例、每秒运行次数和平均每次耗时（tail call 计入入口程序）。为 0（默认）时只提示未统计：开启它会让每次程序运行多读两次时钟，Veer 不会替用户开启，需要时可临时执行 `sysctl -w kernel.bpf_stats_enabled=1`，看完改回 0。软中断和整机 CPU 无法归到 Veer 头上，不显示。
+
 ## kfunc 开发边界
 
 公共声明在 [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h)：`veer_kfuncs_abi_v1()`、`veer_skb_handoff_v1()`，以及可选的 `veer_skb_handoff_ingress_v1()`。后者仅接受 `VEER_L3_TO_ETH`，补 Ethernet 后送入目标设备接收路径，执行目标 TC ingress；原函数发送语义与 ABI 保持不变。handoff 配置为 28 字节，仅含标量，当前只注册给 `BPF_PROG_TYPE_SCHED_CLS`。

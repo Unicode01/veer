@@ -997,6 +997,71 @@ veer_gocompat::go_json_struct! {
 }
 
 veer_gocompat::go_json_struct! {
+    /// The kernel memory of the daemon's eBPF maps and programs and their
+    /// run time when the kernel counts it (`GET /api/kernel/memory`,
+    /// crate::kernel_memory). Every field is omitted where there is no data
+    /// (a host without eBPF). Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryResponse ["app.KernelMemoryResponse"] {
+        pub kernel_release: String => "kernel_release" [omitempty],
+        /// What the map bytes mean on this kernel: "usage" (6.4 and later,
+        /// the maps' real usage) or "footprint" (older kernels, the
+        /// capacity the map was created with, an estimate).
+        pub accuracy: String => "accuracy" [omitempty],
+        /// Map bytes plus program bytes.
+        pub total_bytes: u64 => "total_bytes" [omitempty] as "uint64",
+        pub map_count: i64 => "map_count" [omitempty] as "int",
+        pub map_bytes: u64 => "map_bytes" [omitempty] as "uint64",
+        pub program_count: i64 => "program_count" [omitempty] as "int",
+        /// Translated plus machine code bytes.
+        pub program_bytes: u64 => "program_bytes" [omitempty] as "uint64",
+        /// The program structures with their translated instructions.
+        pub program_translated_bytes: u64 => "program_translated_bytes" [omitempty] as "uint64",
+        /// The JIT images, each rounded up to whole pages.
+        pub program_jited_bytes: u64 => "program_jited_bytes" [omitempty] as "uint64",
+        /// The descriptors the daemon held when the view was taken.
+        pub scanned_fds: i64 => "scanned_fds" [omitempty] as "int",
+        /// Every map, the largest first.
+        pub maps: GoSlice<KernelMemoryMap> => "maps" [omitempty],
+        pub cpu: Option<KernelMemoryCpu> => "cpu" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// One eBPF map of the daemon in KernelMemoryResponse. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryMap ["app.KernelMemoryMap"] {
+        pub name: String => "name",
+        pub id: u32 => "id" as "uint32",
+        pub map_type: String => "type",
+        pub key_size: u32 => "key_size" as "uint32",
+        pub value_size: u32 => "value_size" as "uint32",
+        pub max_entries: u32 => "max_entries" as "uint32",
+        pub bytes: u64 => "bytes" as "uint64",
+        /// "tc" or "xdp" for a map of that engine's loaded objects, empty
+        /// for the others (plugin pipelines, listeners).
+        pub owner: String => "owner" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The run time of the daemon's eBPF programs in KernelMemoryResponse:
+    /// the kernel counts it only while `kernel.bpf_stats_enabled` is 1,
+    /// which Veer never switches on. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryCpu ["app.KernelMemoryCpu"] {
+        pub bpf_stats_enabled: bool => "bpf_stats_enabled",
+        /// The sums over the programs (tail calls count to the entry
+        /// program); zero and omitted while the statistic is off.
+        pub run_time_ns: u64 => "run_time_ns" [omitempty] as "uint64",
+        pub run_count: u64 => "run_count" [omitempty] as "uint64",
+        /// CLOCK_MONOTONIC when the sums were read, for rates between two
+        /// views.
+        pub sampled_at_ns: u64 => "sampled_at_ns" [omitempty] as "uint64",
+    }
+}
+
+veer_gocompat::go_json_struct! {
     /// Go `app.ManagedNetwork`.
     #[derive(Debug, Clone, Default)]
     pub struct ManagedNetwork ["app.ManagedNetwork"] {

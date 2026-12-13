@@ -1418,6 +1418,15 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.state.lock().coll.clone()
     }
 
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<Collection>)> {
+        // A reconcile holds the lock for seconds; other holders only briefly.
+        if self.reconciling.active() {
+            return Vec::new();
+        }
+        let coll = self.state.lock().coll.clone();
+        coll.map(|coll| (KERNEL_ENGINE_TC.to_string(), coll)).into_iter().collect()
+    }
+
     fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
         if self.conf.enable_device_table {
             self.state.lock().device_table_hook = Some(hook);

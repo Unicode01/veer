@@ -253,7 +253,7 @@ veer network repair                              # network status / reload / per
 veer plugin list                                 # show、enable、disable、logs
 veer plugin action wan_core refresh --data '{}'
 veer plugin records wan_core profiles            # record-set、record-delete
-veer show workers                                # interfaces、runtime、egress-targets、devices、stats rules ...
+veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
@@ -389,6 +389,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/workers`
 - `GET /api/kernel/runtime`
 - `POST /api/kernel/runtime/dismiss-note`
+- `GET /api/kernel/memory`
 
 ### 数据面策略
 
@@ -1818,6 +1819,54 @@ perf report
   ]
 }
 ```
+
+### 9.4 内核内存与 eBPF CPU
+
+`GET /api/kernel/memory`
+
+用途：
+
+- 查看 daemon 的 eBPF map 和程序占用的内核内存，诊断页“当前内核承载”卡片使用
+- 内核已在统计时，查看这些程序累计的运行时间和次数
+
+数据来自 daemon 自己持有的文件描述符：`/proc/self/fd` 里链接为 `anon_inode:bpf-map` 或 `anon_inode:bpf-prog` 的描述符，读它的 `/proc/self/fdinfo/<fd>`（`memlock`、`map_id`/`prog_id`、key/value 大小、容量、`run_time_ns`、`run_cnt`），再对同一描述符取一次对象信息（名字、程序 JIT 长度）。同一对象的多个描述符按 id 只计一次；BPF link 跳过。只在请求时读取，结果复用 5 秒，不往任何 eBPF 程序里加东西，也不开启任何内核统计。插件 worker 进程持有的对象不在其中；只被程序引用、daemon 不持有描述符的 map 也不在其中。只读模式下照常可用。
+
+`memlock` 的含义随内核不同，`accuracy` 给出本机适用哪一种：
+
+- `usage`（内核 6.4 起）：map 的实际占用（`map_mem_usage`）；预分配的 hash map 按容量计，空的 LPM trie 为 0
+- `footprint`（更早的内核）：5.11 到 6.3 是创建时的容量（key、value 按 8 字节取整后乘 `max_entries`，per-CPU map 再乘 CPU 数），是估算；5.11 之前是计入 map 的页数
+
+程序的 `memlock` 是程序结构和翻译后指令所占的页（`program_translated_bytes`）；JIT 机器码另算，按 `jited_len` 向上取整到 4096 字节（`program_jited_bytes`）。
+
+`cpu` 只在内核已经计数时有数：`kernel.bpf_stats_enabled` 为 1 时，`run_time_ns`、`run_count` 是 daemon 全部程序之和（tail call 计入入口程序），`sampled_at_ns` 是读取时的 CLOCK_MONOTONIC，两次结果之差即可算出单核占比和每秒次数。为 0 时只返回 `"bpf_stats_enabled": false`：开启这个 sysctl 会在每次程序运行时多读两次时钟，Veer 不会替用户开启。读不到这个 sysctl 时没有 `cpu`。
+
+成功响应示例：
+
+```json
+{
+  "kernel_release": "6.12.0-1-amd64",
+  "accuracy": "usage",
+  "total_bytes": 84775474,
+  "map_count": 68,
+  "map_bytes": 80237106,
+  "program_count": 34,
+  "program_bytes": 4538368,
+  "program_translated_bytes": 2748416,
+  "program_jited_bytes": 1789952,
+  "scanned_fds": 149,
+  "maps": [
+    {"name": "flows_v4", "id": 812, "type": "Hash", "key_size": 20, "value_size": 104, "max_entries": 131072, "bytes": 25167584, "owner": "tc"},
+    {"name": "reply_l2_cache_", "id": 828, "type": "LRUHash", "key_size": 20, "value_size": 12, "max_entries": 131072, "bytes": 13632512, "owner": "tc"}
+  ],
+  "cpu": {"bpf_stats_enabled": false}
+}
+```
+
+示例取自内核 6.12、3.9 GB 内存、只有 TC 引擎带出口 NAT 的默认配置（`maps` 只列了前两项），与 `bpftool map show` 逐个 map 一致；读一次约 6 毫秒。`kernel.bpf_stats_enabled` 为 1 时 `cpu` 形如 `{"bpf_stats_enabled": true, "run_time_ns": 12357227, "run_count": 1507, "sampled_at_ns": 17047121588977}`。
+
+- `maps` 包含全部 map，按 `bytes` 从大到小；`owner` 为 `tc` 或 `xdp` 时属于该引擎当前加载的对象，空表示其他对象（插件流水线、监听器等）。引擎正在 reconcile 时不等待，这一次不标 owner
+- 没有 eBPF 的平台返回 `{}`
+- CLI：`veer show kernel-memory`
 
 ## 10. 统计接口
 

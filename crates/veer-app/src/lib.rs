@@ -48,6 +48,7 @@ pub mod kernel_bridge_neighbor_keepalive_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_bridge_path_hold_linux;
 pub mod kernel_capacity;
+pub mod kernel_memory;
 pub mod kernel_module_cli;
 #[cfg(not(all(target_os = "linux", feature = "veer_kfuncs")))]
 pub mod kernel_module_disabled;
@@ -77,6 +78,8 @@ pub mod kernel_load_settings_linux;
 pub mod kernel_local_nets_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_map_abi_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_memory_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
