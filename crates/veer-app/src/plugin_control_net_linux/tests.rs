@@ -883,3 +883,306 @@ fn root_plugin_control_net_addr_replace_idempotent() {
         subscription.close();
     });
 }
+
+// ---- net.qdisc (root qdiscs) ----
+
+/// The qdisc root tests run one at a time: the sch_cake one blocks module
+/// loading for the whole machine while it runs.
+static QDISC_ROOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tc_installed() -> bool {
+    veer_sys::cmdexec::look_path("tc").is_some()
+}
+
+/// The root qdisc of `dev` as `tc -j qdisc show` prints it.
+fn tc_root(dev: &str) -> serde_json::Value {
+    let out = Command::new("tc").args(["-j", "qdisc", "show", "dev", dev]).output().expect("run tc");
+    assert!(out.status.success(), "tc qdisc show dev {dev}: {}", String::from_utf8_lossy(&out.stderr));
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("tc -j output {:?}: {err}", String::from_utf8_lossy(&out.stdout)));
+    all.as_array()
+        .and_then(|items| items.iter().find(|item| item["root"] == serde_json::Value::Bool(true)).cloned())
+        .unwrap_or_else(|| panic!("no root qdisc on {dev} in {all}"))
+}
+
+fn tc(args: &[&str]) {
+    let out = Command::new("tc").args(args).output().expect("run tc");
+    assert!(out.status.success(), "tc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A veth pair, both ends up.
+fn add_up_veth(host: &str, peer: &str) {
+    let veth = netlink::Veth { peer_name: peer.into(), ..Default::default() };
+    netlink::link_add(&mut Link::new(LinkAttrs { name: host.into(), ..LinkAttrs::new() }, LinkKind::Veth(veth))).unwrap();
+    for name in [host, peer] {
+        netlink::link_set_up(&netlink::link_by_name(name).unwrap()).unwrap();
+    }
+}
+
+/// tc prints the cake bandwidth in bytes/s (or bits/s in some versions),
+/// "unlimited" for none.
+fn assert_tc_bandwidth(root: &serde_json::Value, bits_per_second: u64) {
+    let got = &root["options"]["bandwidth"];
+    if bits_per_second == 0 {
+        assert!(got.as_str() == Some("unlimited") || got.as_u64() == Some(0), "tc bandwidth {got}, want unlimited");
+    } else {
+        let got = got.as_u64().unwrap_or_else(|| panic!("tc bandwidth {got}"));
+        assert!(got == bits_per_second / 8 || got == bits_per_second, "tc bandwidth {got}, want {} B/s", bits_per_second / 8);
+    }
+}
+
+fn cake_request(interface: &str, cake: CakeOptions) -> crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest {
+    crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest { interface: interface.into(), kind: "cake".into(), cake, ..Default::default() }
+}
+
+/// Replaces with a plain cake; false (with the reason printed) when the
+/// kernel has none.
+fn cake_available(admin: &LinuxPluginControlNetAdmin, dev: &str) -> bool {
+    match admin.qdisc_replace(&cake_request(dev, CakeOptions::default())) {
+        Ok(()) => true,
+        Err(err) if format!("{err:#}").contains("module sch_cake is not available") => {
+            eprintln!("skipped: {err:#}");
+            false
+        }
+        Err(err) => panic!("replace with a plain cake: {err:#}"),
+    }
+}
+
+fn qdisc_root_of(admin: &LinuxPluginControlNetAdmin, dev: &str) -> crate::plugin_control_net_qdisc::PluginControlNetQdiscInfo {
+    let mut items = admin.qdisc_list(dev).unwrap_or_else(|err| panic!("qdisc list {dev}: {err:#}"));
+    assert_eq!(items.len(), 1, "{items:?}");
+    items.remove(0)
+}
+
+use veer_sys::netlink::qdisc::{self as tcq, CakeOptions};
+use crate::plugin_control_net_qdisc::PluginControlNetQdiscAdmin as _;
+
+/// Create, change (options not given go back to the default, in place),
+/// delete, each checked against `tc -j qdisc show` and the admin's list.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_cake_create_change_delete_matches_tc() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qda0", "qda1");
+        let admin = LinuxPluginControlNetAdmin::default();
+        assert_eq!(tc_root("qda0")["kind"], "noqueue");
+        let before = qdisc_root_of(&admin, "qda0");
+        assert!(before.is_default() && before.kind == "noqueue", "{before:?}");
+        if !cake_available(&admin, "qda0") {
+            return;
+        }
+        // Create with options.
+        let wanted = CakeOptions {
+            base_rate: 20_000_000 / 8,
+            diffserv_mode: tcq::CAKE_DIFFSERV_BESTEFFORT,
+            flow_mode: tcq::CAKE_FLOW_HOSTS,
+            overhead: 18,
+            raw: false,
+            rtt: 50_000,
+            target: 2_500,
+            mpu: 64,
+            ack_filter: tcq::CAKE_ACK_FILTER,
+            split_gso: false,
+            ..Default::default()
+        };
+        admin.qdisc_replace(&cake_request("qda0", wanted)).unwrap();
+        let root = tc_root("qda0");
+        assert_eq!(root["kind"], "cake", "{root}");
+        let handle = root["handle"].as_str().unwrap().to_string();
+        assert_tc_bandwidth(&root, 20_000_000);
+        let options = &root["options"];
+        assert_eq!(options["diffserv"], "besteffort", "{root}");
+        assert_eq!(options["flowmode"], "hosts", "{root}");
+        assert_eq!(options["rtt"], 50_000, "{root}");
+        assert_eq!(options["raw"], false, "{root}");
+        assert_eq!(options["overhead"], 18, "{root}");
+        assert_eq!(options["split_gso"], false, "{root}");
+        let listed = qdisc_root_of(&admin, "qda0");
+        assert_eq!(tcq::handle_string(listed.handle), handle);
+        assert_eq!(listed.cake, Some(wanted), "list reads back what was set");
+
+        // Change: only the bandwidth given; the rest returns to the
+        // defaults, the handle (and the counters) stay.
+        let changed = CakeOptions { base_rate: 10_000_000 / 8, ..Default::default() };
+        admin.qdisc_replace(&cake_request("qda0", changed)).unwrap();
+        let root = tc_root("qda0");
+        assert_eq!(root["handle"], handle.as_str(), "changed in place: {root}");
+        assert_tc_bandwidth(&root, 10_000_000);
+        let options = &root["options"];
+        assert_eq!(options["diffserv"], "diffserv3", "{root}");
+        assert_eq!(options["flowmode"], "triple-isolate", "{root}");
+        assert_eq!(options["rtt"], 100_000, "{root}");
+        assert_eq!(options["raw"], true, "{root}");
+        assert_eq!(options["overhead"], 0, "{root}");
+        assert_eq!(options["split_gso"], true, "{root}");
+        assert_eq!(qdisc_root_of(&admin, "qda0").cake, Some(changed));
+
+        // Delete: back to the default; again: nothing to delete.
+        let listed = qdisc_root_of(&admin, "qda0");
+        assert!(admin.qdisc_delete("qda0", listed.handle).unwrap());
+        assert_eq!(tc_root("qda0")["kind"], "noqueue");
+        assert!(!admin.qdisc_delete("qda0", listed.handle).unwrap());
+        assert!(qdisc_root_of(&admin, "qda0").is_default());
+    });
+}
+
+fn qdisc_test_host(interfaces: &[&str]) -> (std::sync::Arc<crate::plugin_control_runtime::PluginControlHost>, crate::db::test_support::TestDb) {
+    let mut plugin = crate::model::LoadedPlugin::default();
+    plugin.plugin_manifest_id = "probe".into();
+    plugin.plugin_manifest__control = Some(Box::new(crate::model::PluginControl {
+        main: "control.js".into(),
+        permissions: ["net.admin"].iter().map(|p| p.to_string()).collect(),
+        net_access: vec![crate::model::PluginNetAccess {
+            interfaces: interfaces.iter().map(|i| i.to_string()).collect(),
+            operations: ["qdisc.read", "qdisc.write"].iter().map(|o| o.to_string()).collect(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    }));
+    let host = crate::plugin_control_runtime::PluginControlHost::new_unbound(plugin);
+    host.install().unwrap();
+    let db = crate::db::test_support::open_test_db();
+    host.set_db(Some(db.db.clone()));
+    host.state.lock().net_admin = Some(std::sync::Arc::new(LinuxPluginControlNetAdmin::default()));
+    (host, db)
+}
+
+fn qdisc_host_call(host: &crate::plugin_control_runtime::PluginControlHost, method: &str, args: serde_json::Value) -> std::result::Result<serde_json::Value, String> {
+    let args: veer_gocompat::json::GoValue = veer_gocompat::json::from_slice(args.to_string().as_bytes()).unwrap();
+    let veer_gocompat::json::GoValue::Array(args) = args else { panic!("args must be an array") };
+    match host.call_plugin_host_method(method, args) {
+        Ok((_, true)) => Ok(serde_json::Value::Null),
+        Ok((value, false)) => Ok(serde_json::from_slice(&veer_gocompat::json::marshal(&value).unwrap()).unwrap()),
+        Err(err) => Err(format!("{err:#}")),
+    }
+}
+
+/// `net.qdisc.list` without and with stats after traffic through the cake:
+/// the counters and the per-tin ones grow.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_list_stats_after_traffic() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qdb0", "qdb1");
+        let admin = LinuxPluginControlNetAdmin::default();
+        if !cake_available(&admin, "qdb0") {
+            return;
+        }
+        assert!(admin.qdisc_delete("qdb0", qdisc_root_of(&admin, "qdb0").handle).unwrap());
+        let (host, _db) = qdisc_test_host(&["qdb*"]);
+        let item = qdisc_host_call(&host, "net.qdisc.replace", serde_json::json!([{"interface": "qdb0", "kind": "cake", "options": {"bandwidth_bps": 100_000_000}}])).unwrap();
+        assert_eq!(item["owned"], true, "{item}");
+        // Packets out of qdb0: a local address and a permanent neighbour
+        // that does not answer.
+        admin.addr_replace(&PluginControlNetAddrRequest { interface: "qdb0".into(), cidr: "192.0.2.1/24".into(), ..Default::default() }).unwrap();
+        admin
+            .neigh_replace(&PluginControlNetNeighRequest {
+                interface: "qdb0".into(),
+                ip: "192.0.2.2".into(),
+                mac: "02:00:00:00:00:02".into(),
+                state: "permanent".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let socket = std::net::UdpSocket::bind("192.0.2.1:0").unwrap();
+        for _ in 0..50 {
+            socket.send_to(&[0u8; 200], "192.0.2.2:9").unwrap();
+        }
+        let plain = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0"}])).unwrap();
+        let first = &plain["items"][0];
+        assert!(first.get("stats").is_none() && first["kind"] == "cake" && first["owned"] == true, "{plain}");
+        assert_eq!(first["options"]["bandwidth_bps"], 100_000_000, "{plain}");
+        let listed = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0", "stats": true}])).unwrap();
+        let stats = &listed["items"][0]["stats"];
+        assert!(stats["packets"].as_u64().unwrap() >= 50, "{listed}");
+        assert!(stats["bytes"].as_u64().unwrap() >= 50 * 200, "{listed}");
+        let tins = stats["cake"]["tins"].as_array().unwrap_or_else(|| panic!("no tins: {listed}"));
+        assert_eq!(tins.len(), 3, "diffserv3 has three tins: {listed}");
+        let sent: u64 = tins.iter().map(|tin| tin["sent_packets"].as_u64().unwrap()).sum();
+        assert!(sent >= 50, "{listed}");
+        assert_eq!(tins[1]["threshold_rate_bps"], 100_000_000, "best effort tin at the full rate: {listed}");
+        // Every interface the plugin may read: the pair, nothing else.
+        let all = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([])).unwrap();
+        let names: Vec<&str> = all["items"].as_array().unwrap().iter().map(|item| item["interface"].as_str().unwrap()).collect();
+        assert_eq!(names, ["qdb0", "qdb1"], "{all}");
+        assert_eq!(qdisc_host_call(&host, "net.qdisc.delete", serde_json::json!([{"interface": "qdb0"}])).unwrap(), true);
+    });
+}
+
+/// A root added by hand is refused, stays, and delete leaves it.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_refuses_a_hand_made_root() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qdc0", "qdc1");
+        tc(&["qdisc", "add", "dev", "qdc0", "root", "fq_codel"]);
+        let handle = tc_root("qdc0")["handle"].as_str().unwrap().to_string();
+        let (host, db) = qdisc_test_host(&["qdc*"]);
+        let err = qdisc_host_call(&host, "net.qdisc.replace", serde_json::json!([{"interface": "qdc0", "kind": "cake"}])).unwrap_err();
+        assert_eq!(err, format!("net.qdisc.replace: qdc0 has a root qdisc fq_codel {handle} that this plugin did not set; refusing to replace it"));
+        assert_eq!(qdisc_host_call(&host, "net.qdisc.delete", serde_json::json!([{"interface": "qdc0"}])).unwrap(), false);
+        let root = tc_root("qdc0");
+        assert_eq!((root["kind"].as_str(), root["handle"].as_str()), (Some("fq_codel"), Some(handle.as_str())));
+        assert!(veer_store::get_plugin_owned_resources(&db.db, "").unwrap().is_empty());
+    });
+}
+
+/// Restores /proc/sys/kernel/modprobe when dropped.
+struct ModprobePath(String);
+
+impl Drop for ModprobePath {
+    fn drop(&mut self) {
+        let _ = std::fs::write("/proc/sys/kernel/modprobe", &self.0);
+    }
+}
+
+/// Without sch_cake the replace fails with the design's message. Module
+/// loading is blocked for the test (kernel.modprobe = /bin/false, restored
+/// after); skipped when cake is built in or the module cannot be unloaded.
+#[test]
+#[ignore = "needs root: blocks module loading for the machine while it runs"]
+fn root_qdisc_without_sch_cake_reports_it() {
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
+    let builtin = std::fs::read_to_string(format!("/lib/modules/{release}/modules.builtin")).unwrap_or_default();
+    if builtin.lines().any(|line| line.ends_with("/sch_cake.ko")) {
+        eprintln!("skipped: sch_cake is built into this kernel");
+        return;
+    }
+    let loaded = std::fs::read_to_string("/proc/modules").unwrap_or_default().lines().any(|line| line.starts_with("sch_cake "));
+    if loaded {
+        let out = Command::new("rmmod").arg("sch_cake").output();
+        if !matches!(&out, Ok(out) if out.status.success()) {
+            eprintln!("skipped: sch_cake is loaded and cannot be unloaded: {out:?}");
+            return;
+        }
+    }
+    let previous = std::fs::read_to_string("/proc/sys/kernel/modprobe").expect("read kernel.modprobe");
+    let guard = ModprobePath(previous.trim().to_string());
+    std::fs::write("/proc/sys/kernel/modprobe", "/bin/false").expect("set kernel.modprobe");
+    let result = in_new_netns(|| {
+        add_up_veth("qdd0", "qdd1");
+        LinuxPluginControlNetAdmin::default().qdisc_replace(&cake_request("qdd0", CakeOptions::default()))
+    });
+    drop(guard);
+    if loaded {
+        let _ = Command::new("modprobe").arg("sch_cake").output();
+    }
+    let err = result.expect_err("replace without sch_cake");
+    assert_eq!(format!("{err:#}"), "the kernel has no cake qdisc (module sch_cake is not available)");
+}

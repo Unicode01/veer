@@ -785,7 +785,7 @@ pub fn normalize_plugin_net_operations(values: &[String]) -> Result<GoSlice<Stri
         }
         if !valid_plugin_net_operation(&value) {
             return Err(anyhow!(
-                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp",
+                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp",
                 quote(&value)
             ));
         }
@@ -1631,6 +1631,8 @@ pub fn valid_plugin_net_operation(value: &str) -> bool {
             | "link.state"
             | "neigh.read"
             | "neigh.write"
+            | "qdisc.read"
+            | "qdisc.write"
             | "route.write"
             | "rule.write"
             | "tcp"

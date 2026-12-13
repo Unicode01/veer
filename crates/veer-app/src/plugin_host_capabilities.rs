@@ -55,7 +55,7 @@ fn appended(values: &[&str]) -> GoSlice<String> {
 
 /// Go `mustBuildPluginHostControlCapabilities`.
 fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapability> {
-    let mut capabilities: Vec<PluginHostControlCapability> = Vec::with_capacity(179);
+    let mut capabilities: Vec<PluginHostControlCapability> = Vec::with_capacity(182);
     let mut add = |methods: &[&str], options: Options| {
         let phases = if options.phases.is_empty() { RUNTIME } else { options.phases };
         let contexts = if options.contexts.is_empty() { MAIN_AND_WORKER } else { options.contexts };
@@ -241,6 +241,9 @@ fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapabil
             "net.neigh.delete",
             "net.neigh.transaction",
             "net.bridge.fdb.list",
+            "net.qdisc.list",
+            "net.qdisc.replace",
+            "net.qdisc.delete",
         ],
         Options { permissions: &["net.admin"], conditional_permissions: NAMESPACE_CONDITIONAL, ..o() },
     );
@@ -304,7 +307,7 @@ mod tests {
     #[test]
     fn table_has_every_method_once_and_sorted() {
         let table = plugin_host_control_capability_table();
-        assert_eq!(table.len(), 179);
+        assert_eq!(table.len(), 182);
         assert!(table.windows(2).all(|pair| pair[0].method < pair[1].method));
         let kv = table.iter().find(|c| c.method == "kv.get").unwrap();
         assert_eq!(kv.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["kv"]);

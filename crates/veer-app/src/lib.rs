@@ -188,6 +188,7 @@ pub mod plugin_control_net_locks;
 pub mod plugin_control_net_offloads_linux;
 #[cfg(not(target_os = "linux"))]
 pub mod plugin_control_net_other;
+pub mod plugin_control_net_qdisc;
 pub mod plugin_control_net_scope;
 pub mod plugin_control_netns;
 #[cfg(target_os = "linux")]

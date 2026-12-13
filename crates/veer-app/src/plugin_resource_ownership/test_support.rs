@@ -230,6 +230,10 @@ impl PluginControlNetAdmin for WrappedNetAdmin {
         Ok(())
     }
 
+    fn qdisc_admin(&self) -> Option<&dyn crate::plugin_control_net_qdisc::PluginControlNetQdiscAdmin> {
+        self.inner.qdisc_admin()
+    }
+
     delegate! {
         link_get(name: &str) -> Result<PluginControlNetLinkInfo>;
         link_list() -> Result<Vec<PluginControlNetLinkInfo>>;

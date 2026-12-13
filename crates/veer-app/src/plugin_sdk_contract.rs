@@ -21,8 +21,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// action `read_only` field, `VeerPluginHost.readOnly` and
 /// `onReadOnlyChange`). 23: zip archives for process binaries
 /// (`control.process_binaries.zip.v1`) and the `{config.json}` process
-/// argument (`control.process.config_json.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 23;
+/// argument (`control.process.config_json.v1`). 24: `net.qdisc.list`,
+/// `net.qdisc.replace`, `net.qdisc.delete` and the `net_access`
+/// operations `qdisc.read` and `qdisc.write`.
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 24;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -187,7 +189,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 179);
+        assert_eq!(decoded.control.capabilities.len(), 182);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

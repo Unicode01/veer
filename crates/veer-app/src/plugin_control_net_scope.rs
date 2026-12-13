@@ -21,6 +21,8 @@ use crate::plugin_control_net::{
     PluginControlNetVLANResult, PluginControlNetVRFRequest, PluginControlNetVRFResult, PluginControlNetVethRequest, PluginControlNetVethResult,
 };
 
+use crate::plugin_control_net_qdisc::{PluginControlNetQdiscAdmin, PluginControlNetQdiscInfo, PluginControlNetQdiscRequest};
+
 /// Go `pluginControlNetNamespaceRunner`: runs one bounded control-plane
 /// operation in a named network namespace. Implementations must leave the
 /// caller's namespace as it was (§3 of the conventions: on a thread that
@@ -264,6 +266,43 @@ impl PluginControlNetAdmin for ScopedPluginControlNetAdmin {
     /// `pluginControlNetReadAdmin` whatever its base is.
     fn read_admin(&self) -> Option<&dyn PluginControlNetReadAdmin> {
         Some(self)
+    }
+
+    /// Whatever its base is; an operation fails when the base has none.
+    fn qdisc_admin(&self) -> Option<&dyn PluginControlNetQdiscAdmin> {
+        Some(self)
+    }
+}
+
+impl PluginControlNetQdiscAdmin for ScopedPluginControlNetAdmin {
+    fn qdisc_list(&self, interface: &str) -> Result<Vec<PluginControlNetQdiscInfo>> {
+        self.run(|base| match base.qdisc_admin() {
+            Some(qdisc) => qdisc.qdisc_list(interface),
+            None => Err(anyhow!("qdisc control is unavailable")),
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|mut item| {
+                    item.namespace = self.namespace.clone();
+                    item
+                })
+                .collect()
+        })
+    }
+
+    fn qdisc_replace(&self, req: &PluginControlNetQdiscRequest) -> Result<()> {
+        self.run(|base| match base.qdisc_admin() {
+            Some(qdisc) => qdisc.qdisc_replace(req),
+            None => Err(anyhow!("qdisc control is unavailable")),
+        })
+    }
+
+    fn qdisc_delete(&self, interface: &str, handle: u32) -> Result<bool> {
+        self.run(|base| match base.qdisc_admin() {
+            Some(qdisc) => qdisc.qdisc_delete(interface, handle),
+            None => Err(anyhow!("qdisc control is unavailable")),
+        })
     }
 }
 

@@ -272,6 +272,7 @@ fn probe_args(method: &str) -> String {
         ("net.link.setOffloads", r#""veer0", {"gro": true}"#),
         ("net.rule.replace", r#"{"family": "ipv4", "priority": 100, "table": 100}"#),
         ("net.rule.delete", r#"{"family": "ipv4", "priority": 100, "table": 100}"#),
+        ("net.qdisc.replace", r#"{"interface": "veer0", "kind": "cake"}"#),
     ];
     if let Some((_, args)) = table.iter().find(|(name, _)| *name == method) {
         return args.to_string();
@@ -310,7 +311,7 @@ fn probe_plugin_host_capability(db: &veer_store::Db, permissions: &[&str], regis
         interfaces: strings(&["*"]),
         operations: strings(&[
             "addr.write", "bridge.fdb.read", "dns", "http", "l2", "link.create", "link.delete", "link.master", "link.offload", "link.read",
-            "link.state", "neigh.read", "neigh.write", "route.write", "rule.write", "tcp", "tuntap", "udp",
+            "link.state", "neigh.read", "neigh.write", "qdisc.read", "qdisc.write", "route.write", "rule.write", "tcp", "tuntap", "udp",
         ]),
         remote_cidrs: strings(&["0.0.0.0/0", "::/0"]),
         ..Default::default()

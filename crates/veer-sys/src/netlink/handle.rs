@@ -11,7 +11,7 @@ use anyhow::{anyhow, Result};
 
 use super::nl::{self, NetlinkRequest, RtAttr};
 use super::socket::{self, NetlinkSocket, SocketHandle};
-use super::{addr, genl, link, neigh, route, rule};
+use super::{addr, genl, link, neigh, qdisc, route, rule};
 use super::{Addr, Errno, GenlFamily, Link, LinkKind, LinkNotFoundError, Ndmsg, Neigh, Route, RouteGetOptions, Rule, FAMILY_ALL};
 
 /// Go `netlink.Handle`. [`Handle::pkg`] is the package handle the free
@@ -625,6 +625,38 @@ impl Handle {
         let msgs = self.execute(&mut req, nl::NETLINK_GENERIC, 0)?;
         genl::parse_families(&msgs)
     }
+
+    // ---- qdiscs (not in the Go library) ----
+
+    /// Every qdisc of the namespace (`tc qdisc show`); entries that fail
+    /// to parse are skipped.
+    pub fn qdisc_list(&self) -> Result<Vec<qdisc::Qdisc>> {
+        let mut req = qdisc::qdisc_list_request();
+        let msgs = self.execute(&mut req, nl::NETLINK_ROUTE, nl::RTM_NEWQDISC)?;
+        Ok(msgs.iter().filter_map(|m| qdisc::qdisc_deserialize(m).ok()).collect())
+    }
+
+    /// The root qdisc of the link (every link has one; a link without a
+    /// queue shows `noqueue`). `None` if the dump has none for it.
+    pub fn qdisc_root(&self, ifindex: i32) -> Result<Option<qdisc::Qdisc>> {
+        Ok(self.qdisc_list()?.into_iter().find(|q| q.ifindex == ifindex && q.parent == qdisc::TC_H_ROOT))
+    }
+
+    /// `tc qdisc replace dev <ifindex> root <kind> <options>`, see
+    /// [`qdisc::qdisc_replace_request`].
+    pub fn qdisc_replace_root(&self, ifindex: i32, kind: &str, options: Option<RtAttr>) -> Result<()> {
+        let mut req = qdisc::qdisc_replace_request(ifindex, kind, options);
+        self.execute(&mut req, nl::NETLINK_ROUTE, 0)?;
+        Ok(())
+    }
+
+    /// `tc qdisc del dev <ifindex> root handle <handle>`, see
+    /// [`qdisc::qdisc_delete_request`].
+    pub fn qdisc_delete_root(&self, ifindex: i32, handle: u32) -> Result<()> {
+        let mut req = qdisc::qdisc_delete_request(ifindex, handle);
+        self.execute(&mut req, nl::NETLINK_ROUTE, 0)?;
+        Ok(())
+    }
 }
 
 /// Go `NeighDeserialize` with the package handle's `LinkByIndex` lookup for
@@ -753,6 +785,14 @@ pkg_fns! {
     fn genl_family_get(name: &str) -> Result<GenlFamily>;
     /// Go `netlink.GenlFamilyList`.
     fn genl_family_list() -> Result<Vec<GenlFamily>>;
+    /// [`Handle::qdisc_list`].
+    fn qdisc_list() -> Result<Vec<qdisc::Qdisc>>;
+    /// [`Handle::qdisc_root`].
+    fn qdisc_root(ifindex: i32) -> Result<Option<qdisc::Qdisc>>;
+    /// [`Handle::qdisc_replace_root`].
+    fn qdisc_replace_root(ifindex: i32, kind: &str, options: Option<RtAttr>) -> Result<()>;
+    /// [`Handle::qdisc_delete_root`].
+    fn qdisc_delete_root(ifindex: i32, handle: u32) -> Result<()>;
 }
 
 /// Go `netlink.LinkSetXdpFdWithFlags`: always through the package handle

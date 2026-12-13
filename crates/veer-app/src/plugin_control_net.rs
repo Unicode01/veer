@@ -105,6 +105,11 @@ pub trait PluginControlNetAdmin: Send + Sync {
         None
     }
 
+    /// The root qdisc operations (`net.qdisc.*`, not in Go).
+    fn qdisc_admin(&self) -> Option<&dyn crate::plugin_control_net_qdisc::PluginControlNetQdiscAdmin> {
+        None
+    }
+
     /// Go `admin.(pluginControlNetNamespaceRunner)`.
     fn namespace_runner(&self) -> Option<&dyn PluginControlNetNamespaceRunner> {
         None

@@ -1036,7 +1036,7 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 ## 网络管理权限
 
-`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
+`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限；接口 root qdisc 的读取和修改分别使用 `qdisc.read` 和 `qdisc.write`。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
 
 每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`tcp` 或 `udp` 的远端。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
 
@@ -1098,6 +1098,25 @@ let fdb = host.call("net.bridge.fdb.list", json!([{"interface": "br-lan", "limit
 
 邻居项包含 `namespace/interface/ip/mac/family/state/vlan/flags/flags_ext/type`，FDB 项包含 `namespace/interface/bridge/mac/state/vlan/flags/flags_ext/type`。读取使用 netlink 控制面快照，不进入数据面热路径；命名 namespace 仍需 `net.namespace` 与对应 `namespace_access`。
 
+### 接口队列（root qdisc）
+
+`net.qdisc.list`、`net.qdisc.replace`、`net.qdisc.delete` 管理接口的 root qdisc，只支持白名单里的种类，目前只有 `cake`。不提供 class、filter 和 ingress qdisc，也不接受任意 netlink 属性。三个方法要求 `net.admin`，`list` 要求接口上的 `qdisc.read`，`replace`/`delete` 要求 `qdisc.write`；命名 namespace 同样需要 `net.namespace` 与 `namespace_access`。宿主自己的 TC 程序挂在 `clsact` 上，与 root qdisc 互不影响。
+
+- `net.qdisc.list({interface?, stats?, namespace?})` 返回 `{items}`，每项是一个接口的 root qdisc：`namespace/interface/ifindex/kind/handle/owned`，`handle` 是 `tc` 的写法（`8001:`、内核默认的为 `0:`）。`owned` 表示这是本插件设置的。白名单内的种类另有 `options`（与 `replace` 的选项同名，原样传回 `replace` 得到同样的状态）。`stats: true` 时加 `stats`：`bytes/packets/drops/overlimits/requeues/backlog_bytes/backlog_packets`，cake 另有 `stats.cake`：`capacity_estimate_bps/memory_used/memory_limit` 和每个 tin 一项的 `tins`（`threshold_rate_bps/sent_bytes/sent_packets/dropped_packets/ecn_marked_packets/backlog_bytes/peak_delay_us/avg_delay_us/base_delay_us/sparse_flows/bulk_flows/unresponsive_flows`）。省略 `interface` 时列出所有有 `qdisc.read` 的接口。
+- `net.qdisc.replace({interface, kind, options?, namespace?})` 设置 root qdisc，返回设置之后的那一项。`options` 是整体值，不是合并：没给的选项回到默认值。同种类的 root 由内核原地修改（handle 和计数不变）。
+- `net.qdisc.delete({interface, namespace?})` 删除本插件设置的 root qdisc，内核随后换回默认的；返回 `true`，没有本插件的 qdisc 时返回 `false`。
+
+cake 的选项（未给的取括号里的默认值）：`bandwidth_bps` 整数 bit/s，0…10¹²（0，不限速；内核按 byte/s 保存，向下取整）；`diffserv` 为 `besteffort/diffserv3/diffserv4/diffserv8/precedence`（`diffserv3`）；`flow_mode` 为 `flowblind/srchost/dsthost/hosts/flows/dual-srchost/dual-dsthost/triple-isolate`（`triple-isolate`）；`nat` 布尔（false，需要内核有 conntrack）；`ack_filter` 为 `off/on/aggressive`（`off`）；`overhead` 整数 -64…256；`mpu` 整数 0…256（0）；`link_layer` 为 `none/atm/ptm`（`none`）；`raw` 布尔；`rtt_us` 整数 1000…1000000（100000，target 取它的 1/20）；`memory_limit` 字节，0 表示自动，否则 65536…268435456（0）；`wash`、`ingress`、`autorate_ingress` 布尔（false）；`split_gso` 布尔（true）；`fwmark` 整数 0…4294967295（0）。给了 `overhead` 就开启开销补偿（即 `raw: false`），两者都不给时是内核默认的 `raw`；`raw: true` 只能配 `overhead` 0 或不给。不认识的选项、类型不对、越界的值都会报错并指出是哪一项。
+
+所有权：`replace` 只接手内核默认的 root（handle 主号为 0，例如 `noqueue`、`pfifo_fast`、`fq_codel`、`mq`）或本插件之前设置的；管理员手工添加的、其他插件设置的一律拒绝，错误里写明现在的种类和 handle。宿主先写租约（类型 `net.link.qdisc`，键 `<接口>/qdisc`，原值“内核默认”）再改内核，内核拒绝时撤掉这次新写的租约。插件禁用、卸载或 `net.lease.restore` 时删掉它名下的 root qdisc；接口被删后重建（ifindex、种类或 MAC 变化）或跨 boot 时旧租约作废，不碰新接口。本插件创建的接口不写租约，`replace` 也不检查现有的 root。内核没有 cake 时，`replace` 报 `net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)`。
+
+```rust
+host.call("net.qdisc.replace", json!([{"interface": "eth0", "kind": "cake",
+    "options": {"bandwidth_bps": 20_000_000, "nat": true, "overhead": 18}}]))?;
+let items = host.call("net.qdisc.list", json!([{"interface": "eth0", "stats": true}]))?;
+let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
+```
+
 ### 受控 network namespace 与 TUN/TAP
 
 插件不能直接调用 `setns`、打开 `/dev/net/tun` 或获得设备 FD。主进程提供 `net.namespace.get/list/ensure/delete/release/owned` 与 `net.tuntap.ensure/close/read/write/list/owned`；只有插件创建且持有 ownership 的 namespace 可以删除，使用白名单内已有 namespace 不会自动取得所有权。`net.link/addr/route/rule/neigh` 请求以及 `net.l2/udp/socket` 请求都可带 `namespace`；Socket 和 Raw L2 FD 在目标 namespace 内创建，之后由宿主持有。批量路由、规则或邻居事务的所有成员必须位于同一 namespace，避免伪装成跨 namespace 原子提交。
@@ -1131,7 +1150,7 @@ host.call("net.route.replace", json!([{"namespace": ns["name"], "dst": "192.0.2.
 
 `read/write` 每次只处理一个最大 65535 字节的包，读取最长等待 15 秒，适合协议协商、诊断和低频控制流量。它经过插件 IPC，不应用作 VPN、PPPoE 或隧道的逐包转发路径；生产数据面应由 TC/eBPF object 处理，控制面只维护状态机和 map。宿主保留 FD，并用内部唤醒通道保证插件禁用不会等待长轮询超时。
 
-插件创建的 bridge/veth/dummy/macvlan，以及对已有接口 master、up/down、MTU、ARP、promiscuous、offload、GSO、地址和路由的修改都会写入宿主资源租约。租约按属性互斥，记录首次修改前的值和 Linux boot ID；插件禁用、卸载或加载失败时按依赖顺序恢复，同名接口 identity 已变化或系统已跨 boot 时只丢弃旧租约，不会修改新设备。插件主动把属性、地址或自己新增的路由恢复到原值时租约自动释放。`net.lease.list()` 可读取本插件当前租约；`net.lease.restore(type, key)` 会恢复并释放指定租约，失败时保留记录供重试。`net.link.delete()` 只允许删除本插件通过 ensure API 创建并持有的 link，不能凭接口白名单删除宿主或其他插件的设备。
+插件创建的 bridge/veth/dummy/macvlan，以及对已有接口 master、up/down、MTU、ARP、promiscuous、offload、GSO、root qdisc、地址和路由的修改都会写入宿主资源租约。租约按属性互斥，记录首次修改前的值和 Linux boot ID；插件禁用、卸载或加载失败时按依赖顺序恢复，同名接口 identity 已变化或系统已跨 boot 时只丢弃旧租约，不会修改新设备。插件主动把属性、地址或自己新增的路由恢复到原值时租约自动释放。`net.lease.list()` 可读取本插件当前租约；`net.lease.restore(type, key)` 会恢复并释放指定租约，失败时保留记录供重试。`net.link.delete()` 只允许删除本插件通过 ensure API 创建并持有的 link，不能凭接口白名单删除宿主或其他插件的设备。
 
 `net.link.ensureVeth()` 的 `peer_internal: true` 把 peer 端标记为内部管道（例如 WAN 边界的 pipeline 端）：只要本插件仍持有这对 veth，且接口 identity 与租约一致，WebUI 和 `GET /api/interfaces`、宿主网络拓扑接口就不列出它；`include_internal=true` 仍可查询。标记写在所有权记录里，对已存在的 veth 再次调用时按最新值更新，旧宿主会忽略该字段。宿主不读取插件自己的资源记录来判断接口用途。
 

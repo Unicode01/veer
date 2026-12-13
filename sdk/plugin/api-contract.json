@@ -1,5 +1,5 @@
 {
-  "version": 23,
+  "version": 24,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -1758,6 +1758,60 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "net.qdisc.delete",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.qdisc.list",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.qdisc.replace",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "net.route.delete",
         "permissions": [
           "net.admin"
@@ -3231,6 +3285,9 @@
     "net.neigh.replace",
     "net.neigh.transaction",
     "net.prefix.subnet",
+    "net.qdisc.delete",
+    "net.qdisc.list",
+    "net.qdisc.replace",
     "net.route.delete",
     "net.route.replace",
     "net.route.transaction",

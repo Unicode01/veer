@@ -428,6 +428,7 @@ impl PluginControlHost {
         let bridge = vm.new_object();
         set(&bridge, "fdb", object(&[("list", Self::net_bridge_fdb_list)])?)?;
         set(&net, "bridge", bridge)?;
+        set(&net, "qdisc", object(&[("list", Self::net_qdisc_list), ("replace", Self::net_qdisc_replace), ("delete", Self::net_qdisc_delete)])?)?;
 
         let timer = object(&[
             ("setTimeout", Self::timer_set_timeout),

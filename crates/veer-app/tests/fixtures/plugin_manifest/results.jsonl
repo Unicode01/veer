@@ -128,7 +128,7 @@
 {"op":"manifest","name":"pipeline: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"pipeline: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"pipeline: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"pipeline: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"pipeline: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"pipeline: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"pipeline: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"pipeline: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
@@ -228,7 +228,7 @@
 {"op":"manifest","name":"js: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"js: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"js: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"js: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"js: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"js: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"js: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"js: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
@@ -328,7 +328,7 @@
 {"op":"manifest","name":"native: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"native: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"native: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"native: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"native: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"native: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"native: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"native: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
