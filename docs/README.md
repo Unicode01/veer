@@ -265,6 +265,7 @@ Authorization: Bearer <web_token>
   - Full Cone 映射对所有对端开放，仍然独占端口：有共享映射的端口不会分给 Full Cone。端口上最后一条共享映射结束后，维护任务先把端口标为回收中，下一轮仍无映射才删除记录，之后端口才能分给 Full Cone
   - `kernel_nat_ports_map_limit` 同时决定端口记录表和共享映射表的容量，共享映射每条连接占一项；运行时视图的 `nat_map_entries` 统计映射数（独占端口加共享映射），见 API 文档
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
+- `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
 - `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.md)。启动时读取，改动后重启（热重启即可）生效

@@ -143,7 +143,12 @@ impl KernelHotRestartMapState {
     pub fn from_map_state(state: hotrestart::MapState) -> KernelHotRestartMapState {
         KernelHotRestartMapState {
             replacements: state.replacements,
-            actual_capacities: KernelMapCapacities { rules: state.actual.rules, flows: state.actual.flows, nat_ports: state.actual.nat_ports },
+            actual_capacities: KernelMapCapacities {
+                rules: state.actual.rules,
+                flows: state.actual.flows,
+                nat_ports: state.actual.nat_ports,
+                ipv6: state.actual.ipv6,
+            },
             old_stats_map: state.old_stats_map,
             tc_flow_migration_flags: state.tc_flow_migration_flags,
             xdp_flow_migration_flags: state.xdp_flow_migration_flags,
@@ -954,7 +959,7 @@ impl MapSource for TrackedKernelHotRestartMapSource<'_> {
 
 /// The capacities as veer-ebpf takes them.
 fn loader_capacities(c: &KernelMapCapacities) -> veer_ebpf::capacity::MapCapacities {
-    veer_ebpf::capacity::MapCapacities { rules: c.rules, flows: c.flows, nat_ports: c.nat_ports }
+    veer_ebpf::capacity::MapCapacities { rules: c.rules, flows: c.flows, nat_ports: c.nat_ports, ipv6: c.ipv6 }
 }
 
 /// Go `buildTCKernelHotRestartMapState` (veer-ebpf's `build_tc_state`).

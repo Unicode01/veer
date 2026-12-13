@@ -147,6 +147,51 @@ pub fn with_kernel_adaptive_map_profile_for_test<R>(profile: KernelAdaptiveMapPr
     f()
 }
 
+// ---- the IPv6 maps on demand (not in Go) ----
+
+/// Whether a map of `max_entries` is a one-entry placeholder
+/// (kernelcap::OLD_BANK_PLACEHOLDER_ENTRIES).
+pub fn kernel_map_is_placeholder(max_entries: u32) -> bool {
+    max_entries as i64 <= kernelcap::OLD_BANK_PLACEHOLDER_ENTRIES
+}
+
+/// Whether an engine's IPv6 flow and NAT maps are the placeholders of a
+/// runtime without IPv6 rules (config `kernel_ipv6_maps` off): flows_v6
+/// and every other IPv6 flow and NAT map present (`other_v6`, active and
+/// old banks) hold one entry while flows_v4 holds more. Arguments are
+/// max_entries, None for a map the object lacks.
+pub fn kernel_ipv6_maps_are_placeholders(flows_v4: Option<u32>, flows_v6: Option<u32>, other_v6: &[Option<u32>]) -> bool {
+    let Some(flows_v6) = flows_v6 else { return false };
+    kernel_map_is_placeholder(flows_v6)
+        && other_v6.iter().flatten().all(|c| kernel_map_is_placeholder(*c))
+        && flows_v4.is_none_or(|c| !kernel_map_is_placeholder(c))
+}
+
+/// Whether an engine's IPv6 maps are sized for IPv6 rules: rules_v6 and
+/// flows_v6 hold more than a placeholder, and nat_ports_v6 too unless
+/// nat_ports_v4 is a placeholder as well (an engine without NAT). None for
+/// an object without rules_v6 or flows_v6. Arguments are max_entries.
+pub fn kernel_ipv6_maps_sized(rules_v6: Option<u32>, flows_v6: Option<u32>, nat_v4: Option<u32>, nat_v6: Option<u32>) -> Option<bool> {
+    let (rules_v6, flows_v6) = (rules_v6?, flows_v6?);
+    let nat_sized = nat_v6.is_none_or(|c| !kernel_map_is_placeholder(c)) || nat_v4.is_none_or(kernel_map_is_placeholder);
+    Some(!kernel_map_is_placeholder(rules_v6) && !kernel_map_is_placeholder(flows_v6) && nat_sized)
+}
+
+/// The maintenance budget of each family (IPv4, IPv6): split in half when
+/// both have flow maps to walk, else all to the one that has. The IPv6
+/// maps count only when they are not placeholders (the walks see them
+/// through KernelRuntimeMapRefs::without_ipv6_placeholders).
+pub fn kernel_flow_maintenance_family_budgets(base_budget: i64, have_v4: bool, have_v6: bool) -> (i64, i64) {
+    match (have_v4, have_v6) {
+        (true, true) => {
+            let v4_budget = (base_budget / 2).max(1);
+            (v4_budget, base_budget - v4_budget)
+        }
+        (false, true) => (0, base_budget),
+        _ => (base_budget, 0),
+    }
+}
+
 // ---- kernel_capacity_linux.go ----
 
 #[cfg(target_os = "linux")]
@@ -193,7 +238,9 @@ mod linux {
         }
     }
 
-    /// Go `desiredKernelMapCapacitiesWithOccupancy`.
+    /// Go `desiredKernelMapCapacitiesWithOccupancy`. `ipv6_maps`: the
+    /// IPv6 rule, flow and NAT maps are sized (an IPv6 rule needs them, or
+    /// config `kernel_ipv6_maps`), else they are placeholders.
     #[allow(clippy::too_many_arguments)]
     pub fn desired_kernel_map_capacities_with_occupancy(
         rules_configured_limit: i64,
@@ -204,6 +251,7 @@ mod linux {
         include_nat: bool,
         adaptive_flows: bool,
         adaptive_nat: bool,
+        ipv6_maps: bool,
     ) -> KernelMapCapacities {
         kernelcap::desired_map_capacities_with_occupancy(
             rules_configured_limit,
@@ -214,6 +262,7 @@ mod linux {
             include_nat,
             adaptive_flows,
             adaptive_nat,
+            ipv6_maps,
             current_kernel_adaptive_map_profile(),
         )
     }
@@ -230,6 +279,7 @@ mod linux {
         include_nat: bool,
         adaptive_flows: bool,
         adaptive_nat: bool,
+        ipv6_maps: bool,
     ) -> Result<KernelMapCapacities> {
         kernelcap::apply_map_capacities_with_occupancy(
             &mut SpecMaps(spec),
@@ -241,9 +291,16 @@ mod linux {
             include_nat,
             adaptive_flows,
             adaptive_nat,
+            ipv6_maps,
             current_kernel_adaptive_map_profile(),
             &kernel_cap_map_names(),
         )
+    }
+
+    /// Whether the engine's IPv6 rule, flow and NAT maps are sized: config
+    /// `kernel_ipv6_maps`, or an IPv6 rule among the prepared ones.
+    pub fn kernel_ipv6_maps_wanted(configured: bool, prepared_include_ipv6: bool) -> bool {
+        configured || prepared_include_ipv6
     }
 
     /// Go `kernelMapReusableWithCapacity`.
@@ -333,7 +390,7 @@ mod linux {
             ]) else {
                 return;
             };
-            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false, true).unwrap();
             assert!(c.rules > 0 && c.flows > 0 && c.nat_ports > 0, "{c:?}");
             for (name, want) in [
                 (KERNEL_RULES_MAP_NAME, c.rules),
@@ -349,7 +406,7 @@ mod linux {
             ] {
                 assert_eq!(max(&spec, name), want, "{name}");
             }
-            assert_eq!(c, desired_kernel_map_capacities_with_occupancy(0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false));
+            assert_eq!(c, desired_kernel_map_capacities_with_occupancy(0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false, true));
         }
 
         // TestApplyKernelMapCapacitiesWithOccupancySetsOptionalXDPFlowBanks.
@@ -364,7 +421,7 @@ mod linux {
             ]) else {
                 return;
             };
-            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false).unwrap();
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false, true).unwrap();
             assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4), OLD);
             assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6), OLD);
         }
@@ -382,10 +439,10 @@ mod linux {
             ]) else {
                 return;
             };
-            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false, true).unwrap();
             let mut missing = spec.clone();
             missing.maps.remove(KERNEL_RULES_MAP_NAME);
-            let err = apply_kernel_map_capacities_with_occupancy(&mut missing, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false).unwrap_err();
+            let err = apply_kernel_map_capacities_with_occupancy(&mut missing, 0, 0, 0, 32, KernelMapCountSnapshot::default(), true, false, false, true).unwrap_err();
             assert_eq!(format!("{err:#}"), "kernel collection spec is missing map \"rules_v4\"");
         }
 
@@ -404,7 +461,7 @@ mod linux {
                 KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6,
             ];
             let Some(mut spec) = spec_with_maps(&names) else { return };
-            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false).unwrap();
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false, true).unwrap();
             for (name, want) in [
                 (KERNEL_NAT_PEERS_MAP_NAME_V4, c.nat_ports),
                 (KERNEL_NAT_PEERS_MAP_NAME_V6, c.nat_ports),
@@ -414,16 +471,55 @@ mod linux {
                 assert_eq!(max(&spec, name), want, "with NAT: {name}");
             }
             let Some(mut spec) = spec_with_maps(&names) else { return };
-            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false).unwrap();
+            apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false, true).unwrap();
             for name in [KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6] {
                 assert_eq!(max(&spec, name), OLD, "without NAT: {name}");
+            }
+        }
+
+        // The IPv6 rule, flow and NAT maps hold one entry while no IPv6 rule
+        // needs them; the IPv4 maps and the old banks are as before.
+        #[test]
+        fn apply_keeps_ipv6_maps_placeholders_until_wanted() {
+            let names = [
+                KERNEL_RULES_MAP_NAME,
+                KERNEL_RULES_MAP_NAME_V6,
+                KERNEL_STATS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME_V6,
+                KERNEL_TC_FLOWS_OLD_MAP_NAME_V6,
+                KERNEL_NAT_PORTS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME_V6,
+                KERNEL_NAT_PEERS_MAP_NAME_V4,
+                KERNEL_NAT_PEERS_MAP_NAME_V6,
+            ];
+            let Some(mut spec) = spec_with_maps(&names) else { return };
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false, false).unwrap();
+            assert!(!c.ipv6);
+            for name in [KERNEL_RULES_MAP_NAME_V6, KERNEL_FLOWS_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_TC_FLOWS_OLD_MAP_NAME_V6] {
+                assert_eq!(max(&spec, name), OLD, "{name}");
+            }
+            for (name, want) in [(KERNEL_RULES_MAP_NAME, c.rules), (KERNEL_FLOWS_MAP_NAME, c.flows), (KERNEL_NAT_PORTS_MAP_NAME, c.nat_ports), (KERNEL_NAT_PEERS_MAP_NAME_V4, c.nat_ports)] {
+                assert_eq!(max(&spec, name), want, "{name}");
+            }
+            let Some(mut spec) = spec_with_maps(&names) else { return };
+            let c = apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), true, false, false, true).unwrap();
+            assert!(c.ipv6);
+            for (name, want) in [
+                (KERNEL_RULES_MAP_NAME_V6, c.rules),
+                (KERNEL_FLOWS_MAP_NAME_V6, c.flows),
+                (KERNEL_NAT_PORTS_MAP_NAME_V6, c.nat_ports),
+                (KERNEL_NAT_PEERS_MAP_NAME_V6, c.nat_ports),
+                (KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, OLD),
+            ] {
+                assert_eq!(max(&spec, name), want, "{name}");
             }
         }
 
         #[test]
         fn adaptive_counts_raise_the_flows_capacity() {
             let counts = KernelMapCountSnapshot { flows_entries: 900_000, nat_entries: 0 };
-            let c = desired_kernel_map_capacities_with_occupancy(0, 0, 0, 1, counts, true, true, true);
+            let c = desired_kernel_map_capacities_with_occupancy(0, 0, 0, 1, counts, true, true, true, true);
             assert_eq!(c.flows, crate::kernel_capacity::KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT);
             assert!(!kernel_map_reusable_with_capacity(None, 1));
         }
@@ -503,6 +599,50 @@ mod tests {
         ] {
             assert_eq!(kernel_adaptive_map_profile_name(&profile), want, "{name}");
         }
+    }
+
+    #[test]
+    fn ipv6_maps_are_placeholders_only_as_a_whole() {
+        let p = Some(1u32);
+        let big = Some(262144u32);
+        // A runtime without IPv6 rules: every IPv6 flow and NAT map holds one entry.
+        assert!(kernel_ipv6_maps_are_placeholders(big, p, &[p, p, p, p, p]));
+        assert!(kernel_ipv6_maps_are_placeholders(big, p, &[None, p, None]), "absent maps do not count");
+        // Sized, or an old IPv6 bank that still holds the flows of sized maps.
+        assert!(!kernel_ipv6_maps_are_placeholders(big, big, &[p, big, p]));
+        assert!(!kernel_ipv6_maps_are_placeholders(big, p, &[big, p, p]));
+        assert!(!kernel_ipv6_maps_are_placeholders(big, p, &[p, p, p, big]));
+        // No IPv6 maps, or IPv4 maps as small (a configured limit of one).
+        assert!(!kernel_ipv6_maps_are_placeholders(big, None, &[p]));
+        assert!(!kernel_ipv6_maps_are_placeholders(p, p, &[p]));
+        assert!(kernel_ipv6_maps_are_placeholders(None, p, &[]));
+    }
+
+    #[test]
+    fn ipv6_maps_sized_follows_rules_flows_and_nat() {
+        let p = Some(1u32);
+        let big = Some(65536u32);
+        assert_eq!(kernel_ipv6_maps_sized(big, big, big, big), Some(true));
+        assert_eq!(kernel_ipv6_maps_sized(p, p, big, p), Some(false), "placeholders");
+        // The draining case: fresh rules, a kept placeholder flow map.
+        assert_eq!(kernel_ipv6_maps_sized(big, p, big, p), Some(false));
+        // NAT: a placeholder IPv6 NAT map counts only when IPv4 NAT is sized.
+        assert_eq!(kernel_ipv6_maps_sized(big, big, big, p), Some(false));
+        assert_eq!(kernel_ipv6_maps_sized(big, big, p, p), Some(true), "an engine without NAT");
+        assert_eq!(kernel_ipv6_maps_sized(big, big, None, None), Some(true));
+        assert_eq!(kernel_ipv6_maps_sized(None, big, big, big), None, "an object without IPv6 maps");
+        assert_eq!(kernel_ipv6_maps_sized(big, None, big, big), None);
+    }
+
+    #[test]
+    fn maintenance_budget_goes_to_ipv4_while_ipv6_maps_are_placeholders() {
+        // Placeholders are left out of the walked maps, so the IPv6 family
+        // has no flow map and IPv4 gets the whole budget.
+        assert_eq!(kernel_flow_maintenance_family_budgets(4096, true, false), (4096, 0));
+        assert_eq!(kernel_flow_maintenance_family_budgets(4096, true, true), (2048, 2048));
+        assert_eq!(kernel_flow_maintenance_family_budgets(4096, false, true), (0, 4096));
+        assert_eq!(kernel_flow_maintenance_family_budgets(4096, false, false), (4096, 0));
+        assert_eq!(kernel_flow_maintenance_family_budgets(1, true, true), (1, 0));
     }
 
     #[test]

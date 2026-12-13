@@ -323,7 +323,7 @@ fn flow_maps(source: &mut HashMap<String, Map>, names: &[&str], max: u32) {
 #[ignore = "needs root"]
 fn hot_restart_states_follow_go() {
     let _ = features::remove_memlock();
-    let desired = MapCapacities { rules: 64, flows: 128, nat_ports: 64 };
+    let desired = MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
     // No old bank: active banks become the successor's old banks.
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4, NAT_PORTS_V4, NAT_PEERS_V4, FLOWS_V6, NAT_PORTS_V6, STATS_V4], 100);
@@ -379,7 +379,7 @@ fn hot_restart_pins_round_trip() {
     // Pinning again (a stale pin) replaces it.
     hotrestart::pin_maps("tc", &mut refs).unwrap();
     drop(maps);
-    let state = hotrestart::build_tc_state(MapCapacities { rules: 64, flows: 128, nat_ports: 64 }, &PinnedSource::new("tc"), false)
+    let state = hotrestart::build_tc_state(MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true }, &PinnedSource::new("tc"), false)
         .unwrap()
         .unwrap();
     assert_eq!(state.replacements["flows_old_v4"].id().unwrap(), ids["flows_v4"]);

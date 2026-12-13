@@ -942,6 +942,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
   "tc_diagnostics": false,
   "kernel_tc_flow_cache": true,
   "device_table": true,
+  "ipv6_maps": true,
   "kernel_tcp_established_idle_timeout_seconds": 0,
   "kernel_tcp_established_idle_timeout_mode": "auto",
   "active_rule_count": 12,
@@ -954,6 +955,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
       "available": true,
       "degraded": false,
       "loaded": true,
+      "ipv6_maps": true,
       "active_entries": 128,
       "attachments": 6,
       "attachment_summary": "eno1(3)/forward, eno1(3)/reply",
@@ -974,6 +976,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配置值（未配置时默认 `true`）；TC 引擎的 `flow_cache` 为 `true` 表示核心程序正在写入并使用连接表项里的快路径记录（`diag_flow_cache_hit` 是直接从记录发出的包数），配置开启却未生效时 `flow_cache_disabled_by` 给出原因所在的实验特性（`kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast`）。流量统计不影响缓存：上例同时开启了两者，从记录发出的包也计入规则流量。
 
 `device_table` 为 `true` 表示配置里开启了终端表（`device_table`，启动时读取，见 [DEVICES.md](DEVICES.md)），不代表 TC 数据面已经加载成功；关闭时省略这个字段。
+
+引擎的 `ipv6_maps` 为 `true` 表示这个引擎的 IPv6 规则、flow 和 NAT map 已按容量建好；`kernel_ipv6_maps` 关闭（默认）且引擎还没有 IPv6 规则时这些 map 是 1 项的占位 map，字段省略。顶层 `ipv6_maps` 在任一已加载引擎为 `true` 时为 `true`，否则省略。引擎的 `ipv6_maps_growth_ready` 只在引擎已有 IPv6 规则、因 IPv6 old bank 未排空而暂时保留占位 map、且该 old bank 现已排空时为 `true`（随后的重建会按容量建好 IPv6 map），其他时候省略。见 [KERNEL.md](KERNEL.md#ipv6-map-按需建立)。
 
 已建立 TCP idle timeout 的字段分两层理解：
 

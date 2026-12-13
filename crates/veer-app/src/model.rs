@@ -276,6 +276,11 @@ veer_gocompat::go_json_struct! {
         /// blocking on the TC engine (docs/DEVICES.md). Read at start. Not
         /// in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// The kernel engines' IPv6 rule, flow and NAT maps are sized from
+        /// the start. Off (the default), they are one-entry placeholders
+        /// until an engine has an IPv6 rule (docs/KERNEL.md). Read at
+        /// start. Not in Go.
+        pub kernel_ipv6_maps: bool => "kernel_ipv6_maps" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -800,6 +805,15 @@ veer_gocompat::go_json_struct! {
         pub degraded_reason: String => "degraded_reason" [omitempty],
         pub degraded_since: GoTime => "degraded_since" [omitzero],
         pub loaded: bool => "loaded",
+        /// Whether the engine's IPv6 rule, flow and NAT maps are sized
+        /// (false: one-entry placeholders, no IPv6 rule needs them). Not in
+        /// Go.
+        pub ipv6_maps: bool => "ipv6_maps" [omitempty],
+        /// The engine has IPv6 rules, still runs with placeholder IPv6
+        /// maps because its old IPv6 bank held flows at the last rebuild,
+        /// and that bank is empty now: the monitor asks for the rebuild
+        /// that sizes them. Not in Go.
+        pub ipv6_maps_growth_ready: bool => "ipv6_maps_growth_ready" [omitempty],
         pub active_entries: i64 => "active_entries" as "int",
         pub attachments: i64 => "attachments" as "int",
         pub attachments_healthy: bool => "attachments_healthy",
@@ -910,6 +924,9 @@ veer_gocompat::go_json_struct! {
         /// Whether the TC dataplane runs with the terminal table
         /// (docs/DEVICES.md). Not in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// Whether an engine runs with sized IPv6 rule, flow and NAT maps
+        /// (each engine's `ipv6_maps` says which). Not in Go.
+        pub ipv6_maps: bool => "ipv6_maps" [omitempty],
         pub kernel_map_profile: String => "kernel_map_profile" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",

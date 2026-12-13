@@ -50,6 +50,7 @@ mod linux {
         hot_restart_overall_verdict, HOT_RESTART_SOURCE_NONE, HOT_RESTART_SOURCE_PINNED, HOT_RESTART_SOURCE_RUNNING, HOT_RESTART_VERDICT_COLD,
         HOT_RESTART_VERDICT_HOT, HOT_RESTART_VERDICT_NONE, HOT_RESTART_VERDICT_UNKNOWN,
     };
+    use crate::kernel_capacity::KernelMapCapacities;
     use crate::kernel_load_settings_linux::KernelLoadSettings;
     use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
     use crate::kernel_runtime_hotrestart_linux::{
@@ -367,12 +368,16 @@ mod linux {
             }
         }
 
-        /// Go `buildState`.
+        /// Go `buildState`. The check adopts like a successor that sizes
+        /// its IPv6 maps, so every preserved IPv6 map is checked and
+        /// reported (a successor without IPv6 rules may take its own
+        /// placeholders instead of empty ones, which never makes it cold).
         fn build_state(&self, source: &dyn MapSource) -> Result<Option<KernelHotRestartMapState>> {
+            let desired = KernelMapCapacities { ipv6: true, ..Default::default() };
             if self.engine == KERNEL_ENGINE_XDP {
-                return build_xdp_kernel_hot_restart_map_state(&Default::default(), source, self.skip_stats);
+                return build_xdp_kernel_hot_restart_map_state(&desired, source, self.skip_stats);
             }
-            build_tc_kernel_hot_restart_map_state(&Default::default(), source, self.skip_stats)
+            build_tc_kernel_hot_restart_map_state(&desired, source, self.skip_stats)
         }
 
         /// Go `layoutRules`: TC copies grown flow values, XDP none.

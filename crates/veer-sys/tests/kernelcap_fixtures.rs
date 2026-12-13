@@ -37,7 +37,7 @@ fn eval(func: &str, i: &[i64]) -> String {
         }
         "desired" => {
             let counts = CountSnapshot { flows_entries: i[4], nat_entries: i[5] };
-            let c = desired_map_capacities_with_occupancy(i[0], i[1], i[2], i[3], counts, i[6] != 0, i[7] != 0, i[8] != 0, profile(&i[9..]));
+            let c = desired_map_capacities_with_occupancy(i[0], i[1], i[2], i[3], counts, i[6] != 0, i[7] != 0, i[8] != 0, true, profile(&i[9..]));
             format!("{} {} {}", c.rules, c.flows, c.nat_ports)
         }
         other => panic!("unknown fixture function {other}"),

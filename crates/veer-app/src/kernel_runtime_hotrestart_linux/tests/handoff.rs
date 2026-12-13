@@ -127,7 +127,7 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
         read_kernel_hot_restart_flow_purge_targets(KERNEL_ENGINE_TC),
         [KernelFlowPurgeTarget { rule_id: 5, rule_revision: 9, if_index: 0 }].into()
     );
-    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64 };
+    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
     let mut state =
         load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("other", false)).unwrap().expect("a handoff");
     assert_eq!(state.tc_flow_migration_flags & TC_FLOW_MIGRATION_FLAG_V4_OLD, TC_FLOW_MIGRATION_FLAG_V4_OLD);
@@ -187,7 +187,7 @@ fn root_xdp_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     let pinned = checks[1].run(&mut |_| panic!("no daemon runs"));
     assert_eq!((pinned.source.as_str(), pinned.verdict.as_str()), (HOT_RESTART_SOURCE_PINNED, HOT_RESTART_VERDICT_HOT), "{pinned:?}");
 
-    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 0 };
+    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 0, ipv6: true };
     let mut state =
         load_xdp_kernel_hot_restart_state(&desired, &kernel_xdp_hot_restart_validation_options("other", false)).unwrap().expect("a handoff");
     // Both active banks (flows_v6 is pinned whenever the object has it)
@@ -232,7 +232,7 @@ fn root_hot_restart_interop_with_go() {
                 read_kernel_hot_restart_flow_purge_targets(KERNEL_ENGINE_TC),
                 [KernelFlowPurgeTarget { rule_id: 6, rule_revision: 11, if_index: 2 }].into()
             );
-            let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64 };
+            let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
             let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options(&hash, false))
                 .unwrap()
                 .expect("the Go handoff");

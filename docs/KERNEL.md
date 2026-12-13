@@ -98,6 +98,19 @@ PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，
 
 value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，新进程不接管这个 map，而是建一个新布局的 map，把条目逐个复制过去，追加部分填零，日志记为 `copied pinned tc maps: ...`。目前有 TC 的两种连接表项：`flow_value_v4` 在 64 字节之后追加了 40 字节的连接缓存记录（d9041cb），`flow_value_v6` 在 112 字节之后追加了 56 字节的 IPv6 连接缓存记录。从更早的版本升级时，旧进程的 `flows_v4`、`flows_v6` 按此复制进新进程的 old bank，连接不断。复制在新集合加载后做一次，此时旧程序仍在旧 map 上处理包；新程序挂载后再对一遍，补上这段时间旧程序新建、更新和关闭的条目，新程序已经改过的条目不覆盖。允许复制的 map 和旧 value 大小列在 `tc_layout_rule`（`crates/veer-ebpf/src/hotrestart.rs`）。以后再扩展保留 map 的 value，只能在末尾追加、零值表示“未设置”的字段，并把原大小加入该表；其他改动仍然冷重启。
 
+### IPv6 map 按需建立
+
+`kernel_ipv6_maps` 关闭（默认）时，TC、XDP 引擎各自决定：引擎没有 IPv6 规则期间，`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6` 只建 1 项（与 old bank 的占位 map 相同，均为 hash map，IPv6 程序不挂载），周期维护（flow/NAT 清理、计数、占用同步、压力和孤儿清理）跳过这些占位 map，IPv4 bank 拿到全部维护预算。NAT 的 IPv6 map 和以前一样只在需要 NAT map 时才按容量建。设为 `true` 时 IPv6 map 始终按容量建好。实测（内核 6.12、3.9 GB 内存、flow/NAT 各 131072 项、TC 引擎带出口 NAT）：四张 IPv6 map 按容量建好时占 69.6 MB 内核内存（全部 map 合计 149.8 MB），占位时合计 7 KB（全部 map 合计 80.2 MB）。
+
+第一条 IPv6 规则到来时，引擎不在原地写入占位 map，而是重建一次（与 map 扩容同一条路径），日志和运行时视图的 `last_reconcile_mode` 为 `rebuild`，之后引擎的 `ipv6_maps` 为 `true`：
+
+- 旧 bank 空闲时（没有迁移中的 old bank），和每次重建一样，当前的 flow/NAT map 转为 old bank，新的 active map 按容量建好；IPv4 连接在 old bank 里继续命中，不断开。
+- 旧 bank 仍在排空时，IPv4 map 原样保留；IPv6 old bank 空闲就把占位 map 移入 IPv6 old bank、新建按容量的 IPv6 map（日志 `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`）。IPv6 old bank 也被占用时（只发生在先缩回占位又立即需要 IPv6 的情况）保留占位 map，引擎显示降级（`live_preserve`）；IPv6 old bank 排空后引擎视图的 `ipv6_maps_growth_ready` 变为 `true`，监控循环每 30 秒检查一次并触发重建（日志 `old IPv6 bank is empty and its IPv6 maps can be sized`），不必等 IPv4 bank 空闲，规则没有变化也会重建。
+
+运行中的 map 从不原地缩小：最后一条 IPv6 规则删除后，IPv6 map 保持原样，直到下次因其他原因重建时才换回占位 map（旧的进入 old bank 排空）。
+
+热重启时容量仍不影响兼容结论。新进程没有 IPv6 规则、前任的 IPv6 flow/NAT map 都为空时，新进程建自己的占位 map，不接管前任的空 map（无论前任是占位还是按容量）；不为空时照常接管（转入 old bank，或在 old bank 排空中原样保留）。新进程需要按容量的 IPv6 map 而前任留下占位 map 时，占位 map 转入 old bank（old bank 排空中且 IPv6 old bank 空闲时同样移入），新进程按容量新建；IPv6 old bank 被占用时保留占位 map 并显示降级，old bank 排空后同样由监控循环触发重建补上。`hot-restart check` 按需要 IPv6 map 的新进程比对，列出所有保留的 IPv6 map。
+
 重启前用即将安装的二进制预检：
 
 ```sh

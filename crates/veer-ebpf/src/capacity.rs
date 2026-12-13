@@ -20,17 +20,20 @@ pub struct MapCapacities {
     pub rules: i64,
     pub flows: i64,
     pub nat_ports: i64,
+    /// The IPv6 rule, flow and NAT maps take the capacities above; false:
+    /// one-entry placeholders (kernelcap.MapCapacities.ipv6).
+    pub ipv6: bool,
 }
 
 impl MapCapacities {
     /// TestLoadEmbeddedKernelCollectionsSmoke:
     /// applyKernelMapCapacitiesWithOccupancy(spec, 64, 128, 64, ...).
-    pub const SMOKE: MapCapacities = MapCapacities { rules: 64, flows: 128, nat_ports: 64 };
+    pub const SMOKE: MapCapacities = MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
     /// The daemon on a host under 2 GiB (profile "small"), fewer than 16k
     /// rules, no live flows.
-    pub const SMALL: MapCapacities = MapCapacities { rules: 16384, flows: 65536, nat_ports: 65536 };
+    pub const SMALL: MapCapacities = MapCapacities { rules: 16384, flows: 65536, nat_ports: 65536, ipv6: true };
     /// The daemon's "large" profile (8 GiB and more).
-    pub const DEFAULT: MapCapacities = MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144 };
+    pub const DEFAULT: MapCapacities = MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144, ipv6: true };
 
     pub fn named(name: &str) -> Option<MapCapacities> {
         match name {
@@ -110,21 +113,22 @@ pub fn set_collection_map_capacity(spec: &mut CollectionSpec, name: &str, capaci
 /// already decided by DesiredMapCapacitiesWithOccupancy.
 pub fn apply_map_capacities(spec: &mut CollectionSpec, capacities: MapCapacities, include_nat: bool, names: &MapNames) -> Result<MapCapacities> {
     let placeholder = OLD_BANK_PLACEHOLDER_ENTRIES as i64;
+    let v6 = |capacity: i64| if capacities.ipv6 { capacity } else { placeholder };
     for name in [&names.rules, &names.stats] {
         set_collection_map_capacity(spec, name, capacities.rules, true, "kernel rules")?;
     }
-    set_collection_map_capacity(spec, &names.rules_v6, capacities.rules, false, "kernel IPv6 rules")?;
+    set_collection_map_capacity(spec, &names.rules_v6, v6(capacities.rules), false, "kernel IPv6 rules")?;
     set_collection_map_capacity(spec, &names.flows, capacities.flows, true, "kernel flows")?;
-    set_collection_map_capacity(spec, &names.flows_v6, capacities.flows, false, "kernel IPv6 flows")?;
+    set_collection_map_capacity(spec, &names.flows_v6, v6(capacities.flows), false, "kernel IPv6 flows")?;
     set_collection_map_capacity(spec, &names.tc_flows_old_v4, placeholder, false, "tc old IPv4 flows")?;
     set_collection_map_capacity(spec, &names.tc_flows_old_v6, placeholder, false, "tc old IPv6 flows")?;
     set_collection_map_capacity(spec, &names.xdp_flows_old_v4, placeholder, false, "xdp old IPv4 flows")?;
     set_collection_map_capacity(spec, &names.xdp_flows_old_v6, placeholder, false, "xdp old IPv6 flows")?;
     if include_nat {
         set_collection_map_capacity(spec, &names.nat_ports, capacities.nat_ports, true, "kernel nat ports")?;
-        set_collection_map_capacity(spec, &names.nat_ports_v6, capacities.nat_ports, false, "kernel IPv6 nat ports")?;
+        set_collection_map_capacity(spec, &names.nat_ports_v6, v6(capacities.nat_ports), false, "kernel IPv6 nat ports")?;
         set_collection_map_capacity(spec, &names.nat_peers, capacities.nat_ports, false, "kernel nat peers")?;
-        set_collection_map_capacity(spec, &names.nat_peers_v6, capacities.nat_ports, false, "kernel IPv6 nat peers")?;
+        set_collection_map_capacity(spec, &names.nat_peers_v6, v6(capacities.nat_ports), false, "kernel IPv6 nat peers")?;
         set_collection_map_capacity(spec, &names.tc_nat_ports_old_v4, placeholder, false, "tc old IPv4 nat ports")?;
         set_collection_map_capacity(spec, &names.tc_nat_ports_old_v6, placeholder, false, "tc old IPv6 nat ports")?;
         set_collection_map_capacity(spec, &names.tc_nat_peers_old_v4, placeholder, false, "tc old IPv4 nat peers")?;

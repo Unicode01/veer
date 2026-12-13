@@ -606,6 +606,74 @@ mod linux {
         map.map(|m| m.max_entries() as i64).unwrap_or(0)
     }
 
+    /// An IPv6 map a predecessor ran without IPv6 rules: one entry.
+    fn ipv6_placeholder(map: Option<&Map>) -> bool {
+        map.is_some_and(|m| m.max_entries() <= crate::capacity::OLD_BANK_PLACEHOLDER_ENTRIES)
+    }
+
+    /// `current`, lowered to the smallest capacity of the kept banks; the
+    /// IPv6 banks count only when they are not placeholders.
+    fn smallest_bank(current: i64, v4: &[Option<&Map>], v6: &[Option<&Map>]) -> i64 {
+        let kept = v4.iter().copied().chain(v6.iter().copied().filter(|m| !ipv6_placeholder(*m)));
+        kept.map(capacity).filter(|c| *c > 0).fold(current, i64::min)
+    }
+
+    /// Whether every given map that exists holds no entry.
+    fn all_empty(maps: &[Option<&Map>]) -> Result<bool> {
+        for m in maps.iter().flatten() {
+            if m.next_key_bytes(None).map_err(|e| e.context(format!("read {}", m.name())))?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The active IPv6 banks a successor does not adopt as they are, while
+    /// the predecessor's old IPv6 bank holds nothing (`old_v6` false).
+    /// Without IPv6 maps wanted (`desired.ipv6` false) and nothing in them,
+    /// the successor takes its own placeholders instead, so an upgrade
+    /// frees large empty maps without a cold restart. With IPv6 maps wanted
+    /// and the predecessor's one-entry placeholders, while its IPv4 banks
+    /// still drain (`draining`), they move to the old IPv6 bank as a
+    /// predecessor's active banks do when nothing drains, and the
+    /// successor's active IPv6 banks start empty at full size. True when
+    /// the placeholders moved.
+    fn settle_active_ipv6_banks(
+        desired: MapCapacities,
+        old_v6: bool,
+        draining: bool,
+        pinned: &mut BTreeMap<&'static str, Map>,
+        peers: &mut BTreeMap<&'static str, Map>,
+        state: &mut MapState,
+    ) -> Result<bool> {
+        if old_v6 || !pinned.contains_key(FLOWS_V6) {
+            return Ok(false);
+        }
+        if !desired.ipv6 {
+            if all_empty(&[pinned.get(FLOWS_V6), pinned.get(NAT_PORTS_V6), peers.get(NAT_PEERS_V6)])? {
+                pinned.remove(FLOWS_V6);
+                pinned.remove(NAT_PORTS_V6);
+                peers.remove(NAT_PEERS_V6);
+                state.replacements.remove(NAT_PEERS_V6);
+            }
+            return Ok(false);
+        }
+        if !draining || !ipv6_placeholder(pinned.get(FLOWS_V6)) {
+            return Ok(false);
+        }
+        if let Some(flows) = pinned.remove(FLOWS_V6) {
+            state.replacements.insert(FLOWS_OLD_V6.into(), flows);
+        }
+        if let Some(nat) = pinned.remove(NAT_PORTS_V6) {
+            state.replacements.insert(NAT_PORTS_OLD_V6.into(), nat);
+        }
+        state.replacements.remove(NAT_PEERS_V6);
+        if let Some(peer) = peers.remove(NAT_PEERS_V6) {
+            state.replacements.insert(NAT_PEERS_OLD_V6.into(), peer);
+        }
+        Ok(true)
+    }
+
     /// loadKernelHotRestartNATPeerMaps: the peer maps follow their bank's
     /// nat_ports map and do not decide completeness.
     fn load_peers(source: &dyn MapSource, state: &mut MapState) -> Result<BTreeMap<&'static str, Map>> {
@@ -686,7 +754,11 @@ mod linux {
         if old_flows_v6 {
             state.tc_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
         }
-        if state.tc_flow_migration_flags == 0 {
+        let draining = state.tc_flow_migration_flags != 0;
+        if settle_active_ipv6_banks(desired, old_flows_v6, draining, &mut pinned, &mut peers, &mut state)? {
+            state.tc_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
+        }
+        if !draining {
             // The predecessor's active banks become the successor's old
             // banks; the successor starts its active banks empty.
             for name in [NAT_PEERS_V4, NAT_PEERS_V6, NAT_PEERS_OLD_V4, NAT_PEERS_OLD_V6] {
@@ -710,18 +782,17 @@ mod linux {
             }
             // Unused peer maps close here.
         } else {
-            for map in [pinned.get(FLOWS_V4), pinned.get(FLOWS_V6)] {
-                let c = capacity(map);
-                if c > 0 && c < state.actual.flows {
-                    state.actual.flows = c;
-                }
+            // Kept IPv6 placeholders are not a smaller bank: `actual.ipv6`
+            // says the successor runs without sized IPv6 maps.
+            if ipv6_placeholder(pinned.get(FLOWS_V6)) {
+                state.actual.ipv6 = false;
             }
-            for map in [pinned.get(NAT_PORTS_V4), pinned.get(NAT_PORTS_V6), peers.get(NAT_PEERS_V4), peers.get(NAT_PEERS_V6)] {
-                let c = capacity(map);
-                if c > 0 && c < state.actual.nat_ports {
-                    state.actual.nat_ports = c;
-                }
-            }
+            state.actual.flows = smallest_bank(state.actual.flows, &[pinned.get(FLOWS_V4)], &[pinned.get(FLOWS_V6)]);
+            state.actual.nat_ports = smallest_bank(
+                state.actual.nat_ports,
+                &[pinned.get(NAT_PORTS_V4), peers.get(NAT_PEERS_V4)],
+                &[pinned.get(NAT_PORTS_V6), peers.get(NAT_PEERS_V6)],
+            );
             for (name, map) in pinned {
                 state.replacements.insert(name.to_string(), map);
             }
@@ -786,7 +857,11 @@ mod linux {
         if old_flows_v6 && !flows_v6 {
             return Err(incompatible("preserved xdp old IPv6 flow bank is missing active IPv6 flow bank".into()));
         }
-        if state.xdp_flow_migration_flags == 0 {
+        let draining = state.xdp_flow_migration_flags != 0;
+        if settle_active_ipv6_banks(desired, old_flows_v6, draining, &mut pinned, &mut peers, &mut state)? {
+            state.xdp_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
+        }
+        if !draining {
             for name in [NAT_PEERS_V4, NAT_PEERS_V6, NAT_PEERS_OLD_V4, NAT_PEERS_OLD_V6] {
                 state.replacements.remove(name);
             }
@@ -811,18 +886,11 @@ mod linux {
                 }
             }
         } else {
-            for map in [pinned.get(FLOWS_V4), pinned.get(FLOWS_V6)] {
-                let c = capacity(map);
-                if c > 0 && c < state.actual.flows {
-                    state.actual.flows = c;
-                }
+            if ipv6_placeholder(pinned.get(FLOWS_V6)) {
+                state.actual.ipv6 = false;
             }
-            for map in [pinned.get(NAT_PORTS_V4), pinned.get(NAT_PORTS_V6)] {
-                let c = capacity(map);
-                if c > 0 && c < state.actual.nat_ports {
-                    state.actual.nat_ports = c;
-                }
-            }
+            state.actual.flows = smallest_bank(state.actual.flows, &[pinned.get(FLOWS_V4)], &[pinned.get(FLOWS_V6)]);
+            state.actual.nat_ports = smallest_bank(state.actual.nat_ports, &[pinned.get(NAT_PORTS_V4)], &[pinned.get(NAT_PORTS_V6)]);
             for (name, map) in pinned {
                 state.replacements.insert(name.to_string(), map);
             }

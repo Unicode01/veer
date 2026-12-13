@@ -171,6 +171,7 @@ impl ProcessManager {
 
         if cfg!(target_os = "linux") {
             resp.engines = GoSlice::from_vec(snapshot_kernel_runtime_engines_with_force(self.kernel_runtime.as_deref(), force));
+            resp.ipv6_maps = kernel_runtime_ipv6_maps_from_views(resp.engines.as_slice());
             if force {
                 if let Some((available, reason)) = kernel_runtime_availability_from_views(&resp.configured_order, resp.engines.as_slice()) {
                     resp.available = available;
@@ -180,6 +181,12 @@ impl ProcessManager {
         }
         resp
     }
+}
+
+/// Whether a loaded engine runs with sized IPv6 rule, flow and NAT maps
+/// (KernelRuntimeResponse.ipv6_maps).
+pub fn kernel_runtime_ipv6_maps_from_views(engines: &[KernelEngineRuntimeView]) -> bool {
+    engines.iter().any(|engine| engine.loaded && engine.ipv6_maps)
 }
 
 /// Go `countRulePlanFallbacks`: the kernel-eligible rules that did not get
@@ -394,6 +401,36 @@ mod tests {
         assert!(snapshot_kernel_runtime_engines(Some(&Engine(true))).is_empty(), "a runtime without views has no engines");
         let none = snapshot_kernel_engine_runtime_view_with_force("tc", None, false);
         assert_eq!((none.name.as_str(), none.available, none.available_reason.as_str()), ("tc", false, ""));
+    }
+
+    #[test]
+    fn the_runtime_view_says_ipv6_maps_only_when_sized() {
+        use veer_gocompat::json;
+        let engine = |name: &str, loaded: bool, ipv6_maps: bool| KernelEngineRuntimeView { name: name.into(), loaded, ipv6_maps, ..Default::default() };
+        assert!(!kernel_runtime_ipv6_maps_from_views(&[]));
+        assert!(!kernel_runtime_ipv6_maps_from_views(&[engine("tc", true, false), engine("xdp", true, false)]));
+        assert!(kernel_runtime_ipv6_maps_from_views(&[engine("tc", true, true), engine("xdp", true, false)]));
+        assert!(!kernel_runtime_ipv6_maps_from_views(&[engine("tc", false, true)]), "an unloaded engine has no maps");
+        // Omitted while false, in the engine view and the response.
+        let placeholders = String::from_utf8(json::marshal(&engine("tc", true, false)).unwrap()).unwrap();
+        assert!(!placeholders.contains("ipv6_maps"), "{placeholders}");
+        let sized = String::from_utf8(json::marshal(&engine("tc", true, true)).unwrap()).unwrap();
+        assert!(sized.contains(r#""ipv6_maps":true"#), "{sized}");
+        let resp = KernelRuntimeResponse::default();
+        assert!(!String::from_utf8(json::marshal(&resp).unwrap()).unwrap().contains("ipv6_maps"));
+        let resp = KernelRuntimeResponse { ipv6_maps: true, ..Default::default() };
+        assert!(String::from_utf8(json::marshal(&resp).unwrap()).unwrap().contains(r#""ipv6_maps":true"#));
+    }
+
+    #[test]
+    fn the_kernel_ipv6_maps_setting_round_trips_and_defaults_off() {
+        use veer_gocompat::json;
+        let mut cfg = crate::model::Config::default();
+        assert!(!cfg.kernel_ipv6_maps);
+        assert!(!String::from_utf8(json::marshal(&cfg).unwrap()).unwrap().contains("kernel_ipv6_maps"), "omitted while off");
+        json::unmarshal(br#"{"kernel_ipv6_maps":true}"#, &mut cfg).unwrap();
+        assert!(cfg.kernel_ipv6_maps);
+        assert!(String::from_utf8(json::marshal(&cfg).unwrap()).unwrap().contains(r#""kernel_ipv6_maps":true"#));
     }
 
     #[test]

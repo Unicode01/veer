@@ -810,6 +810,10 @@ pub struct TcRuntimeConf {
     pub enable_traffic_stats: bool,
     /// The terminal table (config `device_table`, docs/DEVICES.md).
     pub enable_device_table: bool,
+    /// Config `kernel_ipv6_maps`: the IPv6 rule, flow and NAT maps are
+    /// sized from the start; off, they are placeholders until the prepared
+    /// rules hold an IPv6 rule (docs/KERNEL.md).
+    pub kernel_ipv6_maps: bool,
     pub enable_diagnostics: bool,
     pub enable_diag_verbose: bool,
     pub enable_redirect_neigh_fast: bool,
@@ -958,6 +962,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         (nat_port_min, nat_port_max) = (cfg.kernel_nat_port_min, cfg.kernel_nat_port_max);
         conf.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
         conf.enable_device_table = cfg.device_table;
+        conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.enable_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG);
         conf.enable_diag_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
         conf.enable_redirect_neigh_fast = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_REDIRECT_NEIGH_FAST);
@@ -1189,17 +1194,12 @@ impl LinuxKernelRuleRuntime {
         let mut stats_correction = st.stats_correction.clone();
         drop(st);
 
+        // The refs leave out the IPv6 maps while they are placeholders, so
+        // the IPv4 banks get the whole budget then.
         let refs = map_snapshot.refs();
         let have_v4 = refs.flows_v4.is_some() || refs.flows_old_v4.is_some();
         let have_v6 = refs.flows_v6.is_some() || refs.flows_old_v6.is_some();
-        let (mut v4_budget, mut v6_budget) = (base_budget, 0);
-        if have_v4 && have_v6 {
-            v4_budget = (base_budget / 2).max(1);
-            v6_budget = base_budget - v4_budget;
-        } else if have_v6 {
-            v4_budget = 0;
-            v6_budget = base_budget;
-        }
+        let (v4_budget, v6_budget) = kernel_flow_maintenance_family_budgets(base_budget, have_v4, have_v6);
         let split_bank_budget = |total: i64, active_present: bool, old_present: bool| -> (i64, i64) {
             match (active_present, old_present) {
                 (true, true) => {
@@ -1762,7 +1762,14 @@ impl TcRuntimeState {
             // Continue into the normal collection/attachment path with empty
             // rule maps.
         }
-        let same_prepared = self.same_prepared_rules_locked(&prepared, &attachment_rule_sets);
+        // Placeholder IPv6 maps that can be sized now are not steady: the
+        // rebuild below sizes them (not in Go).
+        let same_prepared = self.same_prepared_rules_locked(&prepared, &attachment_rule_sets)
+            && !kernel_runtime_ipv6_maps_growth_ready(
+                self.coll.as_deref(),
+                &self.current_map_capacities_locked(),
+                kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(&prepared)),
+            );
         let (desired_local, local_ipv4_err) = match build_kernel_egress_nat_local_inventory(rules) {
             Ok(inventory) => (inventory, None),
             Err(err) => (KernelEgressNATLocalInventory::default(), Some(err)),
@@ -1829,6 +1836,7 @@ impl TcRuntimeState {
             true,
             adaptive_flows,
             adaptive_nat,
+            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(&prepared)),
         );
         let prefer_fresh_map_growth = self.should_prefer_fresh_map_growth_locked(&desired_capacities);
         if prefer_fresh_map_growth {
@@ -1933,6 +1941,7 @@ impl TcRuntimeState {
             true,
             normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
+            plan.desired_capacities.ipv6,
         ) {
             Ok(capacities) => capacities,
             Err(err) => {
@@ -1978,17 +1987,33 @@ impl TcRuntimeState {
                 }
             };
             if existing_migration_flags != 0 {
-                for (name, is_flow) in [
-                    (KERNEL_FLOWS_MAP_NAME, true),
-                    (names::FLOWS_V6, true),
-                    (KERNEL_NAT_PORTS_MAP_NAME, false),
-                    (names::NAT_PORTS_V6, false),
-                    (names::NAT_PEERS_V4, false),
-                    (names::NAT_PEERS_V6, false),
+                // IPv6 placeholders while IPv6 rules now need sized maps: with
+                // the old IPv6 bank free they take it, as active banks do
+                // when nothing drains, and the new active IPv6 banks start
+                // empty at full size. The IPv4 banks keep draining.
+                let grow_v6 = desired_capacities.ipv6
+                    && existing_migration_flags & TC_FLOW_MIGRATION_FLAG_V6_OLD == 0
+                    && coll_map(old, names::FLOWS_V6).is_some_and(|m| kernel_map_is_placeholder(m.max_entries()))
+                    && coll_map(old, names::NAT_PORTS_V6).is_some();
+                for (name, is_flow, v6) in [
+                    (KERNEL_FLOWS_MAP_NAME, true, false),
+                    (names::FLOWS_V6, true, true),
+                    (KERNEL_NAT_PORTS_MAP_NAME, false, false),
+                    (names::NAT_PORTS_V6, false, true),
+                    (names::NAT_PEERS_V4, false, false),
+                    (names::NAT_PEERS_V6, false, true),
                 ] {
                     let Some(m) = coll_map(old, name) else { continue };
+                    if v6 && grow_v6 {
+                        continue;
+                    }
                     live_replacements.push((name, name));
                     let capacity = m.max_entries() as i64;
+                    // A kept IPv6 placeholder is no smaller bank: the loaded
+                    // maps say the IPv6 maps are not sized.
+                    if v6 && kernel_map_is_placeholder(m.max_entries()) {
+                        continue;
+                    }
                     if is_flow && capacity < plan.actual_capacities.flows {
                         plan.actual_capacities.flows = capacity;
                     }
@@ -2011,6 +2036,15 @@ impl TcRuntimeState {
                     }
                 }
                 plan.tc_flow_migration_flags = existing_migration_flags;
+                if grow_v6 {
+                    live_replacements.push((KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, names::FLOWS_V6));
+                    live_replacements.push((KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, names::NAT_PORTS_V6));
+                    if coll_map(old, names::NAT_PEERS_V6).is_some() {
+                        live_replacements.push((KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, names::NAT_PEERS_V6));
+                    }
+                    plan.tc_flow_migration_flags |= TC_FLOW_MIGRATION_FLAG_V6_OLD;
+                    log::printf!("kernel dataplane reconcile: sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain");
+                }
                 if plan.actual_capacities.flows < desired_capacities.flows {
                     log::printf!(
                         "kernel dataplane reconcile: preserving active/old tc flow banks while migration is still draining; active flow map capacity={} remains below desired={}",
@@ -2541,7 +2575,9 @@ impl TcRuntimeState {
         self.rules_map_capacity = plan.actual_capacities.rules;
         self.flows_map_capacity = plan.actual_capacities.flows;
         self.nat_map_capacity = plan.actual_capacities.nat_ports;
-        let needs_growth = kernel_runtime_needs_map_growth(&plan.actual_capacities, &plan.desired_capacities, true);
+        // Kept IPv6 placeholders show in the loaded maps, not in the plan.
+        let actual = KernelMapCapacities { ipv6: kernel_collection_ipv6_maps_sized(coll).unwrap_or(true), ..plan.actual_capacities };
+        let needs_growth = kernel_runtime_needs_map_growth(&actual, &plan.desired_capacities, true);
         self.degraded_source = if hot_restart_state.is_some() && needs_growth {
             KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART.to_string()
         } else if needs_growth {
@@ -2817,6 +2853,7 @@ impl TcRuntimeState {
             true,
             normalize_kernel_flows_map_limit(self.conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(self.conf.nat_map_limit) == 0,
+            kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(prepared)),
         );
         self.degraded_source = if kernel_runtime_needs_map_growth(&actual_capacities, &desired_capacities, true) {
             KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE.to_string()
@@ -3158,8 +3195,9 @@ impl TcRuntimeState {
     /// Go `currentMapCapacitiesLocked`.
     pub fn current_map_capacities_locked(&self) -> KernelMapCapacities {
         let mut capacities =
-            KernelMapCapacities { rules: self.rules_map_capacity, flows: self.flows_map_capacity, nat_ports: self.nat_map_capacity };
+            KernelMapCapacities { rules: self.rules_map_capacity, flows: self.flows_map_capacity, nat_ports: self.nat_map_capacity, ipv6: true };
         let Some(coll) = self.coll.as_deref() else { return capacities };
+        capacities.ipv6 = kernel_collection_ipv6_maps_sized(coll).unwrap_or(true);
         if let Some(m) = coll_map(coll, KERNEL_RULES_MAP_NAME) {
             capacities.rules = m.max_entries() as i64;
         }
@@ -3190,6 +3228,11 @@ impl TcRuntimeState {
             || coll_map(coll, KERNEL_NAT_PORTS_MAP_NAME).is_none()
             || stats_map.is_none()
         {
+            return false;
+        }
+        // IPv6 rules need sized IPv6 maps: a placeholder rules_v6 has room
+        // for one rule, and the growth to full size is a rebuild.
+        if desired.ipv6 && !kernel_collection_ipv6_maps_sized(coll).unwrap_or(true) {
             return false;
         }
         kernel_map_reusable_with_capacity(rules_map, desired.rules) && kernel_map_reusable_with_capacity(stats_map, desired.rules)
@@ -5776,8 +5819,8 @@ pub mod pending {
 
     pub use crate::kernel_runtime_chain_linux::new_ordered_kernel_rule_runtime;
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_runtime_needs_map_growth, prepared_kernel_rules_need_egress_nat_auto_map_floors, tc_kernel_runtime_configured_map_limits,
-        KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE, KERNEL_RUNTIME_DEGRADED_SOURCE_NONE,
+        kernel_runtime_ipv6_maps_growth_ready, kernel_runtime_needs_map_growth, prepared_kernel_rules_need_egress_nat_auto_map_floors,
+        tc_kernel_runtime_configured_map_limits, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE, KERNEL_RUNTIME_DEGRADED_SOURCE_NONE,
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_tc_kernel_runtime_state, cleanup_stale_tc_kernel_hot_restart_state, clear_kernel_runtime_metadata,
@@ -5818,7 +5861,8 @@ pub mod pending {
     pub use crate::kernel_runtime_view_linux::{
         clone_kernel_runtime_map, count_kernel_flow_map_entries, count_kernel_flow_map_entries_v6, effective_kernel_attachment_rule_sets,
         kernel_attachment_expectation_for_plan, kernel_attachment_observation_matches_expectation, kernel_attachment_observations,
-        kernel_attachments_healthy_for_rule_sets, kernel_runtime_flow_map_capacity, kernel_runtime_map_refs_from_collection,
+        kernel_attachments_healthy_for_rule_sets, kernel_collection_ipv6_maps_sized, kernel_runtime_flow_map_capacity,
+        kernel_runtime_map_refs_from_collection,
         lookup_kernel_flow_migration_state_flags, snapshot_collection_map, snapshot_kernel_runtime_maps, KernelAttachmentExpectation,
         KernelAttachmentObservation, KernelRuntimeMapCountSnapshot, KernelRuntimeMapEngine, KernelRuntimeMapRefs, KernelRuntimeMapSnapshot,
     };
@@ -5828,7 +5872,8 @@ pub mod pending {
     pub use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
     pub use crate::kernel_bridge_path_hold_linux::{log_kernel_path_holds, KernelBridgePathHold, KernelFlowRevisionSet};
     pub use crate::kernel_capacity::{
-        apply_kernel_map_capacities_with_occupancy, desired_kernel_map_capacities_with_occupancy, to_kernel_cap_count_snapshot, KernelMapCapacities,
+        apply_kernel_map_capacities_with_occupancy, desired_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets,
+        kernel_ipv6_maps_wanted, kernel_map_is_placeholder, to_kernel_cap_count_snapshot, KernelMapCapacities,
     };
     pub use crate::kernel_dualstack_maps_linux::{
         assign_prepared_kernel_rule_revision, compare_kernel_prepared_addr, encode_prepared_kernel_rule_v4, encode_prepared_kernel_rule_v6,
@@ -6844,14 +6889,18 @@ mod tests {
         for (name, enable_traffic_stats, load, validate) in cases {
             let spec = load(enable_traffic_stats).unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
             validate(Some(&spec)).unwrap_or_else(|err| panic!("{name}: validate embedded collection spec: {err:#}"));
-            let mut smoke = spec.clone();
-            apply_kernel_map_capacities_with_occupancy(&mut smoke, 64, 128, 64, 64, KernelMapCountSnapshot::default(), true, false, false)
-                .unwrap_or_else(|err| panic!("{name}: shrink smoke-test map capacities: {err:#}"));
-            if let Err(err) = Collection::new_with_options(&smoke, &CollectionOptions::kernel(HashMap::new())) {
-                for line in kernel_verifier_log_lines(&err) {
-                    eprintln!("{line}");
+            // With the IPv6 maps sized, and as the one-entry placeholders of
+            // a runtime without IPv6 rules.
+            for ipv6_maps in [true, false] {
+                let mut smoke = spec.clone();
+                apply_kernel_map_capacities_with_occupancy(&mut smoke, 64, 128, 64, 64, KernelMapCountSnapshot::default(), true, false, false, ipv6_maps)
+                    .unwrap_or_else(|err| panic!("{name}: shrink smoke-test map capacities: {err:#}"));
+                if let Err(err) = Collection::new_with_options(&smoke, &CollectionOptions::kernel(HashMap::new())) {
+                    for line in kernel_verifier_log_lines(&err) {
+                        eprintln!("{line}");
+                    }
+                    panic!("load embedded {name} collection into kernel (ipv6_maps={ipv6_maps}): {err}");
                 }
-                panic!("load embedded {name} collection into kernel: {err}");
             }
         }
         crate::kernel_plugin_xdp_linux::load_kernel_xdp_plugin_dispatcher().unwrap_or_else(|err| panic!("load embedded xdp plugin dispatcher into kernel: {err:#}"));
