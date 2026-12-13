@@ -108,7 +108,7 @@ fn expired_dhcpv6_lease(lease: &Value, message: &str) -> Value {
 
 fn dhcpv6_retry_delay_ms(attempt: &Value) -> f64 {
     let attempt = clamp_int(attempt, 0.0, 30.0, 0.0);
-    let exponent = attempt.min(8.0).max(0.0);
+    let exponent = attempt.clamp(0.0, 8.0);
     DHCPV6_RETRY_MAX_MS.min(DHCPV6_RETRY_MIN_MS * 2f64.powf(exponent))
 }
 
@@ -879,7 +879,7 @@ impl<'a> Ctx<'a> {
         let generation = timer_generation(g(result, "redial_generation"));
         let result = merge(if truthy(result) { result } else { &Value::Null }, &json!({"desired_state": "up",
             "redial_generation": if generation.is_empty() { self.new_timer_generation()? } else { generation }}));
-        let exponent = (attempt - 1.0).max(0.0).min(16.0);
+        let exponent = (attempt - 1.0).clamp(0.0, 16.0);
         let delay = num(profile, "redial_retry_max_ms").min(num(profile, "redial_retry_initial_ms") * 2f64.powf(exponent));
         let mut payload = keepalive_timer_payload(profile, &json!({}), 0.0, 0.0);
         payload["redial_attempt"] = js::num(attempt);

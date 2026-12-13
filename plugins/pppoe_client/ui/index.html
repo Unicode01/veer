@@ -29,6 +29,7 @@
     .pppoe-runtime-status[data-state="offline"],
     .pppoe-runtime-status[data-state="unknown"] { background: var(--veer-off-bg); color: var(--veer-muted); }
     .pppoe-runtime-status[data-state="error"] { background: var(--veer-danger-soft); color: var(--veer-danger); }
+    .pppoe-error-banner { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: var(--veer-danger-soft, rgba(220,38,38,.08)); color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); word-break: break-word; }
     @media (max-width: 960px) {
       .pppoe-field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .pppoe-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -43,12 +44,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
 
       const messages = {
         'zh-CN': {
@@ -70,7 +71,7 @@
           'title': 'PPPoE 客户端',
           'desc': 'PPPoE 拨号、会话保持、IPv4/IPv6 协商和 TC 隧道，用于接入 WAN Core / veer。',
           'badge.rawL2': 'raw L2',
-          'badge.goja': 'Goja',
+          'badge.native': 'Native',
           'profile.title': '配置',
           'profile.desc': '配置物理口、单个本地 L3 边界和协商参数。保存会持久化配置；动作直接使用当前表单值。',
           'section.basic': '基础',
@@ -83,6 +84,14 @@
           'profile.new': '新建配置...',
           'profile.newPlaceholder': '输入新配置名',
           'error.profileRequired': '请输入新配置名。',
+          'error.interfaceRequired': '请输入有效的物理接口名（1-15 字符，不含空格、斜杠或冒号）。',
+          'error.macInvalid': '手动 MAC 模式需要有效的单播 MAC 地址（如 02:11:22:33:44:55）。',
+          'error.timeoutRange': '超时必须是 50 到 5000 之间的整数（毫秒）。',
+          'error.keepaliveRange': 'Keepalive 间隔必须是 0 到 86400000 之间的整数（毫秒）。',
+          'error.keepaliveFailuresRange': '连续失败阈值必须是 1 到 10 之间的整数。',
+          'error.localInterfaceInvalid': '本地 L3 接口名无效（1-15 字符，不含空格、斜杠或冒号）。',
+          'error.tunnelMtuRange': '隧道 MTU 必须是 576 到 1492 之间的整数。',
+          'error.readOnly': '当前为只读模式，无法修改或操作 PPPoE。',
           'field.interface': '接口',
           'field.macMode': 'PPPoE MAC 模式',
           'field.macAddress': '指定 MAC',
@@ -140,6 +149,7 @@
           'runtime.offline': '离线',
           'runtime.unknown': '未知',
           'runtime.error': '读取失败',
+          'runtime.errorNotice': '错误信息',
           'emptyResult': '当前没有 PPPoE 会话。',
           'stat.connection': '连接',
           'stat.phase': '阶段',
@@ -205,7 +215,7 @@
           'title': 'PPPoE Client',
           'desc': 'PPPoE dialing, keepalive, IPv4/IPv6 negotiation and TC tunneling for WAN Core / veer integration.',
           'badge.rawL2': 'raw L2',
-          'badge.goja': 'Goja',
+          'badge.native': 'Native',
           'profile.title': 'Profile',
           'profile.desc': 'Configure the physical link, one local L3 boundary and negotiation. Save stores the profile; actions use current form values.',
           'section.basic': 'Basic',
@@ -218,6 +228,14 @@
           'profile.new': 'New profile...',
           'profile.newPlaceholder': 'Enter a new profile name',
           'error.profileRequired': 'Enter a new profile name.',
+          'error.interfaceRequired': 'Enter a valid physical interface name (1-15 characters, no spaces, slashes, or colons).',
+          'error.macInvalid': 'Manual MAC mode requires a valid unicast MAC address (e.g. 02:11:22:33:44:55).',
+          'error.timeoutRange': 'Timeout must be an integer between 50 and 5000 ms.',
+          'error.keepaliveRange': 'Keepalive interval must be an integer between 0 and 86400000 ms.',
+          'error.keepaliveFailuresRange': 'Failures before redial must be an integer between 1 and 10.',
+          'error.localInterfaceInvalid': 'Invalid local L3 interface name (1-15 characters, no spaces, slashes, or colons).',
+          'error.tunnelMtuRange': 'Tunnel MTU must be an integer between 576 and 1492.',
+          'error.readOnly': 'Read-only mode is active; PPPoE changes are disabled.',
           'field.interface': 'Interface',
           'field.macMode': 'PPPoE MAC mode',
           'field.macAddress': 'Manual MAC',
@@ -275,6 +293,7 @@
           'runtime.offline': 'Offline',
           'runtime.unknown': 'Unknown',
           'runtime.error': 'Read Failed',
+          'runtime.errorNotice': 'Error Details',
           'emptyResult': 'There is no current PPPoE session.',
           'stat.connection': 'Connection',
           'stat.phase': 'Phase',
@@ -398,11 +417,14 @@
         ['none', 'None']
       ]);
       const timeout = input('700', 'timeout ms', 'number');
+      timeout.min = '50'; timeout.max = '5000'; timeout.step = '1';
       const negotiateIPv4 = checkbox(true);
       const negotiateIPv6 = checkbox(false);
       const requestPD = checkbox(false);
       const keepalive = input('10000', '0 disables keepalive', 'number');
+      keepalive.min = '0'; keepalive.max = '86400000'; keepalive.step = '1';
       const keepaliveFailures = input('3', '1-10', 'number');
+      keepaliveFailures.min = '1'; keepaliveFailures.max = '10'; keepaliveFailures.step = '1';
       let dhcpv6TimeoutMs = 5000;
       let dhcpv6SettleMs = 2000;
       let ipv6RATimeoutMs = 5000;
@@ -416,6 +438,7 @@
       const installTunnel = checkbox(true);
       const localInterface = mono(input('veerlocal0', 'single local L3 boundary'));
       const tunnelMTU = input('1492', '576-1492', 'number');
+      tunnelMTU.min = '576'; tunnelMTU.max = '1492'; tunnelMTU.step = '1';
       const prepareInterfaces = checkbox(true);
       const prepareLocalMTU = checkbox(true);
       const prepareWanMTU = checkbox(false);
@@ -529,15 +552,43 @@
         profileKey.hidden = false;
       }
 
+      function validInterfaceName(name) {
+        return !!name && name.length <= 15 && name !== '.' && name !== '..' && !/[\s/\\:]/.test(name);
+      }
+
+      function wholeNumberInRange(control, fallback, min, max, errorKey) {
+        if (control.validity && control.validity.badInput) throw new Error(T(errorKey));
+        const raw = String(control.value == null ? '' : control.value).trim();
+        if (!raw) return fallback;
+        if (!/^-?\d+$/.test(raw)) throw new Error(T(errorKey));
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new Error(T(errorKey));
+        return parsed;
+      }
+
       function profilePayload() {
+        const ifaceVal = iface.value.trim();
+        if (!validInterfaceName(ifaceVal)) throw new Error(T('error.interfaceRequired'));
+        const macVal = macAddress.value.trim();
+        if (macMode.value === 'manual') {
+          if (!/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macVal)) throw new Error(T('error.macInvalid'));
+          const firstOctet = parseInt(macVal.slice(0, 2), 16);
+          if ((firstOctet & 1) !== 0 || macVal.replace(/[:-]/g, '') === '000000000000') throw new Error(T('error.macInvalid'));
+        }
+        const localIfaceVal = localInterface.value.trim();
+        if (localIfaceVal && !validInterfaceName(localIfaceVal)) throw new Error(T('error.localInterfaceInvalid'));
+        const timeoutMs = wholeNumberInRange(timeout, 700, 50, 5000, 'error.timeoutRange');
+        const keepaliveMs = wholeNumberInRange(keepalive, 0, 0, 86400000, 'error.keepaliveRange');
+        const keepaliveThreshold = wholeNumberInRange(keepaliveFailures, 3, 1, 10, 'error.keepaliveFailuresRange');
+        const mtuVal = wholeNumberInRange(tunnelMTU, 1492, 576, 1492, 'error.tunnelMtuRange');
         const payload = {
-          interface: iface.value.trim(),
+          interface: ifaceVal,
           mac_mode: macMode.value,
-          mac_address: macAddress.value.trim(),
+          mac_address: macVal,
           username: username.value.trim(),
           service: service.value.trim(),
           auth: auth.value,
-          timeout_ms: Number(timeout.value || 700),
+          timeout_ms: timeoutMs,
           negotiate_ipv4: negotiateIPv4.checked,
           negotiate_ipv6: negotiateIPv6.checked,
           request_ipv6_address: negotiateIPv6.checked,
@@ -546,15 +597,15 @@
           dhcpv6_timeout_ms: dhcpv6TimeoutMs,
           dhcpv6_settle_ms: dhcpv6SettleMs,
           ipv6_ra_timeout_ms: ipv6RATimeoutMs,
-          keepalive_interval_ms: Number(keepalive.value || 0),
-          keepalive_failure_threshold: Number(keepaliveFailures.value || 3),
+          keepalive_interval_ms: keepaliveMs,
+          keepalive_failure_threshold: keepaliveThreshold,
           keepalive_failure_grace_ms: keepaliveFailureGraceMs,
           keepalive_confirm_timeout_ms: keepaliveConfirmTimeoutMs,
           keepalive_adaptive: keepaliveAdaptive,
           auto_redial: autoRedial.checked,
           install_tunnel: installTunnel.checked,
-          local_interface: localInterface.value.trim(),
-          tunnel_mtu: Number(tunnelMTU.value || 1492),
+          local_interface: localIfaceVal,
+          tunnel_mtu: mtuVal,
           prepare_interfaces: prepareInterfaces.checked,
           prepare_local_mtu: prepareLocalMTU.checked,
           prepare_wan_mtu: prepareWanMTU.checked,
@@ -565,18 +616,20 @@
           wan_core_apply: wanCoreApply.checked,
           send_padt: true
         };
-        if (password.value) payload.password = password.value;
+        if (password.value && password.value !== '__redacted__') payload.password = password.value;
         return payload;
       }
 
       function setConfigurationLocked(locked) {
         configurationLocked = !!locked;
+        const fieldsLocked = configurationLocked || readOnly();
+        profileSelect.disabled = configurationLocked;
         [
-          profileSelect, profileKey, iface, macMode, username, password, service, auth, timeout,
+          profileKey, iface, macMode, username, password, service, auth, timeout,
           negotiateIPv4, negotiateIPv6, requestPD, keepalive, keepaliveFailures, autoRedial,
           installTunnel, localInterface, tunnelMTU, prepareInterfaces, prepareLocalMTU,
           prepareWanMTU, prepareOffloads, allowUnsafeOffloads, wanCoreSync, wanCoreApply
-        ].forEach(function (control) { control.disabled = configurationLocked; });
+        ].forEach(function (control) { control.disabled = fieldsLocked; });
         updateMACFields();
       }
 
@@ -693,6 +746,16 @@
           stats.push(F.stat(T('stat.redialTrigger'), redial.trigger || '—', redial.error || ''));
         }
         stateBody.appendChild(F.h('div', { className: F.classes.grid }, stats));
+        const errorParts = [];
+        [data.handoff_error, data.padt_error, data.message, keepaliveData && keepaliveData.redial_error,
+          keepaliveData && keepaliveData.message, data.dhcpv6_pd && data.dhcpv6_pd.last_renew_error]
+          .forEach(function (msg) {
+            const text = String(msg || '').trim();
+            if (text && !errorParts.includes(text)) errorParts.push(text);
+          });
+        if (errorParts.length) {
+          stateBody.appendChild(F.h('div', { className: 'pppoe-error-banner', text: T('runtime.errorNotice') + ': ' + errorParts.join(' / ') }));
+        }
         if (Array.isArray(data.frames) && data.frames.length) {
           stateBody.appendChild(F.card([
             F.h('h2', { className: F.classes.title, text: T('frames.title') }),
@@ -972,7 +1035,7 @@
       }
 
       async function saveProfile() {
-        if (pendingAction) return;
+        if (readOnly() || pendingAction) return;
         pendingAction = 'save';
         syncActionButtons();
         setStatus('status.savingProfile');
@@ -980,6 +1043,7 @@
           const key = requireProfileKey();
           const payload = profilePayload();
           await F.data.upsert('profiles', key, payload);
+          password.value = '';
           await refreshProfileOptions(key);
           loadedProfileKey = key;
           syncActionButtons();
@@ -1009,7 +1073,7 @@
       }
 
       async function runAction(action, button, busyText, idleText) {
-        if (pendingAction) return;
+        if (readOnly() || pendingAction) return;
         pendingAction = action;
         syncActionButtons();
         setStatus(action === 'discover' ? 'status.discovering' : (action === 'traffic_probe' ? 'status.installingTunnel' : 'status.probing'));
@@ -1076,7 +1140,7 @@
       }
 
       async function runConnectionAction() {
-        if (pendingAction || runtimeConnectionState === 'redialing') return;
+        if (readOnly() || pendingAction || runtimeConnectionState === 'redialing') return;
         const active = hasActiveSession(lastStateRecord && lastStateRecord.data);
         const activeData = lastStateRecord && lastStateRecord.data || {};
         const activeProfileKey = String(activeData.profile_key || activeData.wan_id || '').trim();
@@ -1084,8 +1148,12 @@
         const action = active ? 'disconnect' : 'dial';
         let p;
         try {
-          p = profilePayload();
-          p.profile_key = requireProfileKey();
+          if (active) {
+            p = { profile_key: activeProfileKey || requireProfileKey(), send_padt: true };
+          } else {
+            p = profilePayload();
+            p.profile_key = requireProfileKey();
+          }
         } catch (e) {
           notifyError(e);
           return;
@@ -1099,7 +1167,7 @@
               cancelText: T('action.cancel'),
               danger: true
             });
-            if (!confirmed) return;
+            if (!confirmed || readOnly() || pendingAction) return;
           } catch (e) {
             notifyError(e);
             return;
@@ -1169,7 +1237,7 @@
               ]),
               F.h('div', { className: F.classes.toolbar }, [
                 bindText(F.badge('raw L2'), 'badge.rawL2'),
-                bindText(F.badge('Goja'), 'badge.goja'),
+                bindText(F.badge('Native'), 'badge.native'),
                 status
               ])
             ])
@@ -1284,7 +1352,7 @@
       }
 
       function updateMACFields() {
-        macAddress.disabled = macMode.value !== 'manual';
+        macAddress.disabled = configurationLocked || readOnly() || macMode.value !== 'manual';
       }
 
       macMode.addEventListener('change', updateMACFields);

@@ -141,7 +141,7 @@ impl<'a> Ctx<'a> {
         // Several concentrators may answer a PADI, but only the chosen one
         // answers a PADR: return on its PADS at once, since it may send its
         // first LCP request right after, before any session receive is open.
-        let frame_limit = if want_code == CODE_PADS { 1.0 } else { (num(profile, "max_frames") * 4.0).max(8.0).min(32.0) };
+        let frame_limit = if want_code == CODE_PADS { 1.0 } else { (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0) };
         let ac_name = if want_code == CODE_PADO { s(profile, "ac_name") } else { String::new() };
         let req = self.discovery_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_DISC, "dst_mac": dst, "payload": payload, "timeout_ms": js::num(timeout),
@@ -610,7 +610,7 @@ impl<'a> Ctx<'a> {
         let timeout = clamp_int(g(profile, "ipv6_ra_timeout_ms"), 500.0, 30000.0, 5000.0);
         let exchange_timeout = timeout.min(MAX_L2_RECV_TIMEOUT_MS);
         let deadline = crate::now() + timeout;
-        let limit = (num(profile, "max_frames") * 4.0).max(8.0).min(32.0);
+        let limit = (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0);
         let req = self.session_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_SESS, "dst_mac": peer, "payload": payload, "timeout_ms": js::num(exchange_timeout),
                 "max_bytes": 1500, "max_frames": js::num(limit), "idle_timeout_ms": profile["control_idle_timeout_ms"]}),
@@ -726,12 +726,13 @@ impl<'a> Ctx<'a> {
         Ok(bound)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn exchange_dhcpv6(&self, profile: &Value, peer: &str, session_id: u64, src: &str, dst: &str, dhcp: &str, xid: &str) -> Result<Option<Value>> {
         let payload = pppoe_session(session_id, &(u16hex(PPP_IPV6) + &ipv6_udp(src, dst, 546, 547, dhcp)?));
         let timeout = clamp_int(g(profile, "dhcpv6_timeout_ms"), 500.0, 30000.0, num(profile, "timeout_ms").max(5000.0));
         let exchange_timeout = timeout.min(MAX_L2_RECV_TIMEOUT_MS);
         let deadline = crate::now() + timeout;
-        let limit = (num(profile, "max_frames") * 4.0).max(8.0).min(32.0);
+        let limit = (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0);
         let req = self.session_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_SESS, "dst_mac": peer, "payload": payload, "timeout_ms": js::num(exchange_timeout),
                 "max_bytes": 1500, "max_frames": js::num(limit), "idle_timeout_ms": profile["control_idle_timeout_ms"]}),
@@ -1024,6 +1025,7 @@ impl<'a> Ctx<'a> {
         self.l2_one("net.l2.exchange", &req)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn exchange_ppp_control_frames(&self, profile: &Value, peer: &str, session_id: u64, protocol: u64, cp_payload: &str, timeout_ms: f64, max_frames: f64) -> Result<Vec<Value>> {
         let timeout = clamp_int(&js::num(timeout_ms), 1.0, 5000.0, num(profile, "timeout_ms"));
         let limit = clamp_int(&js::num(max_frames), 1.0, 64.0, num(profile, "max_frames"));
@@ -1054,6 +1056,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// (protocol, packet) of the answer to our request, or None on timeout.
+    #[allow(clippy::too_many_arguments)]
     fn complete_cp_negotiation(&self, profile: &Value, peer: &str, session_id: u64, protocol: u64, identifier: u64, first: Option<Value>, acked: &mut Value) -> Result<Option<(u64, Cp)>> {
         let mut frame = first;
         for _ in 0..num(profile, "max_frames") as u64 {

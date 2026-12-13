@@ -154,7 +154,12 @@ pub fn utf8_len(value: &str) -> usize {
 
 pub fn iface_name(value: &Value, label: &str) -> Result<String> {
     let value = text(value);
-    if value.is_empty() || utf8_len(&value) > 15 || value.chars().any(|c| c == '/' || c == '\\' || c.is_whitespace() || c == '\0') {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || utf8_len(&value) > 15
+        || value.chars().any(|c| c == '/' || c == '\\' || c == ':' || c.is_whitespace() || c.is_control())
+    {
         bail!("{label} contains invalid characters or exceeds 15 bytes");
     }
     Ok(value)
@@ -287,10 +292,17 @@ pub fn mac_text(value: &Value) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    let hex: String = value.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex.len() != 12 {
+    if !value.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-' | b'.')) {
         bail!("invalid mac address {value}");
     }
+    let valid_format = (value.len() == 12 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        || value.split(':').count() == 6 && value.split(':').all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        || value.split('-').count() == 6 && value.split('-').all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        || value.split('.').count() == 3 && value.split('.').all(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !valid_format {
+        bail!("invalid mac address {value}");
+    }
+    let hex: String = value.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     Ok((0..12).step_by(2).map(|i| &hex[i..i + 2]).collect::<Vec<_>>().join(":"))
 }
 
@@ -308,11 +320,15 @@ pub fn mac_bytes_to_text(bytes: &[u8]) -> String {
 
 pub fn iid_hex(value: &Value) -> Result<String> {
     let raw = if js::truthy(value) { js::string(value) } else { String::new() };
-    let raw = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(&raw);
-    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
-    if hex.is_empty() {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+    if raw.is_empty() {
         return Ok(String::new());
     }
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-' | b'.')) {
+        bail!("ipv6_iid must be 8 hex bytes");
+    }
+    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
     if hex.len() != 16 {
         bail!("ipv6_iid must be 8 bytes");
     }

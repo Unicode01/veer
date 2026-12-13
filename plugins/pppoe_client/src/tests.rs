@@ -197,7 +197,7 @@ struct World {
 
 impl World {
     /// Frames as the current access concentrator sends them.
-    fn from_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
+    fn as_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
         let Some((mac, session_id)) = self.peer else {
             return frames;
         };
@@ -691,13 +691,13 @@ const HOST: &[(&str, HostFn)] = &[
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
-        Ok(first_or_null(w.from_peer(frames)))
+        Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.exchangeMany", |w, a| {
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
-        Ok(Value::Array(w.from_peer(frames)))
+        Ok(Value::Array(w.as_peer(frames)))
     }),
     ("net.l2.recv", |w, a| {
         if !w.recv_error.is_empty() {
@@ -705,7 +705,7 @@ const HOST: &[(&str, HostFn)] = &[
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
-        Ok(first_or_null(w.from_peer(frames)))
+        Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.recvMany", |w, a| {
         if !w.recv_error.is_empty() {
@@ -713,7 +713,7 @@ const HOST: &[(&str, HostFn)] = &[
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
-        Ok(Value::Array(w.from_peer(frames)))
+        Ok(Value::Array(w.as_peer(frames)))
     }),
 ];
 
@@ -2634,4 +2634,71 @@ fn direct_helper_boundary() {
     let mut legacy = T::new(Opts { kfuncs: true, ..auth("none") });
     legacy.reconcile();
     assert_eq!(legacy.h.plugin.features, Some((true, false)), "helper 1.0/1.1 must keep veth");
+}
+
+#[test]
+fn read_only_mode_blocks_mutating_actions_and_keeps_stats_readonly() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+
+    let run_ro = |t: &mut T, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        t.h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    for action in ["discover", "probe_session", "traffic_probe", "dial", "disconnect", "clear_state"] {
+        let err = run_ro(&mut t, action, json!({"profile_key": "default", "interface": "eth0"})).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{action}: {err}");
+    }
+    let traffic = run_ro(&mut t, "traffic_stats", json!({"profile_key": "default"})).unwrap();
+    assert!(matches!(traffic, Outcome::Value(_)));
+    let debug = run_ro(&mut t, "debug_stats", json!({})).unwrap();
+    match debug {
+        Outcome::Value(val) => assert_eq!(val["phase"], "debug_stats"),
+        other => panic!("expected read-only debug_stats to return value directly, got {other:?}"),
+    }
+    assert!(!t.has("sessions", "debug_stats"), "read-only debug_stats must not write sessions/debug_stats");
+}
+
+#[test]
+fn redacted_password_placeholder_does_not_overwrite_secret_and_validation_rejects_garbage() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("dial", plain_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
+    // Loading profile with "__redacted__" must NOT overwrite the real secret.
+    t.h.fake.clear_calls();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "password": "__redacted__"}));
+    let secret_writes: Vec<_> = t
+        .h
+        .fake
+        .calls_to("secret.set")
+        .into_iter()
+        .filter(|args| js::text(&args[1]) == "__redacted__")
+        .collect();
+    assert!(secret_writes.is_empty(), "redacted placeholder must never be persisted as secret");
+    // Stored profile record must not store plaintext password.
+    assert!(t.data("profiles", "default").get("password").is_none());
+
+    // Boundary validation on interface names, MACs, IIDs, and LCP magic.
+    assert!(iface_name(&json!(".."), "interface").is_err());
+    assert!(iface_name(&json!("eth0:1"), "interface").is_err());
+    assert!(iface_name(&json!("eth\x010"), "interface").is_err());
+    assert!(mac_text(&json!("02:00:zz:00:00:01")).is_err());
+    assert!(mac_text(&json!("evil020000000001")).is_err());
+    assert_eq!(mac_text(&json!("0200.0000.0001")).unwrap(), "02:00:00:00:00:01");
+    assert!(iid_hex(&json!("zzzz0102030405060708")).is_err());
+    assert!(crate::normalize_lcp_magic_hex(&json!("zzzz01020304")).is_err());
+}
+
+#[test]
+fn disconnect_fails_closed_even_when_padt_transmission_fails() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({"wan_core_sync": true, "wan_core_apply": true})));
+    t.w().padt_send_error = "link is down".to_string();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["padt_sent"], false);
+    assert!(js::text(&last["padt_error"]).contains("link is down"));
+    assert!(!t.has("tunnel_configs", "active"), "disconnect must clear tunnel config even if PADT fails");
+    assert!(!t.has("l2_identities", "default"), "disconnect must release L2 identity even if PADT fails");
+    assert_eq!(t.data("wan_links", "default")["usable"], false, "disconnect must fail-close wan_links");
 }

@@ -157,7 +157,7 @@ impl Plugin for PppoeClient {
                 ctx.on_net_event(c)?;
                 Ok(Outcome::Done)
             }
-            "onAction" => match ctx.on_action(c)? {
+            "onAction" => match ctx.on_action(c, msg.request_read_only())? {
                 Some(value) => Ok(Outcome::Value(value)),
                 None => Ok(Outcome::Done),
             },
@@ -416,9 +416,23 @@ impl<'a> Ctx<'a> {
         self.timer_timeout(TUNNEL_EVENT_TIMER, TUNNEL_EVENT_DELAY_MS, &json!({}))
     }
 
-    fn on_action(&self, c: &Value) -> Result<Option<Value>> {
+    fn on_action(&self, c: &Value, read_only: bool) -> Result<Option<Value>> {
         let action = s(g(c, "action"), "id");
         let payload = js::or(g(c, "payload"), &json!({})).clone();
+        if action == "traffic_stats" {
+            return Ok(Some(self.read_traffic_stats(&payload)?));
+        }
+        if action == "debug_stats" {
+            let snapshot = json!({"phase": "debug_stats", "stats": self.read_tunnel_stats()});
+            if read_only {
+                return Ok(Some(snapshot));
+            }
+            self.res_set("sessions", "debug_stats", &snapshot)?;
+            return Ok(None);
+        }
+        if read_only && matches!(action.as_str(), "clear_state" | "discover" | "probe_session" | "traffic_probe" | "dial" | "disconnect") {
+            bail!("read-only mode: {action} is disabled");
+        }
         if action == "clear_state" {
             let key = token(js::first(&[g(&payload, "profile_key"), g(&payload, "profile"), &json!("default")]));
             self.fail_close_wan_core_from_stored(&key, &payload, "cleared")?;
@@ -432,13 +446,6 @@ impl<'a> Ctx<'a> {
             self.clear_tunnel_config()?;
             self.cleanup_l2_identity(&key, true)?;
             return Ok(None);
-        }
-        if action == "debug_stats" {
-            self.res_set("sessions", "debug_stats", &json!({"phase": "debug_stats", "stats": self.read_tunnel_stats()}))?;
-            return Ok(None);
-        }
-        if action == "traffic_stats" {
-            return Ok(Some(self.read_traffic_stats(&payload)?));
         }
         let mut profile = self.load_profile(&payload)?;
         if action == "disconnect" {
@@ -621,7 +628,7 @@ impl<'a> Ctx<'a> {
     fn resolve_profile_password(&self, profile: &Value) -> String {
         let key = format!("pppoe-password-{}", token(js::or(g(profile, "profile_key"), &json!("default"))));
         let password = s(profile, "password");
-        if !password.is_empty() {
+        if !password.is_empty() && password != "__redacted__" {
             // Every keepalive and lease timer loads the profile, so store the
             // password only when it differs from the stored one: each store
             // is an encrypted database write. A transient secret-store
@@ -950,13 +957,13 @@ impl<'a> Ctx<'a> {
         // The session belongs to the AC that sent PADS. A redial can reach a
         // different AC, so never reuse the previous session's peer here.
         let wan_dst_mac = pick_text(&[g(pads_frame, "src_mac"), &json!("")]);
-        if !(local_ifindex > 0.0) {
+        if !local_ifindex.is_finite() || local_ifindex <= 0.0 {
             bail!("local_ifindex or local_interface is required to install the TC tunnel");
         }
-        if !(pipeline_ifindex > 0.0) {
+        if !pipeline_ifindex.is_finite() || pipeline_ifindex <= 0.0 {
             bail!("pipeline_ifindex or pipeline_interface is required to install the TC tunnel");
         }
-        if !(wan_ifindex > 0.0) {
+        if !wan_ifindex.is_finite() || wan_ifindex <= 0.0 {
             bail!("wan_ifindex is required to install the TC tunnel");
         }
         if local_src_mac.is_empty() {
@@ -1245,7 +1252,7 @@ impl<'a> Ctx<'a> {
     /// records carry a revision: apply the tunnel config as it is stored
     /// now. Records without a revision were supplied by the caller as is.
     fn current_tunnel_config_records(&self, records: Vec<Value>) -> Result<Vec<Value>> {
-        if records.iter().any(|r| truthy(r) && !(num(r, "revision") > 0.0)) {
+        if records.iter().any(|r| truthy(r) && { let rev = num(r, "revision"); !rev.is_finite() || rev <= 0.0 }) {
             return Ok(records);
         }
         self.res_list(TUNNEL_CONFIG_RESOURCE)
@@ -1439,7 +1446,8 @@ impl<'a> Ctx<'a> {
             let generation = lease::timer_generation(g(&session, "session_generation"));
             session["session_generation"] = json!(if generation.is_empty() { self.new_timer_generation()? } else { generation });
             session["desired_state"] = json!("up");
-            if !(num(&session, "established_at_ms") > 0.0) {
+            let established = num(&session, "established_at_ms");
+            if !established.is_finite() || established <= 0.0 {
                 session["established_at_ms"] = js::num(now());
             }
         }
@@ -1545,6 +1553,7 @@ impl<'a> Ctx<'a> {
         let ipv6 = js::first(&[g(pd, "address"), &first_address, g(ra, "address"), &json!("")]).clone();
         let first_prefix = prefixes.first().map(|p| p["prefix"].clone()).unwrap_or(Value::Null);
         let pd_prefix = js::first(&[g(pd, "prefix"), &first_prefix, &json!("")]).clone();
+        let ipv6_gateway = js::first(&[g(ra, "router"), g(ipv6cp, "peer_link_local"), &json!("")]).clone();
         let mut dns: Vec<Value> = js::array(g(ipcp, "dns_servers"));
         dns.extend(js::array(g(pd, "dns_servers")));
         dns.extend(js::array(g(ra, "dns_servers")));
@@ -1562,9 +1571,9 @@ impl<'a> Ctx<'a> {
             "ipv4": js::or(g(ipcp, "address"), &json!("")), "ipv4_peer": js::or(g(ipcp, "peer_address"), &json!("")),
             "ipv6": ipv6, "ipv6_address": ipv6, "ipv6_addresses": addresses,
             "ipv6_link_local": js::or(g(ipv6cp, "link_local"), &json!("")), "ipv6_peer_link_local": js::or(g(ipv6cp, "peer_link_local"), &json!("")),
-            "ipv6_gateway": js::first(&[g(ra, "router"), g(ipv6cp, "peer_link_local"), &json!("")]), "ipv6_prefix": js::or(g(ra, "prefix"), &json!("")),
+            "ipv6_gateway": ipv6_gateway, "ipv6_prefix": js::or(g(ra, "prefix"), &json!("")),
             "pd_prefix": pd_prefix, "pd_prefixes": prefixes,
-            "install_default_route_v6": truthy(&pd_prefix) || truthy(g(session, "ipv6")),
+            "install_default_route_v6": truthy(&pd_prefix) || (truthy(&ipv6) && truthy(&ipv6_gateway)) || truthy(g(session, "ipv6")),
             "dns_servers": unique_text_values(&dns), "tunnel": if truthy(tunnel) { tunnel.clone() } else { Value::Null },
             "handoff": {"preferred_mode": mode, "local_interface": local, "pipeline_interface": pipeline, "veer_core_parent_interface": local,
                 "segmentation_ready": truthy(&pipeline), "requires_kernel_tc_prepared_l2": false},
@@ -1622,31 +1631,44 @@ impl<'a> Ctx<'a> {
         }
         let started = now();
         let drain = num(profile, "disconnect_drain_ms");
-        let frames = self.send_padt(profile, &peer, session_id, drain)?;
         let mut control = session::new_control_window_result(drain);
         let expected = json!({"terminate_request": true});
-        self.consume_ppp_control_frames(profile, &peer, session_id, frames, &expected, &mut control)?;
-        if drain > 0.0 && num(&control, "terminate_acks_sent") == 0.0 {
-            let outcome = (|| -> Result<()> {
-                let remaining = (drain - (now() - started)).max(0.0);
-                if remaining > 0.0 {
-                    let window = self.service_ppp_control_window(profile, &peer, session_id, remaining, &expected)?;
-                    control = session::merge_control_window_result(Some(&control), &window);
-                } else {
-                    session::finish_control_window_result(&mut control, &expected);
+        let (padt_sent, padt_error) = match self.send_padt(profile, &peer, session_id, drain) {
+            Ok(frames) => {
+                self.consume_ppp_control_frames(profile, &peer, session_id, frames, &expected, &mut control)?;
+                if drain > 0.0 && num(&control, "terminate_acks_sent") == 0.0 {
+                    let outcome = (|| -> Result<()> {
+                        let remaining = (drain - (now() - started)).max(0.0);
+                        if remaining > 0.0 {
+                            let window = self.service_ppp_control_window(profile, &peer, session_id, remaining, &expected)?;
+                            control = session::merge_control_window_result(Some(&control), &window);
+                        } else {
+                            session::finish_control_window_result(&mut control, &expected);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = outcome {
+                        control["phase"] = json!("error");
+                        control["error"] = json!(error_message(&err));
+                    }
                 }
-                Ok(())
-            })();
-            if let Err(err) = outcome {
-                control["phase"] = json!("error");
-                control["error"] = json!(error_message(&err));
+                (true, String::new())
             }
-        }
+            Err(err) => {
+                let msg = error_message(&err);
+                control["phase"] = json!("error");
+                control["error"] = json!(msg);
+                (false, msg)
+            }
+        };
         self.clear_tunnel_config()?;
         let cleanup = self.cleanup_l2_identity(&key, false)?;
-        let disconnected = merge(&disconnecting, &json!({"phase": "disconnected", "padt_sent": true,
+        let mut disconnected = merge(&disconnecting, &json!({"phase": "disconnected", "padt_sent": padt_sent,
             "lcp_terminate_ack_sent": num(&control, "terminate_acks_sent") > 0.0, "disconnect_control": control,
             "l2_identity_cleanup": cleanup, "updated_at": iso_now()}));
+        if !padt_error.is_empty() {
+            disconnected["padt_error"] = json!(padt_error);
+        }
         self.res_set("sessions", "last", &disconnected)?;
         self.mark_wan_link_down(profile, &disconnected, "disconnected")?;
         Ok(disconnected)
@@ -1729,10 +1751,13 @@ fn zero_tunnel_config_hex() -> String {
 pub(crate) fn normalize_lcp_magic_hex(value: &Value) -> Result<String> {
     let raw = lower(if truthy(value) { value } else { &Value::Null });
     let raw = raw.strip_prefix("0x").unwrap_or(&raw);
-    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex.is_empty() {
+    if raw.is_empty() {
         return Ok(repeat_hex("00", 4));
     }
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-' | b'.')) {
+        bail!("LCP magic must be 4 hex bytes");
+    }
+    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if hex.len() != 8 {
         bail!("LCP magic must be 4 bytes");
     }
