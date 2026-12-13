@@ -89,8 +89,8 @@ impl Plugin for Qos {
                 Ok(Outcome::Done)
             }
             "onDeactivate" => {
-                host.timer_clear(EVENT_TIMER)?;
-                host.timer_clear(RETRY_TIMER)?;
+                let _ = host.timer_clear(EVENT_TIMER);
+                let _ = host.timer_clear(RETRY_TIMER);
                 self.active = false;
                 self.watched.clear();
                 // The host's lease cleanup removes them too; doing it here
@@ -99,7 +99,8 @@ impl Plugin for Qos {
                 for warning in &warnings {
                     host.warn(&warning.message);
                 }
-                set_record_if_changed(host, "status", RECORD_KEY, &json!({"enabled": false, "interfaces": [], "warnings": []}), true)?;
+                let warn_json: Vec<Value> = warnings.iter().map(plan::Warning::to_json).collect();
+                set_record_if_changed(host, "status", RECORD_KEY, &json!({"enabled": false, "interfaces": [], "warnings": warn_json}), true)?;
                 Ok(Outcome::Done)
             }
             "onAction" => match js::text(g(g(ctx, "action"), "id")).as_str() {
@@ -116,7 +117,13 @@ export_plugin!(Qos, "qos");
 /// The root qdiscs of every interface the plugin may read, by name.
 fn list_qdiscs(host: &Host, with_stats: bool) -> Result<BTreeMap<String, Value>> {
     let listed = host.call("net.qdisc.list", json!([{"stats": with_stats}]))?;
-    Ok(js::array(g(&listed, "items")).into_iter().map(|item| (js::text(g(&item, "interface")), item)).collect())
+    Ok(js::array(g(&listed, "items"))
+        .into_iter()
+        .filter_map(|item| {
+            let iface = js::text(g(&item, "interface"));
+            (!iface.is_empty()).then_some((iface, item))
+        })
+        .collect())
 }
 
 /// Removes the plugin's root qdiscs on interfaces not in `keep`; what could
@@ -248,16 +255,23 @@ impl Qos {
     /// error, and what is in force stays.
     fn reconcile(&mut self, host: &Host) -> Result<()> {
         let record = host.resources_get("settings", RECORD_KEY)?;
-        let mut settings = Settings::from_record(record.as_ref().map(|record| g(record, "data")).unwrap_or(&Value::Null))?;
-        if record.as_ref().is_some_and(|record| js::is_false(g(record, "enabled"))) {
-            settings.enabled = false;
-        }
+        let disabled_record = record.as_ref().is_some_and(|record| js::is_false(g(record, "enabled")));
+        let settings = if disabled_record {
+            Settings::default()
+        } else {
+            Settings::from_record(record.as_ref().map(|record| g(record, "data")).unwrap_or(&Value::Null))?
+        };
         if !settings.enabled {
             self.active = false;
             self.watched.clear();
             host.timer_clear(EVENT_TIMER)?;
-            host.timer_clear(RETRY_TIMER)?;
-            let warnings: Vec<Value> = remove_owned(host, &BTreeSet::new()).iter().map(plan::Warning::to_json).collect();
+            let remove_warnings = remove_owned(host, &BTreeSet::new());
+            if remove_warnings.is_empty() {
+                host.timer_clear(RETRY_TIMER)?;
+            } else {
+                arm_once(host, RETRY_TIMER, RETRY_DELAY_MS)?;
+            }
+            let warnings: Vec<Value> = remove_warnings.iter().map(plan::Warning::to_json).collect();
             return set_record_if_changed(host, "status", RECORD_KEY, &json!({"enabled": false, "interfaces": [], "warnings": warnings}), true);
         }
         self.active = true;
@@ -285,7 +299,11 @@ impl Qos {
             }
         }
         let keep: BTreeSet<String> = shapers.iter().map(|shaper| shaper.interface.clone()).collect();
-        warnings.extend(remove_owned_from(host, &current, &keep));
+        let removed_warnings = remove_owned_from(host, &current, &keep);
+        if !removed_warnings.is_empty() {
+            refused = true;
+        }
+        warnings.extend(removed_warnings);
         self.watched = watched;
         // A shaper the host refused gets no event when what blocked it goes
         // away (a hand-made qdisc removed, sch_cake loaded): try again in a

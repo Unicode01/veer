@@ -697,3 +697,42 @@ fn the_download_waits_for_a_bridge_that_does_not_exist_yet() {
     let entry = status(&h)["interfaces"][0].clone();
     assert_eq!((entry["state"].clone(), entry["message"].clone(), entry["bandwidth_kbps"].clone()), (json!("waiting"), json!("bridge br-iot does not exist"), json!(50_000)));
 }
+
+#[test]
+fn hardening_rejects_bad_ids_and_interfaces_disables_broken_records_and_retries_delete() {
+    // Reject `.`, `..`, `:`, and control chars in IDs and interface names.
+    for bad in [
+        json!({"lines": [{"wan": "..", "upload_kbps": 1000}]}),
+        json!({"lines": [{"interface": "eth:0", "upload_kbps": 1000}]}),
+        json!({"lines": [{"interface": "..", "upload_kbps": 1000}]}),
+        json!({"lines": [{"interface": "eth\x1b0", "upload_kbps": 1000}]}),
+        json!({"lan_shares": {".": 50}}),
+    ] {
+        assert!(Settings::from_record(&bad).is_err(), "{bad}");
+    }
+
+    // Duplicate bridge warning in plan::build + safe handling of truncated views slice.
+    let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], ..Default::default() };
+    let dup_lans = vec![Lan { id: "a".into(), bridge: "br0".into() }, Lan { id: "b".into(), bridge: "br0".into() }];
+    let p = build(&settings, &[up("eth0", "")], &dup_lans, &present(&["eth0", "br0"]), false);
+    assert!(p.warnings.iter().any(|w| w.code == "duplicate_bridge"));
+    let empty_views_plan = build(&settings, &[], &dup_lans, &present(&["eth0", "br0"]), false);
+    assert!(empty_views_plan.shapers.is_empty());
+
+    // Disabling an invalid settings record still cleanly disables QoS and removes shapers.
+    let (mut h, world) = home();
+    write(&mut h, json!({"enabled": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    assert!(root(&world, "eth0")["owned"] == true);
+    h.fake.put_record("settings", RECORD_KEY, json!({"enabled": true, "lines": "corrupted"}), false);
+    h.reconcile().unwrap();
+    assert_eq!(status(&h)["enabled"], false);
+    assert_eq!(root(&world, "eth0")["owned"], false);
+
+    // Failed qdisc delete arms RETRY_TIMER so orphaned shapers are retried.
+    let (mut h, _world) = home();
+    write(&mut h, json!({"enabled": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    h.fake.adapter("net.qdisc.delete", |_| Err("busy".into()));
+    write(&mut h, json!({"enabled": false, "lines": []})).unwrap();
+    assert_eq!(status(&h)["warnings"][0]["code"], "remove_failed");
+    assert!(h.fake.timer(RETRY_TIMER).is_some());
+}

@@ -15,6 +15,7 @@
       "control.net_admin",
       "control.net_events.v1",
       "control.resource_schema.v1",
+      "control.read_only.v1",
       "control.typed_services.v1",
       "ui.capabilities.v1"
     ]
@@ -267,7 +268,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "332fe42bad5203b29c9c0e580960d6f188d3ee95c1ca0e0c5caa06a3afc482d7",
+        "sha256": "0dfd2711e3f749cb9fc39dbe51596fd9a3df56a982162fa439bdc58353204c27",
         "page": "qos",
         "page_title": "QoS",
         "resources": [

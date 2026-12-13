@@ -104,7 +104,7 @@
           'link.raw': '不补偿',
           'link.custom': '自定义',
           'layer.default': '按线路类型',
-          'layer.none': 'none',
+          'layer.none': '无',
           'layer.atm': 'ATM',
           'layer.ptm': 'PTM',
           'ack.auto': '自动（下行 ≥ 上行 10 倍时开）',
@@ -136,6 +136,9 @@
           'toast.saved': '设置已保存。',
           'error.rate': '{{line}}：{{field}}必须是 0.1 到 10000 之间的数，或留空。',
           'error.interface': '请填写出口接口。',
+          'error.interfaceInvalid': '出口接口名称无效（{{iface}}）。',
+          'error.duplicateInterface': '接口 {{iface}} 重复出现。',
+          'error.maxLines': '最多配置 8 条线路。',
           'error.int': '{{line}}：{{field}}必须是 {{min}} 到 {{max}} 之间的整数，或留空。',
           'error.raw': '{{line}}：“不补偿”不能再填开销、最小包长或链路层。',
           'error.share': '{{lan}} 的额度必须是 0 到 100 之间的整数，或留空。',
@@ -203,7 +206,7 @@
           'link.raw': 'No compensation',
           'link.custom': 'Custom',
           'layer.default': 'From the line type',
-          'layer.none': 'none',
+          'layer.none': '无',
           'layer.atm': 'ATM',
           'layer.ptm': 'PTM',
           'ack.auto': 'Automatic (on when the download is 10× the upload)',
@@ -235,6 +238,9 @@
           'toast.saved': 'Settings saved.',
           'error.rate': '{{line}}: {{field}} must be a number from 0.1 to 10000, or empty.',
           'error.interface': 'Enter the egress interface.',
+          'error.interfaceInvalid': 'Invalid egress interface name ({{iface}}).',
+          'error.duplicateInterface': 'Interface {{iface}} is listed more than once.',
+          'error.maxLines': 'At most 8 lines are allowed.',
           'error.int': '{{line}}: {{field}} must be a whole number from {{min}} to {{max}}, or empty.',
           'error.raw': '{{line}}: "No compensation" takes no overhead, minimum packet or link layer.',
           'error.share': 'The share of {{lan}} must be a whole number from 0 to 100, or empty.',
@@ -258,8 +264,8 @@
         if (trimmed === '') return 0;
         const value = Number(trimmed);
         if (!Number.isFinite(value)) return null;
+        if (value === 0) return 0;
         const kbps = Math.round(value * 1000);
-        if (kbps === 0) return 0;
         return kbps >= MIN_KBPS && kbps <= MAX_KBPS ? kbps : null;
       }
       function mbitText(kbps) {
@@ -277,15 +283,24 @@
       // left out. Throws the first problem as text, through `T`.
       function linesFromRows(rows, T) {
         const lines = [];
+        const seen = new Set();
         rows.forEach(function (row) {
-          const name = row.wan ? T('line.wan', { name: row.wan }) : (row.interface || T('line.interfaceTitle'));
+          const iface = String(row.interface || '').trim();
+          const name = row.wan ? T('line.wan', { name: row.wan }) : (iface || T('line.interfaceTitle'));
           const upload = kbpsFromMbit(row.upload);
           const download = kbpsFromMbit(row.download);
           if (upload === null) throw new Error(T('error.rate', { line: name, field: T('field.upload') }));
           if (download === null) throw new Error(T('error.rate', { line: name, field: T('field.download') }));
           if (!upload && !download) return;
-          const iface = String(row.interface || '').trim();
-          if (!row.wan && !iface) throw new Error(T('error.interface'));
+          if (!row.wan) {
+            if (!iface) throw new Error(T('error.interface'));
+            if (iface === '.' || iface === '..' || new TextEncoder().encode(iface).length > 15 || /[\s/\\:\x00-\x1f\x7f]/.test(iface)) {
+              throw new Error(T('error.interfaceInvalid', { iface }));
+            }
+          }
+          const key = row.wan ? 'wan:' + row.wan : 'iface:' + iface;
+          if (seen.has(key)) throw new Error(T('error.duplicateInterface', { iface: row.wan || iface }));
+          seen.add(key);
           const overhead = optionalInt(row.overhead, -64, 256);
           const mpu = optionalInt(row.mpu, 0, 256);
           if (overhead === undefined) throw new Error(T('error.int', { line: name, field: T('field.overhead'), min: -64, max: 256 }));
@@ -305,6 +320,7 @@
             ack_filter: ['on', 'off'].includes(row.ack_filter) ? row.ack_filter : 'auto'
           });
         });
+        if (lines.length > 8) throw new Error(T('error.maxLines'));
         return lines;
       }
       // Rates per interface from two `stats` readings: bit/s, drops and ECN
@@ -326,7 +342,7 @@
           const bytes = Number(item.stats.bytes || 0) - Number(old.stats.bytes || 0);
           const drops = Number(item.stats.drops || 0) - Number(old.stats.drops || 0);
           const marks = ecn(item.stats) - ecn(old.stats);
-          if (bytes < 0 || drops < 0 || marks < 0) return;
+          if (!Number.isFinite(bytes) || !Number.isFinite(drops) || !Number.isFinite(marks) || bytes < 0 || drops < 0 || marks < 0) return;
           out[item.interface] = { bps: bytes * 8 / seconds, drops: drops / seconds, ecn: marks / seconds };
         });
         return out;
@@ -358,6 +374,9 @@
       function mono(node) {
         node.classList.add('veer-mono');
         return node;
+      }
+      function localField(labelKey, control, extraClass) {
+        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [F.h('span', { text: T(labelKey) }), control]);
       }
       function field(labelKey, control, extraClass) {
         return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [textNode('span', null, labelKey), control]);
@@ -394,7 +413,9 @@
         return Number(kbps) > 0 ? mbit(Number(kbps) * 1000) : '—';
       }
       function perSecond(value) {
-        return value == null ? '—' : (value >= 10 ? Math.round(value) : value.toFixed(1)).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN');
+        if (value == null || !Number.isFinite(Number(value))) return '—';
+        const n = Number(value);
+        return n >= 10 ? Math.round(n).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN') : n.toFixed(1);
       }
       function delay(us) {
         const value = Number(us) / 1000;
@@ -437,6 +458,7 @@
         runTask(reloadButton, T('status.loading'), function () { return loadRecords(); }).catch(function (e) { notifyError(e); });
       }, true);
       const addLineButton = i18nButton('action.addLine', function () {
+        if (readOnly()) return;
         rows.push(newRow({ interface: '' }));
         renderLines();
       }, true);
@@ -474,9 +496,14 @@
         buttonState(addLineButton, 'action.addLine', true);
         buttonState(reloadButton, 'action.reload', false);
         buttonState(refreshButton, 'action.refresh', false);
+        enabledInput.disabled = readOnly();
+        Object.keys(shareInputs).forEach(function (k) { shareInputs[k].disabled = readOnly(); });
       }
       function rowButton(labelKey, handler) {
-        const button = F.button(T(labelKey), handler, true);
+        const button = F.button(T(labelKey), function () {
+          if (readOnly() || pendingButton) return;
+          return handler();
+        }, true);
         F.setButtonState(button, {
           label: T(labelKey),
           disabled: readOnly(),
@@ -556,42 +583,51 @@
       }
       function wanUsable(key) {
         const record = wanRecords.find(function (item) { return item.key === key; });
-        return !record || (record.data && record.data.usable === true);
+        return !!record && record.enabled !== false && record.data && record.data.usable === true;
       }
       function renderLines() {
         linesBody.replaceChildren();
         if (!rows.length) linesBody.appendChild(empty(T('lines.empty')));
+        const ro = readOnly();
         rows.forEach(function (row, index) {
           let name;
+          const wanExists = row.wan && wanRecords.some(function (item) { return item.key === row.wan; });
           if (row.wan) {
             name = F.h('div', { className: 'qos-line-name' }, [
               F.h('strong', { text: T('line.wan', { name: row.wan }) }),
               wanUsable(row.wan) ? null : F.h('span', { className: F.classes.description, text: T('line.down') })
             ]);
           } else {
-            name = field('field.interface', bindInput(mono(F.h('input', { className: F.classes.input, attrs: { type: 'text', placeholder: 'eth0' } })), row, 'interface'));
+            const ifaceInput = bindInput(mono(F.h('input', { className: F.classes.input, attrs: { type: 'text', maxlength: '15', placeholder: 'eth0' } })), row, 'interface');
+            ifaceInput.disabled = ro;
+            name = localField('field.interface', ifaceInput);
           }
+          const uploadInput = numberInput(row, 'upload', { min: '0', max: '10000', step: '0.1' }, '19');
+          const downloadInput = numberInput(row, 'download', { min: '0', max: '10000', step: '0.1' }, '95');
           const linkSelect = bindInput(select(LINKS, 'link.'), row, 'link');
+          const overheadInput = numberInput(row, 'overhead', { min: '-64', max: '256', step: '1' }, T('placeholder.preset'));
+          const mpuInput = numberInput(row, 'mpu', { min: '0', max: '256', step: '1' }, T('placeholder.preset'));
           const layerSelect = bindInput(select(['', 'none', 'atm', 'ptm'], 'layer.'), row, 'link_layer');
           const ackSelect = bindInput(select(['auto', 'on', 'off'], 'ack.'), row, 'ack_filter');
+          [uploadInput, downloadInput, linkSelect, overheadInput, mpuInput, layerSelect, ackSelect].forEach(function (el) { el.disabled = ro; });
           const parts = [
             F.h('div', { className: 'qos-line-grid' }, [
               name,
-              field('field.upload', numberInput(row, 'upload', { min: '0', max: '10000', step: '0.1' }, '19')),
-              field('field.download', numberInput(row, 'download', { min: '0', max: '10000', step: '0.1' }, '95')),
-              field('field.link', linkSelect)
+              localField('field.upload', uploadInput),
+              localField('field.download', downloadInput),
+              localField('field.link', linkSelect)
             ]),
             F.h('details', null, [
-              textNode('summary', null, 'advanced.title'),
+              F.h('summary', { text: T('advanced.title') }),
               F.h('div', { className: 'qos-advanced-grid' }, [
-                field('field.overhead', numberInput(row, 'overhead', { min: '-64', max: '256', step: '1' }, T('placeholder.preset'))),
-                field('field.mpu', numberInput(row, 'mpu', { min: '0', max: '256', step: '1' }, T('placeholder.preset'))),
-                field('field.linkLayer', layerSelect),
-                field('field.ackFilter', ackSelect)
+                localField('field.overhead', overheadInput),
+                localField('field.mpu', mpuInput),
+                localField('field.linkLayer', layerSelect),
+                localField('field.ackFilter', ackSelect)
               ])
             ])
           ];
-          if (!row.wan) {
+          if (!row.wan || !wanExists) {
             parts.push(F.h('div', { className: 'qos-line-actions' }, [rowButton('action.remove', function () {
               rows.splice(index, 1);
               renderLines();
@@ -603,6 +639,8 @@
       }
       function renderShares() {
         sharesBody.replaceChildren();
+        const prevValues = {};
+        Object.keys(shareInputs).forEach(function (k) { prevValues[k] = shareInputs[k].value; });
         shareInputs = {};
         const list = lans();
         if (list.length < 2) {
@@ -612,30 +650,31 @@
         }
         sharesBody.hidden = false;
         const shares = settingsData().lan_shares;
-        sharesBody.appendChild(textNode('h3', { className: 'qos-section-title' }, 'shares.title'));
-        sharesBody.appendChild(textNode('p', { className: F.classes.description }, 'shares.desc'));
+        sharesBody.appendChild(F.h('h3', { className: 'qos-section-title', text: T('shares.title') }));
+        sharesBody.appendChild(F.h('p', { className: F.classes.description, text: T('shares.desc') }));
         sharesBody.appendChild(F.h('div', { className: 'qos-shares' }, list.map(function (record) {
           const control = mono(F.h('input', { className: F.classes.input, attrs: { type: 'number', min: '0', max: '100', step: '1', placeholder: '%' } }));
-          control.value = shares[record.key] == null ? '' : String(shares[record.key]);
+          control.value = Object.prototype.hasOwnProperty.call(prevValues, record.key) ? prevValues[record.key] : (shares[record.key] == null ? '' : String(shares[record.key]));
+          control.disabled = readOnly();
           shareInputs[record.key] = control;
           return F.h('label', { className: F.classes.field }, [F.h('span', { text: record.key + ' · ' + record.data.bridge + ' (%)' }), control]);
         })));
         F.requestResize();
       }
-      // The shares from the form; LANs not shown keep what is stored.
+      // The shares from the form; stale keys for deleted LANs are dropped so they cannot block saving.
       function sharesFromForm() {
-        const shares = Object.assign({}, settingsData().lan_shares);
+        const shares = {};
         Object.keys(shareInputs).forEach(function (key) {
           const value = optionalInt(shareInputs[key].value, 0, 100);
           if (value === undefined) throw new Error(T('error.share', { lan: key }));
-          if (value === null) delete shares[key]; else shares[key] = value;
+          if (value !== null) shares[key] = value;
         });
         const total = Object.keys(shares).reduce(function (sum, key) { return sum + shares[key]; }, 0);
         if (total > 100) throw new Error(T('error.shares', { total }));
         return shares;
       }
       async function save() {
-        if (pendingButton) return;
+        if (readOnly() || pendingButton) return;
         let data;
         try {
           data = { enabled: enabledInput.checked, lines: linesFromRows(rows, T), lan_shares: sharesFromForm() };
@@ -750,7 +789,9 @@
           return;
         }
         const roles = {};
-        entries().forEach(function (entry) { roles[entry.interface] = entry.role; });
+        entries().forEach(function (entry) {
+          if (entry.state === 'active' || !roles[entry.interface]) roles[entry.interface] = entry.role;
+        });
         liveBody.appendChild(nodeTable(
           [T('col.interface'), T('col.role'), T('col.throughput'), T('col.drops'), T('col.ecn'), T('col.backlog'), T('col.delay')],
           items.map(function (item) {

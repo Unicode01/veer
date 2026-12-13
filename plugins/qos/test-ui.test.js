@@ -126,3 +126,35 @@ test('QoS page turns off its write buttons in read-only mode and keeps the queri
   assert.match(source, /disabled: readOnly\(\),\n\s+title: readOnly\(\) \? T\('hint\.readOnly'\) : ''/);
   assert.match(source, /veer readonly off/);
 });
+
+test('QoS UI validates edge rates, duplicate/invalid interfaces, NaN counters and full i18n parity', () => {
+  const { kbpsFromMbit, optionalInt, linesFromRows, sampleRates } = helpers();
+  assert.equal(kbpsFromMbit('0.0004'), null);
+  assert.equal(kbpsFromMbit('-0.0004'), null);
+  assert.equal(kbpsFromMbit('-1'), null);
+  assert.equal(kbpsFromMbit('Infinity'), null);
+  assert.equal(optionalInt('', -64, 256), null);
+  assert.equal(optionalInt('0', 0, 100), 0);
+  assert.equal(optionalInt('101', 0, 100), undefined);
+  assert.equal(optionalInt('1.5', 0, 100), undefined);
+
+  const row = (fields) => Object.assign({ wan: '', interface: '', upload: '', download: '', link: 'auto', overhead: '', mpu: '', link_layer: '', ack_filter: 'auto' }, fields);
+  assert.throws(() => linesFromRows([row({ interface: 'eth:0', upload: '10' })], T), /error\.interfaceInvalid/);
+  assert.throws(() => linesFromRows([row({ interface: 'eth0', upload: '10' }), row({ interface: 'eth0', upload: '20' })], T), /error\.duplicateInterface/);
+  assert.throws(() => linesFromRows(Array.from({ length: 9 }, (_, i) => row({ interface: 'eth' + i, upload: '10' })), T), /error\.maxLines/);
+
+  // Non-numeric / NaN counter values must not poison rate calculations.
+  const prev = { sampled_at_ms: 1000, interfaces: [{ interface: 'eth0', stats: { bytes: 0, drops: 0 } }] };
+  const bad = { sampled_at_ms: 2000, interfaces: [{ interface: 'eth0', stats: { bytes: 'oops', drops: 0 } }] };
+  assert.deepEqual(sampleRates(prev, bad), {});
+
+  const { messages } = pageFunctions('const messages = {', '// What the plugin accepts', ['messages']);
+  assert.deepEqual(Object.keys(messages).sort(), ['en-US', 'zh-CN']);
+  assert.deepEqual(Object.keys(messages['zh-CN']).sort(), Object.keys(messages['en-US']).sort());
+  const ph = (s) => [...String(s).matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort().join(',');
+  for (const [k, zh] of Object.entries(messages['zh-CN'])) {
+    assert.equal(ph(messages['en-US'][k]), ph(zh), 'placeholder mismatch for ' + k);
+  }
+  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  assert.doesNotMatch(source, /sharesBody\.appendChild\(textNode\(/);
+});

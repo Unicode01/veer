@@ -201,7 +201,19 @@ fn text(line: &Value, key: &str, label: &str) -> Result<String> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= MAX_ID
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
+}
+
+fn valid_interface(name: &str, label: &str) -> Result<String> {
+    let checked = iface_name(name, label)?;
+    if checked == "." || checked == ".." || checked.contains(':') || checked.chars().any(char::is_control) {
+        bail!("{label} {checked:?} is not a valid interface name");
+    }
+    Ok(checked)
 }
 
 fn parse_line(value: &Value, index: usize) -> Result<Line> {
@@ -221,7 +233,7 @@ fn parse_line(value: &Value, index: usize) -> Result<Line> {
     if !wan.is_empty() && !valid_id(&wan) {
         bail!("{label}.wan {wan:?} is not a WAN id");
     }
-    let interface = if interface.is_empty() { interface } else { iface_name(&interface, &format!("{label}.interface"))? };
+    let interface = if interface.is_empty() { interface } else { valid_interface(&interface, &format!("{label}.interface"))? };
     let link = match g(value, "link") {
         Value::Null => Link::Auto,
         Value::String(text) => match Link::parse(text) {

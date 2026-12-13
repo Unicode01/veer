@@ -164,10 +164,10 @@ pub fn lan_bandwidths(lans: &[Lan], shares: &BTreeMap<String, u64>, total: u64) 
         .map(|lan| {
             // Per mille, so that three LANs splitting 100% get 33.3% each.
             let permille = match shares.get(&lan.id) {
-                Some(percent) => percent * 10,
-                None => left * 10 / unwritten.max(1),
+                Some(percent) => percent.saturating_mul(10),
+                None => left.saturating_mul(10) / unwritten.max(1),
             };
-            (total * permille / 1000).max(crate::config::MIN_KBPS)
+            (total.saturating_mul(permille) / 1000).max(crate::config::MIN_KBPS)
         })
         .collect()
 }
@@ -186,7 +186,9 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
     // Upload: one shaper per physical interface, the lines on it summed.
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, line) in settings.lines.iter().enumerate() {
-        let view = &views[index];
+        let Some(view) = views.get(index) else {
+            break;
+        };
         if !view.interface.is_empty() {
             plan.watched.insert(view.interface.clone());
         }
@@ -249,15 +251,31 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
     if !configured {
         return plan;
     }
-    let usable: Vec<usize> = (0..settings.lines.len()).filter(|&index| settings.lines[index].download_kbps > 0 && views[index].usable).collect();
-    let total: u64 = usable.iter().map(|&index| settings.lines[index].download_kbps).sum();
+    let usable: Vec<usize> = (0..settings.lines.len().min(views.len()))
+        .filter(|&index| settings.lines[index].download_kbps > 0 && views[index].usable)
+        .collect();
+    let total: u64 = usable.iter().map(|&index| settings.lines[index].download_kbps).fold(0u64, u64::saturating_add);
     // The line type of the first usable line (the download's bottleneck is
     // the line too); without one, of the first line with a download.
     let reference = usable.first().copied().or_else(|| settings.lines.iter().position(|line| line.download_kbps > 0)).unwrap_or(0);
-    let link = resolve_link(&settings.lines[reference], &views[reference]);
+    let Some(ref_view) = views.get(reference) else {
+        return plan;
+    };
+    let link = resolve_link(&settings.lines[reference], ref_view);
     let compensation = settings.lines[reference].compensation(link);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let lans: Vec<Lan> = lans.iter().filter(|lan| seen.insert(lan.bridge.as_str())).cloned().collect();
+    let mut unique_lans = Vec::new();
+    for lan in lans {
+        if seen.insert(lan.bridge.as_str()) {
+            unique_lans.push(lan.clone());
+        } else {
+            plan.warnings.push(Warning {
+                code: "duplicate_bridge",
+                message: format!("LAN {} shares bridge {} with another LAN and was skipped", lan.id, lan.bridge),
+            });
+        }
+    }
+    let lans = unique_lans;
     let bandwidths = lan_bandwidths(&lans, &settings.lan_shares, total);
     if total > 0 && bandwidths.iter().sum::<u64>() > total {
         plan.warnings.push(Warning {
