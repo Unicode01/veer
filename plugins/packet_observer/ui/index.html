@@ -18,12 +18,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
 
       const messages = {
         'zh-CN': {
@@ -57,7 +57,7 @@
           'contract.resource': '资源',
           'contract.action': '动作',
           'data.title': '宿主数据 API',
-          'data.desc': '下面的资源存储在 SQLite 中。Apply 动作会运行 Goja 控制脚本，并把最新 payload 写入插件 KV namespace。',
+          'data.desc': '下面的资源存储在 SQLite 中。Apply 动作会运行原生控制模块，并把最新 payload 写入插件 KV namespace。',
           'field.name': '名称',
           'field.key': 'Key hex',
           'field.value': 'Value hex',
@@ -77,8 +77,11 @@
           'records.revision': '版本 {{revision}}',
           'records.kv': 'key={{key}} value={{value}}',
           'toast.deleted': '记录已删除。',
-          'toast.applied': 'Goja 控制动作已完成。',
+          'toast.applied': '原生控制动作已完成。',
           'toast.created': '记录已写入宿主 SQLite。',
+          'error.nameInvalid': '名称不能为空且不超过 64 个字符。',
+          'error.keyHexInvalid': 'Key hex 必须是 8 位十六进制字符（4 字节）。',
+          'error.valueHexInvalid': 'Value hex 必须是 16 位十六进制字符（8 字节）。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off'
         },
         'en-US': {
@@ -112,7 +115,7 @@
           'contract.resource': 'Resource',
           'contract.action': 'Action',
           'data.title': 'Host Data API',
-          'data.desc': 'The resource below is stored in SQLite. The Apply action runs the Goja control script and writes the latest payload into the plugin KV namespace.',
+          'data.desc': 'The resource below is stored in SQLite. The Apply action runs the native control module and writes the latest payload into the plugin KV namespace.',
           'field.name': 'Name',
           'field.key': 'Key hex',
           'field.value': 'Value hex',
@@ -132,8 +135,11 @@
           'records.revision': 'rev {{revision}}',
           'records.kv': 'key={{key}} value={{value}}',
           'toast.deleted': 'Record deleted.',
-          'toast.applied': 'Goja control action completed.',
+          'toast.applied': 'Native control action completed.',
           'toast.created': 'Record created in host-side SQLite storage.',
+          'error.nameInvalid': 'Name must be non-empty and at most 64 characters.',
+          'error.keyHexInvalid': 'Key hex must be 8 hexadecimal characters (4 bytes).',
+          'error.valueHexInvalid': 'Value hex must be 16 hexadecimal characters (8 bytes).',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes'
         }
       };
@@ -244,6 +250,10 @@
         return button;
       }
       function syncWriteButtons() {
+        const locked = readOnly();
+        [nameInput, keyInput, valueInput].forEach(function (control) {
+          control.disabled = locked;
+        });
         writeButtons.forEach(function (button) {
           if (button.dataset.state !== 'busy') setBusy(button, false);
         });
@@ -282,7 +292,8 @@
         }
         recordsCache.forEach(function (record) {
           const data = record.data || {};
-          const removeButton = writeButton(i18nButton('action.delete', async function () {
+          const removeButton = writeButton(F.button(T('action.delete'), async function () {
+            if (readOnly()) return;
             try {
               const confirmed = await F.confirm({
                 title: T('confirm.deleteTitle'),
@@ -291,7 +302,7 @@
                 cancelText: T('action.cancel'),
                 danger: true
               });
-              if (!confirmed) return;
+              if (!confirmed || readOnly()) return;
             } catch (e) {
               notifyError(e);
               return;
@@ -341,11 +352,13 @@
       }
 
       const applyButton = writeButton(i18nButton('action.apply', async function () {
+        if (readOnly()) return;
         setBusy(applyButton, true, T('status.applying'));
         setStatus('status.applying');
         try {
           const response = await F.action('apply', { source: 'ui' });
-          status.textContent = response.status || T('status.applied');
+          setStatus('status.applied');
+          if (response && response.status) status.textContent = response.status;
           notify(T('toast.applied'));
         } catch (e) {
           setStatus('status.applyFailed');
@@ -356,12 +369,28 @@
         }
       }, false));
       const createButton = writeButton(i18nButton('action.create', async function () {
+        if (readOnly()) return;
+        const name = (nameInput.value || '').trim();
+        const keyHex = (keyInput.value || '').trim().toLowerCase();
+        const valueHex = (valueInput.value || '').trim().toLowerCase();
+        if (!name || name.length > 64) {
+          notifyError(new Error(T('error.nameInvalid')));
+          return;
+        }
+        if (!/^[0-9a-f]{8}$/.test(keyHex)) {
+          notifyError(new Error(T('error.keyHexInvalid')));
+          return;
+        }
+        if (!/^[0-9a-f]{16}$/.test(valueHex)) {
+          notifyError(new Error(T('error.valueHexInvalid')));
+          return;
+        }
         setBusy(createButton, true, T('status.creating'));
         try {
           await F.data.create('bindings', {
-            name: nameInput.value || 'sample',
-            key_hex: keyInput.value || '01020304',
-            value_hex: valueInput.value || '0000000000000000',
+            name: name,
+            key_hex: keyHex,
+            value_hex: valueHex,
             created_at: new Date().toISOString()
           });
           notify(T('toast.created'));
@@ -435,6 +464,7 @@
       ]);
 
       renderContract();
+      syncWriteButtons();
       document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([applyButton]);
       loadRecords().finally(function () {

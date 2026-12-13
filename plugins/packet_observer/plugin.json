@@ -12,6 +12,7 @@
     "tc_pipeline_abi": 2,
     "features": [
       "control.native.v1",
+      "control.read_only.v1",
       "dataplane.tc_pipeline.v2",
       "ui.capabilities.v1"
     ]
