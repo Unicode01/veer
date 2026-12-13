@@ -551,7 +551,31 @@ impl CollectionSpec {
         if self.variables.contains_key(fold::TERMINALS_VARIABLE) || settings.terminals {
             folded += self.set_load_setting(fold::TERMINALS_VARIABLE, settings.terminals)?;
         }
+        if self.variables.contains_key(fold::BRIDGE_KFUNC_VARIABLE) || settings.bridge_kfunc {
+            folded += self.set_load_setting(fold::BRIDGE_KFUNC_VARIABLE, settings.bridge_kfunc)?;
+        }
+        if !settings.bridge_kfunc {
+            self.poison_kfunc(fold::BRIDGE_KFUNC);
+        }
         Ok(folded)
+    }
+
+    /// Turns every call of the kfunc `name` into the poison helper call a
+    /// missing weak kfunc becomes, for a call its setting leaves on a path
+    /// the verifier never takes: the program then needs no BTF of the kfunc
+    /// and holds no reference to the module that has it. Returns the number
+    /// of calls changed.
+    pub fn poison_kfunc(&mut self, name: &str) -> usize {
+        let mut changed = 0;
+        for prog in self.programs.values_mut() {
+            for i in 0..prog.instructions.len() {
+                if prog.instructions[i].is_kfunc_call() && prog.kfunc(i).is_some_and(|ext| ext.name == name) {
+                    prog.instructions[i] = Instruction::call(fold::KFUNC_CALL_POISON);
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// One load-time setting: written into .rodata and folded.
@@ -714,16 +738,29 @@ mod tests {
         assert_eq!(counts(&CollectionSpec::from_bytes(unaligned).unwrap()), counts(&CollectionSpec::from_bytes(&data).unwrap()));
     }
 
+    /// The TC object's calls of the bridge path kfunc (one per inlined
+    /// next hop lookup) and reads of its setting. Clang 14, 18 and 21 agree.
+    const TC_BRIDGE_KFUNC_CALLS: usize = 62;
+    const TC_BRIDGE_KFUNC_READS: usize = 162;
+
     #[test]
     fn tc_object_folds_and_switches_like_go() {
         let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
         let spec = CollectionSpec::from_bytes(&data).unwrap();
-        assert_eq!(counts(&spec), (34, 68));
+        assert_eq!(counts(&spec), (34, 69));
         let rodata = &spec.maps[".rodata"];
         assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
         assert!(spec.variable(fold::TERMINALS_VARIABLE).unwrap().constant());
-        for (stats, terminals) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert!(spec.variable(fold::BRIDGE_KFUNC_VARIABLE).unwrap().constant());
+        let kfunc_calls = |spec: &CollectionSpec| -> usize {
+            spec.programs
+                .values()
+                .map(|prog| (0..prog.instructions.len()).filter(|&i| prog.instructions[i].is_kfunc_call() && prog.kfunc(i).is_some_and(|ext| ext.name == fold::BRIDGE_KFUNC)).count())
+                .sum()
+        };
+        assert_eq!(kfunc_calls(&spec), TC_BRIDGE_KFUNC_CALLS);
+        for (stats, terminals, bridge_kfunc) in [(false, false, false), (true, false, true), (false, true, false), (true, true, true)] {
             let mut spec = spec.clone();
             // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
             // 212 switched clock calls over the TC object; the shared NAT
@@ -733,17 +770,23 @@ mod tests {
             // inlined fragment records (remember_ipv4_fragment): 218. The
             // terminal table adds 61 reads of its own setting and, in each
             // of the 37 places its limiter is inlined, a clock call of its
-            // own (terminal_admit): 255. Clang 14, 18 and 21 agree.
-            let settings = fold::LoadSettings { traffic_stats: stats, terminals };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 417);
+            // own (terminal_admit): 255. Clang 14, 18 and 21 agree. The
+            // bridge path kfunc adds TC_BRIDGE_KFUNC_READS reads of its
+            // setting: 417 + those.
+            let settings = fold::LoadSettings { traffic_stats: stats, terminals, bridge_kfunc };
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 417 + TC_BRIDGE_KFUNC_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
+            assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
             assert_eq!(spec.use_coarse_clock(), 255);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
-            // either setting is left.
-            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE] {
+            // any setting is left.
+            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
                 assert_no_unfolded_read(&spec, setting);
             }
+            // Off, the kfunc's calls are poison helper calls: the programs
+            // load without the module and hold no reference to it.
+            assert_eq!(kfunc_calls(&spec), if bridge_kfunc { TC_BRIDGE_KFUNC_CALLS } else { 0 });
             for (name, prog) in &spec.programs {
                 // TestEmbeddedTCObjectsReadTheClockThroughSwitchableCalls.
                 assert!(!prog.instructions.iter().any(|ins| ins.is_builtin_call() && ins.imm == crate::asm::FN_KTIME_GET_NS), "{name}");
@@ -767,6 +810,7 @@ mod tests {
         assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 356);
         assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 61);
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
+        assert_eq!(only_terminals.fold_variable(fold::BRIDGE_KFUNC_VARIABLE, 1).unwrap(), TC_BRIDGE_KFUNC_READS);
         // The phase 1 table's raw instruction counts (forward_ingress 2569,
         // forward_egress_pipeline 20951) depend on the clang that built the
         // object (CI's differs by a few); the folds and switches above are
@@ -786,7 +830,7 @@ mod tests {
             let mut spec = CollectionSpec::from_bytes(&data).unwrap();
             assert_eq!(counts(&spec), (8, 38));
             assert!(spec.variable(fold::TERMINALS_VARIABLE).is_none(), "the xdp object has no terminal table");
-            let err = spec.clone().set_kernel_load_settings(fold::LoadSettings { traffic_stats: true, terminals: true }).unwrap_err();
+            let err = spec.clone().set_kernel_load_settings(fold::LoadSettings { traffic_stats: true, terminals: true, bridge_kfunc: false }).unwrap_err();
             assert_eq!(err.to_string(), "eBPF object has no forward_load_terminals setting");
             assert_eq!(spec.set_kernel_load_settings(fold::LoadSettings::traffic_stats(true)).unwrap(), 24);
             // The XDP runtime never switches the clock (its object has 10
@@ -813,6 +857,7 @@ mod tests {
             ("internal/app/ebpf/veer-kfuncs-probe-bpf.o", &["veer_kfuncs_abi_v1", "veer_skb_handoff_v1"][..]),
             ("internal/app/ebpf/veer-kfuncs-wan-probe-bpf.o", &["veer_kfuncs_wan_v1"][..]),
             ("internal/app/ebpf/veer-kfuncs-ingress-probe-bpf.o", &["veer_skb_handoff_ingress_v1"][..]),
+            ("internal/app/ebpf/veer-kfuncs-bridge-probe-bpf.o", &["veer_bridge_path_v1"][..]),
         ] {
             let Some(data) = object(path) else { continue };
             let spec = CollectionSpec::from_bytes(&data).unwrap();

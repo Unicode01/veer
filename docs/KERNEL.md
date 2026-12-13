@@ -82,6 +82,25 @@ helper 1.2.0 增加 `veerwan` 单口边界。独立 probe 实际调用 `veer_kfu
 
 `net.link.ensureHelperWAN()` 使用与其他建口 API 相同的 `net.admin`、`link.create` 接口范围、所有权和回滚限制。GRO 队列与各自网口共同创建和销毁，普通 dummy/veth 不受影响；单口缺失、类型不匹配或 helper 不可用时仅停用对应隧道并保留配置重试。模块卸载会注销其所有 `veerwan`，因此仍须先正常释放活动数据面引用。
 
+### 网桥路径（helper 1.3.0）
+
+helper 1.3.0 增加 `veer_bridge_path_v1()`：给出网桥（或网桥上的 802.1Q 设备）的 ifindex 和目的 MAC，用 `dev_fill_forward_path`（nft flowtable 使用的同一个内核接口）读出这一帧离开网桥的成员口，以及它在该口上的 VLAN 标签（0 为不打标签）。只认 802.1Q，两层标签、802.1ad 和交换芯片代打的标签都返回 `-EOPNOTSUPP`；成员口须在运行且有载波。daemon 启动时先加载模块，再用独立 probe 实际调用它，成功后 TC 对象以加载时设置 `forward_load_bridge_kfunc=1` 加载。probe 不成功（没有模块、旧模块）时，加载前把这些调用改写成 verifier 走不到的 poison 调用，程序不引用模块，行为与没有这项功能时完全相同。daemon 运行中才加载的模块在下次启动或热更新时生效；热更新预检按即将生效的设置比对。程序引用模块期间模块无法卸载，引用随程序释放（几秒内）。
+
+有了它，[README](README.md)“网桥后面的下一跳”不再只限于普通网桥：
+
+- 开启 VLAN 过滤或 STP 的网桥，以及直达端口的网桥上的 802.1Q 设备，下一跳改由内核解析。连接缓存记录和端口转发的直达都写成员口和标签，发出前用 `bpf_skb_vlan_push` 打上标签（PCP 为 0）；该 VLAN 在端口上是 untagged 时不打。普通网桥仍查用户态镜像的（网桥，MAC）表，和没有模块时一样。
+- STP 端口状态是网桥的私有数据，内核里读它要持 RTNL，kfunc 不读。守护进程从链路信息读每个成员口的状态（`IFLA_BRPORT_STATE`），把可用的端口写进 `tc_bridge_links`（最多 4096 项）：up、处于 forwarding、不是网桥、MTU 不小于网桥。程序只往这张表里的端口发，内核解析出的端口不在表里时照旧经网桥发出。端口状态变化时内核会发链路事件，守护进程立即核对；端口失去资格、网桥不再由内核解析时，所有记录立即作废。
+- 内核解析的网桥不往（网桥，MAC）表写站点，守护进程仍在内存里记住每个站点（网桥，MAC，VLAN）所在的端口，站点换到别的端口时所有记录立即作废。
+- 保持原路径的情况（日志写明原因）：开启了按 VLAN 生成树（MST）的网桥、802.1ad VLAN 过滤、802.1ad VLAN 设备、带出口优先级映射（`egress-qos-map`）的 VLAN 设备，以及网桥或 VLAN 设备上有非默认 qdisc、出口过滤器或程序的。
+
+测试机（内核 6.12，4 vCPU）的 root 测试，egress NAT 的回程，每秒约 1.2–1.6 万个包，各跑 3 轮：同时开启 VLAN 过滤和 STP 的网桥、端口的 PVID 为 untagged 时，回程全部从成员口发出、不打标签，经网桥发送路径的每秒 2–3 个；客户端在 VLAN 7、路由器地址在网桥的 802.1Q 设备上时，回程从成员口带标签 7 发出（客户端只在它的 VLAN 设备上收得到），经网桥和 VLAN 设备的每秒 6–7 个；STP 还在 learning 的端口、两个端口成环时被 STP 阻塞的那个不写进表；站点换到另一个端口，0.2–0.3 ms 内记录改指新端口，之后一秒旧端口发 0–1 个包；手动禁用（`state 0`）的端口在之后的第二秒发包为 0。没有 STP 的网桥上，手动设为 blocking 的端口会被内核立即放回 forwarding（`br_port_state_selection`），所以手动阻塞要用 disabled。
+
+校验器矩阵：clang 14/18/21 × 6.12、5.10.0-32、5.15.0-25、5.15.0-203 全部加载，6.12 上另外加载模块、以 `forward_load_bridge_kfunc=1` 加载；最大的程序在 5.15.0-203（clang 14）由 547,494 条增至 552,401 条。对象里有 62 处 kfunc 调用、162 处读取这个设置。
+
+每包开销（`scripts/qos-box` 的 bpftime，普通网桥后两个终端，4 条 50 Mbit/s TCP，关闭分段卸载，8 轮轮换取中位数）：6a 基线下行 311.5 / 上行 312.4 ns，新版不加载模块 311.4 / 316.3 ns，加载模块 314.9 / 310.6 ns，差别都在 ±1.8% 内，与单次采样 ±4% 的波动相当。普通网桥仍走用户态镜像，模块在时只多一次 `tc_bridge_links` 查找。
+
+限制：标签的 PCP 固定为 0；MST、802.1ad 不由内核解析；模块在 daemon 运行中才加载时，下次启动或热更新才生效。
+
 PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，会通过 WAN Core 的 `apply_session` 更新其持有的接口 offload 租约；不会重新拨号或把在线 WAN 标为 prepared/down。接口准备失败就清空 tunnel map，保留配置重试。WG 在 apply/repair 时同样根据实际选中的对象协调 GSO/GRO。
 
 共享 daemon lease 避免重叠启动/升级互相卸载。只有最后一个正常退出的 Veer 才尝试卸载自己加载的模块；boot ID 与模块每次加载生成的随机 instance 共同标记所有权。手动加载或替换后的模块不由 Veer 卸载。BPF 引用仍在、权限不足等情况下保留模块并记录日志，不强制卸载。
@@ -130,7 +149,7 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 
 ## kfunc 开发边界
 
-公共声明在 [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h)：`veer_kfuncs_abi_v1()`、`veer_skb_handoff_v1()`，以及可选的 `veer_skb_handoff_ingress_v1()`。后者仅接受 `VEER_L3_TO_ETH`，补 Ethernet 后送入目标设备接收路径，执行目标 TC ingress；原函数发送语义与 ABI 保持不变。handoff 配置为 28 字节，仅含标量，当前只注册给 `BPF_PROG_TYPE_SCHED_CLS`。
+公共声明在 [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h)：`veer_kfuncs_abi_v1()`、`veer_skb_handoff_v1()`，以及可选的 `veer_skb_handoff_ingress_v1()`、`veer_bridge_path_v1()`（只读，不修改 skb，见上文“网桥路径”）。后者仅接受 `VEER_L3_TO_ETH`，补 Ethernet 后送入目标设备接收路径，执行目标 TC ingress；原函数发送语义与 ABI 保持不变。handoff 配置为 28 字节，仅含标量，当前只注册给 `BPF_PROG_TYPE_SCHED_CLS`。
 
 handoff 不修改或释放调用方的 skb；所有修改都作用于独立 clone。调用后 **BPF 必须终止当前路径，让 TC 释放原 skb**：成功返回 `veer_tc_consumed()`（`plugins/include/veer_plugin_helpers.h`，即不带目标设备的重定向），失败返回 `TC_ACT_SHOT`，避免原包重复发送或回落宿主路由。ingress 调用方也可以在成功后返回 `TC_ACT_SHOT`；本机 egress 成功时必须返回 `veer_tc_consumed()`，否则内核会把已转交的包当作发送失败，本机 TCP 无法正确推进发送序号。不要返回 `TC_ACT_STOLEN`：核心程序通过 tcx 挂载时，tcx 把它当作“交给下一个程序”，原包会继续被发送。目标只能是同 netns 的有效、启用、类型匹配且不同于源设备的接口。模块校验参数、PPPoE 会话/长度，限制发送递归，并处理必要的 checksum/MSS。调用权限仍受宿主插件加载和 BPF 特权边界约束；这不是向不可信插件开放任意内核执行。
 

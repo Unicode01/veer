@@ -347,7 +347,9 @@ veer_ebpf::pod! {
         /// DstPort and DstAddr name the backend in a port forward's front
         /// record.
         pub dst_port: u16,
-        pub pad: [u8; 2],
+        /// The VLAN ID the record tags its packets with for `out_if_index`
+        /// (0 for none): a member port the kernel module resolved.
+        pub vlan: u16,
     }
 }
 
@@ -826,12 +828,17 @@ pub struct TcRuntimeConf {
     pub enable_flow_cache: bool,
     /// See `kernel_tc_flow_cache_disabled_by`.
     pub flow_cache_disabled_by: String,
+    /// The optional kernel module's bridge path kfunc answered its probe
+    /// when the runtime was made: the programs ask it for the member port
+    /// and VLAN tag of next hops behind VLAN filtering and spanning tree
+    /// bridges (kernel_tc_bridge_ports_linux.rs, docs/KERNEL.md).
+    pub enable_bridge_kfunc: bool,
 }
 
 impl TcRuntimeConf {
     /// The load-time settings of the TC object.
     pub fn load_settings(&self) -> KernelLoadSettings {
-        KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table }
+        KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table, bridge_kfunc: self.enable_bridge_kfunc }
     }
 
     /// Go `useTCX`: whether the core programs attach through tcx.
@@ -984,6 +991,9 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
     }
     conf.tcx_allowed = !force_legacy_attach;
     conf.enable_flow_cache = enable_flow_cache && conf.flow_cache_disabled_by.is_empty();
+    conf.enable_bridge_kfunc = kernel_bridge_kfunc_available();
+    let bridge_ports = crate::kernel_tc_bridge_ports_linux::BridgePortMirror::default();
+    bridge_ports.set_bridge_kfunc(conf.enable_bridge_kfunc);
     let conf = Arc::new(conf);
     let state = TcRuntimeState {
         conf: conf.clone(),
@@ -996,11 +1006,19 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         available_once: Once::new(),
         reconciling: KernelReconcileGate::default(),
         bridge_neighbors: BridgeNeighborKeepalive::default(),
-        bridge_ports: Default::default(),
+        bridge_ports,
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
         egress_target_exits: Mutex::new(BTreeMap::new()),
     }
+}
+
+/// Whether the TC programs get the optional kernel module's bridge path
+/// kfunc: the module is loaded and answers its probe. The daemon loads the
+/// module before the first reconcile; a module loaded later takes effect at
+/// the next start or hot restart.
+pub fn kernel_bridge_kfunc_available() -> bool {
+    crate::kernel_module_status::optional_kernel_module_bridge_feature_status().available
 }
 
 /// Go `newKernelRuleRuntime` (kernel_runtime_linux.go): the engines of the
@@ -1374,8 +1392,8 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.bridge_ports.note_fdb(deleted, entry);
     }
 
-    fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, is_bridge: bool) {
-        self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, is_bridge);
+    fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, bridge_or_vlan: bool) {
+        self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, bridge_or_vlan);
     }
 
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
@@ -6403,7 +6421,7 @@ mod tests {
     fn the_device_table_setting_folds_and_sizes_its_maps() {
         let Some(_) = embedded_spec() else { return };
         for terminals in [false, true] {
-            let settings = KernelLoadSettings { traffic_stats: false, terminals };
+            let settings = KernelLoadSettings { traffic_stats: false, terminals, bridge_kfunc: false };
             let spec = load_embedded_kernel_collection_spec_with_settings(settings).unwrap();
             validate_kernel_collection_spec(Some(&spec)).unwrap();
             let value = spec.variable_value(veer_ebpf::fold::TERMINALS_VARIABLE).expect("the load-time setting");

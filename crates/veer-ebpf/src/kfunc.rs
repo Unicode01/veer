@@ -16,8 +16,7 @@ use crate::error::{Error, Result};
 use crate::spec::ProgramSpec;
 use crate::sys;
 
-/// cilium's kfuncCallPoisonBase: the helper a missing weak kfunc becomes.
-pub const KFUNC_CALL_POISON: i32 = 0xdedc0de;
+pub use crate::fold::KFUNC_CALL_POISON;
 
 /// vmlinux BTF and the loaded modules' BTF, read once per collection load
 /// (cilium's btf.Cache).

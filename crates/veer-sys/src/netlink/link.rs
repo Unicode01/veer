@@ -69,6 +69,15 @@ pub const IFLA_GRO_IPV4_MAX_SIZE: u16 = 64;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
 pub const IFLA_INFO_SLAVE_KIND: u16 = 4;
+pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
+/// IFLA_BRPORT_STATE in a bridge port's IFLA_INFO_SLAVE_DATA.
+const IFLA_BRPORT_STATE: u16 = 1;
+/// The spanning tree port states (BR_STATE_*).
+pub const BR_STATE_DISABLED: u8 = 0;
+pub const BR_STATE_LISTENING: u8 = 1;
+pub const BR_STATE_LEARNING: u8 = 2;
+pub const BR_STATE_FORWARDING: u8 = 3;
+pub const BR_STATE_BLOCKING: u8 = 4;
 pub const VETH_INFO_PEER: u16 = 1;
 
 pub const IFLA_XDP_FD: u16 = 1;
@@ -113,6 +122,10 @@ const IFLA_BR_HELLO_TIME: u16 = 2;
 const IFLA_BR_AGEING_TIME: u16 = 4;
 const IFLA_BR_STP_STATE: u16 = 5;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
+const IFLA_BR_VLAN_PROTOCOL: u16 = 8;
+const IFLA_BR_MULTI_BOOLOPT: u16 = 46;
+/// enum br_boolopt_id's BR_BOOLOPT_MST_ENABLE.
+const BR_BOOLOPT_MST_ENABLE: u32 = 2;
 const IFLA_BR_GROUP_FWD_MASK: u16 = 9;
 const IFLA_BR_MCAST_SNOOPING: u16 = 23;
 const IFLA_BR_VLAN_DEFAULT_PVID: u16 = 39;
@@ -365,6 +378,9 @@ pub struct LinkAttrs {
     pub perm_hw_addr: Option<Vec<u8>>,
     pub parent_dev: String,
     pub parent_dev_bus: String,
+    /// Not in Go: a bridge port's spanning tree state (IFLA_BRPORT_STATE of
+    /// its bridge slave data, `BR_STATE_*`), read only.
+    pub bridge_port_state: Option<u8>,
 }
 
 impl LinkAttrs {
@@ -385,6 +401,11 @@ pub struct Bridge {
     pub group_fwd_mask: Option<u16>,
     /// Not in Go: IFLA_BR_STP_STATE (0 is off), read only.
     pub stp_state: Option<u32>,
+    /// Not in Go: IFLA_BR_VLAN_PROTOCOL (0x8100 or 0x88a8), read only.
+    pub vlan_protocol: Option<u16>,
+    /// Not in Go: per-VLAN spanning trees (BR_BOOLOPT_MST_ENABLE of
+    /// IFLA_BR_MULTI_BOOLOPT), read only.
+    pub mst_enabled: Option<bool>,
 }
 
 /// Go `netlink.Veth`. `Default` is Go's zero value: `PeerTxQLen` 0, which Go
@@ -633,6 +654,7 @@ pub fn link_deserialize(m: &[u8], sysfs: &dyn Fn(&str, &str) -> Option<i64>) -> 
 
     let mut kind: Option<LinkKind> = None;
     let mut link_type = String::new();
+    let mut slave_kind = String::new();
     let mut stats32: Option<LinkStatistics> = None;
     let mut stats64: Option<LinkStatistics> = None;
     for attr in &attrs {
@@ -649,6 +671,16 @@ pub fn link_deserialize(m: &[u8], sysfs: &dyn Fn(&str, &str) -> Option<i64>) -> 
                             let data = nl::parse_route_attr(&info.value).map_err(|_| parse_err())?;
                             if let Some(kind) = kind.as_mut() {
                                 parse_kind_data(kind, &link_type, &data);
+                            }
+                        }
+                        IFLA_INFO_SLAVE_KIND => slave_kind = nl::string_without_last(&info.value),
+                        // The kernel puts the slave kind first.
+                        IFLA_INFO_SLAVE_DATA if slave_kind == "bridge" => {
+                            let data = nl::parse_route_attr(&info.value).map_err(|_| parse_err())?;
+                            for datum in &data {
+                                if datum.ty == IFLA_BRPORT_STATE {
+                                    base.bridge_port_state = datum.value.first().copied();
+                                }
                             }
                         }
                         _ => {}
@@ -836,6 +868,11 @@ fn parse_kind_data(kind: &mut LinkKind, link_type: &str, data: &[nl::NetlinkRout
                     IFLA_BR_MCAST_SNOOPING => br.multicast_snooping = Some(datum.value.first() == Some(&1)),
                     IFLA_BR_VLAN_FILTERING => br.vlan_filtering = Some(datum.value.first() == Some(&1)),
                     IFLA_BR_VLAN_DEFAULT_PVID => br.vlan_default_pvid = Some(nl::native_u16(&datum.value)),
+                    IFLA_BR_VLAN_PROTOCOL if datum.value.len() >= 2 => br.vlan_protocol = Some(u16::from_be_bytes([datum.value[0], datum.value[1]])),
+                    // struct br_boolopt_multi { optval, optmask }.
+                    IFLA_BR_MULTI_BOOLOPT if datum.value.len() >= 4 => {
+                        br.mst_enabled = Some(nl::native_u32(&datum.value[..4]) & (1 << BR_BOOLOPT_MST_ENABLE) != 0)
+                    }
                     IFLA_BR_GROUP_FWD_MASK => br.group_fwd_mask = Some(nl::native_u16(&datum.value)),
                     _ => {}
                 }

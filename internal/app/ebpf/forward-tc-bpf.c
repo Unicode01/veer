@@ -109,7 +109,8 @@ struct flow_fast_v4 {
 	/* The destination MAC the recorded packet arrived with. */
 	__u8 in_dmac[ETH_ALEN];
 	__u16 dst_port;
-	__u8 pad[2];
+	/* The VLAN ID the packet is tagged with for out_ifindex, 0 for none. */
+	__u16 vlan;
 };
 
 /*
@@ -247,7 +248,8 @@ struct flow_fast_v6 {
 	__u8 dmac[ETH_ALEN];
 	__u8 smac[ETH_ALEN];
 	__u8 in_dmac[ETH_ALEN];
-	__u8 pad[2];
+	/* The VLAN ID the packet is tagged with for out_ifindex, 0 for none. */
+	__u16 vlan;
 	__u8 dst_addr[16];
 	__u32 pad2;
 };
@@ -413,6 +415,13 @@ volatile const __u32 forward_load_traffic_stats = 0;
 /* The terminal table: per-device counters, rate limits and blocking. */
 volatile const __u32 forward_load_terminals = 0;
 #define FORWARD_TERMINALS_ON (forward_load_terminals != 0)
+/*
+ * The bridge path kfunc of the optional kernel module (tc_bridge_links). Off,
+ * the loader also turns its call into the poison helper call, so the
+ * programs hold no reference to the module.
+ */
+volatile const __u32 forward_load_bridge_kfunc = 0;
+#define FORWARD_BRIDGE_KFUNC_ON (forward_load_bridge_kfunc != 0)
 
 #ifndef FORWARD_TC_PREFER_REDIRECT_NEIGH
 #define FORWARD_TC_PREFER_REDIRECT_NEIGH 0
@@ -1041,6 +1050,40 @@ struct bpf_map_def SEC("maps") tc_bridge_ports = {
 };
 
 /*
+ * With the optional kernel module (FORWARD_BRIDGE_KFUNC_ON), the bridges
+ * tc_bridge_ports leaves out for their VLAN filtering or spanning tree, and
+ * 802.1Q devices on bridges, have their next hops resolved by the kernel
+ * instead: veer_bridge_path_v1 answers with the member port the bridge's own
+ * transmit path would choose and the VLAN tag the frame carries there. User
+ * space (kernel_tc_bridge_ports_linux.rs) lists here, by ifindex, the links
+ * the kernel may resolve for (TC_BRIDGE_LINK_RESOLVE: their own egress does
+ * nothing a frame would miss) and the member ports the programs may send on
+ * (TC_BRIDGE_LINK_PORT: up, in the spanning tree's forwarding state, the
+ * bridge's MTU). The port state is the bridge's private data, which the
+ * kfunc cannot read. See tc_bridge_port_of.
+ */
+#define TC_BRIDGE_LINK_RESOLVE 0x1
+#define TC_BRIDGE_LINK_PORT 0x2
+
+struct bpf_map_def SEC("maps") tc_bridge_links = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u32),
+	.max_entries = 4096,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+/* plugins/include/veer_kfuncs.h, kernel/veer_kfuncs/veer_kfuncs.c. */
+struct veer_bridge_path_v1 {
+	__u32 ifindex;
+	__u32 port;
+	__u8 dmac[ETH_ALEN];
+	__u16 vlan;
+};
+
+extern int veer_bridge_path_v1(struct __sk_buff *skb, struct veer_bridge_path_v1 *path) __attribute__((section(".ksyms"))) __attribute__((weak));
+
+/*
  * The terminal table (FORWARD_TERMINALS_ON): the devices behind the LAN
  * interfaces, by MAC address. User space gives each device an index in
  * terminal_ids; terminals holds what applies to it (blocked, a rate limit
@@ -1122,8 +1165,8 @@ struct bpf_map_def SEC("maps") terminal_stats = {
  * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
  * nat_key handle_egress_nat_forward_existing's, which it holds across the
  * fast path and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's
- * and bridge_port_key flow_fast_out_ifindex's, terminal_key
- * terminal_of_source's.
+ * and bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
+ * terminal_key terminal_of_source's.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
@@ -1135,6 +1178,8 @@ struct tc_scratch_keys {
 	union flow_nat_key_v6 reply_or_nat_v6;
 	struct tc_bridge_port_key bridge_port_key;
 	struct terminal_id_key terminal_key;
+	__u32 bridge_link_key;
+	struct veer_bridge_path_v1 bridge_path;
 };
 
 struct bpf_map_def SEC("maps") scratch_keys = {
@@ -3469,23 +3514,63 @@ static __always_inline int redirect_reply_l2_cache_v4(struct __sk_buff *skb, con
 }
 
 /*
- * The member port the bridge ifindex sends a station's frames on, where
- * tc_bridge_ports has it; otherwise ifindex itself (see
- * flow_fast_out_ifindex). The key is built in scratch memory for the reason
- * given at struct tc_scratch_keys.
+ * Whether tc_bridge_links lists ifindex with role. The key is in scratch
+ * memory, as tc_bridge_port_of's are.
  */
-static __always_inline __u32 tc_bridge_port_of(__u32 ifindex, const __u8 *mac)
+static __always_inline int tc_bridge_link_is(struct tc_scratch_keys *keys, __u32 ifindex, __u32 role)
+{
+	const __u32 *roles;
+
+	keys->bridge_link_key = ifindex;
+	roles = bpf_map_lookup_elem(&tc_bridge_links, &keys->bridge_link_key);
+	return roles && (*roles & role);
+}
+
+/*
+ * The member port the bridge ifindex sends a station's frames on, where
+ * tc_bridge_ports has it, or else where the kernel module resolves it for a
+ * link tc_bridge_links lists (then *vlan is the VLAN ID the frame is tagged
+ * with there, 0 for untagged); otherwise ifindex itself (see
+ * flow_fast_out_ifindex). The keys are built in scratch memory for the
+ * reason given at struct tc_scratch_keys.
+ */
+static __always_inline __u32 tc_bridge_port_of(struct __sk_buff *skb, __u32 ifindex, const __u8 *mac, __u16 *vlan)
 {
 	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	struct veer_bridge_path_v1 *path;
 	const __u32 *port;
 
+	*vlan = 0;
 	if (!keys)
 		return ifindex;
 	keys->bridge_port_key.ifindex = ifindex;
 	__builtin_memcpy(keys->bridge_port_key.mac, mac, ETH_ALEN);
 	keys->bridge_port_key.pad = 0;
 	port = bpf_map_lookup_elem(&tc_bridge_ports, &keys->bridge_port_key);
-	return port ? *port : ifindex;
+	if (port)
+		return *port;
+	if (!FORWARD_BRIDGE_KFUNC_ON || !tc_bridge_link_is(keys, ifindex, TC_BRIDGE_LINK_RESOLVE))
+		return ifindex;
+	path = &keys->bridge_path;
+	path->ifindex = ifindex;
+	path->port = 0;
+	__builtin_memcpy(path->dmac, mac, ETH_ALEN);
+	path->vlan = 0;
+	if (veer_bridge_path_v1(skb, path) != 0 || !tc_bridge_link_is(keys, path->port, TC_BRIDGE_LINK_PORT))
+		return ifindex;
+	*vlan = path->vlan & 0x0fff;
+	return path->port;
+}
+
+/*
+ * Tags the packet for the member port a record or tc_bridge_port_of chose,
+ * when that port carries the next hop's VLAN tagged. 0 on success.
+ */
+static __always_inline int tc_bridge_tag(struct __sk_buff *skb, __u16 vlan)
+{
+	if (!FORWARD_BRIDGE_KFUNC_ON || !vlan)
+		return 0;
+	return bpf_skb_vlan_push(skb, bpf_htons(ETH_P_8021Q), vlan) < 0 ? -1 : 0;
 }
 
 /* redirect_ifindex_l2's how. */
@@ -3498,8 +3583,9 @@ static __always_inline __u32 tc_bridge_port_of(__u32 ifindex, const __u8 *mac)
  * longer confirms. TC_REDIRECT_BRIDGE_PORT: a next hop behind a bridge is
  * sent straight to the member port tc_bridge_ports names for it, for a path
  * that never reaches the flow cache (a transparent forward's packets toward
- * the backend); the record keeps the bridge, which flow_fast_out_ifindex
- * maps itself.
+ * the backend), or to the port and with the VLAN tag the kernel module
+ * resolves; the record keeps the bridge, which flow_fast_out_ifindex maps
+ * itself.
  */
 static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags, int how)
 {
@@ -3520,6 +3606,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 		struct bpf_fib_lookup *fib = lookup_scratch_fib_v4();
 		__u32 wire = tc_wire_len_v4(skb, ctx);
 		__u32 out_ifindex;
+		__u16 vlan = 0;
 
 		if (!fib)
 			return TC_ACT_SHOT;
@@ -3545,8 +3632,8 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 			if ((how & TC_REDIRECT_REMEMBER) && ctx->l3_off != 0)
 				remember_tc_l2_v4(target, fib, out_ifindex, wire);
 			if (how & TC_REDIRECT_BRIDGE_PORT)
-				out_ifindex = tc_bridge_port_of(out_ifindex, fib->dmac);
-			if (rewrite_eth_addrs(skb, fib->dmac, fib->smac) < 0) {
+				out_ifindex = tc_bridge_port_of(skb, out_ifindex, fib->dmac, &vlan);
+			if (rewrite_eth_addrs(skb, fib->dmac, fib->smac) < 0 || tc_bridge_tag(skb, vlan) < 0) {
 				tc_diag_redirect_drop();
 				return TC_ACT_SHOT;
 			}
@@ -5201,9 +5288,9 @@ static __always_inline struct flow_value_v4 *flow_fast_live_v4(struct flow_value
  * retires the records, see settle_kernel_tc_flow_cache), and a next hop the
  * map does not have is sent through the bridge as before.
  */
-static __always_inline __u32 flow_fast_out_ifindex(const struct tc_l2_value_v4 *l2)
+static __always_inline __u32 flow_fast_out_ifindex(struct __sk_buff *skb, const struct tc_l2_value_v4 *l2, __u16 *vlan)
 {
-	return tc_bridge_port_of(l2->out_ifindex, l2->dmac);
+	return tc_bridge_port_of(skb, l2->out_ifindex, l2->dmac, vlan);
 }
 
 /*
@@ -5228,6 +5315,7 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 	const struct ethhdr *eth;
 	__u32 out_ifindex;
 	__u16 max_len;
+	__u16 vlan;
 	__u32 stamp;
 
 	live = flow_fast_live_v4(live);
@@ -5247,7 +5335,7 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 		return;
 	max_len = l2->max_len > 0xffff ? 0xffff : (__u16)l2->max_len;
 	stamp = flow_fast_stamp_v4(live->last_seen_ns, state->generation);
-	out_ifindex = flow_fast_out_ifindex(l2);
+	out_ifindex = flow_fast_out_ifindex(skb, l2, &vlan);
 	if (live->fast.stamp == stamp) {
 		/*
 		 * The next hop's max_len grows with the longest packet the FIB
@@ -5267,6 +5355,7 @@ static __always_inline void remember_flow_fast_v4(struct __sk_buff *skb, const s
 	live->fast.dst_addr = dst_addr;
 	live->fast.dst_port = dst_port;
 	live->fast.max_len = max_len;
+	live->fast.vlan = vlan;
 	__builtin_memcpy(live->fast.dmac, l2->dmac, ETH_ALEN);
 	__builtin_memcpy(live->fast.smac, l2->smac, ETH_ALEN);
 	__builtin_memcpy(live->fast.in_dmac, eth->h_dest, ETH_ALEN);
@@ -5325,6 +5414,7 @@ static __always_inline void remember_flow_fast_v6(struct __sk_buff *skb, const s
 	const struct ethhdr *eth;
 	__u32 out_ifindex;
 	__u16 max_len;
+	__u16 vlan;
 	__u32 stamp;
 
 	live = flow_fast_live_v6(live);
@@ -5340,7 +5430,7 @@ static __always_inline void remember_flow_fast_v6(struct __sk_buff *skb, const s
 		return;
 	max_len = l2->max_len > 0xffff ? 0xffff : (__u16)l2->max_len;
 	stamp = flow_fast_stamp_v4(live->last_seen_ns, state->generation);
-	out_ifindex = flow_fast_out_ifindex(l2);
+	out_ifindex = flow_fast_out_ifindex(skb, l2, &vlan);
 	if (live->fast.stamp == stamp) {
 		if (max_len > live->fast.max_len && live->fast.out_ifindex == out_ifindex &&
 		    mac_equal(live->fast.dmac, l2->dmac))
@@ -5352,6 +5442,7 @@ static __always_inline void remember_flow_fast_v6(struct __sk_buff *skb, const s
 	live->fast.out_ifindex = out_ifindex;
 	live->fast.in_ifindex = skb->ifindex;
 	live->fast.max_len = max_len;
+	live->fast.vlan = vlan;
 	live->fast.dst_port = dst_port;
 	if (dst_addr)
 		copy_ipv6_addr(live->fast.dst_addr, dst_addr);
@@ -7431,6 +7522,7 @@ struct flow_fast_hop_v4 {
 	__u32 out_ifindex;
 	__u8 dmac[ETH_ALEN];
 	__u8 smac[ETH_ALEN];
+	__u16 vlan;
 };
 
 static __always_inline void read_flow_fast_hop_v4(const struct flow_fast_v4 *fast, struct flow_fast_hop_v4 *hop)
@@ -7438,11 +7530,12 @@ static __always_inline void read_flow_fast_hop_v4(const struct flow_fast_v4 *fas
 	hop->out_ifindex = fast->out_ifindex;
 	__builtin_memcpy(hop->dmac, fast->dmac, ETH_ALEN);
 	__builtin_memcpy(hop->smac, fast->smac, ETH_ALEN);
+	hop->vlan = FORWARD_BRIDGE_KFUNC_ON ? fast->vlan : 0;
 }
 
 static __always_inline int send_flow_fast_v4(struct __sk_buff *skb, const struct flow_fast_hop_v4 *hop)
 {
-	if (rewrite_eth_addrs(skb, hop->dmac, hop->smac) < 0)
+	if (rewrite_eth_addrs(skb, hop->dmac, hop->smac) < 0 || tc_bridge_tag(skb, hop->vlan) < 0)
 		return TC_ACT_SHOT;
 	tc_diag_flow_cache_hit();
 	return bpf_redirect(hop->out_ifindex, 0);
@@ -7632,6 +7725,7 @@ static __always_inline void read_flow_fast_hop_v6(const struct flow_fast_v6 *fas
 	hop->out_ifindex = fast->out_ifindex;
 	__builtin_memcpy(hop->dmac, fast->dmac, ETH_ALEN);
 	__builtin_memcpy(hop->smac, fast->smac, ETH_ALEN);
+	hop->vlan = FORWARD_BRIDGE_KFUNC_ON ? fast->vlan : 0;
 }
 
 /*

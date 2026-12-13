@@ -195,7 +195,12 @@ mod tests {
     fn disabled_build_reports_no_support() {
         assert!(!OPTIONAL_KERNEL_MODULE_COMPILED);
         assert!(kernel_helper_embedded_source().is_none());
-        for status in [optional_kernel_module_feature_status(), optional_kernel_module_ingress_feature_status(), optional_kernel_module_wan_feature_status()] {
+        for status in [
+            optional_kernel_module_feature_status(),
+            optional_kernel_module_ingress_feature_status(),
+            optional_kernel_module_wan_feature_status(),
+            optional_kernel_module_bridge_feature_status(),
+        ] {
             assert!(!status.available);
             assert_eq!(status.reason, "host was built without Linux veer_kfuncs support");
         }

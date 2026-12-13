@@ -148,6 +148,10 @@ pub struct BridgeFdbEntry {
     pub bridge_index: i32,
     pub port_index: i32,
     pub mac: [u8; 6],
+    /// The entry's VLAN (NDA_VLAN), 0 for none.
+    pub vlan: u16,
+    /// A station's entry: not one of the bridge's own addresses (permanent).
+    pub station: bool,
     /// Whether the bridge forwards the station's frames to the port: not
     /// for its own addresses (permanent entries) nor for an entry of one
     /// VLAN.
@@ -169,9 +173,10 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// wait for a reconcile.
     fn note_bridge_fdb(&self, _deleted: bool, _entry: &BridgeFdbEntry) {}
     /// Not in Go: a link changed or went away (`deleted`); the event says
-    /// whether it is a bridge and names its master. The netlink monitor
-    /// calls it for every link event, like `note_bridge_fdb`.
-    fn note_bridge_link(&self, _link_index: i32, _deleted: bool, _master_index: i32, _is_bridge: bool) {}
+    /// whether it is a bridge or a VLAN device and names its master. The
+    /// netlink monitor calls it for every link event, like
+    /// `note_bridge_fdb`.
+    fn note_bridge_link(&self, _link_index: i32, _deleted: bool, _master_index: i32, _bridge_or_vlan: bool) {}
     /// Not in Go: a qdisc was added to, changed on or deleted from a link;
     /// `parent` is its parent handle (`TC_H_ROOT` for the link's root). The
     /// netlink monitor calls it for every qdisc event, like `note_bridge_fdb`.

@@ -460,11 +460,98 @@ __bpf_kfunc int veer_skb_handoff_ingress_v1(struct __sk_buff *skb_ctx, const str
 	return veer_handoff(skb_ctx, config, true);
 }
 
+/* Keep in sync with plugins/include/veer_kfuncs.h. */
+struct veer_bridge_path_v1 {
+	u32 ifindex;
+	u32 port;
+	u8 dmac[ETH_ALEN];
+	u16 vlan;
+};
+
+int veer_bridge_path_v1(struct __sk_buff *skb_ctx, struct veer_bridge_path_v1 *path);
+
+/* The member port a frame for path->dmac sent on path->ifindex (a bridge,
+ * or an 802.1Q device on one) leaves its bridge on, and the VLAN ID it is
+ * tagged with there (path->vlan, 0 for untagged): what the bridge's own
+ * transmit path decides from its forwarding database and VLAN settings,
+ * read with dev_fill_forward_path as nft flowtables do. The port must be
+ * running with a carrier. Its spanning tree state is the bridge's private
+ * data: callers send only on ports the daemon found forwarding. Returns 0,
+ * -ENODEV, -ENOENT (no forwarding entry), -ENETDOWN, or -EOPNOTSUPP for any
+ * other path (a device that is no bridge, 802.1ad, two tags, a tag kept by
+ * switch hardware).
+ */
+__bpf_kfunc int veer_bridge_path_v1(struct __sk_buff *skb_ctx, struct veer_bridge_path_v1 *path)
+{
+	struct sk_buff *skb = (struct sk_buff *)skb_ctx;
+	struct net_device_path_stack stack;
+	const struct net_device_path *hop;
+	const struct net_device *dev, *port = NULL;
+	u16 vlans[NET_DEVICE_PATH_VLAN_MAX];
+	int depth = 0, err = -EOPNOTSUPP, i;
+
+	if (!skb || !skb->dev || !path)
+		return -EINVAL;
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(dev_net(skb->dev), path->ifindex);
+	if (!dev) {
+		err = -ENODEV;
+		goto out;
+	}
+	if (dev_fill_forward_path(dev, path->dmac, &stack) < 0) {
+		err = -ENOENT;
+		goto out;
+	}
+	for (i = 0; i < stack.num_paths; i++) {
+		hop = &stack.path[i];
+		if (hop->type == DEV_PATH_VLAN) {
+			if (hop->encap.proto != htons(ETH_P_8021Q) || depth >= ARRAY_SIZE(vlans))
+				goto out;
+			vlans[depth++] = hop->encap.id;
+			continue;
+		}
+		if (hop->type != DEV_PATH_BRIDGE || i + 1 >= stack.num_paths)
+			goto out;
+		switch (hop->bridge.vlan_mode) {
+		case DEV_PATH_BR_VLAN_KEEP:
+			break;
+		case DEV_PATH_BR_VLAN_TAG:
+			if (hop->bridge.vlan_proto != htons(ETH_P_8021Q) || depth >= ARRAY_SIZE(vlans))
+				goto out;
+			vlans[depth++] = hop->bridge.vlan_id;
+			break;
+		case DEV_PATH_BR_VLAN_UNTAG:
+			if (!depth)
+				goto out;
+			depth--;
+			break;
+		default:
+			goto out;
+		}
+		/* The bridge's port, whatever path continues below it. */
+		port = stack.path[i + 1].dev;
+		break;
+	}
+	if (!port || depth > 1)
+		goto out;
+	if (!netif_running(port) || !netif_carrier_ok(port)) {
+		err = -ENETDOWN;
+		goto out;
+	}
+	path->port = port->ifindex;
+	path->vlan = depth ? vlans[0] : 0;
+	err = 0;
+out:
+	rcu_read_unlock();
+	return err;
+}
+
 BTF_KFUNCS_START(veer_kfuncs_ids)
 BTF_ID_FLAGS(func, veer_kfuncs_abi_v1)
 BTF_ID_FLAGS(func, veer_kfuncs_wan_v1)
 BTF_ID_FLAGS(func, veer_skb_handoff_v1)
 BTF_ID_FLAGS(func, veer_skb_handoff_ingress_v1)
+BTF_ID_FLAGS(func, veer_bridge_path_v1)
 BTF_KFUNCS_END(veer_kfuncs_ids)
 static const struct btf_kfunc_id_set veer_kfuncs_set = {
 	.owner = THIS_MODULE, .set = &veer_kfuncs_ids,
@@ -490,4 +577,4 @@ module_init(veer_kfuncs_init);
 module_exit(veer_kfuncs_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Optional Veer TC packet capabilities");
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("1.3.0");

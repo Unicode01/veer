@@ -138,8 +138,8 @@ mod linux {
     }
 
     /// Every load-time setting the next daemon loads the TC object with
-    /// (traffic statistics and the terminal table), and whether the config
-    /// exists.
+    /// (traffic statistics, the terminal table, the bridge path kfunc), and
+    /// whether the config exists.
     pub fn hot_restart_check_settings(path: &str) -> Result<(KernelLoadSettings, bool)> {
         let data = match std::fs::read(path) {
             Ok(data) => data,
@@ -148,7 +148,13 @@ mod linux {
         };
         let mut cfg = Config::default();
         veer_gocompat::json::unmarshal(&data, &mut cfg).map_err(|err| anyhow!("parse config {path}: {err}"))?;
-        Ok((KernelLoadSettings { traffic_stats: cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC), terminals: cfg.device_table }, true))
+        let settings = KernelLoadSettings {
+            traffic_stats: cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC),
+            terminals: cfg.device_table,
+            // The module the running daemon loaded stays for the next one.
+            bridge_kfunc: crate::kernel_runtime_linux::kernel_bridge_kfunc_available(),
+        };
+        Ok((settings, true))
     }
 
     /// Go `hotRestartEngineCheck`: what the successor would start one engine
