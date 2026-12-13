@@ -15,6 +15,7 @@
       "control.net_admin",
       "control.net_events.v1",
       "control.typed_services.v1",
+      "control.read_only.v1",
       "plans.core.v1",
       "ui.capabilities.v1"
     ]
@@ -285,7 +286,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "090dd7dc02de6efb83ce4e9525a62d1ca405653878b620c741e7234d1791eeae",
+        "sha256": "f4b0bad0a66d03faa137b1c0dfe9b623e0891b6b920b6be44ec2b304b3ce5d6a",
         "page": "lan",
         "page_title": "LAN",
         "resources": [

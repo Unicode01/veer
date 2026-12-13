@@ -87,3 +87,20 @@ test('LAN page names why local DNS is unavailable from the plugin answer', () =>
   assert.equal(evaluate({ bridges: { 'br-lan': { available: false, code: 'not_bound', reason: 'busy' } } }, 'br-lan'), 'not bound br-lan (busy)');
   assert.equal(evaluate({ bridges: { 'br-lan': { available: false, code: 'new_code', reason: 'why' } } }, 'br-lan'), 'other why');
 });
+
+test('LAN UI maintains full zh-CN/en-US parity and guards startup, read-only, ICMP default, dhcpv4_cidr and leaks', () => {
+  const { messages } = pageFunctions('      const messages = {', '      const textBindings =', ['messages']);
+  assert.deepEqual(Object.keys(messages).sort(), ['en-US', 'zh-CN']);
+  assert.deepEqual(Object.keys(messages['zh-CN']).sort(), Object.keys(messages['en-US']).sort());
+  const ph = (s) => [...String(s).matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort().join(',');
+  for (const [k, zh] of Object.entries(messages['zh-CN'])) {
+    assert.equal(ph(messages['en-US'][k]), ph(zh), 'placeholder mismatch for ' + k);
+  }
+  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  // VeerPluginHost null check must precede F.notify dereference.
+  assert.ok(source.indexOf('if (!F)') < source.indexOf('F.notify || F.toast'));
+  assert.match(source, /protocolICMP\.checked = true;/);
+  assert.match(source, /dhcpv4_cidr: firstV4/);
+  assert.match(source, /await F\.action\('teardown', \{ key: lanKey, lan_id: lanKey \}\)/);
+  assert.doesNotMatch(source, /textNode\('span', \{ className: 'lan-effective-label' \}/);
+});

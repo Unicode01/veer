@@ -124,7 +124,8 @@ impl Plugin for LanCore {
                     match js::text(js::or(g(payload, "plugin_id"), g(&event, "target_plugin"))).as_str() {
                         "lan_core" => {}
                         dns_local::PROVIDER => dns_changed = true,
-                        _ => wan_changed = true,
+                        "wan_core" => wan_changed = true,
+                        _ => {}
                     }
                 }
                 let profiles = if wan_changed || dns_changed { host.resources_list("profiles")? } else { Vec::new() };
@@ -136,7 +137,11 @@ impl Plugin for LanCore {
             }
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
-                match js::text(g(g(ctx, "action"), "id")).as_str() {
+                let id = js::text(g(g(ctx, "action"), "id"));
+                if msg.request_read_only() && matches!(id.as_str(), "apply_network" | "teardown") {
+                    bail!("read-only mode is on; run `veer readonly off` on the host before calling {id}");
+                }
+                match id.as_str() {
                     "traffic_stats" => Ok(Outcome::Value(read_traffic_stats(host, &payload)?)),
                     "dns_local_status" => Ok(Outcome::Value(dns_local::status_action(host, &payload)?)),
                     "apply_network" => {
@@ -152,6 +157,9 @@ impl Plugin for LanCore {
                     "teardown" => {
                         teardown_network(host, &load_plan(host, &payload)?)?;
                         arm_repair_timer(host, None)?;
+                        if self.grace_armed {
+                            dns_local::sync_grace_timer(host, &host.resources_list("profiles")?, &mut self.grace_armed)?;
+                        }
                         Ok(Outcome::Done)
                     }
                     other => bail!("unsupported action {other}"),
@@ -303,7 +311,10 @@ fn apply_records(host: &Host, records: &[Value], report_errors: bool) -> Result<
     let mut failures = Vec::new();
     for record in records.iter().filter(|record| !record.is_null()) {
         if js::is_false(g(record, "enabled")) {
-            disable_profile_runtime(host, record)?;
+            if let Err(err) = disable_profile_runtime(host, record) {
+                let _ = mark_apply_error(host, g(record, "key"), &err);
+                failures.push(format!("{}: {err}", record_token(record)));
+            }
             continue;
         }
         let payload = json!({"key": g(record, "key"), "profile": js::or(g(record, "data"), &json!({}))});
@@ -329,7 +340,7 @@ fn disable_profile_runtime(host: &Host, record: &Value) -> Result<()> {
         "parent_interface": parent, "child_interface": "",
         "out_interface": safe_iface_name(js::first(&[g(&raw, "wan_egress_interface"), g(&raw, "out_interface"), g(&raw, "wan_interface"), &json!("")])),
         "out_source_ip": first_text(&[g(&raw, "wan_egress_source_ip"), g(&raw, "out_source_ip"), g(&raw, "source_ip")]),
-        "protocol": normalize_protocol(js::or(g(&raw, "protocol"), &json!("tcp+udp+icmp")))?,
+        "protocol": normalize_protocol(js::or(g(&raw, "protocol"), &json!("tcp+udp+icmp"))).unwrap_or_else(|_| "tcp+udp+icmp".to_string()),
         "nat_type": js::text(js::or(g(&raw, "nat_type"), &json!("symmetric"))),
         "redirect_mode": normalize_redirect_mode(js::first(&[g(&raw, "redirect_mode"), g(&raw, "egress_nat_redirect_mode"), &json!("")])),
         "enabled": false,
@@ -496,8 +507,8 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     if js::is_true(&profile["preserve_bridge"]) && js::is_true(g(bridge, "created")) {
         host.call("net.link.release", json!([bridge_name]))?;
     }
-    let mut cleanup_errors = cleanup_managed_bridge_state(host, &previous, profile);
-    cleanup_managed_ports(host, &previous, profile, &mut cleanup_errors);
+    let mut cleanup_errors = cleanup_managed_bridge_state(host, previous, profile);
+    cleanup_managed_ports(host, previous, profile, &mut cleanup_errors);
     let retired = delete_retired_bridges(host, &plan.key, retired_bridges(previous, profile), &mut cleanup_errors);
     owned["retired_bridges"] = json!(retired);
     replace_addrs(host, &bridge_name, &js::array(&profile["addresses"]))?;
@@ -505,8 +516,8 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     let mut members = Vec::new();
     let mut missing_ports = Vec::new();
     let mut failed_ports = Vec::new();
-    let mut managed_port_set = retained_managed_port_set(&previous, profile);
-    let bridge_ifindex = js::or(g(&bridge, "ifindex"), &json!(0)).clone();
+    let mut managed_port_set = retained_managed_port_set(previous, profile);
+    let bridge_ifindex = js::or(g(bridge, "ifindex"), &json!(0)).clone();
     for port in js::array(&profile["ports"]) {
         let port = js::text(&port);
         let current = match host.call("net.link.get", json!([port])) {
@@ -545,7 +556,7 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     let managed_ports: Vec<String> = managed_port_set.iter().cloned().collect();
     let mut bridge_state = read_bridge_members(host, &bridge_name, &bridge_ifindex, &iface_set(&profile["ports"]), &managed_port_set, &members);
     let wan_egress = resolve_wan_egress(host, profile);
-    let member_gro = reconcile_member_gro(host, &previous, profile, &mut bridge_state.members, &wan_egress);
+    let member_gro = reconcile_member_gro(host, previous, profile, &mut bridge_state.members, &wan_egress);
     owned["member_gro"] = member_gro.clone();
     let egress_plan = build_egress_nat_plan(&plan.key, profile, &wan_egress);
     // The local DNS address for IPv6 is picked inside the /64 the plan
@@ -565,14 +576,14 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     set_record_if_changed_apply(host, "ipv6_assignment_plans", &plan.key, &ipv6_plan, js::is_true(&ipv6_plan["enabled"]), true)?;
     let gro_errors = js::array(&member_gro["errors"]);
     let phase = if !missing_ports.is_empty() || !failed_ports.is_empty() || !gro_errors.is_empty() { "partial" } else { "applied" };
-    let bridge_created_by_this_plugin = bridge_created_by_plugin(&previous, profile, bridge_existed);
+    let bridge_created_by_this_plugin = bridge_created_by_plugin(previous, profile, bridge_existed);
     let status = json!({
         "phase": phase,
         "lan_id": plan.key,
-        "bridge": js::or(g(&bridge, "name"), &profile["bridge"]),
+        "bridge": js::or(g(bridge, "name"), &profile["bridge"]),
         "bridge_ifindex": bridge_ifindex,
-        "bridge_mac": js::or(g(&bridge, "mac"), &json!("")),
-        "bridge_mtu": js::or(g(&bridge, "mtu"), &profile["mtu"]),
+        "bridge_mac": js::or(g(bridge, "mac"), &json!("")),
+        "bridge_mtu": js::or(g(bridge, "mtu"), &profile["mtu"]),
         "bridge_created": bridge_created_by_this_plugin,
         "bridge_existing": bridge_existed,
         "bridge_addresses": profile["addresses"],
@@ -759,7 +770,7 @@ fn teardown_network(host: &Host, plan: &Plan) -> Result<()> {
         }
     }
     let retired = delete_retired_bridges(host, &plan.key, retired_bridges(&previous, profile), &mut cleanup_errors);
-    let phase = if !failed_ports.is_empty() || !bridge_error.is_empty() || !retired.is_empty() { "delete_partial" } else { "deleted" };
+    let phase = if !failed_ports.is_empty() || !bridge_error.is_empty() || !retired.is_empty() || !cleanup_errors.is_empty() { "delete_partial" } else { "deleted" };
     let bridge_ifindex = json!(js::int_value(g(&previous, "bridge_ifindex"), 0, 2147483647, 0));
     let bridge_state = read_bridge_members(host, &bridge_name, &bridge_ifindex, &iface_set(&profile["ports"]), &BTreeSet::new(), &[]);
     let mut status = json!({
@@ -768,6 +779,7 @@ fn teardown_network(host: &Host, plan: &Plan) -> Result<()> {
         "bridge": profile["bridge"],
         "bridge_created": bridge_was_plugin_created,
         "bridge_preserved": profile["preserve_bridge"],
+        "preserve_bridge": profile["preserve_bridge"],
         "bridge_delete_skipped": bridge_delete_skipped,
         "cleanup_errors": cleanup_errors,
         "configured_ports": profile["ports"],
@@ -1016,19 +1028,37 @@ fn disabled_member_gro_state(bridge_mtu: &Value, restore: &GroRestore) -> Value 
 pub(crate) fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
     let bridge = iface_name(&js::text(js::first(&[g(raw, "bridge"), g(raw, "bridge_interface"), &json!("br-lan")])), "bridge")?;
     let ports = iface_list(js::first(&[g(raw, "ports"), g(raw, "member_ports"), g(raw, "interfaces"), &json!([])]))?;
-    if ports.iter().any(|port| *port == bridge) {
+    if ports.len() > 32 {
+        bail!("at most 32 LAN member ports are allowed");
+    }
+    if ports.contains(&bridge) {
         bail!("LAN port must be different from bridge");
     }
-    let addresses = cidr_list(js::first(&[g(raw, "addresses"), g(raw, "bridge_addresses"), g(raw, "ipv4_cidr"), &json!("192.168.100.1/24")]));
+    let wan_egress_interface = optional_iface_name(js::first(&[g(raw, "wan_egress_interface"), g(raw, "out_interface"), g(raw, "wan_interface"), &json!("")]))?;
+    if !wan_egress_interface.is_empty() && (wan_egress_interface == bridge || ports.contains(&wan_egress_interface)) {
+        bail!("wan_egress_interface must be different from bridge and member ports");
+    }
+    let wan_egress_source_ip = first_text(&[g(raw, "wan_egress_source_ip"), g(raw, "out_source_ip"), g(raw, "source_ip")]);
+    if !wan_egress_source_ip.is_empty() && wan_egress_source_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        bail!("wan_egress_source_ip must be a valid IPv4 address");
+    }
+    let nat_type = js::lower(js::or(g(raw, "nat_type"), &json!("symmetric")));
+    if !matches!(nat_type.as_str(), "symmetric" | "full_cone") {
+        bail!("nat_type must be symmetric or full_cone");
+    }
+    let default_cidr = json!("192.168.100.1/24");
+    let addresses_raw = js::first(&[g(raw, "addresses"), g(raw, "bridge_addresses"), g(raw, "ipv4_cidr"), &default_cidr]);
+    let addresses = parse_validated_cidrs(addresses_raw)?;
     let dns_mode = normalize_dns_mode(js::first(&[g(raw, "dns_mode"), g(raw, "dns"), &json!("auto")]))?;
     // Only a profile that uses it or has stored it carries the field, so the
     // records of profiles in the other modes stay as they were.
     let dns_local_backup = (dns_mode == "local" || !g(raw, "dns_local_backup").is_null()).then(|| js::bool_value(g(raw, "dns_local_backup"), false));
-    let manual_dns_servers = dns_server_list(js::first(&[g(raw, "dns_servers"), g(raw, "manual_dns_servers"), &json!([])]));
+    let manual_dns_servers = validated_dns_servers(js::first(&[g(raw, "dns_servers"), g(raw, "manual_dns_servers"), &json!([])]))?;
     if dns_mode == "manual" && manual_dns_servers.is_empty() {
         bail!("manual DNS mode requires at least one DNS server");
     }
     let first_v4 = first_ipv4_cidr(&addresses);
+    let raw_subnet_id = if !g(raw, "ipv6_subnet_id").is_null() { g(raw, "ipv6_subnet_id") } else { g(raw, "pd_subnet_id") };
     let mut profile = json!({
         "profile_key": key,
         "bridge": bridge,
@@ -1044,12 +1074,12 @@ pub(crate) fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
         "dns_servers": manual_dns_servers,
         "wan_ref": js::token(js::or(g(raw, "wan_ref"), g(raw, "wan"))),
         "wan_plugin": js::token(js::or(g(raw, "wan_plugin"), &json!("wan_core"))),
-        "wan_egress_interface": optional_iface_name(js::first(&[g(raw, "wan_egress_interface"), g(raw, "out_interface"), g(raw, "wan_interface"), &json!("")]))?,
-        "wan_egress_source_ip": first_text(&[g(raw, "wan_egress_source_ip"), g(raw, "out_source_ip"), g(raw, "source_ip")]),
+        "wan_egress_interface": wan_egress_interface,
+        "wan_egress_source_ip": wan_egress_source_ip,
         "auto_egress_nat": js::bool_value(g(raw, "auto_egress_nat"), true),
         "auto_ipv6_pd": js::bool_value(g(raw, "auto_ipv6_pd"), true),
-        "ipv6_subnet_id": js::int_value(js::or(g(raw, "ipv6_subnet_id"), g(raw, "pd_subnet_id")), 0, 65535, 0),
-        "nat_type": js::text(js::or(g(raw, "nat_type"), &json!("symmetric"))),
+        "ipv6_subnet_id": js::int_value(raw_subnet_id, 0, 65535, 0),
+        "nat_type": nat_type,
         "protocol": normalize_protocol(js::or(g(raw, "protocol"), &json!("tcp+udp+icmp")))?,
         "redirect_mode": normalize_redirect_mode(js::first(&[g(raw, "redirect_mode"), g(raw, "egress_nat_redirect_mode"), &json!("")])),
         "preserve_bridge": js::bool_value(g(raw, "preserve_bridge"), is_protected_bridge_name(&bridge)),
@@ -1058,6 +1088,37 @@ pub(crate) fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
         profile["dns_local_backup"] = json!(backup);
     }
     Ok(profile)
+}
+
+fn parse_validated_cidrs(value: &Value) -> Result<Vec<String>> {
+    let raw_list = match value {
+        Value::String(text) => text.split(',').map(|s| json!(s.trim())).collect::<Vec<_>>(),
+        other => js::array(other),
+    };
+    let cidrs = cidr_list(&Value::Array(raw_list));
+    for item in &cidrs {
+        let Some((ip_str, prefix_str)) = item.split_once('/') else {
+            bail!("invalid CIDR address: {item}");
+        };
+        let ip: std::net::IpAddr = ip_str.parse().map_err(|_| veer_plugin::Error::msg(format!("invalid CIDR address: {item}")))?;
+        let prefix: u8 = prefix_str.parse().map_err(|_| veer_plugin::Error::msg(format!("invalid CIDR prefix: {item}")))?;
+        let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix == 0 || prefix > max_prefix {
+            bail!("invalid CIDR prefix length: {item}");
+        }
+    }
+    Ok(cidrs)
+}
+
+fn validated_dns_servers(value: &Value) -> Result<Vec<String>> {
+    let items = dns_server_list(value);
+    for item in &items {
+        let ip: std::net::IpAddr = item.parse().map_err(|_| veer_plugin::Error::msg(format!("invalid DNS server IP: {item}")))?;
+        if ip.is_unspecified() || ip.is_multicast() {
+            bail!("DNS server IP cannot be unspecified or multicast: {item}");
+        }
+    }
+    Ok(items)
 }
 
 fn resolve_wan_egress(host: &Host, profile: &Value) -> Value {
@@ -1400,7 +1461,11 @@ fn safe_iface_name(value: &Value) -> String {
 }
 
 fn iface_name(value: &str, label: &str) -> Result<String> {
-    veer_plugin::netconf::iface_name(value, label)
+    let checked = veer_plugin::netconf::iface_name(value, label)?;
+    if checked == "." || checked == ".." || checked.contains(':') || checked.chars().any(char::is_control) {
+        bail!("invalid {label} interface name: {checked}");
+    }
+    Ok(checked)
 }
 
 /// Interface names from an array or a comma list; every entry must be valid.

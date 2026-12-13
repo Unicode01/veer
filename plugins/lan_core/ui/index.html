@@ -64,12 +64,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
 
       const messages = {
         'zh-CN': {
@@ -163,6 +163,11 @@
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
           'error.keyRequired': '请输入新 LAN 名称。',
           'error.protocolRequired': '至少选择一种协议。',
+          'error.bridgeInvalid': 'Bridge 名称无效（1–15 个字符，不能包含空白、/、\\ 或 :）。',
+          'error.mtuInvalid': 'MTU 必须是 576 到 65535 之间的整数。',
+          'error.subnetIdInvalid': 'IPv6 子网编号必须是 0 到 65535 之间的整数。',
+          'error.portEqualsBridge': '成员端口不能与 Bridge 同名。',
+          'error.manualDnsRequired': '手动 DNS 模式至少需要填写一个 DNS 服务器 IP。',
           'toast.saved': 'LAN 配置已保存。',
           'toast.loaded': 'LAN 配置已加载。',
           'toast.applied': 'LAN bridge 已应用。',
@@ -316,6 +321,11 @@
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
           'error.keyRequired': 'Enter a new LAN name.',
           'error.protocolRequired': 'Select at least one protocol.',
+          'error.bridgeInvalid': 'Invalid bridge interface name (1–15 chars, no spaces, /, \\ or :).',
+          'error.mtuInvalid': 'MTU must be an integer between 576 and 65535.',
+          'error.subnetIdInvalid': 'IPv6 subnet ID must be an integer between 0 and 65535.',
+          'error.portEqualsBridge': 'Member ports must not include the bridge itself.',
+          'error.manualDnsRequired': 'Manual DNS mode requires at least one DNS server IP.',
           'toast.saved': 'LAN profile saved.',
           'toast.loaded': 'LAN profile loaded.',
           'toast.applied': 'LAN bridge applied.',
@@ -455,6 +465,7 @@
         status.textContent = T(statusKey);
         lanPicker.refreshLabels();
         wanPicker.refreshLabels();
+        syncDNSLocal();
         renderStatus();
         renderPlan();
         renderTraffic();
@@ -482,7 +493,10 @@
       const bridge = mono(input('br-lan', 'br-lan'));
       const ports = mono(input('', 'eth1, eth2, eth3'));
       const addresses = mono(input('192.168.100.1/24', '192.168.100.1/24, fd00:100::1/64'));
-      const mtu = input('1500', 'mtu', 'number');
+      const mtu = input('1500', '1500', 'number');
+      mtu.min = '576';
+      mtu.max = '65535';
+      mtu.step = '1';
       const wanEgress = mono(input('', 'eth0 / pppoe-wan / veervtap0'));
       const wanSource = mono(input('', 'optional WAN source IP'));
       const redirectMode = input('', 'blank / prepared_l2');
@@ -608,7 +622,7 @@
         if (!applyButton) return;
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
-        const removable = !!lastStatusData && !['disabled', 'deleted'].includes(phase);
+        const removable = !!lastStatusData && phase !== 'deleted';
         [saveButton, loadButton, refreshButton].forEach(function (button) {
           const writes = button === saveButton;
           F.setButtonState(button, {
@@ -673,13 +687,34 @@
         if (protocolUDP.checked) protocols.push('udp');
         if (protocolICMP.checked) protocols.push('icmp');
         if (!protocols.length) throw new Error(T('error.protocolRequired'));
+        const bridgeName = bridge.value.trim() || 'br-lan';
+        if (!validIfaceName(bridgeName) || bridgeName === '.' || bridgeName === '..' || bridgeName.includes(':')) {
+          throw new Error(T('error.bridgeInvalid'));
+        }
+        const portList = csv(ports.value);
+        if (portList.includes(bridgeName)) throw new Error(T('error.portEqualsBridge'));
+        const mtuText = String(mtu.value || '1500').trim();
+        const mtuNum = Number(mtuText);
+        if (!/^\d+$/.test(mtuText) || !Number.isInteger(mtuNum) || mtuNum < 576 || mtuNum > 65535) {
+          throw new Error(T('error.mtuInvalid'));
+        }
+        const subnetText = String(ipv6SubnetID.value === '' ? '0' : ipv6SubnetID.value).trim();
+        const subnetNum = Number(subnetText);
+        if (!/^\d+$/.test(subnetText) || !Number.isInteger(subnetNum) || subnetNum < 0 || subnetNum > 65535) {
+          throw new Error(T('error.subnetIdInvalid'));
+        }
+        const addrList = csv(addresses.value);
+        const firstV4 = addrList.find(function (a) { return !a.includes(':'); }) || '';
+        const mode = dnsMode.value || 'auto';
+        const dnsList = csv(dnsServers.value);
+        if (mode === 'manual' && !dnsList.length) throw new Error(T('error.manualDnsRequired'));
         const out = {
           key: key(),
           lan_id: key(),
-          bridge: bridge.value.trim() || 'br-lan',
-          ports: csv(ports.value),
-          addresses: csv(addresses.value),
-          mtu: Number(mtu.value || 1500),
+          bridge: bridgeName,
+          ports: portList,
+          addresses: addrList,
+          mtu: mtuNum,
           wan_ref: wanKey(),
           wan_egress_interface: wanEgress.value.trim(),
           wan_egress_source_ip: wanSource.value.trim(),
@@ -689,11 +724,12 @@
           auto_egress_nat: autoNAT.checked,
           auto_ipv6_pd: autoIPv6PD.checked,
           dhcpv4_enabled: dhcpv4Enabled.checked,
+          dhcpv4_cidr: firstV4,
           dhcpv4_pool_start: dhcpv4PoolStart.value.trim(),
           dhcpv4_pool_end: dhcpv4PoolEnd.value.trim(),
-          dns_mode: dnsMode.value || 'auto',
-          dns_servers: csv(dnsServers.value),
-          ipv6_subnet_id: Number(ipv6SubnetID.value || 0),
+          dns_mode: mode,
+          dns_servers: dnsList,
+          ipv6_subnet_id: subnetNum,
           preserve_bridge: preserveBridge.checked
         };
         // Only local mode sends the backup switch: the stored records of
@@ -727,7 +763,7 @@
         preserveBridge.checked = false;
         protocolTCP.checked = true;
         protocolUDP.checked = true;
-        protocolICMP.checked = false;
+        protocolICMP.checked = true;
         lastStatusData = null;
         lastPlanData = null;
         lastIPv6PlanData = null;
@@ -771,7 +807,7 @@
         dhcpv4PoolStart.value = data.dhcpv4_pool_start || '';
         dhcpv4PoolEnd.value = data.dhcpv4_pool_end || '';
         ipv6SubnetID.value = data.ipv6_subnet_id == null ? '0' : String(data.ipv6_subnet_id);
-        preserveBridge.checked = data.preserve_bridge === true || String(bridge.value).toLowerCase().indexOf('vmbr') === 0;
+        preserveBridge.checked = typeof data.preserve_bridge === 'boolean' ? data.preserve_bridge : String(bridge.value).toLowerCase().indexOf('vmbr') === 0;
         const selected = new Set(String(data.protocol || 'tcp+udp+icmp').toLowerCase().split('+'));
         protocolTCP.checked = selected.has('tcp');
         protocolUDP.checked = selected.has('udp');
@@ -850,6 +886,7 @@
       }
 
       async function saveProfile(options) {
+        if (readOnly()) return;
         options = options || {};
         setStatus('status.saving');
         try {
@@ -890,6 +927,7 @@
       }
 
       async function apply(button) {
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
@@ -898,9 +936,11 @@
           await loadProfile({ key: p.lan_id, silent: true });
           setStatus('status.applied');
           notify(T('toast.applied'));
+          return true;
         } catch (e) {
           setStatus('status.applyFailed');
           notifyError(e);
+          return false;
         } finally {
           setBusy(button, false, T('action.apply'));
           F.requestResize();
@@ -908,7 +948,10 @@
       }
 
       async function teardown(button) {
+        if (readOnly() || pendingButton) return;
+        let lanKey;
         try {
+          lanKey = key();
           const confirmed = await F.confirm({
             title: T('confirm.teardownTitle'),
             message: T('confirm.teardownMessage'),
@@ -916,7 +959,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly()) return;
         } catch (e) {
           notifyError(e);
           return;
@@ -924,9 +967,8 @@
         setBusy(button, true, T('status.disabling'));
         setStatus('status.disabling');
         try {
-          const p = payload();
-          await F.action('teardown', p);
-          await loadProfile({ key: p.lan_id, silent: true });
+          await F.action('teardown', { key: lanKey, lan_id: lanKey });
+          await loadProfile({ key: lanKey, silent: true });
           setStatus('status.disabled');
           notify(T('toast.disabled'));
         } catch (e) {
@@ -985,6 +1027,18 @@
         appendEffectiveRow(stateBody, 'status.dns', effectiveDNS);
         renderDNSLocalStatus(data);
         if (data.bridge_members_error) stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.bridge_members_error }));
+        if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
+          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: 'Missing ports: ' + data.missing_ports.join(', ') }));
+        }
+        if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
+          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ') }));
+        }
+        if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
+          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.cleanup_errors.join('; ') }));
+        }
+        if (data.bridge_delete_skip_reason) {
+          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.bridge_delete_skip_reason }));
+        }
         if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
           stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: memberGRO.errors.join('; ') }));
         }
@@ -1102,11 +1156,16 @@
         F.requestResize();
       }
 
-      function useLocalDNS() {
+      async function useLocalDNS() {
         if (pendingButton || readOnly()) return;
+        const previousMode = dnsMode.value;
         dnsMode.value = 'local';
         syncAddressServiceFields();
-        apply(dnsLocalButton);
+        const ok = await apply(dnsLocalButton);
+        if (!ok) {
+          dnsMode.value = previousMode;
+          syncAddressServiceFields();
+        }
       }
 
       function appendEffectiveRow(parent, labelKey, values, renderValue) {
@@ -1117,7 +1176,7 @@
         }).filter(Boolean);
         if (!badges.length) return;
         parent.appendChild(F.h('div', { className: 'lan-effective-row' }, [
-          textNode('span', { className: 'lan-effective-label' }, labelKey),
+          F.h('span', { className: 'lan-effective-label', text: T(labelKey) }),
           F.h('div', { className: 'lan-effective-list' }, badges)
         ]));
       }

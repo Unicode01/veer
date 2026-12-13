@@ -219,9 +219,9 @@ fn a_lower_mtu_wan_without_segmentation_turns_member_gro_off_and_teardown_restor
     let (net, mut h) = fixture(Some(wan));
     h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "mtu": 1500})).unwrap();
     assert_eq!(h.fake.data("status", "default")["member_gro"]["required"], true);
-    assert_eq!(net.lock().unwrap().gro["lanp0"], false);
+    assert!(!net.lock().unwrap().gro["lanp0"]);
     h.action("teardown", json!({"lan_id": "default"})).unwrap();
-    assert_eq!(net.lock().unwrap().gro["lanp0"], true);
+    assert!(net.lock().unwrap().gro["lanp0"]);
     let status = h.fake.data("status", "default");
     assert_eq!(status["phase"], "deleted");
     assert!(!net.lock().unwrap().links.contains_key("brlan0"), "a bridge this plugin created is deleted");
@@ -302,7 +302,7 @@ fn a_failed_first_apply_still_owns_the_bridge_ports_and_gro_it_changed() {
     assert_eq!(status["phase"], "error", "{status}");
     assert_eq!(status["bridge_created"], true, "{status}");
     assert_eq!(status["managed_ports"], json!(["lanp0"]), "{status}");
-    assert_eq!(net.lock().unwrap().gro["lanp0"], true, "GRO this attempt turned off is restored");
+    assert!(net.lock().unwrap().gro["lanp0"], "GRO this attempt turned off is restored");
 
     *fail.lock().unwrap() = false;
     h.action("teardown", json!({"lan_id": "default"})).unwrap();
@@ -820,4 +820,52 @@ fn the_grace_timer_goes_when_no_profile_waits_and_on_deactivate() {
     assert!(h.fake.timer(dns_local::GRACE_TIMER).is_some());
     h.deactivate().unwrap();
     assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none());
+}
+
+#[test]
+fn hardening_validation_read_only_dns_local_and_disabled_error_isolation() {
+    // Profile validation rejects invalid CIDRs, DNS IPs, nat_type, wan_egress collisions, bad ifaces.
+    for bad in [
+        json!({"bridge": "br-lan", "addresses": ["not-a-cidr"]}),
+        json!({"bridge": "br-lan", "dns_mode": "manual", "dns_servers": ["1.1.1.1:53"]}),
+        json!({"bridge": "br-lan", "nat_type": "cone"}),
+        json!({"bridge": "br-lan", "wan_egress_interface": "br-lan"}),
+        json!({"bridge": "br-lan", "ports": ["eth1"], "wan_egress_interface": "eth1"}),
+        json!({"bridge": "br-lan", "wan_egress_source_ip": "not-an-ip"}),
+        json!({"bridge": "br:bad"}),
+    ] {
+        assert!(normalize_profile("default", &bad).is_err(), "{bad}");
+    }
+    // Resetting ipv6_subnet_id to 0 overrides legacy pd_subnet_id.
+    let reset = normalize_profile("default", &json!({"bridge": "br-lan", "ipv6_subnet_id": 0, "pd_subnet_id": 5})).unwrap();
+    assert_eq!(reset["ipv6_subnet_id"], 0);
+
+    // Unrelated plugin status events must not arm LAN repair.
+    let (_, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0"})).unwrap();
+    h.emit("resource.changed", json!({"plugin_id": "firewall", "resource_id": "status", "operation": "update", "key": "default"})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none());
+
+    // Read-only mode blocks apply_network & teardown while allowing traffic_stats & dns_local_status.
+    let run_ro = |h: &mut Harness<LanCore>, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    assert!(run_ro(&mut h, "apply_network", json!({"lan_id": "default"})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut h, "teardown", json!({"lan_id": "default"})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut h, "traffic_stats", json!({"lan_id": "default"})).is_ok());
+
+    // Link-local-only DNS listener must NOT falsely mark local DNS as available/bound.
+    let (_, mut lh, dns) = local_fixture();
+    serve(&dns, json!([listener("fe80::1", true, "")]));
+    let st = lh.query("dns_local_status", json!({"bridges": ["br-t"]}));
+    assert_eq!(st["bridges"]["br-t"]["available"], false);
+    assert_eq!(st["bridges"]["br-t"]["bound"], false);
+
+    // Teardown clears GRACE_TIMER for a pending local profile.
+    serve(&dns, json!([listener("192.168.60.1", false, "")]));
+    lh.action("apply_network", lan_profile("local")).unwrap();
+    assert!(lh.fake.timer(dns_local::GRACE_TIMER).is_some());
+    lh.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert!(lh.fake.timer(dns_local::GRACE_TIMER).is_none());
 }

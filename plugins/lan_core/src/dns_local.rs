@@ -122,7 +122,15 @@ fn pick_ipv6(listeners: &[Listener], assigned_prefix: &str) -> Option<Ipv6Addr> 
         .iter()
         .filter(|listener| listener.listening)
         .filter_map(|listener| match listener.address {
-            IpAddr::V6(address) if !is_link_local(&address) && !address.is_loopback() && !address.is_unspecified() => Some(address),
+            IpAddr::V6(address)
+                if !is_link_local(&address)
+                    && !address.is_loopback()
+                    && !address.is_unspecified()
+                    && !address.is_multicast()
+                    && address.to_ipv4_mapped().is_none() =>
+            {
+                Some(address)
+            }
             _ => None,
         })
         .collect();
@@ -181,10 +189,15 @@ pub(crate) fn decide(host: &Host, profile: &Value, assigned_prefix: &str, previo
             (Some(gateway.to_string()), listener, listener.is_some_and(|listener| listener.listening))
         }
         None => {
-            let ipv4: Vec<&Listener> = view.listeners.iter().filter(|listener| listener.address.is_ipv4()).collect();
+            let ipv4: Vec<&Listener> = view
+                .listeners
+                .iter()
+                .filter(|listener| matches!(listener.address, IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast()))
+                .collect();
             let first = ipv4.iter().find(|listener| listener.listening).or(ipv4.first()).copied();
             let waited_for = view.listeners.iter().find(|listener| !listener.listening);
-            (first.map(|listener| listener.address.to_string()), waited_for, view.listeners.iter().any(|listener| listener.listening))
+            let has_bound = first.is_some_and(|listener| listener.listening) || ipv6.is_some();
+            (first.map(|listener| listener.address.to_string()), waited_for, has_bound)
         }
     };
     if bound {
@@ -228,7 +241,13 @@ pub(crate) fn dns_state(decision: &Decision, wan_egress: &Value) -> Value {
         }
         (ipv4, ipv6, decision.ipv4.is_some() || decision.ipv6.is_some())
     };
-    let servers = dns_server_list(&json!(ipv4.into_iter().chain(ipv6).collect::<Vec<_>>()));
+    let mut combined = Vec::new();
+    for item in ipv4.into_iter().take(4).chain(ipv6.into_iter().take(4)) {
+        if !item.is_empty() && !combined.contains(&item) {
+            combined.push(item);
+        }
+    }
+    let servers = dns_server_list(&json!(combined));
     let fallback = decision.state == "fallback";
     json!({
         "mode": "local",
@@ -278,7 +297,7 @@ pub(crate) fn sync_grace_timer(host: &Host, records: &[Value], armed: &mut bool)
             continue;
         }
         if let Some(since) = g(local, "pending_since_ms").as_u64() {
-            let deadline = since + GRACE_MS;
+            let deadline = since.saturating_add(GRACE_MS);
             due = Some(due.map_or(deadline, |due| due.min(deadline)));
         }
     }
@@ -332,7 +351,26 @@ pub(crate) fn status_action(host: &Host, payload: &Value) -> Result<Value> {
     let mut bridges = Map::new();
     for name in names {
         let view = view_bridge(&dns, &name);
-        let bound = view.listeners.iter().any(|listener| listener.listening);
+        let listening = |v6: bool| -> Vec<String> {
+            view.listeners
+                .iter()
+                .filter(|listener| listener.listening)
+                .filter(|listener| match listener.address {
+                    IpAddr::V4(v4) => !v6 && !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast(),
+                    IpAddr::V6(address) => {
+                        v6 && !is_link_local(&address)
+                            && !address.is_loopback()
+                            && !address.is_unspecified()
+                            && !address.is_multicast()
+                            && address.to_ipv4_mapped().is_none()
+                    }
+                })
+                .map(|listener| listener.address.to_string())
+                .collect()
+        };
+        let ipv4_list = listening(false);
+        let ipv6_list = listening(true);
+        let bound = !ipv4_list.is_empty() || !ipv6_list.is_empty();
         let (code, reason) = if !view.managed {
             (view.code.to_string(), view.reason.clone())
         } else if !bound {
@@ -346,22 +384,11 @@ pub(crate) fn status_action(host: &Host, payload: &Value) -> Result<Value> {
         } else {
             (String::new(), String::new())
         };
-        let listening = |v6: bool| -> Vec<String> {
-            view.listeners
-                .iter()
-                .filter(|listener| listener.listening)
-                .filter(|listener| match listener.address {
-                    IpAddr::V4(_) => !v6,
-                    IpAddr::V6(address) => v6 && !is_link_local(&address),
-                })
-                .map(|listener| listener.address.to_string())
-                .collect()
-        };
         bridges.insert(
             name.clone(),
             json!({
                 "available": view.managed && bound, "managed": view.managed, "bound": bound, "code": code, "reason": reason,
-                "ipv4": listening(false), "ipv6": listening(true),
+                "ipv4": ipv4_list, "ipv6": ipv6_list,
             }),
         );
     }
