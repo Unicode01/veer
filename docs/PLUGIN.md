@@ -128,7 +128,7 @@ Veer 在加载插件库或 eBPF 前检查宿主 runtime、控制 API ABI、TC pi
 
 - `pipeline_nodes`（`pipeline.node({id, description})`）：声明纯 veer 逻辑链节点，不创建 Linux 接口。
 - `handoffs`（`pipeline.handoff({id, type, description})`）：声明系统接入适配器，通常对应 bridge、veth、tun 或本机路由管理。
-- `pipeline_attach`（`pipeline.attach({direction, attach, priority, program, interfaces})`）：声明 eBPF 程序应进入哪条 veer 逻辑链和 TC ingress/egress 挂载点；Veer 根据 core priority 自动编排 core 前后和 tail-call slot。
+- `pipeline_attach`（`pipeline.attach({direction, attach, priority, program, interfaces})`）：声明 eBPF 程序应进入哪条 veer 逻辑链和 TC ingress/egress 挂载点；Veer 根据 core priority 自动编排 core 前后和 tail-call slot。条目还可以用 `policy` 声明写哪些策略记录字段（见“策略记录 ABI v1”），用 `flow_cache: "new_flows"` 声明 Hook 只需要看新连接（见“只看新连接的 Hook（`flow_cache`）”）。
 - `virtual_interfaces` 与 `hooks`（`plugin.virtualInterface()`、`hooks.attach()`）仍可用，但只作为兼容/低层入口。
 
 ### 宿主 API 的调用方式
@@ -674,6 +674,7 @@ F.onLocaleChange(function () {
 - 真实接口只出现在边界：例如 `eth1` 是 TC attach 点，`br-lan` 是 LAN ingress 点。
 - `pipeline.node()` / `plugin.virtualInterface()` 只描述逻辑节点或能力，不会创建系统网卡，也没有 ifindex。
 - `pipeline.attach({ interfaces: [...] })` 同时定义 dispatcher 挂载目标和该 Hook 的执行白名单；即使其他规则或插件也让 dispatcher 挂在同一组接口上，该 Hook 也不会在声明范围外执行。它不会把 vtap 落成 netdev。
+- 入口挂了 TC 插件 Hook 的接口默认不使用连接缓存，Hook 看到进来的每个包。只按新连接做决定的 `pre_forward` Hook 可以声明 `flow_cache: "new_flows"`，不再让缓存关闭，见下文“只看新连接的 Hook（`flow_cache`）”。
 - 动态 TC/XDP 适配器可设置 `binding_required: true`，并在 `compatibility.features` 声明 `dataplane.hook_bindings.v1`。此时必须声明 `hook_bindings` 资源并提供启用、含有效非空 `interfaces` 的对应 Hook 记录才能挂载；记录缺失、禁用、损坏或读取失败时不挂载，不回退到全局或静态 `interfaces`。未设置此标记的 Hook 保持原有语义。
 - `vtolocal` 使用单个 dummy 接入 Linux 协议栈；`wan_core` 的 direct 模式使用 dummy，`segmented_veth` 创建 local/pipeline veth 对，`direct_gro` 使用 helper 提供的单个 `veerwan`。它们都是显式 L3/分段边界，不是逻辑 veer 节点。
 
@@ -823,7 +824,7 @@ int tc_steer(struct __sk_buff *skb)
 - 声明了 `policy` 的 Hook 在当前接口、当前方向的链里时，core 在进链前清零策略记录，在固定位置读取一次：forward 方向在 `pre_forward` 链结束后、查规则前读取，reply 方向在 `post_reply` 链结束后、回包改写前读取。reply 方向只有进入回包 core 的包（命中 flow 的回包）会被读取和记账，没进入回包 core 的包写的分组被丢弃。没有这类 Hook 的接口和插件链不增加 lookup，没有插件链的接口路径不变。
 - `egress` 只能声明在 `pre_forward`（forward 方向、`priority < 1000`、不是 `after_apply`）。`accounting` 可以声明在 `pre_forward`、`pre_reply` 和 `post_reply`，分别计入 forward 和 reply 计数。写了未声明的字段，或写在不会被读取的 stage 上，core 都会忽略。`post_reply` Hook 能从 `tc_plugin_ctx_v4/v6` 读到回包对应的 LAN 客户端地址，按客户端分组记回程流量时应挂在这里。
 - 出口选择只作用于命中 Egress NAT 的 IPv4 包。端口转发、透明规则、发往本机或本地网络的包，以及没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
-- 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
+- 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。Hook 声明了 `flow_cache: "new_flows"` 时，已建立 flow 的包大多直接从连接缓存发出、不经过 Hook，REBIND 在这个 flow 下一个经过 Hook 的包上生效，通常在 1 秒之内。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
 - fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
 - 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
 - 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。内置插件的约定：vpn_core 占用出口目标 64000..64999（64000 + 出口 slot，64999 从不声明，用来让缺失出口的规则 fail-closed）和记账分组 768..1023，其他插件应避开这两段。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
@@ -849,6 +850,48 @@ int tc_steer(struct __sk_buff *skb)
 - 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。
 
 一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。
+
+### 只看新连接的 Hook（`flow_cache`）
+
+TC 连接缓存（顶层配置 `kernel_tc_flow_cache`，见 [README.md](README.md)）让已建立连接的包在分派程序入口直接发出，排在插件链之前。为了让 Hook 看到每个包，入口挂了插件 Hook 的接口默认不写缓存记录：LAN 口上挂一个 Hook，这个 LAN 的每个上行包都走完整路径。
+
+只为新连接做决定的 Hook（例如按新连接选出口，用 `veer_policy_select_egress()`）不需要后续的包。这类 Hook 在 `pipeline_attach` 条目里声明：
+
+```json
+"pipeline_attach": [{
+  "id": "steer",
+  "direction": "forward",
+  "priority": 120,
+  "program": "steer:tc_steer",
+  "interfaces": ["br-lan"],
+  "policy": ["egress"],
+  "flow_cache": "new_flows"
+}]
+```
+
+声明后它不再让接口的缓存关闭。Hook 看到的是缓存没有接手的包：
+
+- 每条连接最初的包，直到 core 为它写下记录；
+- 每个 TCP SYN、FIN、RST；
+- 每条已建立连接大约每秒一个包（一条记录只在一个连接时间窗口内有效，过期后有一个包走完整路径并重新记录）；
+- 缓存从不接手的包：ICMP、分片、带 VLAN 标签的帧、带扩展头的 IPv6，以及 core 不转发的连接。
+
+其余的包它看不到。所以：
+
+- 不能计数：`policy` 里不能有 `accounting`，插件自己的统计也不能当作总量；
+- 出口选择对新连接照常生效；已建立连接上的 `VEER_POLICY_F_REBIND` 在这个连接的下一个包到达 Hook 时生效，通常在 1 秒之内；`dataplane.flows.evict` 仍立即生效；
+- 对已建立连接的处置（丢包、重定向）同样要等到下一个到达 Hook 的包才生效。
+
+校验规则：
+
+- 取值只能是空或 `new_flows`（不区分大小写，前后空格忽略），只用于 `engine: "tc"` 的 Hook；
+- 不能和 `policy` 里的 `accounting` 同时声明（这类 Hook 看不到每个包，无法记账）；
+- 不能和 `packet_metadata` 同时声明（被缓存发出的包没有经过这个 Hook，后面的 Hook 读不到它写的 metadata）；
+- 只能在 `pre_forward`：forward 方向、Veer Core 之前（`priority < 1000`）、挂在入口（`attach` 为 `ingress` 或 `both`，不能是 `egress`）。放在其他 stage 时插件进入错误状态，和 `policy` 放错 stage 一样。
+
+一个接口只有在进来的包要经过的每个 Hook 都声明了 `new_flows` 时才使用缓存：全局 Hook（不带 `interfaces`）也算在内，forward 和 reply 两条链都算。只要有一个 Hook 需要每个包，这个接口的缓存仍然关闭。Hook 的声明变化时宿主重写链配置并作废所有缓存记录，从需要每个包改成 `new_flows` 或反过来都立即生效。运行时视图和插件状态里的挂载项带 `flow_cache` 字段（没有声明时省略）。
+
+设计和实测数字见 [FLOW-CACHE-HOOKS.md](FLOW-CACHE-HOOKS.md)。
 
 ### 活跃 flow 驱逐
 

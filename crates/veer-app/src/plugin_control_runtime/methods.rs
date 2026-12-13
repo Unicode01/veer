@@ -288,6 +288,7 @@ impl PluginControlHost {
             interfaces: veer_gocompat::json::GoSlice::appended(spec.interfaces.to_vec()),
             binding_required: spec.binding_required,
             policy: veer_gocompat::json::GoSlice::appended(spec.policy.to_vec()),
+            flow_cache: spec.flow_cache.clone(),
             ..Default::default()
         };
         if hook.engine.is_empty() {

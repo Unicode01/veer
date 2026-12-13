@@ -881,3 +881,18 @@ pub fn set_pipeline_attach_interfaces(plugin_dir: &std::path::Path, names: &[&st
         None => false,
     });
 }
+
+/// Sets (or, with `None`, removes) `flow_cache` on the first
+/// pipeline_attach entry. Not in Go.
+pub fn set_pipeline_attach_flow_cache(plugin_dir: &std::path::Path, flow_cache: Option<&str>) {
+    edit_pipeline_attach(plugin_dir, |entries| match entries.first_mut().and_then(|entry| entry.as_object_mut()) {
+        Some(entry) => {
+            match flow_cache {
+                Some(value) => entry.insert("flow_cache".into(), serde_json::json!(value)),
+                None => entry.remove("flow_cache"),
+            };
+            true
+        }
+        None => false,
+    });
+}

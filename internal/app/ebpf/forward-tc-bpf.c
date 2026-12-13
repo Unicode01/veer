@@ -528,6 +528,11 @@ struct tc_plugin_config_v4 {
 	__u32 pre_forward_egress_mask;
 	__u32 pre_reply_policy_mask;
 	__u32 post_reply_policy_mask;
+	/*
+	 * The pre_forward hooks that only need the packets the flow cache does
+	 * not serve (flow_cache: "new_flows"): they do not keep the cache off.
+	 */
+	__u32 pre_forward_new_flows_mask;
 };
 
 struct tc_plugin_if_key_v4 {
@@ -5078,7 +5083,10 @@ static __always_inline int redirect_egress_nat_forward(struct __sk_buff *skb, co
 		front_value->front_addr, front_value->front_port, nat_cfg_flags);
 }
 
-/* Whether a plugin hook runs for packets entering this interface. */
+/*
+ * Whether a plugin hook that has to see every packet runs for packets
+ * entering this interface.
+ */
 static __always_inline int tc_flow_cache_plugin_hooked(__u32 ifindex)
 {
 	struct tc_plugin_config_v4 *header;
@@ -5086,6 +5094,7 @@ static __always_inline int tc_flow_cache_plugin_hooked(__u32 ifindex)
 	struct tc_plugin_if_key_v4 if_key = {};
 	struct tc_plugin_if_value_v4 *scoped;
 	__u32 key = FORWARD_TC_PLUGIN_CONFIG_HEADER_KEY;
+	__u32 every;
 	__u32 bank;
 
 	header = bpf_map_lookup_elem(&tc_plugin_config_v4, &key);
@@ -5099,7 +5108,8 @@ static __always_inline int tc_flow_cache_plugin_hooked(__u32 ifindex)
 	if ((config->pre_forward_count | config->post_lookup_count | config->pre_reply_count |
 		config->post_reply_count | config->post_apply_count | config->post_reply_apply_count) == 0)
 		return 0;
-	if ((config->pre_forward_global_mask | config->post_lookup_global_mask | config->pre_reply_global_mask |
+	every = ~config->pre_forward_new_flows_mask;
+	if (((config->pre_forward_global_mask & every) | config->post_lookup_global_mask | config->pre_reply_global_mask |
 		config->post_reply_global_mask | config->post_apply_global_mask | config->post_reply_apply_global_mask) != 0)
 		return 1;
 	if_key.ifindex = ifindex;
@@ -5108,7 +5118,7 @@ static __always_inline int tc_flow_cache_plugin_hooked(__u32 ifindex)
 	scoped = bpf_map_lookup_elem(&tc_plugin_interfaces_v4, &if_key);
 	if (!scoped)
 		return 0;
-	return (scoped->pre_forward_mask | scoped->post_lookup_mask | scoped->pre_reply_mask |
+	return ((scoped->pre_forward_mask & every) | scoped->post_lookup_mask | scoped->pre_reply_mask |
 		scoped->post_reply_mask | scoped->post_apply_mask | scoped->reply_apply_mask) != 0;
 }
 
@@ -7692,14 +7702,11 @@ static __always_inline int try_reply_flow_fast_v6(struct __sk_buff *skb)
 	return send_flow_fast_v4(skb, &hop);
 }
 
-static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
+/* A packet no fast-path record served, on an interface without hooks. */
+static __always_inline int dispatch_forward_ingress_slow_v4(struct __sk_buff *skb)
 {
-	struct tc_dispatch_ctx_v4 *dispatch;
-	int fast = try_front_flow_fast_v4(skb);
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 
-	if (fast != FORWARD_TC_SLOW_PATH)
-		return fast;
-	dispatch = lookup_tc_dispatch_scratch_v4();
 	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
 		dispatch->policy_active = 0;
@@ -7708,6 +7715,48 @@ static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	return dispatch_forward_ingress_v4_core_prepared(skb);
 }
+
+static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
+{
+	int fast = try_front_flow_fast_v4(skb);
+
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
+	return dispatch_forward_ingress_slow_v4(skb);
+}
+
+/*
+ * Whether every hook this forward dispatch runs declared flow_cache
+ * "new_flows": a recorded flow then leaves ahead of them, as it does on an
+ * interface without hooks. Hooks after the core (post_lookup, post_apply)
+ * need every packet, and without the core there are no flows.
+ */
+#define TC_PLUGIN_HOOKS_ONLY_NEW_FLOWS(dispatch, config) \
+	((config) && (dispatch)->plugin_core_enable != 0 && \
+	 ((((dispatch)->plugin_pre_mask & ~(config)->pre_forward_new_flows_mask) | \
+	   (dispatch)->plugin_post_mask | (dispatch)->plugin_apply_mask) == 0))
+
+/* Whether a captured dispatch runs any hook. */
+#define TC_PLUGIN_DISPATCH_HOOKED(dispatch) \
+	((dispatch) && ((dispatch)->plugin_pre_mask != 0 || (dispatch)->plugin_post_mask != 0 || \
+			(dispatch)->plugin_apply_mask != 0))
+
+/*
+ * Whether the chain alone tells what the capture would find on any
+ * interface: the core runs at this attach point and no hook of this
+ * direction needs every packet (forward: each one declared flow_cache
+ * "new_flows"; reply: there is none). The capture would then allow the fast
+ * attempt whatever the interface, so the attempt goes first and a packet a
+ * record serves pays for no capture. The masks a capture builds are subsets
+ * of the count masks tested here.
+ */
+#define TC_PLUGIN_FORWARD_RECORDS_FIRST(config, attach) \
+	((attach) == FORWARD_TC_PLUGIN_ATTACH_INGRESS && (config) && (config)->forward_core_enable != 0 && \
+	 ((config)->post_lookup_count | (config)->post_apply_count) == 0 && \
+	 (tc_plugin_count_mask_v4((config)->pre_forward_count) & ~(config)->pre_forward_new_flows_mask) == 0)
+#define TC_PLUGIN_REPLY_RECORDS_FIRST(config, attach) \
+	((attach) == FORWARD_TC_PLUGIN_ATTACH_INGRESS && (config) && (config)->reply_core_enable != 0 && \
+	 ((config)->pre_reply_count | (config)->post_reply_count | (config)->post_reply_apply_count) == 0)
 
 /*
  * with_policy is a constant: the pipeline entry programs reach this inline
@@ -7780,23 +7829,49 @@ static __always_inline int try_tail_call_single_pre_plugin_v6(struct __sk_buff *
 static __always_inline int dispatch_forward_pipeline_v4(struct __sk_buff *skb, __u32 attach)
 {
 	struct tc_plugin_config_v4 *config = lookup_tc_plugin_config_v4();
-	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct tc_dispatch_ctx_v4 *dispatch = 0;
+	int first = TC_PLUGIN_FORWARD_RECORDS_FIRST(config, attach);
+	int allowed = 1;
+	int hooked = 0;
+	int fast;
 
-	if (dispatch)
-		capture_tc_plugin_dispatch_v4(skb, dispatch, config, 0, attach);
-	if (dispatch && (dispatch->plugin_pre_mask != 0 || dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0)) {
-		if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0) {
-			clear_tc_plugin_ctx_v4();
-		}
-		if (dispatch->plugin_pre_mask != 0 &&
-		    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_FORWARD)) {
-			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_FORWARD_CONTINUE);
-		}
-		return dispatch_forward_ingress_pipeline_core_v4(skb, 0);
+	if (!first) {
+		dispatch = lookup_tc_dispatch_scratch_v4();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v4(skb, dispatch, config, 0, attach);
+		hooked = TC_PLUGIN_DISPATCH_HOOKED(dispatch);
+		if (!hooked && dispatch && dispatch->plugin_core_enable == 0)
+			return TC_ACT_UNSPEC;
+		allowed = !hooked || TC_PLUGIN_HOOKS_ONLY_NEW_FLOWS(dispatch, config);
 	}
-	if (dispatch && dispatch->plugin_core_enable == 0)
-		return TC_ACT_UNSPEC;
-	return dispatch_forward_ingress_v4(skb);
+	/*
+	 * One fast attempt for every case: the chain allowed it ahead of the
+	 * capture, or the capture found no hooks here, or only new_flows hooks.
+	 */
+	if (allowed) {
+		fast = try_front_flow_fast_v4(skb);
+		if (fast != FORWARD_TC_SLOW_PATH)
+			return fast;
+	}
+	if (first) {
+		/* Not a recorded flow: the capture it skipped so far. */
+		dispatch = lookup_tc_dispatch_scratch_v4();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v4(skb, dispatch, config, 0, attach);
+		hooked = TC_PLUGIN_DISPATCH_HOOKED(dispatch);
+	}
+	/* Set on either side of the attempt: hide it before its null test. */
+	asm volatile("" : "+r"(dispatch));
+	if (!dispatch || !hooked)
+		return dispatch_forward_ingress_slow_v4(skb);
+	if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0) {
+		clear_tc_plugin_ctx_v4();
+	}
+	if (dispatch->plugin_pre_mask != 0 &&
+	    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_FORWARD)) {
+		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_FORWARD_CONTINUE);
+	}
+	return dispatch_forward_ingress_pipeline_core_v4(skb, 0);
 }
 
 static __always_inline int dispatch_plugin_pre_forward_continue_v4(struct __sk_buff *skb)
@@ -7904,14 +7979,11 @@ static __always_inline int dispatch_reply_ingress_v4_core_prepared(struct __sk_b
 		dispatch->flow_bank | FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT));
 }
 
-static __always_inline int dispatch_reply_ingress_v4(struct __sk_buff *skb)
+/* A reply packet no fast-path record served, on an interface without hooks. */
+static __always_inline int dispatch_reply_ingress_slow_v4(struct __sk_buff *skb)
 {
-	struct tc_dispatch_ctx_v4 *dispatch;
-	int fast = try_reply_flow_fast_v4(skb);
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
 
-	if (fast != FORWARD_TC_SLOW_PATH)
-		return fast;
-	dispatch = lookup_tc_dispatch_scratch_v4();
 	if (dispatch) {
 		dispatch->plugin_pipeline_active = 0;
 		dispatch->policy_active = 0;
@@ -7919,6 +7991,15 @@ static __always_inline int dispatch_reply_ingress_v4(struct __sk_buff *skb)
 	if (prepare_dispatch_reply_ingress_v4(skb, dispatch, 0) != 0)
 		return TC_ACT_UNSPEC;
 	return dispatch_reply_ingress_v4_core_prepared(skb, 0);
+}
+
+static __always_inline int dispatch_reply_ingress_v4(struct __sk_buff *skb)
+{
+	int fast = try_reply_flow_fast_v4(skb);
+
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
+	return dispatch_reply_ingress_slow_v4(skb);
 }
 
 static __always_inline int dispatch_reply_ingress_pipeline_core_v4(struct __sk_buff *skb, int with_policy)
@@ -7952,23 +8033,38 @@ static __always_inline int dispatch_reply_ingress_pipeline_core_v4(struct __sk_b
 static __always_inline int dispatch_reply_pipeline_v4(struct __sk_buff *skb, __u32 attach)
 {
 	struct tc_plugin_config_v4 *config = lookup_tc_plugin_config_v4();
-	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct tc_dispatch_ctx_v4 *dispatch;
+	int first = TC_PLUGIN_REPLY_RECORDS_FIRST(config, attach);
+	int fast;
 
-	if (dispatch)
-		capture_tc_plugin_dispatch_v4(skb, dispatch, config, 1, attach);
-	if (dispatch && (dispatch->plugin_pre_mask != 0 || dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0)) {
-		if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0) {
-			clear_tc_plugin_ctx_v4();
+	if (!first) {
+		dispatch = lookup_tc_dispatch_scratch_v4();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v4(skb, dispatch, config, 1, attach);
+		if (TC_PLUGIN_DISPATCH_HOOKED(dispatch)) {
+			if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0) {
+				clear_tc_plugin_ctx_v4();
+			}
+			if (dispatch->plugin_pre_mask != 0 &&
+			    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY)) {
+				bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
+			}
+			return dispatch_reply_ingress_pipeline_core_v4(skb, 0);
 		}
-		if (dispatch->plugin_pre_mask != 0 &&
-		    !try_tail_call_single_pre_plugin_v4(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY)) {
-			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
-		}
-		return dispatch_reply_ingress_pipeline_core_v4(skb, 0);
+		if (dispatch && dispatch->plugin_core_enable == 0)
+			return TC_ACT_UNSPEC;
 	}
-	if (dispatch && dispatch->plugin_core_enable == 0)
-		return TC_ACT_UNSPEC;
-	return dispatch_reply_ingress_v4(skb);
+	/* One fast attempt: ahead of the capture where the chain allowed it. */
+	fast = try_reply_flow_fast_v4(skb);
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
+	if (first) {
+		/* Not a recorded flow: the capture it skipped, for the state it leaves. */
+		dispatch = lookup_tc_dispatch_scratch_v4();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v4(skb, dispatch, config, 1, attach);
+	}
+	return dispatch_reply_ingress_slow_v4(skb);
 }
 
 static __always_inline int dispatch_plugin_pre_reply_continue_v4(struct __sk_buff *skb)
@@ -8209,12 +8305,37 @@ static __always_inline int dispatch_forward_ingress_pipeline_core_v6(struct __sk
 static __always_inline int dispatch_forward_pipeline_v6(struct __sk_buff *skb, __u32 attach)
 {
 	struct tc_plugin_config_v4 *config = lookup_tc_plugin_config_v4();
-	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
+	struct tc_dispatch_ctx_v6 *dispatch = 0;
+	int first = TC_PLUGIN_FORWARD_RECORDS_FIRST(config, attach);
+	int allowed = 1;
+	int hooked = 0;
 	int action;
 
-	if (dispatch)
-		capture_tc_plugin_dispatch_v6(skb, dispatch, config, 0, attach);
-	if (dispatch && (dispatch->plugin_pre_mask != 0 || dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0)) {
+	if (!first) {
+		dispatch = lookup_tc_dispatch_scratch_v6();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v6(skb, dispatch, config, 0, attach);
+		hooked = TC_PLUGIN_DISPATCH_HOOKED(dispatch);
+		if (!hooked && dispatch && dispatch->plugin_core_enable == 0)
+			return TC_ACT_UNSPEC;
+		allowed = !hooked || TC_PLUGIN_HOOKS_ONLY_NEW_FLOWS(dispatch, config);
+	}
+	/* One fast attempt for every case, as in dispatch_forward_pipeline_v4. */
+	if (allowed) {
+		action = try_front_flow_fast_v6(skb);
+		if (action != FORWARD_TC_SLOW_PATH)
+			return action;
+	}
+	if (first) {
+		/* Not a recorded flow: the capture it skipped so far. */
+		dispatch = lookup_tc_dispatch_scratch_v6();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v6(skb, dispatch, config, 0, attach);
+		hooked = TC_PLUGIN_DISPATCH_HOOKED(dispatch);
+	}
+	/* Set on either side of the attempt: hide it before its null test. */
+	asm volatile("" : "+r"(dispatch));
+	if (dispatch && hooked) {
 		if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0)
 			clear_tc_plugin_ctx_v6();
 		if (dispatch->plugin_pre_mask != 0 &&
@@ -8222,11 +8343,6 @@ static __always_inline int dispatch_forward_pipeline_v6(struct __sk_buff *skb, _
 			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_FORWARD_CONTINUE);
 		action = prepare_forward_ingress_pipeline_core_v6(skb, 0);
 	} else {
-		if (dispatch && dispatch->plugin_core_enable == 0)
-			return TC_ACT_UNSPEC;
-		action = try_front_flow_fast_v6(skb);
-		if (action != FORWARD_TC_SLOW_PATH)
-			return action;
 		action = prepare_forward_ingress_v6(skb);
 	}
 	if (action != FORWARD_TC_RUN_CORE_V6)
@@ -8362,25 +8478,34 @@ static __always_inline int dispatch_reply_ingress_pipeline_core_v6(struct __sk_b
 static __always_inline int dispatch_reply_pipeline_v6(struct __sk_buff *skb, __u32 attach)
 {
 	struct tc_plugin_config_v4 *config = lookup_tc_plugin_config_v4();
-	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
+	struct tc_dispatch_ctx_v6 *dispatch;
+	int first = TC_PLUGIN_REPLY_RECORDS_FIRST(config, attach);
+	int fast;
 
-	if (dispatch)
-		capture_tc_plugin_dispatch_v6(skb, dispatch, config, 1, attach);
-	if (dispatch && (dispatch->plugin_pre_mask != 0 || dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0)) {
-		if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0)
-			clear_tc_plugin_ctx_v6();
-		if (dispatch->plugin_pre_mask != 0 &&
-		    !try_tail_call_single_pre_plugin_v6(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY))
-			bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
-		return dispatch_reply_ingress_pipeline_core_v6(skb, 0);
+	if (!first) {
+		dispatch = lookup_tc_dispatch_scratch_v6();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v6(skb, dispatch, config, 1, attach);
+		if (TC_PLUGIN_DISPATCH_HOOKED(dispatch)) {
+			if (dispatch->plugin_pre_mask != 0 || dispatch->plugin_core_enable == 0)
+				clear_tc_plugin_ctx_v6();
+			if (dispatch->plugin_pre_mask != 0 &&
+			    !try_tail_call_single_pre_plugin_v6(skb, dispatch, FORWARD_TC_PLUGIN_STAGE_PRE_REPLY))
+				bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_PRE_REPLY_CONTINUE);
+			return dispatch_reply_ingress_pipeline_core_v6(skb, 0);
+		}
+		if (dispatch && dispatch->plugin_core_enable == 0)
+			return TC_ACT_UNSPEC;
 	}
-	if (dispatch && dispatch->plugin_core_enable == 0)
-		return TC_ACT_UNSPEC;
-	{
-		int fast = try_reply_flow_fast_v6(skb);
-
-		if (fast != FORWARD_TC_SLOW_PATH)
-			return fast;
+	/* One fast attempt: ahead of the capture where the chain allowed it. */
+	fast = try_reply_flow_fast_v6(skb);
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
+	if (first) {
+		/* Not a recorded flow: the capture it skipped, for the state it leaves. */
+		dispatch = lookup_tc_dispatch_scratch_v6();
+		if (dispatch)
+			capture_tc_plugin_dispatch_v6(skb, dispatch, config, 1, attach);
 	}
 	return dispatch_reply_ingress_v6(skb);
 }

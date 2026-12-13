@@ -1085,6 +1085,276 @@ fn egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream(global: bool, legacy
     true
 }
 
+// ---- hooks that only need new flows (flow_cache: "new_flows") ----
+
+/// The packets the packet_observer hook ran on (IPv4, every slot of its
+/// one program), from the plugin metrics map.
+fn packet_observer_hook_packets(rt: &Tc) -> u64 {
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    state
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.program == "packet_observer:tc_pre_forward")
+        .filter_map(|attachment| attachment.metrics.as_ref())
+        .map(|metrics| metrics.i_pv4.packets)
+        .sum()
+}
+
+// A pre_forward hook that declares flow_cache "new_flows" leaves its
+// interface in the flow cache: an established egress NAT connection gets
+// its fast-path records in both directions and most packets leave from
+// them, as on an interface without hooks
+// (root_egress_nat_tc_flow_cache_serves_established_tcp). The hook still
+// runs, on the packets the cache does not serve: far fewer than the flow
+// carries. The hook is scoped to the child alone, so its count (per slot,
+// over every interface it runs on) compares with the packets entering the
+// child.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_serves_an_interface_with_a_new_flows_hook() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    assert!(
+        state.attachments.iter().any(|attachment| attachment.flow_cache == "new_flows"),
+        "packet_observer attachments = {:?}, want the hook shown with flow_cache new_flows",
+        state.attachments
+    );
+    let coll = rt.coll();
+    let (Some(flows), Some(diag)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_DIAG_MAP_NAME)) else {
+        panic!("flow or diag map is unavailable");
+    };
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+
+    let stream = start_egress_nat_tc_stream(&topology, 240);
+    if !wait_until(Duration::from_secs(3), || {
+        let records = flow_fast_tcp_records(flows);
+        count(&records, child) > 0 && count(&records, uplink) > 0
+    }) {
+        panic!(
+            "fast-path records per key ifindex = {:?}, want both {} (new_flows hook) and {}\n{}",
+            flow_fast_tcp_records(flows),
+            topology.child_host_if,
+            topology.uplink_host_if,
+            stream.logs()
+        );
+    }
+
+    let hook_before = packet_observer_hook_packets(&rt);
+    let sent = open_ipv4_tcp_flow_counter(&topology.child_host_if, EGRESS_NAT_CLIENT_ADDR, EGRESS_NAT_BACKEND_ADDR);
+    let replied = open_ipv4_tcp_flow_counter(&topology.uplink_host_if, EGRESS_NAT_BACKEND_ADDR, EGRESS_NAT_UPLINK_ADDR);
+    let hits_before = flow_cache_hits_for_test(diag);
+    std::thread::sleep(Duration::from_secs(1));
+    let hits = flow_cache_hits_for_test(diag) - hits_before;
+    let (forward_packets, reply_packets) = (sent.close(), replied.close());
+    let hook_total = packet_observer_hook_packets(&rt);
+    let hook_seen = hook_total - hook_before;
+    let packets = forward_packets + reply_packets;
+    eprintln!(
+        "within one second the stream sent {forward_packets} forward and {reply_packets} reply packets, {hits} left from fast-path records; the new_flows hook saw {hook_seen} ({hook_total} since the chain was installed)"
+    );
+    // The bounds of root_egress_nat_tc_flow_cache_serves_established_tcp:
+    // each direction takes the full path for the first packet of a window
+    // and the next one, which records; everything else leaves from the
+    // records.
+    assert!(!(packets < 50 || hits > packets || hits * 3 < packets * 2), "{hits} of {packets} stream packets left from fast-path records, want most of them");
+    // The hook ran (at least on the connection's SYN, which never takes the
+    // cache) and, within the second, on those few full-path packets only:
+    // the hook's window is the counters' and more, so the bound holds
+    // however the two reads fall.
+    assert!(hook_total >= 1, "the new_flows hook never ran");
+    assert!(
+        forward_packets >= 20 && hook_seen * 2 < forward_packets,
+        "the new_flows hook saw {hook_seen} packets while {} received {forward_packets} forwarded packets, want fewer than half",
+        topology.child_host_if
+    );
+
+    stream.wait();
+    if !wait_until(Duration::from_secs(3), || flow_fast_tcp_records(flows).is_empty()) {
+        panic!("fast-path records outlived the connection: {:?}", flow_fast_tcp_records(flows));
+    }
+}
+
+// The cache stays off for an interface where any hook needs every packet:
+// a new_flows hook next to a plain one on the same interface still leaves
+// no record for packets entering it (the assertions of
+// root_egress_nat_tc_flow_cache_skips_plugin_hooked_interface).
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_stays_off_next_to_a_hook_that_needs_every_packet() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if, &topology.bridge_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    // A second entry for the same program and interfaces, without the
+    // declaration, after the first one in the stage.
+    edit_pipeline_attach(&plugin_dir, |entries| {
+        let Some(mut every) = entries.first().cloned() else { return false };
+        let Some(object) = every.as_object_mut() else { return false };
+        object.insert("id".into(), serde_json::json!("observe-every"));
+        object.insert("priority".into(), serde_json::json!(20));
+        object.remove("flow_cache");
+        entries.push(every);
+        true
+    });
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    let chained: Vec<(&str, &str)> = state.attachments.iter().map(|attachment| (attachment.hook_id.as_str(), attachment.flow_cache.as_str())).collect();
+    assert!(
+        chained.contains(&("observe-ingress", "new_flows")) && chained.contains(&("observe-every", "")),
+        "packet_observer attachments (hook, flow_cache) = {chained:?}, want both hooks"
+    );
+    let coll = rt.coll();
+    let flows = map(&coll, KERNEL_FLOWS_MAP_NAME_V4).expect("flow map is unavailable");
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+
+    let stream = start_egress_nat_tc_stream(&topology, 240);
+    let hooked = || {
+        let n = count(&flow_fast_tcp_records(flows), child);
+        assert_eq!(n, 0, "flow cache recorded {n} entries for {}, where a hook that needs every packet runs", topology.child_host_if);
+    };
+    if !wait_until(Duration::from_secs(3), || {
+        hooked();
+        count(&flow_fast_tcp_records(flows), uplink) > 0
+    }) {
+        panic!(
+            "fast-path records per key ifindex = {:?}, want the reply direction on {} recorded\n{}",
+            flow_fast_tcp_records(flows),
+            topology.uplink_host_if,
+            stream.logs()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    hooked();
+    stream.wait();
+}
+
+// A hook that stops declaring new_flows takes its interface out of the
+// cache mid-stream: the reload settles the cache, so the records made for
+// the interface go stale at once and none are made while the hook stays
+// plain, and the hook sees every later packet entering it (the assertions
+// of root_egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream).
+// Declaring it again brings the cache back.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_yields_when_a_new_flows_hook_turns_plain() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    // 360 cycles of 25 ms: the stream outlives both reloads.
+    const STREAM_CYCLES: u32 = 360;
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let reconcile = |stage: &str| {
+        let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile({stage}) error = {err:#}"));
+        assert_running_tc(&results, rule.id, &format!("egress NAT result after {stage}"));
+    };
+    reconcile("initial");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let coll = rt.coll();
+    let (Some(flows), Some(state_map)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME)) else {
+        panic!("flow map or flow cache state is unavailable");
+    };
+    let child = link_index(&topology.child_host_if);
+    // The child's front entries whose fast-path record is current: an
+    // invalidation only bumps the generation.
+    let child_records = || -> usize {
+        let state: TcFlowCacheStateV4 = state_map.lookup(&0u32).unwrap_or_else(|err| panic!("read flow cache state: {err}"));
+        let mut current = 0;
+        let mut iter = flows.iterate();
+        while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+            if key.if_index == child && key.proto == IPPROTO_TCP && value.fast.stamp == flow_fast_stamp_for_test(value.last_seen_ns, state.generation) {
+                current += 1;
+            }
+        }
+        if let Some(err) = iter.into_err() {
+            panic!("read flow entries: {err}");
+        }
+        current
+    };
+    let wait_for_child_records = |stage: &str, stream: &EgressNATTCStream| {
+        if !wait_until(Duration::from_secs(3), || child_records() != 0) {
+            panic!("{stage}: no current fast-path record for {}\n{}", topology.child_host_if, stream.logs());
+        }
+    };
+
+    let stream = start_egress_nat_tc_stream(&topology, STREAM_CYCLES);
+    wait_for_child_records("with the new_flows hook", &stream);
+
+    set_pipeline_attach_flow_cache(&plugin_dir, None);
+    reconcile("the hook turning plain");
+    // The second invalidation runs one grace period after the reload.
+    std::thread::sleep(2 * KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE);
+    let hook_before = packet_observer_hook_packets(&rt);
+    // The counter starts after the hook's count is read, and is read before
+    // the hook's count is read again, so it covers no packet the hook could
+    // not have counted.
+    let forwarded = open_ipv4_tcp_flow_counter(&topology.child_host_if, EGRESS_NAT_CLIENT_ADDR, EGRESS_NAT_BACKEND_ADDR);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let n = child_records();
+        assert_eq!(n, 0, "flow cache holds {n} current records for {} after its hook turned plain", topology.child_host_if);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let received = forwarded.close();
+    let hook_seen = packet_observer_hook_packets(&rt) - hook_before;
+    eprintln!("in one second with the plain hook, {} received {received} forwarded IPv4 packets and the hook saw {hook_seen} IPv4 packets", topology.child_host_if);
+    assert!(
+        !(received < 20 || hook_seen < received),
+        "hook saw {hook_seen} IPv4 packets while {} received {received} forwarded IPv4 packets, want the hook to see all of them",
+        topology.child_host_if
+    );
+
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    reconcile("the hook declaring new_flows again");
+    wait_for_child_records("after the hook declared new_flows again", &stream);
+    stream.wait();
+}
+
 // ---- the member ports of a bridge (kernel_tc_bridge_ports_linux.rs) ----
 
 /// Per key ifindex of the TCP flow entries that hold a fast-path record,

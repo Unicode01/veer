@@ -2328,6 +2328,9 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub binding_required: bool => "binding_required" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the hook needs only the packets the TC flow cache
+        /// does not serve. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
     }
 }
 
@@ -3949,6 +3952,8 @@ veer_gocompat::go_json_struct! {
         pub context: GoSlice<String> => "context" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// The hook's flow cache declaration ("new_flows"). Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub priority: i64 => "priority" [omitempty] as "int",
         pub before: GoSlice<String> => "before" [omitempty],
         pub after: GoSlice<String> => "after" [omitempty],
@@ -4144,6 +4149,9 @@ veer_gocompat::go_json_struct! {
         pub binding_required: bool => "binding_required" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the TC hook needs only the packets the flow cache
+        /// does not serve, so it does not keep the cache off. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
     }

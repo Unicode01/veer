@@ -23,8 +23,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.process_binaries.zip.v1`) and the `{config.json}` process
 /// argument (`control.process.config_json.v1`). 24: `net.qdisc.list`,
 /// `net.qdisc.replace`, `net.qdisc.delete` and the `net_access`
-/// operations `qdisc.read` and `qdisc.write`.
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 24;
+/// operations `qdisc.read` and `qdisc.write`. 25: the hook field
+/// `flow_cache` (`"new_flows"`: a TC pre_forward hook that needs only the
+/// packets the flow cache does not serve keeps the cache on).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 25;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
