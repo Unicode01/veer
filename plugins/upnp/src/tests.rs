@@ -393,6 +393,57 @@ fn mappings_never_point_at_the_router_itself() {
 }
 
 #[test]
+fn ports_the_router_itself_uses_on_the_wan_are_not_mapped() {
+    let wan: Ipv4Addr = "203.0.113.20".parse().unwrap();
+    let word = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+    let table = |local: &str, state: &str| {
+        format!("  sl  local_address rem_address   st tx_queue rx_queue\n   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000\n")
+    };
+    let panel = table(&format!("{}:20FB", word(Ipv4Addr::UNSPECIFIED)), "0A");
+    assert!(crate::server::proc_net_port_in_use(&panel, true, 8443, Some(wan)), "a wildcard listener");
+    assert!(!crate::server::proc_net_port_in_use(&panel, true, 8444, Some(wan)));
+    assert!(!crate::server::proc_net_port_in_use(&panel, false, 8443, Some(wan)), "07 is the UDP state");
+    let on_wan = table(&format!("{}:3A98", word(wan)), "0A");
+    assert!(crate::server::proc_net_port_in_use(&on_wan, true, 15000, Some(wan)));
+    let on_lan = table(&format!("{}:3A98", word("192.168.1.1".parse().unwrap())), "0A");
+    assert!(!crate::server::proc_net_port_in_use(&on_lan, true, 15000, Some(wan)), "a LAN-only listener is not reached from the WAN");
+    let connected = table(&format!("{}:3A98", word(wan)), "01");
+    assert!(!crate::server::proc_net_port_in_use(&connected, true, 15000, Some(wan)), "an established connection is not a service");
+    let udp6 = table("00000000000000000000000000000000:3A98", "07");
+    assert!(crate::server::proc_net_port_in_use(&udp6, false, 15000, Some(wan)), "a dual-stack wildcard socket");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_the_router_listens_on_is_refused() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
+    let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.21"}));
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({"enabled": true, "wan_id": "default", "lan_interfaces": ["br-lan"], "allowed_external_ports": ["1024-65535"]}),
+        true,
+    );
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    let reply = soap_call(
+        addr,
+        "AddPortMapping",
+        &format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>15050</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>"),
+    );
+    assert!(reply.contains("<errorCode>718</errorCode>"), "{reply}");
+    drop(busy);
+    h.deactivate().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
 fn loopback_clients_are_allowed_only_inside_a_lan_subnet() {
     let settings = Settings::default();
     let lan = Ipv4Cidr::parse("192.168.1.1/24").unwrap();

@@ -822,6 +822,11 @@ impl Server {
         } else if self.mappings.len() >= cfg.settings.max_mappings {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_ACTION_FAILED, "Maximum port mappings limit reached");
+        } else if router_port_in_use(proto, ext_port, cfg.wan_ip) {
+            // The mapping would take the router's own service on this port
+            // (the panel, SSH, ...) away from the WAN side.
+            self.stats.mappings_rejected += 1;
+            return soap_err(ERR_CONFLICT_MAPPING, "ConflictInMappingEntry");
         }
 
         let effective = cfg.settings.effective_lease_seconds(requested_lease);
@@ -925,6 +930,43 @@ fn flush_client(client: &mut ClientConn, registry: &Registry, token_id: usize) -
         client.writing = waiting;
     }
     true
+}
+
+/// Whether the router itself has a socket on `port` that a mapping on the
+/// WAN address would take over: a listening TCP or a bound UDP socket on a
+/// wildcard address or the WAN address. Read from /proc/net (Linux; other
+/// systems have nothing to check).
+fn router_port_in_use(proto: Protocol, port: u16, wan_ip: Option<Ipv4Addr>) -> bool {
+    let (files, tcp) = match proto {
+        Protocol::Tcp => (["/proc/net/tcp", "/proc/net/tcp6"], true),
+        Protocol::Udp => (["/proc/net/udp", "/proc/net/udp6"], false),
+    };
+    files.iter().any(|file| std::fs::read_to_string(file).map(|text| proc_net_port_in_use(&text, tcp, port, wan_ip)).unwrap_or(false))
+}
+
+/// One /proc/net/{tcp,udp}[6] table: `local_address` is the address as the
+/// kernel's in-memory words in hex, then the port in hex; `st` is 0A for a
+/// listening TCP socket and 07 for a UDP socket that is not connected.
+pub(crate) fn proc_net_port_in_use(text: &str, tcp: bool, port: u16, wan_ip: Option<Ipv4Addr>) -> bool {
+    text.lines().skip(1).any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(_), Some(local), Some(_), Some(state)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            return false;
+        };
+        if state != if tcp { "0A" } else { "07" } {
+            return false;
+        }
+        let Some((addr, hex_port)) = local.split_once(':') else {
+            return false;
+        };
+        if u16::from_str_radix(hex_port, 16).ok() != Some(port) {
+            return false;
+        }
+        if addr.bytes().all(|b| b == b'0') {
+            return true;
+        }
+        addr.len() == 8 && u32::from_str_radix(addr, 16).is_ok_and(|v| Some(Ipv4Addr::from(v.to_ne_bytes())) == wan_ip)
+    })
 }
 
 fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
