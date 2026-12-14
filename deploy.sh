@@ -513,6 +513,9 @@ ExecStart=${INSTALL_DIR}/veer --config ${INSTALL_DIR}/config.json
 ExecStopPost=-+${INSTALL_DIR}/veer-runtime-prepare --release-cgroup
 Restart=always
 RestartSec=3
+# 75: Veer built the optional kernel module after a boot and asks to be
+# started again to load it (docs/KERNEL.md); not a failure.
+SuccessExitStatus=75
 KillMode=process
 UMask=0077
 Delegate=yes

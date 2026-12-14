@@ -2673,6 +2673,7 @@ dependencies = [
  "tokio-rustls",
  "veer-ebpf",
  "veer-gocompat",
+ "veer-icmp",
  "veer-managednet",
  "veer-model",
  "veer-netservice",
@@ -2696,6 +2697,13 @@ dependencies = [
 [[package]]
 name = "veer-gocompat"
 version = "0.0.1"
+
+[[package]]
+name = "veer-icmp"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "veer-managednet"
@@ -2854,6 +2862,7 @@ dependencies = [
  "md-5",
  "serde",
  "serde_json",
+ "veer-icmp",
  "veer-plugin",
 ]
 

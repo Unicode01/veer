@@ -29,8 +29,21 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `devices.list` and the `devices.read` permission. 27: worker timers
 /// (`timer.local.*`, `onLocalTimer`) and `ebpf.mapOpen`, with
 /// `ebpf.mapGet`/`ebpf.mapGetPerCPU` served by the worker in onLocalTimer
-/// (`control.worker_timers.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 27;
+/// (`control.worker_timers.v1`). 28: `net.icmp.ping`, the `net.icmp`
+/// permission and the `net_access` operation `icmp`
+/// (`control.net_icmp.v1`). 29: `net.http.request` bodies up to 8 MiB
+/// and `response_body` (`control.http_large_response.v1`). 30: persistent
+/// work directories of managed processes (`work_dir`, `{work_dir}`) and
+/// `process.clearWorkDir` (`control.process.work_dir.v1`). 31:
+/// `process.logs(id, {since})` cursors (`control.process.logs_cursor.v1`).
+/// 32: `plugin.host().read_only` and the `readonly.changed` event
+/// (`control.read_only_events.v1`). 33: the `ipv6` field of
+/// `egress_target_plans` records (`{"mode": "route"}`) and the `ipv6`
+/// status of `dataplane.egressTargets.list()`
+/// (`dataplane.egress_targets.ipv6_route.v1`). 34: mode "nptv6" of that
+/// field, stateless prefix translation (RFC 6296) on the exit
+/// (`dataplane.egress_targets.ipv6_nptv6.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 34;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -80,6 +93,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
                 PLUGIN_EVENT_TOPIC_PROCESS_STATE,
                 PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED,
                 PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE,
+                PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED,
             ]),
         },
         schemas: PluginSDKSchemaContract {
@@ -195,7 +209,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 188);
+        assert_eq!(decoded.control.capabilities.len(), 190);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

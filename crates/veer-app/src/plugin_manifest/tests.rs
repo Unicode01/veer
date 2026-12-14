@@ -402,3 +402,39 @@ fn devices_read_is_a_control_permission() {
     let err = normalize_plugin_control(&mut control).unwrap_err();
     assert!(format!("{err:#}").starts_with("permission \"devices.write\" must be one of"), "{err:#}");
 }
+
+/// `net.icmp` and the `icmp` operation (net.icmp.ping): the permission needs
+/// net_access, the operation needs the permission, and only remote_cidrs
+/// scope it (ICMP has neither host names nor ports).
+#[test]
+fn net_icmp_permission_and_operation() {
+    use crate::model::{PluginControl, PluginNetAccess};
+    let control = |permissions: &[&str], access: Vec<PluginNetAccess>| PluginControl {
+        main: "control.js".to_string(),
+        permissions: permissions.iter().map(|value| value.to_string()).collect(),
+        net_access: access.into(),
+        ..Default::default()
+    };
+    let access = |operations: &[&str], hosts: &[&str], cidrs: &[&str], ports: &[i64]| PluginNetAccess {
+        interfaces: vec!["wan*".to_string()].into(),
+        operations: operations.iter().map(|value| value.to_string()).collect(),
+        remote_hosts: hosts.iter().map(|value| value.to_string()).collect(),
+        remote_cidrs: cidrs.iter().map(|value| value.to_string()).collect(),
+        remote_ports: ports.to_vec().into(),
+    };
+    assert!(valid_plugin_control_permission("net.icmp"));
+    assert!(valid_plugin_net_operation("icmp"));
+    let check = |mut control: PluginControl| normalize_plugin_control(&mut control).map_err(|err| format!("{err:#}"));
+    check(control(&["net.icmp"], vec![access(&["icmp"], &[], &["0.0.0.0/0", "::/0"], &[])])).unwrap();
+    check(control(&["net.icmp", "net.udp"], vec![access(&["icmp"], &[], &[], &[]), access(&["udp"], &[], &[], &[53])])).unwrap();
+    assert_eq!(check(control(&["net.icmp"], vec![])).unwrap_err(), "net_access is required when a network data or administration permission is declared");
+    assert_eq!(check(control(&["net.udp"], vec![access(&["icmp"], &[], &[], &[])])).unwrap_err(), "net_access operation \"icmp\" requires net.icmp permission");
+    assert_eq!(
+        check(control(&["net.icmp", "net.udp"], vec![access(&["icmp", "udp"], &[], &[], &[53])])).unwrap_err(),
+        "net_access: [0].remote_ports cannot scope icmp, which has no ports; put icmp in an entry of its own"
+    );
+    assert_eq!(
+        check(control(&["net.icmp"], vec![access(&["icmp"], &["example.com"], &[], &[])])).unwrap_err(),
+        "net_access: [0].remote_hosts cannot scope icmp because the raw socket API requires IP addresses"
+    );
+}

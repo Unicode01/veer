@@ -259,7 +259,8 @@ pub fn start_api_in(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMana
     });
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), panel_relay.clone(), WebAuthOptions { key: session_key, ..Default::default() }));
     log_web_auth_startup(&cfg, &auth);
-    let read_only = crate::api_read_only::ReadOnlyMode::in_dir(base_dir);
+    // The daemon's plugins share the mode (one cache, one log line a change).
+    let read_only = pm.as_ref().and_then(|pm| pm.read_only_mode()).unwrap_or_else(|| crate::api_read_only::ReadOnlyMode::in_dir(base_dir));
     // Logs the mode at startup when it is on.
     let _ = read_only.status();
     let handlers = build_api_handlers(Arc::clone(&cfg), db, pm, auth, Some(read_only));

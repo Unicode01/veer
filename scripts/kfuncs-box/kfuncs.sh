@@ -8,7 +8,8 @@
 #            installed kernel built with its vmlinux (handed over) and
 #            without it (checked only); dkms-build.sh without the Veer
 #            binary and with a source that does not build (the
-#            placeholder); --refresh
+#            placeholder); --refresh; a build for the running kernel whose
+#            headers ship no vmlinux (as Proxmox VE's) on a host without LLVM
 #   boot     the daemon on a kernel without a module, a TCP stream through
 #            its Egress NAT: it builds the module in the background,
 #            hot-restarts and loads it; the stream goes on
@@ -241,6 +242,21 @@ has "...placeholder" "$(modinfo -F description "$W/fb3/veer_kfuncs.ko" 2>/dev/nu
 out=$("$OPT/veer" kfuncs dkms install --refresh --install-dir "$OPT" 2>&1)
 check "--refresh with the same binary: exit status" "$?" 0
 has "...nothing to do" "$out" "veer_kfuncs/$VER is registered already"
+
+# The daemon's build after a boot when the headers ship no vmlinux (Proxmox
+# VE's do not): the BTF comes from the running kernel through pahole, which
+# must not need LLVM. A shim stands in for a missing llvm-objcopy.
+mkdir -p "$W/nollvm"
+printf '#!/bin/sh\necho "llvm-objcopy: not installed (kfuncs box shim)" >&2\nexit 127\n' >"$W/nollvm/llvm-objcopy"
+chmod 755 "$W/nollvm/llvm-objcopy"
+hvm=$HDR/vmlinux
+if [ -f "$hvm" ]; then mv "$hvm" "$hvm.veer-test-away" && VMLINUX_AWAY=$hvm.veer-test-away; fi
+PATH=$W/nollvm:$PATH "$OPT/veer" kfuncs build --install-dir "$W/nb" >"$OUT/build-novmlinux.txt" 2>&1
+check "a build without the headers' vmlinux or LLVM: exit status" "$?" 0
+nb=$W/nb/kernel/$REL/veer_kfuncs.ko
+check "...BTF from the running kernel" "$(vermagic "$nb")/$(btf "$nb")" "$REL/yes"
+has "...kbuild had no vmlinux" "$(cat "$OUT/build-novmlinux.txt")" "due to unavailability of vmlinux"
+[ -z "$VMLINUX_AWAY" ] || { mv -f "$VMLINUX_AWAY" "$hvm" && VMLINUX_AWAY=; }
 
 # --- boot ----------------------------------------------------------------------------
 echo "--- boot"

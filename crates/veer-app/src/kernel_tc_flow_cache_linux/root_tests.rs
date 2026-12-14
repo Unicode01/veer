@@ -1649,6 +1649,9 @@ fn root_bridge_kfunc_follows_vlan_filtering_and_spanning_tree_ports() {
 
     // A new port is not used while the spanning tree has it learning.
     must_run_dataplane_perf_cmd(&["ip", "link", "add", &p2, "type", "veth", "peer", "name", &p2_peer]);
+    // The port's own IPv6 (router solicitations, MLD reports) would count as
+    // packets the bridge sent on it once it is blocked.
+    std::fs::write(format!("/proc/sys/net/ipv6/conf/{p2}/disable_ipv6"), "1").unwrap_or_else(|err| panic!("disable IPv6 on {p2}: {err}"));
     must_run_dataplane_perf_cmd(&["ip", "link", "set", &p2_peer, "netns", &topology.client_ns]);
     must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &topology.client_ns, "ip", "link", "set", &p2_peer, "address", &client_mac, "up"]);
     must_run_dataplane_perf_cmd(&["ip", "link", "set", &p2, "master", &br]);

@@ -528,6 +528,15 @@ pub struct PluginControlManager {
     /// The parts of the manager other groups own (transports, registries,
     /// stores, events, logs, metrics, circuits, native worker pool).
     pub ext: pending::PluginControlManagerExt,
+    /// Read-only mode, once the daemon wires it ([`Self::set_read_only_mode`]).
+    read_only: Mutex<PluginControlReadOnly>,
+}
+
+/// Not in Go: read-only mode as plugins see it.
+#[derive(Default)]
+struct PluginControlReadOnly {
+    mode: Option<Arc<crate::api_read_only::ReadOnlyMode>>,
+    watcher: Option<crate::api_read_only_watch::ReadOnlyWatcher>,
 }
 
 impl std::fmt::Debug for PluginControlManager {
@@ -579,6 +588,7 @@ pub fn new_plugin_control_manager(db: Option<Db>, cfg: Option<Arc<Config>>, cont
         enabled_mu: Mutex::new(HashMap::new()),
         migration_mu: Mutex::new(PluginControlMigrationState::default()),
         ext,
+        read_only: Mutex::new(PluginControlReadOnly::default()),
     });
     pending::install_plugin_control_manager_ext(&manager);
     Some(manager)
@@ -914,7 +924,47 @@ impl PluginControlManager {
         stop_plugin_control_vms(vms);
         pending::close_native_pool(self);
         *self.queue_mu.lock() = None;
+        let watcher = self.read_only.lock().watcher.take();
+        drop(watcher);
         Ok(())
+    }
+
+    /// Not in Go: wires the daemon's read-only mode. `plugin.host()`
+    /// reports it, and on Linux a change is published as
+    /// `readonly.changed` (a watch that cannot start is logged; plugins
+    /// then see the mode only in `plugin.host()`).
+    pub fn set_read_only_mode(&self, mode: Arc<crate::api_read_only::ReadOnlyMode>) {
+        let rt = self.self_ref.clone();
+        let on_change: crate::api_read_only_watch::ReadOnlyChangeFn = Arc::new(move |state| {
+            if let Some(rt) = rt.upgrade() {
+                rt.publish_read_only_changed(state);
+            }
+        });
+        let watcher = match crate::api_read_only_watch::ReadOnlyWatcher::start(Arc::clone(&mode), on_change) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                log::printf!("readonly.changed events unavailable: {err:#}");
+                None
+            }
+        };
+        let previous = {
+            let mut slot = self.read_only.lock();
+            slot.mode = Some(mode);
+            std::mem::replace(&mut slot.watcher, watcher)
+        };
+        drop(previous);
+    }
+
+    /// The read-only mode [`Self::set_read_only_mode`] wired.
+    pub fn read_only_mode(&self) -> Option<Arc<crate::api_read_only::ReadOnlyMode>> {
+        self.read_only.lock().mode.clone()
+    }
+
+    /// Publishes `readonly.changed` to every subscriber.
+    pub fn publish_read_only_changed(&self, state: crate::api_read_only_watch::ReadOnlyState) {
+        let payload: BTreeMap<String, GoValue> =
+            [("read_only".to_string(), GoValue::Bool(state.read_only)), ("paused_until".to_string(), GoValue::Int(state.paused_until))].into_iter().collect();
+        self.publish_plugin_system_event(crate::plugin_control_events::PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED, "", "", &GoValue::Object(payload));
     }
 
     /// Go `ApplyPluginResourceData`.

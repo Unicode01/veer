@@ -76,6 +76,10 @@ fn field<'a>(value: &'a GoValue, name: &str) -> &'a GoValue {
     }
 }
 
+fn has(value: &GoValue, name: &str) -> bool {
+    matches!(value, GoValue::Object(map) if map.contains_key(name))
+}
+
 /// Go TestPluginControlHTTPAndDNSUseCapabilityBroker.
 #[test]
 fn http_and_dns_use_capability_broker() {
@@ -386,6 +390,61 @@ fn default_broker_http_and_tls() {
     assert!(dials.iter().all(|dial| dial.interface == "test0"), "{dials:?}");
 }
 
+/// Bodies up to 8 MiB when the result carries one copy of them; the default
+/// stays 4 MiB, and a larger body than asked for is an error, not a
+/// truncated body.
+#[test]
+fn default_broker_http_large_bodies() {
+    let big = "a".repeat(6 << 20);
+    let served = big.clone();
+    let server = serve_http(move |path, _| if path == "/big" { ok_response(&served, "") } else { ok_response(&"b".repeat((4 << 20) + 1), "") }, false);
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport));
+    let mut request = PluginControlHTTPRequest {
+        url: format!("http://127.0.0.1:{server}/big"),
+        interface: "test0".into(),
+        timeout: Duration::from_secs(10),
+        max_response_bytes: PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES,
+        response_body: "text".into(),
+        endpoint_policy: policy(&["127.0.0.1/32"]),
+        ..Default::default()
+    };
+    let response = broker.http_request(request.clone()).unwrap_or_else(|err| panic!("8 MiB text request error = {err:#}"));
+    assert!(response.body.len() == big.len() && response.body == big.as_bytes());
+    let value = plugin_control_http_response_object_for(&response, "text").unwrap();
+    assert_eq!(field(&value, "body_text").sprint().len(), 6 << 20);
+    assert!(!has(&value, "body_hex"), "text result carries body_hex");
+
+    request.max_response_bytes = (6 << 20) - 1;
+    let err = broker.http_request(request.clone()).unwrap_err();
+    assert!(format!("{err:#}").contains(&format!("HTTP response body exceeds {} bytes", (6 << 20) - 1)), "{err:#}");
+
+    request.url = format!("http://127.0.0.1:{server}/default");
+    request.max_response_bytes = 0;
+    request.response_body.clear();
+    let err = broker.http_request(request.clone()).unwrap_err();
+    assert!(format!("{err:#}").contains("HTTP response body exceeds 4194304 bytes"), "{err:#}");
+}
+
+#[test]
+fn http_response_body_choices() {
+    let response = PluginControlHTTPResponse { status_code: 200, status: "200 OK".into(), body: b"ok\n".to_vec(), ..Default::default() };
+    let both = plugin_control_http_response_object_for(&response, "both").unwrap();
+    assert!(field(&both, "body_text").sprint() == "ok\n" && field(&both, "body_hex").sprint() == "6f6b0a" && field(&both, "bytes").sprint() == "3");
+    assert_eq!(veer_gocompat::json::marshal(&both).unwrap(), veer_gocompat::json::marshal(&plugin_control_http_response_object(&response)).unwrap());
+    let text = plugin_control_http_response_object_for(&response, "text").unwrap();
+    assert!(field(&text, "body_text").sprint() == "ok\n" && !has(&text, "body_hex"));
+    let hex = plugin_control_http_response_object_for(&response, "hex").unwrap();
+    assert!(field(&hex, "body_hex").sprint() == "6f6b0a" && !has(&hex, "body_text") && field(&hex, "bytes").sprint() == "3");
+
+    let binary = PluginControlHTTPResponse { body: vec![0xff, 0x00, 0x7f], ..Default::default() };
+    let err = plugin_control_http_response_object_for(&binary, "text").unwrap_err();
+    assert!(format!("{err:#}").contains("not UTF-8 text; ask for response_body hex"), "{err:#}");
+    let both = plugin_control_http_response_object_for(&binary, "both").unwrap();
+    assert!(field(&both, "body_hex").sprint() == "ff007f" && !has(&both, "body_text"));
+    assert_eq!(hex_string(&(0..=255u8).collect::<Vec<_>>()), (0..=255u8).map(|b| format!("{b:02x}")).collect::<String>());
+}
+
 /// The request head on the wire: header names in Go's canonical case
 /// (phase 5e found hyper's lowercase), the default User-Agent and
 /// Connection: close; gzip is not asked for (the module's deviation).
@@ -494,6 +553,30 @@ fn validate_plugin_control_client_requests() {
     let mut userinfo = http.clone();
     userinfo.url = "https://user:pass@example.test/".into();
     assert!(format!("{:#}", validate_plugin_control_http_request(&mut userinfo).unwrap_err()).contains("userinfo"));
+
+    // Body limits: 4 MiB by default, up to 8 MiB with one copy of the body.
+    let mut sized = http.clone();
+    sized.max_response_bytes = 0;
+    validate_plugin_control_http_request(&mut sized).unwrap();
+    assert!(sized.max_response_bytes == 4 << 20 && sized.response_body == "both", "{sized:?}");
+    for (max, body, want) in [
+        (4 << 20, "", None),
+        ((4 << 20) + 1, "both", Some("HTTP max_response_bytes above 4194304 needs response_body text or hex")),
+        (8 << 20, " Text ", None),
+        (8 << 20, "hex", None),
+        ((8 << 20) + 1, "text", Some("HTTP max_response_bytes must be between 1 and 8388608")),
+        (-1, "text", Some("HTTP max_response_bytes must be between 1 and 8388608")),
+        (1024, "base64", Some("HTTP response_body must be both, text or hex")),
+    ] {
+        let mut req = http.clone();
+        req.max_response_bytes = max;
+        req.response_body = body.into();
+        match (validate_plugin_control_http_request(&mut req), want) {
+            (Ok(_), None) => assert!(matches!(req.response_body.as_str(), "both" | "text" | "hex"), "{req:?}"),
+            (Err(err), Some(want)) => assert_eq!(format!("{err:#}"), want),
+            (got, want) => panic!("max {max} body {body:?}: {:?}, want {want:?}", got.map(|_| ())),
+        }
+    }
 
     let mut dns = PluginControlDNSRequest {
         name: "Example.TEST.".into(),

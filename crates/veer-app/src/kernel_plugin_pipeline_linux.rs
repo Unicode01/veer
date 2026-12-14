@@ -223,6 +223,9 @@ pub struct KernelAttachmentRuleSets {
     /// The interfaces taken out of the sets because they no longer exist;
     /// see [`KernelAttachmentRuleSets::without_gone_links`].
     pub vanished: BTreeSet<i64>,
+    /// The exits of IPv6 egress targets in mode "nptv6", which run the
+    /// NPTv6 programs on both hooks: whether each has a link-layer header.
+    pub nptv6: BTreeMap<i64, bool>,
 }
 
 impl KernelAttachmentRuleSets {
@@ -234,7 +237,7 @@ impl KernelAttachmentRuleSets {
     pub fn without_gone_links(&self, gone: &dyn Fn(i64) -> bool) -> KernelAttachmentRuleSets {
         let mut checked: BTreeMap<i64, bool> = BTreeMap::new();
         let mut links: BTreeSet<i64> = BTreeSet::new();
-        for targets in [&self.forward_ingress, &self.reply_ingress, &self.forward_egress, &self.reply_egress] {
+        for targets in [&self.forward_ingress, &self.reply_ingress, &self.forward_egress, &self.reply_egress, &self.nptv6_targets()] {
             for ifindex in targets.keys() {
                 if checked.contains_key(ifindex) {
                     continue;
@@ -266,7 +269,13 @@ impl KernelAttachmentRuleSets {
             plugin_ingress_hooked: self.plugin_ingress_hooked.iter().filter(|ifindex| !links.contains(ifindex)).copied().collect(),
             plugin_ingress_hooked_all: self.plugin_ingress_hooked_all,
             vanished: self.vanished.iter().chain(links.iter()).copied().collect(),
+            nptv6: self.nptv6.iter().filter(|(ifindex, _)| !links.contains(ifindex)).map(|(ifindex, l2)| (*ifindex, *l2)).collect(),
         }
+    }
+
+    /// The NPTv6 exits in the shape of the other sets (no rules).
+    fn nptv6_targets(&self) -> BTreeMap<i64, Vec<i64>> {
+        self.nptv6.keys().map(|ifindex| (*ifindex, Vec::new())).collect()
     }
 
     /// Go `markVanishedReady`: the hooks on vanished interfaces count as
@@ -299,6 +308,7 @@ impl KernelAttachmentRuleSets {
             && same_kernel_attach_target_interfaces(&self.reply_ingress, &other.reply_ingress)
             && same_kernel_attach_target_interfaces(&self.forward_egress, &other.forward_egress)
             && same_kernel_attach_target_interfaces(&self.reply_egress, &other.reply_egress)
+            && self.nptv6 == other.nptv6
     }
 
     /// Go `rules(reply, attach)`.

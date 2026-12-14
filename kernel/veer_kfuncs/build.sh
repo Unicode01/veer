@@ -51,7 +51,9 @@ if ! readelf -S "$module" | grep -q '\.BTF '; then
     trap 'rm -rf -- "$work"' EXIT INT TERM
     resolved="$work/veer_kfuncs.ko"
     cp "$module" "$resolved"
-    pahole -J --btf_base "$VMLINUX_BTF" "$resolved"
+    # pahole adds the section with llvm-objcopy unless told otherwise; kbuild
+    # hands it the kernel's objcopy the same way, so hosts need no LLVM.
+    LLVM_OBJCOPY="${LLVM_OBJCOPY:-objcopy}" pahole -J --btf_base "$VMLINUX_BTF" "$resolved"
     "$resolver" -b "$VMLINUX_BTF" "$resolved"
     if [ -f "$resolved.BTF" ]; then
         [ -f "$resolved.BTF_ids" ] || { echo "resolver omitted .BTF_ids output" >&2; exit 1; }

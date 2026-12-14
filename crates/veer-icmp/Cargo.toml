@@ -1,0 +1,15 @@
+[package]
+name = "veer-icmp"
+version = "0.0.1"
+description = "ICMP echo probes for net.icmp.ping, shared by the daemon and the native plugin worker"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The plugin worker (sdk/native/worker) links this too, so it depends on
+# nothing but libc.
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

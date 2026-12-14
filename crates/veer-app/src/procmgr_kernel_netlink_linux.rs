@@ -346,6 +346,9 @@ impl ProcessManager {
                         if update.ty == RTM_NEWROUTE || update.ty == RTM_DELROUTE {
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || {
+                                if route_update_concerns_egress_targets_v6(&update) {
+                                    pm.refresh_kernel_egress_routes_v6();
+                                }
                                 pm.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_ROUTE, || plugin_netlink_route_event_payload(&update));
                             })
                             .await;
@@ -569,6 +572,17 @@ pub fn plugin_netlink_neigh_event_payload(update: &NeighUpdate) -> GoValue {
         payload.insert("interface".into(), name.into());
     }
     GoValue::Object(payload)
+}
+
+/// Whether a route change may move the next hop of an egress target that
+/// routes IPv6: an IPv6 default route of any table but the targets' own
+/// and the local one (crate::kernel_egress_route_v6_linux).
+pub fn route_update_concerns_egress_targets_v6(update: &RouteUpdate) -> bool {
+    let route = &update.route;
+    route.family == AF_INET6
+        && route.dst.is_none_or(|dst| dst.prefix_len == 0)
+        && route.table != veer_sys::netlink::route::RT_TABLE_LOCAL
+        && !crate::kernel_egress_route_v6_linux::is_egress_route_v6_table(route.table)
 }
 
 /// Go `pluginNetlinkRouteEventPayload`: the route, with the names of the

@@ -1399,6 +1399,19 @@ struct bpf_map_def SEC("maps") egress_targets_v4 = {
 	.max_entries = FORWARD_EGRESS_TARGETS_MAX,
 };
 
+/*
+ * The egress targets that route IPv6, by egress_id: the firewall mark that
+ * sends a packet to the target's routing table (the policy rules and tables
+ * are the daemon's; kernel_egress_route_v6_linux.rs). The kernel forwards
+ * the marked packet: its next hop, MTU and Packet Too Big are the kernel's.
+ */
+struct bpf_map_def SEC("maps") egress_targets_v6 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u32),
+	.max_entries = FORWARD_EGRESS_TARGETS_MAX,
+};
+
 struct bpf_map_def SEC("maps") rules_v6 = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(struct rule_key_v6),
@@ -8388,14 +8401,32 @@ static __always_inline int prepare_forward_ingress_v6(struct __sk_buff *skb)
 	return FORWARD_TC_RUN_CORE_V6;
 }
 
+/*
+ * The egress choice of an IPv6 packet: the mark of the chosen target when it
+ * routes IPv6. A target that does not leaves the packet to the main routing,
+ * as before targets knew IPv6. The key is the dispatch scratch's copy.
+ */
+static __always_inline void mark_tc_policy_egress_v6(struct __sk_buff *skb, struct tc_dispatch_ctx_v6 *dispatch)
+{
+	__u32 *mark;
+
+	if (dispatch->policy_egress == 0)
+		return;
+	mark = bpf_map_lookup_elem(&egress_targets_v6, &dispatch->policy_egress);
+	if (mark)
+		skb->mark = *mark;
+}
+
 /* with_policy: as dispatch_forward_ingress_pipeline_core_v4. */
 static __always_inline int prepare_forward_ingress_pipeline_core_v6(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 	struct tc_plugin_ctx_v6 *plugin_ctx = 0;
 
-	if (with_policy && dispatch && dispatch->policy_active)
-		take_tc_policy(skb, 0, 0, 0);
+	if (with_policy && dispatch && dispatch->policy_active) {
+		take_tc_policy(skb, &dispatch->policy_egress, 0, 0);
+		mark_tc_policy_egress_v6(skb, dispatch);
+	}
 	if (dispatch && (dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0))
 		plugin_ctx = lookup_tc_plugin_ctx_v6();
 	if (dispatch && dispatch->plugin_core_enable == 0) {
@@ -9517,6 +9548,179 @@ SEC("classifier/fragment_reply_v4")
 int fragment_reply_v4(struct __sk_buff *skb)
 {
 	return handle_ipv4_later_fragment(skb);
+}
+
+/*
+ * NPTv6 (RFC 6296) of the IPv6 egress targets in mode "nptv6"
+ * (docs/EGRESS-IPV6.md): on the exit of such a target nptv6_egress
+ * rewrites the source prefix of a packet from the LAN prefix to the
+ * target's and nptv6_ingress the destination prefix back. The rewrite is
+ * checksum neutral (one 16-bit word outside the prefix takes the
+ * difference, as Linux's ip6t_NPT does it), so no L4 checksum changes and
+ * fragments, ESP and every other protocol translate alike. An ICMPv6 error
+ * carries the packet it answers, whose other address is rewritten the same
+ * way, so Packet Too Big and unreachables reach their sender. The programs
+ * attach only on the exits of such targets, ahead of every other program
+ * there (the _l3 pair on an exit without a link-layer header), and keep no
+ * state.
+ */
+#define NPTV6_DIR_EGRESS 0
+#define NPTV6_DIR_INGRESS 1
+#define NPTV6_IPPROTO_ICMPV6 58
+#define NPTV6_IPV6_HDR_LEN 40
+#define NPTV6_IPV6_SADDR_OFF 8
+#define NPTV6_IPV6_DADDR_OFF 24
+#define NPTV6_ICMPV6_HDR_LEN 8
+
+/* An LPM key: prefixlen counts ifindex and dir (64 bits) and the prefix. */
+struct nptv6_key_v1 {
+	__u32 prefixlen;
+	__u32 ifindex;
+	__u32 dir;
+	__u8 addr[16];
+};
+
+/*
+ * The translation of the addresses the key matches: prefix (the bits mask
+ * selects, both in packet byte order) replaces theirs, and adjustment is
+ * added (one's complement) to word adj_word, 3 for a prefix of /48 or
+ * shorter; 0 picks the first of words 4-7 that is not 0xffff.
+ */
+struct nptv6_rule_v1 {
+	__u32 prefix[2];
+	__u32 mask[2];
+	__u16 adjustment;
+	__u8 adj_word;
+	__u8 reserved;
+};
+
+struct bpf_map_def SEC("maps") nptv6_v1 = {
+	.type = BPF_MAP_TYPE_LPM_TRIE,
+	.key_size = sizeof(struct nptv6_key_v1),
+	.value_size = sizeof(struct nptv6_rule_v1),
+	.max_entries = 512,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+union nptv6_addr {
+	__u8 bytes[16];
+	__u16 words[8];
+	__u32 dwords[4];
+};
+
+/* Adds adjustment to word (one's complement, 0xffff becomes 0). */
+static __always_inline __u16 nptv6_adjust_word(__u16 word, __u16 adjustment)
+{
+	__u32 sum = (__u32)word + adjustment;
+
+	sum = (sum & 0xffff) + (sum >> 16);
+	if (sum == 0xffff)
+		sum = 0;
+	return (__u16)sum;
+}
+
+/* 0: translated; 1: no rule; -1: the address cannot be translated. */
+static __always_inline int nptv6_map_addr(const struct nptv6_rule_v1 *rule, union nptv6_addr *addr)
+{
+	addr->dwords[0] = (addr->dwords[0] & ~rule->mask[0]) | rule->prefix[0];
+	addr->dwords[1] = (addr->dwords[1] & ~rule->mask[1]) | rule->prefix[1];
+	if (rule->adj_word == 3) {
+		addr->words[3] = nptv6_adjust_word(addr->words[3], rule->adjustment);
+	} else if (addr->words[4] != 0xffff) {
+		addr->words[4] = nptv6_adjust_word(addr->words[4], rule->adjustment);
+	} else if (addr->words[5] != 0xffff) {
+		addr->words[5] = nptv6_adjust_word(addr->words[5], rule->adjustment);
+	} else if (addr->words[6] != 0xffff) {
+		addr->words[6] = nptv6_adjust_word(addr->words[6], rule->adjustment);
+	} else if (addr->words[7] != 0xffff) {
+		addr->words[7] = nptv6_adjust_word(addr->words[7], rule->adjustment);
+	} else {
+		return -1;
+	}
+	return 0;
+}
+
+/* Translates the address at off by the rule of (ifindex, dir) it matches. */
+static __always_inline int nptv6_rewrite(struct __sk_buff *skb, __u32 dir, __u32 off)
+{
+	struct nptv6_key_v1 key = {};
+	struct nptv6_rule_v1 *rule;
+	union nptv6_addr addr;
+
+	if (bpf_skb_load_bytes(skb, off, addr.bytes, sizeof(addr.bytes)) < 0)
+		return 1;
+	key.prefixlen = 64 + 128;
+	key.ifindex = skb->ifindex;
+	key.dir = dir;
+	__builtin_memcpy(key.addr, addr.bytes, sizeof(key.addr));
+	rule = bpf_map_lookup_elem(&nptv6_v1, &key);
+	if (!rule)
+		return 1;
+	if (nptv6_map_addr(rule, &addr) < 0)
+		return -1;
+	if (bpf_skb_store_bytes(skb, off, addr.bytes, sizeof(addr.bytes), BPF_F_RECOMPUTE_CSUM) < 0)
+		return -1;
+	return 0;
+}
+
+static __always_inline int nptv6_translate(struct __sk_buff *skb, __u32 dir, int l2)
+{
+	__u32 l3_off = 0;
+	__u8 nexthdr = 0;
+	__u8 icmp_type = 0;
+	int ret;
+
+	if (l2) {
+		__u16 proto = 0;
+		int off = 0;
+
+		if (parse_eth_proto(skb, &proto, &off) < 0 || proto != bpf_htons(ETH_P_IPV6))
+			return TC_ACT_UNSPEC;
+		l3_off = (__u32)off;
+	} else if ((__be16)skb->protocol != bpf_htons(ETH_P_IPV6)) {
+		return TC_ACT_UNSPEC;
+	}
+	if (bpf_skb_load_bytes(skb, l3_off + 6, &nexthdr, sizeof(nexthdr)) < 0)
+		return TC_ACT_UNSPEC;
+	ret = nptv6_rewrite(skb, dir, l3_off + (dir == NPTV6_DIR_EGRESS ? NPTV6_IPV6_SADDR_OFF : NPTV6_IPV6_DADDR_OFF));
+	if (ret < 0)
+		return TC_ACT_SHOT;
+	if (nexthdr != NPTV6_IPPROTO_ICMPV6)
+		return TC_ACT_UNSPEC;
+	/* An error answers a packet that went the other way: its destination
+	 * on egress, its source on ingress. Also when the error itself is not
+	 * translated: the router's own Time Exceeded or Packet Too Big about a
+	 * packet it translated on the way in. */
+	if (bpf_skb_load_bytes(skb, l3_off + NPTV6_IPV6_HDR_LEN, &icmp_type, sizeof(icmp_type)) < 0 || icmp_type >= ICMPV6_ECHO_REQUEST)
+		return TC_ACT_UNSPEC;
+	ret = nptv6_rewrite(skb, dir,
+			    l3_off + NPTV6_IPV6_HDR_LEN + NPTV6_ICMPV6_HDR_LEN +
+				    (dir == NPTV6_DIR_EGRESS ? NPTV6_IPV6_DADDR_OFF : NPTV6_IPV6_SADDR_OFF));
+	return ret < 0 ? TC_ACT_SHOT : TC_ACT_UNSPEC;
+}
+
+SEC("classifier/nptv6_egress")
+int nptv6_egress(struct __sk_buff *skb)
+{
+	return nptv6_translate(skb, NPTV6_DIR_EGRESS, 1);
+}
+
+SEC("classifier/nptv6_ingress")
+int nptv6_ingress(struct __sk_buff *skb)
+{
+	return nptv6_translate(skb, NPTV6_DIR_INGRESS, 1);
+}
+
+SEC("classifier/nptv6_egress_l3")
+int nptv6_egress_l3(struct __sk_buff *skb)
+{
+	return nptv6_translate(skb, NPTV6_DIR_EGRESS, 0);
+}
+
+SEC("classifier/nptv6_ingress_l3")
+int nptv6_ingress_l3(struct __sk_buff *skb)
+{
+	return nptv6_translate(skb, NPTV6_DIR_INGRESS, 0);
 }
 
 char _license[] SEC("license") = "GPL";

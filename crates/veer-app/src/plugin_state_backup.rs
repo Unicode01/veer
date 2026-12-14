@@ -345,11 +345,19 @@ pub fn collect_plugin_state_backup_sources(database_snapshot: &str, key_snapshot
 }
 
 /// Go `pluginStateBackupSkipVolatile`: blob uploads and core staging are
-/// not backed up.
+/// not backed up, nor the work directories of managed processes: caches a
+/// running program rewrites at any time (rule sets, cache files), which
+/// would also make the before/after fingerprint of a backup differ.
 pub fn plugin_state_backup_skip_volatile(rel: &str, _is_dir: bool) -> bool {
     let rel = rel.replace('\\', "/");
     let uploads = pending::PLUGIN_BLOB_UPLOAD_DIRECTORY_NAME;
-    rel == uploads || rel.starts_with(&format!("{uploads}/")) || rel == "cores/.staging" || rel.starts_with("cores/.staging/")
+    let work = crate::plugin_control_process::PLUGIN_PROCESS_WORK_DIRECTORY_NAME;
+    rel == uploads
+        || rel.starts_with(&format!("{uploads}/"))
+        || rel == "cores/.staging"
+        || rel.starts_with("cores/.staging/")
+        || rel == work
+        || rel.starts_with(&format!("{work}/"))
 }
 
 /// Go `addPluginStateBackupFile`.

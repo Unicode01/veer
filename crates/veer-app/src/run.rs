@@ -395,6 +395,9 @@ pub fn run_daemon(config_path: &str) {
         Err(err) => log::fatalf!("init process manager: {err:#}"),
     };
     log_startup_phase("init process manager", &phase_started_at, &startup_started_at);
+    // Before plugins start: they read it in plugin.host() (the API, which
+    // starts later, shares it; its file is in the install directory).
+    pm.set_read_only_mode(crate::api_read_only::ReadOnlyMode::in_dir("."));
 
     log::printf!("startup: beginning initial dataplane reconcile");
     phase_started_at = GoTime::now();

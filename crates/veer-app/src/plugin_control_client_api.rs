@@ -12,9 +12,9 @@ use veer_gocompat::json::{GoMap, GoValue};
 
 use crate::config::go_trim_space;
 use crate::plugin_control_client::{
-    plugin_control_http_remote_port, plugin_control_http_response_object, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
+    plugin_control_http_remote_port, plugin_control_http_response_object_for, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
     validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES,
-    PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES,
+    PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES,
 };
 use crate::plugin_control_net::require_net_endpoint_access;
 use crate::plugin_control_runtime::pending::{net_namespace_object_field, require_net_access, require_plugin_network_namespace};
@@ -67,7 +67,8 @@ impl PluginControlHost {
             resolver_port: self.optional_port_object_field(&obj, 53, &["resolver_port", "dns_port"])?,
             dns_transport: optional_string(&obj, "dns_transport"),
             timeout: self.socket_timeout_object_field(&obj, API)?,
-            max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES, &["max_response_bytes"]),
+            max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, &["max_response_bytes"]),
+            response_body: optional_string(&obj, "response_body"),
             server_name: optional_string(&obj, "server_name"),
             ..Default::default()
         };
@@ -115,8 +116,9 @@ impl PluginControlHost {
             req.resolver_policy = require_net_endpoint_access(self, "dns", &interface_name, &remote_host, req.resolver_ip, req.resolver_port, API)?;
         }
         let broker = self.network_broker_or_throw(API)?;
-        match broker.http_request(req) {
-            Ok(response) => Ok(hv::to_value(plugin_control_http_response_object(&response))),
+        let response_body = req.response_body.clone();
+        match broker.http_request(req).and_then(|response| plugin_control_http_response_object_for(&response, &response_body)) {
+            Ok(value) => Ok(hv::to_value(value)),
             Err(err) => throwf!("{API}: {err:#}"),
         }
     }

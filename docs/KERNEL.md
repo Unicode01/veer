@@ -66,7 +66,7 @@ veer kfuncs build
 systemctl restart veer   # OpenRC: rc-service veer restart
 ```
 
-`build` 需要 root、make、内核使用的编译器和 headers（Debian/Ubuntu `linux-headers-<release>`、Proxmox VE `proxmox-headers-<release>`、RHEL/Fedora `kernel-devel-<release>`）；headers 不带 vmlinux 时还需要 pahole 和 `resolve_btfids`，并以运行中内核的 `/sys/kernel/btf/vmlinux` 生成模块 BTF，因此默认在新内核启动后执行。源码解压到私有临时目录构建，产物校验模块名、vermagic 和 BTF 后原子安装为 root 所有的 0644 文件；模块已存在时需 `--force`。重启 Veer 后新拨号的 PPPoE 会话才切到单口边界。
+`build` 需要 root、make、内核使用的编译器和 headers（Debian/Ubuntu `linux-headers-<release>`、Proxmox VE `proxmox-headers-<release>`、RHEL/Fedora `kernel-devel-<release>`）；headers 不带 vmlinux 时还需要 pahole 和 `resolve_btfids`（pahole 经 binutils 的 objcopy 写入 BTF，与 kbuild 相同，不需要 LLVM），并以运行中内核的 `/sys/kernel/btf/vmlinux` 生成模块 BTF，因此默认在新内核启动后执行。源码解压到私有临时目录构建，产物校验模块名、vermagic 和 BTF 后原子安装为 root 所有的 0644 文件；模块已存在时需 `--force`。重启 Veer 后新拨号的 PPPoE 会话才切到单口边界。
 
 也可以在重启前为待启动内核预构建：`--kernel <release>` 加上该内核的 `--vmlinux-btf`（例如调试包中的 vmlinux），`--kdir` 指定非默认 build tree；或在其他主机构建后放入上传目录的 `kernel/<release>/` 交给 deploy 安装。
 
@@ -75,29 +75,39 @@ systemctl restart veer   # OpenRC: rc-service veer restart
 ### 内核升级后自动重编（DKMS）
 
 ```sh
-apt install dkms proxmox-default-headers   # Debian/Ubuntu 用 linux-headers-amd64 / linux-headers-generic
+apt install dkms proxmox-default-headers   # Debian 用 linux-headers-amd64（cloud 内核 linux-headers-cloud-amd64），Ubuntu linux-headers-generic
 veer kfuncs dkms install                   # 取消: veer kfuncs dkms remove
 ```
 
 `install` 把二进制内嵌的模块源码登记到 DKMS（`/usr/src/veer_kfuncs-<版本>/`），在 Veer 目录写下 `kernel/dkms.json`，再让 DKMS 为当前内核构建一次，整条链在这时就验证过。headers 元包让每个新内核都带上自己的 headers。之后内核升级分两步：
 
-1. **装新内核时（DKMS）**：DKMS 运行源码目录里的 `dkms-build.sh`，它调用 Veer 二进制 `veer kfuncs build --dkms-output`，用二进制内嵌的源码（与它的 ABI probe 一致）为新内核编译。新内核还没启动，拿不到它的 BTF：只有 headers 带 vmlinux，或者找得到该内核的 vmlinux（`/usr/lib/debug/boot/vmlinux-<版本>`、`/usr/lib/debug/lib/modules/<版本>/vmlinux`、`/boot/vmlinux-<版本>`）时，编出带 BTF 的模块并装进 Veer 目录，新内核一启动就能用。否则这次只检查源码能否在新内核上编过，结果记在 `kernel/<版本>/auto-build.json`。编译失败时装一个不会加载的占位模块，DKMS 照常完成：可选模块不应挡住内核升级。DKMS 装进 `/lib/modules/<版本>/updates/dkms/` 的那份 Veer 从不加载。
+1. **装新内核时（DKMS）**：DKMS 运行源码目录里的 `dkms-build.sh`，它调用 Veer 二进制 `veer kfuncs build --dkms-output`，用二进制内嵌的源码（与它的 ABI probe 一致）为新内核编译。新内核还没启动，拿不到它的 BTF：只有 headers 带 vmlinux，或者找得到该内核的 vmlinux（`/usr/lib/debug/boot/vmlinux-<版本>`、`/usr/lib/debug/lib/modules/<版本>/vmlinux`、`/boot/vmlinux-<版本>`）时，编出带 BTF 的模块并装进 Veer 目录，新内核一启动就能用。Debian 12/13 的 headers 带一份只含 BTF 的 vmlinux，装内核时就编好可用的模块；Proxmox VE 的 headers 不带，靠下一步。否则这次只检查源码能否在新内核上编过，结果记在 `kernel/<版本>/auto-build.json`。编译失败时装一个不会加载的占位模块，DKMS 照常完成：可选模块不应挡住内核升级。DKMS 装进 `/lib/modules/<版本>/updates/dkms/` 的那份 Veer 从不加载。
 2. **开机后（主路径）**：daemon 照常启动，当前内核没有模块就用基础数据面，联网不等编译。就绪 10 秒后，若当前内核没有模块、也没有已加载的模块，daemon 在后台线程以 nice 19 运行与 `veer kfuncs build` 相同的构建（BTF 取自运行中内核），装进 Veer 目录后写热重启标记并正常退出；服务管理器（systemd `Restart=always`、OpenRC supervise-daemon）把它拉起，新进程热启动并加载模块，连接与内核 NAT 状态保留。新进程就绪后删除这次写的标记。
 
 失败（没有 headers、编译或生成 BTF 失败）时原因写进 `kernel/<版本>/auto-build.json`，`GET /api/kernel/runtime` 的 `kernel_helper_module.auto_build`、`veer kfuncs status` 和 WebUI 内核运行时页显示它和重建命令。同一份源码在同一内核上开机构建失败过就不再自动重试，免得每次启动都编译；失败原因是缺 headers 而现在已经装上时例外。手动 `veer kfuncs build` 随时可以。
 
 - DKMS 包名 `veer_kfuncs`，版本 `<MODULE_VERSION>-<源码 SHA-256 前 8 位>`。重新登记先移除 Veer 登记过的旧版本，只认带 `.veer` 签名文件的源码目录。`remove` 取消登记、删除源码目录和 `kernel/dkms.json`，已装进 Veer 目录的模块保留。
 - `kernel/dkms.json` 存在时 deploy.sh 给服务加 `CAP_SYS_MODULE` 并准备 `/run/veer-kfuncs`；更新 Veer 后源码变了时运行 `veer kfuncs dkms install --refresh` 重新登记（不编译）。在从未装过模块的主机上第一次 `install` 后，重新部署一次服务才有加载模块的权限；在那之前 daemon 照样在后台编好模块，但不为它热重启，日志说明原因。
-- 自行重启需要服务管理器在进程退出后拉起它，并配置了热重启标记（`VEER_HOT_RESTART_MARKER`，deploy.sh 的单元都有）；否则 daemon 只记录“已编好，重启 Veer 后加载”。
+- 自行重启需要服务管理器在进程退出后拉起它，并配置了热重启标记（`VEER_HOT_RESTART_MARKER`，deploy.sh 的单元都有）；否则 daemon 只记录“已编好，重启 Veer 后加载”。deploy.sh 的 systemd 单元把 75 当作正常退出（`SuccessExitStatus=75`），日志里不出现失败。
+- headers 元包要和实际启动的内核同一 flavour：Debian cloud 镜像装 `linux-image-amd64` 时会顺带升级 `linux-image-cloud-amd64`，GRUB 默认启动版本号相同的 cloud 内核，它没有 headers 时状态页给出要装的包名。
 - Veer 二进制被移走后 `dkms-build.sh` 直接编登记时的源码（不带 BTF），仍不会让内核安装失败。
 - 在开机时运行 `dkms autoinstall` 的发行版（如 Fedora 的 dkms.service），装内核时没编过的内核会在开机联网前编译一次；Debian/Ubuntu/PVE 只在装内核时运行。
 
-验收脚本 `scripts/kfuncs-box/run.sh`（真实 dkms，netns 中的 Egress NAT 和一条 20 ms 一次的 TCP 流，服务管理器用 3 秒后拉起的循环模拟）。2026-12-14 在测试机（Debian 12，6.12.117 cloud，4 核，dkms 3.0.10）60/60 通过：
+验收脚本 `scripts/kfuncs-box/run.sh`（真实 dkms，netns 中的 Egress NAT 和一条 20 ms 一次的 TCP 流，服务管理器用 3 秒后拉起的循环模拟）。2026-12-14 在测试机（Debian 12，6.12.117 cloud，4 核，dkms 3.0.10）63/63 通过：
 
 - `dkms install` 7.1 秒，为运行中内核编出带 BTF 的模块并交给 Veer；另一个已装内核 6.12.74 的 headers 带 vmlinux 时同样交给 Veer，拿掉 vmlinux 后只做编译检查（记录 `checked`，Veer 目录里没有它的模块）。去掉 Veer 二进制时 `dkms-build.sh` 编登记的源码；源码编不过或 Veer 构建失败时都装上占位模块，退出码 0。
 - 开机路径：daemon 启动 5.0 秒后客户端经基础数据面的 NAT 连上；API 应答后 10.1 秒开始编译，编译 3.7 秒，随后以 75 退出；从退出到新进程 API 应答 8.4 秒（其中 3 秒是拉起延迟），模块已加载、标记已删、只编了一次。这条 TCP 连接始终是同一条，没有断开，tick 最长间隔 26 ms。
 - 没有 headers：记录 `failed`、`headers_missing`，API 的 `reason` 末尾带上原因，进程不重启；下次启动不再编译并在日志说明；headers 装回后再次启动即编译、热重启、加载。
 - `dkms remove` 后 dkms 中、`/usr/src`、`/lib/modules/*/updates/dkms` 都没有残留，Veer 目录里的模块保留。
+- 运行中内核的 headers 不带 vmlinux、主机没有 llvm-objcopy（脚本用一个总是失败的同名程序顶替）时照样编出带 BTF 的模块。
+
+真实升级与重启：2026-12-14 在一次性 PVE 虚拟机（Debian 13 cloud 镜像，4 核 4 GB，dkms 3.2.2，测试网络在 `veer.service` 之前建好，客户端经 Egress NAT 收一条 20 ms 一次的 TCP 流）上：
+
+- 通用内核 6.12.117 上 `dkms install` 14.4 秒，重新部署后模块加载。
+- 升级到 6.12.121（`apt-get install linux-image-amd64 linux-headers-amd64`，45 秒）：DKMS 用 headers 里的 vmlinux 编好带 BTF 的模块交给 Veer。重启后 Veer 在开机 9.1 秒启动即加载模块，客户端 15.1 秒连上，之后没有断开。
+- 6.12.121 cloud，headers 的 vmlinux 用 dpkg-divert 拿掉（与 Proxmox VE 相同）：装 headers 时 DKMS 只做检查。重启后 Veer 开机 8.3 秒启动，基础数据面 8.9 秒就绪，客户端 13.9 秒连上；23.5 秒开始后台编译，4.3 秒编好，以 75 退出，3 秒后被拉起，36.8 秒热重启加载模块。这条连接始终是同一条，tick 最长间隔 21 ms。再次启动这个内核时直接加载，不再编译。
+- 这一步第一次失败：pahole 默认用 llvm-objcopy 写入 BTF，主机没有 LLVM（测试机装着 LLVM，所以没暴露）。`build.sh` 现在像 kbuild 一样让 pahole 使用 objcopy。
+- 没有 headers 的 6.12.100 cloud：客户端开机 13.4 秒连上，23.4 秒记录 `failed`、`headers_missing`，API 和 `veer kfuncs status` 给出要装的包名，进程没有重启（NRestarts=0）。
 
 ## 生命周期与插件契约
 

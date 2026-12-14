@@ -470,6 +470,32 @@ struct veer_bridge_path_v1 {
 
 int veer_bridge_path_v1(struct __sk_buff *skb_ctx, struct veer_bridge_path_v1 *path);
 
+/* Since Linux 7.3 (and in distribution kernels that took the change, such
+ * as Ubuntu's 7.0) dev_fill_forward_path() reads its input from a struct
+ * net_device_path_ctx, and a tunnel hop on the path holds a route
+ * reference until dev_fill_forward_path_release(). Kbuild reads the
+ * kernel's netdevice.h for both.
+ */
+static int veer_fill_forward_path(const struct net_device *dev, const u8 *daddr,
+				  struct net_device_path_stack *stack)
+{
+#ifdef VEER_FWD_PATH_CTX
+	struct net_device_path_ctx ctx = { .dev = dev };
+
+	memcpy(ctx.daddr, daddr, ETH_ALEN);
+	return dev_fill_forward_path(&ctx, stack);
+#else
+	return dev_fill_forward_path(dev, daddr, stack);
+#endif
+}
+
+static void veer_forward_path_release(struct net_device_path_stack *stack)
+{
+#ifdef VEER_FWD_PATH_RELEASE
+	dev_fill_forward_path_release(stack);
+#endif
+}
+
 /* The member port a frame for path->dmac sent on path->ifindex (a bridge,
  * or an 802.1Q device on one) leaves its bridge on, and the VLAN ID it is
  * tagged with there (path->vlan, 0 for untagged): what the bridge's own
@@ -492,13 +518,16 @@ __bpf_kfunc int veer_bridge_path_v1(struct __sk_buff *skb_ctx, struct veer_bridg
 
 	if (!skb || !skb->dev || !path)
 		return -EINVAL;
+	stack.num_paths = 0;
 	rcu_read_lock();
 	dev = dev_get_by_index_rcu(dev_net(skb->dev), path->ifindex);
 	if (!dev) {
 		err = -ENODEV;
 		goto out;
 	}
-	if (dev_fill_forward_path(dev, path->dmac, &stack) < 0) {
+	if (veer_fill_forward_path(dev, path->dmac, &stack) < 0) {
+		/* A failed lookup has dropped what it held already. */
+		stack.num_paths = 0;
 		err = -ENOENT;
 		goto out;
 	}
@@ -542,6 +571,7 @@ __bpf_kfunc int veer_bridge_path_v1(struct __sk_buff *skb_ctx, struct veer_bridg
 	path->vlan = depth ? vlans[0] : 0;
 	err = 0;
 out:
+	veer_forward_path_release(&stack);
 	rcu_read_unlock();
 	return err;
 }

@@ -56,6 +56,7 @@ pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
     // still read through the host.
     "ebpf.mapGet",
     "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -255,6 +256,7 @@ impl PluginControlManager {
         let net_reads = pending::net_admin_worker_can_replace(self);
         let l2 = self.ext.l2_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
         let udp = self.ext.udp_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
+        let icmp = self.ext.icmp_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
         PLUGIN_NATIVE_WORKER_METHODS
             .iter()
             .filter(|method| {
@@ -264,6 +266,8 @@ impl PluginControlManager {
                     l2
                 } else if method.starts_with("net.udp.") {
                     udp
+                } else if method.starts_with("net.icmp.") {
+                    icmp
                 } else {
                     true
                 }

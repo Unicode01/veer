@@ -782,6 +782,19 @@ impl ProcessManager {
         self.plugin_control_runtime.get()
     }
 
+    /// Not in Go: hands the daemon's read-only mode to the plugin runtime
+    /// (`plugin.host()` and `readonly.changed`); nothing without plugins.
+    pub fn set_read_only_mode(&self, mode: Arc<crate::api_read_only::ReadOnlyMode>) {
+        if let Some(rt) = self.plugin_control_runtime().and_then(|runtime| runtime.as_plugin_control_manager()) {
+            rt.set_read_only_mode(mode);
+        }
+    }
+
+    /// The read-only mode [`Self::set_read_only_mode`] handed over.
+    pub fn read_only_mode(&self) -> Option<Arc<crate::api_read_only::ReadOnlyMode>> {
+        self.plugin_control_runtime().and_then(|runtime| runtime.as_plugin_control_manager()).and_then(|rt| rt.read_only_mode())
+    }
+
     /// The plugin dataplane runtime, once set (Go's nil check).
     pub fn plugin_runtime(&self) -> Option<&Arc<dyn PluginDataplaneRuntime>> {
         self.plugin_runtime.get()

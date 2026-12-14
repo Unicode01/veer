@@ -5,7 +5,7 @@
 //!   (internal/app/kernel_map_abi_linux_test.go), the map key and value
 //!   sizes of the eBPF objects just compiled against the Rust mirror types,
 //!   for the tc and xdp objects with traffic stats off and on (and the tc
-//!   object with the terminal table on);
+//!   object with the terminal table and the bridge path kfunc on);
 //! - `bundled_stable_plugin_catalog_is_valid`: Go
 //!   TestBundledStablePluginCatalogIsValid (plugin_runtime_test.go), every
 //!   stable bundled plugin loads into the catalog as active.
@@ -44,8 +44,9 @@ mod linux {
             if let Err(err) = validate_kernel_map_abi_contracts(Some(&spec), "xdp", &xdp_kernel_map_abi_contracts()) {
                 panic!("xdp-{name}: {err:#}");
             }
-            // The tc object with the terminal table (device_table) as well.
-            let settings = KernelLoadSettings { traffic_stats: enable_traffic_stats, terminals: true };
+            // The tc object with the terminal table (device_table) and the
+            // bridge path kfunc as well.
+            let settings = KernelLoadSettings { traffic_stats: enable_traffic_stats, terminals: true, bridge_kfunc: true };
             let spec = load_embedded_kernel_collection_spec_with_settings(settings)
                 .unwrap_or_else(|err| panic!("tc-{name}-devices: load embedded object: {err:#}"));
             if let Err(err) = validate_kernel_map_abi_contracts(Some(&spec), "tc", &tc_kernel_map_abi_contracts()) {

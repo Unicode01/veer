@@ -13,6 +13,7 @@ pub mod api_listener;
 pub mod api_local;
 pub mod api_plugin_install_policy;
 pub mod api_read_only;
+pub mod api_read_only_watch;
 pub mod api_pprof;
 pub mod api_request;
 pub mod api_tls;
@@ -66,6 +67,8 @@ pub mod kernel_dualstack_maps_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_egress_nat_redirect_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_egress_route_v6_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_flow_purge_retry_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_hairpin_linux;
@@ -87,6 +90,8 @@ pub mod kernel_map_abi_linux;
 pub mod kernel_memory_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_nptv6_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_prepared_rule;
 pub mod kernel_rule_id;
@@ -162,6 +167,7 @@ pub mod managed_network_runtime_linux;
 pub mod managed_network_support;
 pub mod management_token;
 pub mod network_inventory_stability;
+pub mod nptv6;
 pub mod panel_relay;
 pub mod plugin_action_schema;
 pub mod plugin_assets;
@@ -182,6 +188,7 @@ pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;
+pub mod plugin_control_icmp;
 pub mod plugin_control_l2;
 #[cfg(target_os = "linux")]
 pub mod plugin_control_l2_linux;
