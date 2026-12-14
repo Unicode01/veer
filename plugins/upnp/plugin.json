@@ -327,7 +327,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "350c7317886afa50f44b44e4012539790a3a14efc796ad112a73df0a73ee4a16",
+        "sha256": "55436dd052b8e7a59f6ca528fa34e66d73dd03a0c1a20bb06b41f62227230af1",
         "page": "upnp",
         "page_title": "UPnP",
         "resources": [

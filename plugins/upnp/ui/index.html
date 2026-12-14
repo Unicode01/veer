@@ -316,18 +316,43 @@
         return el;
       }
       function fieldBox(labelKey, input, cls) {
-        const label = bindText(F.h('label', { className: F.classes.label }), labelKey);
+        const label = bindText(F.h('label'), labelKey);
         return F.h('div', { className: F.classes.field + (cls ? ' ' + cls : '') }, [label, input]);
       }
       function cardHead(titleKey, descKey, actions) {
-        const title = bindText(F.h('h3', { className: F.classes.cardTitle }), titleKey);
-        const desc = bindText(F.h('p', { className: F.classes.cardDesc }), descKey);
-        const left = F.h('div', { className: F.classes.cardHeadText || '' }, [title, desc]);
-        return F.h('div', { className: F.classes.cardHead }, actions ? [left, actions] : [left]);
+        const title = bindText(F.h('h3', { className: F.classes.title }), titleKey);
+        const desc = bindText(F.h('p', { className: F.classes.description }), descKey);
+        const left = F.h('div', null, [title, desc]);
+        return F.h('div', { className: F.classes.toolbar }, actions ? [left, actions] : [left]);
       }
 
       let busy = false;
       let statusInFlight = false;
+      // F.action() resolves to the API response; a query action's data is in
+      // its `result`. Apply actions answer without one.
+      async function query(name, payload) {
+        const response = await F.action(name, payload || {});
+        return response && response.result && typeof response.result === 'object' ? response.result : null;
+      }
+
+      // F.table turns every cell into text; these rows hold pills and buttons.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      function nodeTable(headers, rows, roles) {
+        roles = roles || [];
+        return F.h('div', null, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, rows.map(function (row) {
+            return F.h('tr', null, row.map(function (value, index) {
+              const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index] === 'status') cell.className = F.classes.cellStatus;
+              if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              return cell;
+            }));
+          }))
+        ])]);
+      }
+
       let statusResponse = { status: {}, mappings: [], stats: {} };
 
       function buttonState(button, labelKey, writes, opts) {
@@ -350,7 +375,7 @@
       const kpiWan = F.stat('', '—');
       const kpiMappings = F.stat('', '0');
       const kpiReqs = F.stat('', '0 / 0');
-      const kpiStrip = F.h('div', { className: F.classes.stats || 'veer-stats' }, [kpiState, kpiWan, kpiMappings, kpiReqs]);
+      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' }, [kpiState, kpiWan, kpiMappings, kpiReqs]);
 
       const warningsWrap = F.h('div', { className: 'upnp-notes' });
       const mappingsBody = F.h('div');
@@ -530,9 +555,10 @@
               F.h('div', { className: 'upnp-row-actions' }, [revokeBtn])
             ];
           });
-          mappingsBody.appendChild(F.table(
+          mappingsBody.appendChild(nodeTable(
             [T('col.proto'), T('col.extPort'), T('col.target'), T('col.desc'), T('col.lease'), T('col.lan'), T('col.actions')],
-            rows
+            rows,
+            [null, null, null, null, null, null, 'actions']
           ));
         }
 
@@ -559,7 +585,7 @@
               l.error || ''
             ]);
           });
-          listenersBody.appendChild(F.table([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows));
+          listenersBody.appendChild(nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status']));
         }
 
         syncButtons();
@@ -578,7 +604,7 @@
         if (statusInFlight) return;
         statusInFlight = true;
         try {
-          statusResponse = await F.action('status', {});
+          statusResponse = (await query('status')) || statusResponse;
           renderAll();
         } catch (err) {
           notifyError(err);
@@ -591,7 +617,7 @@
         try {
           const [settingsRes, statusRes] = await Promise.all([
             F.data.list('settings', { limit: 1 }),
-            F.action('status', {})
+            query('status')
           ]);
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
           fillSettingsForm(rec ? rec.data : SETTINGS_DEFAULTS);
@@ -603,7 +629,7 @@
       }
 
       // Mount page
-      const intro = bindText(F.h('p', { className: 'veer-page-desc' }), 'desc');
+      const intro = bindText(F.h('p', { className: F.classes.description }), 'desc');
       const mappingsCard = F.card([
         cardHead('mappings.title', 'mappings.desc', F.h('div', { className: 'upnp-head-actions' }, [clearAllBtn, refreshBtn])),
         warningsWrap,
@@ -636,7 +662,7 @@
         listenersBody
       ]);
 
-      document.body.appendChild(F.stack([intro, kpiStrip, mappingsCard, settingsCard, listenersCard]));
+      document.body.appendChild(F.h('main', { className: F.classes.page + ' upnp-page' }, [F.stack([intro, kpiStrip, mappingsCard, settingsCard, listenersCard])]));
       if (typeof F.headerActions === 'function') {
         F.headerActions([saveBtn, refreshBtn]);
       }
