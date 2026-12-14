@@ -2943,3 +2943,19 @@ fn disconnect_fails_closed_even_when_padt_transmission_fails() {
     assert!(!t.has("l2_identities", "default"), "disconnect must release L2 identity even if PADT fails");
     assert_eq!(t.data("wan_links", "default")["usable"], false, "disconnect must fail-close wan_links");
 }
+
+#[test]
+fn upgrade_restore_does_not_poison_feature_probing_and_worker_disconnect_clears_local_timer() {
+    let mut t = T::new(Opts { echo_replies: true, kfuncs: true, direct: true, worker_timers: true, ..auth("none") });
+    // First message is onUpgradeRestore where plugin.host is unavailable; features must stay uncached until reconcile.
+    t.h.run(veer_plugin::MsgKind::UpgradeRestore, "onUpgradeRestore", json!({"upgrade": {"state": {"schema_version": 1}}})).unwrap();
+    assert_eq!(t.h.plugin.features, None, "onUpgradeRestore must not cache empty features");
+    t.reconcile();
+    assert_eq!(t.h.plugin.features, Some((true, true, true)));
+
+    t.run("dial", plain_dial(json!({"auth": "none", "keepalive_interval_ms": 10000})));
+    assert!(t.h.fake.local_timer("lcp_echo").is_some());
+    t.w().padt_send_error = "link is down".to_string();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "fail-closed disconnect must clear worker local lcp_echo timer");
+}

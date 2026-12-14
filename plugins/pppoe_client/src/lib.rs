@@ -132,7 +132,9 @@ impl Plugin for PppoeClient {
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
         // A worker timer is only set by a host message, which came first.
-        if self.features.is_none() && msg.handler != "onLocalTimer" {
+        // Upgrade snapshot/restore only allow log.*, so defer feature probing
+        // until the first normal message on the restored instance.
+        if self.features.is_none() && !matches!(msg.handler.as_str(), "onLocalTimer" | "onUpgradeSnapshot" | "onUpgradeRestore") {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
             let has = |name: &str| js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(name));
             let kfuncs = has(KFUNCS_FEATURE);
