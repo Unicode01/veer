@@ -86,3 +86,39 @@
  		if _, err := os.Stat(filepath.Join(pluginDir, name)); err != nil {
  			t.Fatalf("firewall plugin directory %s is incomplete (build firewall.o with scripts/build-plugin-ebpf.sh): %v", pluginDir, err)
  		}
+--- a/internal/app/plugin_vpn_linux_test.go
++++ b/internal/app/plugin_vpn_linux_test.go
+@@ -883,7 +883,32 @@
+ 		probe(selected, selectedSource)
+ 		probe(direct, "192.0.2.1")
+ 		waitHealth("unhealthy", "timeout")
+-		if routesBefore != ip("-j", "route", "show", "table", "all") || interfacesBefore != ip("-o", "link", "show") {
++		if routesAfter, interfacesAfter := ip("-j", "route", "show", "table", "all"), ip("-o", "link", "show"); routesBefore != routesAfter || interfacesBefore != interfacesAfter {
++			// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++			// name the routes and links that changed.
++			changed := func(before, after string) string {
++				lines := func(text string) []string { return strings.Split(strings.ReplaceAll(text, "},{", "}\n{"), "\n") }
++				left := map[string]int{}
++				for _, line := range lines(before) {
++					left[line]++
++				}
++				var out []string
++				for _, line := range lines(after) {
++					if left[line] > 0 {
++						left[line]--
++					} else {
++						out = append(out, "+ "+line)
++					}
++				}
++				for _, line := range lines(before) {
++					if left[line] > 0 {
++						left[line]--
++						out = append(out, "- "+line)
++					}
++				}
++				return strings.Join(out, "\n")
++			}
++			t.Logf("routes changed:\n%s\nlinks changed:\n%s", changed(routesBefore, routesAfter), changed(interfacesBefore, interfacesAfter))
+ 			t.Fatal("health checks mutated host routes or interface topology")
+ 		}
+ 		if driver != "" {
