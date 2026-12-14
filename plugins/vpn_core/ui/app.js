@@ -776,6 +776,8 @@
     return h('time',{attrs:{datetime:new Date(ms).toISOString(),title:new Date(ms).toLocaleString(I.locale())},text:ago(ms)});
   }
   function mono(text) { return h('span',{className:F.classes.mono,text:text == null || text === '' ? '—' : String(text)}); }
+  // F.table turns every cell into text; mark address-like columns after the fact.
+  function monoColumns(table,columns) { table.querySelectorAll('tbody tr').forEach(row=>columns.forEach(c=>row.cells[c] && row.cells[c].classList.add(F.classes.mono))); return table; }
   // An upstream that is another applied exit's WAN boundary also names that exit.
   function upstreamCell(name) {
     const front=Object.keys(statuses).find(k=>statuses[k] && statuses[k].phase==='applied' && statuses[k].local_interface===name);
@@ -1237,7 +1239,7 @@
       const q=apiFilter.trim().toLowerCase();
       const shown=q?allRules.filter(x=>[x.type,x.payload,x.proxy].join(' ').toLowerCase().includes(q)):allRules;
       parts.push(node('p','vpn-subtle',shown.length?T('api.ruleCount',{count:shown.length}):T('api.noRules')));
-      if (shown.length) parts.push(F.table(['Type','Payload','Proxy'],shown.slice(0,40).map(x=>[x.type || '',mono(x.payload || ''),x.proxy || ''])));
+      if (shown.length) parts.push(monoColumns(F.table(['Type','Payload','Proxy'],shown.slice(0,40).map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
     }
     apiBody.replaceChildren(...parts);F.requestResize();
   }
@@ -1588,9 +1590,9 @@
       }
       if (item.last_error) parts.push(errorView(errorInfo(item.last_error)));
       if (subPreviewKey===item.key && Array.isArray(item.nodes) && item.nodes.length) {
-        parts.push(F.table(['Name','Protocol','Endpoint','Drivers'],item.nodes.slice(0,50).map(n=>[
-          n.name || '',n.protocol || '',mono((n.server || '')+':'+(n.port || '')),(n.compatible_drivers || []).join(', ')
-        ])));
+        parts.push(monoColumns(F.table(['Name','Protocol','Endpoint','Drivers'],item.nodes.slice(0,50).map(n=>[
+          n.name || '',n.protocol || '',(n.server || '')+':'+(n.port || ''),(n.compatible_drivers || []).join(', ')
+        ])),[2]));
       }
       subBody.appendChild(h('div',{className:'vpn-sub-card'},parts));
     });
