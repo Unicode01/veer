@@ -601,7 +601,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "db74b55b303178ffc3ecebd939c5fea4e3ef10429991da7d5aaabbf5f0389b8c",
+        "sha256": "00833353e02c0fc8e84875762ca6d6caf9ce41db93a18f0b6a0796e153b4ce5e",
         "page": "multiwan",
         "page_title": "Multi-WAN",
         "resources": [

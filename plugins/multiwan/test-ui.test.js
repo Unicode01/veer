@@ -170,3 +170,29 @@ test('Multi-WAN UI locks write controls in read-only mode and handles visibility
   assert.match(source, /addEventListener\('pagehide', function \(\) \{\n\s+window\.clearInterval\(statusTimer\);/);
   assert.match(source, /if \(statusInFlight\) return;/);
 });
+
+test('Multi-WAN element helper passes host options to F.h and sets the rest on the element', () => {
+  const calls = [];
+  const F = { classes: { input: 'veer-input' }, h: (tag, opts, children) => { calls.push({ tag, opts, children }); return { style: {} }; } };
+  const start = source.indexOf('// ---- element helper');
+  const end = source.indexOf('// ---- end element helper');
+  assert.ok(start >= 0 && end > start);
+  const h = new Function('F', source.slice(start, end) + '\nreturn h;')(F);
+  const click = () => {};
+  const input = h('input', { className: 'veer-input', type: 'checkbox', checked: true, value: undefined, attrs: { id: 'x' } });
+  assert.deepEqual(calls[0].opts, { className: 'veer-input', attrs: { id: 'x' } });
+  assert.equal(input.type, 'checkbox');
+  assert.equal(input.checked, true);
+  assert.equal('value' in input, false, 'undefined options stay unset');
+  const button = h('button', { type: 'button', onclick: click, disabled: false }, ['x']);
+  assert.equal(button.onclick, click);
+  assert.equal(button.disabled, false);
+  assert.deepEqual(calls[1].children, ['x']);
+  const bar = h('div', { style: 'width:5%' });
+  assert.equal(bar.style.cssText, 'width:5%');
+  h('input', { type: 'number' });
+  h('select', null, []);
+  assert.deepEqual([calls[3].opts, calls[4].opts], [{ className: 'veer-input' }, { className: 'veer-input' }], 'form controls take the host input style');
+  // Every element goes through the helper, so no option is silently dropped.
+  assert.equal((source.match(/F\.h\(/g) || []).length, 2, 'only the helper (and its comment) call F.h');
+});

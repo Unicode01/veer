@@ -20,7 +20,7 @@
       margin: 8px 0 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
       color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
     }
-    .mwan-note.is-ok { background: var(--veer-ok-bg, rgba(22, 163, 74, .12)); color: var(--veer-ok, #16a34a); }
+    .mwan-note.is-ok { background: var(--veer-success-bg, rgba(22, 163, 74, .12)); color: var(--veer-success-text, #15803d); }
     .mwan-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
     .mwan-bar-wrap { display: flex; width: 100%; height: 10px; border-radius: 999px; overflow: hidden; background: var(--veer-border); margin-top: 10px; }
     .mwan-bar-seg { height: 100%; transition: width .2s ease; }
@@ -44,6 +44,29 @@
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+
+      // ---- element helper
+      // F.h() only takes className, text, title and attrs. Everything else
+      // (type, value, placeholder, min, max, checked, hidden, disabled,
+      // onclick, style) is set on the element itself, which the host helper
+      // would otherwise drop without a word.
+      function h(tag, props, children) {
+        const opts = {};
+        const own = {};
+        Object.keys(props || {}).forEach(function (key) {
+          if (key === 'className' || key === 'text' || key === 'title' || key === 'attrs') opts[key] = props[key];
+          else if (props[key] !== undefined) own[key] = props[key];
+        });
+        // Form controls get the host's input style unless they ask for another.
+        if (!opts.className && (tag === 'select' || tag === 'textarea' || (tag === 'input' && own.type !== 'checkbox'))) opts.className = F.classes.input;
+        const node = F.h(tag, opts, children);
+        Object.keys(own).forEach(function (key) {
+          if (key === 'style') node.style.cssText = String(own[key]);
+          else node[key] = own[key];
+        });
+        return node;
+      }
+      // ---- end element helper
       const notify = F.notify || F.toast;
       const notifyError = F.notifyError || F.toastError;
 
@@ -173,8 +196,8 @@
           'hint.interop': '优先级说明：multiwan 挂在 pre_forward priority 110，vpn_core 挂在 priority 150；同 LAN 共存时，multiwan 决定默认 WAN，vpn_core 规则仍可按客户端覆盖到 VPN 出口。',
           'toast.saved': '已保存并应用 Multi-WAN 配置。',
           'toast.deleted': '已删除记录并重新编译分流表。',
-          'toast.probed': '已下发 {{count}} 项健康探测任务。',
-          'toast.evicted': '已驱逐 {{count}} 个出口目标的活跃连接。',
+          'toast.probed': '已下发健康探测任务。',
+          'toast.evicted': '已驱逐相关出口目标的活跃连接。',
           'toast.override': '已更新 WAN 手动状态覆盖。',
           'toast.reset': '已重置所有 WAN 健康计数与覆盖。',
           'confirm.deleteWan': '确认删除 WAN 成员 {{key}}？若仍有策略规则引用该 WAN，删除会被拒绝。',
@@ -317,8 +340,8 @@
           'hint.interop': 'Hook priority: multiwan runs at pre_forward priority 110 and vpn_core at 150. When sharing a LAN, multiwan selects the default WAN while vpn_core can still steer specific clients to a VPN exit.',
           'toast.saved': 'Multi-WAN configuration saved and applied.',
           'toast.deleted': 'Record deleted and routing tables recompiled.',
-          'toast.probed': 'Dispatched {{count}} health probe(s).',
-          'toast.evicted': 'Evicted active flows across {{count}} egress target(s).',
+          'toast.probed': 'Health probes dispatched.',
+          'toast.evicted': 'Evicted active flows on the affected egress targets.',
           'toast.override': 'Updated manual WAN state override.',
           'toast.reset': 'Reset all WAN health counters and overrides.',
           'confirm.deleteWan': 'Delete WAN member {{key}}? Deletion is blocked if a policy rule still references it.',
@@ -556,6 +579,13 @@
       function T(key, params) { return F.t(messages, key, params); }
       function readOnly() { return F.readOnly === true; }
 
+      // F.action() resolves to the API response; a query action's data is in
+      // its `result`. Apply actions answer without one.
+      async function query(name, payload) {
+        const response = await F.action(name, payload || {});
+        return response && response.result && typeof response.result === 'object' ? response.result : null;
+      }
+
       const textBindings = [];
       function bindText(el, key, params) {
         textBindings.push({ el: el, key: key, params: params });
@@ -564,16 +594,16 @@
       }
 
       function cardHead(titleKey, descKey, actionsNode) {
-        const left = F.h('div', null, [
-          bindText(F.h('h2', { className: 'veer-card-title' }), titleKey),
-          bindText(F.h('p', { className: 'veer-card-desc' }), descKey)
+        const left = h('div', null, [
+          bindText(h('h2', { className: F.classes.title }), titleKey),
+          bindText(h('p', { className: F.classes.description }), descKey)
         ]);
-        return F.h('div', { className: 'veer-card-head' }, actionsNode ? [left, actionsNode] : [left]);
+        return h('div', { className: F.classes.toolbar }, actionsNode ? [left, actionsNode] : [left]);
       }
 
       function fieldBox(labelKey, input, extraClass) {
         const cls = 'veer-field' + (extraClass ? ' ' + extraClass : '');
-        return F.h('div', { className: cls }, [bindText(F.h('label'), labelKey), input]);
+        return h('div', { className: cls }, [bindText(h('label'), labelKey), input]);
       }
 
       let statusData = { wans: [], events: [], warnings: [], steer_interfaces: [] };
@@ -591,76 +621,76 @@
       }
 
       // Controls
-      const roBanner = F.h('p', { className: 'mwan-note', hidden: true });
-      const kpiStrip = F.h('div', { className: 'veer-kpi-grid' });
-      const warningsWrap = F.h('div');
-      const ringBarWrap = F.h('div');
-      const wansBody = F.h('div');
-      const rulesBody = F.h('div');
-      const eventsBody = F.h('div');
+      const roBanner = h('p', { className: 'mwan-note', hidden: true });
+      const kpiStrip = h('div', { className: F.classes.grid });
+      const warningsWrap = h('div');
+      const ringBarWrap = h('div');
+      const wansBody = h('div');
+      const rulesBody = h('div');
+      const eventsBody = h('div');
 
-      const refreshBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { loadAll(); } });
-      const probeAllBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runProbe(''); } });
-      const evictAllBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runEvict(''); } });
-      const resetHealthBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runResetHealth(); } });
-      const addWanBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { openWanEditor(null); } });
-      const addRuleBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { openRuleEditor(null); } });
-      const saveSettingsBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveSettings(); } });
+      const refreshBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { loadAll(); } });
+      const probeAllBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { runProbe(''); } });
+      const evictAllBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { runEvict(''); } });
+      const resetHealthBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { runResetHealth(); } });
+      const addWanBtn = h('button', { className: F.classes.button, type: 'button', onclick: function () { openWanEditor(null); } });
+      const addRuleBtn = h('button', { className: F.classes.button, type: 'button', onclick: function () { openRuleEditor(null); } });
+      const saveSettingsBtn = h('button', { className: F.classes.button, type: 'button', onclick: function () { saveSettings(); } });
 
       // Global settings inputs
-      const fEnabled = F.h('input', { type: 'checkbox' });
-      const fLanIfaces = F.h('input', { type: 'text', placeholder: 'br-lan' });
-      const fIpv6LanPrefix = F.h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
-      const fSticky = F.h('select', null, ['src_ip', 'src_dst', 'five_tuple'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'sticky.' + v);
+      const fEnabled = h('input', { type: 'checkbox' });
+      const fLanIfaces = h('input', { type: 'text', placeholder: 'br-lan' });
+      const fIpv6LanPrefix = h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
+      const fSticky = h('select', null, ['src_ip', 'src_dst', 'five_tuple'].map(function (v) {
+        return bindText(h('option', { value: v }), 'sticky.' + v);
       }));
-      const fSeed = F.h('input', { type: 'number', min: 0, max: 4294967295, value: '0' });
-      const fFailPolicy = F.h('select', null, ['fallback', 'blackhole'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'fail.' + v);
+      const fSeed = h('input', { type: 'number', min: 0, max: 4294967295, value: '0' });
+      const fFailPolicy = h('select', null, ['fallback', 'blackhole'].map(function (v) {
+        return bindText(h('option', { value: v }), 'fail.' + v);
       }));
-      const fEvictFail = F.h('input', { type: 'checkbox', checked: true });
-      const fEvictRec = F.h('input', { type: 'checkbox' });
-      const fInterval = F.h('input', { type: 'number', min: 5, max: 3600, value: '15' });
-      const fTimeout = F.h('input', { type: 'number', min: 200, max: 15000, value: '3000' });
-      const fRise = F.h('input', { type: 'number', min: 1, max: 20, value: '2' });
-      const fFall = F.h('input', { type: 'number', min: 1, max: 20, value: '3' });
+      const fEvictFail = h('input', { type: 'checkbox', checked: true });
+      const fEvictRec = h('input', { type: 'checkbox' });
+      const fInterval = h('input', { type: 'number', min: 5, max: 3600, value: '15' });
+      const fTimeout = h('input', { type: 'number', min: 200, max: 15000, value: '3000' });
+      const fRise = h('input', { type: 'number', min: 1, max: 20, value: '2' });
+      const fFall = h('input', { type: 'number', min: 1, max: 20, value: '3' });
 
       // WAN editor inputs
-      const wanEditor = F.h('div', { className: 'mwan-editor', hidden: true });
-      const wanEditorTitle = F.h('strong');
-      const wKey = F.h('input', { type: 'text', placeholder: 'wan1' });
-      const wName = F.h('input', { type: 'text', placeholder: 'ISP Primary' });
-      const wEnabled = F.h('input', { type: 'checkbox', checked: true });
-      const wIface = F.h('input', { type: 'text', placeholder: 'eth0' });
-      const wWanId = F.h('input', { type: 'text', placeholder: 'default' });
-      const wSrcIp = F.h('input', { type: 'text', placeholder: '' });
-      const wSlot = F.h('input', { type: 'number', min: 1, max: 16, value: '1' });
-      const wWeight = F.h('input', { type: 'number', min: 1, max: 100, value: '10' });
-      const wTier = F.h('input', { type: 'number', min: 1, max: 8, value: '1' });
-      const wIpv6Mode = F.h('select', null, ['off', 'route', 'nptv6'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'ipv6.' + v);
+      const wanEditor = h('div', { className: 'mwan-editor', hidden: true });
+      const wanEditorTitle = h('strong');
+      const wKey = h('input', { type: 'text', placeholder: 'wan1' });
+      const wName = h('input', { type: 'text', placeholder: 'ISP Primary' });
+      const wEnabled = h('input', { type: 'checkbox', checked: true });
+      const wIface = h('input', { type: 'text', placeholder: 'eth0' });
+      const wWanId = h('input', { type: 'text', placeholder: 'default' });
+      const wSrcIp = h('input', { type: 'text', placeholder: '' });
+      const wSlot = h('input', { type: 'number', min: 1, max: 16, value: '1' });
+      const wWeight = h('input', { type: 'number', min: 1, max: 100, value: '10' });
+      const wTier = h('input', { type: 'number', min: 1, max: 8, value: '1' });
+      const wIpv6Mode = h('select', null, ['off', 'route', 'nptv6'].map(function (v) {
+        return bindText(h('option', { value: v }), 'ipv6.' + v);
       }));
-      const wIpv6LanPrefix = F.h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
-      const wIpv6Prefix = F.h('input', { type: 'text', placeholder: '2001:db8:aa00::/56' });
-      const wProbeMode = F.h('select', null, ['ping', 'tcp', 'http', 'link'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'probe.' + v);
+      const wIpv6LanPrefix = h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
+      const wIpv6Prefix = h('input', { type: 'text', placeholder: '2001:db8:aa00::/56' });
+      const wProbeMode = h('select', null, ['ping', 'tcp', 'http', 'link'].map(function (v) {
+        return bindText(h('option', { value: v }), 'probe.' + v);
       }));
-      const wProbeTargets = F.h('input', { type: 'text', placeholder: '223.5.5.5, 1.1.1.1' });
-      const wProbePort = F.h('input', { type: 'number', min: 1, max: 65535, value: '443' });
-      const wExpStatus = F.h('input', { type: 'number', min: 0, max: 599, value: '0' });
-      const wResolver = F.h('input', { type: 'text', placeholder: '' });
-      const wRemark = F.h('input', { type: 'text', placeholder: '' });
-      const saveWanBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveWan(); } });
-      const cancelWanBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { wanEditor.hidden = true; editingWanKey = null; } });
+      const wProbeTargets = h('input', { type: 'text', placeholder: '223.5.5.5, 1.1.1.1' });
+      const wProbePort = h('input', { type: 'number', min: 1, max: 65535, value: '443' });
+      const wExpStatus = h('input', { type: 'number', min: 0, max: 599, value: '0' });
+      const wResolver = h('input', { type: 'text', placeholder: '' });
+      const wRemark = h('input', { type: 'text', placeholder: '' });
+      const saveWanBtn = h('button', { className: F.classes.button, type: 'button', onclick: function () { saveWan(); } });
+      const cancelWanBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { wanEditor.hidden = true; editingWanKey = null; } });
 
-      wanEditor.appendChild(F.h('div', { className: 'veer-card-head' }, [
+      wanEditor.appendChild(h('div', { className: F.classes.toolbar }, [
         wanEditorTitle,
-        F.h('div', { className: 'mwan-head-actions' }, [cancelWanBtn, saveWanBtn])
+        h('div', { className: 'mwan-head-actions' }, [cancelWanBtn, saveWanBtn])
       ]));
-      wanEditor.appendChild(F.h('div', { className: 'mwan-form-grid' }, [
+      wanEditor.appendChild(h('div', { className: 'mwan-form-grid' }, [
         fieldBox('field.wanKey', wKey),
         fieldBox('field.name', wName),
-        F.h('div', { className: 'mwan-check' }, [F.h('label', null, [wEnabled, bindText(F.h('span'), 'field.wanEnabled')])]),
+        h('div', { className: 'mwan-check' }, [h('label', null, [wEnabled, bindText(h('span'), 'field.wanEnabled')])]),
         fieldBox('field.slot', wSlot),
         fieldBox('field.interface', wIface),
         fieldBox('field.wanId', wWanId),
@@ -679,36 +709,36 @@
       ]));
 
       // Rule editor inputs
-      const ruleEditor = F.h('div', { className: 'mwan-editor', hidden: true });
-      const ruleEditorTitle = F.h('strong');
-      const rKey = F.h('input', { type: 'text', placeholder: 'bank-wan1' });
-      const rName = F.h('input', { type: 'text', placeholder: 'Bank Direct' });
-      const rEnabled = F.h('input', { type: 'checkbox', checked: true });
-      const rPriority = F.h('input', { type: 'number', min: 1, max: 1000, value: '100' });
-      const rMatchType = F.h('select', null, ['dest_cidr', 'mac', 'source_cidr', 'interface'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'match.' + v);
+      const ruleEditor = h('div', { className: 'mwan-editor', hidden: true });
+      const ruleEditorTitle = h('strong');
+      const rKey = h('input', { type: 'text', placeholder: 'bank-wan1' });
+      const rName = h('input', { type: 'text', placeholder: 'Bank Direct' });
+      const rEnabled = h('input', { type: 'checkbox', checked: true });
+      const rPriority = h('input', { type: 'number', min: 1, max: 1000, value: '100' });
+      const rMatchType = h('select', null, ['dest_cidr', 'mac', 'source_cidr', 'interface'].map(function (v) {
+        return bindText(h('option', { value: v }), 'match.' + v);
       }));
-      const rMatchVal = F.h('input', { type: 'text', placeholder: '192.168.1.50/32' });
-      const rAction = F.h('select', null, ['wan', 'pool', 'direct', 'blackhole'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'act.' + v);
+      const rMatchVal = h('input', { type: 'text', placeholder: '192.168.1.50/32' });
+      const rAction = h('select', null, ['wan', 'pool', 'direct', 'blackhole'].map(function (v) {
+        return bindText(h('option', { value: v }), 'act.' + v);
       }));
-      const rTargetWan = F.h('input', { type: 'text', placeholder: 'wan1' });
-      const rFallback = F.h('select', null, ['pool', 'direct', 'blackhole'].map(function (v) {
-        return bindText(F.h('option', { value: v }), 'fb.' + v);
+      const rTargetWan = h('input', { type: 'text', placeholder: 'wan1' });
+      const rFallback = h('select', null, ['pool', 'direct', 'blackhole'].map(function (v) {
+        return bindText(h('option', { value: v }), 'fb.' + v);
       }));
-      const rPoolWans = F.h('input', { type: 'text', placeholder: 'wan1, wan2' });
-      const rRemark = F.h('input', { type: 'text', placeholder: '' });
-      const saveRuleBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveRule(); } });
-      const cancelRuleBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { ruleEditor.hidden = true; editingRuleKey = null; } });
+      const rPoolWans = h('input', { type: 'text', placeholder: 'wan1, wan2' });
+      const rRemark = h('input', { type: 'text', placeholder: '' });
+      const saveRuleBtn = h('button', { className: F.classes.button, type: 'button', onclick: function () { saveRule(); } });
+      const cancelRuleBtn = h('button', { className: F.classes.secondaryButton, type: 'button', onclick: function () { ruleEditor.hidden = true; editingRuleKey = null; } });
 
-      ruleEditor.appendChild(F.h('div', { className: 'veer-card-head' }, [
+      ruleEditor.appendChild(h('div', { className: F.classes.toolbar }, [
         ruleEditorTitle,
-        F.h('div', { className: 'mwan-head-actions' }, [cancelRuleBtn, saveRuleBtn])
+        h('div', { className: 'mwan-head-actions' }, [cancelRuleBtn, saveRuleBtn])
       ]));
-      ruleEditor.appendChild(F.h('div', { className: 'mwan-form-grid' }, [
+      ruleEditor.appendChild(h('div', { className: 'mwan-form-grid' }, [
         fieldBox('field.ruleKey', rKey),
         fieldBox('field.name', rName),
-        F.h('div', { className: 'mwan-check' }, [F.h('label', null, [rEnabled, bindText(F.h('span'), 'field.ruleEnabled')])]),
+        h('div', { className: 'mwan-check' }, [h('label', null, [rEnabled, bindText(h('span'), 'field.ruleEnabled')])]),
         fieldBox('field.priority', rPriority),
         fieldBox('field.matchType', rMatchType),
         fieldBox('field.matchValue', rMatchVal),
@@ -815,7 +845,7 @@
             probe_rise: fRise.value,
             probe_fall: fFall.value
           }, T);
-          await F.data.set('settings', SETTINGS_KEY, payload, true);
+          await F.data.upsert('settings', SETTINGS_KEY, payload, { enabled: true });
           notify(T('toast.saved'));
           await loadAll();
         });
@@ -843,7 +873,7 @@
             resolver_ip: wResolver.value,
             remark: wRemark.value
           }, T);
-          await F.data.set('wans', built.key, built.data, true);
+          await F.data.upsert('wans', built.key, built.data, { enabled: true });
           wanEditor.hidden = true;
           editingWanKey = null;
           notify(T('toast.saved'));
@@ -853,7 +883,7 @@
 
       async function deleteWan(key) {
         if (readOnly()) return;
-        const ok = typeof F.confirm === 'function' ? await F.confirm(T('confirm.deleteWan', { key: key })) : true;
+        const ok = await F.confirm({ title: T('action.delete'), message: T('confirm.deleteWan', { key: key }), danger: true });
         if (!ok) return;
         await withBusy(async function () {
           await F.data.delete('wans', key);
@@ -877,7 +907,7 @@
             pool_wans: rPoolWans.value,
             remark: rRemark.value
           }, T);
-          await F.data.set('rules', built.key, built.data, true);
+          await F.data.upsert('rules', built.key, built.data, { enabled: true });
           ruleEditor.hidden = true;
           editingRuleKey = null;
           notify(T('toast.saved'));
@@ -887,7 +917,7 @@
 
       async function deleteRule(key) {
         if (readOnly()) return;
-        const ok = typeof F.confirm === 'function' ? await F.confirm(T('confirm.deleteRule', { key: key })) : true;
+        const ok = await F.confirm({ title: T('action.delete'), message: T('confirm.deleteRule', { key: key }), danger: true });
         if (!ok) return;
         await withBusy(async function () {
           await F.data.delete('rules', key);
@@ -898,39 +928,39 @@
 
       async function runProbe(wanKey) {
         await withBusy(async function () {
-          const res = await F.action('probe_now', wanKey ? { wan: wanKey } : {});
-          notify(T('toast.probed', { count: (res && res.dispatched) || 0 }));
+          await F.action('probe_now', wanKey ? { wan: wanKey } : {});
+          notify(T('toast.probed'));
           await loadStatus();
         });
       }
 
       async function runOverride(wanKey, mode) {
         await withBusy(async function () {
-          statusData = await F.action('force_state', { wan: wanKey, mode: mode });
+          await F.action('force_state', { wan: wanKey, mode: mode });
           notify(T('toast.override'));
-          renderAll();
+          await loadStatus();
         });
       }
 
       async function runEvict(wanKey) {
         await withBusy(async function () {
-          const res = await F.action('evict_flows', wanKey ? { wan: wanKey } : {});
-          notify(T('toast.evicted', { count: (res && res.evicted_targets) || 0 }));
+          await F.action('evict_flows', wanKey ? { wan: wanKey } : {});
+          notify(T('toast.evicted'));
           await loadStatus();
         });
       }
 
       async function runResetHealth() {
         await withBusy(async function () {
-          statusData = await F.action('reset_health', {});
+          await F.action('reset_health', {});
           notify(T('toast.reset'));
-          renderAll();
+          await loadStatus();
         });
       }
 
       function rowBtn(labelKey, onClick, writes, tone) {
-        return F.h('button', {
-          className: 'veer-btn veer-btn-sm' + (tone ? ' veer-btn-' + tone : ''),
+        return h('button', {
+          className: F.classes.secondaryButton + (tone === 'danger' ? ' is-danger' : ''),
           type: 'button',
           disabled: (writes && readOnly()) || busy,
           onclick: onClick
@@ -948,10 +978,7 @@
           [T('kpi.flowCache'), T('state.preserved')]
         ];
         items.forEach(function (pair) {
-          kpiStrip.appendChild(F.h('div', { className: 'veer-kpi' }, [
-            F.h('span', { className: 'veer-kpi-label' }, [pair[0]]),
-            F.h('strong', { className: 'veer-kpi-value' }, [pair[1]])
-          ]));
+          kpiStrip.appendChild(F.stat(pair[0], pair[1]));
         });
       }
 
@@ -959,14 +986,14 @@
         ringBarWrap.textContent = '';
         const wans = (statusData.wans || []).filter(function (w) { return Number(w.ring_slots || 0) > 0; });
         if (!wans.length) return;
-        const bar = F.h('div', { className: 'mwan-bar-wrap' });
-        const legend = F.h('div', { className: 'mwan-legend' });
+        const bar = h('div', { className: 'mwan-bar-wrap' });
+        const legend = h('div', { className: 'mwan-legend' });
         wans.forEach(function (w, idx) {
           const color = RING_COLORS[idx % RING_COLORS.length];
           const pct = Number(w.share_percent || 0);
-          bar.appendChild(F.h('div', { className: 'mwan-bar-seg', style: 'width:' + pct + '%;background:' + color }));
-          legend.appendChild(F.h('span', null, [
-            F.h('span', { className: 'mwan-dot', style: 'background:' + color }),
+          bar.appendChild(h('div', { className: 'mwan-bar-seg', style: 'width:' + pct + '%;background:' + color }));
+          legend.appendChild(h('span', null, [
+            h('span', { className: 'mwan-dot', style: 'background:' + color }),
             w.name + ' (' + pct + '% · ' + w.ring_slots + '/256)'
           ]));
         });
@@ -977,10 +1004,10 @@
       function renderWans() {
         warningsWrap.textContent = '';
         (statusData.warnings || []).forEach(function (w) {
-          warningsWrap.appendChild(F.h('p', { className: 'mwan-note' }, [w]));
+          warningsWrap.appendChild(h('p', { className: 'mwan-note' }, [w]));
         });
         if ((statusData.missing_interfaces || []).length) {
-          warningsWrap.appendChild(F.h('p', { className: 'mwan-note is-error' }, [
+          warningsWrap.appendChild(h('p', { className: 'mwan-note is-error' }, [
             'Missing LAN interfaces: ' + statusData.missing_interfaces.join(', ')
           ]));
         }
@@ -989,26 +1016,26 @@
         wansBody.textContent = '';
         const rows = statusData.wans || [];
         if (!rows.length) {
-          wansBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('wans.empty')]));
+          wansBody.appendChild(h('p', { className: 'veer-empty' }, [T('wans.empty')]));
           return;
         }
-        const table = F.h('table', { className: 'veer-table' }, [
-          F.h('thead', null, [F.h('tr', null, [
-            F.h('th', null, [T('col.wan')]),
-            F.h('th', null, [T('col.tierWeight')]),
-            F.h('th', null, [T('col.share')]),
-            F.h('th', null, [T('col.probe')]),
-            F.h('th', null, [T('col.health')]),
-            F.h('th', null, [T('col.traffic')]),
-            F.h('th', null, [T('col.actions')])
+        const table = h('table', { className: 'veer-table' }, [
+          h('thead', null, [h('tr', null, [
+            h('th', null, [T('col.wan')]),
+            h('th', null, [T('col.tierWeight')]),
+            h('th', null, [T('col.share')]),
+            h('th', null, [T('col.probe')]),
+            h('th', null, [T('col.health')]),
+            h('th', null, [T('col.traffic')]),
+            h('th', null, [T('col.actions')])
           ])]),
-          F.h('tbody', null, rows.map(function (w) {
-            const h = w.health || {};
+          h('tbody', null, rows.map(function (w) {
+            const health = w.health || {};
             const rec = wanRecords.find(function (r) { return r.key === w.key; });
             const badge = w.role === 'active' ? T('state.active')
               : w.role === 'standby' ? T('state.standby')
               : w.role === 'down' ? T('state.down') : T('state.disabled');
-            const rtt = h.ewma_rtt_ms != null ? String(h.ewma_rtt_ms) + ' ms' : (h.last_rtt_ms != null ? String(h.last_rtt_ms) + ' ms' : '-');
+            const rtt = health.ewma_rtt_ms != null ? String(health.ewma_rtt_ms) + ' ms' : (health.last_rtt_ms != null ? String(health.last_rtt_ms) + ' ms' : '-');
             const target = w.egress_target || {};
             const ipv6Info = target.ipv6 || null;
             const ipv6Sub = w.ipv6_mode && w.ipv6_mode !== 'off'
@@ -1018,7 +1045,7 @@
             const trafficText = target && (target.bytes != null || target.forward_bytes != null)
               ? formatBytes(target.bytes || target.forward_bytes || 0)
               : '-';
-            const ov = h.override_mode || 'auto';
+            const ov = health.override_mode || 'auto';
             const acts = [
               rowBtn('action.probe', function () { runProbe(w.key); }, true),
               ov === 'down'
@@ -1028,23 +1055,23 @@
               rowBtn('action.edit', function () { if (rec) openWanEditor(rec); }, true),
               rowBtn('action.delete', function () { deleteWan(w.key); }, true, 'danger')
             ];
-            return F.h('tr', null, [
-              F.h('td', null, [
-                F.h('strong', null, [w.name + ' (' + w.key + ')']),
-                F.h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id + ipv6Sub])
+            return h('tr', null, [
+              h('td', null, [
+                h('strong', null, [w.name + ' (' + w.key + ')']),
+                h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id + ipv6Sub])
               ]),
-              F.h('td', null, ['T' + w.tier + ' / W' + w.weight]),
-              F.h('td', null, [String(w.share_percent || 0) + '%']),
-              F.h('td', null, [
-                F.h('span', null, [String(w.probe_mode || 'ping').toUpperCase()]),
-                F.h('span', { className: 'mwan-sub' }, [(w.probe_targets || []).join(', ') || '-'])
+              h('td', null, ['T' + w.tier + ' / W' + w.weight]),
+              h('td', null, [String(w.share_percent || 0) + '%']),
+              h('td', null, [
+                h('span', null, [String(w.probe_mode || 'ping').toUpperCase()]),
+                h('span', { className: 'mwan-sub' }, [(w.probe_targets || []).join(', ') || '-'])
               ]),
-              F.h('td', null, [
-                F.h('strong', null, [badge + (ov !== 'auto' ? ' [' + ov + ']' : '')]),
-                F.h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (h.last_error ? ' · ' + h.last_error : '')])
+              h('td', null, [
+                h('strong', null, [badge + (ov !== 'auto' ? ' [' + ov + ']' : '')]),
+                h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
               ]),
-              F.h('td', null, [trafficText]),
-              F.h('td', null, [F.h('div', { className: 'mwan-row-actions' }, acts)])
+              h('td', null, [trafficText]),
+              h('td', null, [h('div', { className: 'mwan-row-actions' }, acts)])
             ]);
           }))
         ]);
@@ -1054,36 +1081,36 @@
       function renderRules() {
         rulesBody.textContent = '';
         if (!ruleRecords.length) {
-          rulesBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('rules.empty')]));
+          rulesBody.appendChild(h('p', { className: 'veer-empty' }, [T('rules.empty')]));
           return;
         }
         const sorted = ruleRecords.slice().sort(function (a, b) {
           return Number((a.data && a.data.priority) || 100) - Number((b.data && b.data.priority) || 100);
         });
-        const table = F.h('table', { className: 'veer-table' }, [
-          F.h('thead', null, [F.h('tr', null, [
-            F.h('th', null, [T('col.rule')]),
-            F.h('th', null, [T('col.match')]),
-            F.h('th', null, [T('col.target')]),
-            F.h('th', null, [T('col.state')]),
-            F.h('th', null, [T('col.actions')])
+        const table = h('table', { className: 'veer-table' }, [
+          h('thead', null, [h('tr', null, [
+            h('th', null, [T('col.rule')]),
+            h('th', null, [T('col.match')]),
+            h('th', null, [T('col.target')]),
+            h('th', null, [T('col.state')]),
+            h('th', null, [T('col.actions')])
           ])]),
-          F.h('tbody', null, sorted.map(function (rec) {
+          h('tbody', null, sorted.map(function (rec) {
             const d = rec.data || {};
             const targetDesc = d.action === 'wan'
               ? 'WAN ' + d.target_wan + ' (fallback: ' + (d.fallback || 'pool') + ')'
               : d.action === 'pool'
               ? 'Pool [' + ((d.pool_wans || []).join(', ') || 'default') + ']'
               : T('act.' + (d.action || 'direct'));
-            return F.h('tr', null, [
-              F.h('td', null, [
-                F.h('strong', null, [d.name || rec.key]),
-                F.h('span', { className: 'mwan-sub' }, [rec.key + ' · P' + (d.priority || 100)])
+            return h('tr', null, [
+              h('td', null, [
+                h('strong', null, [d.name || rec.key]),
+                h('span', { className: 'mwan-sub' }, [rec.key + ' · P' + (d.priority || 100)])
               ]),
-              F.h('td', null, [T('match.' + (d.match_type || 'source_cidr')) + ': ' + (d.match_value || '-')]),
-              F.h('td', null, [targetDesc]),
-              F.h('td', null, [d.enabled !== false ? T('state.active') : T('state.disabled')]),
-              F.h('td', null, [F.h('div', { className: 'mwan-row-actions' }, [
+              h('td', null, [T('match.' + (d.match_type || 'source_cidr')) + ': ' + (d.match_value || '-')]),
+              h('td', null, [targetDesc]),
+              h('td', null, [d.enabled !== false ? T('state.active') : T('state.disabled')]),
+              h('td', null, [h('div', { className: 'mwan-row-actions' }, [
                 rowBtn('action.edit', function () { openRuleEditor(rec); }, true),
                 rowBtn('action.delete', function () { deleteRule(rec.key); }, true, 'danger')
               ])])
@@ -1097,23 +1124,23 @@
         eventsBody.textContent = '';
         const evs = statusData.events || [];
         if (!evs.length) {
-          eventsBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('events.empty')]));
+          eventsBody.appendChild(h('p', { className: 'veer-empty' }, [T('events.empty')]));
           return;
         }
-        const table = F.h('table', { className: 'veer-table' }, [
-          F.h('thead', null, [F.h('tr', null, [
-            F.h('th', null, [T('col.time')]),
-            F.h('th', null, [T('col.kind')]),
-            F.h('th', null, [T('col.wan')]),
-            F.h('th', null, [T('col.detail')])
+        const table = h('table', { className: 'veer-table' }, [
+          h('thead', null, [h('tr', null, [
+            h('th', null, [T('col.time')]),
+            h('th', null, [T('col.kind')]),
+            h('th', null, [T('col.wan')]),
+            h('th', null, [T('col.detail')])
           ])]),
-          F.h('tbody', null, evs.slice(0, 20).map(function (ev) {
+          h('tbody', null, evs.slice(0, 20).map(function (ev) {
             const ts = ev.at ? new Date(ev.at).toLocaleString() : '-';
-            return F.h('tr', null, [
-              F.h('td', null, [ts]),
-              F.h('td', null, [String(ev.kind || '-')]),
-              F.h('td', null, [String(ev.wan || '-')]),
-              F.h('td', null, [String(ev.detail || '-')])
+            return h('tr', null, [
+              h('td', null, [ts]),
+              h('td', null, [String(ev.kind || '-')]),
+              h('td', null, [String(ev.wan || '-')]),
+              h('td', null, [String(ev.detail || '-')])
             ]);
           }))
         ]);
@@ -1148,7 +1175,7 @@
         if (statusInFlight) return;
         statusInFlight = true;
         try {
-          statusData = (await F.action('status', {})) || statusData;
+          statusData = (await query('status')) || statusData;
           renderAll();
         } catch (err) {
           notifyError(err);
@@ -1163,7 +1190,7 @@
             F.data.list('settings', { limit: 1 }),
             F.data.list('wans', { limit: 32 }),
             F.data.list('rules', { limit: 64 }),
-            F.action('status', {})
+            query('status')
           ]);
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
           fillSettingsForm(rec ? rec.data : {});
@@ -1177,9 +1204,9 @@
       }
 
       // Mount page
-      const intro = bindText(F.h('p', { className: 'veer-page-desc' }), 'desc');
+      const intro = bindText(h('p', { className: F.classes.description }), 'desc');
       const wansCard = F.card([
-        cardHead('wans.title', 'wans.desc', F.h('div', { className: 'mwan-head-actions' }, [
+        cardHead('wans.title', 'wans.desc', h('div', { className: 'mwan-head-actions' }, [
           probeAllBtn, evictAllBtn, resetHealthBtn, addWanBtn, refreshBtn
         ])),
         warningsWrap,
@@ -1188,15 +1215,15 @@
         wanEditor
       ]);
       const rulesCard = F.card([
-        cardHead('rules.title', 'rules.desc', F.h('div', { className: 'mwan-head-actions' }, [addRuleBtn])),
+        cardHead('rules.title', 'rules.desc', h('div', { className: 'mwan-head-actions' }, [addRuleBtn])),
         rulesBody,
         ruleEditor,
-        bindText(F.h('p', { className: 'mwan-hints' }), 'hint.interop')
+        bindText(h('p', { className: 'mwan-hints' }), 'hint.interop')
       ]);
       const settingsCard = F.card([
-        cardHead('settings.title', 'settings.desc', F.h('div', { className: 'mwan-head-actions' }, [saveSettingsBtn])),
-        F.h('div', { className: 'mwan-form-grid' }, [
-          F.h('div', { className: 'mwan-check' }, [F.h('label', null, [fEnabled, bindText(F.h('span'), 'field.enabled')])]),
+        cardHead('settings.title', 'settings.desc', h('div', { className: 'mwan-head-actions' }, [saveSettingsBtn])),
+        h('div', { className: 'mwan-form-grid' }, [
+          h('div', { className: 'mwan-check' }, [h('label', null, [fEnabled, bindText(h('span'), 'field.enabled')])]),
           fieldBox('field.lanInterfaces', fLanIfaces, 'mwan-wide'),
           fieldBox('field.ipv6LanPrefix', fIpv6LanPrefix, 'mwan-wide'),
           fieldBox('field.stickyMode', fSticky),
@@ -1206,8 +1233,8 @@
           fieldBox('field.probeTimeout', fTimeout),
           fieldBox('field.probeRise', fRise),
           fieldBox('field.probeFall', fFall),
-          F.h('div', { className: 'mwan-check mwan-wide' }, [F.h('label', null, [fEvictFail, bindText(F.h('span'), 'field.evictFailover')])]),
-          F.h('div', { className: 'mwan-check mwan-wide' }, [F.h('label', null, [fEvictRec, bindText(F.h('span'), 'field.evictRecovery')])])
+          h('div', { className: 'mwan-check mwan-wide' }, [h('label', null, [fEvictFail, bindText(h('span'), 'field.evictFailover')])]),
+          h('div', { className: 'mwan-check mwan-wide' }, [h('label', null, [fEvictRec, bindText(h('span'), 'field.evictRecovery')])])
         ])
       ]);
       const eventsCard = F.card([
@@ -1215,7 +1242,7 @@
         eventsBody
       ]);
 
-      document.body.appendChild(F.stack([intro, roBanner, kpiStrip, wansCard, rulesCard, settingsCard, eventsCard]));
+      document.body.appendChild(h('main', { className: F.classes.page + ' mwan-page' }, [F.stack([intro, roBanner, kpiStrip, wansCard, rulesCard, settingsCard, eventsCard])]));
       if (typeof F.headerActions === 'function') {
         F.headerActions([saveSettingsBtn, refreshBtn]);
       }
