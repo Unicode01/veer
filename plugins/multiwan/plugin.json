@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "kind": "pipeline",
   "stability": "lab",
-  "description": "Multi-WAN weighted load balancing, source-hash stickiness, ping/TCP/HTTP health probing with automatic failover, and policy routing using TC new_flows hooks (preserving flow_cache) and egress_target_plans.",
+  "description": "Multi-WAN weighted load balancing, source-hash stickiness, net.icmp.ping/TCP/HTTP health probing with automatic failover, and IPv4/IPv6 (route/NPTv6) policy routing using TC new_flows hooks and egress_target_plans.",
   "compatibility": {
     "os": [
       "linux"
@@ -19,9 +19,13 @@
       "control.native.v1",
       "control.net_admin",
       "control.net_events.v1",
+      "control.net_icmp.v1",
       "control.read_only.v1",
       "control.resource_schema.v1",
+      "control.typed_services.v1",
       "control.workers",
+      "dataplane.egress_targets.ipv6_nptv6.v1",
+      "dataplane.egress_targets.ipv6_route.v1",
       "dataplane.egress_targets.v1",
       "dataplane.flow_evict.v1",
       "dataplane.hook_bindings.v1",
@@ -57,7 +61,7 @@
         "path": "lib/aarch64-linux-musl/libmultiwan.so"
       }
     },
-    "worker": "dedicated",
+    "worker": "shared",
     "permissions": [
       "dataplane.flow_evict",
       "ebpf.load",
@@ -69,6 +73,7 @@
       "net.admin",
       "net.dns",
       "net.http",
+      "net.icmp",
       "net.tcp",
       "plugin.register",
       "plugin.resource",
@@ -84,6 +89,18 @@
         ],
         "operations": [
           "link.read"
+        ]
+      },
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "icmp"
+        ],
+        "remote_cidrs": [
+          "0.0.0.0/0",
+          "::/0"
         ]
       },
       {
@@ -153,7 +170,7 @@
           "attach": "ingress",
           "priority": 110,
           "program": "multiwan_steer:tc_mwan_steer",
-          "mode": "observe",
+          "mode": "drop",
           "binding_required": true,
           "policy": [
             "egress"
@@ -190,6 +207,10 @@
                   "type": "string",
                   "maxLength": 15
                 }
+              },
+              "ipv6_lan_prefix": {
+                "type": "string",
+                "maxLength": 64
               },
               "sticky_mode": {
                 "type": "string",
@@ -291,6 +312,22 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 8
+              },
+              "ipv6_mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "route",
+                  "nptv6"
+                ]
+              },
+              "ipv6_lan_prefix": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "ipv6_prefix": {
+                "type": "string",
+                "maxLength": 64
               },
               "probe_mode": {
                 "type": "string",
@@ -564,7 +601,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "3d36a1902df48c02a65b004954801f54bf75fce9e83611006085a0b660456963",
+        "sha256": "db74b55b303178ffc3ecebd939c5fea4e3ef10429991da7d5aaabbf5f0389b8c",
         "page": "multiwan",
         "page_title": "Multi-WAN",
         "resources": [

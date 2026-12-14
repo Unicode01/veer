@@ -1,9 +1,10 @@
 //! Native Veer Multi-WAN plugin (`plugins/multiwan`).
 //!
 //! Provides weighted load balancing with source-hash / 5-tuple stickiness,
-//! ping/TCP/HTTP/link health probing with automatic tier failover and recovery,
-//! and policy routing rules — all running on Veer's `flow_cache: "new_flows"`
-//! TC `pre_forward` hook and `egress_target_plans`, preserving TC `flow_cache`.
+//! `net.icmp.ping`/TCP/HTTP/link health probing with automatic tier failover
+//! and recovery, and IPv4 + IPv6 (`route` v33 / `nptv6` v34) policy routing
+//! on Veer's `flow_cache: "new_flows"` TC `pre_forward` hook and
+//! `egress_target_plans`.
 
 mod compile;
 mod config;
@@ -25,8 +26,8 @@ use crate::compile::{
 };
 use crate::config::{
     default_settings, effective_fall, effective_interval, effective_rise, effective_timeout_ms, egress_id_for_slot,
-    fail, flag, invalid, normalize_key, normalize_rule, normalize_settings, normalize_wan, parse_mac_bytes, text,
-    MAX_RULES, RING_SLOTS,
+    fail, flag, invalid, normalize_key, normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan,
+    parse_mac_bytes, text, MAX_RULES, RING_SLOTS,
 };
 use crate::probe::{execute_probe_job, ProbeOutcome, WanHealth};
 
@@ -218,10 +219,32 @@ impl MultiWanPlugin {
         let _ = host.kv_set(KV_EVENTS, &Value::Array(events));
     }
 
-    fn load_wan_core_status(&self, host: &Host) -> BTreeMap<String, Value> {
+    /// Reads `wan_core` statuses via the `wan.adapter` typed service contract
+    /// (falling back to direct `plugins.resources.list` when typed service
+    /// discovery is not configured in a minimal host/test fixture).
+    fn load_wan_adapter_status(&self, host: &Host) -> BTreeMap<String, Value> {
+        let mut provider_plugin = "wan_core".to_string();
+        if let Ok(resolved) = host.call(
+            "plugins.services.resolve",
+            json!([{"service": "wan.adapter", "version": "^1.0.0", "provider": "wan_core"}]),
+        ) {
+            let exposes_status = js::array(g(g(&resolved, "service"), "resources"))
+                .iter()
+                .any(|r| r.as_str() == Some("status"));
+            if !exposes_status {
+                return BTreeMap::new();
+            }
+            let pid = text(&resolved, "provider");
+            if !pid.is_empty() {
+                provider_plugin = pid.to_string();
+            }
+        }
         let mut out = BTreeMap::new();
-        if let Ok(list) = host.call("plugins.resources.list", json!(["wan_core", "status"])) {
+        if let Ok(list) = host.call("plugins.resources.list", json!([provider_plugin, "status"])) {
             for rec in js::array(&list) {
+                if js::is_false(g(&rec, "enabled")) {
+                    continue;
+                }
                 let key = text(&rec, "key").to_string();
                 if !key.is_empty() {
                     out.insert(key, g(&rec, "data").clone());
@@ -229,6 +252,72 @@ impl MultiWanPlugin {
             }
         }
         out
+    }
+
+    /// Discovers a fallback LAN IPv6 prefix from `lan_core/status` when
+    /// `settings.ipv6_lan_prefix` and per-WAN `ipv6_lan_prefix` are left empty.
+    fn discover_lan_ipv6_prefix(&self, host: &Host, settings: &Value) -> String {
+        let explicit = text(settings, "ipv6_lan_prefix");
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        let wanted_lans: BTreeSet<String> = js::array(g(settings, "lan_interfaces"))
+            .into_iter()
+            .map(|v| js::string(&v))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Ok(list) = host.call("plugins.resources.list", json!(["lan_core", "status"])) else {
+            return String::new();
+        };
+        let mut fallback = String::new();
+        for rec in js::array(&list) {
+            let data = g(&rec, "data");
+            let plan = g(data, "ipv6_assignment_plan");
+            let cand = {
+                let assigned = text(plan, "assigned_prefix");
+                if !assigned.is_empty() {
+                    assigned
+                } else {
+                    text(plan, "parent_prefix")
+                }
+            };
+            if cand.is_empty() {
+                continue;
+            }
+            let Ok(norm) = normalize_nptv6_prefix(cand, false, "lan_prefix") else {
+                continue;
+            };
+            let bridge = text(data, "bridge");
+            if !bridge.is_empty() && wanted_lans.contains(bridge) {
+                return norm;
+            }
+            if fallback.is_empty() {
+                fallback = norm;
+            }
+        }
+        fallback
+    }
+
+    fn extract_pd_prefix(wc: &Value) -> String {
+        let direct = text(wc, "pd_prefix");
+        if !direct.is_empty() {
+            if let Ok(norm) = normalize_nptv6_prefix(direct, false, "pd_prefix") {
+                return norm;
+            }
+        }
+        for item in js::array(g(wc, "pd_prefixes")) {
+            let p = match &item {
+                Value::String(s) => s.as_str(),
+                Value::Object(_) => text(&item, "prefix"),
+                _ => "",
+            };
+            if !p.is_empty() {
+                if let Ok(norm) = normalize_nptv6_prefix(p, false, "pd_prefix") {
+                    return norm;
+                }
+            }
+        }
+        String::new()
     }
 
     fn list_links(host: &Host) -> Vec<Value> {
@@ -273,23 +362,35 @@ impl MultiWanPlugin {
     fn resolve_wans(
         &self,
         host: &Host,
+        settings: &Value,
         wans: &[(String, Value)],
         health: &BTreeMap<String, WanHealth>,
         links: &[Value],
     ) -> Vec<(ResolvedWan, bool)> {
-        let wan_core = self.load_wan_core_status(host);
+        let wan_core = self.load_wan_adapter_status(host);
+        let default_lan_v6 = self.discover_lan_ipv6_prefix(host, settings);
         let link_by_name: BTreeMap<&str, &Value> = links.iter().map(|l| (text(l, "name"), l)).collect();
 
         wans.iter()
             .map(|(key, cfg)| {
                 let mut iface = text(cfg, "interface").to_string();
                 let mut source_ip = text(cfg, "source_ip").to_string();
+                let mut pd_prefix = String::new();
                 let wan_id = text(cfg, "wan_id");
                 if !wan_id.is_empty() {
                     if let Some(wc) = wan_core.get(wan_id) {
                         if iface.is_empty() {
-                            for field in ["local_interface", "boundary_interface", "interface", "device"] {
-                                let cand = text(wc, field);
+                            let veer_core = g(wc, "veer_core");
+                            for cand in [
+                                text(wc, "egress_nat_parent_interface"),
+                                text(veer_core, "egress_nat_interface"),
+                                text(wc, "local_interface"),
+                                text(wc, "boundary_interface"),
+                                text(wc, "veer_parent_interface"),
+                                text(wc, "host_interface"),
+                                text(wc, "interface"),
+                                text(wc, "device"),
+                            ] {
                                 if !cand.is_empty() {
                                     iface = cand.to_string();
                                     break;
@@ -302,6 +403,7 @@ impl MultiWanPlugin {
                                 source_ip = ip.to_string();
                             }
                         }
+                        pd_prefix = Self::extract_pd_prefix(wc);
                     }
                 }
                 let link_up = if iface.is_empty() {
@@ -311,6 +413,27 @@ impl MultiWanPlugin {
                         .get(iface.as_str())
                         .map(|l| js::is_true(g(l, "up")))
                         .unwrap_or(false)
+                };
+                let ipv6_mode = {
+                    let m = text(cfg, "ipv6_mode");
+                    if m.is_empty() { "off".to_string() } else { m.to_string() }
+                };
+                let ipv6_lan_prefix = {
+                    let own = text(cfg, "ipv6_lan_prefix");
+                    if !own.is_empty() {
+                        own.to_string()
+                    } else {
+                        default_lan_v6.clone()
+                    }
+                };
+                // Explicit per-WAN ipv6_prefix wins; otherwise track wan_core pd_prefix dynamically.
+                let ipv6_prefix = {
+                    let own = text(cfg, "ipv6_prefix");
+                    if !own.is_empty() {
+                        own.to_string()
+                    } else {
+                        pd_prefix.clone()
+                    }
                 };
                 let h = health.get(key).cloned().unwrap_or_default();
                 let healthy = h.effective_healthy(link_up);
@@ -326,6 +449,10 @@ impl MultiWanPlugin {
                     weight: (js::number(g(cfg, "weight")) as u64).max(1),
                     tier: (js::number(g(cfg, "tier")) as u64).max(1),
                     healthy,
+                    ipv6_mode,
+                    ipv6_lan_prefix,
+                    ipv6_prefix,
+                    pd_prefix,
                     remark: text(cfg, "remark").to_string(),
                 };
                 (resolved, link_up)
@@ -461,7 +588,6 @@ impl MultiWanPlugin {
             }
         }
 
-        // Diff `mwan_rings` slots (write only changed slots; zero retired pools).
         let current_ring = Self::scan_map(host, RING_MAP).unwrap_or_default();
         let zero_hex = u32_le_hex(0);
         for (&pool_id, slots) in &compiled.rings {
@@ -594,6 +720,11 @@ impl MultiWanPlugin {
                     "egress_id": res.egress_id,
                     "weight": res.weight,
                     "tier": res.tier,
+                    "ipv6_mode": res.ipv6_mode,
+                    "ipv6_lan_prefix": res.ipv6_lan_prefix,
+                    "ipv6_prefix": res.ipv6_prefix,
+                    "pd_prefix": res.pd_prefix,
+                    "ipv6_note": compiled.ipv6_notes.get(key).cloned().unwrap_or_default(),
                     "probe_mode": text(cfg, "probe_mode"),
                     "probe_targets": g(cfg, "probe_targets"),
                     "link_up": link_up,
@@ -619,6 +750,7 @@ impl MultiWanPlugin {
             "read_only": read_only,
             "sticky_mode": text(settings, "sticky_mode"),
             "fail_policy": text(settings, "fail_policy"),
+            "ipv6_lan_prefix": text(settings, "ipv6_lan_prefix"),
             "active_tier": compiled.active_tier,
             "active_wans": compiled.active_wans,
             "healthy_wans": healthy_count,
@@ -693,7 +825,7 @@ impl MultiWanPlugin {
         health.retain(|k, _| wan_keys.contains(k));
 
         let links = Self::list_links(host);
-        let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+        let resolved_pairs = self.resolve_wans(host, &settings, &wans_cfg, &health, &links);
         let resolved_wans: Vec<ResolvedWan> = resolved_pairs.iter().map(|(r, _)| r.clone()).collect();
 
         let links_cell = OnceCell::new();
@@ -779,7 +911,7 @@ impl MultiWanPlugin {
         let wans_cfg = self.load_wans(host, false)?;
         let health = self.load_health(host);
         let links = Self::list_links(host);
-        let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+        let resolved_pairs = self.resolve_wans(host, &settings, &wans_cfg, &health, &links);
         let now = now_ms();
         let mut dispatched = 0usize;
 
@@ -989,7 +1121,7 @@ impl MultiWanPlugin {
                 let rules = self.load_rules(host, &wan_keys, false)?;
                 let health = self.load_health(host);
                 let links = Self::list_links(host);
-                let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+                let resolved_pairs = self.resolve_wans(host, &settings, &wans_cfg, &health, &links);
                 let resolved_wans: Vec<ResolvedWan> = resolved_pairs.iter().map(|(r, _)| r.clone()).collect();
                 let links_cell = OnceCell::new();
                 let _ = links_cell.set(links);
@@ -1110,8 +1242,6 @@ impl MultiWanPlugin {
         if !matches!(resource.as_str(), SETTINGS_RES | WANS_RES | RULES_RES) {
             return Ok(Outcome::Done);
         }
-        // Strict validation guarantees malformed settings, slot collisions,
-        // unknown WAN references, and duplicate policy selectors fail fast.
         let _ = self.sync_all(host, false, true)?;
         Ok(Outcome::Done)
     }

@@ -1,8 +1,11 @@
-//! Health probing (ping / TCP / HTTP / link) and hysteresis state machine
-//! for `plugins/multiwan`.
+//! Health probing (`net.icmp.ping` / TCP / HTTP / link) and hysteresis state
+//! machine for `plugins/multiwan`.
 //!
 //! Network probes execute inside dispatched worker invocations (`onProbeRun`)
-//! so blocking network I/O never stalls the main control handler loop.
+//! so blocking network I/O never stalls the main control handler loop. ICMP
+//! Echo uses the host-governed `net.icmp.ping` API (SDK contract 28,
+//! `control.net_icmp.v1`), executed locally by the Linux worker under host
+//! `net_access` enforcement.
 
 use std::net::IpAddr;
 use std::time::Instant;
@@ -23,290 +26,6 @@ pub struct ProbeOutcome {
     pub checked_at: u64,
 }
 
-#[cfg(any(target_os = "linux", test))]
-/// RFC 1071 16-bit one's complement Internet checksum.
-pub fn icmp_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let (chunks, rem) = data.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u16::from_be_bytes(*chunk) as u32;
-    }
-    if let Some(&byte) = rem.first() {
-        sum += (byte as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-#[cfg(any(target_os = "linux", test))]
-/// Builds an RFC 792 (IPv4 type=8) or RFC 4443 (IPv6 type=128) ICMP Echo Request.
-pub fn build_icmp_echo_request(ipv6: bool, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(8 + payload.len());
-    pkt.push(if ipv6 { 128 } else { 8 });
-    pkt.push(0); // code
-    pkt.extend_from_slice(&[0, 0]); // checksum placeholder
-    pkt.extend_from_slice(&id.to_be_bytes());
-    pkt.extend_from_slice(&seq.to_be_bytes());
-    pkt.extend_from_slice(payload);
-    if !ipv6 {
-        let csum = icmp_checksum(&pkt);
-        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
-    }
-    pkt
-}
-
-#[cfg(any(target_os = "linux", test))]
-/// Parses an ICMP Echo Reply packet and verifies type, code, sequence, and
-/// (for raw sockets) identifier.
-pub fn parse_icmp_echo_reply(
-    buf: &[u8],
-    ipv6: bool,
-    is_raw_ipv4: bool,
-    expect_id: Option<u16>,
-    expect_seq: u16,
-) -> bool {
-    let icmp = if is_raw_ipv4 && !ipv6 {
-        if buf.len() < 20 {
-            return false;
-        }
-        let ihl = ((buf[0] & 0x0f) as usize) * 4;
-        if ihl < 20 || buf.len() < ihl + 8 {
-            return false;
-        }
-        &buf[ihl..]
-    } else {
-        if buf.len() < 8 {
-            return false;
-        }
-        buf
-    };
-    let expected_type = if ipv6 { 129u8 } else { 0u8 };
-    if icmp[0] != expected_type || icmp[1] != 0 {
-        return false;
-    }
-    let id = u16::from_be_bytes([icmp[4], icmp[5]]);
-    let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-    if seq != expect_seq {
-        return false;
-    }
-    if let Some(wanted) = expect_id {
-        if id != wanted {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(test)]
-pub(crate) mod test_hooks {
-    use std::cell::RefCell;
-
-    pub type PingMockFn = Box<dyn Fn(&str, &str, &str, u64) -> std::result::Result<u64, String>>;
-
-    thread_local! {
-        static PING_MOCK: RefCell<Option<PingMockFn>> = RefCell::new(None);
-    }
-
-    pub fn set_ping_mock(mock: Option<PingMockFn>) {
-        PING_MOCK.with(|cell| {
-            *cell.borrow_mut() = mock;
-        });
-    }
-
-    pub fn run_ping_mock(interface: &str, source_ip: &str, target: &str, timeout_ms: u64) -> std::result::Result<u64, String> {
-        PING_MOCK.with(|cell| match cell.borrow().as_ref() {
-            Some(f) => f(interface, source_ip, target, timeout_ms),
-            None => Ok(12),
-        })
-    }
-}
-
-#[cfg(all(target_os = "linux", not(test)))]
-fn execute_icmp_ping(interface: &str, source_ip: &str, target: &str, timeout_ms: u64) -> std::result::Result<u64, String> {
-    use std::mem;
-    use std::net::Ipv4Addr;
-    use std::os::unix::io::RawFd;
-    use std::time::Duration;
-
-    struct FdGuard(RawFd);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe {
-                    libc::close(self.0);
-                }
-            }
-        }
-    }
-
-    let ip: IpAddr = target.parse().map_err(|_| format!("invalid ping target: {target}"))?;
-    let ipv6 = ip.is_ipv6();
-    let domain = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-    let proto = if ipv6 { libc::IPPROTO_ICMPV6 } else { libc::IPPROTO_ICMP };
-
-    // Prefer unprivileged SOCK_DGRAM ICMP; fall back to SOCK_RAW when ping_group_range blocks DGRAM.
-    let (fd_raw, is_raw) = unsafe {
-        let dgram = libc::socket(domain, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, proto);
-        if dgram >= 0 {
-            (dgram, false)
-        } else {
-            let raw = libc::socket(domain, libc::SOCK_RAW | libc::SOCK_CLOEXEC, proto);
-            if raw < 0 {
-                return Err(format!("icmp socket failed: {}", std::io::Error::last_os_error()));
-            }
-            (raw, true)
-        }
-    };
-    let fd = FdGuard(fd_raw);
-
-    if !interface.is_empty() {
-        let mut if_bytes = Vec::with_capacity(interface.len() + 1);
-        if_bytes.extend_from_slice(interface.as_bytes());
-        if_bytes.push(0);
-        let rc = unsafe {
-            libc::setsockopt(
-                fd.0,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                if_bytes.as_ptr() as *const libc::c_void,
-                if_bytes.len() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("bind interface {interface} failed: {}", std::io::Error::last_os_error()));
-        }
-    }
-
-    if !source_ip.is_empty() && !ipv6 {
-        if let Ok(src) = source_ip.parse::<Ipv4Addr>() {
-            let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
-            sa.sin_family = libc::AF_INET as libc::sa_family_t;
-            sa.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(src.octets()),
-            };
-            let rc = unsafe {
-                libc::bind(
-                    fd.0,
-                    (&sa as *const libc::sockaddr_in) as *const libc::sockaddr,
-                    mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(format!("bind source {source_ip} failed: {}", std::io::Error::last_os_error()));
-            }
-        }
-    }
-
-    let timeout = Duration::from_millis(timeout_ms.max(200));
-    let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-    };
-    unsafe {
-        let _ = libc::setsockopt(
-            fd.0,
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&tv as *const libc::timeval) as *const libc::c_void,
-            mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
-    }
-
-    let id = (std::process::id() & 0xffff) as u16;
-    let seq = ((crate::now_ms() & 0xffff) as u16).max(1);
-    let payload = b"veermwan";
-    let packet = build_icmp_echo_request(ipv6, id, seq, payload);
-
-    let start = Instant::now();
-    let sent = match ip {
-        IpAddr::V4(v4) => {
-            let mut dst: libc::sockaddr_in = unsafe { mem::zeroed() };
-            dst.sin_family = libc::AF_INET as libc::sa_family_t;
-            dst.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.octets()),
-            };
-            unsafe {
-                libc::sendto(
-                    fd.0,
-                    packet.as_ptr() as *const libc::c_void,
-                    packet.len(),
-                    0,
-                    (&dst as *const libc::sockaddr_in) as *const libc::sockaddr,
-                    mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            }
-        }
-        IpAddr::V6(v6) => {
-            let mut dst: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-            dst.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            dst.sin6_addr = libc::in6_addr { s6_addr: v6.octets() };
-            unsafe {
-                libc::sendto(
-                    fd.0,
-                    packet.as_ptr() as *const libc::c_void,
-                    packet.len(),
-                    0,
-                    (&dst as *const libc::sockaddr_in6) as *const libc::sockaddr,
-                    mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            }
-        }
-    };
-    if sent < 0 {
-        return Err(format!("icmp send failed: {}", std::io::Error::last_os_error()));
-    }
-
-    let deadline = start + timeout;
-    let mut recv_buf = [0u8; 512];
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err("timeout".to_string());
-        }
-        let remain = deadline.saturating_duration_since(now);
-        let rtv = libc::timeval {
-            tv_sec: remain.as_secs() as libc::time_t,
-            tv_usec: remain.subsec_micros().max(1000) as libc::suseconds_t,
-        };
-        unsafe {
-            let _ = libc::setsockopt(
-                fd.0,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&rtv as *const libc::timeval) as *const libc::c_void,
-                mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-        let n = unsafe { libc::recv(fd.0, recv_buf.as_mut_ptr() as *mut libc::c_void, recv_buf.len(), 0) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut {
-                return Err("timeout".to_string());
-            }
-            return Err(format!("icmp recv failed: {err}"));
-        }
-        let expect_id = if is_raw { Some(id) } else { None };
-        if parse_icmp_echo_reply(&recv_buf[..n as usize], ipv6, is_raw, expect_id, seq) {
-            return Ok(start.elapsed().as_millis().max(1) as u64);
-        }
-    }
-}
-
-#[cfg(test)]
-fn execute_icmp_ping(interface: &str, source_ip: &str, target: &str, timeout_ms: u64) -> std::result::Result<u64, String> {
-    test_hooks::run_ping_mock(interface, source_ip, target, timeout_ms)
-}
-
-#[cfg(all(not(target_os = "linux"), not(test)))]
-fn execute_icmp_ping(_interface: &str, _source_ip: &str, _target: &str, _timeout_ms: u64) -> std::result::Result<u64, String> {
-    Err("ICMP ping socket requires Linux runtime".to_string())
-}
-
 pub fn classify_error(err: &str) -> &'static str {
     let lower = err.to_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") {
@@ -319,11 +38,62 @@ pub fn classify_error(err: &str) -> &'static str {
         "http_status"
     } else if lower.contains("link") || lower.contains("down") {
         "link_down"
-    } else if lower.contains("icmp") {
+    } else if lower.contains("icmp") || lower.contains("unreachable") {
         "icmp"
     } else {
         "connect"
     }
+}
+
+fn probe_icmp_target(
+    host: &Host,
+    interface: &str,
+    source_ip: &str,
+    target: &str,
+    timeout_ms: u64,
+) -> std::result::Result<u64, String> {
+    let target_ip: IpAddr = target
+        .parse()
+        .map_err(|_| format!("invalid ping target: {target}"))?;
+    let mut req = json!({
+        "interface": interface,
+        "remote_ip": target_ip.to_string(),
+        "count": 1,
+        "timeout_ms": timeout_ms.clamp(200, 15000),
+    });
+    // Per docs/PLUGIN.md, local_ip must match the address family of remote_ip.
+    if !source_ip.is_empty() {
+        if let Ok(local_ip) = source_ip.parse::<IpAddr>() {
+            if local_ip.is_ipv4() == target_ip.is_ipv4() {
+                req["local_ip"] = json!(local_ip.to_string());
+            }
+        }
+    }
+    let started = Instant::now();
+    let resp = host
+        .call("net.icmp.ping", json!([req]))
+        .map_err(|e| e.to_string())?;
+    let received = js::number(g(&resp, "received")) as u64;
+    if received >= 1 {
+        let rtt_us = js::number(js::or(g(&resp, "rtt_avg_us"), g(&resp, "rtt_min_us"))) as u64;
+        let rtt_ms = if rtt_us > 0 {
+            ((rtt_us + 500) / 1000).max(1)
+        } else {
+            started.elapsed().as_millis().max(1) as u64
+        };
+        return Ok(rtt_ms);
+    }
+    let top_err = text(&resp, "error");
+    if !top_err.is_empty() {
+        return Err(top_err.to_string());
+    }
+    for probe in js::array(g(&resp, "probes")) {
+        let perr = text(&probe, "error");
+        if !perr.is_empty() {
+            return Err(perr.to_string());
+        }
+    }
+    Err("icmp echo timeout".to_string())
 }
 
 fn probe_http_target(
@@ -340,7 +110,8 @@ fn probe_http_target(
         "url": url,
         "interface": interface,
         "timeout_ms": timeout_ms,
-        "max_bytes": 4096,
+        "max_response_bytes": 4096,
+        "response_body": "text",
         "follow_redirects": false,
     });
     if !source_ip.is_empty() {
@@ -529,7 +300,7 @@ pub fn execute_probe_job(host: &Host, job: &Value, checked_at: u64) -> ProbeOutc
     for target in &targets {
         last_target = target.clone();
         let res = match mode {
-            "ping" => execute_icmp_ping(interface, source_ip, target, timeout_ms),
+            "ping" => probe_icmp_target(host, interface, source_ip, target, timeout_ms),
             "tcp" => probe_tcp_target(host, interface, source_ip, resolver_ip, target, probe_port, timeout_ms),
             "http" => probe_http_target(host, interface, source_ip, resolver_ip, target, expected_status, timeout_ms),
             other => Err(format!("unsupported probe mode: {other}")),

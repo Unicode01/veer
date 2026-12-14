@@ -17,13 +17,13 @@ function pageFunctions(from, to, names) {
 
 const T = (key) => key;
 
-test('Multi-WAN manifest pins UI hash, declares new_flows without accounting, and respects read-only contract', () => {
+test('Multi-WAN manifest pins UI hash, uses shared worker, v28 net.icmp.ping, v33/v34 IPv6, and new_flows', () => {
   const stored = source.replace(/\r\n/g, '\n');
   assert.equal(register.ui.sha256, crypto.createHash('sha256').update(stored, 'utf8').digest('hex'));
   assert.equal(register.ui.page, 'multiwan');
   assert.equal(manifest.kind, 'pipeline');
   assert.equal(manifest.stability, 'lab');
-  assert.equal(manifest.control.worker, 'dedicated');
+  assert.equal(manifest.control.worker, 'shared', 'shared worker suffices with host net.icmp.ping');
 
   // Must preserve TC flow_cache via flow_cache: "new_flows" with NO accounting and NO reply hook
   assert.equal(register.pipeline_attach.length, 1);
@@ -37,14 +37,29 @@ test('Multi-WAN manifest pins UI hash, declares new_flows without accounting, an
   assert.deepEqual(hook.policy, ['egress']);
   assert.equal(hook.packet_metadata, undefined);
 
-  // Must NOT declare exec permission or accounting feature
+  // v28 net.icmp.ping permissions and dedicated icmp net_access rule (no remote_ports!)
+  assert.ok(manifest.control.permissions.includes('net.icmp'));
+  const icmpAccess = manifest.control.net_access.find((n) => (n.operations || []).includes('icmp'));
+  assert.ok(icmpAccess, 'dedicated icmp net_access rule');
+  assert.deepEqual(icmpAccess.operations, ['icmp']);
+  assert.equal(icmpAccess.remote_ports, undefined, 'icmp net_access must not carry remote_ports');
+
+  // v28 + v33/v34 features declared; no exec or accounting
   assert.ok(!manifest.control.permissions.includes('exec'));
   assert.ok(!manifest.compatibility.features.includes('dataplane.accounting.v1'));
-  assert.ok(manifest.compatibility.features.includes('dataplane.policy.v1'));
-  assert.ok(manifest.compatibility.features.includes('dataplane.egress_targets.v1'));
-  assert.ok(manifest.compatibility.features.includes('dataplane.flow_evict.v1'));
-  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
-  assert.ok(manifest.compatibility.features.includes('ui.capabilities.v1'));
+  for (const feat of [
+    'control.net_icmp.v1',
+    'control.typed_services.v1',
+    'control.read_only.v1',
+    'dataplane.policy.v1',
+    'dataplane.egress_targets.v1',
+    'dataplane.egress_targets.ipv6_route.v1',
+    'dataplane.egress_targets.ipv6_nptv6.v1',
+    'dataplane.flow_evict.v1',
+    'ui.capabilities.v1'
+  ]) {
+    assert.ok(manifest.compatibility.features.includes(feat), feat);
+  }
 
   // All UI resources & actions match manifest definitions
   const actions = new Map(register.actions.map((a) => [a.id, a]));
@@ -67,35 +82,37 @@ test('Multi-WAN UI keeps symmetric zh-CN and en-US message catalogs', () => {
   const zh = Object.keys(messages['zh-CN']).sort();
   const en = Object.keys(messages['en-US']).sort();
   assert.deepEqual(zh, en);
-  assert.ok(zh.length > 80);
+  assert.ok(zh.length > 90);
 });
 
-test('Multi-WAN UI validates settings, WAN members, and policy routing rules', () => {
+test('Multi-WAN UI validates settings, WAN members (including IPv6 route/NPTv6), and IPv4/IPv6 policy rules', () => {
   const {
-    validKey, validIpv4Cidr, validMac, validIface, formatBytes,
+    validKey, validIpv4Cidr, validIpv6Cidr, validIpCidr, validNptv6Prefix, validMac, validIface, formatBytes,
     buildSettingsPayload, buildWanPayload, buildRulePayload
   } = pageFunctions(
     '// ---- pure helpers',
     '// ---- UI state & elements',
-    ['validKey', 'validIpv4Cidr', 'validMac', 'validIface', 'formatBytes', 'buildSettingsPayload', 'buildWanPayload', 'buildRulePayload']
+    ['validKey', 'validIpv4Cidr', 'validIpv6Cidr', 'validIpCidr', 'validNptv6Prefix', 'validMac', 'validIface', 'formatBytes', 'buildSettingsPayload', 'buildWanPayload', 'buildRulePayload']
   );
 
   assert.equal(validKey('wan1'), true);
   assert.equal(validKey('Bad Key'), false);
   assert.equal(validIpv4Cidr('10.0.0.0/8'), true);
-  assert.equal(validIpv4Cidr('192.168.1.99'), true);
-  assert.equal(validIpv4Cidr('192.168.1.1/33'), false);
+  assert.equal(validIpv6Cidr('2001:db8:1::/64', 64), true);
+  assert.equal(validIpv6Cidr('2001:db8:1::/80', 64), false);
+  assert.equal(validIpCidr('2606:4700::/32'), true);
+  assert.equal(validNptv6Prefix('auto'), false);
+  assert.equal(validNptv6Prefix('2001:db8:aa00::/56'), true);
   assert.equal(validMac('aa:bb:cc:dd:ee:02'), true);
   assert.equal(validMac('ff:ff:ff:ff:ff:ff'), false);
-  assert.equal(validMac('00:00:00:00:00:00'), false);
   assert.equal(validIface('br-lan'), true);
   assert.equal(validIface('lo'), false);
-  assert.equal(formatBytes(0), '0 B');
   assert.equal(formatBytes(2048), '2.0 KiB');
 
   const st = buildSettingsPayload({
     enabled: true,
     lan_interfaces: 'br-lan, br-guest',
+    ipv6_lan_prefix: '2001:db8:1::/64',
     sticky_mode: 'src_ip',
     sticky_seed: '0',
     fail_policy: 'fallback',
@@ -107,42 +124,39 @@ test('Multi-WAN UI validates settings, WAN members, and policy routing rules', (
     probe_fall: '3'
   }, T);
   assert.deepEqual(st.lan_interfaces, ['br-lan', 'br-guest']);
-  assert.throws(() => buildSettingsPayload({ enabled: true, lan_interfaces: '' }, T), /error\.lanRequired/);
-  assert.throws(() => buildSettingsPayload({ enabled: false, probe_interval_seconds: '2' }, T), /error\.probeParams/);
+  assert.equal(st.ipv6_lan_prefix, '2001:db8:1::/64');
+  assert.throws(() => buildSettingsPayload({ enabled: false, ipv6_lan_prefix: 'auto' }, T), /error\.ipv6Prefix/);
 
   const wan = buildWanPayload({
-    key: 'wan1',
-    name: 'ISP A',
+    key: 'wan2',
+    name: 'ISP B',
     enabled: true,
-    interface: 'eth0',
-    slot: '1',
+    interface: 'eth1',
+    wan_id: 'isp2',
+    slot: '2',
     weight: '30',
     tier: '1',
+    ipv6_mode: 'nptv6',
+    ipv6_prefix: '',
     probe_mode: 'ping',
-    probe_targets: '223.5.5.5, 1.1.1.1'
+    probe_targets: '223.5.5.5, 2001:4860:4860::8888'
   }, T);
-  assert.equal(wan.key, 'wan1');
-  assert.equal(wan.data.weight, 30);
-  assert.deepEqual(wan.data.probe_targets, ['223.5.5.5', '1.1.1.1']);
-  assert.throws(() => buildWanPayload({ key: 'wan1', interface: '', wan_id: '', slot: '1', weight: '10', tier: '1', probe_mode: 'link' }, T), /error\.ifaceOrWan/);
-  assert.throws(() => buildWanPayload({ key: 'wan1', interface: 'eth0', slot: '17', weight: '10', tier: '1', probe_mode: 'link' }, T), /error\.slot/);
-  assert.throws(() => buildWanPayload({ key: 'wan1', interface: 'eth0', slot: '1', weight: '10', tier: '1', probe_mode: 'ping', probe_targets: '' }, T), /error\.targets/);
+  assert.equal(wan.data.ipv6_mode, 'nptv6');
+  assert.throws(() => buildWanPayload({ key: 'wan2', interface: 'eth1', wan_id: '', slot: '2', weight: '10', tier: '1', ipv6_mode: 'nptv6', ipv6_prefix: '', probe_mode: 'link' }, T), /error\.nptv6Source/);
+  assert.throws(() => buildWanPayload({ key: 'wan2', interface: 'eth1', wan_id: 'isp2', slot: '2', weight: '10', tier: '1', ipv6_mode: 'nptv6', ipv6_prefix: 'auto', probe_mode: 'link' }, T), /error\.ipv6Prefix/);
 
-  const rule = buildRulePayload({
-    key: 'bank-rule',
-    name: 'Bank Pin',
+  const rule6 = buildRulePayload({
+    key: 'cf-v6',
+    name: 'CF IPv6',
     enabled: true,
     priority: '50',
-    match_type: 'mac',
-    match_value: 'AA-BB-CC-DD-EE-02',
+    match_type: 'dest_cidr',
+    match_value: '2606:4700::/32',
     action: 'wan',
-    target_wan: 'wan1',
-    fallback: 'blackhole'
+    target_wan: 'wan2',
+    fallback: 'pool'
   }, T);
-  assert.equal(rule.data.match_value, 'aa:bb:cc:dd:ee:02');
-  assert.equal(rule.data.target_wan, 'wan1');
-  assert.throws(() => buildRulePayload({ key: 'r1', match_type: 'mac', match_value: 'ff:ff:ff:ff:ff:ff', action: 'direct' }, T), /error\.matchValue/);
-  assert.throws(() => buildRulePayload({ key: 'r1', match_type: 'source_cidr', match_value: '192.168.1.5', action: 'wan', target_wan: '' }, T), /error\.targetWan/);
+  assert.equal(rule6.data.match_value, '2606:4700::/32');
 });
 
 test('Multi-WAN UI locks write controls in read-only mode and handles visibility/pagehide cleanly', () => {

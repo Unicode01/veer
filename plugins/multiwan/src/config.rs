@@ -143,6 +143,28 @@ pub struct Ipv4Prefix {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv6Prefix {
+    pub addr: [u8; 16],
+    pub prefix_len: u8,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IpPrefix {
+    V4(Ipv4Prefix),
+    V6(Ipv6Prefix),
+}
+
+impl IpPrefix {
+    pub fn text(&self) -> &str {
+        match self {
+            IpPrefix::V4(p) => &p.text,
+            IpPrefix::V6(p) => &p.text,
+        }
+    }
+}
+
 pub fn parse_ipv4_cidr(raw: &str) -> Result<Ipv4Prefix> {
     let trimmed = raw.trim();
     let (ip_str, len) = match trimmed.split_once('/') {
@@ -168,6 +190,94 @@ pub fn parse_ipv4_cidr(raw: &str) -> Result<Ipv4Prefix> {
         prefix_len: len,
         text: format!("{net}/{len}"),
     })
+}
+
+pub fn parse_ipv6_cidr(raw: &str) -> Result<Ipv6Prefix> {
+    let trimmed = raw.trim();
+    let (ip_str, len) = match trimmed.split_once('/') {
+        Some((ip_part, prefix_part)) => {
+            let p: u8 = prefix_part
+                .parse()
+                .map_err(|_| invalid(&format!("Invalid IPv6 CIDR prefix length: {trimmed}")))?;
+            if p > 128 {
+                return Err(invalid(&format!("Invalid IPv6 CIDR prefix length: {trimmed}")));
+            }
+            (ip_part, p)
+        }
+        None => (trimmed, 128),
+    };
+    let ip: Ipv6Addr = ip_str
+        .parse()
+        .map_err(|_| invalid(&format!("Invalid IPv6 address or CIDR: {trimmed}")))?;
+    let mask = if len == 0 { 0u128 } else { !0u128 << (128 - len) };
+    let masked = u128::from(ip) & mask;
+    let net = Ipv6Addr::from(masked);
+    Ok(Ipv6Prefix {
+        addr: net.octets(),
+        prefix_len: len,
+        text: format!("{net}/{len}"),
+    })
+}
+
+pub fn parse_ip_cidr(raw: &str) -> Result<IpPrefix> {
+    let trimmed = raw.trim();
+    if trimmed.contains(':') {
+        Ok(IpPrefix::V6(parse_ipv6_cidr(trimmed)?))
+    } else {
+        Ok(IpPrefix::V4(parse_ipv4_cidr(trimmed)?))
+    }
+}
+
+/// Validates an IPv6 prefix for NPTv6 (`lan_prefix` or line `prefix`):
+/// requires explicit `/1..=/64` and zeroes host bits. Rejects `"auto"` since
+/// Veer SDK v34 requires explicit prefixes supplied by the plugin.
+pub fn normalize_nptv6_prefix(raw: &str, allow_empty: bool, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err(invalid(&format!("{label} is required")))
+        };
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Err(invalid(&format!(
+            "{label} cannot be 'auto' (host SDK v34 requires an explicit IPv6 prefix; leave empty to track wan_core pd_prefix)"
+        )));
+    }
+    if !trimmed.contains('/') {
+        return Err(invalid(&format!("{label} must include prefix length (/1../64): {trimmed}")));
+    }
+    let parsed = parse_ipv6_cidr(trimmed)?;
+    if parsed.prefix_len == 0 || parsed.prefix_len > 64 {
+        return Err(invalid(&format!("{label} prefix length must be between /1 and /64")));
+    }
+    Ok(parsed.text)
+}
+
+/// Validates an NPTv6 `(lan_prefix, line_prefix)` pair matching Veer SDK v34 rules:
+/// - Both must be valid IPv6 `/1..=/64` prefixes with zero host bits.
+/// - `line_prefix.prefix_len <= lan_prefix.prefix_len` (line prefix cannot be longer than LAN prefix).
+/// - `line_prefix` must NOT contain `lan_prefix` (they must be disjoint).
+pub fn validate_nptv6_pair(lan_prefix: &str, line_prefix: &str) -> Result<(String, String)> {
+    let lan_norm = normalize_nptv6_prefix(lan_prefix, false, "ipv6_lan_prefix")?;
+    let line_norm = normalize_nptv6_prefix(line_prefix, false, "ipv6_prefix")?;
+    let lan = parse_ipv6_cidr(&lan_norm)?;
+    let line = parse_ipv6_cidr(&line_norm)?;
+    if line.prefix_len > lan.prefix_len {
+        return Err(invalid(&format!(
+            "NPTv6 line prefix ({line_norm}) cannot be longer than LAN prefix ({lan_norm})"
+        )));
+    }
+    let mask = !0u128 << (128 - line.prefix_len);
+    let lan_bits = u128::from_be_bytes(lan.addr) & mask;
+    let line_bits = u128::from_be_bytes(line.addr) & mask;
+    if lan_bits == line_bits {
+        return Err(invalid(&format!(
+            "NPTv6 line prefix ({line_norm}) must not overlap or contain LAN prefix ({lan_norm})"
+        )));
+    }
+    Ok((lan_norm, line_norm))
 }
 
 pub fn normalize_mac(value: &Value) -> Result<String> {
@@ -328,6 +438,7 @@ pub fn default_settings() -> Value {
     json!({
         "enabled": false,
         "lan_interfaces": [],
+        "ipv6_lan_prefix": "",
         "sticky_mode": "src_ip",
         "sticky_seed": 0,
         "fail_policy": "fallback",
@@ -348,6 +459,7 @@ pub fn normalize_settings(raw: &Value) -> Result<Value> {
     const ALLOWED: &[&str] = &[
         "enabled",
         "lan_interfaces",
+        "ipv6_lan_prefix",
         "sticky_mode",
         "sticky_seed",
         "fail_policy",
@@ -384,6 +496,12 @@ pub fn normalize_settings(raw: &Value) -> Result<Value> {
     if enabled && lan_interfaces.is_empty() {
         return Err(invalid("At least one LAN interface must be selected when Multi-WAN is enabled"));
     }
+
+    let ipv6_lan_prefix = normalize_nptv6_prefix(
+        &js::string(js::or(g(obj, "ipv6_lan_prefix"), &json!(""))),
+        true,
+        "ipv6_lan_prefix",
+    )?;
 
     let sticky_mode = {
         let s = js::string(js::or(g(obj, "sticky_mode"), &json!("src_ip"))).trim().to_lowercase();
@@ -437,6 +555,7 @@ pub fn normalize_settings(raw: &Value) -> Result<Value> {
     Ok(json!({
         "enabled": enabled,
         "lan_interfaces": lan_interfaces,
+        "ipv6_lan_prefix": ipv6_lan_prefix,
         "sticky_mode": sticky_mode,
         "sticky_seed": sticky_seed,
         "fail_policy": fail_policy,
@@ -465,6 +584,9 @@ pub fn normalize_wan(key: &str, raw: &Value, used_slots: &BTreeSet<u64>, fallbac
         "slot",
         "weight",
         "tier",
+        "ipv6_mode",
+        "ipv6_lan_prefix",
+        "ipv6_prefix",
         "probe_mode",
         "probe_targets",
         "probe_port",
@@ -512,6 +634,32 @@ pub fn normalize_wan(key: &str, raw: &Value, used_slots: &BTreeSet<u64>, fallbac
 
     let weight = parse_int_range(g(raw, "weight"), MIN_WEIGHT, MAX_WEIGHT, DEFAULT_WEIGHT, "weight")?;
     let tier = parse_int_range(g(raw, "tier"), MIN_TIER, MAX_TIER, DEFAULT_TIER, "tier")?;
+
+    let ipv6_mode = {
+        let s = js::string(js::or(g(raw, "ipv6_mode"), &json!("off"))).trim().to_lowercase();
+        match s.as_str() {
+            "off" | "route" | "nptv6" => s,
+            _ => return Err(invalid("ipv6_mode must be off, route, or nptv6")),
+        }
+    };
+    let ipv6_lan_prefix = normalize_nptv6_prefix(
+        &js::string(js::or(g(raw, "ipv6_lan_prefix"), &json!(""))),
+        true,
+        "ipv6_lan_prefix",
+    )?;
+    let ipv6_prefix = normalize_nptv6_prefix(
+        &js::string(js::or(g(raw, "ipv6_prefix"), &json!(""))),
+        true,
+        "ipv6_prefix",
+    )?;
+    if ipv6_mode == "nptv6" {
+        if ipv6_prefix.is_empty() && wan_id.is_empty() {
+            return Err(invalid("NPTv6 requires either an explicit ipv6_prefix or a wan_id to track wan_core pd_prefix"));
+        }
+        if !ipv6_lan_prefix.is_empty() && !ipv6_prefix.is_empty() {
+            let _ = validate_nptv6_pair(&ipv6_lan_prefix, &ipv6_prefix)?;
+        }
+    }
 
     let probe_mode = {
         let s = js::string(js::or(g(raw, "probe_mode"), &json!("ping"))).trim().to_lowercase();
@@ -588,6 +736,9 @@ pub fn normalize_wan(key: &str, raw: &Value, used_slots: &BTreeSet<u64>, fallbac
         "slot": slot,
         "weight": weight,
         "tier": tier,
+        "ipv6_mode": ipv6_mode,
+        "ipv6_lan_prefix": ipv6_lan_prefix,
+        "ipv6_prefix": ipv6_prefix,
         "probe_mode": probe_mode,
         "probe_targets": probe_targets,
         "probe_port": probe_port,
@@ -641,7 +792,7 @@ pub fn normalize_rule(key: &str, raw: &Value, known_wans: &BTreeSet<String>) -> 
 
     let match_type = js::string(js::or(g(raw, "match_type"), &json!(""))).trim().to_lowercase();
     let match_value = match match_type.as_str() {
-        "dest_cidr" | "source_cidr" => parse_ipv4_cidr(&js::string(js::or(g(raw, "match_value"), &json!(""))))?.text,
+        "dest_cidr" | "source_cidr" => parse_ip_cidr(&js::string(js::or(g(raw, "match_value"), &json!(""))))?.text().to_string(),
         "mac" => normalize_mac(g(raw, "match_value"))?,
         "interface" => normalize_iface(g(raw, "match_value"), false)?,
         _ => return Err(invalid("match_type must be dest_cidr, mac, source_cidr, or interface")),

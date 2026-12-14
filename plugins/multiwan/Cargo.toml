@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Multi-WAN load balancing, failover, health probing (ping/TCP/HTTP), and policy routing using TC new_flows hooks and egress_target_plans"
+description = "Multi-WAN load balancing, failover, health probing (net.icmp.ping/TCP/HTTP), and IPv4/IPv6 policy routing using TC new_flows hooks and egress_target_plans"
 
 [lib]
 name = "multiwan"
@@ -14,9 +14,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin" }
 serde_json.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }

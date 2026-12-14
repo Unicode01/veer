@@ -69,7 +69,7 @@
           'wans.new': '添加 WAN 成员',
           'wans.edit': '编辑 WAN：{{key}}',
           'rules.title': '策略路由规则',
-          'rules.desc': '按固定数据面优先级匹配：目标 IPv4 CIDR -> 来源 MAC -> 来源 IPv4 CIDR -> 入站接口 -> 默认活跃池。',
+          'rules.desc': '按固定数据面优先级匹配（支持 IPv4 与 IPv6 CIDR）：目标 CIDR -> 来源 MAC -> 来源 CIDR -> 入站接口 -> 默认活跃池。',
           'rules.empty': '暂无策略路由规则，所有受管 LAN 流量均走默认权重池。',
           'rules.new': '添加策略规则',
           'rules.edit': '编辑策略规则：{{key}}',
@@ -94,6 +94,7 @@
           'col.detail': '详情',
           'field.enabled': '启用 Multi-WAN',
           'field.lanInterfaces': '受管 LAN 接口（逗号分隔，如 br-lan）',
+          'field.ipv6LanPrefix': '默认 LAN IPv6 前缀 (NPTv6，如 2001:db8:1::/64，可空自动读 lan_core)',
           'field.stickyMode': '粘性哈希模式',
           'field.stickySeed': '哈希种子',
           'field.failPolicy': '全部 WAN 故障策略',
@@ -112,6 +113,12 @@
           'field.slot': '出口槽位 (1-16, 映射 63001-63016)',
           'field.weight': '权重 (1-100)',
           'field.tier': '优先级层级 (1 最高 - 8 备用)',
+          'field.ipv6Mode': 'IPv6 出口模式',
+          'field.ipv6WanLanPrefix': '覆盖 LAN IPv6 前缀 (NPTv6，可空继承全局)',
+          'field.ipv6LinePrefix': '线路 IPv6 前缀 (NPTv6，留空跟踪 wan_core pd_prefix)',
+          'ipv6.off': '关闭 (仅 IPv4)',
+          'ipv6.route': '路由模式 (route，不改源地址)',
+          'ipv6.nptv6': '前缀转换 (NPTv6，RFC 6296)',
           'field.probeMode': '探测协议',
           'field.probeTargets': '探测目标 (最多 4 个，逗号分隔)',
           'field.probePort': 'TCP 默认端口',
@@ -136,9 +143,9 @@
           'probe.tcp': 'TCP 连接探测',
           'probe.http': 'HTTP/HTTPS 探测',
           'probe.link': '仅网卡链路状态',
-          'match.dest_cidr': '目标 IPv4 CIDR',
+          'match.dest_cidr': '目标 IPv4/IPv6 CIDR',
           'match.mac': '来源客户端 MAC',
-          'match.source_cidr': '来源 IPv4 CIDR',
+          'match.source_cidr': '来源 IPv4/IPv6 CIDR',
           'match.interface': '入站 LAN 接口',
           'act.wan': '固定走指定 WAN',
           'act.pool': '走加权均衡池',
@@ -180,7 +187,9 @@
           'error.tier': '层级必须为 1-8 的整数。',
           'error.targets': '非 link 探测模式必须提供 1-4 个探测目标。',
           'error.probeParams': '探测间隔 (5-3600)、超时 (200-15000) 或阈值 (1-20) 超出范围。',
-          'error.matchValue': '匹配值格式无效（请检查 IPv4 CIDR、MAC 地址或接口名）。',
+          'error.matchValue': '匹配值格式无效（请检查 IPv4/IPv6 CIDR、MAC 地址或接口名）。',
+          'error.ipv6Prefix': 'IPv6 前缀必须为显式 /1../64 CIDR（不支持 "auto"，留空即可自动跟踪 wan_core pd_prefix）。',
+          'error.nptv6Source': 'NPTv6 模式必须提供显式线路 IPv6 前缀，或关联 wan_core ID 以跟踪 pd_prefix。',
           'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。'
         },
         'en-US': {
@@ -204,7 +213,7 @@
           'wans.new': 'Add WAN Member',
           'wans.edit': 'Edit WAN: {{key}}',
           'rules.title': 'Policy Routing Rules',
-          'rules.desc': 'Deterministic dataplane lookup order: Dest IPv4 CIDR -> Source MAC -> Source IPv4 CIDR -> Ingress Interface -> Default Active Pool.',
+          'rules.desc': 'Deterministic dataplane lookup order (IPv4 & IPv6 CIDRs): Dest CIDR -> Source MAC -> Source CIDR -> Ingress Interface -> Default Active Pool.',
           'rules.empty': 'No policy routing rules configured; all steered LAN traffic uses the default weighted pool.',
           'rules.new': 'Add Policy Rule',
           'rules.edit': 'Edit Policy Rule: {{key}}',
@@ -229,6 +238,7 @@
           'col.detail': 'Detail',
           'field.enabled': 'Enable Multi-WAN',
           'field.lanInterfaces': 'Steered LAN Interfaces (comma-separated, e.g. br-lan)',
+          'field.ipv6LanPrefix': 'Default LAN IPv6 Prefix (NPTv6, e.g. 2001:db8:1::/64; empty reads lan_core)',
           'field.stickyMode': 'Stickiness Hash Mode',
           'field.stickySeed': 'Hash Seed',
           'field.failPolicy': 'All-WANs-Down Policy',
@@ -247,6 +257,12 @@
           'field.slot': 'Egress Slot (1-16 -> 63001-63016)',
           'field.weight': 'Weight (1-100)',
           'field.tier': 'Priority Tier (1 highest - 8 backup)',
+          'field.ipv6Mode': 'IPv6 Egress Mode',
+          'field.ipv6WanLanPrefix': 'Override LAN IPv6 Prefix (NPTv6, optional)',
+          'field.ipv6LinePrefix': 'Line IPv6 Prefix (NPTv6; empty tracks wan_core pd_prefix)',
+          'ipv6.off': 'Off (IPv4 only)',
+          'ipv6.route': 'Route mode (preserve source address)',
+          'ipv6.nptv6': 'NPTv6 prefix translation (RFC 6296)',
           'field.probeMode': 'Probe Protocol',
           'field.probeTargets': 'Probe Targets (up to 4, comma-separated)',
           'field.probePort': 'Default TCP Port',
@@ -271,9 +287,9 @@
           'probe.tcp': 'TCP Connect Probe',
           'probe.http': 'HTTP/HTTPS Probe',
           'probe.link': 'Link Carrier Only',
-          'match.dest_cidr': 'Dest IPv4 CIDR',
+          'match.dest_cidr': 'Dest IPv4/IPv6 CIDR',
           'match.mac': 'Source Client MAC',
-          'match.source_cidr': 'Source IPv4 CIDR',
+          'match.source_cidr': 'Source IPv4/IPv6 CIDR',
           'match.interface': 'Ingress LAN Interface',
           'act.wan': 'Pin to WAN',
           'act.pool': 'Weighted Pool',
@@ -315,7 +331,9 @@
           'error.tier': 'Priority tier must be an integer between 1 and 8.',
           'error.targets': 'Provide 1 to 4 probe targets for ping, TCP or HTTP probing.',
           'error.probeParams': 'Probe interval (5-3600), timeout (200-15000) or thresholds (1-20) out of range.',
-          'error.matchValue': 'Invalid match value (check IPv4 CIDR, MAC address, or interface name).',
+          'error.matchValue': 'Invalid match value (check IPv4/IPv6 CIDR, MAC address, or interface name).',
+          'error.ipv6Prefix': 'IPv6 prefix must be an explicit /1../64 CIDR ("auto" is not allowed; leave empty to track wan_core pd_prefix).',
+          'error.nptv6Source': 'NPTv6 requires an explicit line IPv6 prefix or a wan_core ID to track pd_prefix.',
           'error.targetWan': 'Select a target WAN member when action is Pin to WAN.'
         }
       };
@@ -349,6 +367,35 @@
           if (p < 0 || p > 32) return false;
         }
         return true;
+      }
+
+      function validIpv6Cidr(raw, maxLen) {
+        const parts = String(raw || '').trim().split('/');
+        if (parts.length > 2) return false;
+        const addr = parts[0];
+        if (!addr.includes(':') || !/^[0-9a-fA-F:]+$/.test(addr) || addr.includes(':::')) return false;
+        if (addr.split('::').length > 2) return false;
+        if (parts.length === 2) {
+          if (!/^\d+$/.test(parts[1])) return false;
+          const p = Number(parts[1]);
+          const limit = maxLen || 128;
+          if (p < (maxLen ? 1 : 0) || p > limit) return false;
+        } else if (maxLen) {
+          return false;
+        }
+        return true;
+      }
+
+      function validIpCidr(raw) {
+        const s = String(raw || '').trim();
+        return s.includes(':') ? validIpv6Cidr(s) : validIpv4Cidr(s);
+      }
+
+      function validNptv6Prefix(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return true;
+        if (s.toLowerCase() === 'auto') return false;
+        return validIpv6Cidr(s, 64);
       }
 
       function validMac(raw) {
@@ -399,9 +446,14 @@
         ) {
           throw new Error(translate('error.probeParams'));
         }
+        const ipv6_lan_prefix = String(form.ipv6_lan_prefix || '').trim();
+        if (!validNptv6Prefix(ipv6_lan_prefix)) {
+          throw new Error(translate('error.ipv6Prefix'));
+        }
         return {
           enabled: enabled,
           lan_interfaces: lan_interfaces,
+          ipv6_lan_prefix: ipv6_lan_prefix,
           sticky_mode: String(form.sticky_mode || 'src_ip'),
           sticky_seed: sticky_seed,
           fail_policy: String(form.fail_policy || 'fallback'),
@@ -426,6 +478,15 @@
         if (!Number.isInteger(weight) || weight < 1 || weight > 100) throw new Error(translate('error.weight'));
         const tier = Number(String(form.tier || '1').trim());
         if (!Number.isInteger(tier) || tier < 1 || tier > 8) throw new Error(translate('error.tier'));
+        const ipv6_mode = String(form.ipv6_mode || 'off');
+        const ipv6_lan_prefix = String(form.ipv6_lan_prefix || '').trim();
+        const ipv6_prefix = String(form.ipv6_prefix || '').trim();
+        if (!validNptv6Prefix(ipv6_lan_prefix) || !validNptv6Prefix(ipv6_prefix)) {
+          throw new Error(translate('error.ipv6Prefix'));
+        }
+        if (ipv6_mode === 'nptv6' && !ipv6_prefix && !wan_id) {
+          throw new Error(translate('error.nptv6Source'));
+        }
         const probe_mode = String(form.probe_mode || 'ping');
         const probe_targets = splitList(form.probe_targets);
         if (probe_mode !== 'link' && (probe_targets.length === 0 || probe_targets.length > 4)) {
@@ -444,6 +505,9 @@
             slot: slot,
             weight: weight,
             tier: tier,
+            ipv6_mode: ipv6_mode,
+            ipv6_lan_prefix: ipv6_lan_prefix,
+            ipv6_prefix: ipv6_prefix,
             probe_mode: probe_mode,
             probe_targets: probe_targets,
             probe_port: probe_port,
@@ -465,7 +529,7 @@
         const match_value = String(form.match_value || '').trim();
         const okMatch = match_type === 'mac' ? validMac(match_value)
           : match_type === 'interface' ? validIface(match_value)
-          : validIpv4Cidr(match_value);
+          : validIpCidr(match_value);
         if (!okMatch) throw new Error(translate('error.matchValue'));
         const action = String(form.action || 'wan');
         const target_wan = String(form.target_wan || '').trim().toLowerCase();
@@ -546,6 +610,7 @@
       // Global settings inputs
       const fEnabled = F.h('input', { type: 'checkbox' });
       const fLanIfaces = F.h('input', { type: 'text', placeholder: 'br-lan' });
+      const fIpv6LanPrefix = F.h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
       const fSticky = F.h('select', null, ['src_ip', 'src_dst', 'five_tuple'].map(function (v) {
         return bindText(F.h('option', { value: v }), 'sticky.' + v);
       }));
@@ -572,6 +637,11 @@
       const wSlot = F.h('input', { type: 'number', min: 1, max: 16, value: '1' });
       const wWeight = F.h('input', { type: 'number', min: 1, max: 100, value: '10' });
       const wTier = F.h('input', { type: 'number', min: 1, max: 8, value: '1' });
+      const wIpv6Mode = F.h('select', null, ['off', 'route', 'nptv6'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'ipv6.' + v);
+      }));
+      const wIpv6LanPrefix = F.h('input', { type: 'text', placeholder: '2001:db8:1::/64' });
+      const wIpv6Prefix = F.h('input', { type: 'text', placeholder: '2001:db8:aa00::/56' });
       const wProbeMode = F.h('select', null, ['ping', 'tcp', 'http', 'link'].map(function (v) {
         return bindText(F.h('option', { value: v }), 'probe.' + v);
       }));
@@ -597,6 +667,9 @@
         fieldBox('field.sourceIp', wSrcIp),
         fieldBox('field.tier', wTier),
         fieldBox('field.weight', wWeight),
+        fieldBox('field.ipv6Mode', wIpv6Mode),
+        fieldBox('field.ipv6WanLanPrefix', wIpv6LanPrefix),
+        fieldBox('field.ipv6LinePrefix', wIpv6Prefix, 'mwan-wide'),
         fieldBox('field.probeMode', wProbeMode),
         fieldBox('field.probeTargets', wProbeTargets, 'mwan-wide'),
         fieldBox('field.probePort', wProbePort),
@@ -664,6 +737,9 @@
         wSlot.value = String(d.slot || nextSlot);
         wWeight.value = String(d.weight || 10);
         wTier.value = String(d.tier || 1);
+        wIpv6Mode.value = d.ipv6_mode || 'off';
+        wIpv6LanPrefix.value = d.ipv6_lan_prefix || '';
+        wIpv6Prefix.value = d.ipv6_prefix || '';
         wProbeMode.value = d.probe_mode || 'ping';
         wProbeTargets.value = (d.probe_targets || ['223.5.5.5', '1.1.1.1']).join(', ');
         wProbePort.value = String(d.probe_port || 443);
@@ -697,6 +773,7 @@
         d = d || {};
         fEnabled.checked = d.enabled === true;
         fLanIfaces.value = (d.lan_interfaces || []).join(', ');
+        fIpv6LanPrefix.value = d.ipv6_lan_prefix || '';
         fSticky.value = d.sticky_mode || 'src_ip';
         fSeed.value = String(d.sticky_seed || 0);
         fFailPolicy.value = d.fail_policy || 'fallback';
@@ -727,6 +804,7 @@
           const payload = buildSettingsPayload({
             enabled: fEnabled.checked,
             lan_interfaces: fLanIfaces.value,
+            ipv6_lan_prefix: fIpv6LanPrefix.value,
             sticky_mode: fSticky.value,
             sticky_seed: fSeed.value,
             fail_policy: fFailPolicy.value,
@@ -755,6 +833,9 @@
             slot: wSlot.value,
             weight: wWeight.value,
             tier: wTier.value,
+            ipv6_mode: wIpv6Mode.value,
+            ipv6_lan_prefix: wIpv6LanPrefix.value,
+            ipv6_prefix: wIpv6Prefix.value,
             probe_mode: wProbeMode.value,
             probe_targets: wProbeTargets.value,
             probe_port: wProbePort.value,
@@ -929,6 +1010,11 @@
               : w.role === 'down' ? T('state.down') : T('state.disabled');
             const rtt = h.ewma_rtt_ms != null ? String(h.ewma_rtt_ms) + ' ms' : (h.last_rtt_ms != null ? String(h.last_rtt_ms) + ' ms' : '-');
             const target = w.egress_target || {};
+            const ipv6Info = target.ipv6 || null;
+            const ipv6Sub = w.ipv6_mode && w.ipv6_mode !== 'off'
+              ? ' · IPv6 ' + w.ipv6_mode + (ipv6Info && ipv6Info.status ? ':' + ipv6Info.status : '') +
+                (w.ipv6_prefix ? ' (' + w.ipv6_prefix + ')' : '')
+              : '';
             const trafficText = target && (target.bytes != null || target.forward_bytes != null)
               ? formatBytes(target.bytes || target.forward_bytes || 0)
               : '-';
@@ -945,7 +1031,7 @@
             return F.h('tr', null, [
               F.h('td', null, [
                 F.h('strong', null, [w.name + ' (' + w.key + ')']),
-                F.h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id])
+                F.h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id + ipv6Sub])
               ]),
               F.h('td', null, ['T' + w.tier + ' / W' + w.weight]),
               F.h('td', null, [String(w.share_percent || 0) + '%']),
@@ -1112,6 +1198,7 @@
         F.h('div', { className: 'mwan-form-grid' }, [
           F.h('div', { className: 'mwan-check' }, [F.h('label', null, [fEnabled, bindText(F.h('span'), 'field.enabled')])]),
           fieldBox('field.lanInterfaces', fLanIfaces, 'mwan-wide'),
+          fieldBox('field.ipv6LanPrefix', fIpv6LanPrefix, 'mwan-wide'),
           fieldBox('field.stickyMode', fSticky),
           fieldBox('field.stickySeed', fSeed),
           fieldBox('field.failPolicy', fFailPolicy),

@@ -1,5 +1,6 @@
-//! Compilation of Multi-WAN settings, WAN health, and policy routing rules into
-//! eBPF maps (`multiwan_steer`), `egress_target_plans`, and `hook_bindings`.
+//! Compilation of Multi-WAN settings, WAN health, and IPv4/IPv6 policy routing
+//! rules into eBPF maps (`multiwan_steer`), `egress_target_plans` (including
+//! v33 `route` and v34 `nptv6`), and `hook_bindings`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +8,7 @@ use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Value};
 
 use crate::config::{
-    flag, parse_ipv4_cidr, parse_mac_bytes, text, EGRESS_BLACKHOLE, MAX_CUSTOM_POOLS,
+    flag, parse_ip_cidr, parse_mac_bytes, text, validate_nptv6_pair, IpPrefix, EGRESS_BLACKHOLE, MAX_CUSTOM_POOLS,
     RING_SLOTS,
 };
 
@@ -15,7 +16,15 @@ pub const OBJECT: &str = "multiwan_steer";
 pub const HOOK: &str = "mwan-steer";
 pub const CONFIG_MAP: &str = "mwan_config";
 pub const RING_MAP: &str = "mwan_rings";
-pub const POLICY_MAPS: [&str; 5] = ["mwan_ports", "mwan_dst_v4", "mwan_macs", "mwan_src_v4", "mwan_ifaces"];
+pub const POLICY_MAPS: [&str; 7] = [
+    "mwan_ports",
+    "mwan_dst_v4",
+    "mwan_dst_v6",
+    "mwan_macs",
+    "mwan_src_v4",
+    "mwan_src_v6",
+    "mwan_ifaces",
+];
 
 pub const FLAG_ENABLED: u32 = 1;
 pub const STICKY_SRC_IP: u32 = 0;
@@ -39,6 +48,10 @@ pub struct ResolvedWan {
     pub weight: u64,
     pub tier: u64,
     pub healthy: bool,
+    pub ipv6_mode: String,
+    pub ipv6_lan_prefix: String,
+    pub ipv6_prefix: String,
+    pub pd_prefix: String,
     pub remark: String,
 }
 
@@ -84,6 +97,8 @@ pub struct Compiled {
     pub pool0_shares: BTreeMap<String, usize>,
     /// `egress_target_plans` entries keyed by WAN key.
     pub egress_targets: BTreeMap<String, Value>,
+    /// Per-WAN IPv6 resolution/validation notices.
+    pub ipv6_notes: BTreeMap<String, String>,
     /// Packed `mwan_config` payload excluding `generation` (stored in bytes 0..8).
     pub config_flags: u32,
     pub sticky_mode: u32,
@@ -136,6 +151,13 @@ pub fn encode_lpm_v4_key(prefix_len: u8, addr: [u8; 4]) -> String {
     hex(&buf)
 }
 
+pub fn encode_lpm_v6_key(prefix_len: u8, addr: [u8; 16]) -> String {
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&(prefix_len as u32).to_le_bytes());
+    buf[4..20].copy_from_slice(&addr);
+    hex(&buf)
+}
+
 /// Computes exact integer slot counts summing to `RING_SLOTS` (256) using the
 /// largest-remainder (Hamilton) method so configured weights map faithfully.
 pub fn allocate_ring_counts(members: &[(u32, u64)]) -> Vec<(u32, usize)> {
@@ -167,8 +189,6 @@ pub fn allocate_ring_counts(members: &[(u32, u64)]) -> Vec<(u32, usize)> {
             leftover -= 1;
         }
     }
-    // Guarantee every active member with positive weight gets at least 1 slot
-    // when member count <= RING_SLOTS (we have at most 16 WANs).
     for i in 0..counts.len() {
         if counts[i].1 == 0 {
             if let Some(donor) = (0..counts.len()).max_by_key(|idx| counts[*idx].1) {
@@ -182,12 +202,7 @@ pub fn allocate_ring_counts(members: &[(u32, u64)]) -> Vec<(u32, usize)> {
     counts.into_iter().map(|(id, c, _)| (id, c)).collect()
 }
 
-/// Builds a 256-slot weighted ring.
-/// - Cold build (`prev` is `None` or all-zero): deterministic Nginx smooth
-///   weighted round-robin spread evenly across `0..255`.
-/// - Incremental rebuild (`prev` is `Some`): minimal-disruption stickiness —
-///   every slot already assigned to a still-healthy WAN keeps its exact slot
-///   up to its new quota; ONLY freed/over-quota slots are reassigned!
+/// Builds a 256-slot weighted ring with minimal-churn incremental updates.
 pub fn build_weighted_ring(
     members: &[(u32, u64)],
     empty_egress: u32,
@@ -213,7 +228,6 @@ pub fn build_weighted_ring(
                 }
                 free_slots.push(idx);
             }
-            // Fill only the freed slots using smooth WRR over remaining deficits.
             let mut deficits: Vec<(u32, i64, usize)> = quotas
                 .iter()
                 .filter_map(|&(id, _)| {
@@ -250,7 +264,6 @@ pub fn build_weighted_ring(
         }
     }
 
-    // Cold start: smooth WRR over exact quotas.
     let mut ring = [empty_egress; RING_SLOTS];
     let mut state: Vec<(u32, i64, usize)> = quotas.iter().map(|&(id, q)| (id, 0i64, q)).collect();
     for slot in &mut ring {
@@ -322,10 +335,12 @@ pub fn compile(
         0u32
     };
 
-    // Build `egress_target_plans` for every enabled WAN with a resolved interface.
     let mut egress_targets = BTreeMap::new();
+    let mut ipv6_notes = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut wan_by_key: BTreeMap<String, &ResolvedWan> = BTreeMap::new();
     let mut key_by_egress: BTreeMap<u32, String> = BTreeMap::new();
+
     for w in wans {
         wan_by_key.insert(w.key.clone(), w);
         key_by_egress.insert(w.egress_id as u32, w.key.clone());
@@ -335,17 +350,47 @@ pub fn compile(
             } else {
                 format!("Multi-WAN {} ({})", w.name, w.remark)
             };
-            egress_targets.insert(
-                w.key.clone(),
-                json!({
-                    "egress_id": w.egress_id,
-                    "out_interface": w.interface,
-                    "out_source_ip": w.source_ip,
-                    "redirect_mode": "",
-                    "enabled": true,
-                    "remark": remark,
-                }),
-            );
+            let mut target = json!({
+                "egress_id": w.egress_id,
+                "out_interface": w.interface,
+                "out_source_ip": w.source_ip,
+                "redirect_mode": "",
+                "enabled": true,
+                "remark": remark,
+            });
+            match w.ipv6_mode.as_str() {
+                "route" => {
+                    target["ipv6"] = json!({"mode": "route"});
+                }
+                "nptv6" => {
+                    if w.ipv6_lan_prefix.is_empty() {
+                        let note = format!("WAN {}: NPTv6 waiting for LAN IPv6 prefix", w.key);
+                        ipv6_notes.insert(w.key.clone(), note.clone());
+                        warnings.push(note);
+                    } else if w.ipv6_prefix.is_empty() {
+                        let note = format!("WAN {}: NPTv6 waiting for wan_core pd_prefix", w.key);
+                        ipv6_notes.insert(w.key.clone(), note.clone());
+                        warnings.push(note);
+                    } else {
+                        match validate_nptv6_pair(&w.ipv6_lan_prefix, &w.ipv6_prefix) {
+                            Ok((lan_p, line_p)) => {
+                                target["ipv6"] = json!({
+                                    "mode": "nptv6",
+                                    "lan_prefix": lan_p,
+                                    "prefix": line_p,
+                                });
+                            }
+                            Err(err) => {
+                                let note = format!("WAN {}: NPTv6 prefix invalid: {err}", w.key);
+                                ipv6_notes.insert(w.key.clone(), note.clone());
+                                warnings.push(note);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            egress_targets.insert(w.key.clone(), target);
         }
     }
 
@@ -369,7 +414,6 @@ pub fn compile(
     let mut policy_entries: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut steer_set: BTreeSet<String> = BTreeSet::new();
     let mut missing_interfaces: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
     let mut lan_cache: BTreeMap<String, Option<LanLink>> = BTreeMap::new();
 
     let mut resolve_lan = |name: &str| -> Option<LanLink> {
@@ -393,6 +437,7 @@ pub fn compile(
             rings,
             pool0_shares,
             egress_targets,
+            ipv6_notes,
             config_flags: 0,
             sticky_mode,
             sticky_seed,
@@ -400,7 +445,6 @@ pub fn compile(
         };
     }
 
-    // Bind LAN interfaces (expanding bridges to their member ports + populating `mwan_ports`).
     for iface_val in js::array(g(settings, "lan_interfaces")) {
         let name = js::string(&iface_val);
         if name.is_empty() {
@@ -425,7 +469,6 @@ pub fn compile(
         }
     }
 
-    // Sort enabled rules deterministically by (priority, key).
     let mut sorted_rules: Vec<(&String, &Value)> = rules
         .iter()
         .filter(|(_, r)| flag(r, "enabled"))
@@ -437,7 +480,6 @@ pub fn compile(
         pa.cmp(&pb).then_with(|| a.0.cmp(b.0))
     });
 
-    // Allocate custom subset pools (1..=15) deterministically by sorted WAN key set + fallback mode.
     let mut custom_pool_ids: BTreeMap<(Vec<String>, String), u16> = BTreeMap::new();
     let mut next_pool_id: u16 = 1;
 
@@ -507,10 +549,19 @@ pub fn compile(
         let match_val = text(rule, "match_value");
         match match_type {
             "dest_cidr" => {
-                if let Ok(cidr) = parse_ipv4_cidr(match_val) {
-                    policy_entries
-                        .entry(("mwan_dst_v4".to_string(), encode_lpm_v4_key(cidr.prefix_len, cidr.addr)))
-                        .or_insert(choice);
+                if let Ok(cidr) = parse_ip_cidr(match_val) {
+                    match cidr {
+                        IpPrefix::V4(v4) => {
+                            policy_entries
+                                .entry(("mwan_dst_v4".to_string(), encode_lpm_v4_key(v4.prefix_len, v4.addr)))
+                                .or_insert(choice);
+                        }
+                        IpPrefix::V6(v6) => {
+                            policy_entries
+                                .entry(("mwan_dst_v6".to_string(), encode_lpm_v6_key(v6.prefix_len, v6.addr)))
+                                .or_insert(choice);
+                        }
+                    }
                 }
             }
             "mac" => {
@@ -521,10 +572,19 @@ pub fn compile(
                 }
             }
             "source_cidr" => {
-                if let Ok(cidr) = parse_ipv4_cidr(match_val) {
-                    policy_entries
-                        .entry(("mwan_src_v4".to_string(), encode_lpm_v4_key(cidr.prefix_len, cidr.addr)))
-                        .or_insert(choice);
+                if let Ok(cidr) = parse_ip_cidr(match_val) {
+                    match cidr {
+                        IpPrefix::V4(v4) => {
+                            policy_entries
+                                .entry(("mwan_src_v4".to_string(), encode_lpm_v4_key(v4.prefix_len, v4.addr)))
+                                .or_insert(choice);
+                        }
+                        IpPrefix::V6(v6) => {
+                            policy_entries
+                                .entry(("mwan_src_v6".to_string(), encode_lpm_v6_key(v6.prefix_len, v6.addr)))
+                                .or_insert(choice);
+                        }
+                    }
                 }
             }
             "interface" => {
@@ -566,6 +626,7 @@ pub fn compile(
         rings,
         pool0_shares,
         egress_targets,
+        ipv6_notes,
         config_flags: if active { FLAG_ENABLED } else { 0 },
         sticky_mode,
         sticky_seed,

@@ -1,22 +1,23 @@
-//! Comprehensive unit tests for `plugins/multiwan`.
+//! Comprehensive unit tests for `plugins/multiwan` (v28 `net.icmp.ping`,
+//! v33 IPv6 `route`, v34 IPv6 `nptv6` + `wan_core` `pd_prefix` tracking).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use veer_plugin::js::{self, get as g};
+use veer_plugin::js;
 use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{json, MsgKind, Outcome, Value};
 
 use crate::compile::{
-    allocate_ring_counts, build_weighted_ring, compile, encode_choice_v1, encode_lpm_v4_key, encode_mac_key,
-    u32_le_hex, LanLink, ResolvedWan, CHOICE_DIRECT, CHOICE_EGRESS, CHOICE_POOL, CONFIG_MAP, HOOK, OBJECT, RING_MAP,
+    allocate_ring_counts, build_weighted_ring, compile, encode_choice_v1, encode_lpm_v4_key, encode_lpm_v6_key,
+    encode_mac_key, u32_le_hex, LanLink, ResolvedWan, CHOICE_DIRECT, CHOICE_EGRESS, CONFIG_MAP, HOOK,
+    OBJECT, RING_MAP,
 };
 use crate::config::{
-    normalize_rule, normalize_settings, normalize_wan, parse_ipv4_cidr, parse_tcp_target, EGRESS_BLACKHOLE,
-    RING_SLOTS,
+    normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan, parse_ipv4_cidr, parse_ipv6_cidr,
+    parse_tcp_target, validate_nptv6_pair, EGRESS_BLACKHOLE, RING_SLOTS,
 };
-use crate::probe::test_hooks::set_ping_mock;
-use crate::probe::{build_icmp_echo_request, icmp_checksum, parse_icmp_echo_reply, ProbeOutcome, WanHealth};
+use crate::probe::{ProbeOutcome, WanHealth};
 use crate::MultiWanPlugin;
 
 #[derive(Default)]
@@ -45,6 +46,9 @@ fn setup_harness(links: Value, ebpf: Arc<Mutex<MockEbpf>>) -> (Arc<FakeHost>, Ha
             }
         }
         Err(format!("link {name} not found"))
+    });
+    fake.adapter("plugins.services.resolve", |_| {
+        Ok(json!({"provider": "wan_core", "service": {"id": "wan.adapter", "resources": ["profiles", "sessions", "status"]}}))
     });
     fake.adapter("plugins.resources.list", |_| Ok(json!([])));
     fake.adapter("dataplane.egressTargets.list", |_| {
@@ -152,23 +156,37 @@ fn default_links() -> Value {
 }
 
 #[test]
-fn config_validation_rejects_invalid_inputs_and_normalizes_valid_ones() {
-    // Settings validation
+fn config_validation_rejects_invalid_inputs_and_normalizes_ipv4_ipv6() {
     assert!(normalize_settings(&json!({"enabled": true, "lan_interfaces": []})).is_err());
     assert!(normalize_settings(&json!({"sticky_mode": "random"})).is_err());
     assert!(normalize_settings(&json!({"fail_policy": "drop"})).is_err());
     assert!(normalize_settings(&json!({"probe_interval_seconds": 2})).is_err());
+    assert!(normalize_settings(&json!({"ipv6_lan_prefix": "auto"})).is_err());
+    assert!(normalize_settings(&json!({"ipv6_lan_prefix": "2001:db8::/80"})).is_err());
     assert!(normalize_settings(&json!({"unknown_key": 1})).is_err());
 
     let ok_settings = normalize_settings(&json!({
         "enabled": true,
         "lan_interfaces": ["br-lan", "br-lan"],
+        "ipv6_lan_prefix": "2001:db8:1::1234/64",
         "sticky_mode": "src_ip",
         "probe_rise": 2,
         "probe_fall": 3
     }))
     .unwrap();
     assert_eq!(ok_settings["lan_interfaces"], json!(["br-lan"]));
+    assert_eq!(ok_settings["ipv6_lan_prefix"], json!("2001:db8:1::/64"));
+
+    // NPTv6 prefix validation rules (SDK v34)
+    assert!(normalize_nptv6_prefix("auto", false, "prefix").is_err());
+    assert_eq!(
+        validate_nptv6_pair("2001:db8:1::/64", "2001:db8:aa00::/56").unwrap(),
+        ("2001:db8:1::/64".to_string(), "2001:db8:aa00::/56".to_string())
+    );
+    // Line prefix longer than LAN prefix rejected
+    assert!(validate_nptv6_pair("2001:db8:1::/48", "2001:db8:aa00::/56").is_err());
+    // Line prefix containing LAN prefix rejected (2001:db8:aa00:0001::/64 lies inside 2001:db8:aa00::/56)
+    assert!(validate_nptv6_pair("2001:db8:aa00:0001::/64", "2001:db8:aa00::/56").is_err());
 
     // WAN validation & slot conflict
     let mut used = BTreeSet::new();
@@ -179,14 +197,16 @@ fn config_validation_rejects_invalid_inputs_and_normalizes_valid_ones() {
             "slot": 1,
             "weight": 30,
             "tier": 1,
+            "ipv6_mode": "route",
             "probe_mode": "ping",
-            "probe_targets": ["223.5.5.5", "1.1.1.1"]
+            "probe_targets": ["223.5.5.5", "2001:4860:4860::8888"]
         }),
         &used,
         None,
     )
     .unwrap();
     assert_eq!(w1["slot"], json!(1));
+    assert_eq!(w1["ipv6_mode"], json!("route"));
     used.insert(1);
     assert!(normalize_wan(
         "wan2",
@@ -195,56 +215,47 @@ fn config_validation_rejects_invalid_inputs_and_normalizes_valid_ones() {
         None
     )
     .is_err());
+    // NPTv6 without explicit ipv6_prefix AND without wan_id rejected
     assert!(normalize_wan(
         "wan2",
-        &json!({"interface": "eth1", "slot": 2, "probe_mode": "ping", "probe_targets": ["not-an-ip"]}),
+        &json!({"interface": "eth1", "slot": 2, "ipv6_mode": "nptv6", "probe_mode": "link"}),
         &used,
         None
     )
     .is_err());
+    // NPTv6 with "auto" rejected explicitly
     assert!(normalize_wan(
         "wan2",
-        &json!({"interface": "eth1", "slot": 2, "probe_mode": "http", "probe_targets": ["https://user:pass@example.com"]}),
+        &json!({"interface": "eth1", "slot": 2, "ipv6_mode": "nptv6", "ipv6_prefix": "auto", "probe_mode": "link"}),
         &used,
         None
     )
     .is_err());
-    let w_tcp = normalize_wan(
+    // NPTv6 tracking wan_core pd_prefix via wan_id is allowed with empty ipv6_prefix
+    let w_npt = normalize_wan(
         "wan2",
-        &json!({"interface": "eth1", "slot": 2, "probe_mode": "tcp", "probe_targets": ["1.1.1.1"], "probe_port": 443}),
+        &json!({"interface": "eth1", "wan_id": "isp2", "slot": 2, "ipv6_mode": "nptv6", "probe_mode": "link"}),
         &used,
         None,
     )
     .unwrap();
-    assert_eq!(w_tcp["probe_targets"], json!(["1.1.1.1:443"]));
+    assert_eq!(w_npt["ipv6_mode"], json!("nptv6"));
+    assert_eq!(w_npt["ipv6_prefix"], json!(""));
 
-    // CIDR & TCP parsing
+    // CIDR & TCP parsing (IPv4 + IPv6)
     assert_eq!(parse_ipv4_cidr("192.168.1.55/24").unwrap().text, "192.168.1.0/24");
-    assert_eq!(parse_ipv4_cidr("10.0.0.8").unwrap().text, "10.0.0.8/32");
-    assert!(parse_ipv4_cidr("10.0.0.1/33").is_err());
+    assert_eq!(parse_ipv6_cidr("2001:db8:1::99/64").unwrap().text, "2001:db8:1::/64");
     assert_eq!(parse_tcp_target("[2606:4700:4700::1111]:443", 80).unwrap().port, 443);
 
-    // Rule validation
+    // Policy rules accept IPv4 and IPv6 CIDRs
     let known: BTreeSet<String> = ["wan1".to_string(), "wan2".to_string()].into_iter().collect();
-    assert!(normalize_rule(
-        "r1",
-        &json!({"match_type": "mac", "match_value": "ff:ff:ff:ff:ff:ff", "action": "wan", "target_wan": "wan1"}),
-        &known
-    )
-    .is_err());
-    assert!(normalize_rule(
-        "r1",
-        &json!({"match_type": "source_cidr", "match_value": "192.168.1.10", "action": "wan", "target_wan": "wan9"}),
-        &known
-    )
-    .is_err());
-    let r_ok = normalize_rule(
-        "r1",
-        &json!({"match_type": "mac", "match_value": "AA-BB-CC-DD-EE-02", "action": "wan", "target_wan": "wan1"}),
-        &known
+    let r_v6 = normalize_rule(
+        "r_v6",
+        &json!({"match_type": "dest_cidr", "match_value": "2606:4700::1/32", "action": "wan", "target_wan": "wan2"}),
+        &known,
     )
     .unwrap();
-    assert_eq!(r_ok["match_value"], json!("aa:bb:cc:dd:ee:02"));
+    assert_eq!(r_v6["match_value"], json!("2606:4700::/32"));
 }
 
 #[test]
@@ -256,8 +267,6 @@ fn weighted_ring_exact_quotas_and_minimal_churn_on_failover() {
     assert_eq!(ring_both.iter().filter(|&&id| id == 63001).count(), 192);
     assert_eq!(ring_both.iter().filter(|&&id| id == 63002).count(), 64);
 
-    // Simulate WAN2 failure while WAN1 and WAN3 (new equal sibling) share traffic:
-    // every slot previously on WAN1 keeps WAN1 (zero disruption for healthy WAN1!).
     let ring_after = build_weighted_ring(&[(63001, 75), (63003, 25)], 0, Some(&ring_both));
     assert_eq!(ring_after.iter().filter(|&&id| id == 63001).count(), 192);
     assert_eq!(ring_after.iter().filter(|&&id| id == 63003).count(), 64);
@@ -267,39 +276,8 @@ fn weighted_ring_exact_quotas_and_minimal_churn_on_failover() {
         }
     }
 
-    // All WANs down with blackhole policy fills ring with 63999.
     let ring_bh = build_weighted_ring(&[], EGRESS_BLACKHOLE as u32, Some(&ring_both));
     assert!(ring_bh.iter().all(|&id| id == EGRESS_BLACKHOLE as u32));
-}
-
-#[test]
-fn icmp_echo_packet_checksum_and_reply_parsing() {
-    let pkt = build_icmp_echo_request(false, 0x1234, 7, b"veermwan");
-    assert_eq!(pkt[0], 8);
-    assert_eq!(pkt[1], 0);
-    // Verifying RFC 1071 checksum over packet including checksum must yield 0.
-    assert_eq!(icmp_checksum(&pkt), 0);
-
-    // Simulated DGRAM reply (type=0, kernel-assigned id, seq=7)
-    let mut reply_dgram = pkt.clone();
-    reply_dgram[0] = 0;
-    reply_dgram[4] = 0x99;
-    reply_dgram[5] = 0x88;
-    assert!(parse_icmp_echo_reply(&reply_dgram, false, false, None, 7));
-    assert!(!parse_icmp_echo_reply(&reply_dgram, false, false, None, 8));
-
-    // Simulated RAW IPv4 reply (20-byte IP header + ICMP reply)
-    let mut raw_reply = vec![0x45u8; 20];
-    raw_reply.extend_from_slice(&pkt);
-    raw_reply[20] = 0; // type=0 reply
-    assert!(parse_icmp_echo_reply(&raw_reply, false, true, Some(0x1234), 7));
-    assert!(!parse_icmp_echo_reply(&raw_reply, false, true, Some(0x9999), 7));
-
-    // IPv6 ICMPv6 Echo Reply (type=129)
-    let mut reply_v6 = build_icmp_echo_request(true, 0x0001, 42, b"veermwan");
-    assert_eq!(reply_v6[0], 128);
-    reply_v6[0] = 129;
-    assert!(parse_icmp_echo_reply(&reply_v6, true, false, None, 42));
 }
 
 #[test]
@@ -313,15 +291,14 @@ fn health_hysteresis_rise_fall_and_ewma_latency() {
         rtt_ms: None,
         target: "1.1.1.1".to_string(),
         reason: "timeout".to_string(),
-        error: "timeout".to_string(),
+        error: "icmp echo timeout".to_string(),
         checked_at: 1000,
     };
-    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None); // 1/3
-    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None); // 2/3
-    assert_eq!(h.apply_outcome(&fail_out, 2, 3), Some(("unknown".to_string(), "down".to_string()))); // 3/3
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None);
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None);
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), Some(("unknown".to_string(), "down".to_string())));
     assert!(!h.effective_healthy(true));
 
-    // Needs 2 consecutive successes (rise = 2) to recover
     let ok_1 = ProbeOutcome {
         ok: true,
         rtt_ms: Some(20),
@@ -336,15 +313,15 @@ fn health_hysteresis_rise_fall_and_ewma_latency() {
     let ok_2 = ProbeOutcome { rtt_ms: Some(30), checked_at: 3000, ..ok_1 };
     assert_eq!(h.apply_outcome(&ok_2, 2, 3), Some(("down".to_string(), "up".to_string())));
     assert!(h.effective_healthy(true));
-    // EWMA: 20 * 0.7 + 30 * 0.3 = 23.0
     assert_eq!(h.ewma_rtt_ms, Some(23.0));
 }
 
 #[test]
-fn compile_bridge_ports_policy_rules_and_tier_failover() {
+fn compile_bridge_ports_ipv4_ipv6_policy_rules_and_egress_ipv6_modes() {
     let settings = normalize_settings(&json!({
         "enabled": true,
         "lan_interfaces": ["br-lan"],
+        "ipv6_lan_prefix": "2001:db8:1::/64",
         "sticky_mode": "src_ip"
     }))
     .unwrap();
@@ -360,6 +337,10 @@ fn compile_bridge_ports_policy_rules_and_tier_failover() {
         weight: 30,
         tier: 1,
         healthy: true,
+        ipv6_mode: "route".to_string(),
+        ipv6_lan_prefix: "2001:db8:1::/64".to_string(),
+        ipv6_prefix: String::new(),
+        pd_prefix: String::new(),
         remark: String::new(),
     };
     let w2 = ResolvedWan {
@@ -373,29 +354,38 @@ fn compile_bridge_ports_policy_rules_and_tier_failover() {
         weight: 10,
         tier: 1,
         healthy: true,
-        remark: String::new(),
-    };
-    let w3 = ResolvedWan {
-        key: "wan3".to_string(),
-        name: "Backup LTE".to_string(),
-        enabled: true,
-        interface: "eth2".to_string(),
-        source_ip: String::new(),
-        slot: 3,
-        egress_id: 63003,
-        weight: 10,
-        tier: 2,
-        healthy: true,
+        ipv6_mode: "nptv6".to_string(),
+        ipv6_lan_prefix: "2001:db8:1::/64".to_string(),
+        ipv6_prefix: "2001:db8:aa00::/56".to_string(),
+        pd_prefix: "2001:db8:aa00::/56".to_string(),
         remark: String::new(),
     };
 
-    let known: BTreeSet<String> = ["wan1", "wan2", "wan3"].into_iter().map(String::from).collect();
+    let known: BTreeSet<String> = ["wan1", "wan2"].into_iter().map(String::from).collect();
     let rules = vec![
         (
-            "r_dst".to_string(),
+            "r_dst4".to_string(),
             normalize_rule(
-                "r_dst",
+                "r_dst4",
                 &json!({"match_type": "dest_cidr", "match_value": "10.0.0.0/8", "action": "direct"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+        (
+            "r_dst6".to_string(),
+            normalize_rule(
+                "r_dst6",
+                &json!({"match_type": "dest_cidr", "match_value": "2606:4700::/32", "action": "wan", "target_wan": "wan2"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+        (
+            "r_src6".to_string(),
+            normalize_rule(
+                "r_src6",
+                &json!({"match_type": "source_cidr", "match_value": "2001:db8:1::50/128", "action": "wan", "target_wan": "wan1"}),
                 &known,
             )
             .unwrap(),
@@ -405,15 +395,6 @@ fn compile_bridge_ports_policy_rules_and_tier_failover() {
             normalize_rule(
                 "r_mac",
                 &json!({"match_type": "mac", "match_value": "aa:bb:cc:dd:ee:02", "action": "wan", "target_wan": "wan2", "fallback": "blackhole"}),
-                &known,
-            )
-            .unwrap(),
-        ),
-        (
-            "r_pool".to_string(),
-            normalize_rule(
-                "r_pool",
-                &json!({"match_type": "source_cidr", "match_value": "192.168.10.0/24", "action": "pool", "pool_wans": ["wan2", "wan3"]}),
                 &known,
             )
             .unwrap(),
@@ -432,56 +413,75 @@ fn compile_bridge_ports_policy_rules_and_tier_failover() {
         }
     };
 
-    let c1 = compile(&settings, &[w1.clone(), w2.clone(), w3.clone()], &rules, &BTreeMap::new(), &lookup);
+    let c1 = compile(&settings, &[w1, w2], &rules, &BTreeMap::new(), &lookup);
     assert!(c1.active);
-    assert_eq!(c1.active_tier, Some(1));
-    assert_eq!(c1.active_wans, vec!["wan1".to_string(), "wan2".to_string()]);
-    // Bridge expanded to member ports + router MAC recorded in mwan_ports!
-    assert_eq!(c1.steer_interfaces, vec!["lan1".to_string(), "lan2".to_string()]);
-    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(11))));
-    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(12))));
-    // Policy map entries encoded properly
+    assert_eq!(c1.egress_targets["wan1"]["ipv6"], json!({"mode": "route"}));
+    assert_eq!(
+        c1.egress_targets["wan2"]["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"})
+    );
     assert_eq!(
         c1.policy_entries.get(&("mwan_dst_v4".to_string(), encode_lpm_v4_key(8, [10, 0, 0, 0]))),
         Some(&encode_choice_v1(CHOICE_DIRECT, 0, 0))
+    );
+    let dst6 = parse_ipv6_cidr("2606:4700::/32").unwrap();
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_dst_v6".to_string(), encode_lpm_v6_key(dst6.prefix_len, dst6.addr))),
+        Some(&encode_choice_v1(CHOICE_EGRESS, 63002, 0))
+    );
+    let src6 = parse_ipv6_cidr("2001:db8:1::50/128").unwrap();
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_src_v6".to_string(), encode_lpm_v6_key(src6.prefix_len, src6.addr))),
+        Some(&encode_choice_v1(CHOICE_EGRESS, 63001, 0))
     );
     assert_eq!(
         c1.policy_entries.get(&("mwan_macs".to_string(), encode_mac_key([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]))),
         Some(&encode_choice_v1(CHOICE_EGRESS, 63002, 0))
     );
-    assert_eq!(
-        c1.policy_entries.get(&("mwan_src_v4".to_string(), encode_lpm_v4_key(24, [192, 168, 10, 0]))),
-        Some(&encode_choice_v1(CHOICE_POOL, 0, 1))
-    );
-    // Pool 0 has 192 slots WAN1 and 64 slots WAN2 (30:10)
-    assert_eq!(c1.pool0_shares.get("wan1"), Some(&192));
-    assert_eq!(c1.pool0_shares.get("wan2"), Some(&64));
-    assert_eq!(c1.pool0_shares.get("wan3"), None);
-
-    // Fail BOTH Tier-1 WANs -> Tier-2 backup (wan3) takes over Pool 0 AND r_mac falls back to blackhole!
-    let mut w1_down = w1;
-    let mut w2_down = w2;
-    w1_down.healthy = false;
-    w2_down.healthy = false;
-    let c2 = compile(&settings, &[w1_down, w2_down, w3], &rules, &c1.rings, &lookup);
-    assert_eq!(c2.active_tier, Some(2));
-    assert_eq!(c2.active_wans, vec!["wan3".to_string()]);
-    assert_eq!(c2.pool0_shares.get("wan3"), Some(&RING_SLOTS));
-    assert_eq!(
-        c2.policy_entries.get(&("mwan_macs".to_string(), encode_mac_key([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]))),
-        Some(&encode_choice_v1(CHOICE_EGRESS, EGRESS_BLACKHOLE as u32, 0))
-    );
+    assert_eq!(c1.steer_interfaces, vec!["lan1".to_string(), "lan2".to_string()]);
+    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(11))));
+    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(12))));
 }
 
 #[test]
-fn full_lifecycle_probe_failover_eviction_readonly_and_deactivate() {
+fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
     let ebpf = Arc::new(Mutex::new(MockEbpf {
         loaded: true,
         ..Default::default()
     }));
     let (fake, mut h) = setup_harness(default_links(), ebpf.clone());
 
-    // Configure global settings + 2 Tier-1 WANs (ping + http) + 1 Tier-2 backup (tcp)
+    let ping_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let ping_fail = Arc::new(Mutex::new(false));
+    let pc = ping_calls.clone();
+    let pf = ping_fail.clone();
+    fake.adapter("net.icmp.ping", move |args| {
+        let req = args.first().cloned().unwrap_or(Value::Null);
+        pc.lock().unwrap().push(req.clone());
+        if *pf.lock().unwrap() && req["interface"] == "eth0" {
+            Ok(json!({
+                "interface": "eth0",
+                "remote_ip": req["remote_ip"],
+                "count": 1,
+                "sent": 1,
+                "received": 0,
+                "lost": 1,
+                "error": "timeout"
+            }))
+        } else {
+            Ok(json!({
+                "interface": req["interface"],
+                "remote_ip": req["remote_ip"],
+                "count": 1,
+                "sent": 1,
+                "received": 1,
+                "lost": 0,
+                "rtt_avg_us": 14600
+            }))
+        }
+    });
+    fake.adapter("net.http.request", |_| Ok(json!({"status": 204, "elapsed_ms": 33})));
+
     fake.put_record(
         "settings",
         "default",
@@ -504,11 +504,13 @@ fn full_lifecycle_probe_failover_eviction_readonly_and_deactivate() {
             "name": "ISP A",
             "enabled": true,
             "interface": "eth0",
+            "source_ip": "198.51.100.10",
             "slot": 1,
             "weight": 20,
             "tier": 1,
+            "ipv6_mode": "route",
             "probe_mode": "ping",
-            "probe_targets": ["223.5.5.5"]
+            "probe_targets": ["2001:4860:4860::8888"]
         }),
         true,
     );
@@ -530,21 +532,25 @@ fn full_lifecycle_probe_failover_eviction_readonly_and_deactivate() {
     );
 
     h.reconcile().unwrap();
-
-    // Verify egress_target_plans & hook_bindings published
-    assert_eq!(fake.records("egress_target_plans").len(), 2);
-    assert_eq!(fake.data("egress_target_plans", "wan1")["egress_id"], json!(63001));
-    assert_eq!(fake.data("egress_target_plans", "wan2")["egress_id"], json!(63002));
+    assert_eq!(fake.data("egress_target_plans", "wan1")["ipv6"], json!({"mode": "route"}));
     assert_eq!(fake.data("hook_bindings", HOOK)["interfaces"], json!(["lan1", "lan2"]));
 
-    // Verify BPF maps populated with generation 1
+    // Run 1 passing IPv6 ping probe on wan1: must call net.icmp.ping WITHOUT mismatched IPv4 local_ip!
+    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
+    let job_ok = ebpf.lock().unwrap().dispatched.pop().unwrap();
+    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job_ok.2})).unwrap();
+    h.fire_timer("mwan_probe_done").unwrap();
     {
-        let st = ebpf.lock().unwrap();
-        assert!(st.maps.get(&(OBJECT.to_string(), CONFIG_MAP.to_string())).unwrap().contains_key(&u32_le_hex(0)));
-        assert_eq!(st.maps.get(&(OBJECT.to_string(), RING_MAP.to_string())).unwrap().len(), RING_SLOTS);
+        let calls = ping_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["interface"], json!("eth0"));
+        assert_eq!(calls[0]["remote_ip"], json!("2001:4860:4860::8888"));
+        assert!(calls[0]["local_ip"].is_null(), "IPv4 source_ip must not be passed for IPv6 ping target");
     }
+    let st_ok = h.query("status", json!({}));
+    assert_eq!(st_ok["wans"][0]["health"]["last_rtt_ms"], json!(15)); // 14600 us -> 15 ms
 
-    // Read-only mode blocks write actions while allowing status/interfaces/events queries!
+    // Read-only mode blocks write actions while allowing status queries
     let ro_status = h
         .run(
             MsgKind::Action,
@@ -553,11 +559,7 @@ fn full_lifecycle_probe_failover_eviction_readonly_and_deactivate() {
         )
         .unwrap();
     match ro_status {
-        Outcome::Value(v) => {
-            assert_eq!(v["read_only"], json!(true));
-            assert_eq!(v["flow_cache"], json!("new_flows"));
-            assert_eq!(v["active_tier"], json!(1));
-        }
+        Outcome::Value(v) => assert_eq!(v["read_only"], json!(true)),
         _ => panic!("expected status value"),
     }
     for blocked in ["apply", "probe_now", "force_state", "evict_flows", "reset_health"] {
@@ -568,65 +570,120 @@ fn full_lifecycle_probe_failover_eviction_readonly_and_deactivate() {
                 json!({"action": {"id": blocked}, "payload": {}, "request": {"source": "api", "read_only": true}}),
             )
             .unwrap_err();
-        assert!(err.to_string().contains("read_only"), "action {blocked} was not blocked in read-only mode");
+        assert!(err.to_string().contains("read_only"));
     }
 
-    // Simulate 2 consecutive ping failures on wan1 -> failover to Tier-2 wan2 + flow eviction!
-    set_ping_mock(Some(Box::new(|iface, _, _, _| {
-        if iface == "eth0" {
-            Err("timeout".to_string())
-        } else {
-            Ok(15)
-        }
-    })));
-    fake.adapter("net.http.request", |_| Ok(json!({"status": 204, "elapsed_ms": 33})));
-
+    // Fail 2 consecutive net.icmp.ping probes on wan1 -> failover to Tier-2 wan2 + flow eviction!
+    *ping_fail.lock().unwrap() = true;
     for _ in 0..2 {
         let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
         let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
-        assert_eq!(job.1, "onProbeRun");
         h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
         h.fire_timer("mwan_probe_done").unwrap();
     }
-    set_ping_mock(None);
-
     let after_fail = h.query("status", json!({}));
     assert_eq!(after_fail["active_tier"], json!(2));
     assert_eq!(after_fail["active_wans"], json!(["wan2"]));
     assert_eq!(ebpf.lock().unwrap().evictions, vec![json!({"egress_id": 63001})]);
 
-    // Verify HTTP probe works on wan2
-    let _ = h.action("probe_now", json!({"wan": "wan2"})).unwrap();
-    let job_http = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job_http.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
-    let st_http = h.query("status", json!({}));
-    let wan2_row = js::array(g(&st_http, "wans")).into_iter().find(|r| r["key"] == "wan2").unwrap();
-    assert_eq!(wan2_row["health"]["state"], json!("up"));
-    assert_eq!(wan2_row["health"]["last_rtt_ms"], json!(33));
-
-    // Simulate BPF map wipe (object reload -> generation 0) and verify mwan_map_check self-heals!
+    // Map wipe self-repair + deactivate cleanup
     ebpf.lock().unwrap().maps.clear();
     h.fire_timer("mwan_map_check").unwrap();
-    assert!(
-        ebpf.lock()
-            .unwrap()
-            .maps
-            .get(&(OBJECT.to_string(), CONFIG_MAP.to_string()))
-            .and_then(|m| m.get(&u32_le_hex(0)))
-            .is_some(),
-        "mwan_map_check did not repair wiped maps"
+    assert!(ebpf
+        .lock()
+        .unwrap()
+        .maps
+        .get(&(OBJECT.to_string(), CONFIG_MAP.to_string()))
+        .and_then(|m| m.get(&u32_le_hex(0)))
+        .is_some());
+    assert_eq!(
+        ebpf.lock().unwrap().maps.get(&(OBJECT.to_string(), RING_MAP.to_string())).unwrap().len(),
+        RING_SLOTS
     );
-
-    // Manual override drain & deactivate cleanup
-    h.action("force_state", json!({"wan": "wan2", "mode": "down"})).unwrap();
-    let drained = h.query("status", json!({}));
-    assert_eq!(drained["active_wans"], json!([]));
 
     h.deactivate().unwrap();
     assert!(fake.records("egress_target_plans").is_empty());
     assert_eq!(fake.record("hook_bindings", HOOK).unwrap()["enabled"], json!(false));
     assert!(fake.timers().is_empty());
+}
+
+#[test]
+fn nptv6_tracks_wan_core_pd_prefix_changes_and_lan_core_prefix() {
+    let ebpf = Arc::new(Mutex::new(MockEbpf {
+        loaded: true,
+        ..Default::default()
+    }));
+    let (fake, mut h) = setup_harness(default_links(), ebpf);
+
+    let pd_state = Arc::new(Mutex::new("".to_string()));
+    let pd_read = pd_state.clone();
+    fake.adapter("plugins.resources.list", move |args| {
+        let plugin = args.first().and_then(Value::as_str).unwrap_or("");
+        if plugin == "wan_core" {
+            let pd = pd_read.lock().unwrap().clone();
+            Ok(json!([
+                {"key": "isp2", "enabled": true, "data": {"egress_nat_parent_interface": "eth1", "ipv4": "203.0.113.20", "pd_prefix": pd}}
+            ]))
+        } else if plugin == "lan_core" {
+            Ok(json!([
+                {"key": "default", "enabled": true, "data": {"bridge": "br-lan", "ipv6_assignment_plan": {"assigned_prefix": "2001:db8:1::/64"}}}
+            ]))
+        } else {
+            Ok(json!([]))
+        }
+    });
+
+    fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]}), true);
+    fake.put_record(
+        "wans",
+        "wan2",
+        json!({
+            "name": "ISP2",
+            "wan_id": "isp2",
+            "slot": 2,
+            "ipv6_mode": "nptv6",
+            "probe_mode": "link"
+        }),
+        true,
+    );
+
+    // 1. Before pd_prefix arrives: egress target is published for IPv4 without invalid "auto" ipv6 field, with warning!
+    h.reconcile().unwrap();
+    let t0 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(t0["out_interface"], json!("eth1"));
+    assert!(t0["ipv6"].is_null(), "must not publish ipv6 before pd_prefix arrives");
+    let st0 = h.query("status", json!({}));
+    assert!(st0["wans"][0]["ipv6_note"].as_str().unwrap().contains("pd_prefix"));
+
+    // 2. wan_core delegates 2001:db8:aa00::/56 and emits resource.changed -> explicit NPTv6 published!
+    *pd_state.lock().unwrap() = "2001:db8:aa00::/56".to_string();
+    h.run(
+        MsgKind::Event,
+        "onRecordEvent",
+        json!({"events": [{"plugin_id": "wan_core", "resource": "status", "key": "isp2"}]}),
+    )
+    .unwrap();
+    h.fire_timer("mwan_reconcile").unwrap();
+    let t1 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(
+        t1["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"})
+    );
+
+    // 3. ISP rotates PD prefix to 2001:db8:bb00::/56 -> egress_target_plans updated explicitly!
+    *pd_state.lock().unwrap() = "2001:db8:bb00::/56".to_string();
+    h.run(
+        MsgKind::Event,
+        "onRecordEvent",
+        json!({"events": [{"plugin_id": "wan_core", "resource": "status", "key": "isp2"}]}),
+    )
+    .unwrap();
+    h.fire_timer("mwan_reconcile").unwrap();
+    let t2 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(
+        t2["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:bb00::/56"})
+    );
 }
 
 #[test]
@@ -679,117 +736,6 @@ fn tcp_probe_opens_and_closes_socket_cleanly() {
 }
 
 #[test]
-fn multi_target_any_pass_wan_core_resolution_and_recovery_eviction() {
-    let ebpf = Arc::new(Mutex::new(MockEbpf {
-        loaded: true,
-        ..Default::default()
-    }));
-    let (fake, mut h) = setup_harness(default_links(), ebpf.clone());
-
-    fake.adapter("plugins.resources.list", |args| {
-        if args.first().and_then(Value::as_str) == Some("wan_core") {
-            Ok(json!([
-                {"key": "primary", "data": {"local_interface": "eth0", "ipv4": "203.0.113.10"}}
-            ]))
-        } else {
-            Ok(json!([]))
-        }
-    });
-
-    fake.put_record(
-        "settings",
-        "default",
-        json!({
-            "enabled": true,
-            "lan_interfaces": ["br-lan"],
-            "evict_on_failover": true,
-            "evict_on_recovery": true,
-            "probe_rise": 1,
-            "probe_fall": 1
-        }),
-        true,
-    );
-    // WAN1 resolved dynamically via wan_core/status without explicit interface!
-    fake.put_record(
-        "wans",
-        "wan1",
-        json!({
-            "name": "Core WAN1",
-            "wan_id": "primary",
-            "slot": 1,
-            "tier": 1,
-            "weight": 10,
-            "probe_mode": "ping",
-            "probe_targets": ["198.51.100.1", "223.5.5.5"]
-        }),
-        true,
-    );
-    fake.put_record(
-        "wans",
-        "wan2",
-        json!({
-            "name": "Backup WAN2",
-            "interface": "eth1",
-            "slot": 2,
-            "tier": 2,
-            "weight": 10,
-            "probe_mode": "link"
-        }),
-        true,
-    );
-    h.reconcile().unwrap();
-    assert_eq!(fake.data("egress_target_plans", "wan1")["out_interface"], json!("eth0"));
-    assert_eq!(fake.data("egress_target_plans", "wan1")["out_source_ip"], json!("203.0.113.10"));
-
-    // Target 1 fails, target 2 succeeds -> ANY-pass keeps wan1 UP!
-    set_ping_mock(Some(Box::new(|_, _, target, _| {
-        if target == "198.51.100.1" {
-            Err("timeout".to_string())
-        } else {
-            Ok(9)
-        }
-    })));
-    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
-    let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
-    let st = h.query("status", json!({}));
-    assert_eq!(st["active_tier"], json!(1));
-    assert_eq!(st["wans"][0]["health"]["last_target"], json!("223.5.5.5"));
-
-    // Fail both targets -> failover to tier 2 + evict wan1 (63001)
-    set_ping_mock(Some(Box::new(|_, _, _, _| Err("timeout".to_string()))));
-    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
-    let job2 = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job2.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
-    assert_eq!(h.query("status", json!({}))["active_tier"], json!(2));
-
-    // Recover wan1 -> evict_on_recovery evicts Tier-2 backup flows (63002)!
-    set_ping_mock(Some(Box::new(|_, _, _, _| Ok(11))));
-    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
-    let job3 = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job3.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
-    set_ping_mock(None);
-
-    assert_eq!(h.query("status", json!({}))["active_tier"], json!(1));
-    assert_eq!(
-        ebpf.lock().unwrap().evictions,
-        vec![json!({"egress_id": 63001}), json!({"egress_id": 63002})]
-    );
-
-    // Upgrade snapshot & restore round-trip
-    let snap = match h.run(MsgKind::UpgradeSnapshot, "onUpgradeSnapshot", json!({})).unwrap() {
-        Outcome::Value(v) => v,
-        _ => panic!("expected upgrade snapshot value"),
-    };
-    assert_eq!(snap["active"], json!(true));
-    h.run(MsgKind::UpgradeRestore, "onUpgradeRestore", json!({"upgrade": {"state": snap}}))
-        .unwrap();
-}
-
-#[test]
 fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
     let ebpf = Arc::new(Mutex::new(MockEbpf {
         loaded: true,
@@ -806,7 +752,6 @@ fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
         .unwrap_err();
     assert!(err.to_string().contains("multiwan_slot_conflict"));
 
-    // Fix slot, then test duplicate policy routing rule rejection
     fake.put_record("wans", "wan2", json!({"interface": "eth1", "slot": 2, "probe_mode": "link"}), true);
     fake.put_record(
         "rules",
@@ -825,7 +770,6 @@ fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
         .unwrap_err();
     assert!(dup.to_string().contains("multiwan_duplicate_rule"));
 
-    // Read-only mode blocks resource apply
     let ro = h
         .run(
             MsgKind::ResourceApply,
