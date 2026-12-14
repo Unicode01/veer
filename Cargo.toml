@@ -18,6 +18,7 @@ members = [
     "plugins/dns_core",
     "plugins/firewall",
     "plugins/lan_core",
+    "plugins/multiwan",
     "plugins/packet_observer",
     "plugins/pppoe_client",
     "plugins/qos",

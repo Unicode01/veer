@@ -1,0 +1,1213 @@
+//! Native Veer Multi-WAN plugin (`plugins/multiwan`).
+//!
+//! Provides weighted load balancing with source-hash / 5-tuple stickiness,
+//! ping/TCP/HTTP/link health probing with automatic tier failover and recovery,
+//! and policy routing rules — all running on Veer's `flow_cache: "new_flows"`
+//! TC `pre_forward` hook and `egress_target_plans`, preserving TC `flow_cache`.
+
+mod compile;
+mod config;
+mod probe;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use veer_plugin::js::{self, get as g};
+use veer_plugin::netconf::{arm_once, events};
+use veer_plugin::{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};
+
+use crate::compile::{
+    compile, encode_config_v1, u32_le_hex, Compiled, LanLink, ResolvedWan, CONFIG_MAP, HOOK, OBJECT, POLICY_MAPS,
+    RING_MAP,
+};
+use crate::config::{
+    default_settings, effective_fall, effective_interval, effective_rise, effective_timeout_ms, egress_id_for_slot,
+    fail, flag, invalid, normalize_key, normalize_rule, normalize_settings, normalize_wan, parse_mac_bytes, text,
+    MAX_RULES, RING_SLOTS,
+};
+use crate::probe::{execute_probe_job, ProbeOutcome, WanHealth};
+
+const SETTINGS_RES: &str = "settings";
+const SETTINGS_KEY: &str = "default";
+const WANS_RES: &str = "wans";
+const RULES_RES: &str = "rules";
+const STATUS_RES: &str = "status";
+const STATUS_KEY: &str = "summary";
+const TARGETS_RES: &str = "egress_target_plans";
+const HOOKS_RES: &str = "hook_bindings";
+
+const KV_MAP_STATE: &str = "mwan_map_state";
+const KV_HEALTH: &str = "mwan_health";
+const KV_EVENTS: &str = "mwan_events";
+const KV_PROBE_RESULT_PREFIX: &str = "mwan_probe_result_";
+
+const TIMER_RECONCILE: &str = "mwan_reconcile";
+const TIMER_PROBE_TICK: &str = "mwan_probe_tick";
+const TIMER_PROBE_DONE: &str = "mwan_probe_done";
+const TIMER_MAP_CHECK: &str = "mwan_map_check";
+
+const DEBOUNCE_MS: u64 = 250;
+const MAP_CHECK_MS: u64 = 60_000;
+const PROBE_GRACE_MS: u64 = 3_000;
+const MAX_EVENTS: usize = 50;
+const TX_LIMIT: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    static CLOCK_SHIFT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn now_ms() -> u64 {
+    #[cfg(test)]
+    return js::now_ms().saturating_add(CLOCK_SHIFT_MS.with(|shift| shift.get()));
+    #[cfg(not(test))]
+    js::now_ms()
+}
+
+fn not_loaded(err: &veer_plugin::Error) -> bool {
+    let lower = err.to_string().to_lowercase();
+    lower.contains("not loaded") || lower.contains("unknown object") || lower.contains("no such object")
+}
+
+fn read_only_error() -> veer_plugin::Error {
+    fail("read_only", "Router is in read-only mode; write operations are disabled")
+}
+
+#[derive(Clone, Debug)]
+struct InFlightProbe {
+    id: u64,
+    started_at: u64,
+    timeout_ms: u64,
+}
+
+type WrittenMaps = (
+    BTreeMap<(String, String), String>,
+    BTreeMap<u16, [u32; RING_SLOTS]>,
+    u32,
+    u32,
+    u32,
+);
+
+#[derive(Default)]
+pub struct MultiWanPlugin {
+    map_written: Option<WrittenMaps>,
+    generation: u64,
+    active: bool,
+    prev_rings: BTreeMap<u16, [u32; RING_SLOTS]>,
+    prev_healthy: BTreeMap<String, bool>,
+    prev_active_tier: Option<u64>,
+    in_flight: BTreeMap<String, InFlightProbe>,
+    next_probe_id: u64,
+}
+
+impl MultiWanPlugin {
+    fn kv_get_data(host: &Host, key: &str) -> Value {
+        host.kv_get(key)
+            .ok()
+            .flatten()
+            .and_then(|rec| rec.get("data").cloned())
+            .unwrap_or(Value::Null)
+    }
+
+    fn load_settings(&self, host: &Host) -> Result<Value> {
+        let rec = host.resources_get(SETTINGS_RES, SETTINGS_KEY)?;
+        match rec {
+            Some(r) => normalize_settings(g(&r, "data")),
+            None => Ok(default_settings()),
+        }
+    }
+
+    fn load_wans(&self, host: &Host, strict: bool) -> Result<Vec<(String, Value)>> {
+        let mut records = host.resources_list(WANS_RES)?;
+        records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
+        let mut used_slots = BTreeSet::new();
+        let mut out = Vec::new();
+        for rec in records {
+            let key = text(&rec, "key").to_string();
+            let raw = g(&rec, "data");
+            match normalize_wan(&key, raw, &used_slots, None) {
+                Ok(w) => {
+                    used_slots.insert(js::number(g(&w, "slot")) as u64);
+                    out.push((key, w));
+                }
+                Err(err) => {
+                    if strict {
+                        return Err(err);
+                    }
+                    host.warn(&format!("Ignoring invalid WAN record {key}: {err}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_rules(&self, host: &Host, wan_keys: &BTreeSet<String>, strict: bool) -> Result<Vec<(String, Value)>> {
+        let mut records = host.resources_list(RULES_RES)?;
+        if strict && records.len() > MAX_RULES {
+            return Err(fail("multiwan_limit", &format!("At most {MAX_RULES} policy routing rules")));
+        }
+        records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for rec in records {
+            let key = text(&rec, "key").to_string();
+            match normalize_rule(&key, g(&rec, "data"), wan_keys) {
+                Ok(r) => {
+                    let sel = (text(&r, "match_type").to_string(), text(&r, "match_value").to_string());
+                    if !seen.insert(sel.clone()) {
+                        let err = fail(
+                            "multiwan_duplicate_rule",
+                            &format!("Duplicate policy rule for {} {} ({key})", sel.0, sel.1),
+                        );
+                        if strict {
+                            return Err(err);
+                        }
+                        host.warn(&err.to_string());
+                        continue;
+                    }
+                    out.push((key, r));
+                }
+                Err(err) => {
+                    if strict {
+                        return Err(err);
+                    }
+                    host.warn(&format!("Ignoring invalid Multi-WAN rule {key}: {err}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_health(&self, host: &Host) -> BTreeMap<String, WanHealth> {
+        let mut map = BTreeMap::new();
+        if let Value::Object(entries) = Self::kv_get_data(host, KV_HEALTH) {
+            for (k, v) in entries {
+                map.insert(k, WanHealth::from_json(&v));
+            }
+        }
+        map
+    }
+
+    fn save_health(&self, host: &Host, health: &BTreeMap<String, WanHealth>) -> Result<()> {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in health {
+            obj.insert(k.clone(), v.to_json());
+        }
+        host.kv_set(KV_HEALTH, &Value::Object(obj))
+    }
+
+    fn load_events(&self, host: &Host) -> Vec<Value> {
+        js::array(&Self::kv_get_data(host, KV_EVENTS))
+    }
+
+    fn push_event(&self, host: &Host, kind: &str, wan: &str, detail: &str) {
+        let mut events = self.load_events(host);
+        events.insert(
+            0,
+            json!({
+                "at": now_ms(),
+                "kind": kind,
+                "wan": wan,
+                "detail": detail,
+            }),
+        );
+        events.truncate(MAX_EVENTS);
+        let _ = host.kv_set(KV_EVENTS, &Value::Array(events));
+    }
+
+    fn load_wan_core_status(&self, host: &Host) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        if let Ok(list) = host.call("plugins.resources.list", json!(["wan_core", "status"])) {
+            for rec in js::array(&list) {
+                let key = text(&rec, "key").to_string();
+                if !key.is_empty() {
+                    out.insert(key, g(&rec, "data").clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn list_links(host: &Host) -> Vec<Value> {
+        host.call("net.link.list", json!([]))
+            .map(|v| js::array(&v))
+            .unwrap_or_default()
+    }
+
+    fn resolve_lan_link(name: &str, links_cell: &OnceCell<Vec<Value>>, host: &Host) -> Option<LanLink> {
+        let links = links_cell.get_or_init(|| Self::list_links(host));
+        let link = links.iter().find(|l| text(l, "name") == name)?;
+        let ifindex = js::number(g(link, "index")) as u32;
+        if ifindex == 0 {
+            return None;
+        }
+        let mut out = LanLink {
+            ifindex,
+            mac: None,
+            ports: Vec::new(),
+        };
+        if text(link, "kind") != "bridge" {
+            return Some(out);
+        }
+        let router_mac = parse_mac_bytes(text(link, "mac"));
+        let mut ports: Vec<(String, u32)> = links
+            .iter()
+            .filter_map(|p| {
+                let master = js::number(g(p, "master_index")) as u32;
+                let idx = js::number(g(p, "index")) as u32;
+                let pname = text(p, "name");
+                (master == ifindex && idx > 0 && !pname.is_empty()).then(|| (pname.to_string(), idx))
+            })
+            .collect();
+        ports.sort();
+        if !ports.is_empty() {
+            out.mac = router_mac;
+            out.ports = ports;
+        }
+        Some(out)
+    }
+
+    fn resolve_wans(
+        &self,
+        host: &Host,
+        wans: &[(String, Value)],
+        health: &BTreeMap<String, WanHealth>,
+        links: &[Value],
+    ) -> Vec<(ResolvedWan, bool)> {
+        let wan_core = self.load_wan_core_status(host);
+        let link_by_name: BTreeMap<&str, &Value> = links.iter().map(|l| (text(l, "name"), l)).collect();
+
+        wans.iter()
+            .map(|(key, cfg)| {
+                let mut iface = text(cfg, "interface").to_string();
+                let mut source_ip = text(cfg, "source_ip").to_string();
+                let wan_id = text(cfg, "wan_id");
+                if !wan_id.is_empty() {
+                    if let Some(wc) = wan_core.get(wan_id) {
+                        if iface.is_empty() {
+                            for field in ["local_interface", "boundary_interface", "interface", "device"] {
+                                let cand = text(wc, field);
+                                if !cand.is_empty() {
+                                    iface = cand.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                        if source_ip.is_empty() {
+                            let ip = text(wc, "ipv4");
+                            if !ip.is_empty() {
+                                source_ip = ip.to_string();
+                            }
+                        }
+                    }
+                }
+                let link_up = if iface.is_empty() {
+                    false
+                } else {
+                    link_by_name
+                        .get(iface.as_str())
+                        .map(|l| js::is_true(g(l, "up")))
+                        .unwrap_or(false)
+                };
+                let h = health.get(key).cloned().unwrap_or_default();
+                let healthy = h.effective_healthy(link_up);
+                let slot = js::number(g(cfg, "slot")) as u64;
+                let resolved = ResolvedWan {
+                    key: key.clone(),
+                    name: text(cfg, "name").to_string(),
+                    enabled: flag(cfg, "enabled"),
+                    interface: iface,
+                    source_ip,
+                    slot,
+                    egress_id: egress_id_for_slot(slot),
+                    weight: (js::number(g(cfg, "weight")) as u64).max(1),
+                    tier: (js::number(g(cfg, "tier")) as u64).max(1),
+                    healthy,
+                    remark: text(cfg, "remark").to_string(),
+                };
+                (resolved, link_up)
+            })
+            .collect()
+    }
+
+    fn sync_egress_targets(&self, host: &Host, desired: &BTreeMap<String, Value>) -> Result<()> {
+        let mut want = desired.clone();
+        let mut ops = Vec::new();
+        for rec in host.resources_list(TARGETS_RES)? {
+            let key = text(&rec, "key").to_string();
+            match want.get(&key) {
+                None => ops.push(json!({"op": "delete", "resource": TARGETS_RES, "key": key})),
+                Some(data) => {
+                    if !js::is_false(g(&rec, "enabled")) && js::stable_json(g(&rec, "data")) == js::stable_json(data) {
+                        want.remove(&key);
+                    }
+                }
+            }
+        }
+        for (key, data) in want {
+            ops.push(json!({
+                "op": "set",
+                "resource": TARGETS_RES,
+                "key": key,
+                "data": data,
+                "enabled": true,
+            }));
+        }
+        if !ops.is_empty() {
+            host.call("resources.transaction", json!([ops, {"apply": true}]))?;
+        }
+        Ok(())
+    }
+
+    fn sync_hook_bindings(&self, host: &Host, interfaces: &[String]) -> Result<()> {
+        let data = json!({"hook_id": HOOK, "interfaces": interfaces});
+        let enabled = !interfaces.is_empty();
+        if let Some(current) = host.resources_get(HOOKS_RES, HOOK)? {
+            if !js::is_false(g(&current, "enabled")) == enabled
+                && (!enabled || js::stable_json(g(&current, "data")) == js::stable_json(&data))
+            {
+                return Ok(());
+            }
+        } else if !enabled {
+            return Ok(());
+        }
+        host.call("resources.set", json!([HOOKS_RES, HOOK, data, enabled, true]))?;
+        Ok(())
+    }
+
+    fn scan_map(host: &Host, map: &str) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        let mut cursor = String::new();
+        for _ in 0..64 {
+            let page = host.call("ebpf.mapScan", json!([OBJECT, map, {"cursor": cursor, "limit": 256}]))?;
+            for entry in js::array(g(&page, "entries")) {
+                out.insert(
+                    js::string(g(&entry, "key")).to_lowercase(),
+                    js::string(g(&entry, "value")).to_lowercase(),
+                );
+            }
+            cursor = js::string(js::or(g(&page, "cursor"), &json!("")));
+            if js::is_true(g(&page, "done")) || cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_sentinel(host: &Host) -> Result<u64> {
+        let val = host.call("ebpf.mapGet", json!([OBJECT, CONFIG_MAP, u32_le_hex(0)]))?;
+        let text_hex = js::string(js::or(&val, &json!("")));
+        if text_hex.len() < 16 {
+            return Ok(0);
+        }
+        let mut bytes = [0u8; 8];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&text_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+        }
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn saved_generation(host: &Host) -> u64 {
+        js::number(g(&Self::kv_get_data(host, KV_MAP_STATE), "generation")) as u64
+    }
+
+    fn write_maps(&mut self, host: &Host, compiled: &Compiled, saved_gen: u64) -> Result<u64> {
+        if !compiled.active && saved_gen == 0 {
+            self.map_written = Some((
+                compiled.policy_entries.clone(),
+                compiled.rings.clone(),
+                compiled.config_flags,
+                compiled.sticky_mode,
+                compiled.sticky_seed,
+            ));
+            self.generation = 0;
+            return Ok(0);
+        }
+
+        let desired_tuple = (
+            compiled.policy_entries.clone(),
+            compiled.rings.clone(),
+            compiled.config_flags,
+            compiled.sticky_mode,
+            compiled.sticky_seed,
+        );
+        if saved_gen > 0
+            && self.map_written.as_ref() == Some(&desired_tuple)
+            && Self::read_sentinel(host).ok() == Some(saved_gen)
+        {
+            return Ok(saved_gen);
+        }
+
+        let mut puts = Vec::new();
+        let mut deletes = Vec::new();
+
+        for map in POLICY_MAPS {
+            let current = Self::scan_map(host, map)?;
+            for ((m, key), value) in compiled.policy_entries.range((map.to_string(), String::new())..) {
+                if m != map {
+                    break;
+                }
+                if current.get(key) != Some(value) {
+                    puts.push(json!({"op": "put", "object": OBJECT, "map": map, "key": key, "value": value}));
+                }
+            }
+            for key in current.keys() {
+                if !compiled.policy_entries.contains_key(&(map.to_string(), key.clone())) {
+                    deletes.push(json!({"op": "delete", "object": OBJECT, "map": map, "key": key}));
+                }
+            }
+        }
+
+        // Diff `mwan_rings` slots (write only changed slots; zero retired pools).
+        let current_ring = Self::scan_map(host, RING_MAP).unwrap_or_default();
+        let zero_hex = u32_le_hex(0);
+        for (&pool_id, slots) in &compiled.rings {
+            for (slot_idx, &egress_id) in slots.iter().enumerate() {
+                let idx = ((pool_id as u32) << 8) | (slot_idx as u32);
+                let key = u32_le_hex(idx);
+                let val = u32_le_hex(egress_id);
+                if current_ring.get(&key) != Some(&val) {
+                    puts.push(json!({"op": "put", "object": OBJECT, "map": RING_MAP, "key": key, "value": val}));
+                }
+            }
+        }
+        for &prev_pid in self.prev_rings.keys() {
+            if !compiled.rings.contains_key(&prev_pid) {
+                for slot_idx in 0..RING_SLOTS {
+                    let idx = ((prev_pid as u32) << 8) | (slot_idx as u32);
+                    let key = u32_le_hex(idx);
+                    if current_ring.get(&key) != Some(&zero_hex) {
+                        puts.push(json!({"op": "put", "object": OBJECT, "map": RING_MAP, "key": key, "value": zero_hex}));
+                    }
+                }
+            }
+        }
+
+        let current_gen = Self::read_sentinel(host).unwrap_or(0);
+        let next_gen = if !compiled.active {
+            0
+        } else {
+            saved_gen.max(current_gen).saturating_add(1)
+        };
+        let cfg_val = encode_config_v1(
+            next_gen,
+            compiled.config_flags,
+            compiled.sticky_mode,
+            compiled.sticky_seed,
+            compiled.default_pool_id,
+        );
+
+        let mut ops = puts;
+        ops.extend(deletes);
+        ops.push(json!({
+            "op": "put",
+            "object": OBJECT,
+            "map": CONFIG_MAP,
+            "key": u32_le_hex(0),
+            "value": cfg_val,
+        }));
+
+        for chunk in ops.chunks(TX_LIMIT) {
+            host.call("ebpf.mapTransaction", json!([{"operations": chunk}]))?;
+        }
+
+        self.map_written = Some(desired_tuple);
+        self.generation = next_gen;
+        Ok(next_gen)
+    }
+
+    fn evict_egress_flows(host: &Host, egress_ids: &[u64]) -> usize {
+        let mut evicted = 0;
+        for &id in egress_ids {
+            if let Err(err) = host.call("dataplane.flows.evict", json!([{"egress_id": id}])) {
+                host.warn(&format!("Multi-WAN flow eviction for egress {id} failed: {err}"));
+            } else {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn own_egress_targets(host: &Host) -> Vec<Value> {
+        let list = host
+            .call("dataplane.egressTargets.list", json!([]))
+            .unwrap_or(Value::Null);
+        js::array(&list)
+            .into_iter()
+            .filter(|t| {
+                let pid = text(t, "plugin_id");
+                pid == "multiwan"
+                    || (pid.is_empty() && {
+                        let id = js::number(g(t, "egress_id")) as u64;
+                        (63001..=63999).contains(&id)
+                    })
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_status_snapshot(
+        &self,
+        host: &Host,
+        settings: &Value,
+        wans_cfg: &[(String, Value)],
+        resolved: &[(ResolvedWan, bool)],
+        rules: &[(String, Value)],
+        health: &BTreeMap<String, WanHealth>,
+        compiled: &Compiled,
+        read_only: bool,
+    ) -> Value {
+        let targets = Self::own_egress_targets(host);
+        let target_by_id: BTreeMap<u64, Value> = targets
+            .iter()
+            .map(|t| (js::number(g(t, "egress_id")) as u64, t.clone()))
+            .collect();
+
+        let wan_rows: Vec<Value> = wans_cfg
+            .iter()
+            .zip(resolved.iter())
+            .map(|((key, cfg), (res, link_up))| {
+                let h = health.get(key).cloned().unwrap_or_default();
+                let slots = compiled.pool0_shares.get(key).copied().unwrap_or(0);
+                let share_pct = ((slots as f64) * 1000.0 / (RING_SLOTS as f64)).round() / 10.0;
+                let target = target_by_id.get(&res.egress_id).cloned().unwrap_or(Value::Null);
+                let role = if !res.enabled {
+                    "disabled"
+                } else if !res.healthy {
+                    "down"
+                } else if compiled.active_wans.contains(key) {
+                    "active"
+                } else {
+                    "standby"
+                };
+                json!({
+                    "key": key,
+                    "name": res.name,
+                    "enabled": res.enabled,
+                    "interface": res.interface,
+                    "wan_id": text(cfg, "wan_id"),
+                    "source_ip": res.source_ip,
+                    "slot": res.slot,
+                    "egress_id": res.egress_id,
+                    "weight": res.weight,
+                    "tier": res.tier,
+                    "probe_mode": text(cfg, "probe_mode"),
+                    "probe_targets": g(cfg, "probe_targets"),
+                    "link_up": link_up,
+                    "healthy": res.healthy,
+                    "role": role,
+                    "ring_slots": slots,
+                    "share_percent": share_pct,
+                    "health": h.to_json(),
+                    "egress_target": target,
+                    "in_flight": self.in_flight.contains_key(key),
+                })
+            })
+            .collect();
+
+        let healthy_count = resolved.iter().filter(|(r, _)| r.enabled && r.healthy).count();
+        let enabled_wans = resolved.iter().filter(|(r, _)| r.enabled).count();
+        let active_rules = rules.iter().filter(|(_, r)| flag(r, "enabled")).count();
+
+        json!({
+            "enabled": flag(settings, "enabled"),
+            "active": compiled.active,
+            "flow_cache": "new_flows",
+            "read_only": read_only,
+            "sticky_mode": text(settings, "sticky_mode"),
+            "fail_policy": text(settings, "fail_policy"),
+            "active_tier": compiled.active_tier,
+            "active_wans": compiled.active_wans,
+            "healthy_wans": healthy_count,
+            "enabled_wans": enabled_wans,
+            "total_wans": wans_cfg.len(),
+            "active_rules": active_rules,
+            "total_rules": rules.len(),
+            "steer_interfaces": compiled.steer_interfaces,
+            "missing_interfaces": compiled.missing_interfaces,
+            "warnings": compiled.warnings,
+            "wans": wan_rows,
+            "targets": targets,
+            "updated_at": now_ms(),
+        })
+    }
+
+    fn write_status_resource(&self, host: &Host, summary: &Value) {
+        let _ = host.resources_set(STATUS_RES, STATUS_KEY, summary, true);
+    }
+
+    fn arm_timers(
+        &self,
+        host: &Host,
+        settings: &Value,
+        wans_cfg: &[(String, Value)],
+        health: &BTreeMap<String, WanHealth>,
+    ) {
+        if !flag(settings, "enabled") || wans_cfg.is_empty() {
+            let _ = host.timer_clear(TIMER_PROBE_TICK);
+            let _ = host.timer_clear(TIMER_MAP_CHECK);
+            return;
+        }
+        let now = now_ms();
+        let mut earliest: Option<u64> = None;
+        for (key, cfg) in wans_cfg {
+            if !flag(cfg, "enabled") {
+                continue;
+            }
+            if let Some(flight) = self.in_flight.get(key) {
+                let deadline = flight.started_at.saturating_add(flight.timeout_ms).saturating_add(PROBE_GRACE_MS);
+                earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
+                continue;
+            }
+            let interval_ms = effective_interval(cfg, settings) * 1000;
+            let last = health.get(key).map(|h| h.last_checked_at).unwrap_or(0);
+            let due = if last == 0 {
+                now.saturating_add(DEBOUNCE_MS)
+            } else {
+                last.saturating_add(interval_ms)
+            };
+            earliest = Some(earliest.map_or(due, |e| e.min(due)));
+        }
+        if let Some(target_ms) = earliest {
+            let delay = target_ms.saturating_sub(now).clamp(100, 86_400_000);
+            let _ = host.timer_set_timeout(TIMER_PROBE_TICK, delay, &json!({}));
+        } else {
+            let _ = host.timer_clear(TIMER_PROBE_TICK);
+        }
+        if self.active {
+            let _ = host.timer_set_interval(TIMER_MAP_CHECK, MAP_CHECK_MS, &json!({}));
+        } else {
+            let _ = host.timer_clear(TIMER_MAP_CHECK);
+        }
+    }
+
+    fn sync_all(&mut self, host: &Host, read_only: bool, strict: bool) -> Result<Value> {
+        let settings = self.load_settings(host)?;
+        let wans_cfg = self.load_wans(host, strict)?;
+        let wan_keys: BTreeSet<String> = wans_cfg.iter().map(|(k, _)| k.clone()).collect();
+        let rules = self.load_rules(host, &wan_keys, strict)?;
+        let mut health = self.load_health(host);
+        health.retain(|k, _| wan_keys.contains(k));
+
+        let links = Self::list_links(host);
+        let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+        let resolved_wans: Vec<ResolvedWan> = resolved_pairs.iter().map(|(r, _)| r.clone()).collect();
+
+        let links_cell = OnceCell::new();
+        let _ = links_cell.set(links);
+        let compiled = compile(&settings, &resolved_wans, &rules, &self.prev_rings, &|name| {
+            Self::resolve_lan_link(name, &links_cell, host)
+        });
+
+        let mut failed_egress = Vec::new();
+        let mut recovery_evict_egress = Vec::new();
+        let evict_fail = flag(&settings, "evict_on_failover");
+        let evict_rec = flag(&settings, "evict_on_recovery");
+        for w in &resolved_wans {
+            let was = self.prev_healthy.get(&w.key).copied();
+            if was == Some(true) && !w.healthy && evict_fail {
+                failed_egress.push(w.egress_id);
+            }
+        }
+        if evict_rec {
+            if let (Some(prev_t), Some(curr_t)) = (self.prev_active_tier, compiled.active_tier) {
+                if curr_t < prev_t {
+                    for w in &resolved_wans {
+                        if w.tier == prev_t {
+                            recovery_evict_egress.push(w.egress_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !read_only {
+            self.sync_egress_targets(host, &compiled.egress_targets)?;
+            let saved_gen = Self::saved_generation(host);
+            let written = match self.write_maps(host, &compiled, saved_gen) {
+                Ok(n) => Some(n),
+                Err(err) if not_loaded(&err) => None,
+                Err(err) => return Err(err),
+            };
+            self.sync_hook_bindings(host, &compiled.steer_interfaces)?;
+            let next_gen = match written {
+                Some(n) => n,
+                None if compiled.active => self.write_maps(host, &compiled, saved_gen)?,
+                None => saved_gen,
+            };
+            if next_gen != saved_gen {
+                host.kv_set(KV_MAP_STATE, &json!({"generation": next_gen}))?;
+            }
+            if !failed_egress.is_empty() {
+                Self::evict_egress_flows(host, &failed_egress);
+            }
+            if !recovery_evict_egress.is_empty() {
+                Self::evict_egress_flows(host, &recovery_evict_egress);
+            }
+        }
+
+        self.active = compiled.active;
+        self.prev_rings = compiled.rings.clone();
+        self.prev_active_tier = compiled.active_tier;
+        self.prev_healthy = resolved_wans.iter().map(|w| (w.key.clone(), w.healthy)).collect();
+
+        let summary = self.build_status_snapshot(
+            host,
+            &settings,
+            &wans_cfg,
+            &resolved_pairs,
+            &rules,
+            &health,
+            &compiled,
+            read_only,
+        );
+        if !read_only {
+            self.write_status_resource(host, &summary);
+            self.arm_timers(host, &settings, &wans_cfg, &health);
+        }
+        Ok(summary)
+    }
+
+    fn dispatch_due_probes(&mut self, host: &Host, force_wan: Option<&str>) -> Result<usize> {
+        let settings = self.load_settings(host)?;
+        if !flag(&settings, "enabled") && force_wan.is_none() {
+            return Ok(0);
+        }
+        let wans_cfg = self.load_wans(host, false)?;
+        let health = self.load_health(host);
+        let links = Self::list_links(host);
+        let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+        let now = now_ms();
+        let mut dispatched = 0usize;
+
+        for ((key, cfg), (res, _)) in wans_cfg.iter().zip(resolved_pairs.iter()) {
+            if let Some(target_key) = force_wan {
+                if key != target_key {
+                    continue;
+                }
+            } else if !res.enabled {
+                continue;
+            }
+            if let Some(flight) = self.in_flight.get(key) {
+                let deadline = flight.started_at.saturating_add(flight.timeout_ms).saturating_add(PROBE_GRACE_MS);
+                if now < deadline {
+                    continue;
+                }
+                self.in_flight.remove(key);
+            }
+
+            let interval_ms = effective_interval(cfg, &settings) * 1000;
+            let last = health.get(key).map(|h| h.last_checked_at).unwrap_or(0);
+            if force_wan.is_none() && last > 0 && now.saturating_sub(last) < interval_ms {
+                continue;
+            }
+
+            let timeout_ms = effective_timeout_ms(cfg, &settings);
+            self.next_probe_id = self.next_probe_id.saturating_add(1);
+            let probe_id = self.next_probe_id;
+            let job = json!({
+                "probe_id": probe_id,
+                "wan": key,
+                "interface": res.interface,
+                "source_ip": res.source_ip,
+                "probe_mode": text(cfg, "probe_mode"),
+                "probe_targets": g(cfg, "probe_targets"),
+                "probe_port": g(cfg, "probe_port"),
+                "expected_status": g(cfg, "expected_status"),
+                "resolver_ip": text(cfg, "resolver_ip"),
+                "timeout_ms": timeout_ms,
+            });
+            let worker_name = format!("probe_{key}");
+            match host.call("worker.dispatch", json!([worker_name, "onProbeRun", job])) {
+                Ok(_) => {
+                    self.in_flight.insert(
+                        key.clone(),
+                        InFlightProbe {
+                            id: probe_id,
+                            started_at: now,
+                            timeout_ms,
+                        },
+                    );
+                    dispatched += 1;
+                }
+                Err(err) => {
+                    host.warn(&format!("Failed to dispatch Multi-WAN probe for {key}: {err}"));
+                }
+            }
+        }
+        self.arm_timers(host, &settings, &wans_cfg, &health);
+        Ok(dispatched)
+    }
+
+    fn collect_probe_results(&mut self, host: &Host) -> Result<bool> {
+        let settings = self.load_settings(host)?;
+        let wans_cfg = self.load_wans(host, false)?;
+        let mut health = self.load_health(host);
+        let mut changed_health = false;
+        let mut state_transition = false;
+
+        for (key, cfg) in &wans_cfg {
+            let kv_key = format!("{KV_PROBE_RESULT_PREFIX}{key}");
+            let raw = Self::kv_get_data(host, &kv_key);
+            if !raw.is_object() {
+                continue;
+            }
+            let _ = host.kv_delete(&kv_key);
+            let probe_id = js::number(g(&raw, "probe_id")) as u64;
+            if let Some(flight) = self.in_flight.get(key) {
+                if flight.id == probe_id {
+                    self.in_flight.remove(key);
+                }
+            }
+            let outcome = ProbeOutcome {
+                ok: flag(&raw, "ok"),
+                rtt_ms: g(&raw, "rtt_ms").as_u64(),
+                target: text(&raw, "target").to_string(),
+                reason: text(&raw, "reason").to_string(),
+                error: text(&raw, "error").to_string(),
+                checked_at: js::number(g(&raw, "checked_at")) as u64,
+            };
+            let rise = effective_rise(cfg, &settings);
+            let fall = effective_fall(cfg, &settings);
+            let entry = health.entry(key.clone()).or_default();
+            if let Some((old_st, new_st)) = entry.apply_outcome(&outcome, rise, fall) {
+                state_transition = true;
+                let detail = if new_st == "down" {
+                    format!(
+                        "{old_st} -> down (reason: {}, target: {}, err: {})",
+                        outcome.reason, outcome.target, outcome.error
+                    )
+                } else {
+                    format!(
+                        "{old_st} -> up (target: {}, rtt: {}ms)",
+                        outcome.target,
+                        outcome.rtt_ms.unwrap_or(0)
+                    )
+                };
+                self.push_event(
+                    host,
+                    if new_st == "down" { "failover" } else { "recovery" },
+                    key,
+                    &detail,
+                );
+            }
+            changed_health = true;
+        }
+
+        if changed_health {
+            self.save_health(host, &health)?;
+            let _ = self.sync_all(host, false, false)?;
+        }
+        Ok(state_transition)
+    }
+
+    fn handle_probe_worker(&self, host: &Host, payload: &Value) -> Result<Outcome> {
+        let wan_key = text(payload, "wan");
+        let probe_id = js::number(g(payload, "probe_id")) as u64;
+        if wan_key.is_empty() {
+            return Ok(Outcome::Done);
+        }
+        let outcome = execute_probe_job(host, payload, now_ms());
+        let kv_key = format!("{KV_PROBE_RESULT_PREFIX}{wan_key}");
+        host.kv_set(
+            &kv_key,
+            &json!({
+                "probe_id": probe_id,
+                "ok": outcome.ok,
+                "rtt_ms": outcome.rtt_ms,
+                "target": outcome.target,
+                "reason": outcome.reason,
+                "error": outcome.error,
+                "checked_at": outcome.checked_at,
+            }),
+        )?;
+        let _ = host.timer_set_timeout(TIMER_PROBE_DONE, 10, &json!({}));
+        Ok(Outcome::Done)
+    }
+
+    fn handle_map_check(&mut self, host: &Host) -> Result<()> {
+        if !self.active || self.generation == 0 {
+            return Ok(());
+        }
+        let intact = self.map_written.is_some() && Self::read_sentinel(host).ok() == Some(self.generation);
+        if !intact {
+            self.map_written = None;
+            if let Err(err) = self.sync_all(host, false, false) {
+                host.error(&format!("Multi-WAN eBPF map repair failed: {err}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn list_candidate_interfaces(host: &Host) -> Value {
+        let links = Self::list_links(host);
+        let wan_core: Vec<Value> = host
+            .call("plugins.resources.list", json!(["wan_core", "status"]))
+            .map(|v| js::array(&v))
+            .unwrap_or_default();
+        let lan_core: Vec<Value> = host
+            .call("plugins.resources.list", json!(["lan_core", "status"]))
+            .map(|v| js::array(&v))
+            .unwrap_or_default();
+        let ifaces: Vec<Value> = links
+            .into_iter()
+            .filter(|l| {
+                let name = text(l, "name");
+                !name.is_empty() && name != "lo"
+            })
+            .map(|l| {
+                json!({
+                    "name": g(&l, "name"),
+                    "kind": js::or(g(&l, "kind"), &json!("")),
+                    "up": js::is_true(g(&l, "up")),
+                    "index": js::number(g(&l, "index")) as u32,
+                    "master_index": js::number(g(&l, "master_index")) as u32,
+                })
+            })
+            .collect();
+        json!({
+            "interfaces": ifaces,
+            "wan_core": wan_core,
+            "lan_core": lan_core,
+        })
+    }
+
+    fn handle_action(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
+        let ctx = &msg.ctx;
+        let action = js::text(g(g(ctx, "action"), "id"));
+        let payload = js::or(g(ctx, "payload"), &json!({})).clone();
+        let read_only = msg.request_read_only();
+
+        match action.as_str() {
+            "status" => {
+                let settings = self.load_settings(host)?;
+                let wans_cfg = self.load_wans(host, false)?;
+                let wan_keys: BTreeSet<String> = wans_cfg.iter().map(|(k, _)| k.clone()).collect();
+                let rules = self.load_rules(host, &wan_keys, false)?;
+                let health = self.load_health(host);
+                let links = Self::list_links(host);
+                let resolved_pairs = self.resolve_wans(host, &wans_cfg, &health, &links);
+                let resolved_wans: Vec<ResolvedWan> = resolved_pairs.iter().map(|(r, _)| r.clone()).collect();
+                let links_cell = OnceCell::new();
+                let _ = links_cell.set(links);
+                let compiled = compile(&settings, &resolved_wans, &rules, &self.prev_rings, &|name| {
+                    Self::resolve_lan_link(name, &links_cell, host)
+                });
+                let mut snap = self.build_status_snapshot(
+                    host,
+                    &settings,
+                    &wans_cfg,
+                    &resolved_pairs,
+                    &rules,
+                    &health,
+                    &compiled,
+                    read_only,
+                );
+                snap["events"] = Value::Array(self.load_events(host));
+                Ok(Outcome::Value(snap))
+            }
+            "interfaces" => Ok(Outcome::Value(Self::list_candidate_interfaces(host))),
+            "events" => Ok(Outcome::Value(json!({
+                "events": self.load_events(host),
+                "read_only": read_only,
+            }))),
+            "apply" => {
+                if read_only {
+                    return Err(read_only_error());
+                }
+                let summary = self.sync_all(host, false, true)?;
+                Ok(Outcome::Value(summary))
+            }
+            "probe_now" => {
+                if read_only {
+                    return Err(read_only_error());
+                }
+                let wan_key = text(&payload, "wan").trim().to_string();
+                let filter = if wan_key.is_empty() {
+                    None
+                } else {
+                    Some(normalize_key(&json!(wan_key), "wan")?)
+                };
+                if let Some(ref k) = filter {
+                    if host.resources_get(WANS_RES, k)?.is_none() {
+                        return Err(fail("multiwan_unknown_wan", &format!("Unknown WAN member: {k}")));
+                    }
+                }
+                let count = self.dispatch_due_probes(host, filter.as_deref())?;
+                Ok(Outcome::Value(json!({"dispatched": count, "wan": filter})))
+            }
+            "force_state" => {
+                if read_only {
+                    return Err(read_only_error());
+                }
+                let wan_key = normalize_key(g(&payload, "wan"), "wan")?;
+                if host.resources_get(WANS_RES, &wan_key)?.is_none() {
+                    return Err(fail("multiwan_unknown_wan", &format!("Unknown WAN member: {wan_key}")));
+                }
+                let mode = js::string(js::or(g(&payload, "mode"), &json!(""))).trim().to_lowercase();
+                if !matches!(mode.as_str(), "auto" | "up" | "down") {
+                    return Err(invalid("mode must be auto, up, or down"));
+                }
+                let mut health = self.load_health(host);
+                let entry = health.entry(wan_key.clone()).or_default();
+                entry.override_mode = mode.clone();
+                entry.last_transition_at = now_ms();
+                self.save_health(host, &health)?;
+                self.push_event(host, "override", &wan_key, &format!("manual override set to {mode}"));
+                let summary = self.sync_all(host, false, false)?;
+                Ok(Outcome::Value(summary))
+            }
+            "evict_flows" => {
+                if read_only {
+                    return Err(read_only_error());
+                }
+                let wan_key = text(&payload, "wan").trim().to_string();
+                let wans_cfg = self.load_wans(host, false)?;
+                let mut egress_ids = Vec::new();
+                if !wan_key.is_empty() {
+                    let norm = normalize_key(&json!(wan_key), "wan")?;
+                    let found = wans_cfg
+                        .iter()
+                        .find(|(k, _)| k == &norm)
+                        .ok_or_else(|| fail("multiwan_unknown_wan", &format!("Unknown WAN member: {norm}")))?;
+                    egress_ids.push(egress_id_for_slot(js::number(g(&found.1, "slot")) as u64));
+                } else {
+                    for (_, cfg) in &wans_cfg {
+                        egress_ids.push(egress_id_for_slot(js::number(g(cfg, "slot")) as u64));
+                    }
+                }
+                let evicted = Self::evict_egress_flows(host, &egress_ids);
+                self.push_event(
+                    host,
+                    "evict",
+                    if wan_key.is_empty() { "*" } else { &wan_key },
+                    &format!("manual flow eviction across {evicted} egress target(s)"),
+                );
+                Ok(Outcome::Value(json!({"evicted_targets": evicted, "egress_ids": egress_ids})))
+            }
+            "reset_health" => {
+                if read_only {
+                    return Err(read_only_error());
+                }
+                self.in_flight.clear();
+                host.kv_set(KV_HEALTH, &json!({}))?;
+                self.push_event(host, "reset", "*", "health counters and manual overrides cleared");
+                let summary = self.sync_all(host, false, false)?;
+                Ok(Outcome::Value(summary))
+            }
+            _ => Err(fail("unknown_action", &format!("Unknown Multi-WAN action: {action}"))),
+        }
+    }
+
+    fn handle_resource_apply(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
+        if msg.request_read_only() {
+            return Err(read_only_error());
+        }
+        let resource = js::text(g(g(&msg.ctx, "resource"), "id"));
+        if !matches!(resource.as_str(), SETTINGS_RES | WANS_RES | RULES_RES) {
+            return Ok(Outcome::Done);
+        }
+        // Strict validation guarantees malformed settings, slot collisions,
+        // unknown WAN references, and duplicate policy selectors fail fast.
+        let _ = self.sync_all(host, false, true)?;
+        Ok(Outcome::Done)
+    }
+
+    fn handle_deactivate(&mut self, host: &Host) -> Result<Outcome> {
+        for timer in [TIMER_RECONCILE, TIMER_PROBE_TICK, TIMER_PROBE_DONE, TIMER_MAP_CHECK] {
+            let _ = host.timer_clear(timer);
+        }
+        self.in_flight.clear();
+        self.active = false;
+        let _ = self.sync_hook_bindings(host, &[]);
+        let _ = self.sync_egress_targets(host, &BTreeMap::new());
+        let empty = compile(&default_settings(), &[], &[], &BTreeMap::new(), &|_| None);
+        let _ = self.write_maps(host, &empty, self.generation);
+        let _ = host.kv_set(KV_MAP_STATE, &json!({"generation": 0}));
+        Ok(Outcome::Done)
+    }
+}
+
+impl Plugin for MultiWanPlugin {
+    fn create(_host: &Host, _config: &Value) -> Result<Self> {
+        Ok(Self::default())
+    }
+
+    fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
+        let ctx = &msg.ctx;
+        match msg.handler.as_str() {
+            "onReconcile" => {
+                let ro = msg.request_read_only();
+                let _ = self.sync_all(host, ro, false)?;
+                Ok(Outcome::Done)
+            }
+            "onDeactivate" => self.handle_deactivate(host),
+            "onResourceApply" => self.handle_resource_apply(host, msg),
+            "onAction" => self.handle_action(host, msg),
+            "onProbeRun" => {
+                let payload = js::or(g(ctx, "payload"), &json!({})).clone();
+                self.handle_probe_worker(host, &payload)
+            }
+            "onTimer" => {
+                if msg.request_read_only() {
+                    return Ok(Outcome::Done);
+                }
+                let name = js::text(g(g(ctx, "timer"), "name"));
+                match name.as_str() {
+                    TIMER_RECONCILE => {
+                        let _ = self.sync_all(host, false, false)?;
+                    }
+                    TIMER_PROBE_TICK => {
+                        let _ = self.collect_probe_results(host)?;
+                        let _ = self.dispatch_due_probes(host, None)?;
+                    }
+                    TIMER_PROBE_DONE => {
+                        let _ = self.collect_probe_results(host)?;
+                    }
+                    TIMER_MAP_CHECK => {
+                        self.handle_map_check(host)?;
+                    }
+                    _ => {}
+                }
+                Ok(Outcome::Done)
+            }
+            "onNetEvent" => {
+                if !msg.request_read_only() {
+                    let _ = arm_once(host, TIMER_RECONCILE, DEBOUNCE_MS);
+                }
+                Ok(Outcome::Done)
+            }
+            "onRecordEvent" => {
+                if !msg.request_read_only() {
+                    let relevant = events(ctx).iter().any(|ev| {
+                        let pid = js::text(js::or(g(ev, "plugin_id"), g(g(ev, "payload"), "plugin_id")));
+                        let res = js::text(js::or(g(ev, "resource"), g(g(ev, "payload"), "resource_id")));
+                        matches!(pid.as_str(), "wan_core" | "lan_core") && res == "status"
+                    });
+                    if relevant {
+                        let _ = arm_once(host, TIMER_RECONCILE, DEBOUNCE_MS);
+                    }
+                }
+                Ok(Outcome::Done)
+            }
+            "onUpgradeSnapshot" => Ok(Outcome::Value(json!({
+                "generation": self.generation,
+                "active": self.active,
+            }))),
+            "onUpgradeRestore" => {
+                let st = g(g(ctx, "upgrade"), "state");
+                if st.is_object() {
+                    self.generation = js::number(g(st, "generation")) as u64;
+                    self.active = flag(st, "active");
+                }
+                Ok(Outcome::Done)
+            }
+            _ => Ok(Outcome::Unhandled),
+        }
+    }
+}
+
+export_plugin!(MultiWanPlugin, "multiwan");

@@ -2777,6 +2777,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "veer-plugin-multiwan"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "veer-plugin",
+]
+
+[[package]]
 name = "veer-plugin-packet-observer"
 version = "0.2.1"
 dependencies = [

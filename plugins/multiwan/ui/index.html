@@ -1,0 +1,1157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multi-WAN</title>
+  <style>
+    /* Multi-WAN */
+    .mwan-form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; align-items: end; }
+    .mwan-form-grid > .mwan-wide { grid-column: span 2; }
+    .mwan-form-grid > .mwan-full { grid-column: 1 / -1; }
+    .mwan-check { display: flex; align-items: center; min-height: 32px; }
+    .mwan-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    .mwan-editor { display: grid; gap: 14px; padding: 14px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); margin-top: 12px; }
+    .mwan-editor[hidden] { display: none; }
+    .mwan-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+    .mwan-row-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+    .mwan-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
+    .mwan-note {
+      margin: 8px 0 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
+      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
+    }
+    .mwan-note.is-ok { background: var(--veer-ok-bg, rgba(22, 163, 74, .12)); color: var(--veer-ok, #16a34a); }
+    .mwan-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
+    .mwan-bar-wrap { display: flex; width: 100%; height: 10px; border-radius: 999px; overflow: hidden; background: var(--veer-border); margin-top: 10px; }
+    .mwan-bar-seg { height: 100%; transition: width .2s ease; }
+    .mwan-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: var(--veer-fs-xs); color: var(--veer-muted); }
+    .mwan-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+    .mwan-hints { margin: 10px 0 0; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    @media (max-width: 960px) {
+      .mwan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 620px) {
+      .mwan-form-grid { grid-template-columns: minmax(0, 1fr); }
+      .mwan-form-grid > .mwan-wide { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+  <script>
+    (function () {
+      const F = window.VeerPluginHost;
+      if (!F) {
+        document.body.textContent = 'VeerPluginHost is not available.';
+        return;
+      }
+      const notify = F.notify || F.toast;
+      const notifyError = F.notifyError || F.toastError;
+
+      const messages = {
+        'zh-CN': {
+          'desc': '多 WAN 负载均衡、故障自动切换与策略路由。基于 TC new_flows 钩子（保留 TC 连接缓存 flow_cache）与 egress_target_plans 实现权重分发、源哈希粘性及 ping/TCP/HTTP 健康探测。',
+          'readonly.banner': '只读模式已开启：可以查看健康状态、分流权重与事件日志，写操作已锁定。如需修改请运行 veer readonly off。',
+          'kpi.state': '运行状态',
+          'kpi.healthy': '健康 / 启用 WAN',
+          'kpi.tier': '当前活跃层级',
+          'kpi.rules': '策略规则',
+          'kpi.flowCache': 'TC 连接缓存',
+          'state.active': '运行中',
+          'state.standby': '待机',
+          'state.disabled': '已停用',
+          'state.down': '故障',
+          'state.up': '正常',
+          'state.unknown': '探测中',
+          'state.preserved': '已保留 (new_flows)',
+          'wans.title': 'WAN 成员与健康探测',
+          'wans.desc': '同层级（Tier）内按权重比例分配 256 槽一致性哈希环；最低层级全部故障时自动切换至更高层级备用线路。',
+          'wans.empty': '还没有配置 WAN 成员。点击“添加 WAN”创建第一条出口线路。',
+          'wans.new': '添加 WAN 成员',
+          'wans.edit': '编辑 WAN：{{key}}',
+          'rules.title': '策略路由规则',
+          'rules.desc': '按固定数据面优先级匹配：目标 IPv4 CIDR -> 来源 MAC -> 来源 IPv4 CIDR -> 入站接口 -> 默认活跃池。',
+          'rules.empty': '暂无策略路由规则，所有受管 LAN 流量均走默认权重池。',
+          'rules.new': '添加策略规则',
+          'rules.edit': '编辑策略规则：{{key}}',
+          'settings.title': '全局负载与切换设置',
+          'settings.desc': '配置受管 LAN 口、哈希粘性模式、全故障策略与默认探测阈值。',
+          'events.title': '故障切换与状态事件',
+          'events.desc': '最近 50 条健康状态切换、手动排空与流驱逐记录。',
+          'events.empty': '暂无状态切换事件。',
+          'col.wan': '成员 / 出口',
+          'col.tierWeight': '层级 / 权重',
+          'col.share': '哈希份额',
+          'col.probe': '健康探测',
+          'col.health': '状态 / 延迟',
+          'col.traffic': '出口流量',
+          'col.actions': '操作',
+          'col.rule': '规则 / 优先级',
+          'col.match': '匹配条件',
+          'col.target': '转发动作',
+          'col.state': '状态',
+          'col.time': '时间',
+          'col.kind': '类型',
+          'col.detail': '详情',
+          'field.enabled': '启用 Multi-WAN',
+          'field.lanInterfaces': '受管 LAN 接口（逗号分隔，如 br-lan）',
+          'field.stickyMode': '粘性哈希模式',
+          'field.stickySeed': '哈希种子',
+          'field.failPolicy': '全部 WAN 故障策略',
+          'field.evictFailover': 'WAN 故障时立即驱逐旧连接',
+          'field.evictRecovery': '高优先级恢复时驱逐备用线路连接',
+          'field.probeInterval': '默认探测间隔 (秒)',
+          'field.probeTimeout': '默认探测超时 (ms)',
+          'field.probeRise': '恢复阈值 (连续成功)',
+          'field.probeFall': '故障阈值 (连续失败)',
+          'field.wanKey': '成员标识 (如 wan1)',
+          'field.name': '显示名称',
+          'field.wanEnabled': '启用该 WAN',
+          'field.interface': 'Linux 出口网卡 (如 eth0 / pppoe0)',
+          'field.wanId': '或关联 wan_core 状态 ID',
+          'field.sourceIp': 'SNAT 源 IPv4 (可空自动)',
+          'field.slot': '出口槽位 (1-16, 映射 63001-63016)',
+          'field.weight': '权重 (1-100)',
+          'field.tier': '优先级层级 (1 最高 - 8 备用)',
+          'field.probeMode': '探测协议',
+          'field.probeTargets': '探测目标 (最多 4 个，逗号分隔)',
+          'field.probePort': 'TCP 默认端口',
+          'field.expectedStatus': 'HTTP 期望状态码 (0 = 任意 2xx/3xx)',
+          'field.resolverIp': '探测 DNS IPv4 (可选)',
+          'field.remark': '备注',
+          'field.ruleKey': '规则标识 (如 bank-wan1)',
+          'field.ruleEnabled': '启用规则',
+          'field.priority': '显示优先级 (1-1000)',
+          'field.matchType': '匹配类型',
+          'field.matchValue': '匹配值 (CIDR / MAC / 接口)',
+          'field.action': '动作',
+          'field.targetWan': '指定 WAN 成员',
+          'field.fallback': '目标不可用时回退',
+          'field.poolWans': '自定义池成员 (逗号分隔，留空用默认池)',
+          'sticky.src_ip': '源 IP 粘性 (推荐，网银/会话稳定)',
+          'sticky.src_dst': '源 + 目标 IP 哈希',
+          'sticky.five_tuple': '五元组每连接均衡',
+          'fail.fallback': '回退核心默认 Egress NAT',
+          'fail.blackhole': 'Fail-closed 黑洞丢弃 (63999)',
+          'probe.ping': 'ICMP Ping',
+          'probe.tcp': 'TCP 连接探测',
+          'probe.http': 'HTTP/HTTPS 探测',
+          'probe.link': '仅网卡链路状态',
+          'match.dest_cidr': '目标 IPv4 CIDR',
+          'match.mac': '来源客户端 MAC',
+          'match.source_cidr': '来源 IPv4 CIDR',
+          'match.interface': '入站 LAN 接口',
+          'act.wan': '固定走指定 WAN',
+          'act.pool': '走加权均衡池',
+          'act.direct': '直连核心默认出口',
+          'act.blackhole': '黑洞丢弃',
+          'fb.pool': '回退默认活跃池',
+          'fb.direct': '回退核心默认出口',
+          'fb.blackhole': '严格锁定 (故障即丢弃)',
+          'action.saveSettings': '保存设置',
+          'action.refresh': '刷新',
+          'action.probeAll': '立即全部探测',
+          'action.evictAll': '驱逐全部流',
+          'action.resetHealth': '重置健康状态',
+          'action.addWan': '添加 WAN',
+          'action.addRule': '添加规则',
+          'action.save': '保存',
+          'action.cancel': '取消',
+          'action.edit': '编辑',
+          'action.delete': '删除',
+          'action.probe': '探测',
+          'action.drain': '排空',
+          'action.forceUp': '强制正常',
+          'action.auto': '恢复自动',
+          'action.evict': '驱逐流',
+          'hint.interop': '优先级说明：multiwan 挂在 pre_forward priority 110，vpn_core 挂在 priority 150；同 LAN 共存时，multiwan 决定默认 WAN，vpn_core 规则仍可按客户端覆盖到 VPN 出口。',
+          'toast.saved': '已保存并应用 Multi-WAN 配置。',
+          'toast.deleted': '已删除记录并重新编译分流表。',
+          'toast.probed': '已下发 {{count}} 项健康探测任务。',
+          'toast.evicted': '已驱逐 {{count}} 个出口目标的活跃连接。',
+          'toast.override': '已更新 WAN 手动状态覆盖。',
+          'toast.reset': '已重置所有 WAN 健康计数与覆盖。',
+          'confirm.deleteWan': '确认删除 WAN 成员 {{key}}？若仍有策略规则引用该 WAN，删除会被拒绝。',
+          'confirm.deleteRule': '确认删除策略路由规则 {{key}}？',
+          'error.key': '标识须为 1-32 位小写字母、数字、- 或 _，且以字母或数字开头。',
+          'error.lanRequired': '启用 Multi-WAN 时必须填写至少一个 LAN 接口。',
+          'error.ifaceOrWan': '请填写 Linux 网卡名称或关联 wan_core 状态 ID。',
+          'error.slot': '出口槽位必须为 1-16 的整数。',
+          'error.weight': '权重必须为 1-100 的整数。',
+          'error.tier': '层级必须为 1-8 的整数。',
+          'error.targets': '非 link 探测模式必须提供 1-4 个探测目标。',
+          'error.probeParams': '探测间隔 (5-3600)、超时 (200-15000) 或阈值 (1-20) 超出范围。',
+          'error.matchValue': '匹配值格式无效（请检查 IPv4 CIDR、MAC 地址或接口名）。',
+          'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。'
+        },
+        'en-US': {
+          'desc': 'Multi-WAN weighted load balancing, automatic failover and policy routing on TC new_flows hooks (preserving TC flow_cache) and egress_target_plans with ping/TCP/HTTP health probing.',
+          'readonly.banner': 'Read-only mode is active: health, traffic shares and event history remain visible while write operations are locked. Run veer readonly off to edit.',
+          'kpi.state': 'Status',
+          'kpi.healthy': 'Healthy / Enabled WANs',
+          'kpi.tier': 'Active Tier',
+          'kpi.rules': 'Policy Rules',
+          'kpi.flowCache': 'TC Flow Cache',
+          'state.active': 'Active',
+          'state.standby': 'Standby',
+          'state.disabled': 'Disabled',
+          'state.down': 'Down',
+          'state.up': 'Up',
+          'state.unknown': 'Probing',
+          'state.preserved': 'Preserved (new_flows)',
+          'wans.title': 'WAN Members & Health Probing',
+          'wans.desc': 'WANs in the lowest healthy tier share a 256-slot minimal-churn weighted ring; backup tiers take over automatically when all lower-tier WANs fail.',
+          'wans.empty': 'No WAN members configured yet. Click "Add WAN" to create an uplink.',
+          'wans.new': 'Add WAN Member',
+          'wans.edit': 'Edit WAN: {{key}}',
+          'rules.title': 'Policy Routing Rules',
+          'rules.desc': 'Deterministic dataplane lookup order: Dest IPv4 CIDR -> Source MAC -> Source IPv4 CIDR -> Ingress Interface -> Default Active Pool.',
+          'rules.empty': 'No policy routing rules configured; all steered LAN traffic uses the default weighted pool.',
+          'rules.new': 'Add Policy Rule',
+          'rules.edit': 'Edit Policy Rule: {{key}}',
+          'settings.title': 'Global Load-Balance & Failover Settings',
+          'settings.desc': 'Configure steered LAN interfaces, stickiness hash mode, all-down behavior and default probe thresholds.',
+          'events.title': 'Failover & Health Events',
+          'events.desc': 'Last 50 health transitions, manual overrides and flow evictions.',
+          'events.empty': 'No failover or health transition events yet.',
+          'col.wan': 'Member / Interface',
+          'col.tierWeight': 'Tier / Weight',
+          'col.share': 'Hash Share',
+          'col.probe': 'Health Probe',
+          'col.health': 'State / RTT',
+          'col.traffic': 'Egress Traffic',
+          'col.actions': 'Actions',
+          'col.rule': 'Rule / Priority',
+          'col.match': 'Match',
+          'col.target': 'Action',
+          'col.state': 'State',
+          'col.time': 'Time',
+          'col.kind': 'Type',
+          'col.detail': 'Detail',
+          'field.enabled': 'Enable Multi-WAN',
+          'field.lanInterfaces': 'Steered LAN Interfaces (comma-separated, e.g. br-lan)',
+          'field.stickyMode': 'Stickiness Hash Mode',
+          'field.stickySeed': 'Hash Seed',
+          'field.failPolicy': 'All-WANs-Down Policy',
+          'field.evictFailover': 'Evict active flows immediately on WAN failover',
+          'field.evictRecovery': 'Evict backup flows on higher-tier recovery',
+          'field.probeInterval': 'Default Probe Interval (s)',
+          'field.probeTimeout': 'Default Probe Timeout (ms)',
+          'field.probeRise': 'Rise Threshold (successes)',
+          'field.probeFall': 'Fall Threshold (failures)',
+          'field.wanKey': 'Member Key (e.g. wan1)',
+          'field.name': 'Display Name',
+          'field.wanEnabled': 'Enable this WAN',
+          'field.interface': 'Linux Egress Interface (e.g. eth0 / pppoe0)',
+          'field.wanId': 'Or linked wan_core Status ID',
+          'field.sourceIp': 'SNAT Source IPv4 (optional)',
+          'field.slot': 'Egress Slot (1-16 -> 63001-63016)',
+          'field.weight': 'Weight (1-100)',
+          'field.tier': 'Priority Tier (1 highest - 8 backup)',
+          'field.probeMode': 'Probe Protocol',
+          'field.probeTargets': 'Probe Targets (up to 4, comma-separated)',
+          'field.probePort': 'Default TCP Port',
+          'field.expectedStatus': 'Expected HTTP Status (0 = any 2xx/3xx)',
+          'field.resolverIp': 'Probe DNS IPv4 (optional)',
+          'field.remark': 'Remark',
+          'field.ruleKey': 'Rule Key (e.g. bank-wan1)',
+          'field.ruleEnabled': 'Enable Rule',
+          'field.priority': 'Display Priority (1-1000)',
+          'field.matchType': 'Match Type',
+          'field.matchValue': 'Match Value (CIDR / MAC / Interface)',
+          'field.action': 'Action',
+          'field.targetWan': 'Target WAN Member',
+          'field.fallback': 'Fallback when Unavailable',
+          'field.poolWans': 'Custom Pool WANs (comma-separated, empty = default)',
+          'sticky.src_ip': 'Source IP Sticky (recommended for sessions)',
+          'sticky.src_dst': 'Source + Dest IP Hash',
+          'sticky.five_tuple': '5-Tuple Per-Flow Balance',
+          'fail.fallback': 'Fall back to core default Egress NAT',
+          'fail.blackhole': 'Fail-closed Blackhole (63999)',
+          'probe.ping': 'ICMP Ping',
+          'probe.tcp': 'TCP Connect Probe',
+          'probe.http': 'HTTP/HTTPS Probe',
+          'probe.link': 'Link Carrier Only',
+          'match.dest_cidr': 'Dest IPv4 CIDR',
+          'match.mac': 'Source Client MAC',
+          'match.source_cidr': 'Source IPv4 CIDR',
+          'match.interface': 'Ingress LAN Interface',
+          'act.wan': 'Pin to WAN',
+          'act.pool': 'Weighted Pool',
+          'act.direct': 'Direct (Core Default)',
+          'act.blackhole': 'Blackhole Drop',
+          'fb.pool': 'Fall back to Active Pool',
+          'fb.direct': 'Fall back to Core Default',
+          'fb.blackhole': 'Fail-closed (Drop)',
+          'action.saveSettings': 'Save Settings',
+          'action.refresh': 'Refresh',
+          'action.probeAll': 'Probe All Now',
+          'action.evictAll': 'Evict All Flows',
+          'action.resetHealth': 'Reset Health',
+          'action.addWan': 'Add WAN',
+          'action.addRule': 'Add Rule',
+          'action.save': 'Save',
+          'action.cancel': 'Cancel',
+          'action.edit': 'Edit',
+          'action.delete': 'Delete',
+          'action.probe': 'Probe',
+          'action.drain': 'Drain',
+          'action.forceUp': 'Force Up',
+          'action.auto': 'Auto',
+          'action.evict': 'Evict Flows',
+          'hint.interop': 'Hook priority: multiwan runs at pre_forward priority 110 and vpn_core at 150. When sharing a LAN, multiwan selects the default WAN while vpn_core can still steer specific clients to a VPN exit.',
+          'toast.saved': 'Multi-WAN configuration saved and applied.',
+          'toast.deleted': 'Record deleted and routing tables recompiled.',
+          'toast.probed': 'Dispatched {{count}} health probe(s).',
+          'toast.evicted': 'Evicted active flows across {{count}} egress target(s).',
+          'toast.override': 'Updated manual WAN state override.',
+          'toast.reset': 'Reset all WAN health counters and overrides.',
+          'confirm.deleteWan': 'Delete WAN member {{key}}? Deletion is blocked if a policy rule still references it.',
+          'confirm.deleteRule': 'Delete policy routing rule {{key}}?',
+          'error.key': 'Key must be 1-32 lowercase letters, digits, - or _, starting with a letter or digit.',
+          'error.lanRequired': 'Specify at least one LAN interface when enabling Multi-WAN.',
+          'error.ifaceOrWan': 'Provide a Linux egress interface or a linked wan_core status ID.',
+          'error.slot': 'Egress slot must be an integer between 1 and 16.',
+          'error.weight': 'Weight must be an integer between 1 and 100.',
+          'error.tier': 'Priority tier must be an integer between 1 and 8.',
+          'error.targets': 'Provide 1 to 4 probe targets for ping, TCP or HTTP probing.',
+          'error.probeParams': 'Probe interval (5-3600), timeout (200-15000) or thresholds (1-20) out of range.',
+          'error.matchValue': 'Invalid match value (check IPv4 CIDR, MAC address, or interface name).',
+          'error.targetWan': 'Select a target WAN member when action is Pin to WAN.'
+        }
+      };
+
+      // ---- pure helpers (tested by test-ui.test.js)
+      const STATUS_REFRESH_MS = 5000;
+      const SETTINGS_KEY = 'default';
+      const RING_COLORS = ['#2563eb', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#4f46e5', '#0d9488'];
+
+      function splitList(raw) {
+        return String(raw || '').split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+      }
+
+      function validKey(raw) {
+        return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(String(raw || '').trim());
+      }
+
+      function validIpv4Cidr(raw) {
+        const parts = String(raw || '').trim().split('/');
+        if (parts.length > 2) return false;
+        const octets = parts[0].split('.');
+        if (octets.length !== 4) return false;
+        for (let i = 0; i < 4; i++) {
+          if (!/^\d+$/.test(octets[i])) return false;
+          const n = Number(octets[i]);
+          if (n < 0 || n > 255) return false;
+        }
+        if (parts.length === 2) {
+          if (!/^\d+$/.test(parts[1])) return false;
+          const p = Number(parts[1]);
+          if (p < 0 || p > 32) return false;
+        }
+        return true;
+      }
+
+      function validMac(raw) {
+        const norm = String(raw || '').trim().toLowerCase().replace(/-/g, ':');
+        const parts = norm.split(':');
+        if (parts.length !== 6) return false;
+        if (!parts.every(function (p) { return /^[0-9a-f]{2}$/.test(p); })) return false;
+        const first = parseInt(parts[0], 16);
+        if ((first & 1) === 1 || parts.every(function (p) { return p === '00'; })) return false;
+        return true;
+      }
+
+      function validIface(raw) {
+        const s = String(raw || '').trim();
+        return s.length >= 1 && s.length <= 15 && s !== 'lo' && !s.startsWith('.') && /^[a-zA-Z0-9_.:-]+$/.test(s);
+      }
+
+      function formatBytes(n) {
+        const v = Number(n || 0);
+        if (!Number.isFinite(v) || v <= 0) return '0 B';
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+        let idx = 0;
+        let cur = v;
+        while (cur >= 1024 && idx < units.length - 1) {
+          cur /= 1024;
+          idx += 1;
+        }
+        return (cur >= 100 || idx === 0 ? cur.toFixed(0) : cur.toFixed(1)) + ' ' + units[idx];
+      }
+
+      function buildSettingsPayload(form, translate) {
+        const enabled = form.enabled === true;
+        const lan_interfaces = splitList(form.lan_interfaces);
+        if (enabled && lan_interfaces.length === 0) {
+          throw new Error(translate('error.lanRequired'));
+        }
+        const probe_interval_seconds = Number(String(form.probe_interval_seconds || '15').trim());
+        const probe_timeout_ms = Number(String(form.probe_timeout_ms || '3000').trim());
+        const probe_rise = Number(String(form.probe_rise || '2').trim());
+        const probe_fall = Number(String(form.probe_fall || '3').trim());
+        const sticky_seed = Number(String(form.sticky_seed || '0').trim());
+        if (
+          !Number.isInteger(probe_interval_seconds) || probe_interval_seconds < 5 || probe_interval_seconds > 3600 ||
+          !Number.isInteger(probe_timeout_ms) || probe_timeout_ms < 200 || probe_timeout_ms > 15000 ||
+          !Number.isInteger(probe_rise) || probe_rise < 1 || probe_rise > 20 ||
+          !Number.isInteger(probe_fall) || probe_fall < 1 || probe_fall > 20 ||
+          !Number.isInteger(sticky_seed) || sticky_seed < 0 || sticky_seed > 4294967295
+        ) {
+          throw new Error(translate('error.probeParams'));
+        }
+        return {
+          enabled: enabled,
+          lan_interfaces: lan_interfaces,
+          sticky_mode: String(form.sticky_mode || 'src_ip'),
+          sticky_seed: sticky_seed,
+          fail_policy: String(form.fail_policy || 'fallback'),
+          evict_on_failover: form.evict_on_failover !== false,
+          evict_on_recovery: form.evict_on_recovery === true,
+          probe_interval_seconds: probe_interval_seconds,
+          probe_timeout_ms: probe_timeout_ms,
+          probe_rise: probe_rise,
+          probe_fall: probe_fall
+        };
+      }
+
+      function buildWanPayload(form, translate) {
+        const key = String(form.key || '').trim().toLowerCase();
+        if (!validKey(key)) throw new Error(translate('error.key'));
+        const iface = String(form.interface || '').trim();
+        const wan_id = String(form.wan_id || '').trim();
+        if (!iface && !wan_id) throw new Error(translate('error.ifaceOrWan'));
+        const slot = Number(String(form.slot || '1').trim());
+        if (!Number.isInteger(slot) || slot < 1 || slot > 16) throw new Error(translate('error.slot'));
+        const weight = Number(String(form.weight || '10').trim());
+        if (!Number.isInteger(weight) || weight < 1 || weight > 100) throw new Error(translate('error.weight'));
+        const tier = Number(String(form.tier || '1').trim());
+        if (!Number.isInteger(tier) || tier < 1 || tier > 8) throw new Error(translate('error.tier'));
+        const probe_mode = String(form.probe_mode || 'ping');
+        const probe_targets = splitList(form.probe_targets);
+        if (probe_mode !== 'link' && (probe_targets.length === 0 || probe_targets.length > 4)) {
+          throw new Error(translate('error.targets'));
+        }
+        const probe_port = Number(String(form.probe_port || '443').trim()) || 443;
+        const expected_status = Number(String(form.expected_status || '0').trim()) || 0;
+        return {
+          key: key,
+          data: {
+            name: String(form.name || '').trim() || key,
+            enabled: form.enabled !== false,
+            interface: iface,
+            wan_id: wan_id,
+            source_ip: String(form.source_ip || '').trim(),
+            slot: slot,
+            weight: weight,
+            tier: tier,
+            probe_mode: probe_mode,
+            probe_targets: probe_targets,
+            probe_port: probe_port,
+            expected_status: expected_status,
+            resolver_ip: String(form.resolver_ip || '').trim(),
+            interval_seconds: 0,
+            timeout_ms: 0,
+            rise: 0,
+            fall: 0,
+            remark: String(form.remark || '').trim()
+          }
+        };
+      }
+
+      function buildRulePayload(form, translate) {
+        const key = String(form.key || '').trim().toLowerCase();
+        if (!validKey(key)) throw new Error(translate('error.key'));
+        const match_type = String(form.match_type || 'source_cidr');
+        const match_value = String(form.match_value || '').trim();
+        const okMatch = match_type === 'mac' ? validMac(match_value)
+          : match_type === 'interface' ? validIface(match_value)
+          : validIpv4Cidr(match_value);
+        if (!okMatch) throw new Error(translate('error.matchValue'));
+        const action = String(form.action || 'wan');
+        const target_wan = String(form.target_wan || '').trim().toLowerCase();
+        if (action === 'wan' && !validKey(target_wan)) throw new Error(translate('error.targetWan'));
+        const priority = Math.max(1, Math.min(1000, Number(String(form.priority || '100').trim()) || 100));
+        return {
+          key: key,
+          data: {
+            name: String(form.name || '').trim() || key,
+            enabled: form.enabled !== false,
+            priority: priority,
+            match_type: match_type,
+            match_value: match_type === 'mac' ? match_value.toLowerCase().replace(/-/g, ':') : match_value,
+            action: action,
+            target_wan: action === 'wan' ? target_wan : '',
+            fallback: String(form.fallback || (action === 'pool' ? 'direct' : 'pool')),
+            pool_wans: action === 'pool' ? splitList(form.pool_wans).map(function (s) { return s.toLowerCase(); }) : [],
+            remark: String(form.remark || '').trim()
+          }
+        };
+      }
+
+      // ---- UI state & elements
+      function T(key, params) { return F.t(messages, key, params); }
+      function readOnly() { return F.readOnly === true; }
+
+      const textBindings = [];
+      function bindText(el, key, params) {
+        textBindings.push({ el: el, key: key, params: params });
+        el.textContent = T(key, params);
+        return el;
+      }
+
+      function cardHead(titleKey, descKey, actionsNode) {
+        const left = F.h('div', null, [
+          bindText(F.h('h2', { className: 'veer-card-title' }), titleKey),
+          bindText(F.h('p', { className: 'veer-card-desc' }), descKey)
+        ]);
+        return F.h('div', { className: 'veer-card-head' }, actionsNode ? [left, actionsNode] : [left]);
+      }
+
+      function fieldBox(labelKey, input, extraClass) {
+        const cls = 'veer-field' + (extraClass ? ' ' + extraClass : '');
+        return F.h('div', { className: cls }, [bindText(F.h('label'), labelKey), input]);
+      }
+
+      let statusData = { wans: [], events: [], warnings: [], steer_interfaces: [] };
+      let wanRecords = [];
+      let ruleRecords = [];
+      let busy = false;
+      let statusInFlight = false;
+      let editingWanKey = null;
+      let editingRuleKey = null;
+
+      function buttonState(btn, labelKey, writes, opts) {
+        opts = opts || {};
+        btn.textContent = T(labelKey);
+        btn.disabled = (writes && readOnly()) || busy || Boolean(opts.disabled);
+      }
+
+      // Controls
+      const roBanner = F.h('p', { className: 'mwan-note', hidden: true });
+      const kpiStrip = F.h('div', { className: 'veer-kpi-grid' });
+      const warningsWrap = F.h('div');
+      const ringBarWrap = F.h('div');
+      const wansBody = F.h('div');
+      const rulesBody = F.h('div');
+      const eventsBody = F.h('div');
+
+      const refreshBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { loadAll(); } });
+      const probeAllBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runProbe(''); } });
+      const evictAllBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runEvict(''); } });
+      const resetHealthBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { runResetHealth(); } });
+      const addWanBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { openWanEditor(null); } });
+      const addRuleBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { openRuleEditor(null); } });
+      const saveSettingsBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveSettings(); } });
+
+      // Global settings inputs
+      const fEnabled = F.h('input', { type: 'checkbox' });
+      const fLanIfaces = F.h('input', { type: 'text', placeholder: 'br-lan' });
+      const fSticky = F.h('select', null, ['src_ip', 'src_dst', 'five_tuple'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'sticky.' + v);
+      }));
+      const fSeed = F.h('input', { type: 'number', min: 0, max: 4294967295, value: '0' });
+      const fFailPolicy = F.h('select', null, ['fallback', 'blackhole'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'fail.' + v);
+      }));
+      const fEvictFail = F.h('input', { type: 'checkbox', checked: true });
+      const fEvictRec = F.h('input', { type: 'checkbox' });
+      const fInterval = F.h('input', { type: 'number', min: 5, max: 3600, value: '15' });
+      const fTimeout = F.h('input', { type: 'number', min: 200, max: 15000, value: '3000' });
+      const fRise = F.h('input', { type: 'number', min: 1, max: 20, value: '2' });
+      const fFall = F.h('input', { type: 'number', min: 1, max: 20, value: '3' });
+
+      // WAN editor inputs
+      const wanEditor = F.h('div', { className: 'mwan-editor', hidden: true });
+      const wanEditorTitle = F.h('strong');
+      const wKey = F.h('input', { type: 'text', placeholder: 'wan1' });
+      const wName = F.h('input', { type: 'text', placeholder: 'ISP Primary' });
+      const wEnabled = F.h('input', { type: 'checkbox', checked: true });
+      const wIface = F.h('input', { type: 'text', placeholder: 'eth0' });
+      const wWanId = F.h('input', { type: 'text', placeholder: 'default' });
+      const wSrcIp = F.h('input', { type: 'text', placeholder: '' });
+      const wSlot = F.h('input', { type: 'number', min: 1, max: 16, value: '1' });
+      const wWeight = F.h('input', { type: 'number', min: 1, max: 100, value: '10' });
+      const wTier = F.h('input', { type: 'number', min: 1, max: 8, value: '1' });
+      const wProbeMode = F.h('select', null, ['ping', 'tcp', 'http', 'link'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'probe.' + v);
+      }));
+      const wProbeTargets = F.h('input', { type: 'text', placeholder: '223.5.5.5, 1.1.1.1' });
+      const wProbePort = F.h('input', { type: 'number', min: 1, max: 65535, value: '443' });
+      const wExpStatus = F.h('input', { type: 'number', min: 0, max: 599, value: '0' });
+      const wResolver = F.h('input', { type: 'text', placeholder: '' });
+      const wRemark = F.h('input', { type: 'text', placeholder: '' });
+      const saveWanBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveWan(); } });
+      const cancelWanBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { wanEditor.hidden = true; editingWanKey = null; } });
+
+      wanEditor.appendChild(F.h('div', { className: 'veer-card-head' }, [
+        wanEditorTitle,
+        F.h('div', { className: 'mwan-head-actions' }, [cancelWanBtn, saveWanBtn])
+      ]));
+      wanEditor.appendChild(F.h('div', { className: 'mwan-form-grid' }, [
+        fieldBox('field.wanKey', wKey),
+        fieldBox('field.name', wName),
+        F.h('div', { className: 'mwan-check' }, [F.h('label', null, [wEnabled, bindText(F.h('span'), 'field.wanEnabled')])]),
+        fieldBox('field.slot', wSlot),
+        fieldBox('field.interface', wIface),
+        fieldBox('field.wanId', wWanId),
+        fieldBox('field.sourceIp', wSrcIp),
+        fieldBox('field.tier', wTier),
+        fieldBox('field.weight', wWeight),
+        fieldBox('field.probeMode', wProbeMode),
+        fieldBox('field.probeTargets', wProbeTargets, 'mwan-wide'),
+        fieldBox('field.probePort', wProbePort),
+        fieldBox('field.expectedStatus', wExpStatus),
+        fieldBox('field.resolverIp', wResolver),
+        fieldBox('field.remark', wRemark)
+      ]));
+
+      // Rule editor inputs
+      const ruleEditor = F.h('div', { className: 'mwan-editor', hidden: true });
+      const ruleEditorTitle = F.h('strong');
+      const rKey = F.h('input', { type: 'text', placeholder: 'bank-wan1' });
+      const rName = F.h('input', { type: 'text', placeholder: 'Bank Direct' });
+      const rEnabled = F.h('input', { type: 'checkbox', checked: true });
+      const rPriority = F.h('input', { type: 'number', min: 1, max: 1000, value: '100' });
+      const rMatchType = F.h('select', null, ['dest_cidr', 'mac', 'source_cidr', 'interface'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'match.' + v);
+      }));
+      const rMatchVal = F.h('input', { type: 'text', placeholder: '192.168.1.50/32' });
+      const rAction = F.h('select', null, ['wan', 'pool', 'direct', 'blackhole'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'act.' + v);
+      }));
+      const rTargetWan = F.h('input', { type: 'text', placeholder: 'wan1' });
+      const rFallback = F.h('select', null, ['pool', 'direct', 'blackhole'].map(function (v) {
+        return bindText(F.h('option', { value: v }), 'fb.' + v);
+      }));
+      const rPoolWans = F.h('input', { type: 'text', placeholder: 'wan1, wan2' });
+      const rRemark = F.h('input', { type: 'text', placeholder: '' });
+      const saveRuleBtn = F.h('button', { className: 'veer-btn veer-btn-primary', type: 'button', onclick: function () { saveRule(); } });
+      const cancelRuleBtn = F.h('button', { className: 'veer-btn', type: 'button', onclick: function () { ruleEditor.hidden = true; editingRuleKey = null; } });
+
+      ruleEditor.appendChild(F.h('div', { className: 'veer-card-head' }, [
+        ruleEditorTitle,
+        F.h('div', { className: 'mwan-head-actions' }, [cancelRuleBtn, saveRuleBtn])
+      ]));
+      ruleEditor.appendChild(F.h('div', { className: 'mwan-form-grid' }, [
+        fieldBox('field.ruleKey', rKey),
+        fieldBox('field.name', rName),
+        F.h('div', { className: 'mwan-check' }, [F.h('label', null, [rEnabled, bindText(F.h('span'), 'field.ruleEnabled')])]),
+        fieldBox('field.priority', rPriority),
+        fieldBox('field.matchType', rMatchType),
+        fieldBox('field.matchValue', rMatchVal),
+        fieldBox('field.action', rAction),
+        fieldBox('field.targetWan', rTargetWan),
+        fieldBox('field.fallback', rFallback),
+        fieldBox('field.poolWans', rPoolWans, 'mwan-wide'),
+        fieldBox('field.remark', rRemark)
+      ]));
+
+      function openWanEditor(rec) {
+        if (readOnly()) return;
+        editingWanKey = rec ? rec.key : null;
+        const d = rec ? rec.data : {};
+        const usedSlots = new Set(wanRecords.map(function (r) { return Number(r.data && r.data.slot); }));
+        let nextSlot = 1;
+        while (usedSlots.has(nextSlot) && nextSlot < 16) nextSlot += 1;
+        wanEditorTitle.textContent = rec ? T('wans.edit', { key: rec.key }) : T('wans.new');
+        wKey.value = rec ? rec.key : 'wan' + nextSlot;
+        wKey.disabled = Boolean(rec);
+        wName.value = d.name || '';
+        wEnabled.checked = d.enabled !== false;
+        wIface.value = d.interface || '';
+        wWanId.value = d.wan_id || '';
+        wSrcIp.value = d.source_ip || '';
+        wSlot.value = String(d.slot || nextSlot);
+        wWeight.value = String(d.weight || 10);
+        wTier.value = String(d.tier || 1);
+        wProbeMode.value = d.probe_mode || 'ping';
+        wProbeTargets.value = (d.probe_targets || ['223.5.5.5', '1.1.1.1']).join(', ');
+        wProbePort.value = String(d.probe_port || 443);
+        wExpStatus.value = String(d.expected_status || 0);
+        wResolver.value = d.resolver_ip || '';
+        wRemark.value = d.remark || '';
+        wanEditor.hidden = false;
+      }
+
+      function openRuleEditor(rec) {
+        if (readOnly()) return;
+        editingRuleKey = rec ? rec.key : null;
+        const d = rec ? rec.data : {};
+        ruleEditorTitle.textContent = rec ? T('rules.edit', { key: rec.key }) : T('rules.new');
+        rKey.value = rec ? rec.key : 'rule' + (ruleRecords.length + 1);
+        rKey.disabled = Boolean(rec);
+        rName.value = d.name || '';
+        rEnabled.checked = d.enabled !== false;
+        rPriority.value = String(d.priority || 100);
+        rMatchType.value = d.match_type || 'source_cidr';
+        rMatchVal.value = d.match_value || '';
+        rAction.value = d.action || 'wan';
+        rTargetWan.value = d.target_wan || (wanRecords[0] ? wanRecords[0].key : '');
+        rFallback.value = d.fallback || 'pool';
+        rPoolWans.value = (d.pool_wans || []).join(', ');
+        rRemark.value = d.remark || '';
+        ruleEditor.hidden = false;
+      }
+
+      function fillSettingsForm(d) {
+        d = d || {};
+        fEnabled.checked = d.enabled === true;
+        fLanIfaces.value = (d.lan_interfaces || []).join(', ');
+        fSticky.value = d.sticky_mode || 'src_ip';
+        fSeed.value = String(d.sticky_seed || 0);
+        fFailPolicy.value = d.fail_policy || 'fallback';
+        fEvictFail.checked = d.evict_on_failover !== false;
+        fEvictRec.checked = d.evict_on_recovery === true;
+        fInterval.value = String(d.probe_interval_seconds || 15);
+        fTimeout.value = String(d.probe_timeout_ms || 3000);
+        fRise.value = String(d.probe_rise || 2);
+        fFall.value = String(d.probe_fall || 3);
+      }
+
+      async function withBusy(fn) {
+        if (busy) return;
+        busy = true;
+        syncButtons();
+        try {
+          await fn();
+        } catch (err) {
+          notifyError(err);
+        } finally {
+          busy = false;
+          syncButtons();
+        }
+      }
+
+      async function saveSettings() {
+        await withBusy(async function () {
+          const payload = buildSettingsPayload({
+            enabled: fEnabled.checked,
+            lan_interfaces: fLanIfaces.value,
+            sticky_mode: fSticky.value,
+            sticky_seed: fSeed.value,
+            fail_policy: fFailPolicy.value,
+            evict_on_failover: fEvictFail.checked,
+            evict_on_recovery: fEvictRec.checked,
+            probe_interval_seconds: fInterval.value,
+            probe_timeout_ms: fTimeout.value,
+            probe_rise: fRise.value,
+            probe_fall: fFall.value
+          }, T);
+          await F.data.set('settings', SETTINGS_KEY, payload, true);
+          notify(T('toast.saved'));
+          await loadAll();
+        });
+      }
+
+      async function saveWan() {
+        await withBusy(async function () {
+          const built = buildWanPayload({
+            key: editingWanKey || wKey.value,
+            name: wName.value,
+            enabled: wEnabled.checked,
+            interface: wIface.value,
+            wan_id: wWanId.value,
+            source_ip: wSrcIp.value,
+            slot: wSlot.value,
+            weight: wWeight.value,
+            tier: wTier.value,
+            probe_mode: wProbeMode.value,
+            probe_targets: wProbeTargets.value,
+            probe_port: wProbePort.value,
+            expected_status: wExpStatus.value,
+            resolver_ip: wResolver.value,
+            remark: wRemark.value
+          }, T);
+          await F.data.set('wans', built.key, built.data, true);
+          wanEditor.hidden = true;
+          editingWanKey = null;
+          notify(T('toast.saved'));
+          await loadAll();
+        });
+      }
+
+      async function deleteWan(key) {
+        if (readOnly()) return;
+        const ok = typeof F.confirm === 'function' ? await F.confirm(T('confirm.deleteWan', { key: key })) : true;
+        if (!ok) return;
+        await withBusy(async function () {
+          await F.data.delete('wans', key);
+          notify(T('toast.deleted'));
+          await loadAll();
+        });
+      }
+
+      async function saveRule() {
+        await withBusy(async function () {
+          const built = buildRulePayload({
+            key: editingRuleKey || rKey.value,
+            name: rName.value,
+            enabled: rEnabled.checked,
+            priority: rPriority.value,
+            match_type: rMatchType.value,
+            match_value: rMatchVal.value,
+            action: rAction.value,
+            target_wan: rTargetWan.value,
+            fallback: rFallback.value,
+            pool_wans: rPoolWans.value,
+            remark: rRemark.value
+          }, T);
+          await F.data.set('rules', built.key, built.data, true);
+          ruleEditor.hidden = true;
+          editingRuleKey = null;
+          notify(T('toast.saved'));
+          await loadAll();
+        });
+      }
+
+      async function deleteRule(key) {
+        if (readOnly()) return;
+        const ok = typeof F.confirm === 'function' ? await F.confirm(T('confirm.deleteRule', { key: key })) : true;
+        if (!ok) return;
+        await withBusy(async function () {
+          await F.data.delete('rules', key);
+          notify(T('toast.deleted'));
+          await loadAll();
+        });
+      }
+
+      async function runProbe(wanKey) {
+        await withBusy(async function () {
+          const res = await F.action('probe_now', wanKey ? { wan: wanKey } : {});
+          notify(T('toast.probed', { count: (res && res.dispatched) || 0 }));
+          await loadStatus();
+        });
+      }
+
+      async function runOverride(wanKey, mode) {
+        await withBusy(async function () {
+          statusData = await F.action('force_state', { wan: wanKey, mode: mode });
+          notify(T('toast.override'));
+          renderAll();
+        });
+      }
+
+      async function runEvict(wanKey) {
+        await withBusy(async function () {
+          const res = await F.action('evict_flows', wanKey ? { wan: wanKey } : {});
+          notify(T('toast.evicted', { count: (res && res.evicted_targets) || 0 }));
+          await loadStatus();
+        });
+      }
+
+      async function runResetHealth() {
+        await withBusy(async function () {
+          statusData = await F.action('reset_health', {});
+          notify(T('toast.reset'));
+          renderAll();
+        });
+      }
+
+      function rowBtn(labelKey, onClick, writes, tone) {
+        return F.h('button', {
+          className: 'veer-btn veer-btn-sm' + (tone ? ' veer-btn-' + tone : ''),
+          type: 'button',
+          disabled: (writes && readOnly()) || busy,
+          onclick: onClick
+        }, [T(labelKey)]);
+      }
+
+      function renderKpis() {
+        kpiStrip.textContent = '';
+        const stateText = statusData.active ? T('state.active') : (statusData.enabled ? T('state.standby') : T('state.disabled'));
+        const items = [
+          [T('kpi.state'), stateText],
+          [T('kpi.healthy'), String(statusData.healthy_wans || 0) + ' / ' + String(statusData.enabled_wans || 0)],
+          [T('kpi.tier'), statusData.active_tier ? 'Tier ' + statusData.active_tier : '-'],
+          [T('kpi.rules'), String(statusData.active_rules || 0) + ' / ' + String(statusData.total_rules || 0)],
+          [T('kpi.flowCache'), T('state.preserved')]
+        ];
+        items.forEach(function (pair) {
+          kpiStrip.appendChild(F.h('div', { className: 'veer-kpi' }, [
+            F.h('span', { className: 'veer-kpi-label' }, [pair[0]]),
+            F.h('strong', { className: 'veer-kpi-value' }, [pair[1]])
+          ]));
+        });
+      }
+
+      function renderRingBar() {
+        ringBarWrap.textContent = '';
+        const wans = (statusData.wans || []).filter(function (w) { return Number(w.ring_slots || 0) > 0; });
+        if (!wans.length) return;
+        const bar = F.h('div', { className: 'mwan-bar-wrap' });
+        const legend = F.h('div', { className: 'mwan-legend' });
+        wans.forEach(function (w, idx) {
+          const color = RING_COLORS[idx % RING_COLORS.length];
+          const pct = Number(w.share_percent || 0);
+          bar.appendChild(F.h('div', { className: 'mwan-bar-seg', style: 'width:' + pct + '%;background:' + color }));
+          legend.appendChild(F.h('span', null, [
+            F.h('span', { className: 'mwan-dot', style: 'background:' + color }),
+            w.name + ' (' + pct + '% · ' + w.ring_slots + '/256)'
+          ]));
+        });
+        ringBarWrap.appendChild(bar);
+        ringBarWrap.appendChild(legend);
+      }
+
+      function renderWans() {
+        warningsWrap.textContent = '';
+        (statusData.warnings || []).forEach(function (w) {
+          warningsWrap.appendChild(F.h('p', { className: 'mwan-note' }, [w]));
+        });
+        if ((statusData.missing_interfaces || []).length) {
+          warningsWrap.appendChild(F.h('p', { className: 'mwan-note is-error' }, [
+            'Missing LAN interfaces: ' + statusData.missing_interfaces.join(', ')
+          ]));
+        }
+
+        renderRingBar();
+        wansBody.textContent = '';
+        const rows = statusData.wans || [];
+        if (!rows.length) {
+          wansBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('wans.empty')]));
+          return;
+        }
+        const table = F.h('table', { className: 'veer-table' }, [
+          F.h('thead', null, [F.h('tr', null, [
+            F.h('th', null, [T('col.wan')]),
+            F.h('th', null, [T('col.tierWeight')]),
+            F.h('th', null, [T('col.share')]),
+            F.h('th', null, [T('col.probe')]),
+            F.h('th', null, [T('col.health')]),
+            F.h('th', null, [T('col.traffic')]),
+            F.h('th', null, [T('col.actions')])
+          ])]),
+          F.h('tbody', null, rows.map(function (w) {
+            const h = w.health || {};
+            const rec = wanRecords.find(function (r) { return r.key === w.key; });
+            const badge = w.role === 'active' ? T('state.active')
+              : w.role === 'standby' ? T('state.standby')
+              : w.role === 'down' ? T('state.down') : T('state.disabled');
+            const rtt = h.ewma_rtt_ms != null ? String(h.ewma_rtt_ms) + ' ms' : (h.last_rtt_ms != null ? String(h.last_rtt_ms) + ' ms' : '-');
+            const target = w.egress_target || {};
+            const trafficText = target && (target.bytes != null || target.forward_bytes != null)
+              ? formatBytes(target.bytes || target.forward_bytes || 0)
+              : '-';
+            const ov = h.override_mode || 'auto';
+            const acts = [
+              rowBtn('action.probe', function () { runProbe(w.key); }, true),
+              ov === 'down'
+                ? rowBtn('action.auto', function () { runOverride(w.key, 'auto'); }, true)
+                : rowBtn('action.drain', function () { runOverride(w.key, 'down'); }, true),
+              rowBtn('action.evict', function () { runEvict(w.key); }, true),
+              rowBtn('action.edit', function () { if (rec) openWanEditor(rec); }, true),
+              rowBtn('action.delete', function () { deleteWan(w.key); }, true, 'danger')
+            ];
+            return F.h('tr', null, [
+              F.h('td', null, [
+                F.h('strong', null, [w.name + ' (' + w.key + ')']),
+                F.h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id])
+              ]),
+              F.h('td', null, ['T' + w.tier + ' / W' + w.weight]),
+              F.h('td', null, [String(w.share_percent || 0) + '%']),
+              F.h('td', null, [
+                F.h('span', null, [String(w.probe_mode || 'ping').toUpperCase()]),
+                F.h('span', { className: 'mwan-sub' }, [(w.probe_targets || []).join(', ') || '-'])
+              ]),
+              F.h('td', null, [
+                F.h('strong', null, [badge + (ov !== 'auto' ? ' [' + ov + ']' : '')]),
+                F.h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (h.last_error ? ' · ' + h.last_error : '')])
+              ]),
+              F.h('td', null, [trafficText]),
+              F.h('td', null, [F.h('div', { className: 'mwan-row-actions' }, acts)])
+            ]);
+          }))
+        ]);
+        wansBody.appendChild(table);
+      }
+
+      function renderRules() {
+        rulesBody.textContent = '';
+        if (!ruleRecords.length) {
+          rulesBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('rules.empty')]));
+          return;
+        }
+        const sorted = ruleRecords.slice().sort(function (a, b) {
+          return Number((a.data && a.data.priority) || 100) - Number((b.data && b.data.priority) || 100);
+        });
+        const table = F.h('table', { className: 'veer-table' }, [
+          F.h('thead', null, [F.h('tr', null, [
+            F.h('th', null, [T('col.rule')]),
+            F.h('th', null, [T('col.match')]),
+            F.h('th', null, [T('col.target')]),
+            F.h('th', null, [T('col.state')]),
+            F.h('th', null, [T('col.actions')])
+          ])]),
+          F.h('tbody', null, sorted.map(function (rec) {
+            const d = rec.data || {};
+            const targetDesc = d.action === 'wan'
+              ? 'WAN ' + d.target_wan + ' (fallback: ' + (d.fallback || 'pool') + ')'
+              : d.action === 'pool'
+              ? 'Pool [' + ((d.pool_wans || []).join(', ') || 'default') + ']'
+              : T('act.' + (d.action || 'direct'));
+            return F.h('tr', null, [
+              F.h('td', null, [
+                F.h('strong', null, [d.name || rec.key]),
+                F.h('span', { className: 'mwan-sub' }, [rec.key + ' · P' + (d.priority || 100)])
+              ]),
+              F.h('td', null, [T('match.' + (d.match_type || 'source_cidr')) + ': ' + (d.match_value || '-')]),
+              F.h('td', null, [targetDesc]),
+              F.h('td', null, [d.enabled !== false ? T('state.active') : T('state.disabled')]),
+              F.h('td', null, [F.h('div', { className: 'mwan-row-actions' }, [
+                rowBtn('action.edit', function () { openRuleEditor(rec); }, true),
+                rowBtn('action.delete', function () { deleteRule(rec.key); }, true, 'danger')
+              ])])
+            ]);
+          }))
+        ]);
+        rulesBody.appendChild(table);
+      }
+
+      function renderEvents() {
+        eventsBody.textContent = '';
+        const evs = statusData.events || [];
+        if (!evs.length) {
+          eventsBody.appendChild(F.h('p', { className: 'veer-empty' }, [T('events.empty')]));
+          return;
+        }
+        const table = F.h('table', { className: 'veer-table' }, [
+          F.h('thead', null, [F.h('tr', null, [
+            F.h('th', null, [T('col.time')]),
+            F.h('th', null, [T('col.kind')]),
+            F.h('th', null, [T('col.wan')]),
+            F.h('th', null, [T('col.detail')])
+          ])]),
+          F.h('tbody', null, evs.slice(0, 20).map(function (ev) {
+            const ts = ev.at ? new Date(ev.at).toLocaleString() : '-';
+            return F.h('tr', null, [
+              F.h('td', null, [ts]),
+              F.h('td', null, [String(ev.kind || '-')]),
+              F.h('td', null, [String(ev.wan || '-')]),
+              F.h('td', null, [String(ev.detail || '-')])
+            ]);
+          }))
+        ]);
+        eventsBody.appendChild(table);
+      }
+
+      function syncButtons() {
+        roBanner.hidden = !readOnly();
+        roBanner.textContent = T('readonly.banner');
+        buttonState(refreshBtn, 'action.refresh', false);
+        buttonState(probeAllBtn, 'action.probeAll', true, { disabled: wanRecords.length === 0 });
+        buttonState(evictAllBtn, 'action.evictAll', true, { disabled: wanRecords.length === 0 });
+        buttonState(resetHealthBtn, 'action.resetHealth', true);
+        buttonState(addWanBtn, 'action.addWan', true);
+        buttonState(addRuleBtn, 'action.addRule', true);
+        buttonState(saveSettingsBtn, 'action.saveSettings', true);
+        buttonState(saveWanBtn, 'action.save', true);
+        buttonState(cancelWanBtn, 'action.cancel', false);
+        buttonState(saveRuleBtn, 'action.save', true);
+        buttonState(cancelRuleBtn, 'action.cancel', false);
+      }
+
+      function renderAll() {
+        syncButtons();
+        renderKpis();
+        renderWans();
+        renderRules();
+        renderEvents();
+      }
+
+      async function loadStatus() {
+        if (statusInFlight) return;
+        statusInFlight = true;
+        try {
+          statusData = (await F.action('status', {})) || statusData;
+          renderAll();
+        } catch (err) {
+          notifyError(err);
+        } finally {
+          statusInFlight = false;
+        }
+      }
+
+      async function loadAll() {
+        try {
+          const [settingsRes, wansRes, rulesRes, statusRes] = await Promise.all([
+            F.data.list('settings', { limit: 1 }),
+            F.data.list('wans', { limit: 32 }),
+            F.data.list('rules', { limit: 64 }),
+            F.action('status', {})
+          ]);
+          const rec = settingsRes && settingsRes.records && settingsRes.records[0];
+          fillSettingsForm(rec ? rec.data : {});
+          wanRecords = (wansRes && wansRes.records) || [];
+          ruleRecords = (rulesRes && rulesRes.records) || [];
+          statusData = statusRes || { wans: [], events: [], warnings: [], steer_interfaces: [] };
+          renderAll();
+        } catch (err) {
+          notifyError(err);
+        }
+      }
+
+      // Mount page
+      const intro = bindText(F.h('p', { className: 'veer-page-desc' }), 'desc');
+      const wansCard = F.card([
+        cardHead('wans.title', 'wans.desc', F.h('div', { className: 'mwan-head-actions' }, [
+          probeAllBtn, evictAllBtn, resetHealthBtn, addWanBtn, refreshBtn
+        ])),
+        warningsWrap,
+        ringBarWrap,
+        wansBody,
+        wanEditor
+      ]);
+      const rulesCard = F.card([
+        cardHead('rules.title', 'rules.desc', F.h('div', { className: 'mwan-head-actions' }, [addRuleBtn])),
+        rulesBody,
+        ruleEditor,
+        bindText(F.h('p', { className: 'mwan-hints' }), 'hint.interop')
+      ]);
+      const settingsCard = F.card([
+        cardHead('settings.title', 'settings.desc', F.h('div', { className: 'mwan-head-actions' }, [saveSettingsBtn])),
+        F.h('div', { className: 'mwan-form-grid' }, [
+          F.h('div', { className: 'mwan-check' }, [F.h('label', null, [fEnabled, bindText(F.h('span'), 'field.enabled')])]),
+          fieldBox('field.lanInterfaces', fLanIfaces, 'mwan-wide'),
+          fieldBox('field.stickyMode', fSticky),
+          fieldBox('field.stickySeed', fSeed),
+          fieldBox('field.failPolicy', fFailPolicy),
+          fieldBox('field.probeInterval', fInterval),
+          fieldBox('field.probeTimeout', fTimeout),
+          fieldBox('field.probeRise', fRise),
+          fieldBox('field.probeFall', fFall),
+          F.h('div', { className: 'mwan-check mwan-wide' }, [F.h('label', null, [fEvictFail, bindText(F.h('span'), 'field.evictFailover')])]),
+          F.h('div', { className: 'mwan-check mwan-wide' }, [F.h('label', null, [fEvictRec, bindText(F.h('span'), 'field.evictRecovery')])])
+        ])
+      ]);
+      const eventsCard = F.card([
+        cardHead('events.title', 'events.desc'),
+        eventsBody
+      ]);
+
+      document.body.appendChild(F.stack([intro, roBanner, kpiStrip, wansCard, rulesCard, settingsCard, eventsCard]));
+      if (typeof F.headerActions === 'function') {
+        F.headerActions([saveSettingsBtn, refreshBtn]);
+      }
+
+      F.onReadOnlyChange(function () { syncButtons(); renderAll(); });
+      F.onLocaleChange(function () {
+        textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
+        renderAll();
+      });
+
+      const statusTimer = window.setInterval(function () {
+        if (document.visibilityState !== 'hidden') loadStatus();
+      }, STATUS_REFRESH_MS);
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') loadStatus();
+      });
+      window.addEventListener('pagehide', function () {
+        window.clearInterval(statusTimer);
+      });
+
+      syncButtons();
+      loadAll();
+    })();
+  </script>
+</body>
+</html>

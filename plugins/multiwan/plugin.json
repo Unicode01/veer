@@ -1,0 +1,622 @@
+{
+  "api_version": "v1",
+  "id": "multiwan",
+  "name": "Multi-WAN",
+  "version": "0.1.0",
+  "kind": "pipeline",
+  "stability": "lab",
+  "description": "Multi-WAN weighted load balancing, source-hash stickiness, ping/TCP/HTTP health probing with automatic failover, and policy routing using TC new_flows hooks (preserving flow_cache) and egress_target_plans.",
+  "compatibility": {
+    "os": [
+      "linux"
+    ],
+    "runtime": ">=1.0.0 <2.0.0",
+    "control_api_abi": 1,
+    "tc_pipeline_abi": 2,
+    "features": [
+      "control.events.v1",
+      "control.http_client.v1",
+      "control.native.v1",
+      "control.net_admin",
+      "control.net_events.v1",
+      "control.read_only.v1",
+      "control.resource_schema.v1",
+      "control.workers",
+      "dataplane.egress_targets.v1",
+      "dataplane.flow_evict.v1",
+      "dataplane.hook_bindings.v1",
+      "dataplane.policy.v1",
+      "dataplane.tc_pipeline.v2",
+      "ui.capabilities.v1"
+    ]
+  },
+  "dependencies": [
+    {
+      "id": "wan_core",
+      "version": ">=1.4.0 <2.0.0",
+      "optional": true
+    },
+    {
+      "id": "lan_core",
+      "version": ">=1.0.0 <2.0.0",
+      "optional": true
+    }
+  ],
+  "control": {
+    "library": {
+      "x86_64-linux-gnu": {
+        "path": "lib/x86_64-linux-gnu/libmultiwan.so"
+      },
+      "x86_64-linux-musl": {
+        "path": "lib/x86_64-linux-musl/libmultiwan.so"
+      },
+      "aarch64-linux-gnu": {
+        "path": "lib/aarch64-linux-gnu/libmultiwan.so"
+      },
+      "aarch64-linux-musl": {
+        "path": "lib/aarch64-linux-musl/libmultiwan.so"
+      }
+    },
+    "worker": "dedicated",
+    "permissions": [
+      "dataplane.flow_evict",
+      "ebpf.load",
+      "ebpf.map_read",
+      "ebpf.map_write",
+      "event",
+      "hook.attach",
+      "kv",
+      "net.admin",
+      "net.dns",
+      "net.http",
+      "net.tcp",
+      "plugin.register",
+      "plugin.resource",
+      "resource",
+      "timer",
+      "ui",
+      "worker"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "link.read"
+        ]
+      },
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "http",
+          "tcp",
+          "dns"
+        ],
+        "remote_cidrs": [
+          "0.0.0.0/0",
+          "::/0"
+        ]
+      }
+    ],
+    "resource_access": [
+      {
+        "plugin": "wan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      },
+      {
+        "plugin": "lan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      }
+    ],
+    "register": {
+      "capabilities": [
+        "multiwan",
+        "load_balance",
+        "failover",
+        "policy_routing",
+        "control"
+      ],
+      "pipeline_nodes": [
+        {
+          "id": "multiwan",
+          "description": "Multi-WAN weighted load balancing and policy routing classifier on TC pre_forward new_flows."
+        }
+      ],
+      "ebpf_objects": [
+        {
+          "id": "multiwan_steer",
+          "path": "multiwan_steer.o",
+          "programs": [
+            {
+              "id": "tc_mwan_steer",
+              "section": "tc/veer/pre_forward",
+              "type": "tc"
+            }
+          ]
+        }
+      ],
+      "pipeline_attach": [
+        {
+          "id": "mwan-steer",
+          "direction": "forward",
+          "attach": "ingress",
+          "priority": 110,
+          "program": "multiwan_steer:tc_mwan_steer",
+          "mode": "observe",
+          "binding_required": true,
+          "policy": [
+            "egress"
+          ],
+          "flow_cache": "new_flows"
+        }
+      ],
+      "resources": [
+        {
+          "id": "settings",
+          "description": "Global Multi-WAN load balancing, stickiness, failover and default probe settings (key: default).",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 1,
+          "max_record_bytes": 4096,
+          "schema_version": 1,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "lan_interfaces": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "string",
+                  "maxLength": 15
+                }
+              },
+              "sticky_mode": {
+                "type": "string",
+                "enum": [
+                  "src_ip",
+                  "src_dst",
+                  "five_tuple"
+                ]
+              },
+              "sticky_seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              },
+              "fail_policy": {
+                "type": "string",
+                "enum": [
+                  "fallback",
+                  "blackhole"
+                ]
+              },
+              "evict_on_failover": {
+                "type": "boolean"
+              },
+              "evict_on_recovery": {
+                "type": "boolean"
+              },
+              "probe_interval_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 3600
+              },
+              "probe_timeout_ms": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 15000
+              },
+              "probe_rise": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+              },
+              "probe_fall": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+              }
+            }
+          }
+        },
+        {
+          "id": "wans",
+          "description": "Multi-WAN uplink member definitions (egress slots 1..16 mapped to egress_id 63001..63016).",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 16,
+          "max_record_bytes": 8192,
+          "schema_version": 1,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "interface": {
+                "type": "string",
+                "maxLength": 15
+              },
+              "wan_id": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "source_ip": {
+                "type": "string",
+                "maxLength": 45
+              },
+              "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+              },
+              "weight": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100
+              },
+              "tier": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8
+              },
+              "probe_mode": {
+                "type": "string",
+                "enum": [
+                  "ping",
+                  "tcp",
+                  "http",
+                  "link"
+                ]
+              },
+              "probe_targets": {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                  "type": "string",
+                  "maxLength": 512
+                }
+              },
+              "probe_port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "expected_status": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 599
+              },
+              "resolver_ip": {
+                "type": "string",
+                "maxLength": 45
+              },
+              "interval_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
+              },
+              "rise": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20
+              },
+              "fall": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20
+              },
+              "remark": {
+                "type": "string",
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        {
+          "id": "rules",
+          "description": "Policy routing rules matching destination CIDR, source MAC, source CIDR, or ingress LAN interface.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 64,
+          "max_record_bytes": 4096,
+          "schema_version": 1,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "match_type",
+              "match_value",
+              "action"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "priority": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000
+              },
+              "match_type": {
+                "type": "string",
+                "enum": [
+                  "dest_cidr",
+                  "mac",
+                  "source_cidr",
+                  "interface"
+                ]
+              },
+              "match_value": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "wan",
+                  "pool",
+                  "direct",
+                  "blackhole"
+                ]
+              },
+              "target_wan": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "fallback": {
+                "type": "string",
+                "enum": [
+                  "pool",
+                  "direct",
+                  "blackhole"
+                ]
+              },
+              "pool_wans": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "maxLength": 32
+                }
+              },
+              "remark": {
+                "type": "string",
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        {
+          "id": "status",
+          "description": "Live Multi-WAN runtime status summary (key: summary).",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 32768
+        },
+        {
+          "id": "egress_target_plans",
+          "description": "Host egress target plans published for enabled Multi-WAN uplinks (egress_id 63001..63016).",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "plugin_reconcile",
+          "max_records": 16,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "hook_bindings",
+          "description": "Dynamic interface bindings for the mwan-steer TC new_flows hook.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "plugin_reconcile",
+          "max_records": 2,
+          "max_record_bytes": 4096
+        }
+      ],
+      "actions": [
+        {
+          "id": "status",
+          "description": "Return live Multi-WAN status, weighted ring distribution, WAN health, egress target traffic and failover events.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "interfaces",
+          "description": "List host interfaces alongside wan_core and lan_core status records.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "events",
+          "description": "Return recent failover, recovery, override and eviction events.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "apply",
+          "description": "Re-validate and reconcile egress targets, eBPF maps and hook bindings immediately.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "probe_now",
+          "description": "Dispatch an immediate health probe for one WAN (wan) or all enabled WANs.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "force_state",
+          "description": "Manually override a WAN state (auto, up, or down for maintenance drain).",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "evict_flows",
+          "description": "Evict active dataplane flows for one WAN (wan) or all configured WAN egress targets.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "reset_health",
+          "description": "Clear health counters and manual overrides and resume automatic health probing.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "mwan_net_link",
+          "topic": "net.link",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "mwan_net_addr",
+          "topic": "net.addr",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "mwan_records",
+          "topic": "resource.changed",
+          "handler": "onRecordEvent",
+          "queue_size": 32
+        }
+      ],
+      "ui": {
+        "static_dir": "ui",
+        "entry": "index.html",
+        "sha256": "3d36a1902df48c02a65b004954801f54bf75fce9e83611006085a0b660456963",
+        "page": "multiwan",
+        "page_title": "Multi-WAN",
+        "resources": [
+          {
+            "resource": "settings",
+            "methods": [
+              "list",
+              "get",
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          {
+            "resource": "wans",
+            "methods": [
+              "list",
+              "get",
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          {
+            "resource": "rules",
+            "methods": [
+              "list",
+              "get",
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          {
+            "resource": "status",
+            "methods": [
+              "list",
+              "get"
+            ]
+          }
+        ],
+        "actions": [
+          "status",
+          "interfaces",
+          "events",
+          "apply",
+          "probe_now",
+          "force_state",
+          "evict_flows",
+          "reset_health"
+        ]
+      }
+    }
+  }
+}
