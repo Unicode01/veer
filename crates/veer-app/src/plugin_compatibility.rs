@@ -56,6 +56,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process.v1",
     "control.process.config_json.v1",
     "control.process.work_dir.v1",
+    "control.process.logs_cursor.v1",
     "control.process_events.v1",
     "control.process_binaries.v1",
     "control.process_binaries.zip.v1",
@@ -128,6 +129,7 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                         | "control.process.v1"
                         | "control.process.config_json.v1"
                         | "control.process.work_dir.v1"
+                        | "control.process.logs_cursor.v1"
                         | "control.process_events.v1"
                         | "control.netns_provider.v1"
                         | "control.netns_scoped.v1"

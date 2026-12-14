@@ -684,3 +684,67 @@ fn work_dir_persists_across_restarts_and_clears() {
     registry.start("one", "v1", other, None).unwrap();
     registry.close_all();
 }
+
+/// `process.logs(id, {since})` from a plugin: only what came after the
+/// cursor, nothing twice, a foreign cursor starts over, a bad one throws.
+#[test]
+fn logs_since_a_cursor_through_runtime() {
+    use crate::plugin_control_runtime::test_support::*;
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "process_logs",
+        r#"{"api_version":"v1","id":"process_logs","name":"Process Logs","version":"1.0.0","kind":"control","stability":"lab","actions":[{"id":"run","runtime_update":"runtime_apply"}],"control":{"main":"control.js","permissions":["exec","kv"]}}"#,
+    );
+    let mut req = managed_test_request("sleep");
+    req.args.as_vec_mut()[1] = "echo one; echo err >&2; sleep 0.3; echo two; sleep 60".into();
+    let data = String::from_utf8(json::marshal(&req).unwrap()).unwrap();
+    write_plugin_control_script(
+        &dir.0,
+        "process_logs",
+        &format!(
+            r#"exports.onAction=function(){{
+  process.start({data});
+  var t=Date.now(), a;
+  do {{ a=process.logs('core'); }} while((a.stdout.indexOf('one')<0 || a.stderr.indexOf('err')<0) && Date.now()-t<5000);
+  var b; t=Date.now();
+  do {{ b=process.logs('core',{{since:a.next}}); }} while(b.stdout.indexOf('two')<0 && Date.now()-t<5000);
+  var c=process.logs('core',{{since:b.next}});
+  var plain=process.logs('core',{{}});
+  var other=process.logs('core',{{since:'0000000000000000.0.0'}});
+  var bad=''; try {{ process.logs('core',{{since:'x'}}); }} catch(e) {{ bad=String(e); }}
+  kv.set('result',{{a:a,b:b,c:c,plain:plain,other:other,bad:bad}});
+}};"#
+        ),
+    );
+    let cfg = test_config(&dir.0);
+    let plugin = load_test_plugin_by_id(&cfg, "process_logs");
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
+    let record = kv_data(&db, "process_logs", "result").expect("result");
+    let value: GoValue = json::from_slice(record.as_bytes()).unwrap();
+    let get = |call: &str, key: &str| match &value {
+        GoValue::Object(map) => match map.get(call) {
+            Some(GoValue::Object(result)) => result.get(key).cloned().unwrap_or(GoValue::Nil),
+            other => panic!("{call}: {other:?}"),
+        },
+        _ => panic!("{record}"),
+    };
+    let text = |call: &str, key: &str| get(call, key).sprint();
+    assert_eq!((text("a", "stdout"), text("a", "stderr"), text("a", "reset")), ("one\n".into(), "err\n".into(), "false".into()), "{record}");
+    assert_eq!((text("b", "stdout"), text("b", "stderr"), text("b", "truncated")), ("two\n".into(), String::new(), "false".into()), "{record}");
+    assert_eq!((text("c", "stdout"), text("c", "stderr"), text("c", "next")), (String::new(), String::new(), text("b", "next")), "{record}");
+    assert!(text("b", "next").ends_with(".8.4"), "{record}");
+    assert_eq!((text("plain", "stdout"), text("plain", "next")), ("one\ntwo\n".into(), text("b", "next")), "{record}");
+    assert_eq!((text("other", "stdout"), text("other", "reset")), ("one\ntwo\n".into(), "true".into()), "{record}");
+    match &value {
+        GoValue::Object(map) => assert!(map.get("bad").map(GoValue::sprint).unwrap_or_default().contains("since is not a cursor from process.logs"), "{record}"),
+        _ => unreachable!(),
+    }
+    rt.close_runtime().unwrap();
+}

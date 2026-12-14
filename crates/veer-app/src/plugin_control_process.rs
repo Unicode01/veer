@@ -233,17 +233,28 @@ fn stopped_status(id: &str) -> PluginProcessStatus {
     PluginProcessStatus { id: id.to_string(), state: "stopped".into(), exit_code: -1, ..Default::default() }
 }
 
-/// Go `pluginProcessLog`: the last 64 KiB of a stream.
+/// Go `pluginProcessLog`: the last 64 KiB of a stream, and how many bytes
+/// it took in all, the offsets of `process.logs` cursors.
 #[derive(Default)]
 pub struct PluginProcessLog {
-    st: Mutex<(Vec<u8>, bool)>,
+    st: Mutex<ProcessLogState>,
+}
+
+#[derive(Default)]
+struct ProcessLogState {
+    tail: Vec<u8>,
+    /// Something was dropped from the start of the tail.
+    truncated: bool,
+    /// The bytes written since the log began; the tail ends at this offset.
+    total: u64,
 }
 
 impl PluginProcessLog {
     /// Go `Write`.
     pub fn write(&self, data: &[u8]) {
         let mut st = self.st.lock();
-        let (log, truncated) = &mut *st;
+        st.total += data.len() as u64;
+        let ProcessLogState { tail: log, truncated, .. } = &mut *st;
         let limit = PLUGIN_EXEC_MAX_OUTPUT_BYTES;
         if data.len() >= limit {
             log.clear();
@@ -263,8 +274,77 @@ impl PluginProcessLog {
     /// Go's `strings.ToValidUTF8`) and whether anything was dropped.
     pub fn snapshot(&self) -> (String, bool) {
         let st = self.st.lock();
-        (go_to_valid_utf8(&st.0), st.1)
+        (go_to_valid_utf8(&st.tail), st.truncated)
     }
+
+    /// The bytes written so far.
+    pub fn total(&self) -> u64 {
+        self.st.lock().total
+    }
+
+    /// For a `process.logs` cursor: the text after byte offset `from`
+    /// (`None`: the whole tail, as [`Self::snapshot`]), whether bytes after
+    /// `from` are gone (from the start of the log for `None`), and the
+    /// offset to go on from. That offset leaves out a UTF-8 character the
+    /// stream has not finished writing, which comes whole the next time;
+    /// a tail that starts inside a character after a drop starts at the
+    /// next one. `from` past the end returns nothing.
+    pub fn read_from(&self, from: Option<u64>) -> (String, bool, u64) {
+        let st = self.st.lock();
+        let end = st.tail.len() - incomplete_utf8_suffix(&st.tail);
+        let start = st.total - st.tail.len() as u64;
+        let next = start + end as u64;
+        let Some(from) = from else { return (go_to_valid_utf8(&st.tail), st.truncated, next) };
+        let dropped = from < start;
+        let skip = from.saturating_sub(start).min(end as u64) as usize;
+        let mut bytes = &st.tail[skip..end];
+        if dropped {
+            let inside = bytes.iter().take(3).take_while(|b| **b & 0xc0 == 0x80).count();
+            bytes = &bytes[inside..];
+        }
+        (go_to_valid_utf8(bytes), dropped, next.max(from))
+    }
+}
+
+/// The length of a UTF-8 sequence that `data` ends inside of: a lead byte
+/// in the last three bytes whose sequence has not all arrived; 0 when the
+/// end is a character boundary (or not UTF-8 there at all).
+pub fn incomplete_utf8_suffix(data: &[u8]) -> usize {
+    for back in 1..=3.min(data.len()) {
+        let b = data[data.len() - back];
+        if b & 0xc0 == 0x80 {
+            continue;
+        }
+        let need = match b {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return 0,
+        };
+        return if back < need { back } else { 0 };
+    }
+    0
+}
+
+/// A `process.logs` cursor: the log's epoch (new for each process, so a
+/// cursor of another one, or of the previous daemon, is told apart) and the
+/// offsets in stdout and stderr.
+pub fn plugin_process_log_cursor(epoch: u64, stdout: u64, stderr: u64) -> String {
+    format!("{epoch:016x}.{stdout}.{stderr}")
+}
+
+/// [`plugin_process_log_cursor`] read back.
+pub fn parse_plugin_process_log_cursor(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.split('.');
+    let (epoch, stdout, stderr) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || epoch.len() != 16 {
+        return None;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(stdout) || !digits(stderr) {
+        return None;
+    }
+    Some((u64::from_str_radix(epoch, 16).ok()?, stdout.parse().ok()?, stderr.parse().ok()?))
 }
 
 /// Go `strings.ToValidUTF8(s, "�")`.
@@ -394,6 +474,8 @@ pub struct PluginManagedProcess {
     pub max_restarts: i64,
     pub stdout: PluginProcessLog,
     pub stderr: PluginProcessLog,
+    /// Random for each process: the epoch of its `process.logs` cursors.
+    pub log_epoch: u64,
     pub limit_owner: String,
     pub limit_config: Option<Arc<Config>>,
     registry: Weak<PluginProcessRegistry>,
@@ -452,6 +534,7 @@ impl PluginManagedProcess {
             max_restarts: spec.max_restarts,
             stdout: PluginProcessLog::default(),
             stderr: PluginProcessLog::default(),
+            log_epoch: new_log_epoch(),
             limit_owner: spec.limit_owner,
             limit_config: spec.limit_config,
             registry,
@@ -673,6 +756,18 @@ impl PluginManagedProcess {
         }
         self.done.set();
     }
+}
+
+/// A random log epoch (the time and a counter if the system has no
+/// randomness to give).
+fn new_log_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or_default();
+    nanos ^ NEXT.fetch_add(1, Ordering::Relaxed).rotate_left(48)
 }
 
 /// Unix milliseconds now.
@@ -1075,18 +1170,42 @@ impl PluginControlHost {
         Ok(hv::to_value(GoValue::Array(items.iter().map(plugin_process_status_value).collect())))
     }
 
-    /// Go `processLogs`.
+    /// Go `processLogs`, and `process.logs(id, {since})`: with the `next`
+    /// of an earlier call only what came after it.
     pub fn process_logs(&self, call: &FunctionCall) -> HostResult<Value> {
-        let registry = self.managed_process_registry("process.logs")?;
+        const API: &str = "process.logs";
+        let registry = self.managed_process_registry(API)?;
         let id = self.process_id_arg(call)?;
-        let Some(process) = registry.get(self.plugin().id(), &id) else { throwf!("process.logs: process not found") };
-        let (stdout, out_truncated) = process.stdout.snapshot();
-        let (stderr, err_truncated) = process.stderr.snapshot();
+        let since = match call.argument(1).export() {
+            GoValue::Nil => None,
+            GoValue::Object(options) => match options.get("since") {
+                None | Some(GoValue::Nil) => None,
+                Some(GoValue::String(text)) => match parse_plugin_process_log_cursor(text) {
+                    Some(cursor) => Some(cursor),
+                    None => throwf!("{API}: since is not a cursor from process.logs"),
+                },
+                Some(_) => throwf!("{API}: since is not a cursor from process.logs"),
+            },
+            _ => throwf!("{API}: options must be an object"),
+        };
+        let Some(process) = registry.get(self.plugin().id(), &id) else { throwf!("{API}: process not found") };
+        // A cursor of another process (or of a previous daemon) starts over.
+        let (stdout, stderr) = (&process.stdout, &process.stderr);
+        let from = since.filter(|(epoch, out, err)| *epoch == process.log_epoch && *out <= stdout.total() && *err <= stderr.total());
+        let reset = since.is_some() && from.is_none();
+        let (out_text, out_dropped, out_next) = stdout.read_from(from.map(|(_, out, _)| out));
+        let (err_text, err_dropped, err_next) = stderr.read_from(from.map(|(_, _, err)| err));
         Ok(hv::to_value(GoValue::Object(
-            [("stdout", GoValue::String(stdout)), ("stderr", GoValue::String(stderr)), ("truncated", GoValue::Bool(out_truncated || err_truncated))]
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value))
-                .collect(),
+            [
+                ("stdout", GoValue::String(out_text)),
+                ("stderr", GoValue::String(err_text)),
+                ("truncated", GoValue::Bool(out_dropped || err_dropped)),
+                ("next", GoValue::String(plugin_process_log_cursor(process.log_epoch, out_next, err_next))),
+                ("reset", GoValue::Bool(reset)),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
         )))
     }
 
@@ -1131,3 +1250,6 @@ impl PluginControlHost {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod log_cursor_tests;

@@ -34,8 +34,9 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.net_icmp.v1`). 29: `net.http.request` bodies up to 8 MiB
 /// and `response_body` (`control.http_large_response.v1`). 30: persistent
 /// work directories of managed processes (`work_dir`, `{work_dir}`) and
-/// `process.clearWorkDir` (`control.process.work_dir.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 30;
+/// `process.clearWorkDir` (`control.process.work_dir.v1`). 31:
+/// `process.logs(id, {since})` cursors (`control.process.logs_cursor.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 31;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
