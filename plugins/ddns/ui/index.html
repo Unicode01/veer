@@ -20,7 +20,7 @@
       color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
     }
     .ddns-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
-    .ddns-note.is-ok { background: var(--veer-ok-bg, rgba(22, 163, 74, .12)); color: var(--veer-ok, #16a34a); }
+    .ddns-note.is-ok { background: var(--veer-success-bg, rgba(22, 163, 74, .12)); color: var(--veer-success-text, #15803d); }
     .ddns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .ddns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; font-size: var(--veer-fs-sm); }
     .ddns-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
@@ -457,15 +457,40 @@
       }
 
       function fieldBox(labelKey, input, cls) {
-        const label = bindText(F.h('label', { className: F.classes.label }), labelKey);
+        const label = bindText(F.h('label'), labelKey);
         return F.h('div', { className: F.classes.field + (cls ? ' ' + cls : '') }, [label, input]);
       }
 
       function cardHead(titleKey, descKey, actions) {
-        const title = bindText(F.h('h3', { className: F.classes.cardTitle }), titleKey);
-        const desc = bindText(F.h('p', { className: F.classes.cardDesc }), descKey);
-        const left = F.h('div', { className: F.classes.cardHeadText || '' }, [title, desc]);
-        return F.h('div', { className: F.classes.cardHead }, actions ? [left, actions] : [left]);
+        const title = bindText(F.h('h3', { className: F.classes.title }), titleKey);
+        const desc = bindText(F.h('p', { className: F.classes.description }), descKey);
+        const left = F.h('div', null, [title, desc]);
+        return F.h('div', { className: F.classes.toolbar }, actions ? [left, actions] : [left]);
+      }
+
+      // F.action() resolves to the API response; a query action's data is in
+      // its `result`. Apply actions answer without one.
+      async function query(name, payload) {
+        const response = await F.action(name, payload || {});
+        return response && response.result && typeof response.result === 'object' ? response.result : null;
+      }
+
+      // F.table turns every cell into text; these rows hold pills and buttons.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      function nodeTable(headers, rows, roles) {
+        roles = roles || [];
+        return F.h('div', null, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, rows.map(function (row) {
+            return F.h('tr', null, row.map(function (value, index) {
+              const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index] === 'status') cell.className = F.classes.cellStatus;
+              if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              return cell;
+            }));
+          }))
+        ])]);
       }
 
       let busy = false;
@@ -509,7 +534,7 @@
       const kpiSynced = F.stat('', '0');
       const kpiWaiting = F.stat('', '0');
       const kpiErrors = F.stat('', '0');
-      const kpiStrip = F.h('div', { className: F.classes.stats || 'veer-stats' }, [kpiTotal, kpiSynced, kpiWaiting, kpiErrors]);
+      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' }, [kpiTotal, kpiSynced, kpiWaiting, kpiErrors]);
 
       // Profiles container & editor
       const profilesBody = F.h('div');
@@ -519,9 +544,9 @@
       const historyBody = F.h('div');
 
       // Profile form inputs
-      const pTitle = F.h('h4', { className: F.classes.cardTitle });
+      const pTitle = F.h('h4', { className: F.classes.title });
       const pName = F.h('input', { className: F.classes.input, attrs: { type: 'text', maxlength: 64 } });
-      const pProvider = F.h('select', { className: F.classes.select });
+      const pProvider = F.h('select', { className: F.classes.input });
       PROVIDERS.forEach(function (p) {
         const opt = F.h('option', { attrs: { value: p } });
         bindText(opt, 'provider.' + p);
@@ -530,7 +555,7 @@
       const pEnabled = F.h('input', { attrs: { type: 'checkbox', checked: true } });
       const pDomain = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'example.com' } });
       const pRecord = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'home' } });
-      const pSource = F.h('select', { className: F.classes.select });
+      const pSource = F.h('select', { className: F.classes.input });
       SOURCE_MODES.forEach(function (m) {
         const opt = F.h('option', { attrs: { value: m } });
         bindText(opt, 'source.' + m);
@@ -538,7 +563,7 @@
       });
       const pWanId = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'default' } });
       const pIface = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'eth0 / veerwan0' } });
-      const pIpVersion = F.h('select', { className: F.classes.select });
+      const pIpVersion = F.h('select', { className: F.classes.input });
       IP_VERSIONS.forEach(function (v) {
         const opt = F.h('option', { attrs: { value: v } });
         bindText(opt, 'ipver.' + v);
@@ -554,13 +579,13 @@
       const pIpCheckV4 = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://api.ipify.org' } });
       const pIpCheckV6 = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://api6.ipify.org' } });
       const pWebhookUrl = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://example.com/ddns?ip={ip}' } });
-      const pWebhookMethod = F.h('select', { className: F.classes.select });
+      const pWebhookMethod = F.h('select', { className: F.classes.input });
       WEBHOOK_METHODS.forEach(function (m) {
         pWebhookMethod.appendChild(F.h('option', { text: m, attrs: { value: m } }));
       });
       const pWebhookContentType = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'application/json' } });
       const pWebhookExpect = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text' } });
-      const pWebhookBody = F.h('textarea', { className: F.classes.textarea + ' veer-mono', attrs: { rows: 3 } });
+      const pWebhookBody = F.h('textarea', { className: F.classes.input + ' veer-mono', attrs: { rows: 3 } });
 
       const fWanId = fieldBox('field.wanId', pWanId);
       const fZoneId = fieldBox('field.zoneId', pZoneId);
@@ -629,7 +654,7 @@
       profileEditorWrap.appendChild(F.h('div', { className: 'ddns-head-actions' }, [cancelProfileBtn, saveProfileBtn]));
 
       // Credentials editor inputs
-      const cTitle = F.h('h4', { className: F.classes.cardTitle });
+      const cTitle = F.h('h4', { className: F.classes.title });
       const cHint = bindText(F.h('p', { className: 'ddns-note' }), 'hint.credsEncrypted');
       const cApiToken = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
       const cApiEmail = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', autocomplete: 'off' } });
@@ -920,7 +945,7 @@
         busy = true;
         syncButtons();
         try {
-          lastTestResult = await F.action('test_profile', { key: key });
+          lastTestResult = await query('test_profile', { key: key });
           renderTestResult();
         } catch (err) {
           notifyError(err);
@@ -1003,9 +1028,10 @@
 
           return [nameCell, providerText, sourceCell, ipsCell, credBadge, stateCell, actionsCell];
         });
-        profilesBody.appendChild(F.table(
+        profilesBody.appendChild(nodeTable(
           [T('col.name'), T('col.provider'), T('col.source'), T('col.ips'), T('col.creds'), T('col.state'), T('col.actions')],
-          rows
+          rows,
+          [null, null, null, null, 'status', 'status', 'actions']
         ));
       }
 
@@ -1035,7 +1061,7 @@
               rec.message || ''
             ];
           });
-          items.push(F.table([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows));
+          items.push(nodeTable([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows, [null, null, null, 'status']));
         }
         testResultWrap.appendChild(F.card([cardHead('test.title', 'test.desc')].concat(items)));
         F.requestResize();
@@ -1062,9 +1088,10 @@
             item.message || ''
           ];
         });
-        historyBody.appendChild(F.table(
+        historyBody.appendChild(nodeTable(
           [T('col.time'), T('col.name'), T('col.trigger'), T('col.family'), T('col.ip'), T('col.result'), T('col.message')],
-          rows
+          rows,
+          [null, null, null, null, null, 'status']
         ));
       }
 
@@ -1083,7 +1110,7 @@
         if (statusInFlight) return;
         statusInFlight = true;
         try {
-          statusData = await F.action('status', {});
+          statusData = (await query('status')) || statusData;
           renderKpis();
           renderProfiles();
           renderHistory();
@@ -1099,8 +1126,8 @@
         try {
           const [resProfiles, resStatus, resIfaces] = await Promise.all([
             F.data.list('profiles', { limit: 64 }),
-            F.action('status', {}),
-            F.action('interfaces', {}).catch(function () { return { wans: [], interfaces: [] }; })
+            query('status'),
+            query('interfaces').catch(function () { return null; })
           ]);
           profileRecords = (resProfiles && resProfiles.records) || [];
           statusData = resStatus || { summary: {}, profiles: [], history: [] };
@@ -1116,7 +1143,7 @@
       }
 
       // Mount page
-      const intro = bindText(F.h('p', { className: 'veer-page-desc' }), 'desc');
+      const intro = bindText(F.h('p', { className: F.classes.description }), 'desc');
       const profilesCard = F.card([
         cardHead('profiles.title', 'profiles.desc', F.h('div', { className: 'ddns-head-actions' }, [addButton, updateAllButton, refreshButton])),
         profileEditorWrap,
@@ -1127,7 +1154,7 @@
         cardHead('history.title', 'history.desc'),
         historyBody
       ]);
-      document.body.appendChild(F.stack([intro, kpiStrip, profilesCard, testResultWrap, historyCard]));
+      document.body.appendChild(F.h('main', { className: F.classes.page + ' ddns-page' }, [F.stack([intro, kpiStrip, profilesCard, testResultWrap, historyCard])]));
       if (typeof F.headerActions === 'function') {
         F.headerActions([addButton, refreshButton]);
       }
