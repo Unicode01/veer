@@ -86,6 +86,34 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     manager.close().unwrap();
 }
 
+/// Saved leases wait for their bridge's server and are in it before the
+/// server's thread starts; the manager lists them like its own.
+#[test]
+fn manager_restores_saved_leases_when_the_server_is_created() {
+    use crate::dhcpv4::{unix_now, DHCPv4LeaseRecord};
+    let manager = crate::DHCPv4Manager::new();
+    let bridge = "veerdhcp-nonexist";
+    let record = DHCPv4LeaseRecord {
+        bridge: bridge.into(),
+        client_key: b"id:client-a".to_vec(),
+        mac: "aa:bb:cc:dd:ee:01".into(),
+        ip: "192.0.2.100".into(),
+        hostname: "laptop".into(),
+        expires_at: unix_now() + 3600,
+    };
+    manager.restore(vec![record.clone()]);
+    assert!(manager.leases().is_empty(), "no server yet");
+    let config = DHCPv4Config { bridge: bridge.into(), pool_start: "192.0.2.100".into(), pool_end: "192.0.2.100".into(), ..Default::default() };
+    manager.ensure(&config).unwrap();
+    let server = manager.server(bridge).expect("server");
+    assert_eq!(server.lock().ip_owners.get("192.0.2.100").map(Vec::as_slice), Some(b"id:client-a".as_slice()));
+    let leases = manager.leases();
+    assert_eq!(leases.len(), 1);
+    assert!((record.expires_at - 2..=record.expires_at).contains(&leases[0].expires_at), "{leases:?}");
+    assert_eq!(DHCPv4LeaseRecord { expires_at: record.expires_at, ..leases[0].clone() }, record);
+    manager.close().unwrap();
+}
+
 /// The context switches of this process's threads with these names.
 fn thread_switches(names: &[&str]) -> u64 {
     let mut total = 0;

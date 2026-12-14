@@ -588,6 +588,38 @@ pub fn plugin_native_load_config(plugin: &LoadedPlugin, instance: u32, hooks: &P
 /// otherwise).
 pub type PluginNativeCallHandler<'a> = &'a mut dyn FnMut(&str, &[u8]) -> (i32, Vec<u8>);
 
+#[cfg(unix)]
+thread_local! {
+    /// Not in Go: the descriptor the running host call of a native plugin
+    /// hands its worker with the reply (`ebpf.mapOpen`). Some while such a
+    /// call runs on this thread.
+    static CALL_REPLY_FD: std::cell::RefCell<Option<Option<std::os::fd::OwnedFd>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the running host call came from a native plugin's worker, which
+/// can take a descriptor with the reply.
+pub fn native_call_reply_can_attach() -> bool {
+    #[cfg(unix)]
+    {
+        CALL_REPLY_FD.with(|slot| slot.borrow().is_some())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Hands `fd` to the worker with the reply of the running call (a
+/// successful one; it is closed otherwise).
+#[cfg(unix)]
+pub fn attach_to_native_call_reply(fd: std::os::fd::OwnedFd) {
+    CALL_REPLY_FD.with(|slot| {
+        if let Some(attachment) = slot.borrow_mut().as_mut() {
+            *attachment = Some(fd);
+        }
+    });
+}
+
 /// Go `pluginNativeInstance`: one plugin loaded in a worker. Its socket
 /// carries only this instance's messages, and only the owning plugin VM
 /// uses it.
@@ -646,6 +678,13 @@ impl PluginNativeInstance {
             return Err(anyhow!("plugin message of {} bytes exceeds {}", data.len() - 4, PLUGIN_NATIVE_MAX_HOST_FRAME_BYTES));
         }
         self.conn.write_all(&data).map_err(|err| self.connection_error(&err))
+    }
+
+    /// `write` with `fd` passed to the worker on the frame's first byte.
+    #[cfg(unix)]
+    fn write_with_fd(&self, frame: &PluginNativeFrame, fd: std::os::fd::BorrowedFd<'_>) -> Result<()> {
+        let data = encode_plugin_native_frame(frame);
+        self.conn.write_all_with_fd(&data, fd).map_err(|err| self.connection_error(&err))
     }
 
     /// Go `connectionError`.
@@ -737,7 +776,13 @@ impl PluginNativeInstance {
                         ))));
                     }
                     let name = String::from_utf8_lossy(&frame.name).into_owned();
+                    // A call may hand the worker a descriptor; nested
+                    // exchanges on this thread keep their own.
+                    #[cfg(unix)]
+                    let outer = CALL_REPLY_FD.with(|slot| slot.replace(Some(None)));
                     let (mut status, mut reply) = calls(&name, &frame.payload);
+                    #[cfg(unix)]
+                    let attachment = CALL_REPLY_FD.with(|slot| slot.replace(outer)).flatten();
                     // A result too large for one message fails the call, not
                     // the exchange: the worker waits for this reply, and
                     // without one it refused every later message as nested
@@ -747,14 +792,25 @@ impl PluginNativeInstance {
                         status = PLUGIN_NATIVE_STATUS_ERROR;
                         reply = format!("host call {name} returned {} bytes, more than one plugin message carries ({limit})", reply.len()).into_bytes();
                     }
-                    if let Err(err) = self.write(&PluginNativeFrame {
+                    let reply_frame = PluginNativeFrame {
                         frame_type: PLUGIN_NATIVE_FRAME_CALL_REPLY,
                         instance: self.id,
                         reference: frame.id,
                         status,
                         payload: reply,
                         ..Default::default()
-                    }) {
+                    };
+                    #[cfg(unix)]
+                    let written = match &attachment {
+                        Some(fd) if status == PLUGIN_NATIVE_STATUS_OK => {
+                            use std::os::fd::AsFd;
+                            self.write_with_fd(&reply_frame, fd.as_fd())
+                        }
+                        _ => self.write(&reply_frame),
+                    };
+                    #[cfg(not(unix))]
+                    let written = self.write(&reply_frame);
+                    if let Err(err) = written {
                         self.note_worker_failure(&format!("its worker failed while it was handling {handler}"));
                         return Err(err);
                     }

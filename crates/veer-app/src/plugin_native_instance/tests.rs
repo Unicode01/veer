@@ -162,3 +162,96 @@ fn worker_executable_honours_the_environment() {
         }
     }
 }
+
+/// The descriptor a host call attaches (ebpf.mapOpen's map) reaches the
+/// worker with that call's reply on the instance socket, and only with a
+/// successful one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_call_hands_its_descriptor_to_the_worker_with_the_reply() {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+
+    /// One frame from the socket: (type, id, reference, status) and the
+    /// descriptors that came with it.
+    fn recv_frame(stream: &UnixStream, pending: &mut Vec<u8>) -> ((u8, u64, u64, i32), Vec<OwnedFd>) {
+        let mut fds = Vec::new();
+        loop {
+            if pending.len() >= 4 {
+                let length = u32::from_le_bytes(pending[0..4].try_into().unwrap()) as usize;
+                if pending.len() >= 4 + length {
+                    let frame: Vec<u8> = pending.drain(..4 + length).collect();
+                    let id = u64::from_le_bytes(frame[12..20].try_into().unwrap());
+                    let reference = u64::from_le_bytes(frame[20..28].try_into().unwrap());
+                    let status = u32::from_le_bytes(frame[28..32].try_into().unwrap()) as i32;
+                    return ((frame[4], id, reference, status), fds);
+                }
+            }
+            let mut buf = [0u8; 4096];
+            let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(4))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+            let got = recvmsg(stream, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC).expect("worker recvmsg");
+            assert!(got.bytes > 0, "the host closed the socket");
+            for message in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(rights) = message {
+                    fds.extend(rights);
+                }
+            }
+            pending.extend_from_slice(&buf[..got.bytes]);
+        }
+    }
+
+    let (host_end, worker_end) = UnixStream::pair().unwrap();
+    let host: Arc<dyn PluginNativeConn> = Arc::new(crate::plugin_native_worker_linux::PluginNativeSocket::new(host_end));
+    let instance = PluginNativeInstance::for_connection(9, "fds", host);
+    let worker_thread = std::thread::spawn(move || {
+        let mut pending = Vec::new();
+        let ((kind, msg, _, _), fds) = recv_frame(&worker_end, &mut pending);
+        assert!(kind == PLUGIN_NATIVE_FRAME_MSG && fds.is_empty());
+        let call = |id: u64, name: &str| {
+            let frame = PluginNativeFrame { frame_type: PLUGIN_NATIVE_FRAME_CALL, instance: 9, id, reference: msg, name: name.as_bytes().to_vec(), ..Default::default() };
+            (&worker_end).write_all(&encode_plugin_native_frame(&frame)).unwrap();
+        };
+        call(100, "ebpf.mapOpen");
+        let ((kind, _, reference, status), mut fds) = recv_frame(&worker_end, &mut pending);
+        assert_eq!((kind, reference, status), (PLUGIN_NATIVE_FRAME_CALL_REPLY, 100, PLUGIN_NATIVE_STATUS_OK));
+        assert_eq!(fds.len(), 1, "the reply carries the descriptor");
+        std::fs::File::from(fds.pop().unwrap()).write_all(b"held").unwrap();
+        call(101, "ebpf.mapOpen.refused");
+        let ((kind, _, reference, status), fds) = recv_frame(&worker_end, &mut pending);
+        assert_eq!((kind, reference, status), (PLUGIN_NATIVE_FRAME_CALL_REPLY, 101, PLUGIN_NATIVE_STATUS_ERROR));
+        assert!(fds.is_empty(), "a failed call hands over nothing");
+        let result = PluginNativeFrame { frame_type: PLUGIN_NATIVE_FRAME_RESULT, instance: 9, reference: msg, status: PLUGIN_NATIVE_STATUS_OK, ..Default::default() };
+        (&worker_end).write_all(&encode_plugin_native_frame(&result)).unwrap();
+    });
+
+    assert!(!native_call_reply_can_attach(), "outside a native host call nothing can be attached");
+    let (read_end, write_end) = rustix::pipe::pipe().unwrap();
+    let mut write_end = Some(write_end);
+    let mut calls = |name: &str, _: &[u8]| {
+        assert!(native_call_reply_can_attach());
+        match name {
+            "ebpf.mapOpen" => {
+                attach_to_native_call_reply(write_end.take().expect("one descriptor"));
+                (PLUGIN_NATIVE_STATUS_OK, b"{}".to_vec())
+            }
+            _ => {
+                let (_, refused) = rustix::pipe::pipe().unwrap();
+                attach_to_native_call_reply(refused);
+                (PLUGIN_NATIVE_STATUS_ERROR, b"refused".to_vec())
+            }
+        }
+    };
+    let deadline = Some(Instant::now() + Duration::from_secs(30));
+    let (status, _) = instance.exchange(1, "onAction", b"", &mut calls, deadline).unwrap();
+    assert_eq!(status, PLUGIN_NATIVE_STATUS_OK);
+    worker_thread.join().unwrap();
+    assert!(!native_call_reply_can_attach());
+    let mut held = String::new();
+    std::fs::File::from(read_end).read_to_string(&mut held).unwrap();
+    assert_eq!(held, "held", "the worker wrote through the descriptor it was handed");
+}

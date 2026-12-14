@@ -6,6 +6,11 @@
 //! same arguments, results, permission and net_access checks as the host.
 //! Methods that need the host's state (storage, ownership of network objects,
 //! the dataplane chain, managed processes, event delivery) still go to it.
+//!
+//! Two kinds of instance state live here too: the worker timers
+//! (`timer.local.*`, run as `onLocalTimer` without the host) and the eBPF
+//! map handles the host passed with `ebpf.mapOpen`. While `onLocalTimer`
+//! runs, only the methods served here are available.
 
 pub mod policy;
 pub mod rtattr;
@@ -15,7 +20,9 @@ mod crypto;
 mod ethtool;
 mod fields;
 mod l2;
+pub mod maps;
 mod net;
+pub mod timers;
 mod udp;
 #[cfg(target_os = "linux")]
 mod rtnl;
@@ -53,8 +60,30 @@ pub struct Local {
     allowed: Option<Vec<String>>,
     /// The running handler's deadline (Unix ms; 0 when none), from the MSG.
     deadline_ms: std::cell::Cell<u64>,
+    /// The instance's worker timers.
+    pub timers: std::cell::RefCell<timers::LocalTimers>,
+    /// The instance's map handles.
+    pub maps: std::cell::RefCell<maps::MapHandles>,
+    /// onLocalTimer is running: map reads come from handles.
+    local_handler: std::cell::Cell<bool>,
     #[cfg(target_os = "linux")]
     rtnl: std::cell::RefCell<Option<rtnl::Rtnl>>,
+}
+
+/// The monotonic clock in milliseconds (CLOCK_MONOTONIC on Linux).
+pub fn monotonic_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec out pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        (now.tv_sec as u64).saturating_mul(1000).saturating_add(now.tv_nsec as u64 / 1_000_000)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+    }
 }
 
 impl Local {
@@ -64,9 +93,32 @@ impl Local {
             policy: Policy::from_config(config),
             allowed,
             deadline_ms: std::cell::Cell::new(0),
+            timers: std::cell::RefCell::new(timers::LocalTimers::default()),
+            maps: std::cell::RefCell::new(maps::MapHandles::default()),
+            local_handler: std::cell::Cell::new(false),
             #[cfg(target_os = "linux")]
             rtnl: std::cell::RefCell::new(None),
         }
+    }
+
+    pub fn set_local_handler(&self, running: bool) {
+        self.local_handler.set(running);
+    }
+
+    pub fn in_local_handler(&self) -> bool {
+        self.local_handler.get()
+    }
+
+    /// Keeps the descriptor the reply of an `ebpf.mapOpen` call brought,
+    /// under the (object, map) of the call's `arguments`, with the sizes
+    /// the host's `reply` gives.
+    #[cfg(target_os = "linux")]
+    pub fn register_map(&self, arguments: &[u8], reply: &[u8], fd: std::os::fd::OwnedFd) -> Result<(), String> {
+        let args = parse_arguments("ebpf.mapOpen", arguments).map_err(|failure| failure.message)?;
+        let (object, map) = maps::object_and_map(&args, args.len() >= 2);
+        let reply: Value = serde_json::from_slice(reply).map_err(|err| format!("ebpf.mapOpen: host reply: {err}"))?;
+        let (key_size, value_size, per_cpu, map_type) = maps::handle_metadata(&reply)?;
+        self.maps.borrow_mut().insert(&object, &map, maps::MapHandle { fd, key_size, value_size, per_cpu, map_type })
     }
 
     pub fn set_deadline_ms(&self, deadline_ms: u64) {
@@ -108,7 +160,18 @@ impl Local {
         if self.allowed.as_ref().is_some_and(|allowed| !allowed.iter().any(|name| name == method)) {
             return None;
         }
+        // Map reads come from handles only in onLocalTimer; host handlers
+        // read the host's current map.
+        if method.starts_with("ebpf.") && !self.in_local_handler() {
+            return None;
+        }
         let handler: Handler = match method {
+            "timer.local.setInterval" => |local, kind, args| Some(timers::set_interval(local, kind, args)),
+            "timer.local.setTimeout" => |local, kind, args| Some(timers::set_timeout(local, kind, args)),
+            "timer.local.clear" => |local, kind, args| Some(timers::clear(local, kind, args)),
+            "timer.local.list" => |local, kind, args| Some(timers::list(local, kind, args)),
+            "ebpf.mapGet" => maps::map_get,
+            "ebpf.mapGetPerCPU" => maps::map_get_per_cpu,
             "crypto.md5" => |local, kind, args| Some(crypto::md5(local, kind, args)),
             "crypto.randomBytes" => |local, kind, args| Some(crypto::random_bytes(local, kind, args)),
             "net.link.get" => net::link_get,

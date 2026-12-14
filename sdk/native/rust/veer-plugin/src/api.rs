@@ -88,4 +88,40 @@ impl Host {
     pub fn timer_pending(&self, name: &str) -> Result<bool> {
         Ok(self.timer_list()?.iter().any(|timer| timer.get("name").and_then(Value::as_str) == Some(name)))
     }
+
+    /// `timer.local.setInterval(name, delayMs, payload)`: a worker timer,
+    /// run as `onLocalTimer` in the plugin worker without the host
+    /// (`control.worker_timers.v1`). It takes effect at once, is not
+    /// journaled and ends with the instance: set it again in onReconcile.
+    pub fn timer_local_set_interval(&self, name: &str, delay_ms: u64, payload: &Value) -> Result<()> {
+        self.call("timer.local.setInterval", json!([name, delay_ms, payload]))?;
+        Ok(())
+    }
+
+    /// `timer.local.setTimeout(name, delayMs, payload)`.
+    pub fn timer_local_set_timeout(&self, name: &str, delay_ms: u64, payload: &Value) -> Result<()> {
+        self.call("timer.local.setTimeout", json!([name, delay_ms, payload]))?;
+        Ok(())
+    }
+
+    pub fn timer_local_clear(&self, name: &str) -> Result<()> {
+        self.call("timer.local.clear", json!([name]))?;
+        Ok(())
+    }
+
+    /// `timer.local.list() || []`.
+    pub fn timer_local_list(&self) -> Result<Vec<Value>> {
+        Ok(match self.call("timer.local.list", json!([]))? {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        })
+    }
+
+    /// `ebpf.mapOpen(object, map)`: hands the plugin worker a descriptor of
+    /// the map, so `ebpf.mapGet` and `ebpf.mapGetPerCPU` in onLocalTimer
+    /// read it there. Returns the map's shape. Open it again after the
+    /// object may have been replaced (from onReconcile, for instance).
+    pub fn ebpf_map_open(&self, object: &str, map: &str) -> Result<Value> {
+        self.call("ebpf.mapOpen", json!([object, map]))
+    }
 }

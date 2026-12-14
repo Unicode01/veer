@@ -314,6 +314,7 @@ impl PluginControlHost {
             ("ringSubscribe", Self::ebpf_ring_subscribe),
             ("ringStats", Self::ebpf_ring_stats),
             ("monotonicMs", Self::ebpf_monotonic_ms),
+            ("mapOpen", Self::ebpf_map_open),
         ])?;
         let hooks = object(&[("attach", Self::hook_attach)])?;
         let ui = object(&[("register", Self::ui_register)])?;
@@ -436,6 +437,17 @@ impl PluginControlHost {
             ("clear", Self::timer_clear),
             ("list", Self::timer_list),
         ])?;
+        // The worker serves these (sdk/native/worker/src/local/timers.rs).
+        set(
+            &timer,
+            "local",
+            object(&[
+                ("setTimeout", Self::timer_local_unavailable),
+                ("setInterval", Self::timer_local_unavailable),
+                ("clear", Self::timer_local_unavailable),
+                ("list", Self::timer_local_unavailable),
+            ])?,
+        )?;
         let worker = object(&[
             ("call", Self::worker_call),
             ("dispatch", Self::worker_dispatch),
@@ -490,6 +502,7 @@ impl PluginControlHost {
         set(&dataplane, "flows", object(&[("evict", Self::dataplane_flows_evict)])?)?;
         set(&dataplane, "accounting", object(&[("read", Self::dataplane_accounting_read)])?)?;
         set(&dataplane, "egressTargets", object(&[("list", Self::dataplane_egress_targets_list)])?)?;
+        let devices = object(&[("list", Self::devices_list)])?;
 
         vm.set("process", process);
         vm.set("plugin", plugin);
@@ -511,6 +524,7 @@ impl PluginControlHost {
         vm.set("blob", blob);
         vm.set("log", log);
         vm.set("dataplane", dataplane);
+        vm.set("devices", devices);
         Ok(())
     }
 

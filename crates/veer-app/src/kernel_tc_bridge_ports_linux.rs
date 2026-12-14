@@ -14,9 +14,20 @@
 //! nothing ([`bridge_skip_reason`]): no VLAN filtering (the bridge would
 //! tag or drop per port), no spanning tree (a learned port may be blocked),
 //! only the default qdisc on the bridge and nothing attached to its egress
-//! (shaping, a plugin's egress hook). A port is used while it is up, is not
-//! a bridge itself and carries the bridge's MTU. Bridge netfilter on the
-//! bridge's output is passed over, as it is for fixed backends.
+//! (shaping, a plugin's egress hook). A port is used while it is up, in the
+//! spanning tree's forwarding state, is not a bridge itself and carries the
+//! bridge's MTU. Bridge netfilter on the bridge's output is passed over, as
+//! it is for fixed backends.
+//!
+//! With the optional kernel module's bridge path kfunc (TC load setting
+//! `forward_load_bridge_kfunc`), VLAN filtering and spanning tree bridges,
+//! and 802.1Q devices on any bridge served here, have their next hops
+//! resolved by the kernel instead ([`bridge_kernel_skip_reason`]): the
+//! programs ask it for the port and the VLAN tag, and send only on ports
+//! tc_bridge_links lists as usable (the kfunc cannot read the port's
+//! spanning tree state). The mirror writes that map instead of their
+//! stations, and keeps the stations to itself to retire the records of one
+//! that moves.
 //!
 //! The entries follow the forwarding database events the netlink monitor
 //! delivers ([`BridgePortMirror::note_fdb`]); a whole pass over the links
@@ -49,6 +60,17 @@ use crate::gosync::Mutex;
 use crate::kernel_tc_flow_cache_linux::{settle_kernel_tc_flow_cache, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME};
 
 pub const KERNEL_TC_BRIDGE_PORTS_MAP_NAME: &str = "tc_bridge_ports";
+/// The links the kernel resolves next hops for and the ports the programs
+/// may send on (forward-tc-bpf.c tc_bridge_links), by ifindex.
+pub const KERNEL_TC_BRIDGE_LINKS_MAP_NAME: &str = "tc_bridge_links";
+/// TC_BRIDGE_LINK_RESOLVE: a bridge, or an 802.1Q device on one, whose
+/// next hops the kernel resolves.
+pub const TC_BRIDGE_LINK_RESOLVE: u32 = 1;
+/// TC_BRIDGE_LINK_PORT: a member port the programs may send on.
+pub const TC_BRIDGE_LINK_PORT: u32 = 2;
+
+/// ETH_P_8021Q.
+const ETH_P_8021Q: u16 = 0x8100;
 
 /// errno EINVAL.
 const EINVAL: i32 = 22;
@@ -85,11 +107,14 @@ pub fn bridge_fdb_entry(entry: &Neigh) -> Option<BridgeFdbEntry> {
     if mac[0] & 1 != 0 || mac == [0; 6] {
         return None;
     }
+    let station = entry.state & neigh::NUD_PERMANENT == 0;
     Some(BridgeFdbEntry {
         bridge_index: entry.master_index.max(0),
         port_index: entry.link_index,
         mac,
-        forwards: entry.state & neigh::NUD_PERMANENT == 0 && entry.vlan == 0,
+        vlan: entry.vlan.clamp(0, 0xfff) as u16,
+        station,
+        forwards: station && entry.vlan == 0,
     })
 }
 
@@ -110,6 +135,42 @@ pub fn bridge_skip_reason(bridge: &Link, egress: &dyn Fn(i32) -> String) -> Stri
         return "spanning tree".into();
     }
     egress(attrs.index)
+}
+
+/// With the bridge path kfunc: why the kernel cannot resolve a bridge's
+/// next hops for the programs, or "" when it can. Its VLAN filtering is the
+/// kfunc's to apply (802.1Q only) and its spanning tree the mirror's (ports
+/// in the forwarding state); per-VLAN spanning trees give a port one state
+/// per VLAN, which the mirror does not read.
+pub fn bridge_kernel_skip_reason(bridge: &Link, egress: &dyn Fn(i32) -> String) -> String {
+    let LinkKind::Bridge(settings) = &bridge.kind else { return "not a bridge".into() };
+    let attrs = bridge.attrs();
+    if attrs.flags & netlink::link::FLAG_UP == 0 {
+        return "the bridge is down".into();
+    }
+    if settings.mst_enabled == Some(true) {
+        return "per-VLAN spanning trees".into();
+    }
+    if settings.vlan_filtering != Some(false) && settings.vlan_protocol.is_some_and(|protocol| protocol != ETH_P_8021Q) {
+        return "802.1ad VLAN filtering".into();
+    }
+    egress(attrs.index)
+}
+
+/// With the bridge path kfunc: why the kernel cannot resolve the next hops
+/// of a VLAN device on a bridge served here, or "" when it can.
+pub fn vlan_kernel_skip_reason(link: &Link, egress: &dyn Fn(i32) -> String) -> String {
+    let LinkKind::Vlan(vlan) = &link.kind else { return "not a VLAN device".into() };
+    if link.attrs().flags & netlink::link::FLAG_UP == 0 {
+        return "the device is down".into();
+    }
+    if vlan.vlan_protocol != ETH_P_8021Q {
+        return "802.1ad".into();
+    }
+    if vlan.egress_qos_map.as_ref().is_some_and(|map| !map.is_empty()) {
+        return "an egress priority map".into();
+    }
+    egress(link.attrs().index)
 }
 
 /// What a packet sent on the bridge device passes on its way out, or "":
@@ -143,34 +204,60 @@ pub fn bridge_egress_use(bridge_index: i32, qdiscs: &[tcnl::Qdisc]) -> String {
 /// What a pass reads of a link. A link event that leaves it as the last
 /// pass found it changes nothing here: a counter, a flag of no interest, a
 /// wireless extension event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BridgeLinkMark {
     pub master_index: i32,
     pub up: bool,
     pub mtu: i32,
-    /// A bridge's VLAN filtering and spanning tree settings.
-    pub bridge: Option<(Option<bool>, Option<u32>)>,
+    /// A bridge's VLAN filtering, spanning tree, per-VLAN spanning tree and
+    /// VLAN protocol settings.
+    pub bridge: Option<(Option<bool>, Option<u32>, Option<bool>, Option<u16>)>,
+    /// A bridge port's spanning tree state.
+    pub port_state: Option<u8>,
+    /// A VLAN device's lower link, protocol and whether it maps priorities
+    /// on egress.
+    pub vlan: Option<(i32, u16, bool)>,
 }
 
-/// The mark of a bridge or of a link that has a master; other links are
-/// of no interest to a pass.
+/// The mark of a bridge, of a link that has a master and of a VLAN device;
+/// other links are of no interest to a pass.
 pub fn bridge_link_mark(link: &Link) -> Option<BridgeLinkMark> {
     let attrs = link.attrs();
     let bridge = match &link.kind {
-        LinkKind::Bridge(settings) => Some((settings.vlan_filtering, settings.stp_state)),
+        LinkKind::Bridge(settings) => Some((settings.vlan_filtering, settings.stp_state, settings.mst_enabled, settings.vlan_protocol)),
         _ => None,
     };
-    (bridge.is_some() || attrs.master_index > 0).then_some(BridgeLinkMark {
+    let vlan = match &link.kind {
+        LinkKind::Vlan(vlan) => Some((attrs.parent_index, vlan.vlan_protocol, vlan.egress_qos_map.as_ref().is_some_and(|map| !map.is_empty()))),
+        _ => None,
+    };
+    (bridge.is_some() || vlan.is_some() || attrs.master_index > 0).then_some(BridgeLinkMark {
         master_index: attrs.master_index,
         up: attrs.flags & netlink::link::FLAG_UP != 0,
         mtu: attrs.mtu,
         bridge,
+        port_state: if attrs.master_index > 0 { attrs.bridge_port_state } else { None },
+        vlan,
     })
 }
 
+/// Whether a bridge port's state lets the bridge forward on it. A kernel
+/// that does not say is taken to forward, as bridges without a spanning
+/// tree do.
+fn port_forwards(link: &Link) -> bool {
+    link.attrs().bridge_port_state.unwrap_or(netlink::link::BR_STATE_FORWARDING) == netlink::link::BR_STATE_FORWARDING
+}
+
+/// A station of a bridge whose next hops the kernel resolves: (bridge,
+/// MAC, VLAN).
+pub type KernelStation = (i32, [u8; 6], u16);
+
 /// What a pass found: the ports whose stations are mirrored (port ->
 /// bridge), the entries, for each bridge left out why, by name, and the
-/// marks of the links it read.
+/// marks of the links it read. With the bridge path kfunc also
+/// tc_bridge_links (`links`), the bridges and VLAN devices the kernel
+/// resolves for (`resolved`, by name), their bridges' usable ports (port ->
+/// bridge) and stations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgePortPlan {
     pub ports: BTreeMap<i32, i32>,
@@ -178,13 +265,19 @@ pub struct BridgePortPlan {
     pub skipped: BTreeMap<String, String>,
     pub mirrored: BTreeSet<String>,
     pub marks: BTreeMap<i32, BridgeLinkMark>,
+    pub links: BTreeMap<u32, u32>,
+    pub resolved: BTreeSet<String>,
+    pub kernel_ports: BTreeMap<i32, i32>,
+    pub stations: BTreeMap<KernelStation, i32>,
 }
 
 /// The plan for the links and forwarding database entries of a pass. At
-/// most `capacity` entries are planned.
-pub fn plan_bridge_ports(links: &[Link], fdb: &[Neigh], egress: &dyn Fn(i32) -> String, capacity: usize) -> BridgePortPlan {
+/// most `capacity` entries are planned. `kfunc`: the programs have the
+/// bridge path kfunc.
+pub fn plan_bridge_ports(links: &[Link], fdb: &[Neigh], egress: &dyn Fn(i32) -> String, capacity: usize, kfunc: bool) -> BridgePortPlan {
     let mut plan = BridgePortPlan::default();
-    let mut bridges: BTreeMap<i32, &Link> = BTreeMap::new();
+    // Bridges served here, and whether the kernel resolves for them.
+    let mut bridges: BTreeMap<i32, (&Link, bool)> = BTreeMap::new();
     for link in links {
         if let Some(mark) = bridge_link_mark(link) {
             plan.marks.insert(link.attrs().index, mark);
@@ -192,30 +285,68 @@ pub fn plan_bridge_ports(links: &[Link], fdb: &[Neigh], egress: &dyn Fn(i32) -> 
         if !matches!(link.kind, LinkKind::Bridge(_)) {
             continue;
         }
+        let name = link.attrs().name.clone();
         let reason = bridge_skip_reason(link, egress);
         if reason.is_empty() {
-            bridges.insert(link.attrs().index, link);
-            plan.mirrored.insert(link.attrs().name.clone());
+            bridges.insert(link.attrs().index, (link, false));
+            plan.mirrored.insert(name);
+            continue;
+        }
+        let kernel_reason = if kfunc { bridge_kernel_skip_reason(link, egress) } else { reason };
+        if kfunc && kernel_reason.is_empty() {
+            bridges.insert(link.attrs().index, (link, true));
+            plan.links.insert(link.attrs().index as u32, TC_BRIDGE_LINK_RESOLVE);
+            plan.resolved.insert(name);
         } else {
-            plan.skipped.insert(link.attrs().name.clone(), reason);
+            plan.skipped.insert(name, kernel_reason);
         }
     }
     for link in links {
         let attrs = link.attrs();
-        let Some(bridge) = bridges.get(&attrs.master_index) else { continue };
-        if attrs.flags & netlink::link::FLAG_UP != 0 && !matches!(link.kind, LinkKind::Bridge(_)) && attrs.mtu >= bridge.attrs().mtu {
+        if kfunc && matches!(link.kind, LinkKind::Vlan(_)) && bridges.contains_key(&attrs.parent_index) {
+            let reason = vlan_kernel_skip_reason(link, egress);
+            if reason.is_empty() {
+                *plan.links.entry(attrs.index as u32).or_default() |= TC_BRIDGE_LINK_RESOLVE;
+                plan.resolved.insert(attrs.name.clone());
+            } else {
+                plan.skipped.insert(attrs.name.clone(), reason);
+            }
+        }
+        let Some(&(bridge, kernel)) = bridges.get(&attrs.master_index) else { continue };
+        if attrs.flags & netlink::link::FLAG_UP == 0 || matches!(link.kind, LinkKind::Bridge(_)) || attrs.mtu < bridge.attrs().mtu || !port_forwards(link) {
+            continue;
+        }
+        if kernel {
+            plan.kernel_ports.insert(attrs.index, attrs.master_index);
+        } else {
             plan.ports.insert(attrs.index, attrs.master_index);
+        }
+        if kfunc {
+            *plan.links.entry(attrs.index as u32).or_default() |= TC_BRIDGE_LINK_PORT;
         }
     }
     for entry in fdb.iter().filter_map(bridge_fdb_entry) {
+        if let Some(station) = kernel_station(&plan.kernel_ports, &entry) {
+            plan.stations.insert(station, entry.port_index);
+            continue;
+        }
         if plan.entries.len() >= capacity {
-            break;
+            continue;
         }
         if let Some(key) = mirrored_key(&plan.ports, &entry) {
             plan.entries.insert(key, entry.port_index as u32);
         }
     }
     plan
+}
+
+/// The station an entry describes on a bridge the kernel resolves for.
+fn kernel_station(kernel_ports: &BTreeMap<i32, i32>, entry: &BridgeFdbEntry) -> Option<KernelStation> {
+    let bridge = *kernel_ports.get(&entry.port_index)?;
+    if !entry.station || (entry.bridge_index != 0 && entry.bridge_index != bridge) {
+        return None;
+    }
+    Some((bridge, entry.mac, entry.vlan))
 }
 
 /// The key of an entry the mirror holds: one the bridge forwards, on a
@@ -230,13 +361,29 @@ fn mirrored_key(ports: &BTreeMap<i32, i32>, entry: &BridgeFdbEntry) -> Option<Tc
 
 /// Whether going from `written` to `plan` leaves a fast-path record that
 /// must not be used any longer: a station on another port, or an entry
-/// gone because its bridge is no longer mirrored. `bridges` are the
-/// bridges mirrored now.
-fn plan_retires_records(written: &BTreeMap<TcBridgePortKey, u32>, plan: &BTreeMap<TcBridgePortKey, u32>, bridges: &BTreeSet<i32>) -> bool {
+/// gone because its port is no longer usable (down, blocked, left the
+/// bridge) or its bridge no longer mirrored. `ports` are the ports used
+/// now and their bridges. An entry that only aged out leaves its records
+/// to the fast-path window.
+fn plan_retires_records(written: &BTreeMap<TcBridgePortKey, u32>, plan: &BTreeMap<TcBridgePortKey, u32>, ports: &BTreeMap<i32, i32>) -> bool {
     written.iter().any(|(key, port)| match plan.get(key) {
         Some(planned) => planned != port,
-        None => !bridges.contains(&(key.ifindex as i32)),
+        None => ports.get(&(*port as i32)) != Some(&(key.ifindex as i32)),
     })
+}
+
+/// Whether going from `written` to `plan` (tc_bridge_links) leaves a record
+/// that must not be used any longer: a link that lost a role (a port no
+/// longer forwarding, a bridge the kernel no longer resolves for). Records
+/// name only the ports the roles allowed when they were made.
+fn links_retire_records(written: &BTreeMap<u32, u32>, plan: &BTreeMap<u32, u32>) -> bool {
+    written.iter().any(|(link, roles)| plan.get(link).copied().unwrap_or(0) & roles != *roles)
+}
+
+/// Whether a station of a bridge the kernel resolves for is on another
+/// port than the last pass or event saw.
+fn stations_retire_records(seen: &BTreeMap<KernelStation, i32>, plan: &BTreeMap<KernelStation, i32>) -> bool {
+    plan.iter().any(|(station, port)| seen.get(station).is_some_and(|seen| seen != port))
 }
 
 /// Whether a qdisc added to or deleted from `link_index` under `parent`
@@ -245,13 +392,15 @@ fn plan_retires_records(written: &BTreeMap<TcBridgePortKey, u32>, plan: &BTreeMa
 /// a bridge. Veer's own `clsact` (parent `TC_H_CLSACT`) and qdiscs on
 /// ports or other links do not.
 pub fn qdisc_event_starts_pass(links: &BTreeMap<i32, BridgeLinkMark>, link_index: i32, parent: u32) -> bool {
-    parent == veer_sys::netlink::qdisc::TC_H_ROOT && links.get(&link_index).is_some_and(|mark| mark.bridge.is_some())
+    parent == veer_sys::netlink::qdisc::TC_H_ROOT && links.get(&link_index).is_some_and(|mark| mark.bridge.is_some() || mark.vlan.is_some())
 }
 
 struct MirrorMaps {
     /// The kernel ID of `ports`, which tells a new collection's map apart.
     id: u32,
     ports: Map,
+    /// tc_bridge_links, when the programs have the bridge path kfunc.
+    links: Option<Map>,
     flow_cache_state: Option<Map>,
 }
 
@@ -260,12 +409,21 @@ struct MirrorState {
     maps: Option<MirrorMaps>,
     /// What the map holds.
     written: BTreeMap<TcBridgePortKey, u32>,
+    /// What tc_bridge_links holds.
+    written_links: BTreeMap<u32, u32>,
     /// The mirrored ports and their bridges, as the last pass found them.
     ports: BTreeMap<i32, i32>,
+    /// The usable ports of bridges the kernel resolves for, and their
+    /// stations, as the last pass and the events since found them.
+    kernel_ports: BTreeMap<i32, i32>,
+    stations: BTreeMap<KernelStation, i32>,
     /// The bridges and the links with a master, as the last pass found them.
     links: BTreeMap<i32, BridgeLinkMark>,
-    /// What the last pass logged about the bridges.
-    logged: (BTreeSet<String>, BTreeMap<String, String>),
+    /// Whether the programs have the bridge path kfunc.
+    kfunc: bool,
+    /// What the last pass logged about the bridges: mirrored, left out
+    /// (why), resolved by the kernel.
+    logged: (BTreeSet<String>, BTreeMap<String, String>, BTreeSet<String>),
     logged_full: bool,
     next_pass: GoTime,
 }
@@ -277,6 +435,13 @@ pub struct BridgePortMirror {
 }
 
 impl BridgePortMirror {
+    /// Whether the programs the mirror serves have the bridge path kfunc
+    /// (TC load setting `forward_load_bridge_kfunc`); it takes effect at the
+    /// next pass.
+    pub fn set_bridge_kfunc(&self, enabled: bool) {
+        self.state.lock().kfunc = enabled;
+    }
+
     /// A pass when one is due. `coll` is only called then.
     pub fn maintain(&self, now: &GoTime, coll: &dyn Fn() -> Option<std::sync::Arc<Collection>>) {
         if now.before(&self.state.lock().next_pass) {
@@ -285,11 +450,13 @@ impl BridgePortMirror {
         self.resync(now, coll().as_deref());
     }
 
-    /// One link event: a whole pass when the link is, or was, a bridge or
-    /// a port of one and is no longer as the last pass found it. What it is
-    /// now is read from the kernel, since an event may carry only a part of
-    /// the link (a wireless extension event, a bridge's port notification).
-    pub fn note_link(&self, now: &GoTime, link_index: i32, deleted: bool, master_index: i32, is_bridge: bool) {
+    /// One link event: a whole pass when the link is, or was, a bridge, a
+    /// port of one or a VLAN device and is no longer as the last pass found
+    /// it. What it is now is read from the kernel, since an event may carry
+    /// only a part of the link (a wireless extension event, a bridge's port
+    /// notification, which is what a spanning tree state change sends).
+    /// `bridge_or_vlan`: the event's link is a bridge or a VLAN device.
+    pub fn note_link(&self, now: &GoTime, link_index: i32, deleted: bool, master_index: i32, bridge_or_vlan: bool) {
         let known = {
             let st = self.state.lock();
             if st.maps.is_none() {
@@ -297,7 +464,7 @@ impl BridgePortMirror {
             }
             st.links.get(&link_index).copied()
         };
-        if known.is_none() && (deleted || !(is_bridge || master_index > 0)) {
+        if known.is_none() && (deleted || !(bridge_or_vlan || master_index > 0)) {
             return;
         }
         let current = if deleted { None } else { netlink::link_by_index(link_index).ok().as_ref().and_then(bridge_link_mark) };
@@ -328,12 +495,13 @@ impl BridgePortMirror {
         let mut st = self.state.lock();
         st.next_pass = now.add(GoDuration::from_std(BRIDGE_PORT_RESYNC_EVERY));
         let Some(ports_map) = coll.and_then(|coll| coll.maps.get(KERNEL_TC_BRIDGE_PORTS_MAP_NAME)) else {
-            *st = MirrorState { next_pass: st.next_pass.clone(), ..Default::default() };
+            *st = MirrorState { next_pass: st.next_pass.clone(), kfunc: st.kfunc, ..Default::default() };
             return;
         };
-        if let Err(err) = st.adopt_map(ports_map, coll.and_then(|coll| coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME))) {
+        let links_map = if st.kfunc { coll.and_then(|coll| coll.maps.get(KERNEL_TC_BRIDGE_LINKS_MAP_NAME)) } else { None };
+        if let Err(err) = st.adopt_map(ports_map, links_map, coll.and_then(|coll| coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME))) {
             log::printf!("kernel dataplane bridge ports: {err:#}; next hops behind bridges are sent through the bridge");
-            *st = MirrorState { next_pass: st.next_pass.clone(), ..Default::default() };
+            *st = MirrorState { next_pass: st.next_pass.clone(), kfunc: st.kfunc, ..Default::default() };
             return;
         }
         st.pass();
@@ -364,15 +532,31 @@ impl BridgePortMirror {
     pub fn written(&self) -> BTreeMap<TcBridgePortKey, u32> {
         self.state.lock().written.clone()
     }
+
+    /// What tc_bridge_links holds, for tests.
+    #[cfg(test)]
+    pub fn written_links(&self) -> BTreeMap<u32, u32> {
+        self.state.lock().written_links.clone()
+    }
 }
 
 impl MirrorState {
     /// Takes handles of its own on the maps of a collection it has not
     /// seen, and reads what that map already holds.
-    fn adopt_map(&mut self, ports: &Map, flow_cache_state: Option<&Map>) -> anyhow::Result<()> {
+    fn adopt_map(&mut self, ports: &Map, links: Option<&Map>, flow_cache_state: Option<&Map>) -> anyhow::Result<()> {
         let id = ports.id().map_err(|err| anyhow::Error::from(err).context("identify the bridge port map"))?;
-        if self.maps.as_ref().is_some_and(|maps| maps.id == id) {
+        if self.maps.as_ref().is_some_and(|maps| maps.id == id && maps.links.is_some() == links.is_some()) {
             return Ok(());
+        }
+        let mut written_links = BTreeMap::new();
+        if let Some(links) = links {
+            let mut iter = links.iterate();
+            while let Some((link, roles)) = iter.next::<u32, u32>() {
+                written_links.insert(link, roles);
+            }
+            if let Some(err) = iter.into_err() {
+                return Err(anyhow::Error::from(err).context("read the bridge link map"));
+            }
         }
         let mut written = BTreeMap::new();
         let mut iter = ports.iterate();
@@ -382,13 +566,20 @@ impl MirrorState {
         if let Some(err) = iter.into_err() {
             return Err(anyhow::Error::from(err).context("read the bridge port map"));
         }
+        let links = match links {
+            Some(links) => Some(links.try_clone().map_err(|err| anyhow::Error::from(err).context("keep the bridge link map"))?),
+            None => None,
+        };
         let maps = MirrorMaps {
             id,
             ports: ports.try_clone().map_err(|err| anyhow::Error::from(err).context("keep the bridge port map"))?,
+            links,
             flow_cache_state: flow_cache_state.and_then(|m| m.try_clone().ok()),
         };
         self.maps = Some(maps);
         self.written = written;
+        self.written_links = written_links;
+        self.stations.clear();
         self.logged_full = false;
         Ok(())
     }
@@ -406,8 +597,9 @@ impl MirrorState {
             Ok(qdiscs) => bridge_egress_use(bridge_index, qdiscs),
             Err(err) => format!("the qdiscs could not be read: {err}"),
         };
+        let kfunc = maps.links.is_some();
         let plan = match (nlretry::link_list(), fdb) {
-            (Ok(links), Ok(fdb)) => plan_bridge_ports(&links, &fdb, &egress, capacity),
+            (Ok(links), Ok(fdb)) => plan_bridge_ports(&links, &fdb, &egress, capacity, kfunc),
             (links, fdb) => {
                 // What cannot be read cannot be trusted to still hold.
                 let err = links.err().map(|err| format!("{err:#}")).or(fdb.err().map(|err| format!("{err:#}"))).unwrap_or_default();
@@ -420,8 +612,33 @@ impl MirrorState {
 
     fn apply_plan(&mut self, plan: BridgePortPlan) {
         let Some(maps) = self.maps.as_ref() else { return };
-        let bridges: BTreeSet<i32> = plan.ports.values().copied().collect();
-        let retire = plan_retires_records(&self.written, &plan.entries, &bridges);
+        let retire = plan_retires_records(&self.written, &plan.entries, &plan.ports)
+            || links_retire_records(&self.written_links, &plan.links)
+            || stations_retire_records(&self.stations, &plan.stations);
+        if let Some(links) = maps.links.as_ref() {
+            let stale: Vec<u32> = self.written_links.keys().filter(|link| !plan.links.contains_key(link)).copied().collect();
+            for link in stale {
+                let _ = links.delete(&link);
+                self.written_links.remove(&link);
+            }
+            for (link, roles) in &plan.links {
+                if self.written_links.get(link) == Some(roles) {
+                    continue;
+                }
+                match links.put(link, roles) {
+                    Ok(()) => {
+                        self.written_links.insert(*link, *roles);
+                    }
+                    Err(err) => {
+                        // Without the entry the link's next hops go
+                        // through the bridge; old roles must not stay.
+                        let _ = links.delete(link);
+                        self.written_links.remove(link);
+                        log::printf!("kernel dataplane bridge ports: link update failed: {err}");
+                    }
+                }
+            }
+        }
         let stale: Vec<TcBridgePortKey> = self.written.keys().filter(|key| !plan.entries.contains_key(key)).copied().collect();
         for key in stale {
             // An entry the map no longer has is as good as deleted.
@@ -449,11 +666,16 @@ impl MirrorState {
             settle_kernel_tc_flow_cache(maps.flow_cache_state.as_ref());
         }
         self.ports = plan.ports;
+        self.kernel_ports = plan.kernel_ports;
+        self.stations = plan.stations;
         self.links = plan.marks;
-        let logged = (plan.mirrored, plan.skipped);
+        let logged = (plan.mirrored, plan.skipped, plan.resolved);
         if logged != self.logged {
             for name in logged.0.difference(&self.logged.0) {
                 log::printf!("kernel dataplane bridge ports: next hops behind {name} are sent straight to its member ports");
+            }
+            for name in logged.2.difference(&self.logged.2) {
+                log::printf!("kernel dataplane bridge ports: the kernel module resolves the member port and VLAN tag of next hops behind {name}");
             }
             for (name, reason) in &logged.1 {
                 if self.logged.1.get(name) != Some(reason) {
@@ -466,6 +688,27 @@ impl MirrorState {
 
     fn apply_event(&mut self, deleted: bool, entry: &BridgeFdbEntry) {
         let Some(maps) = self.maps.as_ref() else { return };
+        if let Some(station) = kernel_station(&self.kernel_ports, entry) {
+            if deleted {
+                if self.stations.get(&station) == Some(&entry.port_index) {
+                    self.stations.remove(&station);
+                }
+            } else if self.stations.insert(station, entry.port_index).is_some_and(|port| port != entry.port_index) {
+                // The station moved: records made for the old port send
+                // its packets where it no longer is.
+                settle_kernel_tc_flow_cache(maps.flow_cache_state.as_ref());
+            }
+            return;
+        }
+        // A station of a bridge the kernel resolves for, on a port the
+        // programs may not send on (blocked, still learning): it has left
+        // the port it was known on.
+        if !deleted && entry.station && entry.bridge_index > 0 && self.kernel_ports.values().any(|bridge| *bridge == entry.bridge_index) {
+            if self.stations.remove(&(entry.bridge_index, entry.mac, entry.vlan)).is_some() {
+                settle_kernel_tc_flow_cache(maps.flow_cache_state.as_ref());
+            }
+            return;
+        }
         let key = if deleted { None } else { mirrored_key(&self.ports, entry) };
         if let Some(key) = key {
             let port = entry.port_index as u32;
@@ -574,7 +817,7 @@ mod tests {
             fdb(61, 60, STATION, neigh::NUD_REACHABLE, MASTER),
         ];
         let egress = |index: i32| if index == 60 { "qdisc cake".to_string() } else { String::new() };
-        let plan = plan_bridge_ports(&links, &entries, &egress, 16);
+        let plan = plan_bridge_ports(&links, &entries, &egress, 16, false);
         assert_eq!(plan.entries, BTreeMap::from([(TcBridgePortKey::new(10, STATION), 11)]));
         assert_eq!(plan.ports, BTreeMap::from([(11, 10)]));
         assert_eq!(plan.mirrored, BTreeSet::from(["br-lan".to_string()]));
@@ -594,10 +837,10 @@ mod tests {
     #[test]
     fn bridges_and_their_ports_are_marked_by_what_a_pass_reads() {
         let links = vec![bridge(10, "br-lan"), link(11, "lan0", 10, LinkKind::Device), link(16, "wan0", 0, LinkKind::Device)];
-        let plan = plan_bridge_ports(&links, &[], &plain, 16);
+        let plan = plan_bridge_ports(&links, &[], &plain, 16, false);
         assert_eq!(plan.marks.keys().copied().collect::<Vec<i32>>(), [10, 11]);
-        assert_eq!(plan.marks[&10], BridgeLinkMark { master_index: 0, up: true, mtu: 1500, bridge: Some((Some(false), Some(0))) });
-        assert_eq!(plan.marks[&11], BridgeLinkMark { master_index: 10, up: true, mtu: 1500, bridge: None });
+        assert_eq!(plan.marks[&10], BridgeLinkMark { master_index: 0, up: true, mtu: 1500, bridge: Some((Some(false), Some(0), None, None)), ..Default::default() });
+        assert_eq!(plan.marks[&11], BridgeLinkMark { master_index: 10, up: true, mtu: 1500, ..Default::default() });
         assert_eq!(bridge_link_mark(&links[2]), None);
         // Each thing a pass decides on changes the mark.
         let mut filtering = bridge(10, "br-lan");
@@ -616,8 +859,18 @@ mod tests {
         port.attrs.master_index = 12;
         assert_ne!(bridge_link_mark(&port), Some(plan.marks[&11]));
         port.attrs.master_index = 10;
+        port.attrs.bridge_port_state = Some(netlink::link::BR_STATE_BLOCKING);
+        assert_ne!(bridge_link_mark(&port), Some(plan.marks[&11]));
+        port.attrs.bridge_port_state = None;
         port.attrs.name = "renamed0".into();
         assert_eq!(bridge_link_mark(&port), Some(plan.marks[&11]));
+        let mut mst = bridge(10, "br-lan");
+        mst.kind = LinkKind::Bridge(Bridge { vlan_filtering: Some(false), stp_state: Some(0), mst_enabled: Some(true), ..Default::default() });
+        assert_ne!(bridge_link_mark(&mst), Some(plan.marks[&10]));
+        // A VLAN device is marked by its lower link, protocol and priority map.
+        let vlan = link(20, "br-lan.7", 0, LinkKind::Vlan(netlink::link::Vlan { vlan_id: 7, vlan_protocol: ETH_P_8021Q, ..Default::default() }));
+        let mark = bridge_link_mark(&vlan).expect("a VLAN device is marked");
+        assert_eq!(mark.vlan, Some((0, ETH_P_8021Q, false)));
     }
 
     #[test]
@@ -626,7 +879,7 @@ mod tests {
         let links = vec![bridge(10, "br-lan"), link(11, "lan0", 10, LinkKind::Device), link(16, "wan0", 0, LinkKind::Device), bridge(30, "br-shaped")];
         // br-shaped is left out (cake on it), and is still marked as a bridge.
         let egress = |index: i32| if index == 30 { "qdisc cake".to_string() } else { String::new() };
-        let marks = plan_bridge_ports(&links, &[], &egress, 16).marks;
+        let marks = plan_bridge_ports(&links, &[], &egress, 16, false).marks;
         assert!(qdisc_event_starts_pass(&marks, 10, TC_H_ROOT), "cake added to a mirrored bridge");
         assert!(qdisc_event_starts_pass(&marks, 30, TC_H_ROOT), "cake removed from a bridge left out");
         // Veer's own clsact (and an ingress qdisc) sit under their own parent.
@@ -643,7 +896,7 @@ mod tests {
     #[test]
     fn a_mirror_without_a_map_ignores_qdisc_events() {
         let mirror = BridgePortMirror::default();
-        mirror.state.lock().links.insert(10, BridgeLinkMark { master_index: 0, up: true, mtu: 1500, bridge: Some((Some(false), Some(0))) });
+        mirror.state.lock().links.insert(10, BridgeLinkMark { master_index: 0, up: true, mtu: 1500, bridge: Some((Some(false), Some(0), None, None)), ..Default::default() });
         let now = GoTime::now();
         mirror.note_qdisc(&now, 10, veer_sys::netlink::qdisc::TC_H_ROOT);
         // No pass ran: a pass sets the next one 30 s out.
@@ -685,7 +938,7 @@ mod tests {
             // An entry that names another bridge than its port's.
             fdb(11, 99, [0x52, 0x54, 0, 0, 0, 0xa], neigh::NUD_REACHABLE, MASTER),
         ];
-        let plan = plan_bridge_ports(&links, &entries, &plain, 16);
+        let plan = plan_bridge_ports(&links, &entries, &plain, 16, false);
         assert_eq!(
             plan.entries,
             BTreeMap::from([
@@ -695,7 +948,7 @@ mod tests {
             ])
         );
         assert_eq!(plan.ports, BTreeMap::from([(11, 10), (12, 10)]));
-        assert_eq!(plan_bridge_ports(&links, &entries, &plain, 2).entries.len(), 2);
+        assert_eq!(plan_bridge_ports(&links, &entries, &plain, 2, false).entries.len(), 2);
     }
 
     #[test]
@@ -703,7 +956,7 @@ mod tests {
         let key = TcBridgePortKey::new(10, STATION);
         let other = TcBridgePortKey::new(20, OTHER);
         let written = BTreeMap::from([(key, 11), (other, 21)]);
-        let both = BTreeSet::from([10, 20]);
+        let both = BTreeMap::from([(11, 10), (12, 10), (21, 20)]);
         assert!(!plan_retires_records(&written, &written, &both));
         // New stations change nothing for the records there are.
         let mut grown = written.clone();
@@ -712,14 +965,155 @@ mod tests {
         // An entry that aged out leaves its records to the fast-path window.
         assert!(!plan_retires_records(&written, &BTreeMap::from([(key, 11)]), &both));
         assert!(plan_retires_records(&written, &BTreeMap::from([(key, 12), (other, 21)]), &both));
-        assert!(plan_retires_records(&written, &BTreeMap::from([(key, 11)]), &BTreeSet::from([10])));
+        assert!(plan_retires_records(&written, &BTreeMap::from([(key, 11)]), &BTreeMap::from([(11, 10)])));
+        // A port that is blocked, down or left the bridge takes its
+        // stations' records with it, though the bridge stays mirrored.
+        assert!(plan_retires_records(&written, &BTreeMap::from([(key, 11)]), &BTreeMap::from([(11, 10), (22, 20)])));
+    }
+
+    #[test]
+    fn a_port_out_of_the_forwarding_state_is_not_used() {
+        let mut blocked = link(12, "lan1", 10, LinkKind::Device);
+        blocked.attrs.bridge_port_state = Some(netlink::link::BR_STATE_BLOCKING);
+        let mut learning = link(13, "lan2", 10, LinkKind::Device);
+        learning.attrs.bridge_port_state = Some(netlink::link::BR_STATE_LEARNING);
+        let mut forwarding = link(11, "lan0", 10, LinkKind::Device);
+        forwarding.attrs.bridge_port_state = Some(netlink::link::BR_STATE_FORWARDING);
+        let links = vec![bridge(10, "br-lan"), forwarding, blocked, learning];
+        let entries = vec![
+            fdb(11, 10, STATION, neigh::NUD_REACHABLE, MASTER),
+            fdb(12, 10, OTHER, neigh::NUD_REACHABLE, MASTER),
+            fdb(13, 10, [0x52, 0x54, 0, 0, 0, 3], neigh::NUD_REACHABLE, MASTER),
+        ];
+        for kfunc in [false, true] {
+            let plan = plan_bridge_ports(&links, &entries, &plain, 16, kfunc);
+            assert_eq!(plan.ports, BTreeMap::from([(11, 10)]), "kfunc {kfunc}");
+            assert_eq!(plan.entries, BTreeMap::from([(TcBridgePortKey::new(10, STATION), 11)]), "kfunc {kfunc}");
+            // The kfunc's programs may send on the plain bridge's ports
+            // (an 802.1Q device on it is resolved by the kernel).
+            let roles = if kfunc { BTreeMap::from([(11, TC_BRIDGE_LINK_PORT)]) } else { BTreeMap::new() };
+            assert_eq!(plan.links, roles, "kfunc {kfunc}");
+        }
+    }
+
+    #[test]
+    fn the_kernel_resolves_vlan_filtering_and_spanning_tree_bridges_with_the_kfunc() {
+        let filtering = |index: i32, name: &str, settings: Bridge| link(index, name, 0, LinkKind::Bridge(settings));
+        let mut stp_blocked = link(32, "s1", 30, LinkKind::Device);
+        stp_blocked.attrs.bridge_port_state = Some(netlink::link::BR_STATE_BLOCKING);
+        let vlan = |index: i32, name: &str, parent: i32, protocol: u16, egress_map: bool| {
+            let mut device = link(
+                index,
+                name,
+                0,
+                LinkKind::Vlan(netlink::link::Vlan {
+                    vlan_id: 7,
+                    vlan_protocol: protocol,
+                    egress_qos_map: egress_map.then(|| vec![(0, 5)]),
+                    ..Default::default()
+                }),
+            );
+            device.attrs.parent_index = parent;
+            device
+        };
+        let links = vec![
+            bridge(10, "br-lan"),
+            link(11, "lan0", 10, LinkKind::Device),
+            filtering(20, "br-vlan", Bridge { vlan_filtering: Some(true), stp_state: Some(0), vlan_protocol: Some(ETH_P_8021Q), ..Default::default() }),
+            link(21, "v0", 20, LinkKind::Device),
+            filtering(30, "br-stp", Bridge { vlan_filtering: Some(false), stp_state: Some(1), ..Default::default() }),
+            link(31, "s0", 30, LinkKind::Device),
+            stp_blocked,
+            filtering(40, "br-mst", Bridge { vlan_filtering: Some(true), stp_state: Some(1), mst_enabled: Some(true), ..Default::default() }),
+            link(41, "m0", 40, LinkKind::Device),
+            filtering(50, "br-qinq", Bridge { vlan_filtering: Some(true), stp_state: Some(0), vlan_protocol: Some(0x88a8), ..Default::default() }),
+            filtering(60, "br-shaped", Bridge { vlan_filtering: Some(true), stp_state: Some(0), ..Default::default() }),
+            vlan(70, "br-lan.7", 10, ETH_P_8021Q, false),
+            vlan(71, "br-vlan.7", 20, ETH_P_8021Q, false),
+            vlan(72, "br-lan.8", 10, 0x88a8, false),
+            vlan(73, "br-lan.9", 10, ETH_P_8021Q, true),
+            // On a bridge left out, and on a link of no bridge.
+            vlan(74, "br-mst.7", 40, ETH_P_8021Q, false),
+            vlan(75, "wan0.7", 99, ETH_P_8021Q, false),
+        ];
+        let mut tagged = fdb(21, 20, OTHER, neigh::NUD_REACHABLE, MASTER);
+        tagged.vlan = 7;
+        let entries = vec![
+            fdb(11, 10, STATION, neigh::NUD_REACHABLE, MASTER),
+            tagged,
+            fdb(31, 30, STATION, neigh::NUD_REACHABLE, MASTER),
+            // The bridge's own address and a station on a blocked port.
+            fdb(21, 20, [0x02, 0, 0, 0, 0, 0x21], neigh::NUD_PERMANENT, MASTER),
+            fdb(32, 30, [0x52, 0x54, 0, 0, 0, 3], neigh::NUD_REACHABLE, MASTER),
+        ];
+        let egress = |index: i32| if index == 60 { "qdisc cake".to_string() } else { String::new() };
+        let plan = plan_bridge_ports(&links, &entries, &egress, 16, true);
+        // The plain bridge is mirrored as before.
+        assert_eq!(plan.entries, BTreeMap::from([(TcBridgePortKey::new(10, STATION), 11)]));
+        assert_eq!(plan.ports, BTreeMap::from([(11, 10)]));
+        assert_eq!(plan.kernel_ports, BTreeMap::from([(21, 20), (31, 30)]));
+        assert_eq!(
+            plan.links,
+            BTreeMap::from([
+                (11, TC_BRIDGE_LINK_PORT),
+                (20, TC_BRIDGE_LINK_RESOLVE),
+                (21, TC_BRIDGE_LINK_PORT),
+                (30, TC_BRIDGE_LINK_RESOLVE),
+                (31, TC_BRIDGE_LINK_PORT),
+                (70, TC_BRIDGE_LINK_RESOLVE),
+                (71, TC_BRIDGE_LINK_RESOLVE),
+            ])
+        );
+        let resolved: Vec<&str> = plan.resolved.iter().map(String::as_str).collect();
+        assert_eq!(resolved, ["br-lan.7", "br-stp", "br-vlan", "br-vlan.7"]);
+        let skipped: Vec<(&str, &str)> = plan.skipped.iter().map(|(name, why)| (name.as_str(), why.as_str())).collect();
+        assert_eq!(
+            skipped,
+            [
+                ("br-lan.8", "802.1ad"),
+                ("br-lan.9", "an egress priority map"),
+                ("br-mst", "per-VLAN spanning trees"),
+                ("br-qinq", "802.1ad VLAN filtering"),
+                ("br-shaped", "qdisc cake"),
+            ]
+        );
+        assert_eq!(plan.stations, BTreeMap::from([((20, OTHER, 7), 21), ((30, STATION, 0), 31)]));
+        // Without the kfunc those bridges are left out for what they do.
+        let plain_plan = plan_bridge_ports(&links, &entries, &egress, 16, false);
+        assert!(plain_plan.links.is_empty() && plain_plan.kernel_ports.is_empty() && plain_plan.stations.is_empty());
+        assert_eq!(plain_plan.skipped["br-vlan"], "VLAN filtering");
+        assert_eq!(plain_plan.skipped["br-stp"], "spanning tree");
+        assert!(!plain_plan.skipped.contains_key("br-lan.7"));
+    }
+
+    #[test]
+    fn kernel_resolved_records_retire_when_a_role_goes_or_a_station_moves() {
+        let written = BTreeMap::from([(20, TC_BRIDGE_LINK_RESOLVE), (21, TC_BRIDGE_LINK_PORT)]);
+        assert!(!links_retire_records(&written, &written));
+        // A new port or link changes nothing for the records there are.
+        let mut grown = written.clone();
+        grown.insert(22, TC_BRIDGE_LINK_PORT);
+        assert!(!links_retire_records(&written, &grown));
+        // A port blocked, a bridge no longer resolved.
+        assert!(links_retire_records(&written, &BTreeMap::from([(20, TC_BRIDGE_LINK_RESOLVE)])));
+        assert!(links_retire_records(&written, &BTreeMap::from([(21, TC_BRIDGE_LINK_PORT)])));
+        assert!(links_retire_records(&BTreeMap::from([(21, TC_BRIDGE_LINK_PORT | TC_BRIDGE_LINK_RESOLVE)]), &written));
+        let seen = BTreeMap::from([((20, STATION, 7), 21)]);
+        assert!(!stations_retire_records(&seen, &seen));
+        assert!(!stations_retire_records(&seen, &BTreeMap::new()), "an entry that aged out");
+        assert!(!stations_retire_records(&seen, &BTreeMap::from([((20, STATION, 8), 22)])), "another VLAN");
+        assert!(stations_retire_records(&seen, &BTreeMap::from([((20, STATION, 7), 22)])));
     }
 
     #[test]
     fn fdb_messages_that_are_no_stations_are_left_out() {
         let entry = bridge_fdb_entry(&fdb(11, 10, STATION, neigh::NUD_REACHABLE, MASTER)).unwrap();
-        assert_eq!(entry, BridgeFdbEntry { bridge_index: 10, port_index: 11, mac: STATION, forwards: true });
-        assert!(!bridge_fdb_entry(&fdb(11, 10, STATION, neigh::NUD_PERMANENT, MASTER)).unwrap().forwards);
+        assert_eq!(entry, BridgeFdbEntry { bridge_index: 10, port_index: 11, mac: STATION, vlan: 0, station: true, forwards: true });
+        let own = bridge_fdb_entry(&fdb(11, 10, STATION, neigh::NUD_PERMANENT, MASTER)).unwrap();
+        assert!(!own.forwards && !own.station);
+        let mut tagged = fdb(11, 10, STATION, neigh::NUD_REACHABLE, MASTER);
+        tagged.vlan = 7;
+        assert_eq!(bridge_fdb_entry(&tagged).unwrap(), BridgeFdbEntry { bridge_index: 10, port_index: 11, mac: STATION, vlan: 7, station: true, forwards: false });
         assert!(bridge_fdb_entry(&fdb(11, 10, STATION, neigh::NUD_REACHABLE, neigh::NTF_SELF)).is_none());
         assert!(bridge_fdb_entry(&fdb(11, 10, [0x01, 0, 0x5e, 0, 0, 1], neigh::NUD_NOARP, MASTER)).is_none());
         assert!(bridge_fdb_entry(&fdb(11, 10, [0; 6], neigh::NUD_NOARP, MASTER)).is_none());

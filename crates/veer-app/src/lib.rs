@@ -23,6 +23,9 @@ pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
 pub mod dataplane_policy;
+pub mod device_inventory;
+#[cfg(target_os = "linux")]
+pub mod device_inventory_linux;
 pub mod device_table;
 #[cfg(target_os = "linux")]
 pub mod device_table_linux;
@@ -49,9 +52,11 @@ pub mod kernel_bridge_neighbor_keepalive_linux;
 pub mod kernel_bridge_path_hold_linux;
 pub mod kernel_capacity;
 pub mod kernel_memory;
+pub mod kernel_module_autobuild;
 pub mod kernel_module_cli;
 #[cfg(not(all(target_os = "linux", feature = "veer_kfuncs")))]
 pub mod kernel_module_disabled;
+pub mod kernel_module_dkms;
 pub mod kernel_module_install;
 #[cfg(all(target_os = "linux", feature = "veer_kfuncs"))]
 pub mod kernel_module_linux;
@@ -171,7 +176,9 @@ pub mod plugin_control_exec;
 pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
+pub mod plugin_control_worker_local;
 pub mod plugin_control_dataplane_policy;
+pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;

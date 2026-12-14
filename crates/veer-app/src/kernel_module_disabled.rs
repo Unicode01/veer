@@ -36,3 +36,8 @@ pub fn optional_kernel_module_ingress_feature_status() -> PluginHostFeatureStatu
 pub fn optional_kernel_module_wan_feature_status() -> PluginHostFeatureStatus {
     optional_kernel_module_feature_status()
 }
+
+/// The bridge path kfunc (veer_bridge_path_v1, docs/KERNEL.md).
+pub fn optional_kernel_module_bridge_feature_status() -> PluginHostFeatureStatus {
+    optional_kernel_module_feature_status()
+}

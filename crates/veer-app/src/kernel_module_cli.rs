@@ -3,7 +3,9 @@
 //! and the exit codes are external contracts (docs/riir/config-cli.md
 //! §2.6; bootstrap.sh runs `veer kfuncs build --install-dir <dir>`). The
 //! flags are Go's `flag.FlagSet` (ContinueOnError, output to stderr),
-//! veer-gocompat's `flag::FlagSet`.
+//! veer-gocompat's `flag::FlagSet`. Not in Go: `veer kfuncs dkms`, `build
+//! --dkms-output` and the DKMS and automatic build lines of `status`
+//! (docs/KERNEL.md "内核升级后自动重编").
 
 use std::io::Write;
 
@@ -18,6 +20,9 @@ use crate::kernel_module_install::{
     build_kernel_helper_module, current_executable, default_kernel_helper_build_system, inspect_kernel_helper_install,
     kernel_helper_build_command, kernel_helper_loaded_matches, loaded_kernel_helper_module_build, read_kernel_helper_module_build,
     running_kernel_release, KernelHelperBuildOptions, KernelHelperModuleBuild, KERNEL_HELPER_FULL_RESTART_HINT, KERNEL_HELPER_SYS_MODULE_DIR,
+};
+use crate::kernel_module_dkms::{
+    default_kernel_helper_dkms_system, install_kernel_helper_dkms, remove_kernel_helper_dkms, KernelHelperDkmsOptions, KERNEL_HELPER_DKMS_PACKAGE,
 };
 use crate::kernel_module_status::kernel_helper_embedded_source;
 use crate::model::KernelHelperCLIStatus;
@@ -35,6 +40,7 @@ pub fn run_kernel_helper_cli(args: &[String], stdout: &mut dyn Write, stderr: &m
     match args[1].as_str() {
         "status" => (true, run_kernel_helper_status_cli(&args[2..], stdout, stderr)),
         "build" => (true, run_kernel_helper_build_cli(&args[2..], stdout, stderr)),
+        "dkms" => (true, run_kernel_helper_dkms_cli(&args[2..], stdout, stderr)),
         "help" | "-h" | "--help" => {
             write_kernel_helper_cli_usage(stdout);
             (true, Ok(()))
@@ -46,12 +52,17 @@ pub fn run_kernel_helper_cli(args: &[String], stdout: &mut dyn Write, stderr: &m
     }
 }
 
-/// Go `writeKernelHelperCLIUsage`.
+/// Go `writeKernelHelperCLIUsage`, plus `dkms` and `--dkms-output`.
 pub fn write_kernel_helper_cli_usage(w: &mut dyn Write) {
-    let _ = w.write_all(
-        b"Usage:
+    let _ = w.write_all(KERNEL_HELPER_CLI_USAGE.as_bytes());
+}
+
+/// `veer kfuncs`'s usage.
+pub const KERNEL_HELPER_CLI_USAGE: &str = "Usage:
   veer kfuncs status [--json] [--install-dir DIR]
-  veer kfuncs build [--kernel RELEASE] [--kdir DIR] [--vmlinux-btf FILE] [--install-dir DIR] [--force]
+  veer kfuncs build [--kernel RELEASE] [--kdir DIR] [--vmlinux-btf FILE] [--install-dir DIR] [--force] [--dkms-output FILE]
+  veer kfuncs dkms install [--install-dir DIR] [--refresh]
+  veer kfuncs dkms remove [--install-dir DIR]
 
 status shows whether a veer_kfuncs module is installed for the running kernel,
 and whether the loaded module was built from the installed file's sources
@@ -62,9 +73,12 @@ build compiles the module source embedded in this binary and installs it as
 the kernel's compiler and headers, plus pahole and resolve_btfids when the
 headers cannot emit module BTF. The install directory defaults to the
 directory of this binary, which is where the daemon loads modules from.
-",
-    );
-}
+dkms install registers the module source with DKMS, so each kernel installed
+from now on gets the module, and turns on the daemon's build after a kernel
+upgrade: booted on a kernel without a module, Veer builds one in the
+background and hot-restarts to load it. dkms remove undoes both; installed
+modules stay.
+";
 
 /// Go `kernelHelperCLIInstallDir`: the executable and the install
 /// directory, the executable's directory unless given (made absolute).
@@ -119,6 +133,8 @@ pub fn run_kernel_helper_status_cli(args: &[String], stdout: &mut dyn Write, std
             }
         }
     }
+    status.dkms_version = install.dkms.as_ref().map(|reg| reg.version.clone()).unwrap_or_default();
+    status.auto_build = install.auto_build.clone().map(Box::new);
     status.installed_version = installed.version.clone();
     status.installed_src_version = installed.src_version.clone();
     let loaded = loaded_kernel_helper_module_build(KERNEL_HELPER_SYS_MODULE_DIR);
@@ -159,6 +175,19 @@ pub fn run_kernel_helper_status_cli(args: &[String], stdout: &mut dyn Write, std
     if let Some(matches) = status.loaded_matches_installed.as_deref() {
         text.push_str(&format!("same sources:     {}\n", yes_no(*matches)));
     }
+    let dkms = if status.dkms_version.is_empty() { "no".to_string() } else { format!("{KERNEL_HELPER_DKMS_PACKAGE}/{}", status.dkms_version) };
+    text.push_str(&format!("dkms:             {dkms}\n"));
+    if let Some(build) = status.auto_build.as_deref() {
+        let mut line = format!("{} ({}", build.state, build.origin);
+        if !build.finished_at.is_empty() {
+            line.push_str(&format!(", {}", build.finished_at));
+        }
+        line.push(')');
+        if !build.reason.is_empty() {
+            line.push_str(&format!(": {}", build.reason));
+        }
+        text.push_str(&format!("automatic build:  {line}\n"));
+    }
     if !status.next_step.is_empty() {
         text.push_str(&format!("next step:        {}\n", status.next_step));
     }
@@ -177,6 +206,11 @@ pub fn run_kernel_helper_build_cli(args: &[String], stdout: &mut dyn Write, stde
     );
     flags.string("install-dir", "", "Veer install directory (default: directory of this binary)");
     flags.bool("force", false, "rebuild even when a module is installed for the kernel");
+    flags.string(
+        "dkms-output",
+        "",
+        "for DKMS: also write the built module to FILE; without the kernel's BTF the build only checks that the module compiles",
+    );
     if let Err(err) = flags.parse(args, stderr) {
         return cli_flag_error(err.into());
     }
@@ -194,11 +228,46 @@ pub fn run_kernel_helper_build_cli(args: &[String], stdout: &mut dyn Write, stde
             vmlinux_btf: flags.get_string("vmlinux-btf"),
             install_dir: dir,
             force: flags.get_bool("force"),
+            dkms_output: flags.get_string("dkms-output"),
         },
         &default_kernel_helper_build_system(),
         stdout,
         stderr,
     )
+}
+
+/// `veer kfuncs dkms install|remove`.
+pub fn run_kernel_helper_dkms_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<()> {
+    let Some(action) = args.first().map(String::as_str) else {
+        write_kernel_helper_cli_usage(stderr);
+        return Err(anyhow!("kfuncs dkms: install or remove is required"));
+    };
+    if !matches!(action, "install" | "remove") {
+        write_kernel_helper_cli_usage(stderr);
+        return Err(anyhow!("unknown kfuncs dkms subcommand {}", quote(action)));
+    }
+    let mut flags = FlagSet::new(&format!("kfuncs dkms {action}"));
+    flags.string("install-dir", "", "Veer install directory (default: directory of this binary)");
+    if action == "install" {
+        flags.bool("refresh", false, "register again only when this binary's module source differs; build nothing");
+    }
+    if let Err(err) = flags.parse(&args[1..], stderr) {
+        return cli_flag_error(err.into());
+    }
+    if let Some(arg) = flags.args().first() {
+        return Err(anyhow!("unexpected argument {}", quote(arg)));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(anyhow!("kernel helper modules are Linux-only"));
+    }
+    let (executable, dir) = kernel_helper_cli_install_dir(&flags.get_string("install-dir"))?;
+    let options = KernelHelperDkmsOptions { executable, install_dir: dir, refresh: action == "install" && flags.get_bool("refresh") };
+    let system = default_kernel_helper_dkms_system();
+    if action == "install" {
+        install_kernel_helper_dkms(&options, &system, &default_kernel_helper_build_system(), stdout, stderr)
+    } else {
+        remove_kernel_helper_dkms(&options, &system, stdout, stderr)
+    }
 }
 
 #[cfg(test)]

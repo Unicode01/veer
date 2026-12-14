@@ -2241,6 +2241,273 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
 });
 
+test('diagnostics notes the module build Veer runs after a kernel upgrade', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const release = '7.0.14-29-pve';
+  const headers = `kernel headers for ${release} not found in /lib/modules/${release}/build (install proxmox-headers-${release})`;
+  let helper = {
+    name: 'veer_kfuncs', compiled: true, loaded: false, available: false, module_installed: false, kernel_release: release,
+    module_path: `/opt/veer/kernel/${release}/veer_kfuncs.ko`, other_module_releases: ['6.17.13-3-pve'], dkms_version: '1.3.0-5c1e9a07',
+    reason: `no veer_kfuncs.ko for running kernel ${release}; Veer is building it in the background`,
+    rebuild_command: '/opt/veer/veer kfuncs build',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'building', source: '5c1e9a07' }
+  };
+  const runtime = () => ({
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 0, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: [],
+    kernel_capabilities: { os: 'linux', arch: 'amd64', kernel_release: release },
+    kernel_helper_module: helper
+  });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime() }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {
+    kernel_release: release, accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0,
+    scanned_fds: 0, maps: [], cpu: { bpf_stats_enabled: false }
+  } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const zh = testInfo.project.name.startsWith('desktop');
+  const note = page.locator('#kernelRuntimeSummary .kernel-runtime-note').filter({ hasText: release });
+  await expect(note).toHaveCount(1);
+  await expect(note).toContainText(zh ? '正在后台编译' : 'building it in the background');
+  await expect(note).not.toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-building.png') });
+
+  // Failed for want of headers: the reason and the command to run by hand,
+  // also with no module installed for any other kernel (DKMS opted in).
+  helper = Object.assign({}, helper, {
+    other_module_releases: [], reason: `no veer_kfuncs.ko for running kernel ${release}; the automatic build failed: ${headers}`,
+    auto_build: { kernel_release: release, origin: 'boot', state: 'failed', source: '5c1e9a07', headers_missing: true, reason: headers }
+  });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toContainText(headers);
+  await expect(note).toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-failed.png') });
+
+  // Loaded after the hot restart: no note.
+  helper = Object.assign({}, helper, { loaded: true, available: true, module_installed: true, reason: '',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'built', source: '5c1e9a07' } });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toHaveCount(0);
+});
+
+test('devices page shows rates from two samples, connections and host names as text', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const MiB = 1024 * 1024;
+  const hostile = '<img src=x onerror="window.devicePwned=1">phone';
+  let sample = 0;
+  const list = () => {
+    const at = 1765000000000 + sample * 5000;
+    const grow = sample;
+    return {
+      enabled: true, capacity: 4095, sampled_at_ms: at, connections_sampled_at_ms: at,
+      devices: [
+        { mac: '02:00:00:00:00:0b', hostname: '', reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, sources: ['table', 'reservation'], upload_bytes: 4096 + grow * 5 * 2048, download_bytes: 8192 + grow * 5 * 10240, connections: 3 },
+        { mac: '02:00:00:00:00:0c', hostname: 'tv', addresses: [], interface: 'br-lan', port: '', online: false, sources: ['lease'], upload_bytes: 0, download_bytes: 0 },
+        { mac: '02:00:00:00:00:0a', hostname: hostile, addresses: ['192.168.1.10', '2001:db8:1::a', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table', 'lease', 'neighbour'], upload_bytes: 6 * MiB + grow * 5 * 2 * MiB, download_bytes: 9 * MiB + grow * 5 * 3 * MiB, connections: 12 }
+      ]
+    };
+  };
+  let off = false;
+  await page.route(/\/api\/devices(\?|$)/, (route) => {
+    expect(new URL(route.request().url()).searchParams.get('connections')).toBe('1');
+    return route.fulfill({ json: off ? { enabled: false, capacity: 0, sampled_at_ms: 0, devices: list().devices.map((d) => Object.assign({}, d, { upload_bytes: 0, download_bytes: 0, connections: undefined })) } : list() });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const panel = page.locator('#tab-devices');
+  await expect(panel).toBeVisible();
+  await expect(page).toHaveURL(/#devices$/);
+  await expect(page.locator('#pageTitle')).toHaveText(zh ? '终端' : 'Devices');
+  const rows = page.locator('#devicesBody tr');
+  await expect(rows).toHaveCount(3);
+  // One sample: no rate yet.
+  await expect(rows.first().locator('td.device-rate').first()).toHaveText('-');
+
+  sample = 1;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  // The fastest device first; the host name is text, never markup.
+  const first = rows.first();
+  await expect(first).toHaveAttribute('data-mac', '02:00:00:00:00:0a');
+  await expect(first.locator('.device-name')).toHaveText(hostile);
+  await expect(page.locator('#devicesBody img')).toHaveCount(0);
+  expect(await page.evaluate(() => window.devicePwned)).toBeUndefined();
+  await expect(first.locator('td.device-rate').nth(0)).toHaveText('2.0 MB/s');
+  await expect(first.locator('td.device-rate').nth(1)).toHaveText('3.0 MB/s');
+  await expect(first.locator('.device-more')).toHaveText('+2');
+  await expect(first.locator('td.device-connections')).toHaveText('12');
+  const printer = rows.nth(1);
+  await expect(printer.locator('.device-name')).toHaveText('printer');
+  await expect(printer.locator('td.device-rate').nth(0)).toHaveText('2.0 KB/s');
+  await expect(printer.locator('td.device-connections')).toHaveText('3');
+  // A lease-only device is not counted.
+  const tv = rows.nth(2);
+  await expect(tv.locator('td.device-rate').nth(0)).toHaveText('-');
+  await expect(tv.locator('td.device-connections')).toHaveText('-');
+  await expect(tv.locator('.badge')).toHaveText(zh ? '离线' : 'Offline');
+  const kpis = page.locator('#devicesKpis .kpi-value');
+  await expect(kpis.nth(0)).toHaveText('2 / 3');
+  await expect(kpis.nth(3)).toHaveText('15');
+  await expect(page.locator('#devicesNotice')).toBeHidden();
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page.png'), fullPage: true });
+
+  // Search and a column sort.
+  await page.locator('#devicesSearchInput').fill('lan1');
+  await expect(rows).toHaveCount(1);
+  await page.locator('#clearDevicesFilter').click();
+  await expect(rows).toHaveCount(3);
+  await page.locator('#devicesTable th[data-sort="connections"]').click();
+  await expect(rows.first()).toHaveAttribute('data-mac', '02:00:00:00:00:0c');
+
+  // The table off: the notice, and no rate, total or connection.
+  off = true;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(page.locator('#devicesNotice')).toBeVisible();
+  await expect(page.locator('#devicesNotice')).toContainText('device_table: true');
+  await expect(page.locator('#devicesBody td.device-connections')).toHaveText(['-', '-', '-']);
+  await expect(kpis.nth(1)).toHaveText('-');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page-table-off.png'), fullPage: true });
+
+  // The page has its own address.
+  await page.evaluate(() => { window.location.hash = '#rules'; });
+  await expect(page.locator('#tab-rules')).toBeVisible();
+  await page.evaluate(() => { window.location.hash = '#devices'; });
+  await expect(panel).toBeVisible();
+});
+
+test('devices page limits, blocks, unblocks, clears and reserves, and turns off in read-only mode', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const L = (cn, en) => (zh ? cn : en);
+  const devices = {
+    '02:00:00:00:00:0a': { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, lease: { interface: 'br-lan', address: '192.168.1.10', expires_at: '2027-01-15T08:00:00Z' }, sources: ['table', 'neighbour', 'lease'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 4 },
+    '02:00:00:00:00:0b': { mac: '02:00:00:00:00:0b', hostname: 'printer', addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, sources: ['table', 'neighbour', 'reservation'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 0 },
+    '02:00:00:00:00:0d': { mac: '02:00:00:00:00:0d', hostname: 'iot', addresses: ['10.10.0.5'], interface: 'br-guest', port: '', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
+  };
+  let readOnly = '0';
+  let sample = 0;
+  const writes = [];
+  await page.route('**/api/managed-networks', (route) => route.fulfill({ json: [{ id: 3, name: 'LAN', bridge: 'br-lan', enabled: true, ipv4_enabled: true }] }));
+  await page.route(/\/api\/devices(\?|$)/, (route) => {
+    sample += 1;
+    return route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000 + sample * 5000, devices: Object.values(devices) }, headers: { 'X-Veer-Read-Only': readOnly } });
+  });
+  await page.route(/\/api\/devices\/[^/]+\/policy$/, (route) => {
+    const request = route.request();
+    const mac = decodeURIComponent(new URL(request.url()).pathname.split('/')[3]);
+    const device = devices[mac];
+    const body = request.method() === 'PUT' ? request.postDataJSON() : null;
+    writes.push({ method: request.method(), mac, body });
+    const wasBlocked = device.blocked;
+    Object.assign(device, body || { upload_kbps: 0, download_kbps: 0, blocked: false });
+    return route.fulfill({ json: Object.assign({}, device, body && body.blocked && !wasBlocked ? { evicted: 5 } : {}) });
+  });
+  await page.route('**/api/managed-network-reservations', (route) => {
+    writes.push({ method: route.request().method(), body: route.request().postDataJSON() });
+    devices['02:00:00:00:00:0a'].reservation = { interface: 'br-lan', address: '192.168.1.10', remark: 'laptop' };
+    return route.fulfill({ status: 201, json: { id: 9 } });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
+  const laptop = row('02:00:00:00:00:0a');
+  await expect(laptop).toBeVisible();
+  const menuOf = async (target) => {
+    await target.locator('.action-dropdown-trigger').click();
+    const items = target.locator('.action-dropdown-menu button');
+    await expect(items.first()).toBeVisible();
+    return items;
+  };
+  const closeMenu = () => page.keyboard.press('Escape');
+
+  // The actions: reservation only on a core managed network, none when one exists.
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('固定 IP…', 'Reserve IP…')]);
+  await closeMenu();
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+
+  // A limit in Mbit/s goes out as kbit/s; a bad value stays in the dialog.
+  const dialog = page.locator('#deviceLimitModal');
+  await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('#deviceLimitTarget')).toHaveText('laptop');
+  await expect(page.locator('#deviceLimitUpload')).toBeFocused();
+  await page.locator('#deviceLimitUpload').fill('abc');
+  await page.locator('#deviceLimitSubmitBtn').click();
+  await expect(page.locator('#deviceLimitError')).toHaveText(L('请输入数字', 'Enter a number'));
+  expect(writes).toHaveLength(0);
+  await page.locator('#deviceLimitUpload').fill('2.5');
+  await expect(page.locator('#deviceLimitError')).toBeHidden();
+  await page.locator('#deviceLimitDownload').fill('10');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-limit-dialog.png') });
+  await page.locator('#deviceLimitDownload').press('Enter');
+  await expect(dialog).toBeHidden();
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: false } });
+  await expect(laptop.locator('.device-status .badge-warning')).toHaveText(L('限速 ↑2.5 ↓10', 'Limited ↑2.5 ↓10'));
+  // Escape closes the dialog without a write.
+  await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
+  await expect(page.locator('#deviceLimitUpload')).toHaveValue('2.5');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(writes).toHaveLength(0);
+
+  // Block: a confirmation that names the scope, the limits kept, the eviction reported.
+  await (await menuOf(laptop)).filter({ hasText: L('断流', 'Block') }).click();
+  await expect(page.locator('#confirmModal')).toBeVisible();
+  await expect(page.locator('#confirmMessage')).toContainText('IPv6');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: true } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('移除 5 个连接条目', 'removed 5 connection entries'));
+  await expect(laptop.locator('.device-status .badge-error')).toHaveText(L('已断流', 'Blocked'));
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP…', 'Reserve IP…')]);
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-blocked.png'), fullPage: true });
+
+  // Unblock keeps the limits; clear deletes the policy.
+  await laptop.locator('.action-dropdown-menu button').filter({ hasText: L('恢复', 'Unblock') }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: false } });
+  await expect(laptop.locator('.device-status .badge-error')).toHaveCount(0);
+  await (await menuOf(laptop)).filter({ hasText: L('清除策略', 'Clear policy') }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'DELETE', mac: '02:00:00:00:00:0a', body: null });
+  await expect(laptop.locator('.device-status .badge')).toHaveCount(1);
+
+  // Reserve the lease address on the managed network.
+  await (await menuOf(laptop)).filter({ hasText: L('固定 IP', 'Reserve IP') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('192.168.1.10');
+  await expect(page.locator('#confirmMessage')).toContainText('LAN');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'POST', body: { managed_network_id: 3, mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.1.10', remark: 'laptop' } });
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+
+  // Read-only: every menu off, with the reason.
+  readOnly = '1';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const triggers = page.locator('#devicesBody .action-dropdown-trigger');
+  await expect(triggers).toHaveCount(3);
+  for (let i = 0; i < 3; i += 1) {
+    await expect(triggers.nth(i)).toBeDisabled();
+    await expect(triggers.nth(i)).toHaveAttribute('title', L('只读模式下不能修改', 'Read-only mode: changes are off'));
+  }
+  readOnly = '0';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(triggers.first()).toBeEnabled();
+});
+
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/rules', async (route) => {

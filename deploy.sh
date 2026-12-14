@@ -397,9 +397,11 @@ configure_cli_link() {
 
 # Any installed release counts: after a kernel upgrade the old release's module
 # keeps the opt-in, so `veer kfuncs build` for the new kernel loads after a
-# restart without redeploying.
+# restart without redeploying. So does a DKMS registration (kernel/dkms.json),
+# with which Veer builds the module itself after booting a new kernel.
 kernel_helper_module_installed() {
     local module
+    [[ -f "${INSTALL_DIR}/kernel/dkms.json" && ! -L "${INSTALL_DIR}/kernel/dkms.json" ]] && return 0
     for module in "${INSTALL_DIR}"/kernel/*/veer_kfuncs.ko; do
         if [[ -f "$module" && ! -L "$module" ]]; then
             return 0
@@ -464,7 +466,7 @@ if [ -L /run/netns ] || { [ -e /run/netns ] && [ ! -d /run/netns ]; }; then
     exit 1
 fi
 mkdir -p /run/netns /sys/fs/bpf
-for module in "${INSTALL_DIR}"/kernel/*/veer_kfuncs.ko; do
+for module in "${INSTALL_DIR}"/kernel/dkms.json "${INSTALL_DIR}"/kernel/*/veer_kfuncs.ko; do
     if [ -f "\$module" ] && [ ! -L "\$module" ]; then
         mkdir -p /run/veer-kfuncs
         chmod 700 /run/veer-kfuncs
@@ -2078,6 +2080,16 @@ if [[ "$INSTALL_KERNEL_MODULE" == "1" ]]; then
 fi
 
 install -m 755 "$BINARY_PATH" "${INSTALL_DIR}/veer"
+
+# DKMS builds a new kernel's module through this binary, and /usr/src keeps
+# the source it falls back to: register the new binary's source.
+if [[ -f "${INSTALL_DIR}/kernel/dkms.json" ]]; then
+    if "${INSTALL_DIR}/veer" kfuncs dkms install --refresh --install-dir "${INSTALL_DIR}"; then
+        ok "DKMS 登记与新二进制的模块源码一致"
+    else
+        warn "刷新 DKMS 登记失败；稍后执行 ${INSTALL_DIR}/veer kfuncs dkms install"
+    fi
+fi
 
 API_READY_URL="$(compute_ready_url "$WEB_BIND" "$WEB_PORT")"
 ok "文件部署完成"

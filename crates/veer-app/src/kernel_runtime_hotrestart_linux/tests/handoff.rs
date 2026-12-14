@@ -85,7 +85,7 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     let live = checks[0].run(&mut |pid| daemons.discover(pid));
     assert_eq!((live.source.as_str(), live.verdict.as_str()), (HOT_RESTART_SOURCE_RUNNING, HOT_RESTART_VERDICT_HOT), "{live:?}");
     // A successor with the terminal table switched on adopts the same maps.
-    let with_table = crate::kernel_load_settings_linux::KernelLoadSettings { traffic_stats: false, terminals: true };
+    let with_table = crate::kernel_load_settings_linux::KernelLoadSettings { traffic_stats: false, terminals: true, bridge_kfunc: false };
     let checks_with_table = new_hot_restart_engine_checks(with_table, false).unwrap();
     let live_with_table = checks_with_table[0].run(&mut |pid| daemons.discover(pid));
     assert_eq!(live_with_table.verdict, HOT_RESTART_VERDICT_HOT, "{live_with_table:?}");

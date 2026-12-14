@@ -389,6 +389,44 @@ veer_gocompat::go_json_struct! {
         pub loaded_src_version: String => "loaded_srcversion" [omitempty],
         pub loaded_matches_installed: Option<Box<bool>> => "loaded_matches_installed" [omitempty],
         pub next_step: String => "next_step" [omitempty],
+        pub dkms_version: String => "dkms_version" [omitempty],
+        pub auto_build: Option<Box<KernelHelperAutoBuildStatus>> => "auto_build" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The last automatic build of the optional module for one kernel,
+    /// `<install dir>/kernel/<release>/auto-build.json` (docs/KERNEL.md
+    /// "内核升级后自动重编"). `origin` is `boot` (the daemon, once ready on a
+    /// kernel without a module) or `dkms` (when the kernel was installed).
+    /// `state`: `queued`, `building`, `built` or `failed` at boot; `built`
+    /// (with BTF, installed), `checked` (compiled without the kernel's BTF,
+    /// the boot build finishes it) or `failed` from DKMS. `source` is the
+    /// first 8 hex digits of the module source's SHA-256; `output` the end of
+    /// a failed build's output.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct KernelHelperAutoBuildStatus ["app.KernelHelperAutoBuildStatus"] {
+        pub kernel_release: String => "kernel_release",
+        pub origin: String => "origin",
+        pub state: String => "state",
+        pub reason: String => "reason" [omitempty],
+        pub source: String => "source" [omitempty],
+        pub headers_missing: bool => "headers_missing" [omitempty],
+        pub started_at: String => "started_at" [omitempty],
+        pub finished_at: String => "finished_at" [omitempty],
+        pub output: String => "output" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// `<install dir>/kernel/dkms.json`, written by `veer kfuncs dkms
+    /// install`: the module source registered with DKMS, which also turns
+    /// on the daemon's build after a kernel upgrade.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct KernelHelperDkmsRegistration ["app.KernelHelperDkmsRegistration"] {
+        pub package: String => "package",
+        pub version: String => "version",
+        pub source_dir: String => "source_dir",
     }
 }
 
@@ -412,6 +450,8 @@ veer_gocompat::go_json_struct! {
         pub installed_src_version: String => "installed_srcversion" [omitempty],
         pub loaded_matches_installed: Option<Box<bool>> => "loaded_matches_installed" [omitempty],
         pub reload_hint: String => "reload_hint" [omitempty],
+        pub dkms_version: String => "dkms_version" [omitempty],
+        pub auto_build: Option<Box<KernelHelperAutoBuildStatus>> => "auto_build" [omitempty],
     }
 }
 
@@ -2328,6 +2368,9 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub binding_required: bool => "binding_required" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the hook needs only the packets the TC flow cache
+        /// does not serve. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
     }
 }
 
@@ -3949,6 +3992,8 @@ veer_gocompat::go_json_struct! {
         pub context: GoSlice<String> => "context" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// The hook's flow cache declaration ("new_flows"). Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub priority: i64 => "priority" [omitempty] as "int",
         pub before: GoSlice<String> => "before" [omitempty],
         pub after: GoSlice<String> => "after" [omitempty],
@@ -4144,6 +4189,9 @@ veer_gocompat::go_json_struct! {
         pub binding_required: bool => "binding_required" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the TC hook needs only the packets the flow cache
+        /// does not serve, so it does not keep the cache off. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
     }

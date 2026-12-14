@@ -318,3 +318,87 @@ fn normalize_plugin_ui_dashboard_widgets() {
     pageless.page = String::new();
     assert!(format!("{:#}", normalize_plugin_ui(&mut pageless).unwrap_err()).contains("need a plugin page"));
 }
+
+fn flow_cache_hook(flow_cache: &str) -> PluginHook {
+    PluginHook {
+        id: "steer".into(),
+        engine: KERNEL_ENGINE_TC.into(),
+        stage: "forward".into(),
+        priority: 100,
+        program: "o:p".into(),
+        flow_cache: flow_cache.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn normalize_plugin_hook_flow_cache() {
+    let mut hook = flow_cache_hook(" New_Flows ");
+    normalize_plugin_hook(&mut hook).unwrap();
+    assert_eq!(hook.flow_cache, PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS);
+    let mut hook = flow_cache_hook("new_flows");
+    hook.policy = vec!["egress".to_string()].into();
+    normalize_plugin_hook(&mut hook).unwrap();
+    assert_eq!((hook.flow_cache.as_str(), hook.policy.to_vec()), ("new_flows", vec!["egress".to_string()]));
+    let mut hook = flow_cache_hook("  ");
+    normalize_plugin_hook(&mut hook).unwrap();
+    assert_eq!(hook.flow_cache, "");
+
+    let mut hook = flow_cache_hook("all");
+    assert_eq!(err_text(normalize_plugin_hook(&mut hook)), "flow_cache \"all\" must be new_flows");
+    let mut hook = flow_cache_hook("new_flows");
+    hook.policy = vec!["egress".to_string(), "accounting".to_string()].into();
+    assert_eq!(err_text(normalize_plugin_hook(&mut hook)), "flow_cache new_flows: a new_flows hook does not see every packet, it cannot account");
+    let mut hook = flow_cache_hook("new_flows");
+    hook.packet_metadata = vec![crate::model::PluginPacketMetadataBinding { slot: 0, namespace: "steer/mark".into(), ..Default::default() }].into();
+    assert!(err_text(normalize_plugin_hook(&mut hook)).starts_with("flow_cache new_flows: a new_flows hook cannot bind packet_metadata"));
+    let mut hook = flow_cache_hook("new_flows");
+    hook.engine = KERNEL_ENGINE_XDP.into();
+    assert_eq!(err_text(normalize_plugin_hook(&mut hook)), "flow_cache is only available to tc hooks");
+}
+
+/// Hooks and their runtime views leave `flow_cache` out when it is empty,
+/// so manifests, fixtures and API answers without it keep their shape.
+#[test]
+fn flow_cache_is_omitted_when_empty() {
+    let mut hook = flow_cache_hook("");
+    normalize_plugin_hook(&mut hook).unwrap();
+    let plain = veer_gocompat::json::marshal_string(&hook).unwrap();
+    assert!(!plain.contains("flow_cache"), "{plain}");
+    hook.flow_cache = PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS.into();
+    let declared = veer_gocompat::json::marshal_string(&hook).unwrap();
+    assert!(declared.contains(r#""flow_cache":"new_flows""#), "{declared}");
+
+    let state = crate::model::PluginAttachmentState { hook_id: "steer".into(), ..Default::default() };
+    assert!(!veer_gocompat::json::marshal_string(&state).unwrap().contains("flow_cache"));
+    let state = crate::model::PluginAttachmentState { hook_id: "steer".into(), flow_cache: "new_flows".into(), ..Default::default() };
+    assert!(veer_gocompat::json::marshal_string(&state).unwrap().contains(r#""flow_cache":"new_flows""#));
+
+    let attach = crate::model::PluginControlPipelineAttachment { id: "steer".into(), ..Default::default() };
+    assert!(!veer_gocompat::json::marshal_string(&attach).unwrap().contains("flow_cache"));
+}
+
+/// A native manifest's pipeline_attach entry carries `flow_cache` through
+/// the strict decode of `pipeline.attach`.
+#[test]
+fn pipeline_attachment_decodes_flow_cache() {
+    let mut decoder = veer_gocompat::json::Decoder::new(&br#"{"id":"steer","direction":"forward","program":"o:p","flow_cache":"new_flows"}"#[..]);
+    decoder.disallow_unknown_fields();
+    let mut spec = crate::model::PluginControlPipelineAttachment::default();
+    decoder.decode(&mut spec).unwrap();
+    assert_eq!(spec.flow_cache, "new_flows");
+}
+
+/// `devices.read` is a control permission of its own (docs/DEVICES.md 6.8).
+#[test]
+fn devices_read_is_a_control_permission() {
+    assert!(valid_plugin_control_permission("devices.read"));
+    assert!(!valid_plugin_control_permission("devices.write"));
+    assert!(!valid_plugin_control_permission("devices"));
+    let mut control = crate::model::PluginControl { main: "control.js".to_string(), permissions: vec!["devices.read".to_string()].into(), ..Default::default() };
+    normalize_plugin_control(&mut control).unwrap_or_else(|err| panic!("devices.read: {err:#}"));
+    assert_eq!(control.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["devices.read"]);
+    let mut control = crate::model::PluginControl { main: "control.js".to_string(), permissions: vec!["devices.write".to_string()].into(), ..Default::default() };
+    let err = normalize_plugin_control(&mut control).unwrap_err();
+    assert!(format!("{err:#}").starts_with("permission \"devices.write\" must be one of"), "{err:#}");
+}

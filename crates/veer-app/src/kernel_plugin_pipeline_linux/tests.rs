@@ -1215,3 +1215,107 @@ fn policy_plans_report_what_the_hook_writes() {
     assert!(plans[1].writes_policy() && !plans[1].selects_egress());
     assert!(plans[2].writes_policy() && plans[2].selects_egress());
 }
+
+/// `flow_cache: "new_flows"` only where the core skips its flow cache
+/// record for the hook: pre_forward, on ingress.
+#[test]
+fn flow_cache_declarations_are_limited_to_pre_forward_ingress() {
+    for attach in ["ingress", "both"] {
+        validate_kernel_plugin_pipeline_hook_flow_cache("new_flows", KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, attach).unwrap();
+    }
+    for stage in STAGES {
+        validate_kernel_plugin_pipeline_hook_flow_cache("", stage, "egress").unwrap();
+    }
+    for (stage, attach) in [
+        (KERNEL_PLUGIN_PIPELINE_STAGE_POST_LOOKUP, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_POST_APPLY, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_REPLY_APPLY, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, "egress"),
+    ] {
+        let err = validate_kernel_plugin_pipeline_hook_flow_cache("new_flows", stage, attach).unwrap_err();
+        assert!(format!("{err:#}").contains("flow_cache new_flows needs a forward hook before Veer Core"), "{stage} {attach}: {err:#}");
+    }
+    let err = validate_kernel_plugin_pipeline_hook_flow_cache("all", KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD, "ingress").unwrap_err();
+    assert_eq!(format!("{err:#}"), "unknown flow_cache \"all\"");
+}
+
+/// A refused flow_cache placement fails the plugin the way a refused
+/// policy stage does: the error lands in the plugin's runtime state. An
+/// accepted one reaches the plan, and its fingerprint differs from the
+/// same hook without it (a switch rewrites the config and settles the
+/// flow cache).
+#[test]
+fn flow_cache_reaches_the_plan_or_fails_the_plugin() {
+    let dir = TempDir::new();
+    fake_object(&dir, "steer.o", "fake");
+    let build = |stage: &str, priority: i64, attach: &str, flow_cache: &str| {
+        let mut steer = hook("steer", TC, attach, stage, priority, "steer:tc_steer", "redirect", &[]);
+        steer.flow_cache = flow_cache.to_string();
+        let plugin = loaded_plugin(
+            manifest("steer"),
+            vec![object("steer", "steer.o", "abc", vec![program("tc_steer", "tc/veer/steer", TC)])],
+            vec![steer],
+            &dir.0.to_string_lossy(),
+        );
+        build_kernel_plugin_pipeline_desired_plugin(&plugin)
+    };
+    let pre = PLUGIN_PIPELINE_CORE_PRIORITY - 10;
+    for (stage, priority, attach) in [
+        (KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, PLUGIN_PIPELINE_CORE_PRIORITY + 10, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_REPLY, pre, "ingress"),
+        (KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, pre, "egress"),
+    ] {
+        let (item, state) = build(stage, priority, attach, "new_flows");
+        assert!(item.hooks.is_empty(), "{stage}/{priority}/{attach}: {:?}", item.hooks);
+        assert_eq!(state.mode, crate::plugin_runtime::PLUGIN_RUNTIME_MODE_ERROR, "{stage}/{priority}/{attach}");
+        assert!(state.error.contains("hook steer: flow_cache new_flows needs a forward hook before Veer Core"), "{stage}/{priority}/{attach}: {}", state.error);
+    }
+    let (with, state) = build(KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, pre, "ingress", "new_flows");
+    assert!(state.mode.is_empty(), "{state:?}");
+    assert_eq!(with.hooks.len(), 1);
+    assert_eq!(with.hooks[0].stage, KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD);
+    assert!(with.hooks[0].flow_cache_new_flows());
+    let (without, _) = build(KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, pre, "ingress", "");
+    assert!(!without.hooks[0].flow_cache_new_flows());
+    let core = KernelPluginPipelineCoreConfig { forward: true, reply: true };
+    assert_ne!(
+        kernel_plugin_pipeline_fingerprint(&[with], &BTreeMap::new(), core),
+        kernel_plugin_pipeline_fingerprint(&[without], &BTreeMap::new(), core)
+    );
+}
+
+/// The new_flows mask is positional over the pre_forward stage like the
+/// policy masks: hooks [plain, new_flows, new_flows+egress] give 0b110 and
+/// the egress mask 0b100.
+#[test]
+fn flow_cache_new_flows_mask_follows_stage_positions() {
+    let plan = |flow_cache: &str, policy: &[&str]| KernelPluginPipelineHookPlan {
+        stage: KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD.to_string(),
+        flow_cache: flow_cache.to_string(),
+        policy: policy.iter().map(|item| item.to_string()).collect(),
+        ..Default::default()
+    };
+    let plans = [plan("", &[]), plan("new_flows", &[]), plan("new_flows", &["egress"])];
+    assert!(!plans[0].flow_cache_new_flows() && plans[1].flow_cache_new_flows() && plans[2].flow_cache_new_flows());
+    let pre_forward: Vec<&KernelPluginPipelineHookPlan> = plans.iter().collect();
+    let mut config = KernelTCPluginConfigV4 { pre_forward_count: 3, ..Default::default() };
+    set_kernel_plugin_config_plan_masks(&mut config, &pre_forward, &[], &[]);
+    assert_eq!(config.pre_forward_new_flows_mask, 0b110);
+    assert_eq!(config.pre_forward_egress_mask, 0b100);
+    assert_eq!(config.pre_forward_policy_mask, 0b100);
+    assert_eq!((config.pre_reply_policy_mask, config.post_reply_policy_mask), (0, 0));
+}
+
+/// struct tc_plugin_config_v4 is 128 bytes with pre_forward_new_flows_mask
+/// last (forward-tc-bpf.c), and the mirror round-trips it.
+#[test]
+fn tc_plugin_config_mirror_carries_the_new_flows_mask() {
+    assert_eq!(std::mem::size_of::<KernelTCPluginConfigV4>(), 128);
+    let config = KernelTCPluginConfigV4 { pre_forward_count: 2, pre_forward_egress_mask: 0b10, pre_forward_new_flows_mask: 0b11, ..Default::default() };
+    let bytes = veer_ebpf::pod::bytes_of(&config);
+    assert_eq!(&bytes[124..128], &0b11u32.to_ne_bytes());
+    let back: KernelTCPluginConfigV4 = veer_ebpf::pod::from_bytes(bytes).expect("decode config");
+    assert_eq!(back, config);
+}

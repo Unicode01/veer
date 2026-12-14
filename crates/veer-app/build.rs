@@ -38,7 +38,7 @@ const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-
 
 /// The probes of the optional kernel module (kernel_module_linux.rs), with
 /// the `veer_kfuncs` feature.
-const KFUNCS_OBJECTS: &[&str] = &["veer-kfuncs-probe-bpf.o", "veer-kfuncs-ingress-probe-bpf.o", "veer-kfuncs-wan-probe-bpf.o"];
+const KFUNCS_OBJECTS: &[&str] = &["veer-kfuncs-probe-bpf.o", "veer-kfuncs-ingress-probe-bpf.o", "veer-kfuncs-wan-probe-bpf.o", "veer-kfuncs-bridge-probe-bpf.o"];
 
 /// kernel/source.go `HelperSource`, with the `veer_kfuncs` feature.
 const KFUNCS_SOURCE: &[&str] = &["Kbuild", "Makefile", "build.sh", "veer_kfuncs.c"];

@@ -137,6 +137,8 @@ impl Drop for WatchedReset<'_> {
     fn drop(&mut self) {
         self.0.netlink_inventory_watched.store(false, Ordering::SeqCst);
         set_netservice_interface_events(false);
+        // The drift check polls again: every 10 s, not every 5 minutes.
+        self.0.wake_monitor();
     }
 }
 
@@ -215,6 +217,9 @@ impl ProcessManager {
         let watched = |pm: &ProcessManager, ok: bool| {
             pm.netlink_inventory_watched.store(ok, Ordering::SeqCst);
             set_netservice_interface_events(ok);
+            if !ok {
+                pm.wake_monitor();
+            }
         };
         watched(&self, link.is_some() && addr.is_some());
         let _reset = WatchedReset(&self);
@@ -375,8 +380,8 @@ impl ProcessManager {
         note_netservice_interface_change();
         self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_LINK, || plugin_netlink_link_event_payload(&update));
         if let Some(runtime) = self.kernel_runtime.as_deref() {
-            let is_bridge = matches!(update.link.kind, netlink::LinkKind::Bridge(_));
-            runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, is_bridge);
+            let bridge_or_vlan = matches!(update.link.kind, netlink::LinkKind::Bridge(_) | netlink::LinkKind::Vlan(_));
+            runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, bridge_or_vlan);
         }
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;

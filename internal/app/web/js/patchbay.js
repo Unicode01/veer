@@ -228,7 +228,7 @@
   }
   function groupKey(tab) {
     if (['rules', 'sites', 'ranges'].includes(tab)) return 'patchbay.nav.entry';
-    if (['managed-networks', 'egress-nats', 'ipv6-assignments'].includes(tab)) return 'patchbay.nav.network';
+    if (['managed-networks', 'egress-nats', 'ipv6-assignments', 'devices'].includes(tab)) return 'patchbay.nav.network';
     return tab === 'diagnostics' ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
   }
 
@@ -446,7 +446,7 @@
     app.documentTitlePage = app.$('pageTitle').textContent;
     if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
     app.$('pageEyebrow').textContent = network ? title : text(groupKey(tab));
-    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : tab === 'diagnostics' ? 'diagnostics' : 'plugins'));
+    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices'].includes(tab) ? tab : 'plugins'));
     app.$('pageDescription').classList.toggle('mono', !!network);
     shell.kpis.hidden = !!network;
     shell.heading.className = 'page-heading' + (cfg ? ' resource-' + cfg.color : '');
@@ -459,7 +459,7 @@
       const resource = configForTab(id);
       button.setAttribute('aria-current', id === tab ? 'page' : 'false');
       if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : id === 'plugins' ? text('tab.plugins') : id === 'diagnostics' ? text('tab.diagnostics') : button.textContent;
+        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
       }
       if (resource) button.dataset.resourceColor = resource.color;
       if (id.startsWith('plugin-')) {
@@ -1024,7 +1024,7 @@
     }
   });
   const requested = tabFromHash();
-  if (requested && (configForTab(requested) || ['diagnostics', 'plugins'].includes(requested))) app.state.activeTab = requested;
+  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices'].includes(requested))) app.state.activeTab = requested;
   else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
   else if (!app.$('tab-' + app.state.activeTab)) app.state.activeTab = 'rules';
   app.patchbay = { configs, tone, routeParts, openDrawer, requestCloseDrawer, activeDrawer: () => activeDrawer };

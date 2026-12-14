@@ -103,18 +103,33 @@ pub fn with_kernel_helper_install(mut status: KernelHelperModuleStatus, executab
     status.module_path = install.module_path.clone();
     status.module_installed = install.module_installed;
     status.other_module_releases = GoSlice::appended(install.other_releases.clone());
+    status.dkms_version = install.dkms.as_ref().map(|reg| reg.version.clone()).unwrap_or_default();
+    status.auto_build = install.auto_build.clone().map(Box::new);
     if status.compiled && !status.available && !status.loaded && !install.module_installed {
         // The probe's own reason only says /sys/module is absent. Only a
-        // host that installed a module for another kernel gets the rebuild
-        // command.
+        // host that installed a module for another kernel, or registered it
+        // with DKMS, gets the rebuild command.
         if !install.opted_in() {
             status.reason = KERNEL_HELPER_NOT_INSTALLED_REASON.to_string();
             return status;
         }
-        status.reason = install.missing_reason();
+        status.reason = install.missing_reason() + &kernel_helper_auto_build_detail(install);
         status.rebuild_command = kernel_helper_build_command(executable, "");
     }
     status
+}
+
+/// What the reason for a missing module adds about the automatic build.
+pub fn kernel_helper_auto_build_detail(install: &KernelHelperInstall) -> String {
+    use crate::kernel_module_install::{AUTO_BUILD_BUILDING, AUTO_BUILD_FAILED, AUTO_BUILD_ORIGIN_BOOT, AUTO_BUILD_QUEUED};
+    let Some(build) = install.auto_build.as_ref().filter(|build| build.origin == AUTO_BUILD_ORIGIN_BOOT) else {
+        return String::new();
+    };
+    match build.state.as_str() {
+        AUTO_BUILD_QUEUED | AUTO_BUILD_BUILDING => "; Veer is building it in the background".to_string(),
+        AUTO_BUILD_FAILED => format!("; the automatic build failed: {}", build.reason),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +173,41 @@ mod tests {
         assert!(unsupported.rebuild_command.is_empty(), "{unsupported:?}");
     }
 
+    // A DKMS registration opts the host in on its own, and the reason says
+    // what the automatic build is doing.
+    #[test]
+    fn kernel_helper_status_reports_dkms_and_the_automatic_build() {
+        use crate::model::{KernelHelperAutoBuildStatus, KernelHelperDkmsRegistration};
+        const EXECUTABLE: &str = "/opt/veer/veer";
+        let base = KernelHelperModuleStatus { name: OPTIONAL_KERNEL_MODULE_NAME.into(), compiled: true, reason: "module is not loaded".into(), ..Default::default() };
+        let build = |origin: &str, state: &str| KernelHelperAutoBuildStatus {
+            kernel_release: "6.12.80".into(),
+            origin: origin.into(),
+            state: state.into(),
+            reason: "kernel headers for 6.12.80 not found".into(),
+            ..Default::default()
+        };
+        let install = |auto: Option<KernelHelperAutoBuildStatus>| KernelHelperInstall {
+            kernel_release: "6.12.80".into(),
+            dkms: Some(KernelHelperDkmsRegistration { package: "veer_kfuncs".into(), version: "1.3.0-0123abcd".into(), source_dir: "/usr/src/x".into() }),
+            auto_build: auto,
+            ..Default::default()
+        };
+        let status = with_kernel_helper_install(base.clone(), EXECUTABLE, &install(None));
+        assert!(status.reason == "no veer_kfuncs.ko for running kernel 6.12.80" && status.rebuild_command == "/opt/veer/veer kfuncs build", "{status:?}");
+        assert!(status.dkms_version == "1.3.0-0123abcd" && status.auto_build.is_none());
+        let status = with_kernel_helper_install(base.clone(), EXECUTABLE, &install(Some(build("boot", "building"))));
+        assert!(status.reason.ends_with("; Veer is building it in the background"), "{}", status.reason);
+        assert_eq!(status.auto_build.as_deref().map(|b| b.state.as_str()), Some("building"));
+        let status = with_kernel_helper_install(base.clone(), EXECUTABLE, &install(Some(build("boot", "failed"))));
+        assert!(status.reason.ends_with("; the automatic build failed: kernel headers for 6.12.80 not found"), "{}", status.reason);
+        // A DKMS record adds nothing to the reason (the boot build follows).
+        let status = with_kernel_helper_install(base.clone(), EXECUTABLE, &install(Some(build("dkms", "checked"))));
+        assert_eq!(status.reason, "no veer_kfuncs.ko for running kernel 6.12.80");
+        let json = veer_gocompat::json::marshal_string(&status).unwrap();
+        assert!(json.contains(r#""dkms_version":"1.3.0-0123abcd","auto_build":{"kernel_release":"6.12.80","origin":"dkms","state":"checked","reason":"#), "{json}");
+    }
+
     #[test]
     fn with_kernel_helper_builds_compares_srcversions() {
         let loaded = KernelHelperModuleBuild { version: "1.2.0".into(), src_version: "0123456789ABCDEF0123456".into() };
@@ -195,7 +245,12 @@ mod tests {
     fn disabled_build_reports_no_support() {
         assert!(!OPTIONAL_KERNEL_MODULE_COMPILED);
         assert!(kernel_helper_embedded_source().is_none());
-        for status in [optional_kernel_module_feature_status(), optional_kernel_module_ingress_feature_status(), optional_kernel_module_wan_feature_status()] {
+        for status in [
+            optional_kernel_module_feature_status(),
+            optional_kernel_module_ingress_feature_status(),
+            optional_kernel_module_wan_feature_status(),
+            optional_kernel_module_bridge_feature_status(),
+        ] {
             assert!(!status.available);
             assert_eq!(status.reason, "host was built without Linux veer_kfuncs support");
         }

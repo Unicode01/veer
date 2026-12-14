@@ -9,6 +9,11 @@
 //! Go's `debug/elf` reads the module's `.modinfo` and `.BTF` sections here
 //! through the `object` crate. Paths follow Go's `path/filepath` on Unix
 //! (the daemon only runs on Linux).
+//!
+//! Not in Go: the records of automatic builds after a kernel upgrade
+//! (`<dir>/kernel/dkms.json`, `<dir>/kernel/<release>/auto-build.json`) and
+//! `veer kfuncs build --dkms-output`, which DKMS runs on kernel installs
+//! (docs/KERNEL.md "内核升级后自动重编").
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -20,6 +25,7 @@ use veer_gocompat::os::{self, PathError};
 
 use crate::goerr::path_error;
 use crate::kernel_module_status::OPTIONAL_KERNEL_MODULE_NAME;
+use crate::model::{KernelHelperAutoBuildStatus, KernelHelperDkmsRegistration};
 
 /// Go `kernelHelperModuleFile`.
 pub const KERNEL_HELPER_MODULE_FILE: &str = "veer_kfuncs.ko";
@@ -37,6 +43,23 @@ pub const KERNEL_HELPER_NOT_INSTALLED_REASON: &str = "not installed";
 pub const KERNEL_HELPER_FULL_RESTART_HINT: &str = "a hot restart keeps the loaded module; a full restart \
 (systemctl restart veer, which drops kernel NAT and flow state and restarts plugin processes) \
 or a reboot loads the installed one; if it stays loaded after a full restart, stop Veer and rmmod veer_kfuncs";
+
+/// `<install dir>/kernel/dkms.json`: the DKMS registration, which also turns
+/// on the daemon's build after a kernel upgrade.
+pub const KERNEL_HELPER_DKMS_FILE: &str = "dkms.json";
+/// `<install dir>/kernel/<release>/auto-build.json`: the last automatic build
+/// for that kernel.
+pub const KERNEL_HELPER_AUTO_BUILD_FILE: &str = "auto-build.json";
+/// A build the daemon ran once ready on a kernel without a module.
+pub const AUTO_BUILD_ORIGIN_BOOT: &str = "boot";
+/// A build DKMS ran when the kernel was installed.
+pub const AUTO_BUILD_ORIGIN_DKMS: &str = "dkms";
+pub const AUTO_BUILD_QUEUED: &str = "queued";
+pub const AUTO_BUILD_BUILDING: &str = "building";
+pub const AUTO_BUILD_BUILT: &str = "built";
+/// A DKMS build without the kernel's BTF: the source compiles there.
+pub const AUTO_BUILD_CHECKED: &str = "checked";
+pub const AUTO_BUILD_FAILED: &str = "failed";
 
 /// The module source a `veer_kfuncs` build embeds (Go `fs.FS` of
 /// kernel/veer_kfuncs): file names and contents, in name order.
@@ -100,6 +123,10 @@ pub struct KernelHelperInstall {
     /// Kernels that have a module but are not running, typically the
     /// kernel before an upgrade.
     pub other_releases: Vec<String>,
+    /// The DKMS registration (`veer kfuncs dkms install`).
+    pub dkms: Option<KernelHelperDkmsRegistration>,
+    /// The last automatic build for `kernel_release`.
+    pub auto_build: Option<KernelHelperAutoBuildStatus>,
 }
 
 /// Go `validKernelRelease`: the build script's characters
@@ -140,7 +167,9 @@ pub fn inspect_kernel_helper_install(install_dir: &str, release: &str) -> Kernel
     if valid_kernel_release(release) {
         state.module_path = kernel_helper_module_path(install_dir, release);
         state.module_installed = kernel_helper_regular_file(&state.module_path);
+        state.auto_build = read_kernel_helper_auto_build(install_dir, release);
     }
+    state.dkms = read_kernel_helper_dkms(install_dir);
     let Ok(entries) = std::fs::read_dir(filepath::join(&[install_dir, KERNEL_HELPER_MODULE_DIR_NAME])) else {
         return state;
     };
@@ -169,10 +198,114 @@ impl KernelHelperInstall {
     }
 
     /// Go `optedIn`: a module was installed for some kernel, which is when
-    /// a missing module for the running kernel deserves attention.
+    /// a missing module for the running kernel deserves attention. A DKMS
+    /// registration counts too.
     pub fn opted_in(&self) -> bool {
-        self.module_installed || !self.other_releases.is_empty()
+        self.module_installed || !self.other_releases.is_empty() || self.dkms.is_some()
     }
+}
+
+/// `<install dir>/kernel/dkms.json`.
+pub fn kernel_helper_dkms_path(install_dir: &str) -> String {
+    filepath::join(&[install_dir, KERNEL_HELPER_MODULE_DIR_NAME, KERNEL_HELPER_DKMS_FILE])
+}
+
+/// `<install dir>/kernel/<release>/auto-build.json`.
+pub fn kernel_helper_auto_build_path(install_dir: &str, release: &str) -> String {
+    filepath::join(&[install_dir, KERNEL_HELPER_MODULE_DIR_NAME, release, KERNEL_HELPER_AUTO_BUILD_FILE])
+}
+
+/// A JSON record beside the modules: a regular file that parses, else None.
+fn read_kernel_helper_record<T: Default + veer_gocompat::json::Unmarshal>(path: &str) -> Option<T> {
+    if !kernel_helper_regular_file(path) {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let mut value = T::default();
+    veer_gocompat::json::unmarshal(&data, &mut value).ok()?;
+    Some(value)
+}
+
+/// The DKMS registration, None when there is none (or it does not parse).
+pub fn read_kernel_helper_dkms(install_dir: &str) -> Option<KernelHelperDkmsRegistration> {
+    read_kernel_helper_record::<KernelHelperDkmsRegistration>(&kernel_helper_dkms_path(install_dir)).filter(|reg| !reg.version.is_empty())
+}
+
+/// The last automatic build for the kernel, None when there was none.
+pub fn read_kernel_helper_auto_build(install_dir: &str, release: &str) -> Option<KernelHelperAutoBuildStatus> {
+    read_kernel_helper_record::<KernelHelperAutoBuildStatus>(&kernel_helper_auto_build_path(install_dir, release))
+        .filter(|status| status.kernel_release == release && !status.state.is_empty())
+}
+
+/// Indented JSON with a final newline, the way the records are written.
+pub fn kernel_helper_record_json<T: veer_gocompat::json::Marshal>(value: &T) -> Result<Vec<u8>> {
+    let mut data = veer_gocompat::json::marshal_indent(value, "", "  ").map_err(|err| anyhow!("{err}"))?;
+    data.push(b'\n');
+    Ok(data)
+}
+
+/// Writes the record of an automatic build for its kernel.
+pub fn write_kernel_helper_auto_build(install_dir: &str, status: &KernelHelperAutoBuildStatus) -> Result<()> {
+    if !valid_kernel_release(&status.kernel_release) {
+        return Err(anyhow!("invalid kernel release {}", veer_gocompat::fmt::quote(&status.kernel_release)));
+    }
+    let data = kernel_helper_record_json(status)?;
+    write_kernel_helper_file(&kernel_helper_auto_build_path(install_dir, &status.kernel_release), &data, 0o644)
+}
+
+/// The time the records carry (RFC 3339, UTC).
+pub fn kernel_helper_record_time() -> String {
+    veer_gocompat::time::GoTime::now().utc().format_rfc3339()
+}
+
+/// The SHA-256 of the module source, hex: each file's name, a NUL, its
+/// length (8 bytes, little endian) and its contents, in name order.
+pub fn kernel_helper_source_digest(source: KernelHelperSource) -> String {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<&(&str, &[u8])> = source.iter().collect();
+    files.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hash = Sha256::new();
+    for (name, data) in files {
+        hash.update(name.as_bytes());
+        hash.update([0u8]);
+        hash.update((data.len() as u64).to_le_bytes());
+        hash.update(data);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The first 8 hex digits of [`kernel_helper_source_digest`], what the
+/// records and the DKMS package version carry.
+pub fn kernel_helper_source_short_digest(source: KernelHelperSource) -> String {
+    kernel_helper_source_digest(source)[..8].to_string()
+}
+
+/// The module's `MODULE_VERSION("…")` in veer_kfuncs.c, "" when absent.
+pub fn kernel_helper_source_module_version(source: KernelHelperSource) -> String {
+    let Some((_, data)) = source.iter().find(|(name, _)| *name == "veer_kfuncs.c") else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(data);
+    let Some(start) = text.find("MODULE_VERSION(\"") else {
+        return String::new();
+    };
+    let rest = &text[start + "MODULE_VERSION(\"".len()..];
+    rest.split('"').next().filter(|v| valid_kernel_release(v)).unwrap_or_default().to_string()
+}
+
+/// The kernel build tree a build uses by default.
+pub fn kernel_helper_default_kdir(release: &str) -> String {
+    filepath::clean(&format!("/lib/modules/{release}/build"))
+}
+
+/// Where a kernel that has not booted may keep its vmlinux, which carries
+/// its BTF: debug packages and distributions that ship it.
+pub fn kernel_vmlinux_candidates(release: &str) -> Vec<String> {
+    vec![
+        format!("/usr/lib/debug/boot/vmlinux-{release}"),
+        format!("/usr/lib/debug/lib/modules/{release}/vmlinux"),
+        format!("/boot/vmlinux-{release}"),
+    ]
 }
 
 /// Go `kernelHelperBuildCommand`.
@@ -334,6 +467,12 @@ pub fn kernel_helper_stale_detail(loaded: &KernelHelperModuleBuild, installed: &
 /// Go `validateKernelHelperModuleFile`: what finit_module and kfunc
 /// registration need before the file replaces an installed module.
 pub fn validate_kernel_helper_module_file(name: &str, release: &str) -> Result<()> {
+    validate_kernel_helper_module(name, release, true)
+}
+
+/// [`validate_kernel_helper_module_file`]; without `require_btf` (a DKMS
+/// build that only checks the source compiles) the module may lack BTF.
+pub fn validate_kernel_helper_module(name: &str, release: &str, require_btf: bool) -> Result<()> {
     let file = ElfSections::open(name).map_err(|err| anyhow!("read built module: {err:#}"))?;
     let data = match file.section(".modinfo") {
         None => return Err(anyhow!("built module has no .modinfo section")),
@@ -355,7 +494,7 @@ pub fn validate_kernel_helper_module_file(name: &str, release: &str) -> Result<(
     if *first != release {
         return Err(anyhow!("built module is for kernel {first}, not {release}; check --kdir"));
     }
-    if file.section(".BTF").is_none() {
+    if require_btf && file.section(".BTF").is_none() {
         return Err(anyhow!("built module has no BTF, so its kfuncs cannot register"));
     }
     Ok(())
@@ -381,21 +520,32 @@ use crate::plugin_blob_store::sync_plugin_blob_directory as sync_directory;
 pub fn install_kernel_helper_module(source: &str, install_dir: &str, release: &str) -> Result<String> {
     let data = std::fs::read(source).map_err(|err| anyhow::Error::new(PathError::new("open", source, err)))?;
     let dest = kernel_helper_module_path(install_dir, release);
-    let dir = filepath::dir(&dest);
+    write_kernel_helper_file(&dest, &data, 0o644)?;
+    Ok(dest)
+}
+
+/// Atomically places `data` at `dest` with `mode`, root-owned when run as
+/// root, through a temporary file in the same directory (made if missing,
+/// never a link). The module files and the records beside them.
+pub fn write_kernel_helper_file(dest: &str, data: &[u8], mode: u32) -> Result<()> {
+    let dir = filepath::dir(dest);
     os::mkdir_all(&dir, 0o755)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(info) if info.is_dir() => {}
         _ => return Err(anyhow!("{dir} must be a directory, not a link")),
     }
-    let (mut temp, temp_name) = os::create_temp(&dir, &format!(".{KERNEL_HELPER_MODULE_FILE}.next-*"))?;
+    let base = filepath::base(dest);
+    let (mut temp, temp_name) = os::create_temp(&dir, &format!(".{base}.next-*"))?;
     // Each step fails with Go's *PathError (or *LinkError for the rename) text.
     let step = |op: &'static str, result: io::Result<()>| result.map_err(|err| path_error(op, &temp_name, &err));
-    let mut result: std::result::Result<(), String> = step("write", temp.write_all(&data));
+    let mut result: std::result::Result<(), String> = step("write", temp.write_all(data));
     #[cfg(unix)]
     if result.is_ok() {
         use std::os::unix::fs::PermissionsExt;
-        result = step("chmod", temp.set_permissions(std::fs::Permissions::from_mode(0o644)));
+        result = step("chmod", temp.set_permissions(std::fs::Permissions::from_mode(mode)));
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(unix)]
     if result.is_ok() && geteuid() == 0 {
         result = step("chown", std::os::unix::fs::fchown(&temp, Some(0), Some(0)));
@@ -405,7 +555,7 @@ pub fn install_kernel_helper_module(source: &str, install_dir: &str, release: &s
     }
     drop(temp);
     if result.is_ok() {
-        result = std::fs::rename(&temp_name, &dest)
+        result = std::fs::rename(&temp_name, dest)
             .map_err(|err| format!("rename {temp_name} {dest}: {}", crate::goerr::errno_or_io_text(&err)));
     }
     if let Err(text) = result {
@@ -413,7 +563,7 @@ pub fn install_kernel_helper_module(source: &str, install_dir: &str, release: &s
         return Err(anyhow!("{text}"));
     }
     let _ = sync_directory(&dir);
-    Ok(dest)
+    Ok(())
 }
 
 /// Go `extractKernelHelperSource`: the source files written 0600 into
@@ -441,7 +591,11 @@ pub fn extract_kernel_helper_source(source: KernelHelperSource, dir: &str) -> Re
 /// Go `kernelHelperBuildEnv`: --kdir and --vmlinux-btf win over what the
 /// caller's shell exports.
 pub fn kernel_helper_build_env(base: &[String], kdir: &str, vmlinux_btf: &str) -> Vec<String> {
-    let mut env: Vec<String> = base.iter().filter(|item| !item.starts_with("KDIR=") && !item.starts_with("VMLINUX_BTF=")).cloned().collect();
+    let mut env: Vec<String> = base
+        .iter()
+        .filter(|item| !item.starts_with("KDIR=") && !item.starts_with("VMLINUX_BTF=") && !item.starts_with("VEER_KFUNCS_SKIP_BTF="))
+        .cloned()
+        .collect();
     env.push(format!("KDIR={kdir}"));
     if !vmlinux_btf.is_empty() {
         env.push(format!("VMLINUX_BTF={vmlinux_btf}"));
@@ -457,6 +611,11 @@ pub struct KernelHelperBuildOptions {
     pub vmlinux_btf: String,
     pub install_dir: String,
     pub force: bool,
+    /// For DKMS (`--dkms-output`): the built module also goes to this file,
+    /// even when one is installed; for a kernel whose BTF cannot be found
+    /// before it boots, the build goes on without BTF and only checks that
+    /// the source compiles (docs/KERNEL.md).
+    pub dkms_output: String,
 }
 
 /// What a build runs: (work dir, environment, stdout, stderr).
@@ -472,6 +631,8 @@ pub struct KernelHelperBuildSystem {
     pub run: KernelHelperBuildRun,
     /// The loaded module; `None` when none is loaded.
     pub loaded: Option<Box<dyn Fn() -> Option<KernelHelperModuleBuild>>>,
+    /// Where a kernel that has not booted may keep its vmlinux.
+    pub vmlinux_candidates: Box<dyn Fn(&str) -> Vec<String>>,
 }
 
 /// Go `defaultKernelHelperBuildSystem`.
@@ -483,6 +644,7 @@ pub fn default_kernel_helper_build_system() -> KernelHelperBuildSystem {
         look_path: Box::new(|name| veer_sys::cmdexec::look_path(name).ok_or_else(|| anyhow!("exec: {}: executable file not found in $PATH", veer_gocompat::fmt::quote(name)))),
         run: Box::new(run_kernel_helper_build_script),
         loaded: Some(Box::new(|| loaded_kernel_helper_module_build(KERNEL_HELPER_SYS_MODULE_DIR))),
+        vmlinux_candidates: Box::new(kernel_vmlinux_candidates),
     }
 }
 
@@ -599,21 +761,51 @@ pub fn build_kernel_helper_module(options: &KernelHelperBuildOptions, system: &K
         return Err(anyhow!("invalid kernel release {}", veer_gocompat::fmt::quote(&release)));
     }
     let dest = kernel_helper_module_path(&options.install_dir, &release);
-    if kernel_helper_regular_file(&dest) && !options.force {
+    let dkms = !options.dkms_output.is_empty();
+    if !dkms && kernel_helper_regular_file(&dest) && !options.force {
         let _ = writeln!(stdout, "{dest} is already installed; pass --force to rebuild it");
         if release == running {
             let _ = writeln!(stdout, "{}", kernel_helper_load_hint(system, &dest));
         }
         return Ok(());
     }
+    // A DKMS build leaves a record of how it went for the daemon and the
+    // status page; Veer builds the module again once the kernel boots.
+    let source_short = kernel_helper_source_short_digest(source);
+    let record = |state: &str, reason: String, headers_missing: bool| {
+        if !dkms {
+            return;
+        }
+        let status = KernelHelperAutoBuildStatus {
+            kernel_release: release.clone(),
+            origin: AUTO_BUILD_ORIGIN_DKMS.to_string(),
+            state: state.to_string(),
+            reason,
+            source: source_short.clone(),
+            headers_missing,
+            finished_at: kernel_helper_record_time(),
+            ..Default::default()
+        };
+        // The writers belong to the build; DKMS logs this process's stderr.
+        if let Err(err) = write_kernel_helper_auto_build(&options.install_dir, &status) {
+            eprintln!("record the build: {err:#}");
+        }
+    };
+    let failed = |err: anyhow::Error, headers_missing: bool| -> anyhow::Error {
+        record(AUTO_BUILD_FAILED, format!("{err:#}"), headers_missing);
+        err
+    };
     let mut kdir = options.kdir.clone();
     if kdir.is_empty() {
-        kdir = filepath::clean(&format!("/lib/modules/{release}/build"));
+        kdir = kernel_helper_default_kdir(&release);
     }
     let kdir = filepath::abs(&kdir)?;
     if std::fs::metadata(filepath::join(&[&kdir, "Makefile"])).is_err() {
-        return Err(anyhow!(
-            "kernel headers for {release} not found in {kdir}; install them (Debian/Ubuntu: linux-headers-{release}, Proxmox VE: proxmox-headers-{release}, RHEL/Fedora: kernel-devel-{release}) or pass --kdir"
+        return Err(failed(
+            anyhow!(
+                "kernel headers for {release} not found in {kdir}; install them (Debian/Ubuntu: linux-headers-{release}, Proxmox VE: proxmox-headers-{release}, RHEL/Fedora: kernel-devel-{release}) or pass --kdir"
+            ),
+            true,
         ));
     }
     let mut vmlinux_btf = options.vmlinux_btf.clone();
@@ -623,26 +815,80 @@ pub fn build_kernel_helper_module(options: &KernelHelperBuildOptions, system: &K
             return Err(anyhow!("--vmlinux-btf: {}", path_error("stat", &vmlinux_btf, &err)));
         }
     }
+    // DKMS builds for a kernel that has not booted: its BTF comes from the
+    // headers' vmlinux or a vmlinux found on disk, else there is none yet.
+    let mut skip_btf = false;
+    if dkms && release != running && vmlinux_btf.is_empty() && std::fs::metadata(filepath::join(&[&kdir, "vmlinux"])).is_err() {
+        match (system.vmlinux_candidates)(&release).into_iter().find(|path| std::fs::metadata(path).is_ok()) {
+            Some(path) => vmlinux_btf = path,
+            None => skip_btf = true,
+        }
+    }
     for tool in ["sh", "make", "modinfo", "readelf"] {
         if (system.look_path)(tool).is_err() {
-            return Err(anyhow!("{tool} is required to build the module"));
+            return Err(failed(anyhow!("{tool} is required to build the module"), false));
         }
     }
     let work = os::mkdir_temp("", "veer-kfuncs-build-*")?;
     let _cleanup = RemoveDirOnDrop(work.clone());
     extract_kernel_helper_source(source, &work).map_err(|err| anyhow!("extract module source: {err:#}"))?;
     let _ = writeln!(stdout, "building {KERNEL_HELPER_MODULE_FILE} for kernel {release} with {kdir}");
-    if let Err(err) = (system.run)(&work, &kernel_helper_build_env(&os_environ(), &kdir, &vmlinux_btf), stdout, stderr) {
-        if release != running && vmlinux_btf.is_empty() {
-            return Err(anyhow!(
-                "build module: {err:#}; for a kernel that is not running, pass --vmlinux-btf with that kernel's vmlinux or BTF, or build after booting it"
+    if skip_btf {
+        let _ = writeln!(
+            stdout,
+            "no BTF of kernel {release} before it boots: this build only checks that the module compiles; Veer builds it again after {release} boots"
+        );
+    }
+    let mut env = kernel_helper_build_env(&os_environ(), &kdir, &vmlinux_btf);
+    if skip_btf {
+        env.push("VEER_KFUNCS_SKIP_BTF=1".to_string());
+    }
+    if let Err(err) = (system.run)(&work, &env, stdout, stderr) {
+        if release != running && vmlinux_btf.is_empty() && !skip_btf {
+            return Err(failed(
+                anyhow!(
+                    "build module: {err:#}; for a kernel that is not running, pass --vmlinux-btf with that kernel's vmlinux or BTF, or build after booting it"
+                ),
+                false,
             ));
         }
-        return Err(anyhow!("build module: {err:#}"));
+        return Err(failed(anyhow!("build module: {err:#}"), false));
     }
     let built = filepath::join(&[&work, KERNEL_HELPER_MODULE_FILE]);
-    validate_kernel_helper_module_file(&built, &release)?;
+    validate_kernel_helper_module(&built, &release, !skip_btf).map_err(|err| failed(err, false))?;
+    if dkms {
+        let copied = std::fs::read(&built)
+            .map_err(anyhow::Error::from)
+            .and_then(|data| {
+                std::fs::write(&options.dkms_output, data)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&options.dkms_output, std::fs::Permissions::from_mode(0o644))?;
+                }
+                Ok(())
+            })
+            .map_err(|err| anyhow!("write {}: {err:#}", options.dkms_output));
+        copied.map_err(|err| failed(err, false))?;
+        if skip_btf {
+            record(AUTO_BUILD_CHECKED, format!("built without the BTF of {release}; Veer builds the module again after {release} boots"), false);
+            let _ = writeln!(stdout, "wrote {} for DKMS; Veer does not load it", options.dkms_output);
+            return Ok(());
+        }
+        if kernel_helper_regular_file(&dest) {
+            let _ = writeln!(stdout, "kept {dest}: Veer already has a module for {release}");
+        } else {
+            let installed = install_kernel_helper_module(&built, &options.install_dir, &release)
+                .map_err(|err| failed(anyhow!("install module: {err:#}"), false))?;
+            let _ = writeln!(stdout, "installed {installed}");
+        }
+        record(AUTO_BUILD_BUILT, String::new(), false);
+        let _ = writeln!(stdout, "wrote {} for DKMS; Veer loads its own copy", options.dkms_output);
+        return Ok(());
+    }
     let installed = install_kernel_helper_module(&built, &options.install_dir, &release).map_err(|err| anyhow!("install module: {err:#}"))?;
+    // This build supersedes whatever an automatic one recorded.
+    let _ = std::fs::remove_file(kernel_helper_auto_build_path(&options.install_dir, &release));
     let _ = writeln!(stdout, "installed {installed}");
     if release == running {
         let _ = writeln!(stdout, "{}", kernel_helper_load_hint(system, &installed));

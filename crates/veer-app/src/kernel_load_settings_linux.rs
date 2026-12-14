@@ -39,11 +39,21 @@ mod tests {
 
     #[test]
     fn load_settings_tag_names_the_settings() {
-        assert_eq!(kernel_load_settings_tag(KernelLoadSettings::traffic_stats(false)), "forward_load_traffic_stats=0,forward_load_terminals=0");
-        assert_eq!(kernel_load_settings_tag(KernelLoadSettings::traffic_stats(true)), "forward_load_traffic_stats=1,forward_load_terminals=0");
         assert_eq!(
-            kernel_load_settings_tag(KernelLoadSettings { traffic_stats: false, terminals: true }),
-            "forward_load_traffic_stats=0,forward_load_terminals=1"
+            kernel_load_settings_tag(KernelLoadSettings::traffic_stats(false)),
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_bridge_kfunc=0"
+        );
+        assert_eq!(
+            kernel_load_settings_tag(KernelLoadSettings::traffic_stats(true)),
+            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_bridge_kfunc=0"
+        );
+        assert_eq!(
+            kernel_load_settings_tag(KernelLoadSettings { traffic_stats: false, terminals: true, bridge_kfunc: false }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_bridge_kfunc=0"
+        );
+        assert_eq!(
+            kernel_load_settings_tag(KernelLoadSettings { traffic_stats: false, terminals: false, bridge_kfunc: true }),
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_bridge_kfunc=1"
         );
     }
 
@@ -57,10 +67,10 @@ mod tests {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return;
         }
-        for (traffic_stats, terminals) in [(false, false), (true, false), (false, true), (true, true)] {
-            let settings = KernelLoadSettings { traffic_stats, terminals };
+        for (traffic_stats, terminals, bridge_kfunc) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            let settings = KernelLoadSettings { traffic_stats, terminals, bridge_kfunc };
             let mut spec = CollectionSpec::from_bytes(object).unwrap();
-            for name in [KERNEL_LOAD_TRAFFIC_STATS_VARIABLE, KERNEL_LOAD_TERMINALS_VARIABLE] {
+            for name in [KERNEL_LOAD_TRAFFIC_STATS_VARIABLE, KERNEL_LOAD_TERMINALS_VARIABLE, veer_ebpf::fold::BRIDGE_KFUNC_VARIABLE] {
                 assert!(spec.variable(name).expect("the setting").constant(), "{name} is not read-only");
             }
             let folded = spec.set_kernel_load_settings(settings).unwrap();

@@ -92,7 +92,7 @@ fn lease_cleanup_is_rate_limited() {
     let now = Instant::now();
     {
         let mut state = srv.lock();
-        state.leases.insert(b"expired".to_vec(), DHCPv4Lease { ip: "192.0.2.10".into(), expires_at: now - Duration::from_secs(1) });
+        state.leases.insert(b"expired".to_vec(), DHCPv4Lease { ip: "192.0.2.10".into(), expires_at: now - Duration::from_secs(1), mac: String::new(), hostname: String::new(), acked: true });
         state.ip_owners.insert("192.0.2.10".into(), b"expired".to_vec());
         state.last_lease_cleanup_at = Some(now);
     }
@@ -111,7 +111,7 @@ fn rejects_new_lease_at_hard_limit() {
         let mut state = srv.lock();
         let expires_at = Instant::now() + Duration::from_secs(3600);
         for index in 0..DHCPV4_MAX_ACTIVE_LEASES {
-            state.leases.insert(format!("client-{index}").into_bytes(), DHCPv4Lease { ip: "192.0.2.10".into(), expires_at });
+            state.leases.insert(format!("client-{index}").into_bytes(), DHCPv4Lease { ip: "192.0.2.10".into(), expires_at, mac: String::new(), hostname: String::new(), acked: true });
         }
         state.last_lease_cleanup_at = Some(Instant::now());
     }
@@ -360,4 +360,112 @@ fn status_follows_issues_and_listening() {
     srv.note_issue("read on tap1i0: network is down");
     let status = srv.snapshot_status();
     assert_eq!((status.status.as_str(), status.detail.as_str()), ("error", "read on tap1i0: network is down"));
+}
+
+/// A BOOTREQUEST with the given options after the magic cookie.
+fn request_packet(options: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0u8; 240];
+    packet[..3].copy_from_slice(&[DHCPV4_BOOT_REQUEST, DHCPV4_HW_TYPE_ETHERNET, 6]);
+    packet[28..34].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    packet[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE.to_be_bytes());
+    packet.extend_from_slice(options);
+    packet.push(DHCPV4_OPTION_END);
+    packet
+}
+
+fn host_name_of(value: &[u8]) -> String {
+    let mut option = vec![DHCPV4_OPTION_MESSAGE_TYPE, 1, DHCPV4_MESSAGE_REQUEST, DHCPV4_OPTION_HOST_NAME, value.len() as u8];
+    option.extend_from_slice(value);
+    parse_dhcpv4_message(&request_packet(&option)).unwrap().hostname
+}
+
+#[test]
+fn host_name_option_is_kept_only_when_acceptable() {
+    assert_eq!(host_name_of(b"printer"), "printer");
+    assert_eq!(host_name_of(b"printer\0\0"), "printer", "trailing NULs go");
+    assert_eq!(host_name_of("打印机".as_bytes()), "打印机");
+    assert_eq!(host_name_of(&[b'a'; DHCPV4_MAX_HOST_NAME_BYTES]), "a".repeat(DHCPV4_MAX_HOST_NAME_BYTES));
+    for bad in [b"pri\x07nter".as_slice(), b"line\nbreak", b"\x7f", &[b'a'; DHCPV4_MAX_HOST_NAME_BYTES + 1], &[0xff, 0xfe, 0x41], b"", b"\0\0"] {
+        assert_eq!(host_name_of(bad), "", "{bad:?}");
+    }
+    let absent = parse_dhcpv4_message(&request_packet(&[DHCPV4_OPTION_MESSAGE_TYPE, 1, DHCPV4_MESSAGE_REQUEST])).unwrap();
+    assert_eq!(absent.hostname, "");
+}
+
+fn pool_config(start: &str, end: &str) -> DHCPv4Config {
+    DHCPv4Config { pool_start: start.into(), pool_end: end.into(), ..base_config() }
+}
+
+fn client(id: &[u8], mac: [u8; 6], hostname: &str) -> DHCPv4Message {
+    DHCPv4Message { client_id: id.to_vec(), chaddr: mac.to_vec(), hostname: hostname.into(), ..Default::default() }
+}
+
+const MAC_A: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+const MAC_B: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02];
+
+#[test]
+fn leases_list_acked_leases_with_mac_and_host_name() {
+    let config = pool_config("192.0.2.100", "192.0.2.110");
+    let srv = server(config.clone());
+    let msg = client(b"client-a", MAC_A, "laptop");
+    let ip = srv.offer_lease(&config, &msg).unwrap();
+    assert!(srv.lease_records().is_empty(), "an offered address is not a lease yet");
+    assert_eq!(srv.ack_lease(&config, &msg).unwrap(), ip);
+    let records = srv.lease_records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(
+        (record.bridge.as_str(), record.client_key.as_slice(), record.mac.as_str(), record.ip.as_str(), record.hostname.as_str()),
+        ("vmbr0", b"id:client-a".as_slice(), "aa:bb:cc:dd:ee:01", ip.as_str(), "laptop")
+    );
+    let left = record.expires_at - unix_now();
+    assert!((DHCPV4_LEASE_TIME.as_secs() as i64 - 2..=DHCPV4_LEASE_TIME.as_secs() as i64).contains(&left), "expires in {left} s");
+
+    // A renewal without option 12 keeps the name, a new name replaces it.
+    srv.ack_lease(&config, &client(b"client-a", MAC_A, "")).unwrap();
+    assert_eq!(srv.lease_records()[0].hostname, "laptop");
+    srv.ack_lease(&config, &client(b"client-a", MAC_A, "desk")).unwrap();
+    assert_eq!(srv.lease_records()[0].hostname, "desk");
+    // A DISCOVER of the same client for the same address keeps it ACKed.
+    srv.offer_lease(&config, &client(b"client-a", MAC_A, "")).unwrap();
+    assert_eq!(srv.lease_records().len(), 1);
+
+    srv.release_lease(&msg);
+    assert!(srv.lease_records().is_empty(), "a released lease is gone");
+}
+
+fn saved(key: &[u8], mac: &str, ip: &str, hostname: &str, expires_at: i64) -> DHCPv4LeaseRecord {
+    DHCPv4LeaseRecord { bridge: "vmbr0".into(), client_key: key.to_vec(), mac: mac.into(), ip: ip.into(), hostname: hostname.into(), expires_at }
+}
+
+#[test]
+fn restored_leases_hold_their_addresses() {
+    let now = unix_now();
+    let mut pending = PendingLeases::default();
+    pending.hold(vec![
+        saved(b"id:client-a", "aa:bb:cc:dd:ee:01", "192.0.2.100", "laptop", now + 3600),
+        saved(b"id:expired", "aa:bb:cc:dd:ee:03", "192.0.2.101", "", now - 1),
+        saved(b"id:far", "aa:bb:cc:dd:ee:04", "192.0.2.102", "", now + 10 * 24 * 3600),
+        saved(b"id:second", "aa:bb:cc:dd:ee:05", "192.0.2.100", "", now + 3600),
+        DHCPv4LeaseRecord { bridge: "vmbr9".into(), ..saved(b"id:other", "aa:bb:cc:dd:ee:06", "192.0.2.103", "", now + 3600) },
+    ]);
+    let config = pool_config("192.0.2.100", "192.0.2.100");
+    let srv = server(config.clone());
+    assert_eq!(srv.load_lease_records(&pending.take("vmbr0")), 2);
+    assert!(pending.take("vmbr0").is_empty(), "taken once");
+    assert_eq!(pending.take("vmbr9").len(), 1, "other bridges stay held");
+
+    let records = srv.lease_records();
+    let keys: Vec<&[u8]> = records.iter().map(|r| r.client_key.as_slice()).collect();
+    assert_eq!(keys, [b"id:client-a".as_slice(), b"id:far"], "expired dropped, the second owner of an address dropped");
+    assert_eq!(records[0].hostname, "laptop");
+    assert!((now + 3599..=now + 3601).contains(&records[0].expires_at), "{}", records[0].expires_at);
+    assert!(records[1].expires_at <= unix_now() + DHCPV4_LEASE_TIME.as_secs() as i64, "far expiry not capped: {}", records[1].expires_at);
+
+    // The one address of the pool is held: another client gets nothing,
+    // the owner gets it back.
+    let err = srv.offer_lease(&config, &client(b"client-b", MAC_B, "")).unwrap_err();
+    assert!(err.to_string().contains("exhausted"), "{err}");
+    assert_eq!(srv.ack_lease(&config, &client(b"client-a", MAC_A, "")).unwrap(), "192.0.2.100");
+    assert_eq!(srv.lease_records()[0].hostname, "laptop");
 }

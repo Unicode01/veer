@@ -52,6 +52,10 @@ pub fn is_plugin_native_unsupported(err: &anyhow::Error) -> bool {
 pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
     "crypto.md5",
     "crypto.randomBytes",
+    // Read from handles of ebpf.mapOpen in onLocalTimer; host handlers
+    // still read through the host.
+    "ebpf.mapGet",
+    "ebpf.mapGetPerCPU",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -63,6 +67,10 @@ pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
     "net.udp.exchange",
     "net.udp.recv",
     "net.udp.send",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout",
 ];
 
 /// Go `pluginNativeInstanceHooks`.

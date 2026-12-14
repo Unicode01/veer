@@ -218,6 +218,36 @@ fn a_table_full_of_policy_devices_refuses() {
 }
 
 #[test]
+fn a_policy_write_says_when_it_blocked_a_device() {
+    // docs/DEVICES.md 8.2: only a change from not blocked to blocked
+    // evicts; the flag is in the dataplane by then.
+    let (table, maps) = table(8, 1);
+    let net = FakeNetwork::default();
+    let device = format_mac(&mac(1));
+    let limit = DevicePolicy { upload_kbps: 1000, ..Default::default() };
+    let block = DevicePolicy { blocked: true, upload_kbps: 1000, ..Default::default() };
+    let (_, blocked) = table.put_policy_change(&net, &device, limit, 1).unwrap();
+    assert!(!blocked, "a limit alone");
+    maps.ops();
+    let (view, blocked) = table.put_policy_change(&net, &device, block, 2).unwrap();
+    assert!(blocked && view.policy.blocked);
+    assert_eq!(maps.ops(), vec![Op::State(1, TERMINAL_FLAG_BLOCKED, 0)]);
+    assert_eq!(maps.state(1).limit[TERMINAL_UP].cost_q16, limit_cost_q16(1000), "the limit stays with the block");
+    assert!(!table.put_policy_change(&net, &device, block, 3).unwrap().1, "already blocked");
+    assert!(!table.put_policy_change(&net, &device, DevicePolicy { blocked: true, ..Default::default() }, 4).unwrap().1, "a new limit on a blocked device");
+    assert!(!table.put_policy_change(&net, &device, limit, 5).unwrap().1, "an unblock");
+    assert!(table.put_policy_change(&net, &device, block, 6).unwrap().1, "blocked again");
+    // A device the table did not hold yet, registered blocked.
+    assert!(table.put_policy_change(&net, &format_mac(&mac(2)), block, 7).unwrap().1);
+    assert!(!table.put_policy_change(&net, &format_mac(&mac(3)), limit, 7).unwrap().1);
+    // The answer carries `evicted` only when set.
+    let mut json_view = view.clone();
+    assert!(json_view.to_json().get("evicted").is_none());
+    json_view.evicted = Some(4);
+    assert_eq!(json_view.to_json()["evicted"], serde_json::json!(4));
+}
+
+#[test]
 fn policies_resolve_ips_write_state_and_reset_the_limit() {
     let (table, maps) = table(8, 1);
     let net = FakeNetwork { neighbours: vec![DeviceNeighbour { mac: mac(9), ip: Some("192.168.1.50".parse().unwrap()) }] };

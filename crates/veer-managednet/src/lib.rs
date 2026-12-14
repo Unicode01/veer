@@ -62,7 +62,7 @@ pub use reservation_candidates::{
     normalize_reservation_candidate_mac,
 };
 pub use runtime::{
-    build_ipv4_plan, interface_spec_for_item, is_reserved_ipv4_host, normalize_ipv4_cidr, normalize_ipv4_gateway, normalize_ipv4_literal, DHCPv4Config, DHCPv4Reservation,
+    build_ipv4_plan, interface_spec_for_item, is_reserved_ipv4_host, normalize_ipv4_cidr, normalize_ipv4_gateway, normalize_ipv4_literal, DHCPv4Config, DHCPv4LeaseRecord, DHCPv4Reservation,
     DHCPv4RuntimeState, IPv4AddressSpec, IPv4Plan, IPv4Runtime, InterfaceSpec, NetOps, PreserveStateOnClose, Runtime, RuntimeStatus, MAX_DHCPV4_POOL_ADDRESSES,
 };
 pub use types::*;

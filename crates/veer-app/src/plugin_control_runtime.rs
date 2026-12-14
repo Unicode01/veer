@@ -451,6 +451,8 @@ pub struct PluginControlControllers {
     pub per_cpu: Option<Arc<dyn PluginEBPFPerCPUMapController>>,
     pub scan: Option<Arc<dyn pending::PluginEBPFMapScanController>>,
     pub ring_read: Option<Arc<dyn pending::PluginEBPFRingReadController>>,
+    /// Not in Go: opens plugin maps for `ebpf.mapOpen`.
+    pub open: Option<Arc<dyn crate::plugin_ebpf_maps::PluginEBPFMapOpenController>>,
     pub transaction: Option<Arc<dyn pending::PluginEBPFMapTransactionController>>,
     pub data_applier_provider: Option<Arc<dyn PluginRuntimeDataApplierProvider>>,
     pub update_provider: Option<Arc<dyn PluginResourceRuntimeUpdateProvider>>,
@@ -464,6 +466,8 @@ pub struct PluginControlControllers {
     /// Flow eviction, policy accounting and egress targets
     /// (crate::dataplane_policy).
     pub dataplane_policy: Option<Arc<dyn crate::dataplane_policy::DataplanePolicyController>>,
+    /// The device inventory (crate::plugin_control_devices).
+    pub devices: Option<Arc<dyn crate::plugin_control_devices::DeviceInventoryController>>,
 }
 
 // ---- the manager ----

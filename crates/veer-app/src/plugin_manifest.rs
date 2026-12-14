@@ -1225,6 +1225,23 @@ pub fn normalize_plugin_hook(hook: &mut PluginHook) -> Result<()> {
         return Err(anyhow!("policy is only available to tc hooks"));
     }
     hook.policy = policy;
+    hook.flow_cache = trim_lower(&hook.flow_cache);
+    if !hook.flow_cache.is_empty() {
+        if hook.flow_cache != PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS {
+            return Err(anyhow!("flow_cache {} must be {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}", quote(&hook.flow_cache)));
+        }
+        if hook.engine != KERNEL_ENGINE_TC {
+            return Err(anyhow!("flow_cache is only available to tc hooks"));
+        }
+        if hook.policy.iter().any(|item| item == PLUGIN_HOOK_POLICY_ACCOUNTING) {
+            return Err(anyhow!("flow_cache {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}: a new_flows hook does not see every packet, it cannot account"));
+        }
+        if !hook.packet_metadata.is_empty() {
+            return Err(anyhow!(
+                "flow_cache {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}: a new_flows hook cannot bind packet_metadata, the packets the flow cache serves never get it"
+            ));
+        }
+    }
     hook.interfaces = normalize_plugin_interface_names(&hook.interfaces)?;
     if hook.binding_required && hook.engine != KERNEL_ENGINE_TC && hook.engine != KERNEL_ENGINE_XDP {
         return Err(anyhow!("binding_required is only available to tc/xdp hooks"));
@@ -1273,6 +1290,10 @@ pub fn normalize_plugin_netfilter_placement(hook: &mut PluginHook) -> Result<()>
 pub const PLUGIN_HOOK_POLICY_EGRESS: &str = "egress";
 /// A TC hook's policy declaration: it counts the packet in an accounting group.
 pub const PLUGIN_HOOK_POLICY_ACCOUNTING: &str = "accounting";
+/// A TC hook's flow cache declaration: the hook needs only the packets the
+/// flow cache does not serve (new flows, TCP SYN/FIN/RST, about one packet
+/// per second of an established flow), so it does not keep the cache off.
+pub const PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS: &str = "new_flows";
 
 /// Go `normalizePluginPacketMetadataBindings`.
 pub fn normalize_plugin_packet_metadata_bindings(values: &[PluginPacketMetadataBinding]) -> Result<GoSlice<PluginPacketMetadataBinding>> {
@@ -1572,6 +1593,7 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
             | "crypto"
             | "dataplane.accounting_read"
             | "dataplane.flow_evict"
+            | "devices.read"
             | "ebpf.load"
             | "ebpf.map_read"
             | "ebpf.map_write"

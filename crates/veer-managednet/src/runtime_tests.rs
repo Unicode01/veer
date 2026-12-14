@@ -94,6 +94,12 @@ impl NetOps for FakeNetOps {
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, DHCPv4RuntimeState> {
         self.state().snapshot_states.clone()
     }
+
+    fn snapshot_managed_network_dhcpv4_leases(&self) -> Vec<DHCPv4LeaseRecord> {
+        Vec::new()
+    }
+
+    fn restore_managed_network_dhcpv4_leases(&self, _records: Vec<DHCPv4LeaseRecord>) {}
 }
 
 fn new_runtime(ops: &Arc<FakeNetOps>) -> IPv4Runtime {

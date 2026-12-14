@@ -120,6 +120,7 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
         per_cpu: Some(controller.clone()),
         scan: Some(controller.clone()),
         ring_read: Some(controller.clone()),
+        open: Some(controller.clone()),
         transaction: Some(controller.clone()),
         data_applier_provider: Some(controller.clone()),
         update_provider: Some(controller.clone()),
@@ -127,6 +128,7 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
         action_update_provider: Some(controller),
         attachment_status: Some(Arc::new(crate::plugin_control_attachments::ProcessManagerAttachmentStatus(pm.clone()))),
         dataplane_policy: Some(Arc::new(crate::dataplane_policy::ProcessManagerDataplanePolicy(pm.clone()))),
+        devices: Some(Arc::new(crate::plugin_control_devices::ProcessManagerDevices(pm.clone()))),
         process_manager: Some(pm),
         ..Default::default()
     }

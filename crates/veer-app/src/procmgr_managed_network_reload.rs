@@ -436,6 +436,7 @@ impl ProcessManager {
     /// wrote a resource or ran an action, the plugin set was reconciled).
     pub fn note_managed_runtime_inputs_changed(&self) {
         self.managed_runtime_drift_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake_monitor();
     }
 
     /// Go `detectManagedNetworkRuntimeDrift` (blocks: store, netlink):

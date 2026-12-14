@@ -1,5 +1,5 @@
 {
-  "version": 24,
+  "version": 27,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -77,6 +77,7 @@
       "control.socket_events.v1",
       "control.sockets",
       "control.workers",
+      "control.worker_timers.v1",
       "dataplane.packet_metadata.v1",
       "dataplane.policy.v1",
       "dataplane.egress_targets.v1",
@@ -498,6 +499,21 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "devices.list",
+        "permissions": [
+          "devices.read"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "ebpf.loadObject",
         "permissions": [
           "ebpf.load"
@@ -568,6 +584,21 @@
         "phases": [
           "runtime",
           "dataplane_migration"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "ebpf.mapOpen",
+        "permissions": [
+          "ebpf.map_read"
+        ],
+        "phases": [
+          "runtime"
         ],
         "contexts": [
           "main",
@@ -3088,6 +3119,66 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "timer.local.clear",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.list",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.setInterval",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.setTimeout",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "timer.setInterval",
         "permissions": [
           "timer"
@@ -3209,11 +3300,13 @@
     "dataplane.accounting.read",
     "dataplane.egressTargets.list",
     "dataplane.flows.evict",
+    "devices.list",
     "ebpf.loadObject",
     "ebpf.mapClear",
     "ebpf.mapDelete",
     "ebpf.mapGet",
     "ebpf.mapGetPerCPU",
+    "ebpf.mapOpen",
     "ebpf.mapPut",
     "ebpf.mapScan",
     "ebpf.mapTransaction",
@@ -3368,6 +3461,10 @@
     "secret.set",
     "timer.clear",
     "timer.list",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout",
     "timer.setInterval",
     "timer.setTimeout",
     "ui.register",
@@ -3379,6 +3476,8 @@
   "worker_methods": [
     "crypto.md5",
     "crypto.randomBytes",
+    "ebpf.mapGet",
+    "ebpf.mapGetPerCPU",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -3389,7 +3488,11 @@
     "net.link.list",
     "net.udp.exchange",
     "net.udp.recv",
-    "net.udp.send"
+    "net.udp.send",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout"
   ],
   "webui": {
     "version": 1,

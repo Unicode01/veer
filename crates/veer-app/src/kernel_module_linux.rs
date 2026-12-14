@@ -30,6 +30,7 @@ use crate::model::PluginHostFeatureStatus;
 static KERNEL_MODULE_PROBE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veer-kfuncs-probe-bpf.o"));
 static KERNEL_MODULE_INGRESS_PROBE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veer-kfuncs-ingress-probe-bpf.o"));
 static KERNEL_MODULE_WAN_PROBE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veer-kfuncs-wan-probe-bpf.o"));
+static KERNEL_MODULE_BRIDGE_PROBE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veer-kfuncs-bridge-probe-bpf.o"));
 
 /// kernel/source.go `HelperSource`: the files kbuild needs plus the shared
 /// build script, rooted at the module directory.
@@ -87,6 +88,8 @@ struct ProbeCache {
     status: PluginHostFeatureStatus,
     ingress: PluginHostFeatureStatus,
     wan: PluginHostFeatureStatus,
+    /// veer_bridge_path_v1 (module 1.3.0 and later).
+    bridge: PluginHostFeatureStatus,
 }
 
 static OPTIONAL_KERNEL_MODULE_PROBE: Mutex<Option<ProbeCache>> = Mutex::new(None);
@@ -96,7 +99,7 @@ fn unavailable(prefix: &str, err: &anyhow::Error) -> PluginHostFeatureStatus {
 }
 
 /// Go `optionalKernelModuleFeatureStatus`: probes each module incarnation
-/// once (and the WAN and ingress kfuncs with it).
+/// once (and the WAN, ingress and bridge path kfuncs with it).
 pub fn optional_kernel_module_feature_status() -> PluginHostFeatureStatus {
     let mut guard = OPTIONAL_KERNEL_MODULE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     let identity = match real_kernel_module_identity() {
@@ -113,13 +116,16 @@ pub fn optional_kernel_module_feature_status() -> PluginHostFeatureStatus {
             Ok(()) => PluginHostFeatureStatus { available: true, reason: String::new() },
             Err(err) => unavailable("optional kernel module unavailable: ", err),
         };
-        let mut cache = ProbeCache { identity, cached: true, ingress: status.clone(), wan: status.clone(), status };
+        let mut cache = ProbeCache { identity, cached: true, ingress: status.clone(), wan: status.clone(), bridge: status.clone(), status };
         if probed.is_ok() {
             if let Err(err) = probe_kernel_module_handoff(KERNEL_MODULE_WAN_PROBE_BYTES) {
                 cache.wan = unavailable("optional kernel WAN boundary unavailable: ", &err);
             }
             if let Err(err) = probe_kernel_module_handoff(KERNEL_MODULE_INGRESS_PROBE_BYTES) {
                 cache.ingress = unavailable("optional kernel ingress handoff unavailable: ", &err);
+            }
+            if let Err(err) = probe_kernel_module_handoff(KERNEL_MODULE_BRIDGE_PROBE_BYTES) {
+                cache.bridge = unavailable("optional kernel bridge path unavailable: ", &err);
             }
         }
         *guard = Some(cache);
@@ -145,6 +151,18 @@ pub fn optional_kernel_module_wan_feature_status() -> PluginHostFeatureStatus {
     }
     let guard = OPTIONAL_KERNEL_MODULE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map(|cache| cache.wan.clone()).unwrap_or_default()
+}
+
+/// The bridge path kfunc (veer_bridge_path_v1): the TC programs ask it for
+/// the member port and VLAN tag of next hops behind VLAN filtering and
+/// spanning tree bridges (docs/KERNEL.md).
+pub fn optional_kernel_module_bridge_feature_status() -> PluginHostFeatureStatus {
+    let status = optional_kernel_module_feature_status();
+    if !status.available {
+        return status;
+    }
+    let guard = OPTIONAL_KERNEL_MODULE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|cache| cache.bridge.clone()).unwrap_or_default()
 }
 
 /// Go `kernelModuleSystem`: what the lease does to the kernel; tests

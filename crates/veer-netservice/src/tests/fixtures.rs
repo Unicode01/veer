@@ -157,6 +157,7 @@ fn v4_msg(v: &Value) -> DHCPv4Message {
         server_id: ip(&v["server_id"]),
         dns_servers: v["dns_servers"].as_array().map(|d| d.iter().filter_map(ip).collect()).unwrap_or_default(),
         client_id: opt_s(&v["client_id"]).map(|h| unhex(&h)).unwrap_or_default(),
+        hostname: String::new(),
     }
 }
 

@@ -200,6 +200,7 @@ fn kfuncs_optional_kernel_module_actual_api() {
     assert!(optional_kernel_module_feature_status().available);
     assert!(optional_kernel_module_ingress_feature_status().available);
     assert!(optional_kernel_module_wan_feature_status().available);
+    assert!(optional_kernel_module_bridge_feature_status().available);
 }
 
 // kernel_module_wan_linux_test.go TestOptionalKernelModuleWANRecovery:

@@ -1092,6 +1092,50 @@ pub fn count_kernel_flow_map_entries(m: &Map) -> Result<i64> {
     )
 }
 
+/// Adds the live flows of a TC IPv4 flow map to `out` by terminal-table
+/// index: the entries that carry a terminal and count toward the rules'
+/// live connections (docs/DEVICES.md 7.4). A batch walk where the kernel
+/// has batch lookups, else a key-by-key walk.
+pub fn count_tc_flows_by_terminal(m: &Map, out: &mut BTreeMap<u32, u64>) -> Result<()> {
+    fn note(out: &mut BTreeMap<u32, u64>, value: &TcFlowValueV4) {
+        if value.terminal != 0 && crate::kernel_runtime_stats_linux::kernel_flow_counts_toward_live_gauge(value) {
+            *out.entry(value.terminal).or_default() += 1;
+        }
+    }
+    let mut batch_err = None;
+    let (supported, known) = kernel_runtime_batch_lookup_support_for_type(m.map_type());
+    if !known || supported {
+        let mut counted = BTreeMap::new();
+        let (_, supported, result) = visit_kernel_runtime_map_values_batch::<TcFlowKeyV4, TcFlowValueV4>(m, |value| note(&mut counted, value));
+        match result {
+            Ok(()) if supported => {
+                store_batch_lookup_support(m.map_type(), true);
+                for (terminal, count) in counted {
+                    *out.entry(terminal).or_default() += count;
+                }
+                return Ok(());
+            }
+            Ok(()) => store_batch_lookup_support(m.map_type(), false),
+            Err(err) => batch_err = Some(err),
+        }
+    }
+    let mut counted = BTreeMap::new();
+    let mut iter = m.iterate();
+    while let Some((_, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+        note(&mut counted, &value);
+    }
+    if let Some(err) = iter.into_err() {
+        return Err(match batch_err {
+            Some(batch_err) => anyhow!("count flows by terminal: batch lookup failed: {batch_err:#}; iterate fallback failed: {err:#}"),
+            None => anyhow::Error::from(err).context("count flows by terminal"),
+        });
+    }
+    for (terminal, count) in counted {
+        *out.entry(terminal).or_default() += count;
+    }
+    Ok(())
+}
+
 /// Go `countKernelFlowMapEntriesV6`: IPv6 flows of either object's layout.
 pub fn count_kernel_flow_map_entries_v6(m: &Map) -> Result<i64> {
     count_batch_then_iterate(

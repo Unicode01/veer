@@ -401,7 +401,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 ### 终端表
 
-- `GET /api/devices`：LAN 上的终端（按 MAC）及其计数、限速和断流状态。
+- `GET /api/devices`：路由器知道的 LAN 终端（按 MAC），合并终端表、邻居表、DHCPv4 租约和保留地址，带计数、限速和断流状态。
 - `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
 - `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
 
@@ -575,6 +575,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `runtime.attachments[].priority`: 插件注册 Hook 的排序优先级。TC attachment 的 `stage` 是 `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply` 之一，`chain_slot` 是实际写入 `tc_prog_chain_v4` 的 slot；Netfilter attachment 通过 `family/netfilter_hook/phase/namespace` 和 `filter_handle=bpf_link:priority=...` 描述原生 link；XDP attachment 的 `xdp_mode` 是该接口上的实际运行方式：Dispatcher 的 `driver` 或 `generic` 模式，或者 `tc`（没有原生 XDP 的接口上运行 Hook 的 `tc_fallback` 程序，排在核心之前）；XDP Hook 的 `tc_egress` 程序另报一条 `attach: "egress"`、`xdp_mode: "tc"` 的 attachment
 - `hooks[].before/hooks[].after`：同一 concrete stage 内的全限定 `plugin_id/hook_id` 拓扑约束。运行时在 reconcile 阶段检测缺失目标、跨 stage 引用和循环，并把最终顺序反映到 `runtime.attachments[].order/chain_slot`；该能力不增加每包热路径开销
 - `hooks[].packet_metadata[]`：可选 TC packet metadata ABI v1 binding。字段为 `slot`（object 本地 `0..15`）、`namespace`（`owner_plugin/name`）、`schema_version`、`max_bytes`（最多 64）和 `access=read|read_write`。只有 namespace owner 可写；所有读写方必须声明相同 schema/长度。宿主最多编排 32 个 namespace，并用双栈 per-CPU generation 阻止跨包陈旧读取。解析后的 binding 会同步到 `runtime.attachments[].packet_metadata`
+- `hooks[].flow_cache`：可选，只能是 `new_flows`。声明的 TC `pre_forward` Hook 只看连接缓存没有接手的包，不再让入口接口的缓存关闭；不能与 `accounting` 策略或 `packet_metadata` 同时声明，见 [PLUGIN.md](PLUGIN.md)“只看新连接的 Hook”。声明会同步到 `runtime.attachments[].flow_cache`，没有声明时两处都省略
 - core 后插件如需读取规则匹配上下文，必须在对象里同时声明共享 `tc_plugin_ctx_v4` 和 `tc_plugin_ctx_v6` per-CPU array map；服务会替换为内置稳定 map，并只让插件读取当前包地址族对应的上下文
 - 当前限制：同一接口和挂载方向上，每个 concrete stage 最多 8 个外部 Hook，forward 三阶段合计最多 14 个，reply 三阶段也合计最多 14 个，以避免触发内核 tail-call 深度上限；整机每个 stage 最多 32 个。超限只拒绝放不下的插件，已运行的插件优先保留
 - `forward_rule_plans`: 约定资源名。活跃的 `lab` / `preview` / `stable` 插件声明并写入 enabled plan 后，控制面会按普通 `Rule` 字段编译成 synthetic forward rule，参与 `/api/rules` effective 视图、规则统计元数据、Worker 分发和 TC/XDP 内核候选规划，但不会写入真实 `rules` 表。支持字段为 `in_interface/in_ip/in_port/out_interface/out_ip/out_source_ip/out_port/protocol/remark/tag/enabled/transparent/engine_preference`；校验、端口冲突检测和接口/source IP 检查与手工规则一致。显式核心规则、站点和端口范围优先，listener 冲突的插件 plan 会被跳过。插件 forward rule 使用当前分发周期内的正数 synthetic rule id 以兼容内核 map；该 id 是运行时视图，不应被插件持久引用。
@@ -584,7 +585,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 插件控制面数据接口：
 
-- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本，要求插件管理员权限。服务每 2 秒检查目录内容指纹，变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
+- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本，要求插件管理员权限。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
 - `GET /api/plugins/<id>/state`：读取外部插件的持久启用状态和当前 catalog 中的插件视图。内置 `veer_core` 不支持该接口
 - `POST|PUT /api/plugins/<id>/state`：设置外部插件启用状态，两个方法语义相同且都要求插件管理员权限。请求体为 `{"enabled":true}` 或 `{"enabled":false}`。禁用会热卸载该插件 runtime surface，停止插件实例和 timer，移除 TC pipeline hook，并停止该插件贡献的 `forward_rule_plans`、`egress_nat_plans`、`dhcpv4_plans` 和 `ipv6_assignment_plans` synthetic runtime；插件自身资源记录会保留，重新启用后继续使用
 - `GET|HEAD /api/plugins/<id>/assets/<path>`：读取已启用插件注册的静态资源；两个方法都只要求普通 Bearer Token
@@ -987,7 +988,7 @@ TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配�
 - auto 的 `low/moderate/high/critical` 档位分别使用 24 小时、6 小时、1 小时和 10 分钟
 - 占用率达到 50%、70%、85% 时依次进入 `moderate/high/critical`；回落到 45%、65%、80% 以下才退出对应档位，避免阈值附近抖动
 
-`kernel_helper_module` 描述可选的 `veer_kfuncs` 模块：`compiled`、`loaded`、`available`、`reason`，以及安装状态 `kernel_release`（运行中内核）、`module_path`（该内核的模块路径）、`module_installed`、`other_module_releases`（已有模块但未运行的内核，通常是升级前的版本）。二进制带模块支持、模块未加载且当前内核没有模块文件时：若已为其他内核安装过模块（通常是内核升级后），`reason` 说明缺少哪个版本，`rebuild_command` 给出主机上的 `veer kfuncs build` 命令，WebUI 内核运行时页显示可关闭的提示；从未安装过模块时 `reason` 为 `not installed`，不给重建命令也不提示。两种情况数据面都使用基础路径。模块已加载且当前内核有模块文件时，`loaded_srcversion` 与 `installed_srcversion` 是两者的 srcversion，`loaded_matches_installed` 表示是否同一份源码（任一方缺少 srcversion 时省略）；不一致时 `reload_hint` 说明热更新会保留已加载模块，需要完整重启才加载新文件。
+`kernel_helper_module` 描述可选的 `veer_kfuncs` 模块：`compiled`、`loaded`、`available`、`reason`，以及安装状态 `kernel_release`（运行中内核）、`module_path`（该内核的模块路径）、`module_installed`、`other_module_releases`（已有模块但未运行的内核，通常是升级前的版本）。二进制带模块支持、模块未加载且当前内核没有模块文件时：若已为其他内核安装过模块（通常是内核升级后），`reason` 说明缺少哪个版本，`rebuild_command` 给出主机上的 `veer kfuncs build` 命令，WebUI 内核运行时页显示可关闭的提示；从未安装过模块时 `reason` 为 `not installed`，不给重建命令也不提示。两种情况数据面都使用基础路径。模块已加载且当前内核有模块文件时，`loaded_srcversion` 与 `installed_srcversion` 是两者的 srcversion，`loaded_matches_installed` 表示是否同一份源码（任一方缺少 srcversion 时省略）；不一致时 `reload_hint` 说明热更新会保留已加载模块，需要完整重启才加载新文件。用 `veer kfuncs dkms install` 登记过 DKMS 时 `dkms_version` 是登记的包版本（这也算安装过模块，缺少当前内核的模块时同样给出 `reason` 和 `rebuild_command`）；`auto_build` 是当前内核最近一次自动构建的记录：`origin` 为 `boot`（daemon 开机后在后台构建）或 `dkms`（装内核时），`state` 为 `queued`、`building`、`built`、`checked`（DKMS 在内核启动前只能不带 BTF 地编译检查）或 `failed`，另有 `reason`、`source`（模块源码 SHA-256 前 8 位）、`headers_missing`、`started_at`、`finished_at` 和失败时构建输出的末尾 `output`。开机构建进行中或失败时 `reason` 末尾会注明（见 [KERNEL.md](KERNEL.md)“内核升级后自动重编”）。
 
 `kernel_capabilities` 是进程启动时探测一次的主机能力，其中 `tc` 是 clsact + cls_bpf 挂载，`tcx_attach` 是 Linux 6.6 起的 tcx 挂载（可用时 TC 引擎优先用它，实际用的是哪种见 TC 引擎的 `attachment_api`），`xdp_generic` 是在 `lo` 上以 generic 模式试挂的结果。
 
@@ -1161,7 +1162,7 @@ perf report
 - `plugins_require_signed_packages = true` 是默认值；包管理器不会接受 `approve_unsigned` 覆盖，但任何携带自包含公钥且签名有效的 v2 包都可在审核发布者状态后应用，不要求预先写入 trust store；受校验历史和 TUF target 同样可应用
 - `plugins_remote_install_enabled = false` 是默认值；WebUI 隐藏添加插件、代码更新、回滚、卸载、仓库和发布者管理入口。`runtime.remote_install_enabled`、`runtime.exec_enabled` 以及 `GET /api/plugin-admin/status` 中的同名字段用于发现当前策略。远程安装开启时 `exec_enabled=false`；不提供切换模式的 WebUI 或插件 API
 - 外部插件可通过 `POST|PUT /api/plugins/<id>/state` 热启用/禁用，这两个写方法都要求插件管理员权限；禁用状态会持久化，重启后仍生效。禁用不会删除插件资源记录，但会停止插件实例、timer、UI/assets/API surface、TC/XDP/Netfilter Hook，以及插件生成的 synthetic forward、Egress NAT、DHCPv4 和 IPv6 assignment plan
-- 插件源目录每 2 秒扫描一次，变化只标记待更新；远程安装开启时可通过 `POST /api/plugins/reload` 校验并应用候选快照。关闭时请在本机部署并重启服务加载更新。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
+- 插件源目录有变化时最迟约 2 秒扫描一次（无法监视目录时每 2 秒扫描），变化只标记待更新；远程安装开启时可通过 `POST /api/plugins/reload` 校验并应用候选快照。关闭时请在本机部署并重启服务加载更新。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
 - 通过 `ebpf.loadObject()` 注册对象的外部插件会校验对象存在性、路径边界、可选 sha256、program section/type 和 hook 引用；校验失败时该插件返回 `status=error`
 - 插件静态资源路径为 `/api/plugins/<id>/assets/`，同样需要 Bearer Token
 - `runtime.external_dataplane_attach=false` 表示外部插件不会被加载进数据面；`true` 表示允许可信 TC/XDP/Netfilter object 按各自 placement 契约加载。TC ABI v2 对象必须声明共享 `tc_prog_chain_v4`，Netfilter object 则直接挂原生 `bpf_link`，不使用 TC prog-array。不会自动挂载未声明的接口、Hook 或 namespace，生产环境应只对可信对象启用
@@ -2009,17 +2010,25 @@ perf report
 
 ### 11.1 获取终端列表
 
-`GET /api/devices`
+`GET /api/devices`，`GET /api/devices?connections=1`
 
 ```json
 {
   "enabled": true,
   "capacity": 4095,
+  "sampled_at_ms": 1765596067123,
+  "connections_sampled_at_ms": 1765596065010,
   "devices": [
     {
       "mac": "aa:bb:cc:dd:ee:ff",
       "interface": "br-lan",
-      "addresses": ["192.168.1.50", "fe80::a8bb:ccff:fedd:eeff"],
+      "port": "lan2",
+      "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
+      "online": true,
+      "hostname": "printer",
+      "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
+      "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
+      "sources": ["table", "neighbour", "lease", "reservation"],
       "upload_bytes": 18234112,
       "download_bytes": 902113280,
       "upload_packets": 91200,
@@ -2029,6 +2038,7 @@ perf report
       "upload_kbps": 0,
       "download_kbps": 10000,
       "blocked": false,
+      "connections": 37,
       "first_seen": "2026-12-13T02:10:00Z",
       "last_seen": "2026-12-13T03:41:07Z"
     }
@@ -2036,11 +2046,20 @@ perf report
 }
 ```
 
-- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。
+- 列表合并四个来源，按 MAC 排序：终端表（开启时）或数据库里存着的终端、LAN 接口的邻居表、DHCPv4 服务器已确认且未过期的租约、托管网络的 DHCPv4 保留地址。LAN 接口是 Egress NAT 的入口接口加上开了 DHCPv4 的网桥。合并规则见 [DEVICES.md](DEVICES.md) 第 6 节。
+- `sources` 列出终端来自哪些来源，顺序固定为 `table`、`neighbour`、`lease`、`reservation`。
+- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。`addresses` 先 IPv4 后 IPv6，各自按地址排序。`online` 表示某个 LAN 接口的邻居表里有它。
+- `port` 是 `interface` 为网桥时，网桥学到该终端所在的成员端口；不是网桥或没学到时为空串。
+- `hostname` 是终端在 DHCPv4 请求里带的主机名（选项 12），没有时为空串。
+- `lease` 是终端的 DHCPv4 租约（`interface` 是 DHCPv4 服务器所在的网桥），`reservation` 是它的保留地址；没有时省略这两个字段。
+- 不在终端表里的终端计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，LAN 接口邻居表里的终端照旧登记进终端表；只出现在租约或保留地址里的终端不登记。
+- 列表时会先让内核确认 LAN 接口上过期（STALE）的邻居，整个进程 30 秒最多一次（API 和插件的 `devices.list` 一起算）。
 - 计数是累计值：数据库里保存的基数加上本次运行数据面里的数。字节数是线路上的 IPv4 字节数，包数是线路上的包数（GSO 大包按分段计）；`*_dropped` 是因断流或超限丢弃的包数。
 - `upload_kbps`、`download_kbps` 为 0 表示不限速。
 - `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
-- 终端表关闭时 `enabled` 为 `false`，`devices` 列出数据库里存着的终端和策略，计数是上次保存的值。
+- 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
+- `sampled_at_ms` 是读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。算速率时用两次列表的计数差除以两次 `sampled_at_ms` 的差，不要用客户端收到响应的时间。
+- 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
 
 ### 11.2 设置终端策略
 
@@ -2052,7 +2071,9 @@ perf report
 { "upload_kbps": 0, "download_kbps": 10000, "blocked": false }
 ```
 
-整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1）。
+整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1，带同样的合并字段）。
+
+`blocked` 由 `false` 变成 `true` 时，标志写入后还会驱逐这台终端的连接（按邻居表取它的地址，与 `POST /api/dataplane/flows/evict` 的 `client_mac` 相同），所以解除断流后旧连接不会续上。响应里多一个 `evicted`：删掉的流表条目数。已经断流时再写断流、只改限速、解除断流都不驱逐，也没有这个字段。驱逐失败只写日志，请求照样成功，断流照样生效。见 [DEVICES.md](DEVICES.md) 8.2。
 
 | 状态 | 情况 |
 |---|---|

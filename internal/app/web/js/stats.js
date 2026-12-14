@@ -1195,17 +1195,27 @@
   // A kernel upgrade leaves no module for the new release and the host quietly
   // falls back to the base dataplane; say so and give the rebuild command.
   // Release binaries carry helper support on every host, so one that never
-  // installed a module for any kernel runs the base dataplane as intended.
+  // installed a module for any kernel (nor registered it with DKMS) runs the
+  // base dataplane as intended. With DKMS, Veer builds the module itself
+  // after booting a new kernel: say whether that is under way or failed.
   function kernelRuntimeHelperModuleNote(helper) {
     if (!helper || typeof helper !== 'object' || !helper.compiled || helper.available) return null;
     if (!helper.loaded && helper.module_installed === false && helper.kernel_release) {
       const others = Array.isArray(helper.other_module_releases)
         ? helper.other_module_releases.map((value) => String(value || '').trim()).filter(Boolean)
         : [];
-      if (!others.length) return null;
+      if (!others.length && !helper.dkms_version) return null;
+      const build = helper.auto_build && typeof helper.auto_build === 'object' && helper.auto_build.origin === 'boot'
+        ? helper.auto_build
+        : null;
+      const building = !!build && (build.state === 'queued' || build.state === 'building');
       const parts = [app.t('kernel.note.helperModuleMissing', { release: helper.kernel_release })];
-      parts.push(app.t('kernel.note.helperModuleOtherReleases', { releases: others.join(', ') }));
-      if (helper.rebuild_command) parts.push(app.t('kernel.note.helperModuleRebuild', { command: helper.rebuild_command }));
+      if (others.length) parts.push(app.t('kernel.note.helperModuleOtherReleases', { releases: others.join(', ') }));
+      if (building) parts.push(app.t('kernel.note.helperModuleBuilding'));
+      else if (build && build.state === 'failed') {
+        parts.push(app.t('kernel.note.helperModuleBuildFailed', { reason: String(build.reason || '').trim() }));
+      }
+      if (helper.rebuild_command && !building) parts.push(app.t('kernel.note.helperModuleRebuild', { command: helper.rebuild_command }));
       return kernelRuntimeNoteSpec('kernel_helper_module', parts.join(' · '), {
         title: app.t('kernel.helper.title'),
         detail: parts.join(' · ')

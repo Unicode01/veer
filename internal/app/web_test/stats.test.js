@@ -158,6 +158,8 @@ function createHarness() {
     'kernel.note.helperModuleMissing': 'No helper module for {{release}}',
     'kernel.note.helperModuleOtherReleases': 'installed for {{releases}}',
     'kernel.note.helperModuleRebuild': 'run {{command}}',
+    'kernel.note.helperModuleBuilding': 'building in the background',
+    'kernel.note.helperModuleBuildFailed': 'automatic build failed: {{reason}}',
     'kernel.note.helperModuleUnavailable': 'Helper module unavailable'
   };
 
@@ -490,6 +492,22 @@ test('kernel runtime notes flag a helper module missing after a kernel upgrade',
   // Release binaries carry helper support; a host that never installed a module is not nagged.
   assert.equal(helperNotes({compiled:true,loaded:false,available:false,module_installed:false,kernel_release:'6.12.74',
     other_module_releases:[],reason:'not installed'}).length,0);
+
+  // Registered with DKMS: Veer builds the module after booting a new kernel.
+  const dkms={compiled:true,loaded:false,available:false,module_installed:false,kernel_release:'6.12.80',
+    dkms_version:'1.3.0-0123abcd',rebuild_command:'/opt/veer/veer kfuncs build'};
+  const pending=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'boot',state:'building'}}));
+  assert.equal(pending.length,1);
+  assert.ok(pending[0].includes('No helper module for 6.12.80') && pending[0].includes('building in the background'),pending[0]);
+  assert.ok(!pending[0].includes('installed for') && !pending[0].includes('run /opt/veer'),pending[0]);
+  const broken=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'boot',state:'failed',
+    reason:'kernel headers for 6.12.80 not found in /lib/modules/6.12.80/build'}}));
+  assert.equal(broken.length,1);
+  assert.ok(broken[0].includes('automatic build failed: kernel headers for 6.12.80 not found') && broken[0].includes('run /opt/veer/veer kfuncs build'),broken[0]);
+  // A DKMS record (built before the kernel booted) says nothing more.
+  const checked=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'dkms',state:'checked'}}));
+  assert.equal(checked.length,1);
+  assert.ok(!checked[0].includes('automatic') && !checked[0].includes('background'),checked[0]);
 });
 
 test('applyKernelFeatureVisibility hides egress nat surfaces when kernel dataplane is unavailable', () => {

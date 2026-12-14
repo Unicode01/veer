@@ -327,6 +327,17 @@ fn root_plugin_host_feature_availability_matches_go() {
     assert_eq!(got, want);
 }
 
+/// `devices.read` needs no host feature: the device inventory reads
+/// netlink and the DHCPv4 servers, which every host has.
+#[test]
+fn devices_read_needs_no_host_feature() {
+    let mut reader = plugin("reader");
+    let before = plugin_required_host_features(&reader);
+    reader.plugin_manifest__control = Some(Box::new(PluginControl { permissions: vec!["devices.read".to_string()].into(), ..Default::default() }));
+    assert_eq!(plugin_required_host_features(&reader), before);
+    assert!(!PLUGIN_RUNTIME_FEATURES.iter().any(|feature| feature.starts_with("devices.")));
+}
+
 /// The dataplane policy features follow from permissions, the egress
 /// target resource, hook policy declarations and the plugin UI.
 #[test]

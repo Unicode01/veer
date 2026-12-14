@@ -55,7 +55,7 @@ fn appended(values: &[&str]) -> GoSlice<String> {
 
 /// Go `mustBuildPluginHostControlCapabilities`.
 fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapability> {
-    let mut capabilities: Vec<PluginHostControlCapability> = Vec::with_capacity(182);
+    let mut capabilities: Vec<PluginHostControlCapability> = Vec::with_capacity(183);
     let mut add = |methods: &[&str], options: Options| {
         let phases = if options.phases.is_empty() { RUNTIME } else { options.phases };
         let contexts = if options.contexts.is_empty() { MAIN_AND_WORKER } else { options.contexts };
@@ -148,10 +148,12 @@ fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapabil
         &["ebpf.mapGet", "ebpf.mapGetPerCPU", "ebpf.mapScan", "ebpf.ringRead", "ebpf.ringStats"],
         Options { permissions: &["ebpf.map_read"], phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() },
     );
+    add(&["ebpf.mapOpen"], Options { permissions: &["ebpf.map_read"], ..o() });
     add(&["ebpf.monotonicMs"], Options { phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() });
     add(&["dataplane.flows.evict"], Options { permissions: &["dataplane.flow_evict"], ..o() });
     add(&["dataplane.accounting.read"], Options { permissions: &["dataplane.accounting_read"], ..o() });
     add(&["dataplane.egressTargets.list"], Options { any_permissions: &["dataplane.flow_evict", "dataplane.accounting_read"], ..o() });
+    add(&["devices.list"], Options { permissions: &["devices.read"], ..o() });
 
     add(
         &["net.l2.send", "net.l2.recv", "net.l2.recvMany", "net.l2.exchange", "net.l2.exchangeMany"],
@@ -249,6 +251,7 @@ fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapabil
     );
 
     add(&["timer.setTimeout", "timer.setInterval", "timer.clear", "timer.list"], Options { permissions: &["timer"], ..o() });
+    add(&["timer.local.setTimeout", "timer.local.setInterval", "timer.local.clear", "timer.local.list"], Options { permissions: &["timer"], ..o() });
     add(&["worker.call", "worker.dispatch"], Options { permissions: &["worker"], contexts: MAIN_ONLY, ..o() });
     add(&["worker.list", "worker.stats"], Options { permissions: &["worker"], ..o() });
     add(&["events.publish", "events.deadLetters", "events.retry", "events.discard"], Options { permissions: &["event"], ..o() });
@@ -307,7 +310,7 @@ mod tests {
     #[test]
     fn table_has_every_method_once_and_sorted() {
         let table = plugin_host_control_capability_table();
-        assert_eq!(table.len(), 182);
+        assert_eq!(table.len(), 188);
         assert!(table.windows(2).all(|pair| pair[0].method < pair[1].method));
         let kv = table.iter().find(|c| c.method == "kv.get").unwrap();
         assert_eq!(kv.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["kv"]);
