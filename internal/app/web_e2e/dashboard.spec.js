@@ -1290,7 +1290,8 @@ test('Patchbay preserves every resource editor and isolates network leases and d
 });
 
 test('bundled plugin pages share host actions and themes at desktop and 375px', async ({ page }, testInfo) => {
-  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core', 'qos'].map((id) => {
+  test.slow();
+  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core', 'qos', 'multiwan', 'ddns', 'upnp'].map((id) => {
     const root = path.resolve(__dirname, '../../../plugins', id);
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
     const ui = manifest.control.register.ui;
@@ -1651,12 +1652,16 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
 
 // The DNS page against a mocked plugin API: records live in `records`,
 // the status action answers from `dnsStatus`, every write is logged.
-function dnsPluginEntry() {
-  const root = path.resolve(__dirname, '../../../plugins/dns_core');
+function bundledPluginEntry(pluginId) {
+  const root = path.resolve(__dirname, '../../../plugins', pluginId);
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
   const ui = manifest.control.register.ui;
   const byId = new Map(manifest.control.register.actions.map((action) => [action.id, action]));
-  return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/dns_core/assets/', runtime: { mode: 'control' } };
+  return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + pluginId + '/assets/', runtime: { mode: 'control' } };
+}
+
+function dnsPluginEntry() {
+  return bundledPluginEntry('dns_core');
 }
 
 const dnsStatus = {
@@ -1903,6 +1908,131 @@ test('DNS page shows the server, saves settings and local names and runs lookups
 
 // The QoS page against a mocked plugin API: WAN Core and LAN Core status
 // records for the form, the stats action answers from `qosReading`.
+test('Multi-WAN, DDNS and UPnP pages read query results and write through the host', async ({ page }, testInfo) => {
+  test.slow();
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const writes = [];
+  const actions = [];
+  const fiber = { name: 'Fiber', enabled: true, interface: 'eth1', wan_id: '', source_ip: '', slot: 1, weight: 10, tier: 1, ipv6_mode: 'off', ipv6_lan_prefix: '', ipv6_prefix: '', probe_mode: 'ping', probe_targets: ['223.5.5.5'], probe_port: 443, expected_status: 0, resolver_ip: '', remark: '' };
+  const records = {
+    multiwan: { settings: {}, rules: {}, wans: { fiber: { key: 'fiber', enabled: true, data: fiber } } },
+    ddns: { profiles: { home: { key: 'home', enabled: true, data: { name: 'Home', provider: 'cloudflare', domain: 'home.example.com', ip_version: 'ipv4', source_mode: 'interface', interface: 'eth1', wan_id: '' } } } },
+    upnp: { settings: {} }
+  };
+  // Query actions answer with a result; apply actions answer without one.
+  const results = {
+    multiwan: {
+      status: { enabled: true, active: true, healthy_wans: 1, enabled_wans: 1, active_tier: 1, active_rules: 0, total_rules: 0, steer_interfaces: ['br-lan'], warnings: [], events: [],
+        wans: [{ key: 'fiber', name: 'Fiber', interface: 'eth1', egress_id: 63001, tier: 1, weight: 10, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'], health: { ewma_rtt_ms: 12 } }] }
+    },
+    ddns: {
+      status: { summary: { total: 7, enabled: 7, synced: 5, error: 2, waiting: 0 }, profiles: [{ key: 'home', state: 'synced', fqdn: 'home.example.com', credential_configured: true, current_ipv4: '203.0.113.7', last_ipv4: '203.0.113.7', resolved_interface: 'eth1', last_update_at: 1765590000000, last_error: '' }], history: [] },
+      interfaces: { wans: [], interfaces: [] }
+    },
+    upnp: {
+      status: { status: { state: 'running', wan_ip: '203.0.113.7', max_mappings: 64, warnings: [] }, stats: { soap_requests: 9, mappings_rejected: 1 },
+        mappings: [{ key: 'tcp-51413', protocol: 'TCP', external_port: 51413, internal_ip: '192.168.1.20', internal_port: 51413, description: 'qBittorrent', permanent: true, remaining_seconds: 0, lan_interface: 'br-lan' }] }
+    }
+  };
+  const ids = Object.keys(records);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, ...ids.map(bundledPluginEntry)] } }));
+  for (const pluginId of ids) {
+    await page.route('**/api/plugins/' + pluginId + '/**', (route) => {
+      const request = route.request();
+      const parts = new URL(request.url()).pathname.split('/').slice(4).map(decodeURIComponent);
+      if (parts[0] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', pluginId, 'ui', ...parts.slice(1)), 'utf8') });
+      if (parts[0] === 'resources') {
+        const [, resource, key] = parts;
+        const method = request.method();
+        if (method === 'GET') return route.fulfill({ json: { records: Object.values(records[pluginId][resource] || {}) } });
+        const body = method === 'DELETE' ? null : request.postDataJSON();
+        writes.push({ plugin: pluginId, method, resource, key: key || body.key, body });
+        if (method === 'DELETE') {
+          delete records[pluginId][resource][key];
+          return route.fulfill({ json: {} });
+        }
+        const recordKey = key || body.key;
+        records[pluginId][resource][recordKey] = { key: recordKey, enabled: body.enabled !== false, data: body.data };
+        return route.fulfill({ json: records[pluginId][resource][recordKey] });
+      }
+      const id = parts[1];
+      const payload = request.postDataJSON().payload;
+      if (results[pluginId][id]) return route.fulfill({ json: { plugin_id: pluginId, action_id: id, status: 'completed', runtime_update: 'runtime_query', result: results[pluginId][id] } });
+      actions.push({ plugin: pluginId, id, payload });
+      return route.fulfill({ json: { plugin_id: pluginId, action_id: id, status: 'completed', runtime_update: 'runtime_apply' } });
+    });
+  }
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+
+  // Multi-WAN: the status result fills the KPI strip and the member table.
+  await navigatePage(page, 'plugin-multiwan');
+  const mwan = page.frameLocator('#tab-plugin-multiwan iframe');
+  const mwanKpis = mwan.locator('main > .veer-stack > .veer-grid');
+  await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('运行状态', 'Status') }).locator('.veer-stat-value')).toHaveText(text('运行中', 'Active'));
+  await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('健康 / 启用 WAN', 'Healthy / Enabled WANs') }).locator('.veer-stat-value')).toHaveText('1 / 1');
+  await expect(mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' })).toHaveCount(1);
+  await expect(mwan.locator('main')).not.toContainText('[object ');
+  // The editors stay closed until asked for; the switches are checkboxes and
+  // the choices send their codes, not their labels.
+  const editors = mwan.locator('.mwan-editor');
+  await expect(editors).toHaveCount(2);
+  await expect(editors.nth(0)).toBeHidden();
+  await expect(editors.nth(1)).toBeHidden();
+  await mwan.getByRole('button', { name: text('添加 WAN', 'Add WAN') }).click();
+  const wanEditor = editors.nth(0);
+  await expect(wanEditor).toBeVisible();
+  await expect(wanEditor.locator('input[type="checkbox"]')).toBeChecked();
+  const wanField = (zh, en) => wanEditor.locator('.veer-field').filter({ hasText: text(zh, en) }).locator('input, select');
+  await wanField('成员标识', 'Member Key').fill('wan2');
+  await wanField('Linux 出口网卡', 'Linux Egress Interface').fill('eth2');
+  await wanField('出口槽位', 'Egress Slot').fill('2');
+  await wanField('IPv6 出口模式', 'IPv6 Egress Mode').selectOption('route');
+  await wanField('探测目标', 'Probe Targets').fill('1.1.1.1, 8.8.8.8');
+  await wanEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ plugin: 'multiwan', method: 'PUT', resource: 'wans', key: 'wan2', body: { enabled: true, data: { name: 'wan2', enabled: true, interface: 'eth2', slot: 2, ipv6_mode: 'route', probe_mode: 'ping', probe_targets: ['1.1.1.1', '8.8.8.8'] } } });
+  await expect(wanEditor).toBeHidden();
+  await mwan.getByRole('button', { name: text('立即全部探测', 'Probe All Now') }).click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toEqual({ plugin: 'multiwan', id: 'probe_now', payload: {} });
+  await expect(page.locator('#toastStack')).toContainText(text('已下发健康探测任务。', 'Health probes dispatched.'));
+  // Deleting asks through the host dialog first.
+  await mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' }).getByRole('button', { name: text('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('fiber');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ plugin: 'multiwan', method: 'DELETE', resource: 'wans', key: 'fiber', body: null });
+  await pacePluginFrameRequests(page);
+
+  // DDNS: the summary comes from the status result.
+  await navigatePage(page, 'plugin-ddns');
+  const ddns = page.frameLocator('#tab-plugin-ddns iframe');
+  await expect(ddns.locator('.veer-stat').filter({ hasText: text('配置数', 'Profiles') }).locator('.veer-stat-value')).toHaveText('7');
+  await expect(ddns.locator('.veer-stat').filter({ hasText: text('已同步', 'Synced') }).locator('.veer-stat-value')).toHaveText('5');
+  // Table cells that hold pills and buttons render them, not their names.
+  await expect(ddns.locator('tr').filter({ hasText: 'home.example.com' }).locator('.veer-status').first()).toBeVisible();
+  await expect(ddns.locator('main')).not.toContainText('[object ');
+  await pacePluginFrameRequests(page);
+
+  // UPnP: state, address and mappings come from the status result; revoking
+  // asks through the host dialog and sends the mapping's key.
+  await navigatePage(page, 'plugin-upnp');
+  const upnp = page.frameLocator('#tab-plugin-upnp iframe');
+  await expect(upnp.locator('main')).toContainText(text('运行中', 'Running'));
+  await expect(upnp.locator('main')).toContainText('203.0.113.7');
+  const mapping = upnp.locator('tr').filter({ hasText: 'qBittorrent' });
+  await expect(mapping).toContainText('192.168.1.20:51413');
+  await expect(upnp.locator('main')).not.toContainText('[object ');
+  await mapping.getByRole('button', { name: text('撤销', 'Revoke') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('51413');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => actions.length).toBe(2);
+  expect(actions[1]).toEqual({ plugin: 'upnp', id: 'revoke_mapping', payload: { key: 'tcp-51413' } });
+});
+
 test('QoS page shows the shapers and live counters and saves the lines', async ({ page }, testInfo) => {
   const english = testInfo.project.name.startsWith('mobile');
   const text = (zh, en) => english ? en : zh;
