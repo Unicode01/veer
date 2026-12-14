@@ -1,5 +1,5 @@
 {
-  "version": 29,
+  "version": 30,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -67,6 +67,7 @@
       "control.exec.v1",
       "control.process.v1",
       "control.process.config_json.v1",
+      "control.process.work_dir.v1",
       "control.process_events.v1",
       "control.process_binaries.v1",
       "control.process_binaries.zip.v1",
@@ -2890,6 +2891,20 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "process.clearWorkDir",
+        "permissions": [
+          "exec"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "process.exec",
         "permissions": [
           "exec"
@@ -3465,6 +3480,7 @@
     "process.binaryRemove",
     "process.binarySelect",
     "process.binaryStatus",
+    "process.clearWorkDir",
     "process.exec",
     "process.list",
     "process.logs",

@@ -2243,6 +2243,11 @@ veer_gocompat::go_json_struct! {
         pub restart: String => "restart",
         pub max_restarts: i64 => "max_restarts" as "int",
         pub stop_timeout_ms: i64 => "stop_timeout_ms" as "int",
+        /// Run in the process's persistent work directory
+        /// (control.process.work_dir.v1). Left out of the JSON when false,
+        /// so the fingerprint of a request without it is unchanged and a
+        /// hot restart still hands its process over.
+        pub work_dir: bool => "work_dir" [omitempty],
     }
 }
 

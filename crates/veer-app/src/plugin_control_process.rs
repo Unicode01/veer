@@ -24,8 +24,11 @@ use sha2::{Digest, Sha256};
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{self, Decoder, GoValue};
 
+use crate::config::normalize_plugins_dir;
 use crate::gosync::{Condvar, Mutex};
 use crate::model::Config;
+use crate::plugin_blob_store::pending::{ensure_plugin_package_directory, remove_plugin_package_managed_path, PLUGIN_PACKAGE_STATE_SUFFIX};
+use crate::plugin_control_runtime::pending::{filepath_abs, filepath_eval_symlinks, filepath_join};
 pub use crate::model::{PluginProcessRequest, PluginProcessStatus};
 use crate::plugin_control_exec::pending::record_plugin_audit;
 use crate::plugin_control_exec::{validate_plugin_exec_request, PluginExecRequest, PLUGIN_EXEC_MAX_OUTPUT_BYTES};
@@ -43,6 +46,13 @@ pub const PLUGIN_PROCESS_CONFIG_LIMIT: usize = 1 << 20;
 /// The argument placeholders of the configuration file and its names.
 pub const PLUGIN_PROCESS_CONFIG_PLACEHOLDER: &str = "{config}";
 pub const PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER: &str = "{config.json}";
+/// The argument placeholder of the persistent work directory.
+pub const PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER: &str = "{work_dir}";
+/// Persistent work directories: `<plugins_dir>.veer-state/processes/<plugin>/<id>`.
+pub const PLUGIN_PROCESS_WORK_DIRECTORY_NAME: &str = "processes";
+/// The most a plugin's work directories may hold together when one of its
+/// processes starts or restarts (checked then, not while it runs).
+pub const PLUGIN_PROCESS_WORK_DIR_PLUGIN_BYTES: u64 = 1 << 30;
 
 /// The name of a process's configuration file in its private directory:
 /// config.json when the arguments name it so (control.process.config_json.v1),
@@ -56,11 +66,91 @@ pub fn plugin_process_config_name<'a>(args: impl IntoIterator<Item = &'a String>
 }
 
 /// The arguments with the configuration placeholders replaced by the
-/// file's path.
-pub fn plugin_process_config_args<'a>(args: impl IntoIterator<Item = &'a String>, dir: &str) -> Vec<String> {
+/// file's path, and `{work_dir}` by the persistent work directory.
+pub fn plugin_process_config_args<'a>(args: impl IntoIterator<Item = &'a String>, dir: &str, work_dir: Option<&str>) -> Vec<String> {
     args.into_iter()
-        .map(|arg| arg.replace(PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER, &format!("{dir}/config.json")).replace(PLUGIN_PROCESS_CONFIG_PLACEHOLDER, &format!("{dir}/config")))
+        .map(|arg| {
+            let arg = arg.replace(PLUGIN_PROCESS_CONFIG_JSON_PLACEHOLDER, &format!("{dir}/config.json")).replace(PLUGIN_PROCESS_CONFIG_PLACEHOLDER, &format!("{dir}/config"));
+            match work_dir {
+                Some(work_dir) => arg.replace(PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER, work_dir),
+                None => arg,
+            }
+        })
         .collect()
+}
+
+/// `<plugins_dir>.veer-state`, which holds the persistent work directories
+/// under `processes/`; plugins_dir must not be a symbolic link.
+pub fn plugin_process_state_root(cfg: Option<&Config>) -> Result<String> {
+    let dir = normalize_plugins_dir(cfg.map(|cfg| cfg.plugins_dir.as_str()).unwrap_or(""));
+    let abs = filepath_abs(&dir)?;
+    if !filepath_eval_symlinks(&abs).is_ok_and(|real| real == abs) {
+        return Err(anyhow!("process work directories require plugins_dir without symbolic links"));
+    }
+    Ok(format!("{abs}{PLUGIN_PACKAGE_STATE_SUFFIX}"))
+}
+
+/// `<state_root>/processes/<plugin>/<id>`.
+pub fn plugin_process_work_dir(state_root: &str, plugin: &str, id: &str) -> String {
+    filepath_join(&filepath_join(&filepath_join(state_root, PLUGIN_PROCESS_WORK_DIRECTORY_NAME), plugin), id)
+}
+
+/// The work directory of process `id` of `plugin`, created (0700, each
+/// level a real directory) when missing, after checking that the plugin's
+/// work directories hold at most [`PLUGIN_PROCESS_WORK_DIR_PLUGIN_BYTES`].
+pub fn prepare_plugin_process_work_dir(state_root: &str, plugin: &str, id: &str) -> Result<String> {
+    if !crate::plugin_runtime::plugin_id_matches(plugin) || !plugin_process_id_matches(id) {
+        return Err(anyhow!("invalid process work directory owner"));
+    }
+    let root = filepath_join(state_root, PLUGIN_PROCESS_WORK_DIRECTORY_NAME);
+    let plugin_dir = filepath_join(&root, plugin);
+    let dir = filepath_join(&plugin_dir, id);
+    for path in [state_root, &root, &plugin_dir, &dir] {
+        ensure_plugin_package_directory(path, 0o700).map_err(|err| anyhow!("prepare process work directory: {err:#}"))?;
+    }
+    let used = plugin_process_work_dir_bytes(&plugin_dir)?;
+    if used > PLUGIN_PROCESS_WORK_DIR_PLUGIN_BYTES {
+        return Err(anyhow!(
+            "the work directories of the plugin hold {} MiB, more than {} MiB; clear them with process.clearWorkDir",
+            used.div_ceil(1 << 20),
+            PLUGIN_PROCESS_WORK_DIR_PLUGIN_BYTES >> 20
+        ));
+    }
+    Ok(dir)
+}
+
+/// The bytes of the regular files under `dir`, symbolic links not followed;
+/// a missing directory holds none.
+pub fn plugin_process_work_dir_bytes(dir: &str) -> Result<u64> {
+    let mut total = 0u64;
+    let mut pending = vec![std::path::PathBuf::from(dir)];
+    while let Some(path) = pending.pop() {
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(anyhow!("{}", veer_gocompat::os::path_error("open", &path.to_string_lossy(), &err))),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("readdirent", &path.to_string_lossy(), &err)))?;
+            let Ok(info) = entry.metadata() else { continue };
+            if info.is_dir() {
+                pending.push(entry.path());
+            } else if info.is_file() {
+                total = total.saturating_add(info.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// A plugin's persistent work directories removed (an uninstall that
+/// purges its data); none is not an error.
+pub fn purge_plugin_process_work_dirs(state_root: &str, plugin_id: &str) -> Result<()> {
+    if !crate::plugin_runtime::plugin_id_matches(plugin_id) {
+        return Err(anyhow!("plugin id is invalid"));
+    }
+    let root = filepath_join(state_root, PLUGIN_PROCESS_WORK_DIRECTORY_NAME);
+    remove_plugin_package_managed_path(&root, &filepath_join(&root, plugin_id))
 }
 
 /// Go `pluginProcessStableRun` (ms): how long a run must last to end a
@@ -227,6 +317,9 @@ pub fn validate_plugin_process_request(req: &mut PluginProcessRequest) -> Result
     if req.config.is_empty() && (plain || json) {
         return Err(anyhow!("{{config}} requires nonempty config"));
     }
+    if !req.work_dir && req.args.iter().any(|arg| arg.contains(PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER)) {
+        return Err(anyhow!("{{work_dir}} requires work_dir"));
+    }
     Ok(())
 }
 
@@ -366,6 +459,17 @@ impl PluginManagedProcess {
     }
 
     /// Wakes a supervisor waiting on this process.
+    /// The persistent work directory of a run of `req`, prepared and
+    /// checked against the plugin's limit, when the request asks for one.
+    pub fn prepare_work_dir(&self, req: &PluginProcessRequest) -> Result<Option<String>> {
+        if !req.work_dir {
+            return Ok(None);
+        }
+        let owner = self.st.lock().owner.clone();
+        let state_root = plugin_process_state_root(self.limit_config.as_deref())?;
+        prepare_plugin_process_work_dir(&state_root, &owner, &req.id).map(Some)
+    }
+
     pub fn wake(&self) {
         let _st = self.st.lock();
         self.cond.notify_all();
@@ -549,7 +653,9 @@ impl PluginManagedProcess {
                 break;
             }
             match self.launch(&req, &dir) {
-                Err(_) => {
+                Err(err) => {
+                    // The plugin reads why in the log (process.logs).
+                    self.stderr.write(format!("veer: restart failed: {err:#}\n").as_bytes());
                     self.st.lock().status.state = "failed".into();
                     self.publish_state();
                     break;
@@ -861,6 +967,22 @@ impl PluginProcessRegistry {
         self.mu.lock().entries.clear();
     }
 
+    /// Removes the work directory of process `id` of `owner` and returns
+    /// the bytes it held. Refused while the process runs, restarts or
+    /// waits for a claim; the registry lock keeps a start out meanwhile.
+    pub fn clear_work_dir(&self, owner: &str, id: &str) -> Result<u64> {
+        let st = self.mu.lock();
+        if st.entries.get(&format!("{owner}/{id}")).is_some_and(|process| !process.done.is_set()) {
+            return Err(anyhow!("the process is running; stop it first"));
+        }
+        let state_root = plugin_process_state_root(self.cfg.as_deref())?;
+        let dir = plugin_process_work_dir(&state_root, owner, id);
+        let bytes = plugin_process_work_dir_bytes(&dir)?;
+        remove_plugin_package_managed_path(&filepath_join(&state_root, PLUGIN_PROCESS_WORK_DIRECTORY_NAME), &dir)?;
+        drop(st);
+        Ok(bytes)
+    }
+
     /// Go `binaryInUse`: whether a managed process runs this executable.
     pub fn binary_in_use(&self, path: &str) -> bool {
         self.mu.lock().entries.values().any(|process| process.command == path)
@@ -975,6 +1097,22 @@ impl PluginControlHost {
         let status = registry.stop(self.plugin().id(), &id);
         self.audit("process.stop", "success", vec![("id", GoValue::String(id))]);
         Ok(hv::to_value(plugin_process_status_value(&status)))
+    }
+
+    /// `process.clearWorkDir(id)`: the process's persistent work directory
+    /// removed; `{id, bytes}` with the bytes it held.
+    pub fn process_clear_work_dir(&self, call: &FunctionCall) -> HostResult<Value> {
+        const API: &str = "process.clearWorkDir";
+        let registry = self.managed_process_registry(API)?;
+        let id = self.process_id_arg(call)?;
+        let result = registry.clear_work_dir(self.plugin().id(), &id);
+        self.audit(API, if result.is_ok() { "success" } else { "error" }, vec![("id", GoValue::String(id.clone()))]);
+        match result {
+            Ok(bytes) => Ok(hv::to_value(GoValue::Object(
+                [("id".to_string(), GoValue::String(id)), ("bytes".to_string(), GoValue::Int(bytes as i64))].into_iter().collect(),
+            ))),
+            Err(err) => throwf!("{API}: {err:#}"),
+        }
     }
 
     /// Go `processRestart`.

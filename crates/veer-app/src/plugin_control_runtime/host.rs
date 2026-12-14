@@ -258,6 +258,7 @@ impl PluginControlHost {
             ("stop", Self::process_stop),
             ("restart", Self::process_restart),
             ("logs", Self::process_logs),
+            ("clearWorkDir", Self::process_clear_work_dir),
             ("binaryInstall", Self::process_binary_install),
             ("binaryStatus", Self::process_binary_status),
             ("binarySelect", Self::process_binary_select),

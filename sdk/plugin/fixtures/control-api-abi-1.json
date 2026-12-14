@@ -62,6 +62,7 @@
     "timer.local.setInterval",
     "timer.local.clear",
     "timer.local.list",
-    "net.icmp.ping"
+    "net.icmp.ping",
+    "process.clearWorkDir"
   ]
 }
