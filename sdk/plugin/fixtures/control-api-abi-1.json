@@ -61,6 +61,7 @@
     "timer.local.setTimeout",
     "timer.local.setInterval",
     "timer.local.clear",
-    "timer.local.list"
+    "timer.local.list",
+    "net.icmp.ping"
   ]
 }

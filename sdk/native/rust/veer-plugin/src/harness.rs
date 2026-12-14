@@ -39,6 +39,7 @@ const WORKER_LOCAL_METHODS: &[&str] = &[
     "crypto.randomBytes",
     "ebpf.mapGet",
     "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",

@@ -19,6 +19,7 @@ mod crypto;
 #[cfg(target_os = "linux")]
 mod ethtool;
 mod fields;
+mod icmp;
 mod l2;
 pub mod maps;
 mod net;
@@ -174,6 +175,7 @@ impl Local {
             "ebpf.mapGetPerCPU" => maps::map_get_per_cpu,
             "crypto.md5" => |local, kind, args| Some(crypto::md5(local, kind, args)),
             "crypto.randomBytes" => |local, kind, args| Some(crypto::random_bytes(local, kind, args)),
+            "net.icmp.ping" => icmp::ping,
             "net.link.get" => net::link_get,
             "net.link.list" => net::link_list,
             "net.link.getOffloads" => net::link_get_offloads,

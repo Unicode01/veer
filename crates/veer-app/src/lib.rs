@@ -182,6 +182,7 @@ pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;
+pub mod plugin_control_icmp;
 pub mod plugin_control_l2;
 #[cfg(target_os = "linux")]
 pub mod plugin_control_l2_linux;

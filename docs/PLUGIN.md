@@ -142,7 +142,7 @@ let record = host.call("resources.get", json!(["profiles", "default"]))?; // 记
 
 返回值是方法结果的 JSON（无返回值的方法为 `null`）；宿主拒绝调用（权限、阶段、参数校验或方法自身失败）时返回错误，错误文本就是本文所说的“抛错”内容。所有方法都经过同一张方法表、同一套权限检查和参数校验，Rust SDK 的 `Host` 为常用方法提供了带类型的封装（`host.resources_get`、`host.kv_set` 等）。方法清单、每个方法要求的权限和可调用阶段见 `GET /api/plugin-sdk-contract` 或 [`sdk/plugin/api-contract.json`](../sdk/plugin/api-contract.json)。
 
-只是系统调用、背后没有宿主状态的方法由 worker 在插件进程内直接执行，不经过与宿主之间的连接：`net.link.get`、`net.link.list`、`net.link.getOffloads`（宿主网络命名空间内）、`net.l2.*`、`net.udp.*`、`crypto.md5`、`crypto.randomBytes` 和 worker 定时器 `timer.local.*`，以及 `onLocalTimer` 里的 `ebpf.mapGet`/`ebpf.mapGetPerCPU`（清单见 contract 的 `worker_methods`，后两个见下文“worker 定时器”）。它们的参数、返回值、错误文本、权限、阶段限制和 `net_access` 检查与宿主实现一致，等待时间同样受 handler 截止时间约束；PPPoE 这类拨号插件的发现、认证、LCP/IPCP 和 keepalive 帧因此完全在插件进程内收发。指定其他网络命名空间的查询仍由宿主执行，因为这些命名空间归宿主登记。其余方法经宿主执行：存储与跨插件协调（`resources`、`kv`、`secret`、`events`、`plugins.*` 等）、网络变更（需要宿主的所有权登记、跨插件锁和崩溃回滚日志）、eBPF map 读写（map 属于宿主加载、会随升级替换的 object；只有插件用 `ebpf.mapOpen` 交给 worker 的 map 能在 `onLocalTimer` 里本地读）、`process.*`（托管进程与审计）、`net.socket.*`（宿主读取并把数据作为事件投递）以及 `net.http`/`net.dns`。`timer.*` 定时器和事件同样由宿主投递，因为 handler 的串行执行和上下文由宿主组织；只做本地工作的周期任务可以用 worker 定时器，不唤醒宿主。
+只是系统调用、背后没有宿主状态的方法由 worker 在插件进程内直接执行，不经过与宿主之间的连接：`net.link.get`、`net.link.list`、`net.link.getOffloads`（宿主网络命名空间内）、`net.l2.*`、`net.udp.*`、`net.icmp.ping`（宿主网络命名空间内）、`crypto.md5`、`crypto.randomBytes` 和 worker 定时器 `timer.local.*`，以及 `onLocalTimer` 里的 `ebpf.mapGet`/`ebpf.mapGetPerCPU`（清单见 contract 的 `worker_methods`，后两个见下文“worker 定时器”）。它们的参数、返回值、错误文本、权限、阶段限制和 `net_access` 检查与宿主实现一致，等待时间同样受 handler 截止时间约束；PPPoE 这类拨号插件的发现、认证、LCP/IPCP 和 keepalive 帧因此完全在插件进程内收发。指定其他网络命名空间的查询仍由宿主执行，因为这些命名空间归宿主登记。其余方法经宿主执行：存储与跨插件协调（`resources`、`kv`、`secret`、`events`、`plugins.*` 等）、网络变更（需要宿主的所有权登记、跨插件锁和崩溃回滚日志）、eBPF map 读写（map 属于宿主加载、会随升级替换的 object；只有插件用 `ebpf.mapOpen` 交给 worker 的 map 能在 `onLocalTimer` 里本地读）、`process.*`（托管进程与审计）、`net.socket.*`（宿主读取并把数据作为事件投递）以及 `net.http`/`net.dns`。`timer.*` 定时器和事件同样由宿主投递，因为 handler 的串行执行和上下文由宿主组织；只做本地工作的周期任务可以用 worker 定时器，不唤醒宿主。
 
 注册方法（`plugin.*`、`pipeline.*`、`ebpf.loadObject`、`hooks.attach`、`ui.register`、`events.subscribe` 等）只在宿主按 manifest 注册时使用，handler 中调用会被拒绝；`kv`、`resources`、`secret`、`blob`、`timer`、`worker`、`net.*` 和 `ebpf.mapPut/mapDelete/mapClear` 这类有副作用的 API 只能在 handler 中使用。
 
@@ -1091,9 +1091,9 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 ## 网络管理权限
 
-`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限；接口 root qdisc 的读取和修改分别使用 `qdisc.read` 和 `qdisc.write`。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
+`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.icmp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限；接口 root qdisc 的读取和修改分别使用 `qdisc.read` 和 `qdisc.write`。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
 
-每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`tcp` 或 `udp` 的远端。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
+每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`icmp`、`tcp` 或 `udp` 的远端（`icmp` 只能用 `remote_cidrs`：ICMP 没有端口，与带 `remote_ports` 的操作写在同一条里会被拒绝，应单独写一条）。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP/ICMP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
 
 `net.http.request()` 提供受限 HTTP/HTTPS 客户端，支持绑定接口、namespace、源地址、请求头、有限请求体、同源重定向、TLS 1.2+、私有 CA 和双向 TLS。它不读取系统代理，也不允许覆盖 `Host` 等保留头。自定义 `resolver_ip` 时，插件除 `net.http + operations:["http"]` 外，还必须持有 `net.dns + operations:["dns"]`，resolver endpoint 也必须通过 DNS 的 `remote_cidrs/remote_ports` 范围。目标 URL 与 resolver 是两次独立授权，不能用 HTTP 权限间接访问任意 DNS 服务。
 
@@ -1332,6 +1332,38 @@ if reply.is_null() {
 ```
 
 `exchange` 中的 `port` 是远端端口，接收侧默认按发送目标 IP 和端口过滤回包。单独使用 `net.udp.recv` 时，`port` 表示本地监听端口；如果需要避免歧义，可显式使用 `remote_port`、`local_port`。
+
+### ICMP 探测
+
+`net.icmp.ping({interface, remote_ip, local_ip?, count?, interval_ms?, timeout_ms?, size?, ttl?, namespace?})` 从指定接口发 ICMP echo，IPv4 和 IPv6 都支持，供多线路健康检查这类插件使用，插件不必自己开原始 socket 或为此单独起 worker。需要 `net.icmp` 权限和接口级 `icmp` 操作（feature `control.net_icmp.v1`，SDK contract 28）；该条目写了 `remote_cidrs` 时，`remote_ip` 必须落在其中。指定其他网络命名空间时还需要 `net.namespace` 与 `namespace_access`。
+
+- `interface` 必填，探测用 `SO_BINDTODEVICE` 绑定到它；`remote_ip` 必填，必须是单播地址；`local_ip` 可选，指定源地址，必须与 `remote_ip` 同一地址族。链路本地 IPv6 地址按 `interface` 取 scope。
+- `count` 为 1–10（默认 1），`interval_ms` 为两次发送的间隔 10–10000（默认 1000），`timeout_ms` 为每个探测等待回包的时间 1–30000（默认 1000），`size` 为 ICMP 头之后的负载字节数 8–1400（默认 56，与 `ping -s` 相同），`ttl` 为 1–255，不填或 0 用系统默认（IPv6 为跳数限制）。`(count - 1) * interval_ms + timeout_ms` 不得超过 30000，也不得超过当前 handler 剩余的截止时间，否则直接报错而不是悄悄缩短等待。
+- 优先使用非特权 ICMP 数据报 socket（`net.ipv4.ping_group_range` 允许时，内核按 socket 分配标识符，只投递属于它的回包）；不允许时退回原始 socket。原始 socket 会看到命名空间里所有 ICMP 报文，只有同时满足以下条件的才算回包：源地址等于 `remote_ip`、类型为 echo reply 且 code 为 0、标识符是本次调用随机选的值、序号属于仍在等待的探测、负载与该探测发出的完全一致（每次调用一个 8 字节随机 cookie），IPv4 还要校验 ICMP 校验和。迟于 `timeout_ms` 到达的回包不计。
+- 返回 `{namespace, interface, family, remote_ip, local_ip, socket, count, sent, received, lost, rtt_min_us?, rtt_avg_us?, rtt_max_us?, probes, error?}`。`socket` 为 `dgram` 或 `raw`；`local_ip` 为指定的源地址，未指定时为空串；`rtt_*` 以微秒计，只在收到回包时出现。`probes` 每项为 `{seq, received, rtt_us?, bytes?, error?}`，`bytes` 为回包的 ICMP 报文长度（头部加负载）。某个探测发送失败（例如没有路由）只记在该项的 `error` 里、不计入 `sent`，不会让整个调用抛错；等待期间网络报告的错误（例如 ICMP 不可达）放在顶层 `error`。socket 无法创建或绑定时调用抛错。
+- 原生插件在宿主网络命名空间内的调用由 worker 在插件进程内直接执行，与宿主实现共用同一份探测代码（`crates/veer-icmp`）；指定其他命名空间时由宿主执行。
+
+```rust
+let result = host.call("net.icmp.ping", json!([{
+    "interface": "wan1",
+    "remote_ip": "2001:db8::53",
+    "count": 3,
+    "interval_ms": 200,
+    "timeout_ms": 800
+}]))?;
+let healthy = result["received"].as_u64().unwrap_or(0) >= 2;
+```
+
+```json
+{
+  "control": {
+    "permissions": ["net.icmp"],
+    "net_access": [
+      { "interfaces": ["wan*", "pppoe-*"], "operations": ["icmp"], "remote_cidrs": ["0.0.0.0/0", "::/0"] }
+    ]
+  }
+}
+```
 
 ### 持久 TCP/UDP socket
 

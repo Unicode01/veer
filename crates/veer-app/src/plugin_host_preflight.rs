@@ -251,6 +251,9 @@ pub fn plugin_required_host_features(plugin: &LoadedPlugin) -> Vec<String> {
                 "net.tcp" | "net.udp" => {
                     required.insert("control.sockets");
                 }
+                "net.icmp" => {
+                    required.insert("control.net_icmp.v1");
+                }
                 _ => {}
             }
         }

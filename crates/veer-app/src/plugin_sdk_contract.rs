@@ -29,8 +29,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `devices.list` and the `devices.read` permission. 27: worker timers
 /// (`timer.local.*`, `onLocalTimer`) and `ebpf.mapOpen`, with
 /// `ebpf.mapGet`/`ebpf.mapGetPerCPU` served by the worker in onLocalTimer
-/// (`control.worker_timers.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 27;
+/// (`control.worker_timers.v1`). 28: `net.icmp.ping`, the `net.icmp`
+/// permission and the `net_access` operation `icmp`
+/// (`control.net_icmp.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 28;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -195,7 +197,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 188);
+        assert_eq!(decoded.control.capabilities.len(), 189);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

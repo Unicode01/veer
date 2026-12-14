@@ -5,6 +5,7 @@ members = [
     "crates/veer-app",
     "crates/veer-ebpf",
     "crates/veer-gocompat",
+    "crates/veer-icmp",
     "crates/veer-managednet",
     "crates/veer-model",
     "crates/veer-netservice",

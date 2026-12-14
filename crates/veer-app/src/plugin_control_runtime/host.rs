@@ -66,6 +66,8 @@ pub struct PluginControlHostState {
     /// Go `l2Transport` and `udpTransport` (3c-7's; from the runtime).
     pub l2_transport: Option<Arc<dyn pending::PluginControlL2Transport>>,
     pub udp_transport: Option<Arc<dyn pending::PluginControlUDPTransport>>,
+    /// `net.icmp.ping`'s probes (from the runtime).
+    pub icmp_transport: Option<Arc<dyn crate::plugin_control_icmp::PluginControlICMPTransport>>,
     /// Go `netAdmin` (3c-6's; from the runtime).
     pub net_admin: Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>,
 }
@@ -126,6 +128,7 @@ impl PluginControlHost {
                 controllers: runtime.map(|rt| rt.controllers.clone()).unwrap_or_default(),
                 l2_transport: runtime.and_then(|rt| rt.ext.l2_transport.lock().clone()),
                 udp_transport: runtime.and_then(|rt| rt.ext.udp_transport.lock().clone()),
+                icmp_transport: runtime.and_then(|rt| rt.ext.icmp_transport.lock().clone()),
                 net_admin: runtime.and_then(|rt| rt.ext.net_admin.lock().clone()),
             }),
         })
@@ -333,6 +336,7 @@ impl PluginControlHost {
             ])?,
         )?;
         set(&net, "udp", object(&[("send", Self::udp_send), ("recv", Self::udp_recv), ("exchange", Self::udp_exchange)])?)?;
+        set(&net, "icmp", object(&[("ping", Self::net_icmp_ping)])?)?;
         set(
             &net,
             "socket",

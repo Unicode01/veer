@@ -340,12 +340,13 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
     let has_net_admin = has("net.admin");
     let has_net_dns = has("net.dns");
     let has_net_http = has("net.http");
+    let has_net_icmp = has("net.icmp");
     let has_net_l2 = has("net.l2");
     let has_net_tcp = has("net.tcp");
     let has_net_udp = has("net.udp");
     let has_net_namespace = has("net.namespace");
     let has_net_tuntap = has("net.tuntap");
-    if (has_net_admin || has_net_dns || has_net_http || has_net_l2 || has_net_tcp || has_net_udp || has_net_tuntap) && control.net_access.is_empty() {
+    if (has_net_admin || has_net_dns || has_net_http || has_net_icmp || has_net_l2 || has_net_tcp || has_net_udp || has_net_tuntap) && control.net_access.is_empty() {
         return Err(anyhow!("net_access is required when a network data or administration permission is declared"));
     }
     if (has_net_namespace || has_net_tuntap) && control.namespace_access.is_empty() {
@@ -359,6 +360,7 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
             let needed = match operation.as_str() {
                 "dns" => Some((has_net_dns, "net.dns")),
                 "http" => Some((has_net_http, "net.http")),
+                "icmp" => Some((has_net_icmp, "net.icmp")),
                 "l2" => Some((has_net_l2, "net.l2")),
                 "udp" => Some((has_net_udp, "net.udp")),
                 "tcp" => Some((has_net_tcp, "net.tcp")),
@@ -594,14 +596,18 @@ pub fn normalize_plugin_net_access(access: &mut GoSlice<PluginNetAccess>) -> Res
         item.remote_cidrs = normalize_plugin_remote_cidrs(&item.remote_cidrs).map_err(|err| wrap(format!("[{i}].remote_cidrs"), err))?;
         item.remote_ports = normalize_plugin_remote_ports(&item.remote_ports).map_err(|err| wrap(format!("[{i}].remote_ports"), err))?;
         if !item.remote_hosts.is_empty() {
-            if let Some(operation) = item.operations.iter().find(|op| *op == "tcp" || *op == "udp") {
+            if let Some(operation) = item.operations.iter().find(|op| *op == "tcp" || *op == "udp" || *op == "icmp") {
                 return Err(anyhow!("[{i}].remote_hosts cannot scope {operation} because the raw socket API requires IP addresses"));
             }
+        }
+        // ICMP has no ports: an entry with ports would never allow a probe.
+        if !item.remote_ports.is_empty() && item.operations.iter().any(|op| op == "icmp") {
+            return Err(anyhow!("[{i}].remote_ports cannot scope icmp, which has no ports; put icmp in an entry of its own"));
         }
         if (!item.remote_hosts.is_empty() || !item.remote_cidrs.is_empty() || !item.remote_ports.is_empty())
             && !plugin_net_operations_contain_remote_endpoint(&item.operations)
         {
-            return Err(anyhow!("[{i}]: remote endpoint scope requires dns, http, tcp, or udp operation"));
+            return Err(anyhow!("[{i}]: remote endpoint scope requires dns, http, icmp, tcp, or udp operation"));
         }
         let key = json::marshal_string(&*item).unwrap_or_default();
         if !seen.insert(key) {
@@ -739,7 +745,7 @@ pub fn normalize_plugin_remote_ports(values: &[i64]) -> Result<GoSlice<i64>> {
 
 /// Go `pluginNetOperationsContainRemoteEndpoint`.
 pub fn plugin_net_operations_contain_remote_endpoint(operations: &[String]) -> bool {
-    operations.iter().any(|op| matches!(op.as_str(), "dns" | "http" | "tcp" | "udp"))
+    operations.iter().any(|op| matches!(op.as_str(), "dns" | "http" | "icmp" | "tcp" | "udp"))
 }
 
 /// Go `normalizePluginInterfacePatterns`.
@@ -785,7 +791,7 @@ pub fn normalize_plugin_net_operations(values: &[String]) -> Result<GoSlice<Stri
         }
         if !valid_plugin_net_operation(&value) {
             return Err(anyhow!(
-                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp",
+                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, icmp, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp",
                 quote(&value)
             ));
         }
@@ -1605,6 +1611,7 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
             | "net.admin"
             | "net.dns"
             | "net.http"
+            | "net.icmp"
             | "net.l2"
             | "net.namespace"
             | "net.tcp"
@@ -1644,6 +1651,7 @@ pub fn valid_plugin_net_operation(value: &str) -> bool {
             | "bridge.fdb.read"
             | "dns"
             | "http"
+            | "icmp"
             | "l2"
             | "link.create"
             | "link.delete"

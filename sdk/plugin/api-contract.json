@@ -1,5 +1,5 @@
 {
-  "version": 27,
+  "version": 28,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -50,6 +50,7 @@
       "control.net_offloads.v1",
       "control.dns_client.v1",
       "control.net_events.v1",
+      "control.net_icmp.v1",
       "control.net_policy_events.v1",
       "control.net_leases.v1",
       "control.net_multipath.v1",
@@ -1102,6 +1103,24 @@
         ],
         "conditional_permissions": [
           "net.dns",
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.icmp.ping",
+        "permissions": [
+          "net.icmp"
+        ],
+        "conditional_permissions": [
           "net.namespace"
         ],
         "phases": [
@@ -3339,6 +3358,7 @@
     "net.bridge.fdb.list",
     "net.dns.lookup",
     "net.http.request",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -3478,6 +3498,7 @@
     "crypto.randomBytes",
     "ebpf.mapGet",
     "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
