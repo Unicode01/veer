@@ -69,7 +69,11 @@
 - 优先级：MAC > 源地址（最长前缀）> 接口。命中 `direct` 即停止。
 - `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个成员口各写一条；成员口在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
 - `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
-- `ipv6`：出口选择只作用于命中出向 NAT 的 IPv4（宿主 ABI 的限制）。被拉入出口的设备的 IPv6 默认 `block`：目的为全局单播（2000::/3）且不在 `bypass` 里的 IPv6 包在 Hook 里丢弃，防止从默认 WAN 泄露；`allow` 则照常走 IPv6。ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则，IPv4 源地址规则不知道设备的 IPv6 地址，所以整机阻断 IPv6 要用 MAC 或接口规则（或另加一条 IPv6 源规则）。
+- `ipv6`：支持三种模式：
+  - `block`（默认）：目的为全局单播（`2000::/3`）且不在 `bypass` 里的 IPv6 包在 Hook 里首包丢弃（不建 flow/缓存），防止从默认 WAN 泄露。
+  - `route`（SDK contract 33，`dataplane.egress_targets.ipv6_route.v1`）：原生 IPv6 随 TUN / 双栈出口分流。插件对支持 IPv6 的出口（Mihomo / sing-box / Xray / TUN 及带 IPv6 地址的 WireGuard）在 `egress_target_plans` 声明 `"ipv6": {"mode": "route"}`，并为托管核心 TUN 分配内部 ULA 地址（`fdfe:dcba:9876:<slot>::1/126`）；`tc_steer` 对命中 `STEER_F_ROUTE_V6` 的全局单播 IPv6 调用 `veer_policy_select_egress(egress_id, 0)`（出口缺失黑洞 `64999` 时仍首包 `TC_ACT_SHOT` 保持 fail-closed），由 Veer Core 经每出口内核路由表（含 `unreachable default` fail-closed）路由进 TUN。
+  - `allow`：不阻断、不换出口，照常走主路由 IPv6。
+  ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
 - 旧版 `group` / `next_group` 字段在升级到 `flow_cache: "new_flows"` 后不再分配（输入时兼容忽略、保存时省去），避免阻断 TC 连接缓存。
 - 上限 256 条规则、64 个 bypass 前缀、8 个入口接口。
 
@@ -95,7 +99,7 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 | `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
 | `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 64 | 目的前缀 → 1 |
 
-`choice = {egress_id, reserved0, flags, reserved1}`，`flags` 有 `DIRECT`、`BLOCK_V6`。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：Core 找不到目标就标记丢弃，不回落。
+`choice = {egress_id, reserved0, flags, reserved1}`，`flags` 有 `DIRECT`（`0x1`）、`BLOCK_V6`（`0x2`）、`ROUTE_V6`（`0x4`）。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：IPv4 由 Core 找不到目标直接丢弃，IPv6 在 `ROUTE_V6` 下由 `tc_steer` 直接返回 `TC_ACT_SHOT`，双向均不回落。
 
 成本：没有启用的规则时 `steer` 绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在**新连接首包**（以及规则变更触发 `dataplane.flows.evict` 后的重建首包）执行一次 tail call 和至多三次 map 查找；已建立连接直接走 Veer Core 的 TC `flow_cache` 快路径，开启 VPN 分流的 LAN 口不再让出连接缓存。与 `multiwan`（priority 110、`flow_cache: "new_flows"`）共用 LAN 口时，`vpn_steer` 排在 priority 150，按后写优先覆盖指定设备的出口，且两者共同保持该 LAN 口的 TC `flow_cache` 开启。
 
@@ -246,8 +250,8 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
   - 解析响应头 `subscription-userinfo` 得到 `upload` / `download` / `total` / `expire` 并在订阅页展示进度条与到期时间。
   - 定时更新使用一次性定时器 `vpn_sub`，失败时保留上一版节点库并按指数退避重试（1 分钟起，上限 1 小时），错误消息对 URL 脱敏。
   - 动作 `sub_list` / `sub_save` / `sub_refresh` / `sub_delete` / `sub_apply_to_profile`（完整尊重 `read_only` 模式）；`sub_refresh` 成功后自动同步引用该订阅的受管 profile 配置，并重新应用运行中的受影响出口/服务。
-- **宿主 SDK 缺口记录**：
-  - 宿主 `net.http.request` 当前响应体上限为 1 MiB（而非设计目标 8 MiB），超大机场订阅需借助订阅端过滤或待宿主放宽响应体上限后提升。
+- **SDK 契约 v29 适配与边界说明**：
+  - 已升级为运行时检测 `control.http_large_response.v1`（v29），支持完整 8 MiB `max_response_bytes` 并显式传 `"response_body": "text"`（旧宿主优雅回退 4 MiB + `"text"`），解除此前 1 MiB 插件侧上限。
   - 节点库更新当前通过重新应用受影响 profile 生效，尚未走 Mihomo 控制 API `PUT /configs?force=true` 热加载（避免破坏 `core_api` 白名单边界；sing-box 亦无热加载 API）。
 
 ### 4.2 策略组与批量测速（`0.16.0` 已落地 Mihomo / sing-box）
@@ -255,24 +259,23 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **已实现**：
   - `coreconf::normalize_groups` 与 `generate_with_groups` 支持在 Mihomo（`select` / `url-test` / `fallback` / `load-balance`）和 sing-box（`selector` / `urltest`）生成完整策略组；Xray 明确返回 `groups_unsupported_driver` 并允许仅导入兼容节点。
   - 控制 API 面板升级为分组卡片视图：支持可调测速超时、按策略组调用 `/group/<name>/delay` 批量测速（失败时自动回退并发 8 逐节点测速）、延迟色标芯片与一键点击切换节点（只读模式锁定切换）。
-- **宿主 SDK 缺口记录**：
-  - Xray 动态统计与出站切换依赖 gRPC 控制面，宿主暂未提供 `net.grpc` 能力（暂保持 Xray 只做静态配置与出口/服务运行）。
+- **与 `docs/PLUGIN-P2-EVAL.md` 对照说明（Xray API）**：
+  - 宿主明确不做 `net.grpc`（评估见 `docs/PLUGIN-P2-EVAL.md` §3）；若后续需要 Xray 动态统计或低频管理，可直接在插件侧经 `process.exec` 调用 `xray api` 子命令，或通过 Xray 自带 HTTP `metrics` 端点以 `net.http.request` 轮询。
 
-### 4.3 连接、规则、日志（`0.16.0` 已落地现有宿主可实现部分）
+### 4.3 连接、规则、日志（已完成 v30/v31 契约适配）
 
 - **已实现**：
   - 活跃连接：`GET /connections` 支持页面可见时每 2 秒自动轮询（`document.visibilityState` 感知），展示域名/IP、命中规则（`rule` / `rulePayload`）、出站链、按差值计算的实时上下行速率与关键字筛选，非只读模式下支持单条或全部断开。
   - 命中规则查看与可视化规则叠加：控制 API 面板内置可筛选的 `/rules` 查看器；表单叠加区新增可视化规则添加器（`DOMAIN-SUFFIX` / `DOMAIN` / `DOMAIN-KEYWORD` / `IP-CIDR` / `RULE-SET`），按当前核心格式（Mihomo `rules` / sing-box `route.rules` / Xray `routing.rules`）生成叠加 JSON。
-  - 进程日志查看器升级：支持 `stdout` / `stderr` / 全部切换、关键字筛选、1 秒自动轮询刷新与手动刷新。
-- **宿主 SDK 缺口记录**：
-  - 规则集（Mihomo `rule-providers` / sing-box `rule_set` / `cache_file`）持久化缓存需要宿主新增「托管进程持久工作目录」能力。
-  - 真正增量日志流需要宿主 `process.logs` 支持游标参数 `since` 或 `net.http.request` 支持流式/分块回调（当前使用有界尾部轮询）。
-  - DNS 跟随出口需要宿主为 `tc_steer` 新增将路由器 53 端口 DNS 包 redirect 到核心 DNS 入站的许可。
+  - **v30 持久工作目录（`control.process.work_dir.v1`）**：运行时检测到宿主支持后，`start_core` 为托管核心传递 `work_dir: true` 并改写参数（Mihomo `-d {work_dir}`、sing-box `-D {work_dir}`、Xray 工作目录切至持久目录），使 Mihomo `rule-providers` 与 sing-box `rule_set` / `cache_file` 跨重启与热重启持久化；`delete_profile` 删除托管配置时自动调用 `process.clearWorkDir` 释放目录配额。
+  - **v31 增量日志游标（`control.process.logs_cursor.v1`）**：`core_logs` 接受可选 `since` 参数并透传至 `process.logs(id, {since})`，返回增量 `stdout`/`stderr`、新游标 `next` 与 `reset` 标志；WebUI 日志查看器原地追加增量片段（遇 `reset` 重置缓冲区）且保持筛选输入框焦点不丢失。
+- **与 `docs/PLUGIN-P2-EVAL.md` 对照说明（DNS 跟随出口）**：
+  - 直连公网 53 的 DNS 流量已随 `veer_policy_select_egress` 走代理出口并被核心 `dns-hijack` 接管；针对发往路由器本机 53 端口的查询，宿主评估不引入 TC 本机 DNAT（见 `docs/PLUGIN-P2-EVAL.md` §1），后续在插件侧由 `dns_core` 扩展按客户端匹配并读取 `vpn_core` 规则资源实现协同。
 
 ## 5. 风险
 
-- 分流 Hook 让所在接口让出 flow cache：大带宽 LAN 上有分流规则时，所有经该接口的转发都走完整路径。测试机测数字，必要时第二期改为宿主支持"Hook 只看新 flow 首包"。
-- IPv6 只能阻断不能选出口（宿主 ABI 限制）；被拉入出口的设备默认没有公网 IPv6。
+- `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。
+- IPv6 `route` 模式由宿主内核策略路由无状态转发（不建 Veer flow），`ipv6: "block"` 仍作为新规则默认值防止未启用 IPv6 出口时的泄露；仅支持 IPv4 的 WireGuard 出口不声明 `ipv6.mode = "route"`。
 - 放开原生配置后，用户可以写出让核心起不来的配置：`core_check` 和 `core_exited` 状态给出原因，出口照常 fail-closed。
 - xray TUN 是较新的能力（v26），旧版 xray 安装后作为出口会启动失败，页面提示版本。
 - 控制端口在 loopback 上，本机其他进程知道端口也需要 secret；secret 每次应用轮换。

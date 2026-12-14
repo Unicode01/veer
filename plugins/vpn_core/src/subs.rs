@@ -16,8 +16,11 @@ use crate::{coreconf, drivers, fail, flag, iface, now, redact_keys, share, token
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
 const MAX_SUBSCRIPTIONS: usize = 32;
 const MAX_SUB_NODES: usize = 128;
-/// Bounded by the host's `net.http.request` response size limit (1 MiB).
-const MAX_FETCH_BYTES: i64 = 1024 * 1024;
+/// Host `net.http.request` response body limit: 8 MiB with SDK contract 29
+/// (`control.http_large_response.v1`, requires `response_body: "text"`), or
+/// 4 MiB on earlier hosts.
+const MAX_FETCH_BYTES_LARGE: i64 = 8 * 1024 * 1024;
+const MAX_FETCH_BYTES_LEGACY: i64 = 4 * 1024 * 1024;
 const FETCH_TIMEOUT_MS: i64 = 15_000;
 const RETRY_BASE_MS: f64 = 60_000.0;
 const RETRY_MAX_MS: f64 = 3_600_000.0;
@@ -800,13 +803,15 @@ impl Ctx<'_> {
 
         let fetch_res = (|| -> Result<(String, Value, Vec<ParsedEntry>, usize, usize)> {
             let (egress, source_ip) = self.resolve_sub_interface(&data)?;
+            let max_bytes = if self.large_http { MAX_FETCH_BYTES_LARGE } else { MAX_FETCH_BYTES_LEGACY };
             let mut req = json!({
                 "interface": egress,
                 "url": url,
                 "method": "GET",
                 "headers": {"User-Agent": user_agent},
                 "timeout_ms": FETCH_TIMEOUT_MS,
-                "max_response_bytes": MAX_FETCH_BYTES,
+                "max_response_bytes": max_bytes,
+                "response_body": "text",
                 "follow_redirects": true,
                 "max_redirects": 3,
             });

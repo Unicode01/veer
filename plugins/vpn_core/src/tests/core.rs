@@ -447,7 +447,7 @@ fn xray_cores_get_veer_s_tun_and_bound_outbounds() {
     assert!(config.get("api").is_none());
     let ins = js::array(&config["inbounds"]);
     assert_eq!(ins.len(), 2);
-    assert_eq!(ins[0], json!({"tag": "veer-vpn", "protocol": "tun", "settings": {"name": "vtunx", "mtu": 1420, "gateway": ["198.18.3.1/30"], "autoOutboundsInterface": "eth0"}}));
+    assert_eq!(ins[0], json!({"tag": "veer-vpn", "protocol": "tun", "settings": {"name": "vtunx", "mtu": 1420, "gateway": ["198.18.3.1/30", "fdfe:dcba:9876:3::1/126"], "autoOutboundsInterface": "eth0"}}));
     assert_eq!(ins[1]["tag"], "socks");
     let outs = js::array(&config["outbounds"]);
     assert_eq!(outs[0]["streamSettings"]["sockopt"]["interface"], "eth0");
@@ -461,6 +461,67 @@ fn xray_cores_get_veer_s_tun_and_bound_outbounds() {
     let service = json!({"driver": "xray", "role": "service", "upstream_interface": "", "core_path": "/usr/local/bin/xray"});
     assert!(drivers::build(&service, Some(&native.to_string()), None).unwrap_err().to_string().contains("cannot open a TUN"));
     assert!(drivers::command("xray", &json!("/opt/bin/sing-box")).is_err());
+}
+
+#[test]
+fn v30_persistent_work_dir_and_v31_incremental_logs_cursor() {
+    let make_opts = || Opts {
+        features: Some(vec!["control.process.work_dir.v1", "control.process.logs_cursor.v1"]),
+        ..Opts::default()
+    };
+    // 1. Mihomo gets -d {work_dir} and work_dir: true
+    let mut hm = vpn_with("mihomo", json!({}), make_opts());
+    let cleared = Arc::new(Mutex::new(Vec::<String>::new()));
+    let c1 = cleared.clone();
+    hm.fake().adapter("process.clearWorkDir", move |args| {
+        c1.lock().unwrap().push(js::string(&args[0]));
+        Ok(json!({"id": args[0], "bytes": 4096}))
+    });
+    hm.apply();
+    let spec = hm.specs().last().unwrap().clone();
+    assert_eq!(spec["work_dir"], json!(true));
+    assert_eq!(spec["args"], json!(["-d", "{work_dir}", "-f", "{config}"]));
+
+    // 2. sing-box gets -D {work_dir} and work_dir: true
+    let mut hsb = vpn_with("sing_box", json!({}), make_opts());
+    hsb.apply();
+    let sb_spec = hsb.specs().last().unwrap().clone();
+    assert_eq!(sb_spec["work_dir"], json!(true));
+    assert_eq!(sb_spec["args"], json!(["run", "-c", "{config}", "-D", "{work_dir}"]));
+
+    // 3. v31 process.logs incremental cursor forwarding & reset handling
+    let log_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let lc = log_calls.clone();
+    hm.fake().adapter("process.logs", move |args| {
+        lc.lock().unwrap().push(Value::Array(args.to_vec()));
+        if args.len() == 1 {
+            Ok(json!({"stdout": "line1\n", "stderr": "", "next": "cur-1", "truncated": false, "reset": false}))
+        } else if args[1]["since"] == "cur-1" {
+            Ok(json!({"stdout": "line2\n", "stderr": "warn\n", "next": "cur-2", "truncated": false, "reset": false}))
+        } else {
+            Ok(json!({"stdout": "fresh\n", "stderr": "", "next": "cur-9", "truncated": false, "reset": true}))
+        }
+    });
+    let first = hm.act("core_logs", json!({}));
+    assert_eq!(first["stdout"], "line1\n");
+    assert_eq!(first["next"], "cur-1");
+    assert_eq!(first["reset"], true);
+
+    let delta = hm.act("core_logs", json!({"since": "cur-1"}));
+    assert_eq!(delta["stdout"], "line2\n");
+    assert_eq!(delta["stderr"], "warn\n");
+    assert_eq!(delta["next"], "cur-2");
+    assert_eq!(delta["reset"], false);
+
+    let reset = hm.act("core_logs", json!({"since": "stale-cur"}));
+    assert_eq!(reset["stdout"], "fresh\n");
+    assert_eq!(reset["next"], "cur-9");
+    assert_eq!(reset["reset"], true);
+    assert_eq!(log_calls.lock().unwrap()[1], json!(["vpn_default", {"since": "cur-1"}]));
+
+    // 4. Deleting a managed core profile clears its persistent work_dir
+    hm.act("delete_profile", json!({}));
+    assert_eq!(*cleared.lock().unwrap(), vec!["vpn_default".to_string()]);
 }
 
 #[test]

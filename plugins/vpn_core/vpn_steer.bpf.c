@@ -36,6 +36,8 @@
 
 #define STEER_F_DIRECT 0x1
 #define STEER_F_BLOCK_V6 0x2
+#define STEER_F_ROUTE_V6 0x4
+#define STEER_EGRESS_BLACKHOLE 64999u
 
 struct steer_choice {
 	__u32 egress_id;
@@ -201,13 +203,21 @@ static __always_inline int steer_v6(struct __sk_buff *skb, const struct veer_pac
 	}
 	if (!choice)
 		choice = veer_bpf_map_lookup_elem(&steer_ifaces, &ifindex);
-	if (!choice || (choice->flags & STEER_F_DIRECT) || !(choice->flags & STEER_F_BLOCK_V6))
+	if (!choice || (choice->flags & STEER_F_DIRECT))
 		return 0;
 	key.prefixlen = 128;
 	__builtin_memcpy(key.addr, ip->daddr, 16);
 	if (veer_bpf_map_lookup_elem(&steer_bypass_v6, &key))
 		return 0;
-	return 1;
+	if (choice->flags & STEER_F_BLOCK_V6)
+		return 1;
+	if ((choice->flags & STEER_F_ROUTE_V6) && choice->egress_id) {
+		/* Fail-closed when the chosen exit is missing: Core ignores undeclared egress IDs on IPv6. */
+		if (choice->egress_id == STEER_EGRESS_BLACKHOLE)
+			return 1;
+		veer_policy_select_egress(choice->egress_id, 0);
+	}
+	return 0;
 }
 
 SEC("tc/veer/pre_forward")

@@ -406,6 +406,33 @@ fn stats_report_new_flows_mode_and_exit_targets_without_accounting_calls() {
 }
 
 #[test]
+fn v33_ipv6_route_mode_declares_egress_ipv6_and_compiles_route_flag() {
+    let opts = Opts {
+        features: Some(vec!["dataplane.egress_targets.ipv6_route.v1"]),
+        ..Opts::default()
+    };
+    let mut h = vpn_with("sing_box", json!({}), opts);
+    lan(&h, "br-lan", 50);
+    h.apply();
+    let target = h.fake().data("egress_target_plans", "default");
+    assert_eq!(target["egress_id"], 64001);
+    assert_eq!(target["ipv6"], json!({"mode": "route"}));
+
+    let view = h.steer_apply(plan(json!([
+        {"match": "mac", "value": MAC, "action": "exit", "exit": "default", "ipv6": "route"},
+        {"match": "source", "value": "2001:db8:1::/64", "action": "exit", "exit": "default", "ipv6": "route"}
+    ])));
+    assert_eq!(view["ipv6_route_supported"], true);
+    assert_eq!(view["plan"]["rules"][0]["ipv6"], "route");
+    // F_ROUTE_V6 == 4
+    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64001, 4));
+    assert_eq!(
+        h.steer_map("steer_src_v6")["4000000020010db8000100000000000000000000"],
+        choice(64001, 4)
+    );
+}
+
+#[test]
 fn the_manifest_declares_new_flows_steering_preserving_tc_flow_cache() {
     let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
     let reg = &manifest["control"]["register"];

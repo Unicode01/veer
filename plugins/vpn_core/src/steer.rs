@@ -43,6 +43,7 @@ pub(crate) const MAX_BYPASS: usize = 64;
 pub(crate) const MAX_INTERFACES: usize = 8;
 const F_DIRECT: u64 = 1;
 const F_BLOCK_V6: u64 = 2;
+const F_ROUTE_V6: u64 = 4;
 const MAPS: [&str; 7] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_bypass_v4", "steer_bypass_v6", "steer_ports"];
 const CONFIG_MAP: &str = "steer_config";
 const STATE_KEY: &str = "steer_state";
@@ -187,8 +188,8 @@ pub(crate) fn normalize(raw: &Value, _previous: &Value, exits: &BTreeSet<String>
                     return Err(fail("steer_exit_unknown", &format!("Exit {exit} is not a saved VPN exit")));
                 }
                 let ipv6 = js::string(js::or(g(r, "ipv6"), &json!("block")));
-                if ipv6 != "block" && ipv6 != "allow" {
-                    return Err(invalid("ipv6 must be block or allow"));
+                if !matches!(ipv6.as_str(), "block" | "allow" | "route") {
+                    return Err(invalid("ipv6 must be block, route or allow"));
                 }
                 rule["exit"] = json!(exit);
                 rule["ipv6"] = json!(ipv6);
@@ -229,16 +230,31 @@ pub(crate) fn exits(leases: &Leases) -> BTreeMap<String, Exit> {
         .collect()
 }
 
-/// The egress target record of an applied exit.
-pub(crate) fn target_record(key: &str, lease: &Value) -> Value {
+/// The egress target record of an applied exit. When the host supports SDK v33
+/// IPv6 route mode (`dataplane.egress_targets.ipv6_route.v1`), TUN/proxy exits
+/// (and dual-stack WireGuard exits) declare `"ipv6": {"mode": "route"}` so
+/// rules with `ipv6: "route"` can steer native IPv6 through the VPN exit.
+pub(crate) fn target_record(key: &str, lease: &Value, ipv6_route: bool) -> Value {
     let plan = g(lease, "plan");
-    let source = js::array(g(plan, "addresses"))
+    let addrs = js::array(g(plan, "addresses"));
+    let source = addrs
         .iter()
         .filter_map(|a| prefix(a, false).ok().filter(|p| p.family == '4').map(|_| js::string(a).split('/').next().unwrap_or("").to_string()))
         .next()
         .unwrap_or_default();
-    json!({"egress_id": EGRESS_BASE + js::number(g(plan, "slot")) as u64, "out_interface": plan["local"], "out_source_ip": source,
-        "redirect_mode": "prepared_l2", "remark": format!("VPN {key}")})
+    let has_v6 = addrs.iter().any(|a| prefix(a, false).ok().map(|p| p.family == '6').unwrap_or(false));
+    let drv = text(plan, "driver");
+    let mut rec = json!({
+        "egress_id": EGRESS_BASE + js::number(g(plan, "slot")) as u64,
+        "out_interface": plan["local"],
+        "out_source_ip": source,
+        "redirect_mode": "prepared_l2",
+        "remark": format!("VPN {key}")
+    });
+    if ipv6_route && (matches!(drv, "mihomo" | "sing_box" | "xray" | "tun") || has_v6) {
+        rec["ipv6"] = json!({"mode": "route"});
+    }
+    rec
 }
 
 /// A LAN interface as steering binds it.
@@ -330,7 +346,12 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
             if exit.is_none() && !out.missing_exits.iter().any(|k| k == text(r, "exit")) {
                 out.missing_exits.push(text(r, "exit").to_string());
             }
-            (exit.map(|e| e.egress_id).unwrap_or(BLACKHOLE), if text(r, "ipv6") == "allow" { 0 } else { F_BLOCK_V6 })
+            let v6_flag = match text(r, "ipv6") {
+                "allow" => 0,
+                "route" => F_ROUTE_V6,
+                _ => F_BLOCK_V6,
+            };
+            (exit.map(|e| e.egress_id).unwrap_or(BLACKHOLE), v6_flag)
         };
         let choice = format!("{}{}{}{}", u32hex(egress), u32hex(0), u32hex(flags), u32hex(0));
         let value = text(r, "value");
@@ -429,7 +450,7 @@ impl<'a> Ctx<'a> {
         let mut want = BTreeMap::new();
         for (key, lease) in leases {
             if flag(lease, "active") && !is_legacy(lease) && js::number(g(g(lease, "plan"), "slot")) >= 1.0 {
-                want.insert(key.clone(), target_record(key, lease));
+                want.insert(key.clone(), target_record(key, lease, self.ipv6_route));
             }
         }
         let mut ops = Vec::new();
@@ -685,7 +706,7 @@ impl<'a> Ctx<'a> {
         let exit_list: Vec<Value> = exits.iter().map(|(key, e)| json!({"key": key, "egress_id": e.egress_id, "interface": e.local})).collect();
         Ok(json!({"plan": plan, "exits": exit_list, "targets": targets, "interfaces": candidates, "missing": compiled.missing,
             "missing_exits": compiled.missing_exits, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer,
-            "flow_cache": FLOW_CACHE_MODE}))
+            "flow_cache": FLOW_CACHE_MODE, "ipv6_route_supported": self.ipv6_route}))
     }
 
     fn own_targets(&self) -> Value {

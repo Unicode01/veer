@@ -61,6 +61,20 @@ const RETRY_MAX_MS: u64 = 60000;
 const KFUNCS_FEATURE: &str = "dataplane.kfuncs.handoff.v1";
 const CONFIG_JSON_FEATURE: &str = "control.process.config_json.v1";
 const DIRECT_FEATURE: &str = "dataplane.kfuncs.handoff_ingress.v1";
+const LARGE_HTTP_FEATURE: &str = "control.http_large_response.v1";
+const WORK_DIR_FEATURE: &str = "control.process.work_dir.v1";
+const LOGS_CURSOR_FEATURE: &str = "control.process.logs_cursor.v1";
+const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
+
+#[derive(Clone, Copy, Default)]
+struct HostFeatures {
+    kfuncs: bool,
+    direct: bool,
+    large_http: bool,
+    work_dir: bool,
+    logs_cursor: bool,
+    ipv6_route: bool,
+}
 
 /// Errors the page can explain start with a stable [code]; the WebUI
 /// localizes the code and shows the English rest as the diagnostic.
@@ -77,8 +91,8 @@ struct Expected {
 }
 
 pub struct VpnCore {
-    /// Host capabilities, learned on the first message.
-    features: Option<(bool, bool)>,
+    /// Host capabilities, learned on the first runtime message.
+    features: Option<HostFeatures>,
     changing: bool,
     /// Per exit key; dropped whenever the entries are withdrawn on purpose.
     expected_maps: BTreeMap<String, Expected>,
@@ -110,14 +124,35 @@ impl Plugin for VpnCore {
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
-        if self.features.is_none() {
+        let f = if matches!(msg.handler.as_str(), "onUpgradeSnapshot" | "onUpgradeRestore") {
+            self.features.unwrap_or_default()
+        } else if let Some(cached) = self.features {
+            cached
+        } else {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
             let has = |name: &str| js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(name));
             let kfuncs = has(KFUNCS_FEATURE);
-            self.features = Some((kfuncs, kfuncs && has(DIRECT_FEATURE)));
-        }
-        let (kfuncs, direct) = self.features.unwrap();
-        let mut ctx = Ctx { host, kfuncs, direct, st: self };
+            let probed = HostFeatures {
+                kfuncs,
+                direct: kfuncs && has(DIRECT_FEATURE),
+                large_http: has(LARGE_HTTP_FEATURE),
+                work_dir: has(WORK_DIR_FEATURE),
+                logs_cursor: has(LOGS_CURSOR_FEATURE),
+                ipv6_route: has(IPV6_ROUTE_FEATURE),
+            };
+            self.features = Some(probed);
+            probed
+        };
+        let mut ctx = Ctx {
+            host,
+            kfuncs: f.kfuncs,
+            direct: f.direct,
+            large_http: f.large_http,
+            work_dir: f.work_dir,
+            logs_cursor: f.logs_cursor,
+            ipv6_route: f.ipv6_route,
+            st: self,
+        };
         let c = &msg.ctx;
         match msg.handler.as_str() {
             "onAction" => {
@@ -165,6 +200,10 @@ pub struct Ctx<'a> {
     host: &'a Host,
     kfuncs: bool,
     direct: bool,
+    large_http: bool,
+    work_dir: bool,
+    logs_cursor: bool,
+    ipv6_route: bool,
     st: &'a mut VpnCore,
 }
 
@@ -744,7 +783,12 @@ impl<'a> Ctx<'a> {
                 if !matches!(driver.as_str(), "mihomo" | "sing_box" | "xray") {
                     bail!("No managed proxy core for this profile");
                 }
-                let logs = self.host.call("process.logs", json!([format!("vpn_{key}")]))?;
+                let since = js::text(g(&payload, "since")).trim().to_string();
+                let logs = if !since.is_empty() && self.logs_cursor {
+                    self.host.call("process.logs", json!([format!("vpn_{key}"), {"since": since}]))?
+                } else {
+                    self.host.call("process.logs", json!([format!("vpn_{key}")]))?
+                };
                 // runtime_query has a 64 KiB JSON response bound, including escaping.
                 let stdout = js::string(js::or(g(&logs, "stdout"), &json!("")));
                 let stderr = js::string(js::or(g(&logs, "stderr"), &json!("")));
@@ -754,7 +798,13 @@ impl<'a> Ctx<'a> {
                     String::from_utf16_lossy(&units[start..])
                 };
                 let truncated = flag(&logs, "truncated") || stdout.encode_utf16().count() > 4000 || stderr.encode_utf16().count() > 4000;
-                Ok(json!({"stdout": tail(&stdout), "stderr": tail(&stderr), "truncated": truncated}))
+                let next = js::text(g(&logs, "next"));
+                let reset = flag(&logs, "reset") || since.is_empty() || !self.logs_cursor;
+                let mut out = json!({"stdout": tail(&stdout), "stderr": tail(&stderr), "truncated": truncated, "reset": reset});
+                if !next.is_empty() {
+                    out["next"] = json!(next);
+                }
+                Ok(out)
             }
             "teardown" => {
                 self.assert_no_dependents(&key)?;
@@ -2056,14 +2106,27 @@ impl<'a> Ctx<'a> {
     }
 
     fn start_core(&self, key: &str, p: &Value, spec: &Value) -> Result<Value> {
-        if js::array(&spec["args"]).iter().any(|a| js::string(a).contains("{config.json}")) {
+        let driver = text(p, "driver");
+        let args = if self.work_dir { drivers::args_for(driver, true) } else { spec["args"].clone() };
+        if js::array(&args).iter().any(|a| js::string(a).contains("{config.json}")) {
             let info = self.host.call("plugin.host", json!([]))?;
             if !js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(CONFIG_JSON_FEATURE)) {
                 return Err(fail("core_format_unsupported", "此 Veer 版本不能为 Xray 提供 config.json 配置文件，请先升级 Veer"));
             }
         }
-        self.host.call("process.start", json!([{"id": format!("vpn_{key}"), "command": spec["command"], "args": spec["args"], "config": spec["config"],
-            "restart": "on-failure", "max_restarts": p["max_restarts"], "stop_timeout_ms": 1000}]))
+        let mut req = json!({
+            "id": format!("vpn_{key}"),
+            "command": spec["command"],
+            "args": args,
+            "config": spec["config"],
+            "restart": "on-failure",
+            "max_restarts": p["max_restarts"],
+            "stop_timeout_ms": 1000
+        });
+        if self.work_dir {
+            req["work_dir"] = json!(true);
+        }
+        self.host.call("process.start", json!([req]))
     }
 
     fn apply_tun_profile(&mut self, key: &str, raw: &Value, explicit: bool) -> Result<Value> {
@@ -2460,6 +2523,13 @@ impl<'a> Ctx<'a> {
         }
         // Keep the retryable draft and credentials until network cleanup succeeds.
         self.teardown(key)?;
+        if self.work_dir {
+            let drv = text(record.as_ref().map(|r| g(r, "data")).unwrap_or(&Value::Null), "driver");
+            let lease_drv = text(g(&lease, "plan"), "driver");
+            if matches!(drv, "mihomo" | "sing_box" | "xray") || matches!(lease_drv, "mihomo" | "sing_box" | "xray") {
+                let _ = self.host.call("process.clearWorkDir", json!([format!("vpn_{key}")]));
+            }
+        }
         for id in [format!("wg_{key}"), format!("vpn_{key}")] {
             let session = self.host.call("plugins.resources.get", json!(["wan_core", "sessions", id]))?;
             if !truthy(&session) || text(g(&session, "data"), "driver_plugin") != "vpn_core" || text(g(&session, "data"), "profile_key") != key {

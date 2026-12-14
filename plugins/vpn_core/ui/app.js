@@ -6,7 +6,7 @@
   let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', currentRole='exit', savedDriver='', editing=false;
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
   let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
-  let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false;
+  let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false, logsCursor='', logsStdout='', logsStderr='', logsNodes=null;
   let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, apiPoll=null, apiAuto=true, apiFilter='', apiDelayTimeout=5000, apiConnPrev=null, shownConfig=null;
   let subsList=[], subEditing=null, subApplying=null, subPreviewKey='';
   // Per-card runtime cells, updated in place so a poll never rebuilds buttons under the pointer.
@@ -976,28 +976,54 @@
     F.requestResize();
   }
   function stopLogsPoll() { clearInterval(logsPoll); logsPoll=null; }
+  function clipLogBuf(s) { return s.length>32000?s.slice(s.length-32000):s; }
+  function filterLogText(s) {
+    const q=logsFilter.trim().toLowerCase();
+    if (!q) return s;
+    return String(s || '').split('\n').filter(l=>l.toLowerCase().includes(q)).join('\n');
+  }
+  function updateLogsDom() {
+    if (!logsNodes) return;
+    logsNodes.stdoutPre.textContent=filterLogText(logsStdout) || T('logs.empty');
+    logsNodes.stderrPre.textContent=filterLogText(logsStderr) || T('logs.empty');
+  }
+  function applyLogsChunk(data, fullReset) {
+    const out=String(data && data.stdout || ''), err=String(data && data.stderr || '');
+    if (fullReset || data.reset || !logsCursor) {
+      logsStdout=clipLogBuf(out);
+      logsStderr=clipLogBuf(err);
+    } else {
+      if (out) logsStdout=clipLogBuf(logsStdout+out);
+      if (err) logsStderr=clipLogBuf(logsStderr+err);
+    }
+    if (data && data.next) logsCursor=String(data.next);
+    updateLogsDom();
+  }
+  async function fetchLogsIncremental(key, fullReset) {
+    const payload=fullReset || !logsCursor?{key}:{key,since:logsCursor};
+    const value=await F.action('core_logs',payload);
+    if (logsKey!==key) return;
+    applyLogsChunk(value && value.result || value || {}, fullReset);
+  }
   function renderLogsView(key, data) {
+    logsCursor='';logsStdout='';logsStderr='';
     const filterInput=h('input',{className:F.classes.input,attrs:{type:'text',value:logsFilter,placeholder:T('logs.filter')}});
     const autoBox=checkbox(T('logs.autoRefresh'));autoBox.checked=logsAuto;
-    const filterText=s=>{
-      const q=logsFilter.trim().toLowerCase();
-      if (!q) return s;
-      return String(s || '').split('\n').filter(l=>l.toLowerCase().includes(q)).join('\n');
-    };
-    const stdoutPre=h('pre',{className:'vpn-logs-pre veer-mono',text:filterText(data.stdout) || T('logs.empty')});
-    const stderrPre=h('pre',{className:'vpn-logs-pre veer-mono',text:filterText(data.stderr) || T('logs.empty')});
+    const stdoutPre=h('pre',{className:'vpn-logs-pre veer-mono'});
+    const stderrPre=h('pre',{className:'vpn-logs-pre veer-mono'});
+    logsNodes={stdoutPre,stderrPre};
+    applyLogsChunk(data, true);
     filterInput.addEventListener('input',()=>{
       logsFilter=filterInput.value;
-      stdoutPre.textContent=filterText(data.stdout) || T('logs.empty');
-      stderrPre.textContent=filterText(data.stderr) || T('logs.empty');
+      updateLogsDom();
     });
     autoBox.addEventListener('change',()=>{
       logsAuto=autoBox.checked;stopLogsPoll();
-      if (logsAuto && logsKey) logsPoll=setInterval(()=>{ if (document.visibilityState!=='hidden' && !detailPanel.hidden && logsKey) showDetails(logsKey,true).catch(()=>{}); },1000);
+      if (logsAuto && logsKey) logsPoll=setInterval(()=>{ if (document.visibilityState!=='hidden' && !detailPanel.hidden && logsKey) fetchLogsIncremental(logsKey,false).catch(()=>{}); },1000);
     });
     detailOutput.hidden=true;detailOutput.textContent='';
     refill(detailBody,h('div',{className:'vpn-logs-box'},[
-      h('div',{className:'vpn-api-toolbar'},[filterInput,checkField(T('logs.autoRefresh'),autoBox),button(T('api.refresh'),()=>showDetails(key,true),true)]),
+      h('div',{className:'vpn-api-toolbar'},[filterInput,checkField(T('logs.autoRefresh'),autoBox),button(T('api.refresh'),()=>fetchLogsIncremental(key,false),true)]),
       node('h4','vpn-section-title veer-section-title',T('logs.stderr')),stderrPre,
       node('h4','vpn-section-title veer-section-title',T('logs.stdout')),stdoutPre
     ]));
@@ -1008,10 +1034,11 @@
     setMessage(detailTitle,logs?'details.logs':M.role(record && record.data)==='server'?'details.clients':'details.runtime',{key});
     if (detailKey!==key) shownConfig=null;
     if (logs) {
-      detailKey='';logsKey=key;
+      stopLogsPoll();detailKey='';logsKey=key;
       renderLogsView(key, value && value.result || value || {});
+      if (logsAuto) logsPoll=setInterval(()=>{ if (document.visibilityState!=='hidden' && !detailPanel.hidden && logsKey) fetchLogsIncremental(logsKey,false).catch(()=>{}); },1000);
     } else {
-      stopLogsPoll();logsKey='';detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);
+      stopLogsPoll();logsKey='';logsCursor='';logsNodes=null;detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);
     }
     detailPanel.hidden=false;
     detailPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
@@ -1338,7 +1365,7 @@
     const choices=[...exits];if (rule.exit && !choices.includes(rule.exit)) choices.push(rule.exit);
     if (exitRule && !rule.exit && choices.length) rule.exit=choices[0];
     const exit=choice(T('steer.exit'),choices.map(k=>[k,applied.has(k)?k:T('steer.notApplied',{key:k})]),rule.exit || '',v=>{rule.exit=v;});
-    const ipv6=choice(T('steer.ipv6'),[['block',T('steer.ipv6.block')],['allow',T('steer.ipv6.allow')]],rule.ipv6 || 'block',v=>{rule.ipv6=v;});
+    const ipv6=choice(T('steer.ipv6'),[['block',T('steer.ipv6.block')],['route',T('steer.ipv6.route')],['allow',T('steer.ipv6.allow')]],rule.ipv6 || 'block',v=>{rule.ipv6=v;});
     const remark=input(T('steer.remark'),rule.remark || '');remark.addEventListener('input',()=>{rule.remark=remark.value;});
     return h('div',{className:'vpn-steer-rule'},[
       h('div',{className:'vpn-heading'},[h('label',{className:'vpn-check-row'},[enabled,node('span','',T('steer.ruleTitle',{index:index+1}))]),
@@ -1416,7 +1443,9 @@
     }
     parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byExit')));
     if (own.length) parts.push(F.table([T('steer.exit'),T('target.label'),T('steer.sent'),T('steer.received'),T('steer.flows')],own.map(t=>[
-      t.record_key,T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+t.error:''),bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));
+      t.record_key,
+      T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+t.error:'')+(t.ipv6 && t.ipv6.mode && t.ipv6.mode!=='off'?' · IPv6 '+t.ipv6.mode+':'+(t.ipv6.status || 'pending'):''),
+      bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));
     else parts.push(node('p','vpn-subtle',T('steer.noTargets')));
     if (s.at) parts.push(node('p','vpn-field-help',T('steer.at',{time:new Date(s.at).toLocaleTimeString(I.locale())})));
     statsBody.replaceChildren(...parts);F.requestResize();

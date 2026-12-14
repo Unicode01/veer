@@ -233,14 +233,32 @@ pub fn command(driver: &str, path: &Value) -> Result<String> {
 /// The control API a core opens on loopback: port and secret.
 pub type Controller<'a> = Option<(u16, &'a str)>;
 
-/// The arguments that run a core with its configuration file.
+/// The arguments that run a core with its configuration file (legacy pre-v30).
 pub fn args(driver: &str) -> Value {
+    args_for(driver, false)
+}
+
+/// Core arguments with optional SDK v30 persistent `{work_dir}` support for
+/// Mihomo `rule-providers` and sing-box `rule_set` / `cache_file`.
+pub fn args_for(driver: &str, work_dir: bool) -> Value {
     match driver {
-        "mihomo" => json!(["-d", ".", "-f", "{config}"]),
+        "mihomo" => {
+            if work_dir {
+                json!(["-d", "{work_dir}", "-f", "{config}"])
+            } else {
+                json!(["-d", ".", "-f", "{config}"])
+            }
+        }
         // Xray reads only a config file with a known extension: the host
         // names it config.json (control.process.config_json.v1).
         "xray" => json!(["run", "-format", "json", "-c", "{config.json}"]),
-        _ => json!(["run", "-c", "{config}"]),
+        _ => {
+            if work_dir {
+                json!(["run", "-c", "{config}", "-D", "{work_dir}"])
+            } else {
+                json!(["run", "-c", "{config}"])
+            }
+        }
     }
 }
 
@@ -316,8 +334,10 @@ fn sing_box(p: &Value, config: &mut Value, controller: Controller, service: bool
         kept.push(inbound);
     }
     if !service {
-        let tun_address = format!("198.18.{}.1/30", js::string(g(p, "slot")));
-        kept.insert(0, json!({"type": "tun", "tag": "veer-vpn", "interface_name": p["interface"], "address": [tun_address],
+        let slot = js::string(g(p, "slot"));
+        let tun_address = format!("198.18.{slot}.1/30");
+        let tun_address_v6 = format!("fdfe:dcba:9876:{slot}::1/126");
+        kept.insert(0, json!({"type": "tun", "tag": "veer-vpn", "interface_name": p["interface"], "address": [tun_address, tun_address_v6],
             "mtu": p["mtu"], "stack": "gvisor", "auto_route": false, "auto_redirect": false}));
     }
     config["inbounds"] = Value::Array(kept);
@@ -388,9 +408,11 @@ fn xray(p: &Value, config: &mut Value, _controller: Controller) -> Result<()> {
         kept.push(inbound);
     }
     if !service {
-        let gateway = format!("198.18.{}.1/30", js::string(g(p, "slot")));
+        let slot = js::string(g(p, "slot"));
+        let gateway = format!("198.18.{slot}.1/30");
+        let gateway_v6 = format!("fdfe:dcba:9876:{slot}::1/126");
         let mut tun = json!({"tag": "veer-vpn", "protocol": "tun", "settings": {"name": p["interface"], "mtu": p["mtu"],
-            "gateway": [gateway], "autoOutboundsInterface": p["upstream_interface"]}});
+            "gateway": [gateway, gateway_v6], "autoOutboundsInterface": p["upstream_interface"]}});
         if !sniffing.is_null() {
             tun["sniffing"] = sniffing;
         }

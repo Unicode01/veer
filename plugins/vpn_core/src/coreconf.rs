@@ -496,14 +496,17 @@ pub fn mihomo_owned(p: &Value, hijack: &Value, controller: Option<(u16, &str)>) 
     if js::string(g(p, "role")) == "service" {
         set.insert("tun".into(), json!({"enable": false}));
     } else {
-        let tun_address = format!("198.18.{}.1/30", js::string(g(p, "slot")));
+        let slot = js::string(g(p, "slot"));
+        let tun_address = format!("198.18.{slot}.1/30");
+        let tun_address_v6 = format!("fdfe:dcba:9876:{slot}::1/126");
         // Mihomo negotiates TUN offloads only when asked (gso). The plugin keeps
         // the segmented boundary unless the kernel then reports vnet headers and
         // TSO/GSO on the TUN, so a core that ignores the option stays per-packet.
         set.insert(
             "tun".into(),
             json!({"enable": true, "device": p["interface"], "stack": "gvisor", "mtu": p["mtu"],
-                "inet4-address": [tun_address], "auto-route": false, "auto-redirect": false,
+                "inet4-address": [tun_address], "inet6-address": [tun_address_v6],
+                "auto-route": false, "auto-redirect": false,
                 "auto-detect-interface": false, "dns-mode": "disabled", "gso": true, "gso-max-size": 65536,
                 "dns-hijack": hijack}),
         );

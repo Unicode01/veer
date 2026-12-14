@@ -235,6 +235,30 @@ fn subscription_via_exit_routes_http_through_exit_boundary_and_source_ip() {
     let req = captured.lock().unwrap().clone();
     assert_eq!(req["interface"], "veervpn1");
     assert!(req["source_ip"].as_str().unwrap_or("").starts_with("10."));
+    assert_eq!(req["response_body"], "text");
+    assert_eq!(req["max_response_bytes"], 4 * 1024 * 1024);
+}
+
+#[test]
+fn subscription_uses_v29_8mib_limit_with_text_response_body_when_host_supports_it() {
+    let opts = Opts {
+        features: Some(vec!["control.http_large_response.v1"]),
+        inventory: vec![json!({"name": "eth0", "ifindex": 2, "kind": "device", "up": true})],
+        ..Opts::default()
+    };
+    let mut h = vpn_with("mihomo", json!({}), opts);
+    h.act("sub_save", json!({"key": "large_sub", "url": "https://sub.example.com/huge.yaml", "interface": "eth0"}));
+    let captured = Arc::new(Mutex::new(Value::Null));
+    let cap = captured.clone();
+    let body = sample_ss("HK Big", "192.0.2.55", 8388);
+    h.fake().adapter("net.http.request", move |args| {
+        *cap.lock().unwrap() = args[0].clone();
+        Ok(json!({"status_code": 200, "headers": {}, "body_text": body, "bytes": body.len()}))
+    });
+    h.act("sub_refresh", json!({"key": "large_sub"}));
+    let req = captured.lock().unwrap().clone();
+    assert_eq!(req["max_response_bytes"], 8 * 1024 * 1024);
+    assert_eq!(req["response_body"], "text");
 }
 
 #[test]
