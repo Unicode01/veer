@@ -65,6 +65,8 @@ pub struct FakeHost {
     adapters: Mutex<HashMap<String, Adapter>>,
     runtime_updates: Mutex<HashMap<String, String>>,
     features: Mutex<Vec<String>>,
+    /// `plugin.host()`'s `read_only` and `read_only_paused_until`.
+    read_only: Mutex<(bool, i64)>,
 }
 
 impl FakeHost {
@@ -74,6 +76,7 @@ impl FakeHost {
             adapters: Mutex::new(HashMap::new()),
             runtime_updates: Mutex::new(HashMap::new()),
             features: Mutex::new(Vec::new()),
+            read_only: Mutex::new((false, 0)),
         })
     }
 
@@ -88,6 +91,13 @@ impl FakeHost {
 
     pub fn set_available_features(&self, features: &[&str]) {
         *self.features.lock().unwrap() = features.iter().map(|feature| feature.to_string()).collect();
+    }
+
+    /// Read-only mode as `plugin.host()` reports it (`paused_until`: Unix
+    /// seconds a `veer readonly off --for` pause ends, or 0). Deliver the
+    /// `readonly.changed` event with [`Harness::run`].
+    pub fn set_read_only(&self, read_only: bool, paused_until: i64) {
+        *self.read_only.lock().unwrap() = (read_only, paused_until);
     }
 
     pub fn calls(&self) -> Vec<(String, Value)> {
@@ -358,7 +368,15 @@ impl FakeHost {
             "plugin.host" => {
                 drop(state);
                 let features = self.features.lock().unwrap().clone();
-                Ok(json!({"os": "linux", "arch": "amd64", "available_features": features, "features": []}))
+                let (read_only, paused_until) = *self.read_only.lock().unwrap();
+                Ok(json!({
+                    "os": "linux",
+                    "arch": "amd64",
+                    "available_features": features,
+                    "features": [],
+                    "read_only": read_only,
+                    "read_only_paused_until": paused_until
+                }))
             }
             _ => Err(format!("{method}: not modeled by the fake host")),
         }

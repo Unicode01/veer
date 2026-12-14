@@ -337,4 +337,14 @@ mod message_tests {
         assert_eq!(old.request_source(), "");
         assert!(!old.request_read_only());
     }
+
+    #[test]
+    fn fake_host_reports_read_only_mode() {
+        let fake = crate::testing::FakeHost::new();
+        let host = fake.call_builtin("plugin.host", &[]).unwrap();
+        assert_eq!((host["read_only"].as_bool(), host["read_only_paused_until"].as_i64()), (Some(false), Some(0)));
+        fake.set_read_only(false, 1_700_000_600);
+        let host = fake.call_builtin("plugin.host", &[]).unwrap();
+        assert_eq!((host["read_only"].as_bool(), host["read_only_paused_until"].as_i64()), (Some(false), Some(1_700_000_600)));
+    }
 }

@@ -36,7 +36,9 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// work directories of managed processes (`work_dir`, `{work_dir}`) and
 /// `process.clearWorkDir` (`control.process.work_dir.v1`). 31:
 /// `process.logs(id, {since})` cursors (`control.process.logs_cursor.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 31;
+/// 32: `plugin.host().read_only` and the `readonly.changed` event
+/// (`control.read_only_events.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 32;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -86,6 +88,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
                 PLUGIN_EVENT_TOPIC_PROCESS_STATE,
                 PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED,
                 PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE,
+                PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED,
             ]),
         },
         schemas: PluginSDKSchemaContract {

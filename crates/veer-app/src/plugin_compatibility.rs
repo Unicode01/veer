@@ -62,6 +62,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process_binaries.zip.v1",
     "control.raw_l2",
     "control.read_only.v1",
+    "control.read_only_events.v1",
     "control.resource_schema.v1",
     "control.resource_limits.v1",
     "control.resource_transactions.v1",
@@ -130,6 +131,7 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                         | "control.process.config_json.v1"
                         | "control.process.work_dir.v1"
                         | "control.process.logs_cursor.v1"
+                        | "control.read_only_events.v1"
                         | "control.process_events.v1"
                         | "control.netns_provider.v1"
                         | "control.netns_scoped.v1"

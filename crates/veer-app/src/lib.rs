@@ -13,6 +13,7 @@ pub mod api_listener;
 pub mod api_local;
 pub mod api_plugin_install_policy;
 pub mod api_read_only;
+pub mod api_read_only_watch;
 pub mod api_pprof;
 pub mod api_request;
 pub mod api_tls;

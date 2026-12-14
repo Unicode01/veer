@@ -395,6 +395,76 @@ fn plugin_lifecycle_remains_a_system_topic() {
     assert!(format!("{err:#}").contains("reserved for the Veer lifecycle event"), "normalize lifecycle event access error = {err:#}");
 }
 
+/// Not in Go: `readonly.changed` needs no permission and reaches every
+/// plugin; `plugin.host()` reports the mode.
+#[test]
+fn read_only_mode_in_plugin_host_and_events() {
+    use crate::api_read_only::{write_read_only_file, ReadOnlyMode, ReadOnlyRecord};
+    use crate::plugin_control_runtime::test_support::{kv_data, load_test_plugin_by_id};
+
+    let plugin = event_plugin("readonly_sink", &["event", "worker"]);
+    let event = PluginControlBusEvent {
+        topic: PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED.to_string(),
+        source_plugin: "veer".to_string(),
+        payload: br#"{"read_only":true,"paused_until":0}"#.to_vec(),
+        ..Default::default()
+    };
+    assert!(plugin_event_delivery_allowed(&plugin, &event) && plugin_event_delivery_allowed(&event_plugin("other", &[]), &event));
+    for (topic, r#match) in [(PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED, ""), ("readonly", PLUGIN_EVENT_MATCH_PREFIX)] {
+        let mut spec = PluginEventSubscription { id: "ro".to_string(), topic: topic.to_string(), r#match: r#match.to_string(), ..Default::default() };
+        normalize_plugin_event_subscription(&plugin, &mut spec).unwrap_or_else(|err| panic!("{topic}: {err:#}"));
+    }
+    assert!(!valid_plugin_system_event_subscription_topic("readonly.other", ""));
+
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "readonly_sink",
+        r#"{"api_version":"v1","id":"readonly_sink","name":"Read-only Sink","version":"1.0.0","kind":"control","actions":[{"id":"host","runtime_update":"runtime_apply"}],"control":{"main":"control.js","permissions":["event","kv","plugin.register","worker"]}}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "readonly_sink",
+        r#"
+events.subscribe({id: 'ro', topic: 'readonly.changed'});
+exports.onEvent = function (ctx) { kv.set('last_event', {topic: ctx.event.topic, payload: ctx.event.payload}); };
+exports.onAction = function () { var h = plugin.host(); kv.set('host', {read_only: h.read_only, paused_until: h.read_only_paused_until}); };
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let host = |rt: &PluginControlManager| {
+        let plugin = load_test_plugin_by_id(&cfg, "readonly_sink");
+        rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
+        kv_data(&db, "readonly_sink", "host").expect("host")
+    };
+    // Not wired: off.
+    assert_eq!(host(&rt), r#"{"paused_until":0,"read_only":false}"#);
+    let state = TempDir::new();
+    let mode = ReadOnlyMode::in_dir(&state.0.to_string_lossy());
+    rt.set_read_only_mode(Arc::clone(&mode));
+    let snapshot = rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    assert!(snapshot.state_for("readonly_sink").is_some_and(|state| state.error.is_empty()), "{snapshot:?}");
+    write_read_only_file(mode.path(), &ReadOnlyRecord { enabled: true, ..Default::default() }).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let record = kv_record(&db, "readonly_sink", "last_event");
+        assert_contains_all(&record, &[r#""topic":"readonly.changed""#, r#""read_only":true"#, r#""paused_until":0"#]);
+    }
+    mode.invalidate();
+    assert_eq!(host(&rt), r#"{"paused_until":0,"read_only":true}"#);
+    let until = veer_gocompat::time::GoTime::now().unix_sec() + 3600;
+    write_read_only_file(mode.path(), &ReadOnlyRecord { enabled: true, paused_until: until, ..Default::default() }).unwrap();
+    mode.invalidate();
+    assert_eq!(host(&rt), format!(r#"{{"paused_until":{until},"read_only":false}}"#));
+    #[cfg(target_os = "linux")]
+    wait_until("the pause event", Duration::from_secs(3), || {
+        kv_data(&db, "readonly_sink", "last_event").is_some_and(|record| record.contains(&format!(r#""paused_until":{until}"#)))
+    });
+}
+
 /// Go TestPluginNetworkEventRequiresAccessToEveryReferencedInterface.
 #[test]
 fn network_event_requires_access_to_every_referenced_interface() {
