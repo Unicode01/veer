@@ -26,6 +26,10 @@ test('UPnP manifest pins the page by its hash and declares dedicated worker & co
   assert.ok(manifest.compatibility.features.includes('plans.core.v1'));
   assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
   assert.ok(register.resources.some((r) => r.id === 'forward_rule_plans'));
+  const roSub = register.subscriptions.find((s) => s.topic === 'readonly.changed');
+  assert.ok(roSub, 'readonly.changed subscription must be declared');
+  assert.equal(roSub.handler, 'onReadOnlyChange');
+  assert.deepEqual(roSub.when, { feature: 'control.read_only_events.v1' });
 
   assert.deepEqual(register.ui.actions, ['status', 'interfaces', 'revoke_mapping', 'clear_mappings']);
   const actions = new Map(register.actions.map((a) => [a.id, a]));

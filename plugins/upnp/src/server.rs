@@ -47,6 +47,7 @@ pub struct LanEndpoint {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub settings: Settings,
+    pub host_read_only: bool,
     pub udn: String,
     pub wan_ip: Option<Ipv4Addr>,
     pub wan_connected: bool,
@@ -111,6 +112,7 @@ pub struct ServerSnapshot {
 
 pub enum Control {
     Configure(Box<ServerConfig>, Reply<ServerStatus>),
+    SetHostReadOnly(bool, Reply<()>),
     SyncMappings(Vec<Mapping>, Reply<()>),
     Snapshot(Reply<ServerSnapshot>),
 }
@@ -208,6 +210,12 @@ impl Server {
                     Control::Configure(cfg, reply) => {
                         let status = self.configure(*cfg);
                         reply.send(status);
+                    }
+                    Control::SetHostReadOnly(read_only, reply) => {
+                        if let Some(cfg) = &mut self.config {
+                            cfg.host_read_only = read_only;
+                        }
+                        reply.send(());
                     }
                     Control::SyncMappings(list, reply) => {
                         self.mappings.clear();
@@ -741,6 +749,10 @@ impl Server {
         cfg: &ServerConfig,
         now_ms: u64,
     ) -> Vec<u8> {
+        if cfg.host_read_only {
+            self.stats.mappings_rejected += 1;
+            return soap_err(ERR_ACTION_FAILED, "Router is in read-only mode");
+        }
         if cfg.settings.soap_read_only {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_ACTION_FAILED, "UPnP service is in read-only mode");
@@ -838,6 +850,10 @@ impl Server {
         peer_ip: Ipv4Addr,
         cfg: &ServerConfig,
     ) -> Vec<u8> {
+        if cfg.host_read_only {
+            self.stats.mappings_rejected += 1;
+            return soap_err(ERR_ACTION_FAILED, "Router is in read-only mode");
+        }
         if cfg.settings.soap_read_only {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_ACTION_FAILED, "UPnP service is in read-only mode");

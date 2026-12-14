@@ -312,12 +312,21 @@
           "topic": "resource.changed",
           "handler": "onRecordEvent",
           "queue_size": 16
+        },
+        {
+          "id": "upnp_readonly",
+          "topic": "readonly.changed",
+          "handler": "onReadOnlyChange",
+          "queue_size": 16,
+          "when": {
+            "feature": "control.read_only_events.v1"
+          }
         }
       ],
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "603f62f1b66ebf6989e51f571fea7a2c5454fd5f34b1fc88ac8cde63b07c0264",
+        "sha256": "350c7317886afa50f44b44e4012539790a3a14efc796ad112a73df0a73ee4a16",
         "page": "upnp",
         "page_title": "UPnP",
         "resources": [

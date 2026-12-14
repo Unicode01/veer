@@ -96,6 +96,8 @@
           'action.clearAll': '清空全部映射',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'hint.security': '建议保持“安全模式”开启，并把端口白名单限制在 1024 以上，避免特权端口被内网程序映射。',
+          'notice.hostReadOnly': '宿主只读模式已开启：UPnP 后台服务已实时暂停局域网 SOAP 端口映射增删，查询保持可用。',
+          'notice.soapReadOnly': '已开启 SOAP 只读模式：局域网客户端的端口映射增删请求将被拒绝。',
           'confirm.revokeTitle': '撤销端口映射',
           'confirm.revokeMessage': '确定撤销 {{proto}} 公网端口 {{port}} 的映射吗？',
           'confirm.clearTitle': '清空全部映射',
@@ -165,6 +167,8 @@
           'action.clearAll': 'Clear All',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'hint.security': 'Keep Secure Mode enabled and restrict port ranges to >= 1024 to prevent LAN apps from claiming privileged ports.',
+          'notice.hostReadOnly': 'Host read-only mode is active: the UPnP service thread has paused LAN SOAP mapping changes while queries remain available.',
+          'notice.soapReadOnly': 'SOAP read-only mode is enabled: LAN client port mapping mutations are rejected.',
           'confirm.revokeTitle': 'Revoke Port Mapping',
           'confirm.revokeMessage': 'Revoke {{proto}} external port {{port}} mapping now?',
           'confirm.clearTitle': 'Clear All Mappings',
@@ -495,6 +499,11 @@
         warningsWrap.textContent = '';
         const warnings = Array.isArray(st.warnings) ? st.warnings.slice() : [];
         if (st.ssdp_error) warnings.push('SSDP: ' + st.ssdp_error);
+        if (st.host_read_only || readOnly()) {
+          warnings.unshift(T('notice.hostReadOnly'));
+        } else if (st.soap_read_only) {
+          warnings.unshift(T('notice.soapReadOnly'));
+        }
         warnings.forEach(function (w) {
           warningsWrap.appendChild(F.h('p', { className: 'upnp-note', text: w }));
         });

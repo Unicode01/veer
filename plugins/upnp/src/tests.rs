@@ -394,3 +394,192 @@ fn soap_read_only_mode_rejects_mutations_and_service_panic_schedules_restart() {
     h.deactivate().unwrap();
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
 }
+
+#[test]
+fn host_read_only_startup_and_live_events_cooperate_with_soap_read_only() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
+    let env = TestEnv::new();
+    env.fake.set_read_only(true, 0);
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.55"}));
+    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "soap_read_only": false,
+            "allowed_external_ports": ["10000-20000"],
+            "allowed_internal_ports": ["10000-20000"]
+        }),
+        true,
+    );
+
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+
+    // 1. Startup reads plugin.host().read_only == true and blocks SOAP AddPortMapping immediately
+    let st = env.fake.data("status", "default");
+    assert_eq!(st["host_read_only"], true);
+    assert_eq!(st["soap_read_only"], false);
+    assert_eq!(st["effective_read_only"], true);
+    assert_eq!(st["read_only_paused_until"], 0);
+    let addr: SocketAddr = st["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+
+    // Queries still work in host read-only mode
+    let ext = soap_call(addr, "GetExternalIPAddress", "");
+    assert!(ext.contains("<NewExternalIPAddress>203.0.113.55</NewExternalIPAddress>"));
+
+    // AddPortMapping is rejected with router read-only error
+    let blocked_add = soap_call(
+        addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15010</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>15010</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>blocked</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(blocked_add.contains("<errorCode>501</errorCode>"));
+    assert!(blocked_add.contains("Router is in read-only mode"));
+
+    // 2. Host pauses read-only (`veer readonly off --for ...`) -> readonly.changed lifts SOAP block in-place without rebinding!
+    env.fake.set_read_only(false, 1_700_000_600);
+    assert_eq!(h.emit("readonly.changed", json!({"read_only": false, "paused_until": 1_700_000_600})).unwrap(), 1);
+    let st_paused = env.fake.data("status", "default");
+    assert_eq!(st_paused["host_read_only"], false);
+    assert_eq!(st_paused["effective_read_only"], false);
+    assert_eq!(st_paused["read_only_paused_until"], 1_700_000_600);
+    // Listener socket stayed bound on the exact same ephemeral port (no teardown/rebind!)
+    assert_eq!(st_paused["listeners"][0]["address"].as_str().unwrap(), addr.to_string());
+
+    let ok_add = soap_call(
+        addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15010</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>15010</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>allowed</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(ok_add.contains("200 OK"));
+    wait_for_post(&env.fake, 1);
+    let post = env.fake.posts().last().unwrap().clone();
+    h.run(MsgKind::Wake, "onWake", json!({"payload": post})).unwrap();
+    assert!(env.fake.record("forward_rule_plans", "upnp_udp_15010").is_some());
+
+    // 3. Pause expires -> readonly.changed re-locks SOAP both for AddPortMapping and DeletePortMapping
+    env.fake.set_read_only(true, 0);
+    assert_eq!(h.emit("readonly.changed", json!({"read_only": true, "paused_until": 0})).unwrap(), 1);
+    let st_relocked = env.fake.data("status", "default");
+    assert_eq!(st_relocked["host_read_only"], true);
+    assert_eq!(st_relocked["effective_read_only"], true);
+    assert_eq!(st_relocked["read_only_paused_until"], 0);
+    assert_eq!(st_relocked["mapping_count"], 1);
+    assert_eq!(st_relocked["listeners"][0]["address"].as_str().unwrap(), addr.to_string());
+
+    let blocked_del = soap_call(
+        addr,
+        "DeletePortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15010</NewExternalPort><NewProtocol>UDP</NewProtocol>",
+    );
+    assert!(blocked_del.contains("<errorCode>501</errorCode>"));
+    assert!(blocked_del.contains("Router is in read-only mode"));
+    assert!(env.fake.record("forward_rule_plans", "upnp_udp_15010").is_some());
+
+    // 4. Cooperation with settings.soap_read_only: when both are enabled, turning host read-only off keeps SOAP locked!
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "soap_read_only": true,
+            "allowed_external_ports": ["10000-20000"],
+            "allowed_internal_ports": ["10000-20000"]
+        }),
+        true,
+    );
+    h.reconcile().unwrap();
+    let addr2: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+
+    env.fake.set_read_only(false, 0);
+    assert_eq!(h.emit("readonly.changed", json!({"read_only": false, "paused_until": 0})).unwrap(), 1);
+    let st_coop = env.fake.data("status", "default");
+    assert_eq!(st_coop["host_read_only"], false);
+    assert_eq!(st_coop["soap_read_only"], true);
+    assert_eq!(st_coop["effective_read_only"], true);
+
+    let still_blocked = soap_call(
+        addr2,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15020</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>15020</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>soap-ro</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(still_blocked.contains("<errorCode>501</errorCode>"));
+    assert!(still_blocked.contains("UPnP service is in read-only mode"));
+
+    // 5. Batched readonly.changed events apply the latest state in the batch
+    let batch_ctx = json!({
+        "events": [
+            {"topic": "readonly.changed", "payload": {"read_only": true, "paused_until": 0}},
+            {"topic": "readonly.changed", "payload": {"read_only": false, "paused_until": 1_800_000_000}}
+        ]
+    });
+    h.run(MsgKind::Event, "onReadOnlyChange", batch_ctx).unwrap();
+    let st_batch = env.fake.data("status", "default");
+    assert_eq!(st_batch["host_read_only"], false);
+    assert_eq!(st_batch["read_only_paused_until"], 1_800_000_000);
+
+    h.deactivate().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
+fn host_read_only_guards_raced_wake_and_updates_disabled_status() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.66"}));
+    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "allowed_external_ports": ["10000-20000"],
+            "allowed_internal_ports": ["10000-20000"]
+        }),
+        true,
+    );
+
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+
+    // Client adds mapping while writable, generating a queued `mappings_changed` wake.
+    let add_ok = soap_call(
+        addr,
+        "AddPortMapping",
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>15030</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>15030</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>raced</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+    );
+    assert!(add_ok.contains("200 OK"));
+    wait_for_post(&env.fake, 1);
+    let raced_post = env.fake.posts().last().unwrap().clone();
+
+    // Host flips read-only ON before the queued wake is dispatched.
+    assert_eq!(h.emit("readonly.changed", json!({"read_only": true, "paused_until": 0})).unwrap(), 1);
+    h.run(MsgKind::Wake, "onWake", json!({"payload": raced_post})).unwrap();
+
+    // Neither forward_rule_plans nor persisted mappings may be mutated, and service memory rolls back.
+    assert!(env.fake.record("forward_rule_plans", "upnp_udp_15030").is_none());
+    assert!(env.fake.record("mappings", "upnp_udp_15030").is_none());
+    assert_eq!(h.query("status", json!({}))["mappings"].as_array().unwrap().len(), 0);
+
+    // When plugin is disabled, readonly.changed still refreshes disabled status fields cleanly.
+    env.fake.put_record("settings", "default", json!({"enabled": false}), true);
+    h.reconcile().unwrap();
+    assert_eq!(h.emit("readonly.changed", json!({"read_only": false, "paused_until": 1_750_000_000})).unwrap(), 1);
+    let disabled = env.fake.data("status", "default");
+    assert_eq!(disabled["state"], "disabled");
+    assert_eq!(disabled["host_read_only"], false);
+    assert_eq!(disabled["read_only_paused_until"], 1_750_000_000);
+    assert_eq!(disabled["effective_read_only"], false);
+
+    h.deactivate().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}

@@ -56,6 +56,9 @@ pub struct Upnp {
     restarts: u64,
     active_wan_iface: String,
     active_wan_ip: Option<Ipv4Addr>,
+    host_read_only: bool,
+    read_only_paused_until: u64,
+    host_ro_probed: bool,
     last_stats: ServerStats,
     last_status: ServerStatus,
 }
@@ -70,6 +73,9 @@ impl Plugin for Upnp {
             restarts: 0,
             active_wan_iface: String::new(),
             active_wan_ip: None,
+            host_read_only: false,
+            read_only_paused_until: 0,
+            host_ro_probed: false,
             last_stats: ServerStats::default(),
             last_status: ServerStatus { ssdp_bound: None, ssdp_error: String::new(), listeners: Vec::new() },
         })
@@ -103,6 +109,10 @@ impl Plugin for Upnp {
                 }
                 Ok(Outcome::Done)
             }
+            "onReadOnlyChange" => {
+                self.on_read_only_change(host, ctx)?;
+                Ok(Outcome::Done)
+            }
             "onTimer" => {
                 let name = js::text(g(g(ctx, "timer"), "name"));
                 match name.as_str() {
@@ -119,6 +129,7 @@ impl Plugin for Upnp {
                 self.service = None;
                 self.watched_interfaces.clear();
                 self.watches_wan = false;
+                self.host_ro_probed = false;
                 self.clear_all_forward_plans(host)?;
                 let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?).unwrap_or_default();
                 set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true)?;
@@ -159,6 +170,29 @@ fn concerns_external_status(ctx: &Value) -> bool {
         let resource = js::text(js::or(g(event, "resource"), g(payload, "resource_id")));
         let plugin = js::text(js::or(g(payload, "plugin_id"), g(event, "target_plugin")));
         (resource == "status" || resource == "snapshots") && plugin != PLUGIN_ID
+    })
+}
+
+fn parse_read_only_event(ctx: &Value) -> Option<(bool, u64)> {
+    let mut latest = None;
+    for event in events(ctx) {
+        let topic = js::text(g(&event, "topic"));
+        if !topic.is_empty() && topic != "readonly.changed" {
+            continue;
+        }
+        let payload = g(&event, "payload");
+        if let Some(ro) = g(payload, "read_only").as_bool() {
+            let paused = g(payload, "paused_until").as_u64().unwrap_or(0);
+            latest = Some((ro, paused));
+        }
+    }
+    if latest.is_some() {
+        return latest;
+    }
+    let payload = g(ctx, "payload");
+    g(payload, "read_only").as_bool().map(|ro| {
+        let paused = g(payload, "paused_until").as_u64().unwrap_or(0);
+        (ro, paused)
     })
 }
 
@@ -342,6 +376,65 @@ impl Upnp {
         })
     }
 
+    fn ensure_host_read_only(&mut self, host: &Host) {
+        if self.host_ro_probed {
+            return;
+        }
+        self.refresh_host_read_only(host);
+    }
+
+    fn refresh_host_read_only(&mut self, host: &Host) {
+        if let Ok(info) = host.call("plugin.host", json!([])) {
+            if js::is_object(&info) {
+                self.host_read_only = js::is_true(g(&info, "read_only"));
+                self.read_only_paused_until = g(&info, "read_only_paused_until").as_u64().unwrap_or(0);
+                self.host_ro_probed = true;
+            }
+        }
+    }
+
+    fn on_read_only_change(&mut self, host: &Host, ctx: &Value) -> Result<()> {
+        if let Some((ro, paused_until)) = parse_read_only_event(ctx) {
+            self.host_read_only = ro;
+            self.read_only_paused_until = paused_until;
+            self.host_ro_probed = true;
+        } else {
+            self.refresh_host_read_only(host);
+        }
+
+        if let Some(srv) = &self.service {
+            if srv.is_running() {
+                srv.request(CONTROL_TIMEOUT, |reply| Control::SetHostReadOnly(self.host_read_only, reply))?;
+            }
+        }
+
+        let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?).unwrap_or_default();
+        if !settings.enabled {
+            return set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true);
+        }
+
+        let now = now_ms();
+        let mapping_count = if let Some(srv) = &self.service {
+            if srv.is_running() {
+                if let Ok(snap) = srv.request(CONTROL_TIMEOUT, Control::Snapshot) {
+                    self.last_stats = snap.stats;
+                    self.last_status = snap.status;
+                    snap.mappings.into_iter().filter(|m| !m.is_expired(now)).count()
+                } else {
+                    load_persisted_mappings(host, now)?.len()
+                }
+            } else {
+                load_persisted_mappings(host, now)?.len()
+            }
+        } else {
+            load_persisted_mappings(host, now)?.len()
+        };
+        let mut warnings = Vec::new();
+        check_firewall_warnings(host, &self.active_wan_iface, &mut warnings);
+        let status = self.build_running_status(&settings, mapping_count, &warnings);
+        set_record_if_changed(host, "status", RECORD_KEY, &status, true)
+    }
+
     fn disabled_status(&self, settings: &Settings) -> Value {
         json!({
             "state": "disabled",
@@ -356,13 +449,54 @@ impl Upnp {
             "mapping_count": 0,
             "max_mappings": settings.max_mappings,
             "soap_read_only": settings.soap_read_only,
+            "host_read_only": self.host_read_only,
+            "read_only_paused_until": self.read_only_paused_until,
+            "effective_read_only": self.host_read_only || settings.soap_read_only,
             "restarts": self.restarts,
             "stats": self.last_stats.to_json(),
             "warnings": [],
         })
     }
 
+    fn build_running_status(&self, settings: &Settings, mapping_count: usize, warnings: &[String]) -> Value {
+        let any_listener_ok = self.last_status.listeners.iter().any(|l| l.listening);
+        let any_listener_err = self.last_status.listeners.iter().any(|l| !l.listening);
+        let state = if !any_listener_ok || self.active_wan_ip.is_none() || any_listener_err || !self.last_status.ssdp_error.is_empty() {
+            "degraded"
+        } else {
+            "running"
+        };
+
+        json!({
+            "state": state,
+            "enabled": true,
+            "wan_interface": self.active_wan_iface,
+            "wan_ip": self.active_wan_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            "lan_interfaces": settings.lan_interfaces,
+            "http_port": settings.http_port,
+            "ssdp_listening": self.last_status.ssdp_bound.is_some(),
+            "ssdp_address": self.last_status.ssdp_bound.map(|a| a.to_string()).unwrap_or_default(),
+            "ssdp_error": self.last_status.ssdp_error,
+            "listeners": self.last_status.listeners.iter().map(|l| json!({
+                "interface": l.interface,
+                "address": l.address.map(|a| a.to_string()).unwrap_or_default(),
+                "listening": l.listening,
+                "error": l.error,
+            })).collect::<Vec<_>>(),
+            "mapping_count": mapping_count,
+            "max_mappings": settings.max_mappings,
+            "soap_read_only": settings.soap_read_only,
+            "host_read_only": self.host_read_only,
+            "read_only_paused_until": self.read_only_paused_until,
+            "effective_read_only": self.host_read_only || settings.soap_read_only,
+            "restarts": self.restarts,
+            "stats": self.last_stats.to_json(),
+            "warnings": warnings,
+        })
+    }
+
     fn reconcile(&mut self, host: &Host) -> Result<()> {
+        self.ensure_host_read_only(host);
         let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?)?;
         let now = now_ms();
         if !settings.enabled {
@@ -412,6 +546,7 @@ impl Upnp {
 
         let srv_cfg = ServerConfig {
             settings: settings.clone(),
+            host_read_only: self.host_read_only,
             udn,
             wan_ip,
             wan_connected,
@@ -466,10 +601,22 @@ impl Upnp {
         let Some(srv) = &self.service else {
             return Ok(());
         };
+        let now = now_ms();
+        if self.host_read_only || settings.soap_read_only {
+            let persisted = load_persisted_mappings(host, now)?;
+            srv.request(CONTROL_TIMEOUT, |reply| Control::SyncMappings(persisted.clone(), reply))?;
+            if let Ok(snap) = srv.request(CONTROL_TIMEOUT, Control::Snapshot) {
+                self.last_stats = snap.stats;
+                self.last_status = snap.status;
+            }
+            let mut warnings = Vec::new();
+            check_firewall_warnings(host, &self.active_wan_iface, &mut warnings);
+            let status = self.build_running_status(&settings, persisted.len(), &warnings);
+            return set_record_if_changed(host, "status", RECORD_KEY, &status, true);
+        }
         let snap: ServerSnapshot = srv.request(CONTROL_TIMEOUT, Control::Snapshot)?;
         self.last_stats = snap.stats;
         self.last_status = snap.status;
-        let now = now_ms();
         let active: Vec<Mapping> = snap.mappings.into_iter().filter(|m| !m.is_expired(now)).collect();
         let mut warnings = Vec::new();
         check_firewall_warnings(host, &self.active_wan_iface, &mut warnings);
@@ -561,37 +708,7 @@ impl Upnp {
             None => host.timer_clear(EXPIRY_TIMER)?,
         }
 
-        let any_listener_ok = self.last_status.listeners.iter().any(|l| l.listening);
-        let any_listener_err = self.last_status.listeners.iter().any(|l| !l.listening);
-        let state = if !any_listener_ok || self.active_wan_ip.is_none() || any_listener_err || !self.last_status.ssdp_error.is_empty() {
-            "degraded"
-        } else {
-            "running"
-        };
-
-        let status = json!({
-            "state": state,
-            "enabled": true,
-            "wan_interface": self.active_wan_iface,
-            "wan_ip": self.active_wan_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-            "lan_interfaces": settings.lan_interfaces,
-            "http_port": settings.http_port,
-            "ssdp_listening": self.last_status.ssdp_bound.is_some(),
-            "ssdp_address": self.last_status.ssdp_bound.map(|a| a.to_string()).unwrap_or_default(),
-            "ssdp_error": self.last_status.ssdp_error,
-            "listeners": self.last_status.listeners.iter().map(|l| json!({
-                "interface": l.interface,
-                "address": l.address.map(|a| a.to_string()).unwrap_or_default(),
-                "listening": l.listening,
-                "error": l.error,
-            })).collect::<Vec<_>>(),
-            "mapping_count": mappings.len(),
-            "max_mappings": settings.max_mappings,
-            "soap_read_only": settings.soap_read_only,
-            "restarts": self.restarts,
-            "stats": self.last_stats.to_json(),
-            "warnings": warnings,
-        });
+        let status = self.build_running_status(settings, mappings.len(), warnings);
         set_record_if_changed(host, "status", RECORD_KEY, &status, true)?;
         Ok(())
     }
@@ -613,6 +730,7 @@ impl Upnp {
     }
 
     fn action_status(&mut self, host: &Host) -> Result<Value> {
+        self.ensure_host_read_only(host);
         let now = now_ms();
         let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?)?;
         let mappings = if let Some(srv) = &self.service {

@@ -18,13 +18,16 @@
 - **安全模式（`secure_mode` 默认开启）**：只允许客户端为自身来源 IPv4 申请或删除映射，防止内网主机篡改其他设备的端口映射。
 - **网段与端口白名单**：默认拒绝特权端口（白名单 `1024-65535`），客户端来源须落在 `allowed_client_cidrs`（留空则自动限制为绑定 LAN 接口所在子网）。
 - **租约收敛**：默认不允许永久租约（`allow_permanent_lease=false` 时将 `NewLeaseDuration=0` 规范为 `default_lease_seconds`，并将超长租约截断为 `max_lease_seconds`）。
-- **只读模式**：
+- **只读模式（含 SDK v32 `control.read_only_events.v1`）**：
   - 宿主只读模式自动拦截 `settings` 写操作及 `revoke_mapping` / `clear_mappings` 动作（返回 423），插件 handler 亦做防御性 `msg.request_read_only()` 校验；`status` / `interfaces` 保持可用。
-  - 配置项提供 `soap_read_only` 开关，可在需要时拒绝所有局域网 SOAP 增删请求并保留查询。
+  - 启动首轮 `onReconcile`（及 `status` 查询兜底）通过 `plugin.host()` 读取初始 `read_only` 与 `read_only_paused_until` 标志，并通过条件订阅 `readonly.changed`（`when.feature = "control.read_only_events.v1"`，兼容 v32 之前的宿主）实时接收 `veer readonly on/off` 以及 `veer readonly off --for` 暂停开始/到期通知。
+  - `onReadOnlyChange` 通过轻量控制消息 `Control::SetHostReadOnly` **原地更新**运行中 `ServiceThread` 的 `host_read_only` 状态，无需重建 SSDP/HTTP 监听套接字；同时在 `pull_and_sync_from_service` 中防御性回滚只读切换瞬间可能竞态投递的 `mappings_changed` 唤醒，防止写入 `forward_rule_plans`。
+  - 与 `settings.soap_read_only` 协同生效：`effective_read_only = host_read_only || settings.soap_read_only`；任一为真时拒绝所有局域网 SOAP `AddPortMapping` / `DeletePortMapping`（并区分返回 `"Router is in read-only mode"` 与 `"UPnP service is in read-only mode"`），而 SSDP 发现与 SOAP 只读查询（`GetExternalIPAddress`、`GetStatusInfo`、枚举映射）保持可用；`status` 资源与 WebUI 同步展示宿主只读与 SOAP 只读状态。
 
 ## 3. 宿主 SDK / 跨插件缺口记录
 
-以下能力受限于当前宿主 SDK 或现有防火墙插件接口，已在文档中列明且不改动 `crates/`：
+> 说明：原记录的「宿主只读状态通知到后台服务线程」缺口已由宿主 SDK v32（`control.read_only_events.v1`：`plugin.host().read_only` / `read_only_paused_until` 与 `readonly.changed` 系统事件）完全补齐并完成接入。
 
-1. **宿主只读状态通知到后台服务线程**：当前 `plugin.host()` 未暴露全局只读标志，且没有 `readonly.changed` 系统事件；因此后台 `ServiceThread` 无法在未收到 `onAction` 时自动获知 `veer readonly on`。插件通过 `settings.soap_read_only` 提供显式 SOAP 只读开关。
-2. **防火墙动态按端口临时放行**：`plugins/firewall` 的端口规则采用草稿→应用→确认/回滚模型，未暴露跨插件动态单端口临时放行 action（仅开放 IP 集合 `set_add`/`set_del`）。当前 `upnp` 通过只读检查 `firewall/snapshots/applied` 在 WAN 口存在默认拒绝策略时在状态中发出明确告警，提示管理员放行 UPnP 公网端口白名单段。
+以下能力仍受限于现有防火墙插件跨插件接口，已在文档中列明且不改动 `crates/`：
+
+1. **防火墙动态按端口临时放行**：`plugins/firewall` 的端口规则采用草稿→应用→确认/回滚模型，未暴露跨插件动态单端口临时放行 action（仅开放 IP 集合 `set_add`/`set_del`）。当前 `upnp` 通过只读检查 `firewall/snapshots/applied` 在 WAN 口存在默认拒绝策略时在状态中发出明确告警，提示管理员放行 UPnP 公网端口白名单段。
