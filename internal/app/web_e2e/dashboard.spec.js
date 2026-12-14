@@ -2241,6 +2241,59 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
 });
 
+test('diagnostics notes the module build Veer runs after a kernel upgrade', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const release = '7.0.14-29-pve';
+  const headers = `kernel headers for ${release} not found in /lib/modules/${release}/build (install proxmox-headers-${release})`;
+  let helper = {
+    name: 'veer_kfuncs', compiled: true, loaded: false, available: false, module_installed: false, kernel_release: release,
+    module_path: `/opt/veer/kernel/${release}/veer_kfuncs.ko`, other_module_releases: ['6.17.13-3-pve'], dkms_version: '1.3.0-5c1e9a07',
+    reason: `no veer_kfuncs.ko for running kernel ${release}; Veer is building it in the background`,
+    rebuild_command: '/opt/veer/veer kfuncs build',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'building', source: '5c1e9a07' }
+  };
+  const runtime = () => ({
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 0, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: [],
+    kernel_capabilities: { os: 'linux', arch: 'amd64', kernel_release: release },
+    kernel_helper_module: helper
+  });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime() }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {
+    kernel_release: release, accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0,
+    scanned_fds: 0, maps: [], cpu: { bpf_stats_enabled: false }
+  } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const zh = testInfo.project.name.startsWith('desktop');
+  const note = page.locator('#kernelRuntimeSummary .kernel-runtime-note').filter({ hasText: release });
+  await expect(note).toHaveCount(1);
+  await expect(note).toContainText(zh ? '正在后台编译' : 'building it in the background');
+  await expect(note).not.toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-building.png') });
+
+  // Failed for want of headers: the reason and the command to run by hand,
+  // also with no module installed for any other kernel (DKMS opted in).
+  helper = Object.assign({}, helper, {
+    other_module_releases: [], reason: `no veer_kfuncs.ko for running kernel ${release}; the automatic build failed: ${headers}`,
+    auto_build: { kernel_release: release, origin: 'boot', state: 'failed', source: '5c1e9a07', headers_missing: true, reason: headers }
+  });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toContainText(headers);
+  await expect(note).toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-failed.png') });
+
+  // Loaded after the hot restart: no note.
+  helper = Object.assign({}, helper, { loaded: true, available: true, module_installed: true, reason: '',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'built', source: '5c1e9a07' } });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toHaveCount(0);
+});
+
 test('devices page shows rates from two samples, connections and host names as text', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const zh = testInfo.project.name.startsWith('desktop');

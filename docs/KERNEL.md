@@ -70,7 +70,34 @@ systemctl restart veer   # OpenRC: rc-service veer restart
 
 也可以在重启前为待启动内核预构建：`--kernel <release>` 加上该内核的 `--vmlinux-btf`（例如调试包中的 vmlinux），`--kdir` 指定非默认 build tree；或在其他主机构建后放入上传目录的 `kernel/<release>/` 交给 deploy 安装。
 
-Veer 不在启动时自动编译：那需要在主机上常驻工具链和匹配 headers，会拖慢开机联网；跨大版本时编译和 probe 通过也不代表 GRO/skb 语义未变，升级大版本前仍应在测试机运行 `scripts/verify-kernel-module.sh`。
+默认不自动编译：那需要在主机上常驻工具链和匹配 headers。需要时用下一节的 `veer kfuncs dkms install` 打开。跨大版本时编译和 probe 通过也不代表 GRO/skb 语义未变，升级大版本前仍应在测试机运行 `scripts/verify-kernel-module.sh`。
+
+### 内核升级后自动重编（DKMS）
+
+```sh
+apt install dkms proxmox-default-headers   # Debian/Ubuntu 用 linux-headers-amd64 / linux-headers-generic
+veer kfuncs dkms install                   # 取消: veer kfuncs dkms remove
+```
+
+`install` 把二进制内嵌的模块源码登记到 DKMS（`/usr/src/veer_kfuncs-<版本>/`），在 Veer 目录写下 `kernel/dkms.json`，再让 DKMS 为当前内核构建一次，整条链在这时就验证过。headers 元包让每个新内核都带上自己的 headers。之后内核升级分两步：
+
+1. **装新内核时（DKMS）**：DKMS 运行源码目录里的 `dkms-build.sh`，它调用 Veer 二进制 `veer kfuncs build --dkms-output`，用二进制内嵌的源码（与它的 ABI probe 一致）为新内核编译。新内核还没启动，拿不到它的 BTF：只有 headers 带 vmlinux，或者找得到该内核的 vmlinux（`/usr/lib/debug/boot/vmlinux-<版本>`、`/usr/lib/debug/lib/modules/<版本>/vmlinux`、`/boot/vmlinux-<版本>`）时，编出带 BTF 的模块并装进 Veer 目录，新内核一启动就能用。否则这次只检查源码能否在新内核上编过，结果记在 `kernel/<版本>/auto-build.json`。编译失败时装一个不会加载的占位模块，DKMS 照常完成：可选模块不应挡住内核升级。DKMS 装进 `/lib/modules/<版本>/updates/dkms/` 的那份 Veer 从不加载。
+2. **开机后（主路径）**：daemon 照常启动，当前内核没有模块就用基础数据面，联网不等编译。就绪 10 秒后，若当前内核没有模块、也没有已加载的模块，daemon 在后台线程以 nice 19 运行与 `veer kfuncs build` 相同的构建（BTF 取自运行中内核），装进 Veer 目录后写热重启标记并正常退出；服务管理器（systemd `Restart=always`、OpenRC supervise-daemon）把它拉起，新进程热启动并加载模块，连接与内核 NAT 状态保留。新进程就绪后删除这次写的标记。
+
+失败（没有 headers、编译或生成 BTF 失败）时原因写进 `kernel/<版本>/auto-build.json`，`GET /api/kernel/runtime` 的 `kernel_helper_module.auto_build`、`veer kfuncs status` 和 WebUI 内核运行时页显示它和重建命令。同一份源码在同一内核上开机构建失败过就不再自动重试，免得每次启动都编译；失败原因是缺 headers 而现在已经装上时例外。手动 `veer kfuncs build` 随时可以。
+
+- DKMS 包名 `veer_kfuncs`，版本 `<MODULE_VERSION>-<源码 SHA-256 前 8 位>`。重新登记先移除 Veer 登记过的旧版本，只认带 `.veer` 签名文件的源码目录。`remove` 取消登记、删除源码目录和 `kernel/dkms.json`，已装进 Veer 目录的模块保留。
+- `kernel/dkms.json` 存在时 deploy.sh 给服务加 `CAP_SYS_MODULE` 并准备 `/run/veer-kfuncs`；更新 Veer 后源码变了时运行 `veer kfuncs dkms install --refresh` 重新登记（不编译）。在从未装过模块的主机上第一次 `install` 后，重新部署一次服务才有加载模块的权限；在那之前 daemon 照样在后台编好模块，但不为它热重启，日志说明原因。
+- 自行重启需要服务管理器在进程退出后拉起它，并配置了热重启标记（`VEER_HOT_RESTART_MARKER`，deploy.sh 的单元都有）；否则 daemon 只记录“已编好，重启 Veer 后加载”。
+- Veer 二进制被移走后 `dkms-build.sh` 直接编登记时的源码（不带 BTF），仍不会让内核安装失败。
+- 在开机时运行 `dkms autoinstall` 的发行版（如 Fedora 的 dkms.service），装内核时没编过的内核会在开机联网前编译一次；Debian/Ubuntu/PVE 只在装内核时运行。
+
+验收脚本 `scripts/kfuncs-box/run.sh`（真实 dkms，netns 中的 Egress NAT 和一条 20 ms 一次的 TCP 流，服务管理器用 3 秒后拉起的循环模拟）。2026-12-14 在测试机（Debian 12，6.12.117 cloud，4 核，dkms 3.0.10）60/60 通过：
+
+- `dkms install` 7.1 秒，为运行中内核编出带 BTF 的模块并交给 Veer；另一个已装内核 6.12.74 的 headers 带 vmlinux 时同样交给 Veer，拿掉 vmlinux 后只做编译检查（记录 `checked`，Veer 目录里没有它的模块）。去掉 Veer 二进制时 `dkms-build.sh` 编登记的源码；源码编不过或 Veer 构建失败时都装上占位模块，退出码 0。
+- 开机路径：daemon 启动 5.0 秒后客户端经基础数据面的 NAT 连上；API 应答后 10.1 秒开始编译，编译 3.7 秒，随后以 75 退出；从退出到新进程 API 应答 8.4 秒（其中 3 秒是拉起延迟），模块已加载、标记已删、只编了一次。这条 TCP 连接始终是同一条，没有断开，tick 最长间隔 26 ms。
+- 没有 headers：记录 `failed`、`headers_missing`，API 的 `reason` 末尾带上原因，进程不重启；下次启动不再编译并在日志说明；headers 装回后再次启动即编译、热重启、加载。
+- `dkms remove` 后 dkms 中、`/usr/src`、`/lib/modules/*/updates/dkms` 都没有残留，Veer 目录里的模块保留。
 
 ## 生命周期与插件契约
 

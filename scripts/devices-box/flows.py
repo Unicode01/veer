@@ -26,6 +26,10 @@ live connections for the block check (block.sh).
                                "T" for each echo. Runs until killed.
   flows.py probe HOST PORT     a new connection: "ok MS" once its first tick
                                arrived (within 2 s), else "fail REASON".
+  flows.py follow HOST PORT    like watch, but tries to connect every 0.2 s
+                               until it works and again after each end;
+                               prints "T connected" per connection. Runs
+                               until killed.
 """
 import os
 import select
@@ -149,6 +153,33 @@ def watch(host, port):
             print("%.3f %s" % (time.time(), line.decode()), flush=True)
 
 
+def follow(host, port):
+    while True:
+        try:
+            s = socket.create_connection((host, port), timeout=0.3)
+        except OSError:
+            time.sleep(0.2)
+            continue
+        print("%.3f connected" % time.time(), flush=True)
+        s.settimeout(None)
+        buf = b""
+        while True:
+            try:
+                data = s.recv(4096)
+            except OSError as err:
+                print("%.3f end %s" % (time.time(), type(err).__name__), flush=True)
+                break
+            if not data:
+                print("%.3f end eof" % time.time(), flush=True)
+                break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                print("%.3f %s" % (time.time(), line.decode()), flush=True)
+        s.close()
+        time.sleep(0.1)
+
+
 def udpping(host, port):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     u.connect((host, port + 1))
@@ -199,6 +230,8 @@ def main():
         watch(sys.argv[2], int(sys.argv[3]))
     elif cmd == "udpping":
         udpping(sys.argv[2], int(sys.argv[3]))
+    elif cmd == "follow":
+        follow(sys.argv[2], int(sys.argv[3]))
     elif cmd == "probe":
         probe(sys.argv[2], int(sys.argv[3]))
     else:

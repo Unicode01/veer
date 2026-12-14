@@ -224,6 +224,7 @@ fn kernel_helper_fake_system(build: &Rc<RefCell<FakeBuild>>) -> KernelHelperBuil
             Ok(())
         }),
         loaded: Some(Box::new(move || loaded_build.borrow().loaded.clone())),
+        vmlinux_candidates: Box::new(|_| Vec::new()),
     }
 }
 
@@ -485,5 +486,146 @@ fn kernel_helper_cli_status_reports_the_install() {
     run_kernel_helper_cli(&args(&["--install-dir", &install_dir]), &mut stdout, &mut Vec::new()).1.unwrap();
     let text = String::from_utf8(stdout).unwrap();
     assert!(text.contains("installed:        no\n") && text.contains("loaded:           ") && !text.contains("same sources"), "{text}");
-    assert!(text.contains("other kernels:    none\n"), "{text}");
+    assert!(text.contains("other kernels:    none\n") && text.contains("dkms:             no\n") && !text.contains("automatic build"), "{text}");
+
+    // Registered with DKMS, and an automatic build failed.
+    let release = running_kernel_release().unwrap();
+    write(&kernel_helper_dkms_path(&install_dir), br#"{"package":"veer_kfuncs","version":"1.3.0-0123abcd","source_dir":"/usr/src/x"}"#);
+    let failed = crate::model::KernelHelperAutoBuildStatus {
+        kernel_release: release.clone(),
+        origin: AUTO_BUILD_ORIGIN_BOOT.into(),
+        state: AUTO_BUILD_FAILED.into(),
+        reason: "no headers".into(),
+        finished_at: "2026-12-14T02:00:00Z".into(),
+        ..Default::default()
+    };
+    write_kernel_helper_auto_build(&install_dir, &failed).unwrap();
+    let mut stdout = Vec::new();
+    run_kernel_helper_cli(&args(&["--install-dir", &install_dir]), &mut stdout, &mut Vec::new()).1.unwrap();
+    let text = String::from_utf8(stdout).unwrap();
+    assert!(text.contains("dkms:             veer_kfuncs/1.3.0-0123abcd\n"), "{text}");
+    assert!(text.contains("automatic build:  failed (boot, 2026-12-14T02:00:00Z): no headers\n"), "{text}");
+    let mut stdout = Vec::new();
+    run_kernel_helper_cli(&args(&["--json", "--install-dir", &install_dir]), &mut stdout, &mut Vec::new()).1.unwrap();
+    let mut status = KernelHelperCLIStatus::default();
+    veer_gocompat::json::unmarshal(&stdout, &mut status).unwrap();
+    assert_eq!((status.dkms_version.as_str(), status.auto_build.as_deref()), ("1.3.0-0123abcd", Some(&failed)));
+}
+
+// `--dkms-output`: a kernel whose BTF cannot be found before it boots gets a
+// build without BTF that only checks the source compiles; with its BTF the
+// module also goes to Veer's directory. Each leaves a record for the daemon
+// and the status page; a manual build supersedes it.
+#[test]
+fn dkms_builds_record_and_hand_over_only_modules_with_btf() {
+    let tmp = TempDir::new();
+    let install_dir = tmp.join("install");
+    let kdir = kernel_helper_test_kdir(&tmp);
+    let out = tmp.join("dkms/veer_kfuncs.ko");
+    std::fs::create_dir_all(filepath::dir(&out)).unwrap();
+    let source = kernel_helper_source_short_digest(FAKE_SOURCE);
+    let options = |release: &str| KernelHelperBuildOptions {
+        release: release.into(),
+        kdir: kdir.clone(),
+        install_dir: install_dir.clone(),
+        dkms_output: out.clone(),
+        ..Default::default()
+    };
+    let run = |options: &KernelHelperBuildOptions, system: &KernelHelperBuildSystem| -> (Result<()>, String) {
+        let mut stdout = Vec::new();
+        let result = build_kernel_helper_module(options, system, &mut stdout, &mut Vec::new());
+        (result, String::from_utf8(stdout).unwrap())
+    };
+
+    // No BTF of 6.12.80 anywhere: checked only, nothing for Veer.
+    let plain = fake(kernel_helper_test_module("veer_kfuncs", "6.12.80", false), None);
+    let (result, text) = run(&options("6.12.80"), &kernel_helper_fake_system(&plain));
+    result.unwrap();
+    assert!(plain.borrow().env.contains(&"VEER_KFUNCS_SKIP_BTF=1".to_string()), "{:?}", plain.borrow().env);
+    assert!(text.contains("only checks that the module compiles") && text.contains("Veer does not load it"), "{text}");
+    assert_eq!(std::fs::read(&out).unwrap(), plain.borrow().module);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o644);
+    assert!(!kernel_helper_regular_file(&kernel_helper_module_path(&install_dir, "6.12.80")));
+    let record = read_kernel_helper_auto_build(&install_dir, "6.12.80").expect("record");
+    assert!(record.origin == "dkms" && record.state == "checked" && record.source == source && !record.finished_at.is_empty(), "{record:?}");
+
+    // A vmlinux found on disk: built with BTF and handed to Veer.
+    let vmlinux = tmp.join("debug/vmlinux-6.12.80");
+    write(&vmlinux, b"vmlinux");
+    let with_btf = fake(kernel_helper_test_module("veer_kfuncs", "6.12.80", true), None);
+    let mut system = kernel_helper_fake_system(&with_btf);
+    let found = vmlinux.clone();
+    system.vmlinux_candidates = Box::new(move |release| {
+        assert_eq!(release, "6.12.80");
+        vec!["/nonexistent/vmlinux".to_string(), found.clone()]
+    });
+    let (result, text) = run(&options("6.12.80"), &system);
+    result.unwrap();
+    let env = with_btf.borrow().env.clone();
+    assert!(env.contains(&format!("VMLINUX_BTF={vmlinux}")) && !env.iter().any(|e| e.starts_with("VEER_KFUNCS_SKIP_BTF=")), "{env:?}");
+    let dest = kernel_helper_module_path(&install_dir, "6.12.80");
+    assert!(text.contains(&format!("installed {dest}")) && text.contains("Veer loads its own copy"), "{text}");
+    assert_eq!(std::fs::read(&dest).unwrap(), with_btf.borrow().module);
+    assert_eq!(read_kernel_helper_auto_build(&install_dir, "6.12.80").unwrap().state, "built");
+    // Again with Veer's copy in place: DKMS still gets a fresh build.
+    let (result, text) = run(&options("6.12.80"), &system);
+    result.unwrap();
+    assert!(with_btf.borrow().calls == 2 && text.contains(&format!("kept {dest}")), "{text}");
+
+    // The running kernel's own BTF: neither skipped nor looked for.
+    let running = fake(kernel_helper_test_module("veer_kfuncs", "6.12.74", true), None);
+    let mut system = kernel_helper_fake_system(&running);
+    system.vmlinux_candidates = Box::new(|_| panic!("the running kernel has its BTF"));
+    run(&options(""), &system).0.unwrap();
+    assert!(!running.borrow().env.iter().any(|e| e.starts_with("VEER_KFUNCS_SKIP_BTF=") || e.starts_with("VMLINUX_BTF=")));
+
+    // A failed build, missing headers: an error and a failed record.
+    let failing = Rc::new(RefCell::new(FakeBuild { err: Some("exit status 2".into()), ..Default::default() }));
+    let err = run(&options("6.12.81"), &kernel_helper_fake_system(&failing)).0.unwrap_err();
+    assert_eq!(format!("{err:#}"), "build module: exit status 2");
+    let record = read_kernel_helper_auto_build(&install_dir, "6.12.81").unwrap();
+    assert!(record.state == "failed" && record.reason == "build module: exit status 2" && !record.headers_missing, "{record:?}");
+    let mut no_headers = options("6.12.82");
+    no_headers.kdir = tmp.join("missing");
+    let err = run(&no_headers, &kernel_helper_fake_system(&failing)).0.unwrap_err();
+    let record = read_kernel_helper_auto_build(&install_dir, "6.12.82").unwrap();
+    assert!(record.headers_missing && record.reason == format!("{err:#}") && record.reason.contains("proxmox-headers-6.12.82"), "{record:?}");
+
+    // A manual build of 6.12.81 supersedes the record.
+    let manual = fake(kernel_helper_test_module("veer_kfuncs", "6.12.81", true), None);
+    let options = KernelHelperBuildOptions { release: "6.12.81".into(), kdir: kdir.clone(), install_dir: install_dir.clone(), vmlinux_btf: vmlinux.clone(), ..Default::default() };
+    run(&options, &kernel_helper_fake_system(&manual)).0.unwrap();
+    assert!(read_kernel_helper_auto_build(&install_dir, "6.12.81").is_none());
+}
+
+// The records beside the modules: dkms.json and auto-build.json come back
+// through the install's inspection; anything else is ignored.
+#[test]
+fn inspect_reads_the_dkms_registration_and_the_build_record() {
+    let tmp = TempDir::new();
+    let install_dir = tmp.join("install");
+    let empty = inspect_kernel_helper_install(&install_dir, "6.12.74");
+    assert!(empty.dkms.is_none() && empty.auto_build.is_none() && !empty.opted_in());
+    write(&kernel_helper_dkms_path(&install_dir), br#"{"package":"veer_kfuncs","version":"1.3.0-0123abcd","source_dir":"/usr/src/veer_kfuncs-1.3.0-0123abcd"}"#);
+    let status = crate::model::KernelHelperAutoBuildStatus {
+        kernel_release: "6.12.74".into(),
+        origin: AUTO_BUILD_ORIGIN_BOOT.into(),
+        state: AUTO_BUILD_FAILED.into(),
+        reason: "no headers".into(),
+        ..Default::default()
+    };
+    write_kernel_helper_auto_build(&install_dir, &status).unwrap();
+    let install = inspect_kernel_helper_install(&install_dir, "6.12.74");
+    assert_eq!(install.dkms.as_ref().map(|d| d.version.as_str()), Some("1.3.0-0123abcd"));
+    assert_eq!(install.auto_build.as_ref(), Some(&status));
+    assert!(install.opted_in() && install.other_releases.is_empty() && !install.module_installed, "a record alone is no module: {install:?}");
+    let text = std::fs::read_to_string(kernel_helper_auto_build_path(&install_dir, "6.12.74")).unwrap();
+    assert!(text.starts_with("{\n  \"kernel_release\": \"6.12.74\",\n") && text.ends_with("}\n"), "{text}");
+    // A record for another kernel under this one's name, or a broken file: none.
+    write(&kernel_helper_auto_build_path(&install_dir, "6.12.75"), text.as_bytes());
+    assert!(inspect_kernel_helper_install(&install_dir, "6.12.75").auto_build.is_none());
+    write(&kernel_helper_dkms_path(&install_dir), b"{");
+    assert!(inspect_kernel_helper_install(&install_dir, "6.12.74").dkms.is_none());
+    assert!(write_kernel_helper_auto_build(&install_dir, &crate::model::KernelHelperAutoBuildStatus { kernel_release: "../x".into(), ..Default::default() }).is_err());
 }

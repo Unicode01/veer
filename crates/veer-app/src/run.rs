@@ -416,6 +416,9 @@ pub fn run_daemon(config_path: &str) {
     };
     log_startup_phase("start api", &phase_started_at, &startup_started_at);
     pm.set_ready(true);
+    // After a kernel upgrade: build the optional module in the background
+    // and hot-restart to load it (docs/KERNEL.md).
+    crate::kernel_module_autobuild::start_after_ready();
 
     runtime.block_on(wait_for_shutdown_signal());
 
@@ -434,6 +437,11 @@ pub fn run_daemon(config_path: &str) {
     let _ = db.close();
     drop(_context);
     runtime.shutdown_background();
+    if crate::kernel_module_autobuild::restart_requested() {
+        let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
+        log::printf!("exiting with status {code}: the service manager starts Veer again, which loads the module");
+        std::process::exit(code);
+    }
 }
 
 #[cfg(target_os = "linux")]

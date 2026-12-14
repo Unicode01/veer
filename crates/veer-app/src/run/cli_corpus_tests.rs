@@ -137,6 +137,22 @@ fn normalize_text(text: &str, work: &str, case: &Value) -> String {
 /// the kernel helper are build inputs.
 /// The top-level usage Go printed. `veer token` came after the Go daemon,
 /// so wherever Go printed this, Rust prints crate::cli_main::VEER_USAGE.
+/// Go's `veer kfuncs` usage.
+const GO_KFUNCS_USAGE: &str = "Usage:
+  veer kfuncs status [--json] [--install-dir DIR]
+  veer kfuncs build [--kernel RELEASE] [--kdir DIR] [--vmlinux-btf FILE] [--install-dir DIR] [--force]
+
+status shows whether a veer_kfuncs module is installed for the running kernel,
+and whether the loaded module was built from the installed file's sources
+(srcversion). Veer loads the file only when no module is loaded, and a hot
+restart keeps the loaded module, so a newer file needs a full restart.
+build compiles the module source embedded in this binary and installs it as
+<install-dir>/kernel/<release>/veer_kfuncs.ko. It runs as root and needs make,
+the kernel's compiler and headers, plus pahole and resolve_btfids when the
+headers cannot emit module BTF. The install directory defaults to the
+directory of this binary, which is where the daemon loads modules from.
+";
+
 const GO_VEER_USAGE: &str = r#"Usage:
   veer [--config FILE]     run the Veer daemon (the installed service does this)
   veer plugin <command>    plugin development, packaging, state backup and repositories
@@ -156,6 +172,8 @@ fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
         // `veer plugin`'s usage now also lists the commands that go through
         // the daemon.
         *text = text.replace(crate::plugin_package_cli::PLUGIN_PACKAGE_CLI_USAGE, &crate::plugin_package_cli::plugin_cli_usage());
+        // `veer kfuncs` also has `dkms` and `build --dkms-output`.
+        *text = text.replace(GO_KFUNCS_USAGE, crate::kernel_module_cli::KERNEL_HELPER_CLI_USAGE);
     }
     if case["go_panics"].as_bool() == Some(true) {
         // A Go bug fixed on purpose: `veer tls fingerprint -h` and `tls
