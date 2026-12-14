@@ -793,8 +793,14 @@ impl Server {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_CONFLICT_MAPPING, "Secure mode requires NewInternalClient to match requester IP");
         }
+        // A mapping to the router itself (its LAN address, or loopback) would
+        // open the router's own services to the WAN.
+        if cfg.lan_endpoints.iter().any(|e| e.ip == int_ip) {
+            self.stats.mappings_rejected += 1;
+            return soap_err(ERR_ACTION_FAILED, "Internal client must not be the router");
+        }
         let subnets = self.lan_subnets();
-        if !int_ip.is_loopback() && !cfg.settings.allows_client(int_ip, &subnets) {
+        if !cfg.settings.allows_client(int_ip, &subnets) {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_ACTION_FAILED, "Internal client IP is not in allowed client subnets");
         }

@@ -16,6 +16,7 @@
 ## 2. 安全边界与只读模式
 
 - **安全模式（`secure_mode` 默认开启）**：只允许客户端为自身来源 IPv4 申请或删除映射，防止内网主机篡改其他设备的端口映射。
+- **不映射到路由器自身**：无论是否开启安全模式，`NewInternalClient` 不能是路由器的 LAN 地址或回环地址（回环地址只在 LAN 子网本身就是回环网段时放行，仅测试环境如此），否则 WAN 端口会转到路由器自己的服务（面板、本机 API 等）。
 - **网段与端口白名单**：默认拒绝特权端口（白名单 `1024-65535`），客户端来源须落在 `allowed_client_cidrs`（留空则自动限制为绑定 LAN 接口所在子网）。
 - **租约收敛**：默认不允许永久租约（`allow_permanent_lease=false` 时将 `NewLeaseDuration=0` 规范为 `default_lease_seconds`，并将超长租约截断为 `max_lease_seconds`）。
 - **只读模式（含 SDK v32 `control.read_only_events.v1`）**：

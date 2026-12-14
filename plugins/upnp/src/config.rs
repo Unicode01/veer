@@ -319,8 +319,13 @@ impl Settings {
 
     /// Checks whether `client` is permitted by `allowed_client_cidrs`, or when
     /// none are configured, falls back to the bound LAN interface subnets.
+    /// Loopback addresses pass only inside a LAN subnet, which only a test
+    /// LAN on loopback has.
     pub fn allows_client(&self, client: Ipv4Addr, lan_subnets: &[Ipv4Cidr]) -> bool {
-        if client.is_unspecified() || client.is_loopback() || client.is_broadcast() || client.is_multicast() {
+        if client.is_unspecified() || client.is_broadcast() || client.is_multicast() {
+            return false;
+        }
+        if client.is_loopback() && !lan_subnets.iter().any(|c| c.contains(client)) {
             return false;
         }
         if !self.allowed_client_cidrs.is_empty() {

@@ -195,7 +195,8 @@ fn live_ssdp_soap_forward_plans_lease_expiry_and_revoke() {
 
     let env = TestEnv::new();
     env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.77"}));
-    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
     *env.firewall_snap.lock().unwrap() = Some(json!({
         "key": "applied",
         "data": {
@@ -352,11 +353,62 @@ fn live_ssdp_soap_forward_plans_lease_expiry_and_revoke() {
 }
 
 #[test]
+fn mappings_never_point_at_the_router_itself() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.20"}));
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
+    env.fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "wan_id": "default",
+            "lan_interfaces": ["br-lan"],
+            "secure_mode": false,
+            "allowed_external_ports": ["10000-20000"],
+            "allowed_internal_ports": ["10000-20000"]
+        }),
+        true,
+    );
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    let add = |client: &str, port: u16| {
+        soap_call(
+            addr,
+            "AddPortMapping",
+            &format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>"),
+        )
+    };
+    // Without secure mode a client may map another LAN address, but never
+    // the router's own: that would open the router's services to the WAN.
+    let own = add("127.0.0.2", 15040);
+    assert!(own.contains("<errorCode>501</errorCode>"), "{own}");
+    assert!(own.contains("must not be the router"), "{own}");
+    assert!(add("127.0.0.1", 15041).contains("200 OK"));
+    h.deactivate().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
+fn loopback_clients_are_allowed_only_inside_a_lan_subnet() {
+    let settings = Settings::default();
+    let lan = Ipv4Cidr::parse("192.168.1.1/24").unwrap();
+    assert!(settings.allows_client("192.168.1.20".parse().unwrap(), &[lan]));
+    assert!(!settings.allows_client("127.0.0.1".parse().unwrap(), &[lan]), "a WAN port must never reach the router's loopback");
+    let test_lan = Ipv4Cidr::parse("127.0.0.2/8").unwrap();
+    assert!(settings.allows_client("127.0.0.1".parse().unwrap(), &[test_lan]));
+}
+
+#[test]
 fn soap_read_only_mode_rejects_mutations_and_service_panic_schedules_restart() {
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
     let env = TestEnv::new();
     env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.10"}));
-    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
     env.fake.put_record(
         "settings",
         "default",
@@ -401,7 +453,8 @@ fn host_read_only_startup_and_live_events_cooperate_with_soap_read_only() {
     let env = TestEnv::new();
     env.fake.set_read_only(true, 0);
     env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.55"}));
-    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
     env.fake.put_record(
         "settings",
         "default",
@@ -533,7 +586,8 @@ fn host_read_only_guards_raced_wake_and_updates_disabled_status() {
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((None, Some(0))));
     let env = TestEnv::new();
     env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.66"}));
-    env.set_link("br-lan", &["127.0.0.1/8"], true);
+    // The router is 127.0.0.2; test clients connect from 127.0.0.1.
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
     env.fake.put_record(
         "settings",
         "default",
