@@ -1763,7 +1763,8 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(kpis).toContainText('18,432');
   await expect(kpis).toContainText('81.4%');
   await expect(kpis).toContainText('2,841 / 10,000');
-  await expect(kpis).toContainText('15.0 ms');
+  // Weighted over every group's upstreams: default 15.0 ms plus office's 31.2 ms.
+  await expect(kpis).toContainText('15.1 ms');
   await expect(kpis).toContainText('1,204');
   const listening = frame.locator('section').filter({ hasText: text('监听', 'Listening') }).filter({ has: frame.locator('table') }).first();
   await expect(listening).toContainText('fd00:1::1');
