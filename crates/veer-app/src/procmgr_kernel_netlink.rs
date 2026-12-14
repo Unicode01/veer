@@ -903,6 +903,26 @@ impl ProcessManager {
         policy.refresh_egress_targets(&matched)
     }
 
+    /// An IPv6 default route changed: the egress targets that route IPv6
+    /// look their next hops up again (not in Go). It blocks (netlink, bpf)
+    /// only while a target routes IPv6.
+    pub fn refresh_kernel_egress_routes_v6(&self) {
+        let Some(policy) = self.kernel_runtime.as_deref().and_then(|runtime| runtime.as_policy()) else {
+            return;
+        };
+        if !policy.routes_egress_ipv6() {
+            return;
+        }
+        // Not while a reconcile sets and applies new targets.
+        let refresh = {
+            let _redistribute = self.redistribute_mu.lock();
+            policy.refresh_egress_routes_v6()
+        };
+        if !refresh.changed.is_empty() {
+            log::printf!("kernel dataplane retry: route change observed, {}", refresh.changed.join("; "));
+        }
+    }
+
     /// Go `observeKernelIncrementalRetry`: records an attempted incremental
     /// retry for the runtime view.
     pub fn observe_kernel_incremental_retry(&self, now: GoTime, result: &KernelIncrementalRetryResult) {

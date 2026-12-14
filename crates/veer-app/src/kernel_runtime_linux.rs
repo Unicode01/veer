@@ -587,6 +587,7 @@ pub struct KernelCollectionPieces<'a> {
     pub policy: Option<&'a Map>,
     pub policy_accounting: Option<&'a Map>,
     pub egress_targets_v4: Option<&'a Map>,
+    pub egress_targets_v6: Option<&'a Map>,
     pub rules_v4: Option<&'a Map>,
     pub rules_v6: Option<&'a Map>,
     pub flows_v4: Option<&'a Map>,
@@ -931,6 +932,10 @@ pub struct TcRuntimeState {
     /// targets.
     pub egress_target_flows_checked: bool,
     pub egress_target_error_log: BTreeSet<String>,
+    /// Whether the kernel holds no IPv6 routing of egress targets
+    /// (crate::kernel_egress_route_v6_linux): false until the first sync
+    /// after a start checked it.
+    pub egress_routes_v6_clean: bool,
     /// Called with each new collection before its programs attach
     /// (crate::device_table); set only while the terminal table is on.
     pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
@@ -956,6 +961,9 @@ pub struct LinuxKernelRuleRuntime {
     /// them without waiting for a reconcile. Locked after `state`, never
     /// before it.
     pub egress_target_exits: Mutex<BTreeMap<String, bool>>,
+    /// Whether a target routes IPv6, as `state` last had its targets: the
+    /// netlink handler reads it for every IPv6 default route change.
+    pub egress_routes_v6: std::sync::atomic::AtomicBool,
 }
 
 /// Go `newTCKernelRuleRuntime`.
@@ -1010,6 +1018,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
         egress_target_exits: Mutex::new(BTreeMap::new()),
+        egress_routes_v6: std::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -2394,10 +2403,11 @@ impl TcRuntimeState {
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane rule map sync failed: {err:#}"));
         }
         // Before the programs attach, so flows kept across a restart find
-        // their targets.
+        // their targets, and the IPv6 packets that choose one its routing.
         if let Err(err) = crate::kernel_policy_linux::sync_kernel_egress_targets_map(pieces.egress_targets_v4, &self.egress_target_prepared) {
             log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
         }
+        self.sync_egress_routes_v6_with_map_locked(pieces.egress_targets_v6);
         // Before the programs attach as well: the terminal table's devices,
         // so a blocked or limited device finds its policy from the first
         // packet (and the flows kept across a restart their device).
@@ -3141,6 +3151,7 @@ impl TcRuntimeState {
         for att in self.attachments.iter().rev() {
             delete_kernel_attachment(att);
         }
+        self.remove_egress_routes_v6_locked();
         self.cleanup_plugin_pipeline_locked();
         clear_kernel_runtime_metadata(KERNEL_ENGINE_TC);
         self.reset_runtime_bookkeeping_locked();
@@ -4679,6 +4690,7 @@ pub fn lookup_kernel_collection_pieces(coll: Option<&Collection>) -> Result<Kern
         policy: map(KERNEL_TC_POLICY_MAP_NAME),
         policy_accounting: map(KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
         egress_targets_v4: map(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
+        egress_targets_v6: map(crate::kernel_egress_route_v6_linux::KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6),
         rules_v4: map(names::RULES_V4),
         rules_v6: map(names::RULES_V6),
         flows_v4: map(names::FLOWS_V4),

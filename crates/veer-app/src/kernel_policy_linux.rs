@@ -1,6 +1,7 @@
 //! The TC engine's side of the plugin dataplane policy features: egress
-//! targets (the egress_targets_v4 map), flow eviction and the policy
-//! accounting groups. See crate::dataplane_policy.
+//! targets (the egress_targets_v4 map, and for targets that route IPv6 the
+//! policy routing of crate::kernel_egress_route_v6_linux), flow eviction
+//! and the policy accounting groups. See crate::dataplane_policy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -17,6 +18,10 @@ use crate::dataplane_policy::{
 use crate::egress_nat::{normalize_egress_nat_redirect_mode, EGRESS_NAT_REDIRECT_MODE_PREPARED_L2};
 use crate::kernel_dualstack_maps_linux::{kernel_rule_flow_revision_v4, TcFlowKeyV6, TcFlowValueV6};
 use crate::kernel_egress_nat_redirect_linux::{kernel_egress_nat_exit_without_arp, resolve_kernel_egress_nat_prepared_l2_redirect};
+use crate::kernel_egress_route_v6_linux::{
+    prepare_egress_route_v6, remove_kernel_egress_routes_v6, sync_kernel_egress_routes_v6, EgressRouteV6Routes, PreparedEgressRouteV6,
+    KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6,
+};
 use crate::kernel_prepared_rule::kernel_prepared_addr_from_ipv4_uint32;
 use crate::kernel_runtime::KernelRuleStats;
 use crate::kernel_runtime_linux::{
@@ -247,6 +252,8 @@ pub struct PreparedEgressTarget {
     /// The reply side of a target that is up, for the reply attachments.
     pub reply: Option<PreparedKernelRule>,
     pub error: String,
+    /// The IPv6 side of a target that routes IPv6.
+    pub ipv6: Option<PreparedEgressRouteV6>,
 }
 
 impl PreparedEgressTarget {
@@ -261,6 +268,7 @@ impl PreparedEgressTarget {
             nat_addr: if self.up() { Ipv4Addr::from(self.value.nat_addr).to_string() } else { String::new() },
             status: if self.up() { EGRESS_TARGET_STATUS_RUNNING } else { EGRESS_TARGET_STATUS_DOWN }.to_string(),
             error: self.error.clone(),
+            ipv6: self.ipv6.as_ref().map(PreparedEgressRouteV6::status),
         }
     }
 }
@@ -354,12 +362,23 @@ fn down_egress_target(target: &EgressTarget, error: String) -> PreparedEgressTar
         },
         reply: None,
         error,
+        ipv6: None,
     }
+}
+
+/// Prepares a target: its IPv4 side like the exit of an Egress NAT entry
+/// and, when it routes IPv6, its IPv6 side.
+pub fn prepare_kernel_egress_target(ctx: &mut KernelPrepareContext, target: &EgressTarget, routes_v6: &mut EgressRouteV6Routes) -> PreparedEgressTarget {
+    let mut item = prepare_kernel_egress_target_v4(ctx, target);
+    if target.routes_ipv6() {
+        item.ipv6 = Some(prepare_egress_route_v6(target, routes_v6));
+    }
+    item
 }
 
 /// Prepares a target like the exit of an Egress NAT entry: the SNAT
 /// address, the L2 next hop for exits without ARP and the reply side.
-pub fn prepare_kernel_egress_target(ctx: &mut KernelPrepareContext, target: &EgressTarget) -> PreparedEgressTarget {
+fn prepare_kernel_egress_target_v4(ctx: &mut KernelPrepareContext, target: &EgressTarget) -> PreparedEgressTarget {
     let out_link = match ctx.link_by_name(&target.out_interface) {
         Ok(link) if link.attrs().index > 0 => link,
         Ok(_) => return down_egress_target(target, format!("resolve outbound interface {:?}: invalid link", target.out_interface)),
@@ -429,7 +448,7 @@ pub fn prepare_kernel_egress_target(ctx: &mut KernelPrepareContext, target: &Egr
         value,
         ..Default::default()
     };
-    PreparedEgressTarget { target: target.clone(), value, reply: Some(reply), error: String::new() }
+    PreparedEgressTarget { target: target.clone(), value, reply: Some(reply), error: String::new(), ipv6: None }
 }
 
 /// Prepares every target.
@@ -443,7 +462,13 @@ pub fn prepare_kernel_egress_targets(
         return Vec::new();
     }
     let mut ctx = new_kernel_prepare_context(enable_traffic_stats, enable_prepared_l2, enable_reply_l2_cache);
-    targets.iter().map(|target| prepare_kernel_egress_target(&mut ctx, target)).collect()
+    let mut routes_v6 = EgressRouteV6Routes::default();
+    targets.iter().map(|target| prepare_kernel_egress_target(&mut ctx, target, &mut routes_v6)).collect()
+}
+
+/// The IPv6 sides of the targets that route IPv6, by egress_id.
+fn prepared_egress_routes_v6(prepared: &[PreparedEgressTarget]) -> BTreeMap<u32, PreparedEgressRouteV6> {
+    prepared.iter().filter_map(|item| item.ipv6.clone().map(|ipv6| (item.target.egress_id, ipv6))).collect()
 }
 
 /// Writes the prepared targets into egress_targets_v4 and deletes the
@@ -574,7 +599,9 @@ impl TcRuntimeState {
         }
         let conf = self.conf.clone();
         let mut ctx = new_kernel_prepare_context(conf.enable_traffic_stats, conf.enable_prepared_l2, conf.enable_reply_l2_cache);
+        let mut routes_v6 = EgressRouteV6Routes::default();
         let mut changed = false;
+        let mut changed_v6 = false;
         for index in 0..self.egress_target_prepared.len() {
             let current = &self.egress_target_prepared[index];
             // A target the plugins changed since waits for the reconcile
@@ -586,7 +613,17 @@ impl TcRuntimeState {
                 continue;
             }
             refresh.checked += 1;
-            let next = prepare_kernel_egress_target(&mut ctx, &current.target);
+            let next = prepare_kernel_egress_target(&mut ctx, &current.target, &mut routes_v6);
+            // The IPv6 side has no reply attachments: it applies whatever
+            // the IPv4 side does.
+            if next.ipv6 != current.ipv6 {
+                if let Some(ipv6) = &next.ipv6 {
+                    refresh.changed.push(ipv6.describe(next.target.egress_id, &next.target.out_interface));
+                }
+                self.egress_target_prepared[index].ipv6 = next.ipv6.clone();
+                changed_v6 = true;
+            }
+            let current = &self.egress_target_prepared[index];
             match egress_target_refresh_step(current, &next, self.egress_target_reconciled_replies.get(&current.target.egress_id)) {
                 EgressTargetRefreshStep::Keep => {}
                 EgressTargetRefreshStep::AwaitReconcile => refresh.needs_reconcile = true,
@@ -600,14 +637,91 @@ impl TcRuntimeState {
         if changed {
             self.log_egress_target_errors_locked();
             self.finish_egress_targets_locked();
+        } else if changed_v6 {
+            self.log_egress_target_errors_locked();
+            self.sync_egress_routes_v6_locked();
         }
         refresh
+    }
+
+    /// An IPv6 default route outside the targets' tables changed: prepares
+    /// the IPv6 side of every target that routes IPv6 again (its next hop
+    /// may be another) and applies what changed.
+    pub fn refresh_egress_routes_v6_locked(&mut self) -> EgressTargetRefresh {
+        let mut refresh = EgressTargetRefresh::default();
+        let mut routes_v6 = EgressRouteV6Routes::default();
+        for index in 0..self.egress_target_prepared.len() {
+            let current = &self.egress_target_prepared[index];
+            if current.ipv6.is_none() || !self.egress_targets.contains(&current.target) {
+                continue;
+            }
+            refresh.checked += 1;
+            let next = prepare_egress_route_v6(&current.target, &mut routes_v6);
+            if current.ipv6.as_ref() != Some(&next) {
+                refresh.changed.push(next.describe(current.target.egress_id, &current.target.out_interface));
+                self.egress_target_prepared[index].ipv6 = Some(next);
+            }
+        }
+        if !refresh.changed.is_empty() {
+            self.log_egress_target_errors_locked();
+            self.sync_egress_routes_v6_locked();
+        }
+        refresh
+    }
+
+    /// Writes the IPv6 sides of the targets into the kernel: the current
+    /// collection's egress_targets_v6, the targets' tables and rules. With
+    /// no target that routes IPv6 it does nothing once the kernel holds
+    /// nothing of them (checked once after a start: a stop may have left
+    /// them).
+    pub fn sync_egress_routes_v6_locked(&mut self) {
+        let coll = self.coll.clone();
+        self.sync_egress_routes_v6_with_map_locked(coll.as_ref().and_then(|coll| coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6)));
+    }
+
+    /// [`Self::sync_egress_routes_v6_locked`] with the egress_targets_v6 of
+    /// a collection about to attach.
+    pub fn sync_egress_routes_v6_with_map_locked(&mut self, map: Option<&Map>) {
+        let mut desired = prepared_egress_routes_v6(&self.egress_target_prepared);
+        if desired.is_empty() && self.egress_routes_v6_clean {
+            return;
+        }
+        let result = sync_kernel_egress_routes_v6(map, &mut desired);
+        self.egress_routes_v6_clean = desired.is_empty() && result.is_ok();
+        if let Err(err) = result {
+            log::printf!("kernel dataplane: sync IPv6 egress target routes failed: {err:#}");
+        }
+        // A target whose default route the kernel refused is down.
+        let mut refused = false;
+        for item in &mut self.egress_target_prepared {
+            if let (Some(current), Some(synced)) = (item.ipv6.as_mut(), desired.get(&item.target.egress_id)) {
+                if current != synced {
+                    *current = synced.clone();
+                    refused = true;
+                }
+            }
+        }
+        if refused {
+            self.log_egress_target_errors_locked();
+        }
+    }
+
+    /// Removes the targets' IPv6 routing (a stop without a hot restart).
+    pub fn remove_egress_routes_v6_locked(&mut self) {
+        if self.egress_routes_v6_clean {
+            return;
+        }
+        match remove_kernel_egress_routes_v6() {
+            Ok(()) => self.egress_routes_v6_clean = true,
+            Err(err) => log::printf!("kernel dataplane: remove IPv6 egress target routes failed: {err:#}"),
+        }
     }
 
     /// After a reconcile: the current collection's map holds the prepared
     /// targets, and the flows they no longer carry are gone.
     pub fn finish_egress_targets_locked(&mut self) {
         let Some(coll) = self.coll.clone() else { return };
+        self.sync_egress_routes_v6_locked();
         let map = coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4);
         if let Err(err) = sync_kernel_egress_targets_map(map, &self.egress_target_prepared) {
             log::printf!("kernel dataplane reconcile: sync egress targets failed: {err:#}");
@@ -670,6 +784,7 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
         }
         st.egress_targets = targets;
         *self.egress_target_exits.lock() = st.egress_target_exits_locked();
+        self.egress_routes_v6.store(st.egress_targets.iter().any(EgressTarget::routes_ipv6), std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -682,6 +797,14 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
         let refresh = st.refresh_egress_targets_locked(exits);
         *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         refresh
+    }
+
+    fn routes_egress_ipv6(&self) -> bool {
+        self.egress_routes_v6.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refresh_egress_routes_v6(&self) -> EgressTargetRefresh {
+        self.state.lock().refresh_egress_routes_v6_locked()
     }
 
     fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
@@ -839,6 +962,20 @@ impl KernelPolicyRuntime for crate::kernel_runtime_chain_linux::OrderedKernelRul
         let mut total = EgressTargetRefresh::default();
         for policy in self.entries.iter().filter_map(|entry| entry.rt.as_policy()) {
             total.merge(policy.refresh_egress_targets(exits));
+        }
+        total
+    }
+
+    fn routes_egress_ipv6(&self) -> bool {
+        self.entries.iter().filter_map(|entry| entry.rt.as_policy()).any(|policy| policy.routes_egress_ipv6())
+    }
+
+    fn refresh_egress_routes_v6(&self) -> EgressTargetRefresh {
+        let mut total = EgressTargetRefresh::default();
+        for policy in self.entries.iter().filter_map(|entry| entry.rt.as_policy()) {
+            if policy.routes_egress_ipv6() {
+                total.merge(policy.refresh_egress_routes_v6());
+            }
         }
         total
     }

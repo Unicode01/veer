@@ -67,6 +67,8 @@ pub mod kernel_dualstack_maps_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_egress_nat_redirect_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_egress_route_v6_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_flow_purge_retry_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_hairpin_linux;

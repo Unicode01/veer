@@ -37,8 +37,11 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `process.clearWorkDir` (`control.process.work_dir.v1`). 31:
 /// `process.logs(id, {since})` cursors (`control.process.logs_cursor.v1`).
 /// 32: `plugin.host().read_only` and the `readonly.changed` event
-/// (`control.read_only_events.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 32;
+/// (`control.read_only_events.v1`). 33: the `ipv6` field of
+/// `egress_target_plans` records (`{"mode": "route"}`) and the `ipv6`
+/// status of `dataplane.egressTargets.list()`
+/// (`dataplane.egress_targets.ipv6_route.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 33;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

@@ -836,7 +836,7 @@ int tc_steer(struct __sk_buff *skb)
 
 - 声明了 `policy` 的 Hook 在当前接口、当前方向的链里时，core 在进链前清零策略记录，在固定位置读取一次：forward 方向在 `pre_forward` 链结束后、查规则前读取，reply 方向在 `post_reply` 链结束后、回包改写前读取。reply 方向只有进入回包 core 的包（命中 flow 的回包）会被读取和记账，没进入回包 core 的包写的分组被丢弃。没有这类 Hook 的接口和插件链不增加 lookup，没有插件链的接口路径不变。
 - `egress` 只能声明在 `pre_forward`（forward 方向、`priority < 1000`、不是 `after_apply`）。`accounting` 可以声明在 `pre_forward`、`pre_reply` 和 `post_reply`，分别计入 forward 和 reply 计数。写了未声明的字段，或写在不会被读取的 stage 上，core 都会忽略。`post_reply` Hook 能从 `tc_plugin_ctx_v4/v6` 读到回包对应的 LAN 客户端地址，按客户端分组记回程流量时应挂在这里。
-- 出口选择只作用于命中 Egress NAT 的 IPv4 包。端口转发、透明规则、发往本机或本地网络的包，以及没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
+- 出口选择作用于命中 Egress NAT 的 IPv4 包，以及选中了 IPv6 路由模式目标的 IPv6 包（见下文“IPv6 路由模式”）。端口转发、透明规则、发往本机或本地网络的包，以及其余没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
 - 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。Hook 声明了 `flow_cache: "new_flows"` 时，已建立 flow 的包大多直接从连接缓存发出、不经过 Hook，REBIND 在这个 flow 下一个经过 Hook 的包上生效，通常在 1 秒之内。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
 - fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
 - 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
@@ -844,7 +844,7 @@ int tc_steer(struct __sk_buff *skb)
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
-对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.accounting.v1`。
+对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.accounting.v1`。
 
 #### 出口目标：`egress_target_plans`
 
@@ -856,6 +856,7 @@ int tc_steer(struct __sk_buff *skb)
 
 - `egress_id` 取 `1..65535`，全机唯一。重复时按插件 ID、记录 key 排序，先出现的生效，其余记录报错并跳过。
 - `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
+- `ipv6` 可选：`{"mode": "route"}` 让选中该目标的 IPv6 包也从这个出口离开（见下文“IPv6 路由模式”）；省略或 `{"mode": "off"}` 时目标只作用于 IPv4。
 - 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
 - 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
 - 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。这些 flow 的 LAN 主机发出的 ICMP 差错（端口不可达等）同样丢弃，不会经内核默认路由发出。
@@ -863,6 +864,25 @@ int tc_steer(struct __sk_buff *skb)
 - 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。
 
 一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。
+
+#### IPv6 路由模式
+
+Veer 没有 IPv6 Egress NAT，LAN 发往公网的 IPv6 包由内核路由。出口目标默认不影响它们。记录带 `"ipv6": {"mode": "route"}` 时，选中该目标的 IPv6 包从目标的出口离开，地址不变：
+
+```json
+{"egress_id": 2, "out_interface": "tun-exit", "ipv6": {"mode": "route"}}
+```
+
+适合代理核心的 TUN 出口，以及 LAN 使用该线路自己前缀的运营商线路。多条运营商线路共用一个 LAN 前缀时，从非本线路发出的包会被运营商的源地址过滤丢弃，需要地址改写（见 [EGRESS-IPV6.md](EGRESS-IPV6.md)）。
+
+- 转发由内核完成：core 只给选中目标的 IPv6 包打防火墙标记 `0x76650000 | egress_id`，内核按目标自己的路由表（编号 `0x76650000 + egress_id`）转发。下一跳、邻居解析、MTU 和 Packet Too Big 都与普通路由相同。宿主管理两组 IPv6 策略规则：优先级 5200 的一条共用规则让带标记的包先用 main 表中比默认路由更具体的路由（`suppress_prefixlength 0`），所以发往本机、LAN、直连网段和 main 表里具体路由的包不受影响；优先级 5201 每个目标一条，指向它的路由表。这些规则都排在 wan_core 的 IPv6 规则之前。标记的高 16 位 `0x7665` 和这段表号归宿主所有，插件不要使用。
+- 下一跳：目标表里的默认路由照搬出口网卡上现有的 IPv6 默认路由（在所有路由表里找，包括 wan_core 分段模式的会话表；metric 最小的优先，相同时 main 表优先）。没有邻居的出口（TUN、PPP、关闭 ARP 的网卡）没有默认路由时直接走 `default dev <出口>`。
+- fail-closed：目标表始终有一条 `unreachable` 默认路由。出口网卡不存在、未启用、断开，或出口上找不到 IPv6 默认路由时，选中这个目标的包被内核以 ICMPv6 不可达拒绝，不会回落到默认线路。出口断开时内核立即删掉表里的路由，不用等宿主刷新。
+- 只对声明了路由模式的目标生效：IPv4 目标（没有 `ipv6` 或 `"mode": "off"`）和未声明的 `egress_id` 不影响 IPv6，这些包照旧按 main 表转发，与 SDK contract 33 之前相同。需要阻断 IPv6 的插件仍要自己丢包（例如 vpn_core 的 `ipv6: "block"`）。
+- 无状态：IPv6 包不建 Veer flow，Hook 对每个包都执行（`flow_cache: "new_flows"` 对它们没有作用），换出口后下一个包即生效；`VEER_POLICY_F_REBIND` 和 flow 驱逐对它们没有意义。按连接分流的插件要自己记住每个连接的选择。分片：IPv6 路由器不分片，出口 MTU 较小时客户端收到 Packet Too Big 后自行分片；非首片没有端口，按端口分类的 Hook 给不出选择，这些分片会走 main 表。按源地址或 MAC 分类没有这个问题。
+- 刷新：宿主跟随出口网卡的 link 事件和所有路由表中 IPv6 默认路由的变化重新准备目标表。守护进程停止时删除这些规则和表；热重启时保留，由新进程接管。
+- 状态：路由模式的目标在 `GET /api/egress-targets` 和 `dataplane.egressTargets.list()` 里多一个 `ipv6` 对象：`{"mode": "route", "out_ifindex", "gateway", "table", "mark", "status", "error"}`。`status` 为 `running`、`down`（`error` 给出原因）或尚未应用的 `pending`；`gateway` 为空表示 `default dev`。IPv4 侧和 IPv6 侧相互独立：在没有 IPv4 地址的出口上，目标的 `status` 是 `down`，`ipv6.status` 可以是 `running`。
+- feature：`dataplane.egress_targets.ipv6_route.v1`（Linux，SDK contract 33）。
 
 ### 只看新连接的 Hook（`flow_cache`）
 

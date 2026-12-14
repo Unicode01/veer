@@ -74,6 +74,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.packet_metadata.v1",
     "dataplane.policy.v1",
     "dataplane.egress_targets.v1",
+    "dataplane.egress_targets.ipv6_route.v1",
     "dataplane.flow_evict.v1",
     "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",

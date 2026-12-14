@@ -28,7 +28,8 @@ pub const PLUGIN_PERMISSION_FLOW_EVICT: &str = "dataplane.flow_evict";
 pub const PLUGIN_PERMISSION_ACCOUNTING_READ: &str = "dataplane.accounting_read";
 
 /// An egress target a plugin declared: the exit an Egress NAT match can be
-/// steered to.
+/// steered to, and with `ipv6_mode` "route" the exit of the IPv6 packets
+/// that choose it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EgressTarget {
     pub egress_id: u32,
@@ -38,6 +39,9 @@ pub struct EgressTarget {
     pub out_source_ip: String,
     pub redirect_mode: String,
     pub remark: String,
+    /// What the target does with IPv6: empty (off, the packets follow the
+    /// main routing) or [`EGRESS_TARGET_IPV6_MODE_ROUTE`].
+    pub ipv6_mode: String,
 }
 
 impl EgressTarget {
@@ -45,6 +49,41 @@ impl EgressTarget {
     pub fn rule_id(&self) -> u32 {
         egress_target_rule_id(self.egress_id)
     }
+
+    /// Whether the IPv6 packets that choose the target leave by its exit.
+    pub fn routes_ipv6(&self) -> bool {
+        self.ipv6_mode == EGRESS_TARGET_IPV6_MODE_ROUTE
+    }
+}
+
+/// `ipv6.mode` of an egress target: the IPv6 packets that choose it are
+/// routed by its own routing table, which leaves by its exit
+/// (docs/EGRESS-IPV6.md).
+pub const EGRESS_TARGET_IPV6_MODE_ROUTE: &str = "route";
+/// `ipv6.mode` "off", the default: the target does not apply to IPv6.
+pub const EGRESS_TARGET_IPV6_MODE_OFF: &str = "off";
+/// The firewall mark of the IPv6 packets that choose target `egress_id`:
+/// this base with the target's egress_id in the low 16 bits.
+pub const EGRESS_TARGET_IPV6_MARK_BASE: u32 = 0x7665_0000;
+/// The bits of the mark the base takes.
+pub const EGRESS_TARGET_IPV6_MARK_MASK: u32 = 0xffff_0000;
+/// The routing table of target `egress_id`: this base plus its egress_id.
+pub const EGRESS_TARGET_IPV6_TABLE_BASE: u32 = 0x7665_0000;
+
+/// The firewall mark of the IPv6 packets of target `egress_id`.
+pub fn egress_target_ipv6_mark(egress_id: u32) -> u32 {
+    EGRESS_TARGET_IPV6_MARK_BASE | (egress_id & EGRESS_TARGET_ID_MAX)
+}
+
+/// The routing table of target `egress_id`.
+pub fn egress_target_ipv6_table(egress_id: u32) -> u32 {
+    EGRESS_TARGET_IPV6_TABLE_BASE + (egress_id & EGRESS_TARGET_ID_MAX)
+}
+
+/// The egress_id of a routing table in the targets' range.
+pub fn egress_target_id_for_ipv6_table(table: u32) -> Option<u32> {
+    let id = table.checked_sub(EGRESS_TARGET_IPV6_TABLE_BASE)?;
+    (1..=EGRESS_TARGET_ID_MAX).contains(&id).then_some(id)
 }
 
 /// The kernel rule ID of egress target `egress_id`.
@@ -138,6 +177,7 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
     }
     let mut remark = string_field(&data, "remark")?;
     remark.truncate(remark.char_indices().nth(128).map_or(remark.len(), |(index, _)| index));
+    let ipv6_mode = parse_egress_target_ipv6(data.get("ipv6"))?;
     Ok(Some(EgressTarget {
         egress_id,
         plugin_id: go_trim_space(&record.plugin_id).to_string(),
@@ -146,7 +186,23 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
         out_source_ip,
         redirect_mode,
         remark,
+        ipv6_mode,
     }))
+}
+
+/// The `ipv6` object of a target record: its mode, empty for off.
+fn parse_egress_target_ipv6(value: Option<&Value>) -> Result<String> {
+    let data = match value {
+        None | Some(Value::Null) => return Ok(String::new()),
+        Some(Value::Object(data)) => data,
+        Some(_) => return Err(anyhow!("ipv6 must be an object")),
+    };
+    let mode = string_field(data, "mode").map_err(|_| anyhow!("ipv6.mode must be a string"))?.to_ascii_lowercase();
+    match mode.as_str() {
+        "" | EGRESS_TARGET_IPV6_MODE_OFF => Ok(String::new()),
+        EGRESS_TARGET_IPV6_MODE_ROUTE => Ok(mode),
+        _ => Err(anyhow!("invalid ipv6.mode {mode:?}: want \"off\" or \"route\"")),
+    }
 }
 
 /// The targets of the active plugins' records, ordered by egress_id. Of
@@ -191,6 +247,21 @@ pub struct EgressTargetStatus {
     pub nat_addr: String,
     pub status: String,
     pub error: String,
+    /// The IPv6 side of a target with `ipv6.mode` "route"; None while it
+    /// is pending or off.
+    pub ipv6: Option<EgressTargetIpv6Status>,
+}
+
+/// The IPv6 side of an egress target in route mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressTargetIpv6Status {
+    /// The interface index of the exit, 0 while the target is down.
+    pub out_ifindex: u32,
+    /// The next hop of the target's default route; empty for an exit
+    /// without neighbours (TUN, PPP, ARP-less Ethernet).
+    pub gateway: String,
+    pub status: String,
+    pub error: String,
 }
 
 impl EgressTargetStatus {
@@ -210,6 +281,22 @@ impl EgressTargetStatus {
         });
         if !self.error.is_empty() {
             item["error"] = json!(self.error);
+        }
+        if self.target.routes_ipv6() {
+            let pending = EgressTargetIpv6Status { status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() };
+            let ipv6 = self.ipv6.as_ref().unwrap_or(&pending);
+            let mut side = json!({
+                "mode": EGRESS_TARGET_IPV6_MODE_ROUTE,
+                "out_ifindex": ipv6.out_ifindex,
+                "gateway": ipv6.gateway,
+                "table": egress_target_ipv6_table(self.target.egress_id),
+                "mark": egress_target_ipv6_mark(self.target.egress_id),
+                "status": ipv6.status,
+            });
+            if !ipv6.error.is_empty() {
+                side["error"] = json!(ipv6.error);
+            }
+            item["ipv6"] = side;
         }
         if let Some((bytes_in, bytes_out, active)) = stats {
             item["bytes_in"] = json!(bytes_in);
@@ -488,6 +575,19 @@ pub trait KernelPolicyRuntime {
         EgressTargetRefresh::default()
     }
 
+    /// Whether a target routes IPv6, so that a change of an IPv6 default
+    /// route concerns the targets (crate::procmgr_kernel_netlink). It does
+    /// not wait for a reconcile.
+    fn routes_egress_ipv6(&self) -> bool {
+        false
+    }
+
+    /// Prepares the IPv6 side of the targets that route IPv6 again (their
+    /// next hops) and applies what changed.
+    fn refresh_egress_routes_v6(&self) -> EgressTargetRefresh {
+        EgressTargetRefresh::default()
+    }
+
     /// Evicts the flows the filter matches.
     fn evict_flows(&self, filter: &FlowEvictFilter) -> Result<FlowEvictResult>;
 
@@ -666,6 +766,45 @@ mod tests {
         assert_eq!(egress_target_id_for_rule_id(0xffff_0007), Some(7));
         assert_eq!(egress_target_id_for_rule_id(0xfffe_0007), None);
         assert_eq!(egress_target_id_for_rule_id(42), None);
+        assert_eq!(egress_target_ipv6_mark(7), 0x7665_0007);
+        assert_eq!(egress_target_ipv6_table(7), 0x7665_0007);
+        assert_eq!(egress_target_id_for_ipv6_table(0x7665_0007), Some(7));
+        assert_eq!(egress_target_id_for_ipv6_table(0x7665_0000), None);
+        assert_eq!(egress_target_id_for_ipv6_table(254), None);
+    }
+
+    #[test]
+    fn egress_target_ipv6_mode() {
+        let parse = |data: Value| parse_egress_target_plan_record(&record("p", "k", data));
+        let target = |ipv6: Value| parse(json!({"egress_id": 2, "out_interface": "wan2", "ipv6": ipv6}));
+        assert_eq!(parse(json!({"egress_id": 2, "out_interface": "wan2"})).unwrap().unwrap().ipv6_mode, "");
+        assert_eq!(target(Value::Null).unwrap().unwrap().ipv6_mode, "");
+        assert_eq!(target(json!({})).unwrap().unwrap().ipv6_mode, "");
+        assert_eq!(target(json!({"mode": "off"})).unwrap().unwrap().ipv6_mode, "");
+        let routed = target(json!({"mode": " Route "})).unwrap().unwrap();
+        assert_eq!(routed.ipv6_mode, EGRESS_TARGET_IPV6_MODE_ROUTE);
+        assert!(routed.routes_ipv6());
+        assert!(target(json!("route")).unwrap_err().to_string().contains("ipv6 must be an object"));
+        assert!(target(json!({"mode": 1})).unwrap_err().to_string().contains("ipv6.mode must be a string"));
+        assert!(target(json!({"mode": "nat66"})).unwrap_err().to_string().contains("invalid ipv6.mode"));
+
+        // The status carries the IPv6 side only for a target that routes
+        // IPv6, pending until the dataplane prepared it.
+        let status = EgressTargetStatus { target: routed.clone(), status: EGRESS_TARGET_STATUS_PENDING.into(), ..Default::default() };
+        let item = status.to_json(None);
+        assert_eq!(item["ipv6"]["mode"], "route");
+        assert_eq!(item["ipv6"]["status"], "pending");
+        assert_eq!(item["ipv6"]["table"], 0x7665_0002u32);
+        assert_eq!(item["ipv6"]["mark"], 0x7665_0002u32);
+        let running = EgressTargetStatus {
+            ipv6: Some(EgressTargetIpv6Status { out_ifindex: 9, gateway: "fe80::1".into(), status: EGRESS_TARGET_STATUS_RUNNING.into(), error: String::new() }),
+            ..status.clone()
+        };
+        let item = running.to_json(None);
+        assert_eq!((item["ipv6"]["out_ifindex"].as_u64(), item["ipv6"]["gateway"].as_str()), (Some(9), Some("fe80::1")));
+        assert!(item["ipv6"].get("error").is_none());
+        let plain = EgressTargetStatus { target: target(Value::Null).unwrap().unwrap(), ..Default::default() };
+        assert!(plain.to_json(None).get("ipv6").is_none());
     }
 
     struct Resolver;

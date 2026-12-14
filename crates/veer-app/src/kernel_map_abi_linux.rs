@@ -155,6 +155,7 @@ pub fn tc_kernel_map_abi_contracts() -> Vec<KernelMapABIContract> {
         C::of::<u32, u64>(KERNEL_TC_PACKET_METADATA_GENERATION_MAP_NAME_V6),
         C::of::<u32, TcFlowCacheStateV4>(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME),
         C::of::<u32, TcRuleValueV4>(crate::kernel_runtime_linux::KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4),
+        C::of::<u32, u32>(crate::kernel_egress_route_v6_linux::KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6),
         C::sized(crate::kernel_runtime_linux::KERNEL_TC_POLICY_MAP_NAME, 4, KERNEL_TC_POLICY_VALUE_V1_SIZE),
         C::of::<u32, crate::kernel_policy_linux::TcPolicyAccountingValue>(crate::kernel_runtime_linux::KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME),
         C::of::<TerminalIdKey, u32>(veer_ebpf::hotrestart::names::TERMINAL_IDS),
@@ -312,7 +313,7 @@ mod tests {
             let c = contracts.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no contract for {name}"));
             (c.key_size, c.value_size)
         };
-        assert_eq!(tc.len(), 52);
+        assert_eq!(tc.len(), 53);
         assert_eq!(get(&tc, "rules_v4"), (12, 56));
         assert_eq!(get(&tc, "flows_v6"), (44, 168));
         assert_eq!(get(&tc, "nat_peers_v6"), (44, 16));
@@ -323,6 +324,7 @@ mod tests {
         assert_eq!(get(&tc, "tc_fragments_v4"), (16, 24));
         assert_eq!(get(&tc, "tc_flow_cache_state_v4"), (4, 8));
         assert_eq!(get(&tc, "egress_targets_v4"), (4, 56));
+        assert_eq!(get(&tc, "egress_targets_v6"), (4, 4));
         assert_eq!(get(&tc, "tc_policy_v1"), (4, 16));
         assert_eq!(get(&tc, "tc_policy_accounting_v1"), (4, 32));
         assert_eq!(get(&tc, "terminal_ids"), (8, 4));

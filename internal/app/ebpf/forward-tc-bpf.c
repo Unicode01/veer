@@ -1399,6 +1399,19 @@ struct bpf_map_def SEC("maps") egress_targets_v4 = {
 	.max_entries = FORWARD_EGRESS_TARGETS_MAX,
 };
 
+/*
+ * The egress targets that route IPv6, by egress_id: the firewall mark that
+ * sends a packet to the target's routing table (the policy rules and tables
+ * are the daemon's; kernel_egress_route_v6_linux.rs). The kernel forwards
+ * the marked packet: its next hop, MTU and Packet Too Big are the kernel's.
+ */
+struct bpf_map_def SEC("maps") egress_targets_v6 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u32),
+	.max_entries = FORWARD_EGRESS_TARGETS_MAX,
+};
+
 struct bpf_map_def SEC("maps") rules_v6 = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(struct rule_key_v6),
@@ -8388,14 +8401,32 @@ static __always_inline int prepare_forward_ingress_v6(struct __sk_buff *skb)
 	return FORWARD_TC_RUN_CORE_V6;
 }
 
+/*
+ * The egress choice of an IPv6 packet: the mark of the chosen target when it
+ * routes IPv6. A target that does not leaves the packet to the main routing,
+ * as before targets knew IPv6. The key is the dispatch scratch's copy.
+ */
+static __always_inline void mark_tc_policy_egress_v6(struct __sk_buff *skb, struct tc_dispatch_ctx_v6 *dispatch)
+{
+	__u32 *mark;
+
+	if (dispatch->policy_egress == 0)
+		return;
+	mark = bpf_map_lookup_elem(&egress_targets_v6, &dispatch->policy_egress);
+	if (mark)
+		skb->mark = *mark;
+}
+
 /* with_policy: as dispatch_forward_ingress_pipeline_core_v4. */
 static __always_inline int prepare_forward_ingress_pipeline_core_v6(struct __sk_buff *skb, int with_policy)
 {
 	struct tc_dispatch_ctx_v6 *dispatch = lookup_tc_dispatch_scratch_v6();
 	struct tc_plugin_ctx_v6 *plugin_ctx = 0;
 
-	if (with_policy && dispatch && dispatch->policy_active)
-		take_tc_policy(skb, 0, 0, 0);
+	if (with_policy && dispatch && dispatch->policy_active) {
+		take_tc_policy(skb, &dispatch->policy_egress, 0, 0);
+		mark_tc_policy_egress_v6(skb, dispatch);
+	}
 	if (dispatch && (dispatch->plugin_post_mask != 0 || dispatch->plugin_apply_mask != 0))
 		plugin_ctx = lookup_tc_plugin_ctx_v6();
 	if (dispatch && dispatch->plugin_core_enable == 0) {
