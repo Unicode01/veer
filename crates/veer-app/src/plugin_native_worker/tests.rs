@@ -114,13 +114,18 @@ fn worker_local_methods_follow_the_host_implementations() {
     let l2: &[&str] = if linux { &["net.l2.exchange", "net.l2.exchangeMany", "net.l2.recv", "net.l2.recvMany", "net.l2.send"] } else { &[] };
     let udp = ["net.udp.exchange", "net.udp.recv", "net.udp.send"];
     let system_udp: &[&str] = if linux { &udp } else { &[] };
-    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], link_reads, l2, system_udp].concat()));
+    // The system ICMP transport's probes are socket calls (Linux only).
+    let icmp: &[&str] = if linux { &["net.icmp.ping"] } else { &[] };
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], link_reads, l2, system_udp, icmp].concat()));
     // A recording admin (a test double) keeps them on the host.
     *rt.ext.net_admin.lock() = Some(Arc::new(crate::plugin_control_net::test_support::PluginControlNetAdminTest::default()));
-    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, system_udp].concat()));
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, system_udp, icmp].concat()));
     *rt.ext.udp_transport.lock() = Some(Arc::new(Udp(false)));
-    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2].concat()));
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, icmp].concat()));
     *rt.ext.udp_transport.lock() = Some(Arc::new(Udp(true)));
+    assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, &udp, icmp].concat()));
+    // Without the system ICMP transport net.icmp.ping stays on the host.
+    *rt.ext.icmp_transport.lock() = None;
     assert_eq!(rt.native_worker_local_methods(), names(&[&crypto[..], l2, &udp].concat()));
     rt.close_runtime().unwrap();
 }
