@@ -106,8 +106,8 @@
 {"op":"http_validate","error":"HTTP request headers exceed 65536 bytes"}
 {"op":"http_validate","error":"HTTP timeout must be between 1ms and 15s"}
 {"op":"http_validate","error":"HTTP timeout must be between 1ms and 15s"}
-{"op":"http_validate","error":"HTTP max_response_bytes must be between 1 and 4194304"}
-{"op":"http_validate","error":"HTTP max_response_bytes must be between 1 and 4194304"}
+{"op":"http_validate","error":"HTTP max_response_bytes must be between 1 and 8388608"}
+{"op":"http_validate","error":"HTTP max_response_bytes above 4194304 needs response_body text or hex"}
 {"op":"http_validate","error":"HTTP max_redirects must be between 1 and 5"}
 {"op":"http_validate","error":"HTTP max_redirects must be between 1 and 5"}
 {"op":"http_validate","error":"HTTP resolver_port is invalid"}

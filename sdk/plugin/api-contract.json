@@ -1,5 +1,5 @@
 {
-  "version": 28,
+  "version": 29,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -45,6 +45,7 @@
       "control.events.v1",
       "control.hot_reload",
       "control.http_client.v1",
+      "control.http_large_response.v1",
       "control.metrics.v1",
       "control.net_admin",
       "control.net_offloads.v1",

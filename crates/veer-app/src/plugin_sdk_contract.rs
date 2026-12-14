@@ -31,8 +31,9 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `ebpf.mapGet`/`ebpf.mapGetPerCPU` served by the worker in onLocalTimer
 /// (`control.worker_timers.v1`). 28: `net.icmp.ping`, the `net.icmp`
 /// permission and the `net_access` operation `icmp`
-/// (`control.net_icmp.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 28;
+/// (`control.net_icmp.v1`). 29: `net.http.request` bodies up to 8 MiB
+/// and `response_body` (`control.http_large_response.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 29;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

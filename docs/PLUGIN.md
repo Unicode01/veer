@@ -1097,6 +1097,12 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 `net.http.request()` 提供受限 HTTP/HTTPS 客户端，支持绑定接口、namespace、源地址、请求头、有限请求体、同源重定向、TLS 1.2+、私有 CA 和双向 TLS。它不读取系统代理，也不允许覆盖 `Host` 等保留头。自定义 `resolver_ip` 时，插件除 `net.http + operations:["http"]` 外，还必须持有 `net.dns + operations:["dns"]`，resolver endpoint 也必须通过 DNS 的 `remote_cidrs/remote_ports` 范围。目标 URL 与 resolver 是两次独立授权，不能用 HTTP 权限间接访问任意 DNS 服务。
 
+响应体整体读入内存，超过 `max_response_bytes` 时请求失败，不会截断返回。`max_response_bytes` 默认 4 MiB，最大 8 MiB（feature `control.http_large_response.v1`，SDK 契约 29；更早的宿主上限 4 MiB）。结果默认同时带 `body_hex` 和（正文是 UTF-8 时）`body_text`，用 `response_body` 只取一种：`"text"` 只返回 `body_text`（正文不是 UTF-8 时请求失败），`"hex"` 只返回 `body_hex`，`"both"` 为默认。`max_response_bytes` 超过 4 MiB 时必须选 `"text"` 或 `"hex"`，这样一次结果占的内存不超过默认上限时两种编码都带的情况。`bytes` 总是正文字节数。拉取大订阅、规则集一类数据：
+
+```json
+{"interface": "wan0", "url": "https://sub.example.com/list.yaml", "max_response_bytes": 8388608, "response_body": "text", "timeout_ms": 15000}
+```
+
 `net.dns.lookup()` 支持 `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR`，可选择 UDP/TCP resolver、接口、namespace、源地址和超时。DNS 返回数量和总大小受宿主限制；HTTP/DNS 都由主进程建立 socket，插件 worker 不会获得网络 FD。对应 feature 为 `control.http_client.v1` 和 `control.dns_client.v1`。
 
 ```json

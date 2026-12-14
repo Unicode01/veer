@@ -33,7 +33,13 @@ use crate::plugin_control::PluginControlNetEndpointPolicy;
 use url::{parse_go_url, GoUrl};
 
 pub const PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES: usize = 1 << 20;
-pub const PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES: i64 = 4 << 20;
+/// The largest `max_response_bytes` a request may ask for.
+pub const PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES: i64 = 8 << 20;
+/// `max_response_bytes` when a request leaves it out, and the most a request
+/// that takes the body in both encodings (`response_body` `both`) may ask
+/// for: past it the result must carry one copy of the body, so it stays no
+/// larger than a default-sized body in both.
+pub const PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES: i64 = 4 << 20;
 pub const PLUGIN_CONTROL_HTTP_MAX_HEADERS: usize = 64;
 pub const PLUGIN_CONTROL_HTTP_MAX_HEADER_BYTES: usize = 64 << 10;
 pub const PLUGIN_CONTROL_HTTP_MAX_URL_BYTES: usize = 4096;
@@ -64,6 +70,9 @@ pub struct PluginControlHTTPRequest {
     pub dns_transport: String,
     pub timeout: Duration,
     pub max_response_bytes: i64,
+    /// What the result carries of the body: `both` (`body_hex`, and
+    /// `body_text` when the body is UTF-8; the default), `text` or `hex`.
+    pub response_body: String,
     pub follow_redirects: bool,
     pub max_redirects: i64,
     pub server_name: String,
@@ -428,10 +437,20 @@ pub fn validate_plugin_control_http_request(req: &mut PluginControlHTTPRequest) 
         return Err(anyhow!("HTTP timeout must be between 1ms and {}", veer_gocompat::time::GoDuration::from_std(max_timeout).go_string()));
     }
     if req.max_response_bytes == 0 {
-        req.max_response_bytes = PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES;
+        req.max_response_bytes = PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES;
     }
     if req.max_response_bytes < 1 || req.max_response_bytes > PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES {
         return Err(anyhow!("HTTP max_response_bytes must be between 1 and {PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES}"));
+    }
+    req.response_body = veer_gocompat::strings::to_lower(go_trim_space(&req.response_body));
+    if req.response_body.is_empty() {
+        req.response_body = "both".to_string();
+    }
+    if !matches!(req.response_body.as_str(), "both" | "text" | "hex") {
+        return Err(anyhow!("HTTP response_body must be both, text or hex"));
+    }
+    if req.response_body == "both" && req.max_response_bytes > PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES {
+        return Err(anyhow!("HTTP max_response_bytes above {PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES} needs response_body text or hex"));
     }
     if req.max_redirects == 0 {
         req.max_redirects = 3;
@@ -452,7 +471,7 @@ pub fn validate_plugin_control_http_request(req: &mut PluginControlHTTPRequest) 
     if req.dns_transport != "udp" && req.dns_transport != "tcp" {
         return Err(anyhow!("HTTP dns_transport must be udp or tcp"));
     }
-    let limit = PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES as usize;
+    let limit = PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES as usize;
     if req.ca_pem.len() > limit || req.client_cert_pem.len() > limit || req.client_key_pem.len() > limit {
         return Err(anyhow!("HTTP TLS material exceeds the bounded input limit"));
     }
@@ -600,6 +619,35 @@ pub fn validate_plugin_control_dns_response(response: &PluginControlDNSResponse)
 
 /// Go `pluginControlHTTPResponseObject`.
 pub fn plugin_control_http_response_object(response: &PluginControlHTTPResponse) -> GoValue {
+    http_response_object(response, true, std::str::from_utf8(&response.body).ok())
+}
+
+/// The result of `net.http.request` with the body as `response_body` asks:
+/// `both` as [`plugin_control_http_response_object`], `text` only
+/// `body_text` (an error when the body is not UTF-8), `hex` only `body_hex`.
+pub fn plugin_control_http_response_object_for(response: &PluginControlHTTPResponse, response_body: &str) -> Result<GoValue> {
+    match response_body {
+        "text" => match std::str::from_utf8(&response.body) {
+            Ok(text) => Ok(http_response_object(response, false, Some(text))),
+            Err(_) => Err(anyhow!("HTTP response body is not UTF-8 text; ask for response_body hex")),
+        },
+        "hex" => Ok(http_response_object(response, true, None)),
+        _ => Ok(plugin_control_http_response_object(response)),
+    }
+}
+
+/// Lower-case hex without a `String` per byte (a body is up to 8 MiB).
+fn hex_string(data: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+fn http_response_object(response: &PluginControlHTTPResponse, hex: bool, text: Option<&str>) -> GoValue {
     let headers = if response.headers.is_nil() {
         GoValue::Nil
     } else {
@@ -609,13 +657,15 @@ pub fn plugin_control_http_response_object(response: &PluginControlHTTPResponse)
         ("status_code".to_string(), GoValue::Int(response.status_code)),
         ("status".to_string(), GoValue::String(response.status.clone())),
         ("headers".to_string(), headers),
-        ("body_hex".to_string(), GoValue::String(response.body.iter().map(|b| format!("{b:02x}")).collect())),
         ("bytes".to_string(), GoValue::Int(response.body.len() as i64)),
         ("final_url".to_string(), GoValue::String(response.final_url.clone())),
     ]
     .into_iter()
     .collect();
-    if let Ok(text) = std::str::from_utf8(&response.body) {
+    if hex {
+        out.insert("body_hex".to_string(), GoValue::String(hex_string(&response.body)));
+    }
+    if let Some(text) = text {
         out.insert("body_text".to_string(), GoValue::String(text.to_string()));
     }
     GoValue::Object(out)

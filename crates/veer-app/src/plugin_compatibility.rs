@@ -33,6 +33,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.events.v1",
     "control.hot_reload",
     "control.http_client.v1",
+    "control.http_large_response.v1",
     "control.metrics.v1",
     "control.net_admin",
     "control.net_offloads.v1",
