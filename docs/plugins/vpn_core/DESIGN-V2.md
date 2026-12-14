@@ -275,7 +275,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 ## 5. 风险
 
 - `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。
-- IPv6 `route` 模式由宿主内核策略路由无状态转发（不建 Veer flow），`ipv6: "block"` 仍作为新规则默认值防止未启用 IPv6 出口时的泄露；仅支持 IPv4 的 WireGuard 出口不声明 `ipv6.mode = "route"`。
+- IPv6 `route` 模式由宿主内核策略路由无状态转发（不建 Veer flow），`ipv6: "block"` 仍作为新规则默认值防止未启用 IPv6 出口时的泄露；仅支持 IPv4 的 WireGuard 出口不声明 `ipv6.mode = "route"`。宿主对没有路由模式的目标按 main 表转发 IPv6，所以规则选了 `route` 而出口没有声明路由模式时（宿主没有该 feature，或出口不承载 IPv6），规则编译成 `STEER_F_BLOCK_V6`，阻断而不是从默认 WAN 发出；`steering_get` 的 `exits[].ipv6_route` 给出每个出口是否声明了路由模式。
 - 放开原生配置后，用户可以写出让核心起不来的配置：`core_check` 和 `core_exited` 状态给出原因，出口照常 fail-closed。
 - xray TUN 是较新的能力（v26），旧版 xray 安装后作为出口会启动失败，页面提示版本。
 - 控制端口在 loopback 上，本机其他进程知道端口也需要 secret；secret 每次应用轮换。

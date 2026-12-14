@@ -124,7 +124,7 @@ fn rules_compile_into_the_steering_maps_and_bind_only_new_flows_steer_hook() {
     );
     assert_eq!(view["active"], true);
     assert_eq!(view["flow_cache"], "new_flows");
-    assert_eq!(view["exits"], json!([{"key": "default", "egress_id": 64001, "interface": "veerwg1"}]));
+    assert_eq!(view["exits"], json!([{"key": "default", "egress_id": 64001, "interface": "veerwg1", "ipv6_route": false}]));
     assert_eq!(js::array(&view["targets"]).len(), 1);
 }
 
@@ -194,6 +194,26 @@ fn exits_coming_and_going_switch_rules_between_target_and_blackhole() {
     assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64001, 2));
     assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
     assert!(h.binding("steer-reply").is_null());
+}
+
+#[test]
+fn a_route_rule_blocks_ipv6_unless_its_exit_declares_ipv6_route_mode() {
+    // The host follows the main table for IPv6 on a target without route
+    // mode, so routing there would send the client's IPv6 out of the default
+    // WAN: such a rule blocks IPv6 instead.
+    for (driver, feature, routes) in [("wireguard", true, false), ("sing_box", true, true), ("sing_box", false, false)] {
+        let features = if feature { vec!["dataplane.egress_targets.ipv6_route.v1"] } else { vec![] };
+        let mut h = any_fixture(driver, Opts { features: Some(features), ..Opts::default() });
+        lan(&h, "br-lan", 50);
+        h.apply();
+        let target = h.fake().data("egress_target_plans", "default");
+        assert_eq!(target["ipv6"].is_object(), routes, "{driver} with the feature {feature}");
+        let view = h.steer_apply(plan(json!([{"match": "mac", "value": MAC, "exit": "default", "ipv6": "route"}])));
+        assert_eq!(view["plan"]["rules"][0]["ipv6"], "route", "the rule keeps what the user chose");
+        assert_eq!(view["exits"][0]["ipv6_route"], routes);
+        let flags = if routes { 4 } else { 2 };
+        assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64001, flags), "{driver} with the feature {feature}");
+    }
 }
 
 #[test]
