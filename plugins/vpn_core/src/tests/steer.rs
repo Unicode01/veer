@@ -1,12 +1,12 @@
-//! Steering: egress targets of applied exits, the vpn_steer maps, hook
-//! bindings, flow eviction and accounting (DESIGN-V2.md §2.1).
+//! Steering: egress targets of applied exits, the vpn_steer maps, new_flows
+//! hook binding, flow eviction and per-exit stats (DESIGN-V2.md §2.1).
 
 use super::*;
 
 const MAC: &str = "aa:bb:cc:dd:ee:01";
 
-fn choice(egress: u32, group: u32, flags: u32) -> String {
-    [egress, group, flags, 0].iter().map(|n| n.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()).collect()
+fn choice(egress: u32, flags: u32) -> String {
+    [egress, 0, flags, 0].iter().map(|n| n.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()).collect()
 }
 
 fn lan(h: &Env, name: &str, ifindex: u64) {
@@ -78,7 +78,7 @@ fn a_proxy_exit_declares_its_internal_wan_address() {
 }
 
 #[test]
-fn rules_compile_into_the_steering_maps_and_bind_both_hooks() {
+fn rules_compile_into_the_steering_maps_and_bind_only_new_flows_steer_hook() {
     let mut h = wg_exit();
     let view = h.steer_apply(plan(json!([
         {"match": "mac", "value": "AA-BB-CC-DD-EE-01", "action": "exit", "exit": "default", "remark": "TV"},
@@ -88,27 +88,27 @@ fn rules_compile_into_the_steering_maps_and_bind_both_hooks() {
     ])));
     let rules = js::array(&view["plan"]["rules"]);
     assert_eq!(rules.iter().map(|r| js::string(&r["id"])).collect::<Vec<_>>(), ["r1", "r2", "r3", "r4"]);
-    assert_eq!(rules.iter().map(|r| r["group"].as_u64().unwrap()).collect::<Vec<_>>(), [768, 769, 770, 771]);
+    assert!(rules.iter().all(|r| r["group"].is_null()), "new_flows rules do not allocate accounting groups");
     assert_eq!(rules[0]["value"], MAC);
     assert_eq!(rules[1]["value"], "192.168.1.64/27", "a source prefix is stored as its network");
     assert_eq!(rules[0]["ipv6"], "block");
     assert!(rules[2]["exit"].is_null());
 
-    // egress 64001 (slot 1), group 768, BLOCK_V6.
-    assert_eq!(choice(64001, 768, 2), "01fa0000000300000200000000000000");
-    assert_eq!(h.steer_map("steer_macs"), BTreeMap::from([("aabbccddee010000".to_string(), choice(64001, 768, 2))]));
+    // egress 64001 (slot 1), reserved0 = 0, BLOCK_V6.
+    assert_eq!(choice(64001, 2), "01fa0000000000000200000000000000");
+    assert_eq!(h.steer_map("steer_macs"), BTreeMap::from([("aabbccddee010000".to_string(), choice(64001, 2))]));
     assert_eq!(
         h.steer_map("steer_src_v4"),
-        BTreeMap::from([("1b000000c0a80140".to_string(), choice(64001, 769, 0)), ("20000000c0a80109".to_string(), choice(0, 770, 1))])
+        BTreeMap::from([("1b000000c0a80140".to_string(), choice(64001, 0)), ("20000000c0a80109".to_string(), choice(0, 1))])
     );
-    assert_eq!(h.steer_map("steer_ifaces"), BTreeMap::from([("32000000".to_string(), choice(64001, 771, 2))]));
+    assert_eq!(h.steer_map("steer_ifaces"), BTreeMap::from([("32000000".to_string(), choice(64001, 2))]));
     assert_eq!(h.steer_map("steer_bypass_v4"), BTreeMap::from([("080000000a000000".to_string(), "01000000".to_string())]));
     assert_eq!(h.generation(), "0100000000000000");
 
     assert_eq!(h.binding("steer")["data"], json!({"hook_id": "steer", "interfaces": ["br-lan"]}));
     assert_eq!(h.binding("steer")["enabled"], true);
-    assert_eq!(h.binding("steer-reply")["data"], json!({"hook_id": "steer-reply", "interfaces": ["veerwg1"]}));
-    // The adapter's own bindings are kept next to the steering hooks.
+    assert!(h.binding("steer-reply").is_null(), "steer-reply hook is removed under new_flows");
+    // The adapter's own bindings are kept next to the steering hook.
     assert_eq!(h.binding("tunnel-links")["enabled"], true);
 
     let mut evicted: Vec<String> = h.evictions().iter().map(|e| e.to_string()).collect();
@@ -123,6 +123,7 @@ fn rules_compile_into_the_steering_maps_and_bind_both_hooks() {
         ]
     );
     assert_eq!(view["active"], true);
+    assert_eq!(view["flow_cache"], "new_flows");
     assert_eq!(view["exits"], json!([{"key": "default", "egress_id": 64001, "interface": "veerwg1"}]));
     assert_eq!(js::array(&view["targets"]).len(), 1);
 }
@@ -163,8 +164,8 @@ fn only_clients_whose_choice_changed_are_evicted() {
     changed[0]["exit"] = json!("us");
     h.steer_apply(plan(changed.clone()));
     assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
-    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64999, 768, 2));
-    assert_eq!(h.binding("steer-reply")["data"]["interfaces"], json!(["veerwg1"]));
+    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64999, 2));
+    assert!(h.binding("steer-reply").is_null());
     // A bypass change moves every exit client.
     let mut p = plan(changed);
     p["bypass"] = json!(["10.0.0.0/8", "2001:db8::/32"]);
@@ -182,17 +183,17 @@ fn exits_coming_and_going_switch_rules_between_target_and_blackhole() {
     h.evictions();
     h.act("teardown", json!({}));
     assert!(h.fake().record("egress_target_plans", "default").is_none());
-    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64999, 768, 2));
+    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64999, 2));
     assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
     assert_eq!(h.act("steering_get", json!({}))["missing_exits"], json!(["default"]));
-    // Still steering: the device stays blackholed, the reply hook has no exit.
+    // Still steering: the device stays blackholed, no reply hook is bound.
     assert_eq!(h.binding("steer")["enabled"], true);
-    assert_eq!(h.binding("steer-reply")["enabled"], false);
+    assert!(h.binding("steer-reply").is_null());
     assert!(h.timers().contains_key("tunnel_maps"), "steering maps are still checked");
     h.apply();
-    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64001, 768, 2));
+    assert_eq!(h.steer_map("steer_macs")["aabbccddee010000"], choice(64001, 2));
     assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
-    assert_eq!(h.binding("steer-reply")["enabled"], true);
+    assert!(h.binding("steer-reply").is_null());
 }
 
 #[test]
@@ -286,7 +287,7 @@ fn removing_every_rule_clears_the_maps_and_unbinds_the_hooks() {
     assert!(h.st().steer.iter().all(|(map, entries)| map == "steer_config" || entries.is_empty()));
     assert_eq!(h.generation(), "0000000000000000");
     assert_eq!(h.binding("steer")["enabled"], false);
-    assert_eq!(h.binding("steer-reply")["enabled"], false);
+    assert!(h.binding("steer-reply").is_null());
     assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
     let writes = h.st().steer_writes;
     h.timer("tunnel_maps");
@@ -295,19 +296,25 @@ fn removing_every_rule_clears_the_maps_and_unbinds_the_hooks() {
 }
 
 #[test]
-fn rules_keep_their_group_and_new_rules_do_not_reuse_a_freed_one_at_once() {
+fn legacy_plans_with_accounting_groups_and_stale_reply_binding_upgrade_cleanly() {
     let mut h = wg_exit();
-    h.steer_apply(plan(json!([
-        {"id": "a", "match": "source", "value": "192.168.1.1", "exit": "default"},
-        {"id": "b", "match": "source", "value": "192.168.1.2", "exit": "default"}
-    ])));
-    let view = h.steer_apply(plan(json!([
-        {"id": "b", "match": "source", "value": "192.168.1.2", "exit": "default"},
-        {"id": "c", "match": "source", "value": "192.168.1.3", "exit": "default"}
-    ])));
-    let groups: Vec<u64> = js::array(&view["plan"]["rules"]).iter().map(|r| r["group"].as_u64().unwrap()).collect();
-    assert_eq!(groups, [769, 770]);
-    assert_eq!(view["plan"]["next_group"], 771);
+    // Simulate leftover steer-reply hook_bindings record from before the new_flows migration.
+    h.fake().put_record("hook_bindings", "steer-reply", json!({"hook_id": "steer-reply", "interfaces": ["veerwg1"]}), true);
+    let legacy = json!({
+        "interfaces": ["br-lan"],
+        "bypass": ["10.0.0.0/8"],
+        "next_group": 771,
+        "rules": [
+            {"id": "a", "match": "source", "value": "192.168.1.1", "exit": "default", "group": 768},
+            {"id": "b", "match": "source", "value": "192.168.1.2", "exit": "default", "group": 769}
+        ]
+    });
+    let view = h.steer_apply(legacy);
+    assert_eq!(view["flow_cache"], "new_flows");
+    assert!(view["plan"]["next_group"].is_null());
+    assert!(js::array(&view["plan"]["rules"]).iter().all(|r| r["group"].is_null()));
+    assert!(h.fake().record("hook_bindings", "steer-reply").is_none(), "stale steer-reply binding must be deleted on upgrade");
+    assert_eq!(h.steer_map("steer_src_v4")["20000000c0a80101"], choice(64001, 2));
 }
 
 #[test]
@@ -388,20 +395,18 @@ fn maps_are_written_after_the_hooks_load_the_object() {
 }
 
 #[test]
-fn stats_report_per_rule_counters_and_exit_targets() {
+fn stats_report_new_flows_mode_and_exit_targets_without_accounting_calls() {
     let mut h = wg_exit();
     h.steer_apply(plan(json!([{"id": "tv", "match": "mac", "value": MAC, "exit": "default"}, {"id": "pc", "match": "source", "value": "192.168.1.2", "exit": "default"}])));
-    h.st().accounting.insert(768, json!({"group": 768, "forward_packets": 3, "forward_bytes": 300, "reply_packets": 5, "reply_bytes": 5000}));
     let stats = h.act("steering_stats", json!({}));
-    assert_eq!(stats["rules"][0], json!({"id": "tv", "group": 768, "forward_packets": 3, "forward_bytes": 300, "reply_packets": 5, "reply_bytes": 5000}));
-    assert_eq!(stats["rules"][1]["reply_bytes"], 0);
+    assert_eq!(stats["flow_cache"], "new_flows");
+    assert_eq!(stats["rules"], json!([]));
     assert_eq!(stats["targets"][0]["egress_id"], 64001);
-    let calls = h.fake().calls_to("dataplane.accounting.read");
-    assert_eq!(calls.last().unwrap(), &json!([{"groups": [768, 769]}]));
+    assert!(h.fake().calls_to("dataplane.accounting.read").is_empty(), "new_flows must not read policy accounting");
 }
 
 #[test]
-fn the_manifest_declares_steering_with_read_only_writes_refused() {
+fn the_manifest_declares_new_flows_steering_preserving_tc_flow_cache() {
     let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
     let reg = &manifest["control"]["register"];
     let action = |id: &str| js::array(&reg["actions"]).into_iter().find(|a| a["id"] == id).unwrap();
@@ -411,21 +416,30 @@ fn the_manifest_declares_steering_with_read_only_writes_refused() {
     assert_eq!(action("steering_apply")["runtime_update"], "runtime_apply");
     assert!(action("steering_apply")["read_only"].is_null());
     let hooks = js::array(&reg["pipeline_attach"]);
-    let hook = |id: &str| hooks.iter().find(|h| h["id"] == id).unwrap().clone();
-    assert_eq!(hook("steer")["policy"], json!(["egress", "accounting"]));
-    assert!(hook("steer")["priority"].as_u64().unwrap() < 1000);
-    assert_eq!(hook("steer-reply")["direction"], "reply");
-    assert!(hook("steer-reply")["priority"].as_u64().unwrap() > 1000);
-    assert_eq!(hook("steer-reply")["policy"], json!(["accounting"]));
+    let hook = |id: &str| hooks.iter().find(|h| h["id"] == id).cloned();
+    let steer = hook("steer").expect("steer hook");
+    assert_eq!(steer["direction"], "forward");
+    assert_eq!(steer["attach"], "ingress");
+    assert_eq!(steer["policy"], json!(["egress"]));
+    assert_eq!(steer["flow_cache"], "new_flows");
+    assert!(steer["priority"].as_u64().unwrap() < 1000);
+    assert!(steer["packet_metadata"].is_null());
+    assert!(hook("steer-reply").is_none(), "steer-reply hook must be absent so TC flow_cache stays enabled");
+    let obj = js::array(&reg["ebpf_objects"]).into_iter().find(|o| o["id"] == "vpn_steer").unwrap();
+    assert_eq!(js::array(&obj["programs"]).len(), 1);
+    assert_eq!(obj["programs"][0]["id"], "tc_steer");
     let resources = js::array(&reg["resources"]);
     let bindings = resources.iter().find(|r| r["id"] == "hook_bindings").unwrap();
     assert_eq!(bindings["max_records"], 4);
     assert!(resources.iter().any(|r| r["id"] == "egress_target_plans"));
     let perms = js::array(&manifest["control"]["permissions"]);
-    assert!(perms.contains(&json!("dataplane.flow_evict")) && perms.contains(&json!("dataplane.accounting_read")));
-    for f in ["dataplane.policy.v1", "dataplane.egress_targets.v1", "dataplane.flow_evict.v1", "dataplane.accounting.v1"] {
-        assert!(js::array(&manifest["compatibility"]["features"]).contains(&json!(f)), "{f}");
+    assert!(perms.contains(&json!("dataplane.flow_evict")));
+    assert!(!perms.contains(&json!("dataplane.accounting_read")));
+    let features = js::array(&manifest["compatibility"]["features"]);
+    for f in ["dataplane.policy.v1", "dataplane.egress_targets.v1", "dataplane.flow_evict.v1"] {
+        assert!(features.contains(&json!(f)), "{f}");
     }
+    assert!(!features.contains(&json!("dataplane.accounting.v1")));
     let ui = js::array(&reg["ui"]["actions"]);
     assert!(["steering_get", "steering_apply", "steering_stats"].iter().all(|a| ui.contains(&json!(a))));
 }

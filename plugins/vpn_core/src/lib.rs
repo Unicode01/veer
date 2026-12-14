@@ -1616,7 +1616,7 @@ impl<'a> Ctx<'a> {
         // hooks before 0.9.1, would otherwise fill the two-record resource.
         for record in js::array(&self.host.call("resources.list", json!(["hook_bindings", {"limit": 8}]))?) {
             let key = js::string(g(&record, "key"));
-            if key != HOOK_IN && key != HOOK_DIRECT_OUT && key != steer::HOOK && key != steer::HOOK_REPLY {
+            if key != HOOK_IN && key != HOOK_DIRECT_OUT && key != steer::HOOK {
                 self.host.resources_delete("hook_bindings", &key)?;
             }
         }

@@ -1,15 +1,20 @@
 #include "../include/veer_plugin_helpers.h"
 
 /*
- * VPN steering (dataplane.policy.v1). tc_steer runs at pre_forward on the LAN
- * interfaces the steering plan names: it classifies the packet by source MAC,
- * then source prefix, then ingress interface, and writes the chosen VPN exit's
- * egress target ID and the rule's accounting group into the shared policy
- * record. Veer Core applies the choice to IPv4 packets that match an Egress
- * NAT. IPv6 cannot change exits, so a steered client's public IPv6 is dropped
- * here unless its rule allows it. tc_steer_reply runs at post_reply on the
- * VPN boundaries and counts replies in the group the forward direction
- * learned for the LAN client.
+ * VPN steering (dataplane.policy.v1, flow_cache: "new_flows").
+ *
+ * tc_steer runs at pre_forward on the LAN interfaces the steering plan names:
+ * it classifies new flows by source MAC, then source prefix, then ingress
+ * interface, and writes the chosen VPN exit's egress target ID into the shared
+ * policy record. Because the hook declares flow_cache = "new_flows" with
+ * policy = ["egress"] (no per-packet accounting and no reply hook), Veer Core
+ * keeps TC flow_cache enabled on steered LAN interfaces; established IPv4 flows
+ * stay on the flow-cache fast path while per-exit counters continue updating
+ * via egress_target_plans.
+ *
+ * IPv6 cannot change exits, so a steered client's public IPv6 is dropped here
+ * on the first packet (creating no flow or cache entry) unless its rule allows
+ * it.
  *
  * A bridge with ports is steered at its ports, where Veer Core takes the
  * bridge's Egress NAT: steer_ports gives each such port the bridge's MAC, and
@@ -22,29 +27,21 @@
 #ifndef BPF_MAP_TYPE_HASH
 #define BPF_MAP_TYPE_HASH 1
 #endif
-#ifndef BPF_MAP_TYPE_LRU_HASH
-#define BPF_MAP_TYPE_LRU_HASH 9
-#endif
 #ifndef BPF_MAP_TYPE_LPM_TRIE
 #define BPF_MAP_TYPE_LPM_TRIE 11
 #endif
 #ifndef BPF_F_NO_PREALLOC
 #define BPF_F_NO_PREALLOC 1
 #endif
-#ifndef BPF_FUNC_map_update_elem
-#define BPF_FUNC_map_update_elem 2
-#endif
-
-static long (*const steer_map_update)(void *map, const void *key, const void *value, __u64 flags) = (void *)BPF_FUNC_map_update_elem;
 
 #define STEER_F_DIRECT 0x1
 #define STEER_F_BLOCK_V6 0x2
 
 struct steer_choice {
 	__u32 egress_id;
-	__u32 group;
+	__u32 reserved0;
 	__u32 flags;
-	__u32 reserved;
+	__u32 reserved1;
 };
 
 struct steer_mac_key {
@@ -121,15 +118,6 @@ struct bpf_map_def SEC("maps") steer_bypass_v6 = {
 	.map_flags = BPF_F_NO_PREALLOC,
 };
 
-/* LAN client IPv4 (host order, as tc_plugin_ctx_v4.client_addr) ->
- * accounting group, learned forward. */
-struct bpf_map_def SEC("maps") steer_clients = {
-	.type = BPF_MAP_TYPE_LRU_HASH,
-	.key_size = sizeof(__u32),
-	.value_size = sizeof(__u32),
-	.max_entries = 4096,
-};
-
 /* Entry 0: the generation the control plane last wrote. A reloaded object
  * reads 0, which tells the control plane to write the maps again. */
 struct bpf_map_def SEC("maps") steer_config = {
@@ -140,8 +128,6 @@ struct bpf_map_def SEC("maps") steer_config = {
 };
 
 VEER_DECLARE_PROG_CHAIN_V4();
-/* The host wants both context maps from an object with a context hook. */
-VEER_DECLARE_PLUGIN_CONTEXTS();
 VEER_DECLARE_POLICY();
 
 /* Whether the frame is the router's to forward: on a bridge port, only one
@@ -172,8 +158,6 @@ static __always_inline void steer_v4(struct __sk_buff *skb, const struct veer_pa
 	struct steer_choice *choice;
 	struct veer_ipv4hdr *ip;
 	__u32 ifindex = skb->ifindex;
-	__u32 client;
-	__u32 *known;
 
 	ip = veer_ipv4_from_l2(pkt, l2);
 	if (!ip)
@@ -193,16 +177,6 @@ static __always_inline void steer_v4(struct __sk_buff *skb, const struct veer_pa
 	if (veer_bpf_map_lookup_elem(&steer_bypass_v4, &key))
 		return;
 	veer_policy_select_egress(choice->egress_id, 0);
-	if (!choice->group)
-		return;
-	veer_policy_account(choice->group);
-	client = __builtin_bswap32(ip->saddr);
-	known = veer_bpf_map_lookup_elem(&steer_clients, &client);
-	if (!known || *known != choice->group) {
-		__u32 group = choice->group;
-
-		steer_map_update(&steer_clients, &client, &group, 0);
-	}
 }
 
 /* Returns nonzero when the packet must be dropped. */
@@ -249,22 +223,6 @@ int tc_steer(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 	}
 	veer_continue_pre_forward(skb);
-	return TC_ACT_UNSPEC;
-}
-
-SEC("tc/veer/post_reply")
-int tc_steer_reply(struct __sk_buff *skb)
-{
-	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
-
-	if (ctx && ctx->have_flow) {
-		__u32 client = ctx->client_addr;
-		__u32 *group = veer_bpf_map_lookup_elem(&steer_clients, &client);
-
-		if (group && *group)
-			veer_policy_account(*group);
-	}
-	veer_continue_post_reply(skb);
 	return TC_ACT_UNSPEC;
 }
 

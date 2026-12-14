@@ -113,7 +113,6 @@ struct World {
     steer_unloaded: bool,
     steer_writes: usize,
     evictions: Vec<Value>,
-    accounting: BTreeMap<u64, Value>,
     /// crypto.randomBytes draws.
     random: u64,
     /// net.http.request calls on loopback (control API) and the answer.
@@ -507,12 +506,6 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
     fake.adapter("dataplane.flows.evict", move |args| {
         s.lock().unwrap().evictions.push(args[0].clone());
         Ok(json!({"flows": 0}))
-    });
-    let s = w.clone();
-    fake.adapter("dataplane.accounting.read", move |args| {
-        let st = s.lock().unwrap();
-        let groups: Vec<u64> = js::array(&args[0]["groups"]).iter().map(|g| js::number(g) as u64).collect();
-        Ok(Value::Array(groups.iter().filter_map(|g| st.accounting.get(g).cloned()).collect()))
     });
     let targets = fake.clone();
     fake.adapter("dataplane.egressTargets.list", move |_| {

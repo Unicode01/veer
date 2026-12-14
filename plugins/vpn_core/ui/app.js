@@ -1401,13 +1401,19 @@
     const s=steerStats || {}, counted=s.rules || [], rules=new Map((((steering || {}).plan || {}).rules || []).map(r=>[r.id,r]));
     const own=targets.filter(t=>t.record_key && (!t.plugin_id || t.plugin_id==='vpn_core'));
     const parts=[h('div',{className:'vpn-heading'},[node('h2','',T('steer.stats')),button(T('steer.refreshStats'),loadStats,true)])];
-    parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
-    if (counted.length) parts.push(F.table([T('steer.rule'),T('steer.exit'),T('steer.sent'),T('steer.received')],counted.map(c=>{
-      const r=rules.get(c.id) || {};
-      return [[r.remark,r.value || c.id].filter(Boolean).join(' · '),r.action==='direct'?T('steer.action.direct'):r.exit || '—',
-        bytes(c.forward_bytes)+' · '+T('steer.packets',{count:c.forward_packets}),bytes(c.reply_bytes)+' · '+T('steer.packets',{count:c.reply_packets})];
-    })));
-    else parts.push(node('p','vpn-subtle',T('steer.noStats')));
+    if (counted.length) {
+      parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
+      parts.push(F.table([T('steer.rule'),T('steer.exit'),T('steer.sent'),T('steer.received')],counted.map(c=>{
+        const r=rules.get(c.id) || {};
+        return [[r.remark,r.value || c.id].filter(Boolean).join(' · '),r.action==='direct'?T('steer.action.direct'):r.exit || '—',
+          bytes(c.forward_bytes)+' · '+T('steer.packets',{count:c.forward_packets}),bytes(c.reply_bytes)+' · '+T('steer.packets',{count:c.reply_packets})];
+      })));
+    } else if (s.flow_cache==='new_flows') {
+      parts.push(node('p','vpn-field-help',T('steer.newFlowsNote')));
+    } else {
+      parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
+      parts.push(node('p','vpn-subtle',T('steer.noStats')));
+    }
     parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byExit')));
     if (own.length) parts.push(F.table([T('steer.exit'),T('target.label'),T('steer.sent'),T('steer.received'),T('steer.flows')],own.map(t=>[
       t.record_key,T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+t.error:''),bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));

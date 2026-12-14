@@ -30,8 +30,7 @@
       "control.read_only.v1",
       "dataplane.policy.v1",
       "dataplane.egress_targets.v1",
-      "dataplane.flow_evict.v1",
-      "dataplane.accounting.v1"
+      "dataplane.flow_evict.v1"
     ],
     "tc_pipeline_abi": 2
   },
@@ -72,8 +71,7 @@
       "crypto",
       "timer",
       "ui",
-      "dataplane.flow_evict",
-      "dataplane.accounting_read"
+      "dataplane.flow_evict"
     ],
     "net_access": [
       {
@@ -257,11 +255,6 @@
               "id": "tc_steer",
               "section": "tc/veer/pre_forward",
               "type": "tc"
-            },
-            {
-              "id": "tc_steer_reply",
-              "section": "tc/veer/post_reply",
-              "type": "tc"
             }
           ]
         }
@@ -294,24 +287,9 @@
           "mode": "drop",
           "binding_required": true,
           "policy": [
-            "egress",
-            "accounting"
-          ]
-        },
-        {
-          "id": "steer-reply",
-          "direction": "reply",
-          "attach": "ingress",
-          "priority": 1100,
-          "program": "vpn_steer:tc_steer_reply",
-          "mode": "observe",
-          "binding_required": true,
-          "context": [
-            "tc_plugin_ctx_v4"
+            "egress"
           ],
-          "policy": [
-            "accounting"
-          ]
+          "flow_cache": "new_flows"
         }
       ],
       "resources": [

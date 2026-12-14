@@ -57,10 +57,10 @@
   "interfaces": ["br-lan"],
   "bypass": ["192.168.0.0/16", "10.0.0.0/8", "fd00::/8"],
   "rules": [
-    {"id": "r1", "match": "mac", "value": "aa:bb:cc:dd:ee:01", "action": "exit", "exit": "hk", "ipv6": "block", "enabled": true, "remark": "电视", "group": 768},
-    {"id": "r2", "match": "source", "value": "192.168.1.64/27", "action": "exit", "exit": "us", "ipv6": "block", "enabled": true, "group": 769},
-    {"id": "r3", "match": "source", "value": "192.168.1.70", "action": "direct", "enabled": true, "group": 770},
-    {"id": "r4", "match": "interface", "value": "br-guest", "action": "exit", "exit": "hk", "ipv6": "allow", "enabled": true, "group": 771}
+    {"id": "r1", "match": "mac", "value": "aa:bb:cc:dd:ee:01", "action": "exit", "exit": "hk", "ipv6": "block", "enabled": true, "remark": "电视"},
+    {"id": "r2", "match": "source", "value": "192.168.1.64/27", "action": "exit", "exit": "us", "ipv6": "block", "enabled": true},
+    {"id": "r3", "match": "source", "value": "192.168.1.70", "action": "direct", "enabled": true},
+    {"id": "r4", "match": "interface", "value": "br-guest", "action": "exit", "exit": "hk", "ipv6": "allow", "enabled": true}
   ]
 }
 ```
@@ -70,19 +70,20 @@
 - `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个成员口各写一条；成员口在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
 - `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
 - `ipv6`：出口选择只作用于命中出向 NAT 的 IPv4（宿主 ABI 的限制）。被拉入出口的设备的 IPv6 默认 `block`：目的为全局单播（2000::/3）且不在 `bypass` 里的 IPv6 包在 Hook 里丢弃，防止从默认 WAN 泄露；`allow` 则照常走 IPv6。ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则，IPv4 源地址规则不知道设备的 IPv6 地址，所以整机阻断 IPv6 要用 MAC 或接口规则（或另加一条 IPv6 源规则）。
-- `group`：记账分组，插件在 768..1023 里为每条规则分配并固定（vpn_core 的约定段），规则删除后回收。
+- 旧版 `group` / `next_group` 字段在升级到 `flow_cache: "new_flows"` 后不再分配（输入时兼容忽略、保存时省去），避免阻断 TC 连接缓存。
 - 上限 256 条规则、64 个 bypass 前缀、8 个入口接口。
 
-动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，按规则和出口的双向计数）。只读模式下宿主拒绝 `steering_apply`。
+动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态、`flow_cache: "new_flows"`，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，返回 `flow_cache: "new_flows"` 及按出口目标汇总的双向计数）。只读模式下宿主拒绝 `steering_apply`。
 
-#### 2.1.3 数据面：`vpn_steer` 对象
+#### 2.1.3 数据面：`vpn_steer` 对象（3a `flow_cache: "new_flows"`）
 
-新 eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关），两个程序：
+eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关），仅保留单个 `pre_forward` 程序以保持 TC 连接缓存开启（见 `docs/FLOW-CACHE-HOOKS.md`）：
 
 | 程序 | pipeline_attach | 作用 |
 | --- | --- | --- |
-| `tc_steer` | `steer`：forward / ingress / priority 150 / `policy: ["egress","accounting"]` / `binding_required` | 在 LAN 入口分类，写出口和记账分组；按规则丢弃泄露的 IPv6 |
-| `tc_steer_reply` | `steer-reply`：reply / ingress / priority 1100（post_reply）/ `context: ["tc_plugin_ctx_v4"]` / `policy: ["accounting"]` / `binding_required` | 在 VPN 边界上按回包的 LAN 客户端地址记回程流量 |
+| `tc_steer` | `steer`：forward / ingress / priority 150 / `policy: ["egress"]` / `flow_cache: "new_flows"` / `binding_required` | 仅在新连接首包（及未缓存包）的 LAN 入口分类并写入出口目标；按规则首包丢弃泄露的 IPv6（不建 flow 也不建缓存） |
+
+说明：原 `tc_steer_reply`（`steer-reply`、`post_reply`）与 `policy: ["accounting"]` 已移除——宿主规定 `new_flows` Hook 不能声明 `accounting`，且接口上存在任何非 `new_flows` 或 reply 方向 Hook 都会关闭该接口的 TC 连接缓存。升级时插件会自动删除旧版遗留的 `hook_bindings/steer-reply` 记录。
 
 私有 map（插件经 `ebpf.mapTransaction` 一次性写入）：
 
@@ -93,11 +94,10 @@
 | `steer_macs` | HASH 256 | MAC → choice |
 | `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
 | `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 64 | 目的前缀 → 1 |
-| `steer_clients` | LRU_HASH 4096 | LAN 客户端 IPv4 → 分组（去程时学习，回程查） |
 
-`choice = {egress_id, group, flags}`，`flags` 有 `DIRECT`、`BLOCK_V6`。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：Core 找不到目标就标记丢弃，不回落。
+`choice = {egress_id, reserved0, flags, reserved1}`，`flags` 有 `DIRECT`、`BLOCK_V6`。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：Core 找不到目标就标记丢弃，不回落。
 
-成本：没有启用的规则时两个 Hook 的绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在所选入口接口上多一跳 tail call 和至多三次 map 查找；绑定了 Hook 的接口不再走 flow cache（宿主规则：有 TC 插件 Hook 的接口让出连接缓存），这是启用分流的代价，写进 README，测试机给出 A/B 数字。
+成本：没有启用的规则时 `steer` 绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在**新连接首包**（以及规则变更触发 `dataplane.flows.evict` 后的重建首包）执行一次 tail call 和至多三次 map 查找；已建立连接直接走 Veer Core 的 TC `flow_cache` 快路径，开启 VPN 分流的 LAN 口不再让出连接缓存。与 `multiwan`（priority 110、`flow_cache: "new_flows"`）共用 LAN 口时，`vpn_steer` 排在 priority 150，按后写优先覆盖指定设备的出口，且两者共同保持该 LAN 口的 TC `flow_cache` 开启。
 
 #### 2.1.4 生效、驱逐与 fail-closed
 
@@ -111,9 +111,9 @@ fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢�
 
 #### 2.1.5 统计
 
-- 按规则（设备）：`dataplane.accounting.read({groups})`，forward = 去程，reply = 回程。计数随守护进程重启归零，页面按差值算速率，遇到变小按重置处理。
-- 按出口：`dataplane.egressTargets.list()` 里每个目标的 `bytes_in/bytes_out/active_flows`。
-- 需要权限 `dataplane.flow_evict`、`dataplane.accounting_read`。
+- 按出口：`dataplane.egressTargets.list()` 里每个目标的 `bytes_in / bytes_out / active_flows`（由 Veer Core 在规则 ID `0xFFFF0000 | egress_id` 上直接维护，与 TC `flow_cache` 兼容）。
+- 原按规则 per-packet 记账（`dataplane.accounting.read` + `steer-reply`）已因 `flow_cache: "new_flows"` 约束下线；`steering_stats` 返回 `flow_cache: "new_flows"`、`rules: []` 及 `targets`。
+- 需要权限 `dataplane.flow_evict`（`dataplane.egressTargets.list` 接受 `dataplane.flow_evict`，不再需要 `dataplane.accounting_read`）。
 
 #### 2.1.6 WebUI
 
@@ -209,8 +209,8 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 
 ### 2.5 清单、权限、兼容
 
-- `compatibility.features` 增加 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.flow_evict.v1`、`dataplane.accounting.v1`；`control.process_binaries.zip.v1` 不列为必需（运行时判断）。
-- `permissions` 增加 `dataplane.flow_evict`、`dataplane.accounting_read`、`crypto`（控制 API 的密钥用 `crypto.randomBytes` 生成）；`net_access` 增加 loopback 控制端口。单元测试核对源码里调用的每个宿主方法都在清单权限之内（FakeHost 不检查权限）。
+- `compatibility.features` 增加 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.flow_evict.v1`（迁移到 `flow_cache: "new_flows"` 后移除 `dataplane.accounting.v1`）；`control.process_binaries.zip.v1` 不列为必需（运行时判断）。
+- `permissions` 增加 `dataplane.flow_evict`、`crypto`（控制 API 的密钥用 `crypto.randomBytes` 生成）；迁移到 `new_flows` 后不再需要 `dataplane.accounting_read`；`net_access` 增加 loopback 控制端口。单元测试核对源码里调用的每个宿主方法都在清单权限之内（FakeHost 不检查权限）。
 - 资源：`hook_bindings` 上限 2 → 4，`profiles` 上限 8 → 16，新增 `steering`、`egress_target_plans`。
 - `profiles` schema 增加 `role`、`controller`、`endpoint_host`、`client_dns`、`client_allowed_ips`、`masquerade`、peer 的 `name`，driver 增加 `xray`。
 - 升级：0.14.0 的租约照常读取；首次 reconcile 为已应用的出口补写出口目标记录，不重建出口。

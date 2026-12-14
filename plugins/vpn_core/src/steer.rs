@@ -1,11 +1,13 @@
 //! Native steering (DESIGN-V2.md §2.1). Every applied VPN exit is declared as
-//! an egress target (64000 + slot); the vpn_steer hook pulls LAN devices into
-//! an exit by ingress interface, source MAC or source prefix and counts their
-//! traffic in a per-rule accounting group.
+//! an egress target (64000 + slot); the vpn_steer hook runs at pre_forward
+//! with `flow_cache: "new_flows"` (preserving TC flow_cache on steered LAN
+//! interfaces) and pulls new flows into an exit by ingress interface, source
+//! MAC or source prefix. Traffic statistics are read per exit from
+//! `dataplane.egressTargets.list()`.
 //!
 //! The plan is one record of the `steering` resource. It compiles into the
-//! vpn_steer maps; a sync writes the difference to the maps, turns the two
-//! hooks on or off and evicts the flows of the clients whose choice changed.
+//! vpn_steer maps; a sync writes the difference to the maps, turns the steer
+//! hook on or off and evicts the flows of the clients whose choice changed.
 //! steer_config[0] holds the generation last written: an object reloaded
 //! with empty maps reads 0 and the map check writes everything again.
 //!
@@ -20,11 +22,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{json, Result, Value};
 
-use crate::{fail, flag, iface, is_legacy, object, own_link_name, prefix, profile_key, text, u32hex, Ctx, Leases};
+use crate::{fail, flag, iface, is_legacy, own_link_name, prefix, profile_key, text, u32hex, Ctx, Leases};
 
 pub(crate) const OBJECT: &str = "vpn_steer";
 pub(crate) const HOOK: &str = "steer";
-pub(crate) const HOOK_REPLY: &str = "steer-reply";
+/// Legacy hook removed when vpn_steer migrated to flow_cache = "new_flows".
+/// Kept only so upgrades remove any leftover hook_bindings entry.
+const LEGACY_HOOK_REPLY: &str = "steer-reply";
+pub(crate) const FLOW_CACHE_MODE: &str = "new_flows";
 pub(crate) const RESOURCE: &str = "steering";
 pub(crate) const PLAN: &str = "plan";
 pub(crate) const TARGETS: &str = "egress_target_plans";
@@ -33,9 +38,6 @@ pub(crate) const TARGETS: &str = "egress_target_plans";
 /// Core drops its packets.
 pub(crate) const EGRESS_BASE: u64 = 64000;
 pub(crate) const BLACKHOLE: u64 = 64999;
-/// vpn_core's accounting groups.
-pub(crate) const GROUP_MIN: u64 = 768;
-pub(crate) const GROUP_MAX: u64 = 1023;
 pub(crate) const MAX_RULES: usize = 256;
 pub(crate) const MAX_BYPASS: usize = 64;
 pub(crate) const MAX_INTERFACES: usize = 8;
@@ -114,10 +116,9 @@ pub(crate) fn exit_keys(profiles: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Validates a whole plan. Rules keep their accounting group by id; new
-/// rules take the next free group after the previous plan's cursor, so a
-/// group is reused only after the range wraps.
-pub(crate) fn normalize(raw: &Value, previous: &Value, exits: &BTreeSet<String>) -> Result<Value> {
+/// Validates a whole steering plan. Legacy `group` / `next_group` fields from
+/// pre-`new_flows` plans are accepted on input and omitted on save.
+pub(crate) fn normalize(raw: &Value, _previous: &Value, exits: &BTreeSet<String>) -> Result<Value> {
     if !raw.is_object() {
         return Err(invalid("Steering plan must be an object"));
     }
@@ -143,13 +144,6 @@ pub(crate) fn normalize(raw: &Value, previous: &Value, exits: &BTreeSet<String>)
             bypass.push(p.text);
         }
     }
-    let old_groups: BTreeMap<String, u64> = js::array(g(previous, "rules"))
-        .iter()
-        .filter_map(|r| {
-            let group = js::number(g(r, "group"));
-            (group >= GROUP_MIN as f64 && group <= GROUP_MAX as f64).then(|| (text(r, "id").to_string(), group as u64))
-        })
-        .collect();
     let rules_in = list("rules", MAX_RULES)?;
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for r in &rules_in {
@@ -160,9 +154,7 @@ pub(crate) fn normalize(raw: &Value, previous: &Value, exits: &BTreeSet<String>)
     let mut next_id = 1;
     let mut seen = BTreeSet::new();
     let mut rules = Vec::new();
-    let mut used_groups = BTreeSet::new();
-    let mut pending_groups = Vec::new();
-    for (index, r) in rules_in.iter().enumerate() {
+    for r in &rules_in {
         if !r.is_object() {
             return Err(invalid("Each rule must be an object"));
         }
@@ -208,37 +200,13 @@ pub(crate) fn normalize(raw: &Value, previous: &Value, exits: &BTreeSet<String>)
         if !remark.is_empty() {
             rule["remark"] = json!(remark);
         }
-        match old_groups.get(rule["id"].as_str().unwrap_or("")) {
-            Some(group) if used_groups.insert(*group) => rule["group"] = json!(group),
-            _ => pending_groups.push(index),
-        }
         rules.push(rule);
-    }
-    let mut cursor = js::number(g(previous, "next_group"));
-    if !(cursor >= GROUP_MIN as f64 && cursor <= GROUP_MAX as f64) {
-        cursor = GROUP_MIN as f64;
-    }
-    let mut cursor = cursor as u64;
-    let span = GROUP_MAX - GROUP_MIN + 1;
-    for index in pending_groups {
-        let mut found = None;
-        for step in 0..span {
-            let candidate = GROUP_MIN + (cursor - GROUP_MIN + step) % span;
-            if !used_groups.contains(&candidate) {
-                found = Some(candidate);
-                break;
-            }
-        }
-        let group = found.ok_or_else(|| fail("steer_limit", "No free accounting group"))?;
-        used_groups.insert(group);
-        rules[index]["group"] = json!(group);
-        cursor = GROUP_MIN + (group - GROUP_MIN + 1) % span;
     }
     let scoped = rules.iter().any(|r| flag(r, "enabled") && text(r, "match") != "interface");
     if scoped && interfaces.is_empty() {
         return Err(fail("steer_interfaces_required", "Select the LAN interfaces that MAC and source rules apply on"));
     }
-    Ok(json!({"interfaces": interfaces, "bypass": bypass, "rules": rules, "next_group": cursor}))
+    Ok(json!({"interfaces": interfaces, "bypass": bypass, "rules": rules}))
 }
 
 /// An applied exit: its egress target and WAN boundary.
@@ -299,7 +267,6 @@ impl Lan {
 pub(crate) struct Compiled {
     pub entries: BTreeMap<(String, String), String>,
     pub steer: Vec<String>,
-    pub reply: Vec<String>,
     /// Evict selector ("mac:…", "ip:…", "if:…") -> signature of the choice.
     pub selectors: BTreeMap<String, String>,
     /// Interfaces of rules that exist but are not present now.
@@ -342,7 +309,6 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
         }
     }
     let mut steer: BTreeSet<String> = BTreeSet::new();
-    let mut reply: BTreeSet<String> = BTreeSet::new();
     let mut scope_bound: BTreeSet<String> = BTreeSet::new();
     if rules.iter().any(|r| text(r, "match") != "interface") {
         for name in &interfaces {
@@ -357,19 +323,16 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
     let scope = scope_bound.iter().cloned().collect::<Vec<_>>().join(",");
     let bypass_sig = bypass.join(",");
     for r in &rules {
-        let group = js::number(g(r, "group")) as u64;
         let (egress, flags) = if text(r, "action") == "direct" {
             (0, F_DIRECT)
         } else {
             let exit = exits.get(text(r, "exit"));
-            if let Some(exit) = exit {
-                reply.insert(exit.local.clone());
-            } else if !out.missing_exits.iter().any(|k| k == text(r, "exit")) {
+            if exit.is_none() && !out.missing_exits.iter().any(|k| k == text(r, "exit")) {
                 out.missing_exits.push(text(r, "exit").to_string());
             }
             (exit.map(|e| e.egress_id).unwrap_or(BLACKHOLE), if text(r, "ipv6") == "allow" { 0 } else { F_BLOCK_V6 })
         };
-        let choice = format!("{}{}{}{}", u32hex(egress), u32hex(group), u32hex(flags), u32hex(0));
+        let choice = format!("{}{}{}{}", u32hex(egress), u32hex(0), u32hex(flags), u32hex(0));
         let value = text(r, "value");
         let (map, key, selector, rule_scope) = match text(r, "match") {
             "interface" => {
@@ -402,7 +365,6 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
         steer.extend(scope_bound);
     }
     out.steer = steer.into_iter().collect();
-    out.reply = reply.into_iter().collect();
     out
 }
 
@@ -492,18 +454,19 @@ impl<'a> Ctx<'a> {
     }
 
     fn steer_bindings(&self, c: &Compiled) -> Result<()> {
-        for (hook, names) in [(HOOK, &c.steer), (HOOK_REPLY, &c.reply)] {
-            let data = json!({"hook_id": hook, "interfaces": names});
-            let enabled = !names.is_empty();
-            if let Some(current) = self.host.resources_get("hook_bindings", hook)? {
-                if !js::is_false(g(&current, "enabled")) == enabled && (!enabled || js::stable_json(g(&current, "data")) == js::stable_json(&data)) {
-                    continue;
-                }
-            } else if !enabled {
-                continue;
-            }
-            self.host.call("resources.set", json!(["hook_bindings", hook, data, enabled, true]))?;
+        if self.host.resources_get("hook_bindings", LEGACY_HOOK_REPLY)?.is_some() {
+            self.host.resources_delete("hook_bindings", LEGACY_HOOK_REPLY)?;
         }
+        let data = json!({"hook_id": HOOK, "interfaces": &c.steer});
+        let enabled = !c.steer.is_empty();
+        if let Some(current) = self.host.resources_get("hook_bindings", HOOK)? {
+            if !js::is_false(g(&current, "enabled")) == enabled && (!enabled || js::stable_json(g(&current, "data")) == js::stable_json(&data)) {
+                return Ok(());
+            }
+        } else if !enabled {
+            return Ok(());
+        }
+        self.host.call("resources.set", json!(["hook_bindings", HOOK, data, enabled, true]))?;
         Ok(())
     }
 
@@ -721,7 +684,8 @@ impl<'a> Ctx<'a> {
             .collect();
         let exit_list: Vec<Value> = exits.iter().map(|(key, e)| json!({"key": key, "egress_id": e.egress_id, "interface": e.local})).collect();
         Ok(json!({"plan": plan, "exits": exit_list, "targets": targets, "interfaces": candidates, "missing": compiled.missing,
-            "missing_exits": compiled.missing_exits, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer}))
+            "missing_exits": compiled.missing_exits, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer,
+            "flow_cache": FLOW_CACHE_MODE}))
     }
 
     fn own_targets(&self) -> Value {
@@ -742,26 +706,11 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn steering_stats(&self) -> Result<Value> {
-        let plan = self.steer_plan()?;
-        let groups: Vec<u64> = js::array(g(&plan, "rules")).iter().map(|r| js::number(g(r, "group")) as u64).filter(|n| *n >= GROUP_MIN && *n <= GROUP_MAX).collect();
-        let counters = if groups.is_empty() { Value::Array(Vec::new()) } else { self.host.call("dataplane.accounting.read", json!([{"groups": groups}]))? };
-        let by_group: BTreeMap<u64, Value> = js::array(&counters).into_iter().map(|c| (js::number(g(&c, "group")) as u64, c)).collect();
-        let rules: Vec<Value> = js::array(g(&plan, "rules"))
-            .iter()
-            .map(|r| {
-                let group = js::number(g(r, "group")) as u64;
-                let c = by_group.get(&group).cloned().unwrap_or(Value::Null);
-                let n = |field: &str| json!(js::number(js::or(g(&c, field), &json!(0))) as u64);
-                object(vec![
-                    ("id", r["id"].clone()),
-                    ("group", json!(group)),
-                    ("forward_packets", n("forward_packets")),
-                    ("forward_bytes", n("forward_bytes")),
-                    ("reply_packets", n("reply_packets")),
-                    ("reply_bytes", n("reply_bytes")),
-                ])
-            })
-            .collect();
-        Ok(json!({"rules": rules, "targets": self.own_targets(), "at": crate::now()}))
+        Ok(json!({
+            "flow_cache": FLOW_CACHE_MODE,
+            "rules": [],
+            "targets": self.own_targets(),
+            "at": crate::now()
+        }))
     }
 }
