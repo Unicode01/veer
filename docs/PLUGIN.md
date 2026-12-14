@@ -840,7 +840,7 @@ int tc_steer(struct __sk_buff *skb)
 - 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。Hook 声明了 `flow_cache: "new_flows"` 时，已建立 flow 的包大多直接从连接缓存发出、不经过 Hook，REBIND 在这个 flow 下一个经过 Hook 的包上生效，通常在 1 秒之内。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
 - fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
 - 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
-- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。内置插件的约定：vpn_core 占用出口目标 64000..64999（64000 + 出口 slot，64999 从不声明，用来让缺失出口的规则 fail-closed）和记账分组 768..1023，其他插件应避开这两段。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
+- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。内置插件的约定：vpn_core 占用出口目标 64000..64999（64000 + 出口 slot，64999 从不声明，用来让缺失出口的规则 fail-closed）和记账分组 768..1023；multiwan 占用出口目标 63000..63999（63000 + 线路 slot，63999 从不声明，用作黑洞）。其他插件应避开这些号段。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 

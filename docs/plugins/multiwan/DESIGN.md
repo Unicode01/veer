@@ -84,4 +84,4 @@ When a pool is selected (`MWAN_CHOICE_POOL` or default), a zero-loop, zero-divis
 
 All previously recorded SDK gaps (`net.icmp.ping` and IPv6 `route`/`nptv6` egress targets) have been resolved in Veer SDK contract v34 and fully adopted above.
 
-- **eBPF object packaging**: `multiwan_steer.o` is compiled on Linux packaging hosts via [build.sh](file:///c:/Users/Administrator/Desktop/Unicode/veer-plugins/plugins/multiwan/build.sh) (`clang -O2 -g -target bpf -mcpu=v1`), matching `plugins/vpn_core/build.sh` (`.o` artifacts are not tracked in git).
+- **eBPF object packaging**: `multiwan_steer.o` is compiled on Linux packaging hosts via [build.sh](../../../plugins/multiwan/build.sh) (`clang -O2 -g -target bpf -mcpu=v1`), matching `plugins/vpn_core/build.sh` (`.o` artifacts are not tracked in git).
