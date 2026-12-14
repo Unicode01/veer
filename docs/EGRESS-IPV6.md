@@ -1,6 +1,6 @@
 # IPv6 出口选择：评估与方案
 
-状态：A（路由模式）已实现，SDK contract 33，feature `dataplane.egress_targets.ipv6_route.v1`，用法见 [PLUGIN.md](PLUGIN.md) “IPv6 路由模式”；B（NPTv6）已实现，SDK contract 34，feature `dataplane.egress_targets.ipv6_nptv6.v1`，用法见 PLUGIN.md “IPv6 前缀转换（NPTv6）”，`"prefix": "auto"` 未做（见第 7 节）；C 不做。对应插件侧缺口 P0-2：`egress_target_plans` 与 `veer_policy_select_egress()` 原先只对 IPv4 生效，multiwan 与 vpn_core 无法做原生 IPv6 多出口分流。
+状态：A（路由模式）已实现，SDK contract 33，feature `dataplane.egress_targets.ipv6_route.v1`，用法见 [PLUGIN.md](PLUGIN.md) “IPv6 路由模式”；B（NPTv6）已实现，SDK contract 34，feature `dataplane.egress_targets.ipv6_nptv6.v1`，用法见 PLUGIN.md “IPv6 前缀转换（NPTv6）”，线路前缀由插件传入，不做 `"prefix": "auto"`（见第 7 节）；C 不做。对应插件侧缺口 P0-2：`egress_target_plans` 与 `veer_policy_select_egress()` 原先只对 IPv4 生效，multiwan 与 vpn_core 无法做原生 IPv6 多出口分流。
 
 ## 1. 现状
 
@@ -30,7 +30,7 @@
 分两步落地 A 和 B，C 不做：
 
 1. **A 路由模式**：`egress_target_plans` 记录新增 `ipv6` 对象，`{"mode": "route"}`；默认 `"off"`，与今天相同（IPv6 不受出口选择影响）。目标的 IPv6 状态（出口网卡有没有 IPv6 默认路由或是否为点对点网卡）单独显示在 `dataplane.egressTargets.list()` 的 `ipv6` 字段里。fail-closed：声明了路由模式的目标没有 IPv6 出口（失效、网卡消失、断开）时丢包，不回落默认路由，与 IPv4 一致。实现时 `off` 改为与今天相同、不丢包（见第 6 节）。
-2. **B NPTv6**：`{"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "auto" | "2001:db8:aa00::/56"}`。`auto` 取出口网卡上的委派前缀（wan_core 已经通过 `ipv6_assignment_plans` 拿到）。前缀变化跟随 netlink 事件刷新，与 IPv4 目标跟随地址变化相同。实现时发现这一条不成立，`auto` 未做，见第 7 节。
+2. **B NPTv6**：`{"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "auto" | "2001:db8:aa00::/56"}`。`auto` 取出口网卡上的委派前缀（wan_core 已经通过 `ipv6_assignment_plans` 拿到）。前缀变化跟随 netlink 事件刷新，与 IPv4 目标跟随地址变化相同。实现时发现这一条不成立，最终不做 `auto`，见第 7 节。
 
 约束（两步共同）：
 
@@ -73,7 +73,7 @@ A 约为 IPv4 出口目标（`dataplane.egress_targets.v1`）实现量的三分�
 B 在 A 的基础上实现：选中目标的包照样打标记、由内核按目标表转发；转换不放进 core 程序，而是在出口网卡上单独挂两个小程序。
 
 - 记录：`{"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"}`。`lan_prefix` 为 /1–/64；`prefix` 不长于 `lan_prefix`、不包含它。映射块取 `prefix` 的位加上 `lan_prefix` 在 `prefix` 长度之后的位，长度等于 `lan_prefix`，所以 LAN 的第 k 个子网映射到线路前缀的第 k 个子网，与 lan_core 按 `subnet_index` 分配 PD 子网的方式对得上。
-- `auto` 未做：第 4 节说 wan_core 已经通过 `ipv6_assignment_plans` 拿到委派前缀，实际不是这样。`ipv6_assignment_plans` 是 lan_core 把某个 WAN 的 PD 分给某个 LAN 时才有的记录（`parent_prefix`），用作 NPTv6 线路的 PD 通常不分给任何 LAN；wan_core 只在 `wan.adapter` 的 `status` 资源里给出 `pd_prefix`；委派前缀也不配在出口网卡上，netlink 看不到。所以宿主没有可靠来源，现在要求插件给出前缀（multiwan 读 wan_core 的会话状态，前缀变化时更新记录，宿主跟随记录变化重新同步）。是否改为宿主自己读 `wan.adapter` 状态，或由 wan_core 发布一个新的约定资源，待定。
+- 不做 `auto`：第 4 节说 wan_core 已经通过 `ipv6_assignment_plans` 拿到委派前缀，实际不是这样。`ipv6_assignment_plans` 是 lan_core 把某个 WAN 的 PD 分给某个 LAN 时才有的记录（`parent_prefix`），用作 NPTv6 线路的 PD 通常不分给任何 LAN；wan_core 只在 `wan.adapter` 的 `status` 资源里给出 `pd_prefix`；委派前缀也不配在出口网卡上，netlink 看不到。所以宿主没有可靠来源。决定（2026-12-14）：线路前缀由插件传入（multiwan 读 wan_core 的会话状态写进记录，前缀变化时更新记录，宿主跟随记录变化重新同步）；宿主不做 `auto`，也不读 `wan.adapter` 状态、不为此新增约定资源，NPTv6 与 wan_core 之间没有耦合。记录里写 `"auto"` 会被拒绝并说明原因。
 - 算法：与 Linux `ip6t_NPT` 相同。替换前缀位后给一个 16 位字加上 `add16(sum16(from), ~sum16(to))`：前缀不长于 /48 时加在第 4 个字（子网 ID），否则加在第 5–8 个字中第一个不是 `0xffff` 的字；结果为 `0xffff` 时写 0；四个字都是 `0xffff` 时丢包。地址的反码和不变，TCP/UDP/ICMPv6 校验和（含 GSO 包的伪首部种子）都不用改。控制面按方向预先算好前缀、掩码、调整值和调整位置，BPF 只做替换和一次反码加法。
 - BPF：`nptv6_v1` 为 LPM trie（512 项，`BPF_F_NO_PREALLOC`），键为（出口 ifindex，方向，地址），前缀长度 = 64 + 前缀位数。四个程序：`nptv6_egress`/`nptv6_ingress`（以太网出口，先解析 L2，支持 VLAN 标签），`nptv6_egress_l3`/`nptv6_ingress_l3`（TUN、PPP、隧道）。出向查源地址、入向查目的地址；查到就改写并带 `BPF_F_RECOMPUTE_CSUM` 写回（`CHECKSUM_COMPLETE` 的 skb 由内核维护 `skb->csum`）。ICMPv6 差错（type < 128，紧跟 IPv6 头时）再改内层包：出向改内层目的地址，入向改内层源地址；外层没有转换时也改，覆盖路由器自己发出的 Time Exceeded、Packet Too Big。core 程序一条指令不变。
 - 挂载：用 core 的挂载机制（tcx 或 cls_bpf，热重启元数据、自愈都相同），优先级 2、handle 2，入向和出向各一个，排在出口上其他 Veer 程序之前（入向先换回 LAN 地址，再交给回程程序和内核）。只在有可用 NPTv6 目标的出口上挂；最后一个目标离开后，完整 reconcile 和就地更新都会摘掉这些程序（就地更新原本保留没有计划的挂载点，NPTv6 的挂载点例外）。挂载失败只影响该出口上的目标（IPv6 侧 `down`），不影响其他规则；下一次 reconcile 重试。
