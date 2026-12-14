@@ -74,10 +74,15 @@ mod imp {
                 | WatchFlags::MOVE_SELF
                 | WatchFlags::ONLYDIR;
             inotify::add_watch(fd.as_fd(), dir.as_str(), mask).map_err(|err| anyhow!("watch {dir}: {err}"))?;
+            // The state the changes count from, read here and not in the
+            // thread: a write between the watch and the thread's first
+            // read would otherwise be the starting state and its event no
+            // change.
+            let last = ReadOnlyState::of(&mode.status());
             let (stop_read, stop_write) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC).map_err(|err| anyhow!("pipe: {err}"))?;
             let thread = std::thread::Builder::new()
                 .name("veer-readonly-watch".into())
-                .spawn(move || watch(fd, stop_read, mode, on_change))
+                .spawn(move || watch(fd, stop_read, mode, last, on_change))
                 .map_err(|err| anyhow!("start read-only watch: {err}"))?;
             Ok(ReadOnlyWatcher { stop: Some(stop_write), thread: Some(thread) })
         }
@@ -107,8 +112,7 @@ mod imp {
         (state.paused_until > 0).then(|| UNIX_EPOCH + Duration::from_secs(state.paused_until.max(0) as u64))
     }
 
-    fn watch(fd: OwnedFd, stop: OwnedFd, mode: Arc<ReadOnlyMode>, on_change: ReadOnlyChangeFn) {
-        let mut last = ReadOnlyState::of(&mode.status());
+    fn watch(fd: OwnedFd, stop: OwnedFd, mode: Arc<ReadOnlyMode>, mut last: ReadOnlyState, on_change: ReadOnlyChangeFn) {
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         loop {
             // Past the second the pause ends in (the mode compares whole
