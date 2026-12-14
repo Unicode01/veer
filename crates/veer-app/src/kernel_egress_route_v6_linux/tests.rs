@@ -62,7 +62,7 @@ fn links_without_neighbours() {
 #[test]
 fn a_table_always_holds_the_unreachable_default() {
     let table = egress_target_ipv6_table(9) as i32;
-    let up = PreparedEgressRouteV6 { out_ifindex: 5, gateway: Some("fe80::1".parse().unwrap()), error: String::new() };
+    let up = PreparedEgressRouteV6 { out_ifindex: 5, gateway: Some("fe80::1".parse().unwrap()), l2: true, error: String::new() };
     let routes = egress_route_v6_table_routes(9, &up);
     assert_eq!(routes.len(), 2);
     assert_eq!((routes[0].table, routes[0].link_index, routes[0].gw, routes[0].ty, routes[0].priority), (table, 5, gw("fe80::1"), RTN_UNICAST, 1));
@@ -121,7 +121,7 @@ fn table_range() {
 
 #[test]
 fn status_of_the_ipv6_side() {
-    let up = PreparedEgressRouteV6 { out_ifindex: 5, gateway: Some("fe80::1".parse().unwrap()), error: String::new() };
+    let up = PreparedEgressRouteV6 { out_ifindex: 5, gateway: Some("fe80::1".parse().unwrap()), l2: true, error: String::new() };
     let status = up.status();
     assert_eq!((status.out_ifindex, status.gateway.as_str(), status.status.as_str()), (5, "fe80::1", EGRESS_TARGET_STATUS_RUNNING));
     let down = PreparedEgressRouteV6::down("no IPv6 default route leaves by \"wan2\"".into());

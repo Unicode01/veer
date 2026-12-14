@@ -91,6 +91,8 @@ pub mod kernel_memory_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_nptv6_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_prepared_rule;
 pub mod kernel_rule_id;
 pub mod kernel_runtime;
@@ -165,6 +167,7 @@ pub mod managed_network_runtime_linux;
 pub mod managed_network_support;
 pub mod management_token;
 pub mod network_inventory_stability;
+pub mod nptv6;
 pub mod panel_relay;
 pub mod plugin_action_schema;
 pub mod plugin_assets;

@@ -56,6 +56,9 @@ pub struct PreparedEgressRouteV6 {
     pub out_ifindex: i32,
     /// The next hop; None for an exit without neighbours.
     pub gateway: Option<Ipv6Addr>,
+    /// Whether the exit's frames carry an Ethernet header (which NPTv6
+    /// programs the exit needs).
+    pub l2: bool,
     /// Why the target is down; empty while it runs.
     pub error: String,
 }
@@ -65,8 +68,8 @@ impl PreparedEgressRouteV6 {
         self.out_ifindex > 0 && self.error.is_empty()
     }
 
-    fn down(error: String) -> PreparedEgressRouteV6 {
-        PreparedEgressRouteV6 { out_ifindex: 0, gateway: None, error }
+    pub fn down(error: String) -> PreparedEgressRouteV6 {
+        PreparedEgressRouteV6 { out_ifindex: 0, gateway: None, l2: false, error }
     }
 
     pub fn status(&self) -> EgressTargetIpv6Status {
@@ -162,6 +165,13 @@ pub fn egress_route_v6_link_without_neighbours(link: &Link) -> bool {
     attrs.raw_flags & (IFF_NOARP | IFF_POINTOPOINT) != 0 || (!encap.is_empty() && encap != "ether")
 }
 
+/// Whether the link's frames carry an Ethernet header: not TUN, PPP or
+/// WireGuard.
+pub fn egress_route_v6_link_has_l2(link: &Link) -> bool {
+    let encap = link.attrs().encap_type.trim().to_ascii_lowercase();
+    encap.is_empty() || encap == "ether"
+}
+
 /// Prepares the IPv6 side of a target in route mode.
 pub fn prepare_egress_route_v6(target: &EgressTarget, routes: &mut EgressRouteV6Routes) -> PreparedEgressRouteV6 {
     let link = match nlretry::link_by_name(&target.out_interface) {
@@ -173,13 +183,14 @@ pub fn prepare_egress_route_v6(target: &EgressTarget, routes: &mut EgressRouteV6
         return PreparedEgressRouteV6::down(format!("outbound interface {:?} is down", target.out_interface));
     }
     let ifindex = link.attrs().index;
+    let l2 = egress_route_v6_link_has_l2(&link);
     let routes = match routes.get() {
         Ok(routes) => routes,
         Err(err) => return PreparedEgressRouteV6::down(err),
     };
     match egress_route_v6_default_next_hop(routes, ifindex) {
-        Some(gateway) => PreparedEgressRouteV6 { out_ifindex: ifindex, gateway, error: String::new() },
-        None if egress_route_v6_link_without_neighbours(&link) => PreparedEgressRouteV6 { out_ifindex: ifindex, gateway: None, error: String::new() },
+        Some(gateway) => PreparedEgressRouteV6 { out_ifindex: ifindex, gateway, l2, error: String::new() },
+        None if egress_route_v6_link_without_neighbours(&link) => PreparedEgressRouteV6 { out_ifindex: ifindex, gateway: None, l2, error: String::new() },
         None => PreparedEgressRouteV6::down(format!("no IPv6 default route leaves by {:?}", target.out_interface)),
     }
 }

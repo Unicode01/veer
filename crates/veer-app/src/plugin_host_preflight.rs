@@ -67,6 +67,7 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "dataplane.policy.v1",
     "dataplane.egress_targets.v1",
     "dataplane.egress_targets.ipv6_route.v1",
+    "dataplane.egress_targets.ipv6_nptv6.v1",
     "dataplane.flow_evict.v1",
     "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",
@@ -120,14 +121,16 @@ pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailabili
         status.insert(feature.into(), plugin_host_feature_status_from_checks(name, &[&caps.tc, &caps.bpf_map_per_cpu_array]));
     }
     // IPv6 route mode: the marks of the TC program and the daemon's
-    // policy rules and routing tables.
-    status.insert(
-        "dataplane.egress_targets.ipv6_route.v1".into(),
-        plugin_host_feature_status_from_checks(
-            "TC IPv6 egress routes",
-            &[&caps.tc, &caps.bpf_map_per_cpu_array, &nl.route_socket, &nl.route_list],
-        ),
-    );
+    // policy rules and routing tables; NPTv6 adds TC programs on the exit
+    // (with the LPM trie the core object already needs).
+    for (feature, name) in
+        [("dataplane.egress_targets.ipv6_route.v1", "TC IPv6 egress routes"), ("dataplane.egress_targets.ipv6_nptv6.v1", "TC NPTv6")]
+    {
+        status.insert(
+            feature.into(),
+            plugin_host_feature_status_from_checks(name, &[&caps.tc, &caps.bpf_map_per_cpu_array, &nl.route_socket, &nl.route_list]),
+        );
+    }
     status.insert(
         "dataplane.xdp_pipeline.v1".into(),
         plugin_host_feature_status_from_checks("XDP plugin pipeline", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list]),

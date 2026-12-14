@@ -583,3 +583,276 @@ fn root_ipv6_egress_targets_route_by_their_exits_and_fail_closed() {
     assert!(our_table_routes().is_empty(), "tables left after the stop: {:?}", our_table_routes());
     assert_exit(t, &servers, CLIENT_NOARP, SERVER, 1, "after the stop: the main routing");
 }
+
+/// Removes a host link when the test ends.
+struct DelLink(String);
+
+impl Drop for DelLink {
+    fn drop(&mut self) {
+        run_dataplane_perf_cmd(&["ip", "link", "del", &self.0]);
+    }
+}
+
+/// Loads ip6_tunnel and, at the end, takes it out again if it was not
+/// there: loading it creates a fallback ip6tnl0 in every namespace, the
+/// host's too.
+struct Ip6TunnelModule {
+    unload: Vec<&'static str>,
+    ns_tunnel: (String, String),
+}
+
+impl Ip6TunnelModule {
+    fn load(ns: &str, ns_tunnel: &str) -> Ip6TunnelModule {
+        let unload = ["ip6_tunnel", "tunnel6"].into_iter().filter(|name| !Path::new("/sys/module").join(name).exists()).collect();
+        must_run_dataplane_perf_cmd(&["modprobe", "ip6_tunnel"]);
+        Ip6TunnelModule { unload, ns_tunnel: (ns.to_string(), ns_tunnel.to_string()) }
+    }
+}
+
+impl Drop for Ip6TunnelModule {
+    fn drop(&mut self) {
+        run_dataplane_perf_cmd(&["ip", "netns", "exec", &self.ns_tunnel.0, "ip", "link", "del", &self.ns_tunnel.1]);
+        for name in &self.unload {
+            run_dataplane_perf_cmd(&["rmmod", name]);
+        }
+    }
+}
+
+fn nptv6_target(egress_id: u32, out_interface: &str, lan_prefix: &str, prefix: &str) -> EgressTarget {
+    EgressTarget {
+        ipv6_mode: crate::dataplane_policy::EGRESS_TARGET_IPV6_MODE_NPTV6.into(),
+        ipv6_lan_prefix: lan_prefix.into(),
+        ipv6_prefix: prefix.into(),
+        ..route_target(egress_id, out_interface)
+    }
+}
+
+/// Where the rule of a target sends `addr` (LAN side to line side).
+fn translated(target: &EgressTarget, addr: &str) -> std::net::Ipv6Addr {
+    let (lan, mapped) = target.nptv6_prefixes().expect("an NPTv6 target");
+    crate::nptv6::Nptv6Rule::new(&lan, &mapped).translate(addr.parse().unwrap()).expect("a translatable address")
+}
+
+/// Connects from `source` to SERVER and returns the peer address the ISP
+/// listener (0-based) saw.
+fn peer_seen(t: &Topology, servers: &Servers, isp: usize, source: &str) -> std::io::Result<std::net::IpAddr> {
+    servers.accepted();
+    let conn = connect_from(t, source, SERVER, PORT)?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Ok((_, peer)) = servers.listeners[isp].accept() {
+            drop(conn);
+            return Ok(peer.ip());
+        }
+        assert!(Instant::now() < deadline, "connected from {source}, but ISP{} accepted nothing", isp + 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn nptv6_attached_links(rt: &Tc) -> BTreeMap<i64, usize> {
+    let mut links = BTreeMap::new();
+    for key in rt.attachments().iter().filter_map(|att| att.key()).filter(|key| key.is_nptv6()) {
+        *links.entry(key.link_index).or_default() += 1;
+    }
+    links
+}
+
+fn nptv6_map_entries(rt: &Tc) -> usize {
+    let coll = rt.coll();
+    let map = coll.maps.get(crate::kernel_nptv6_linux::KERNEL_NPTV6_MAP_NAME).expect("nptv6_v1");
+    let mut iter = map.iterate();
+    let mut count = 0;
+    while iter.next::<crate::kernel_nptv6_linux::Nptv6KeyV1, crate::kernel_nptv6_linux::Nptv6RuleV1>().is_some() {
+        count += 1;
+    }
+    count
+}
+
+/// The programs left on a link: tcx and cls_bpf, both hooks.
+fn programs_on(ifname: &str) -> usize {
+    let index = link_index(ifname);
+    let tcx: usize = [veer_ebpf::AttachType::TCX_INGRESS, veer_ebpf::AttachType::TCX_EGRESS]
+        .into_iter()
+        .map(|attach| veer_ebpf::link::query_programs(index, attach).map(|result| result.programs.len()).unwrap_or(0))
+        .sum();
+    let filters: usize = ["ingress", "egress"].iter().map(|hook| cmd_output(&["tc", "filter", "show", "dev", ifname, hook]).lines().count()).sum();
+    tcx + filters
+}
+
+/// A connected UDP socket that sends to `dest` until the ICMPv6 error the
+/// peer answers comes back as ECONNREFUSED.
+fn refused(socket: &UdpSocket, context: &str) {
+    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut buf = [0u8; 64];
+    for _ in 0..10 {
+        let _ = socket.send(b"nptv6");
+        match socket.recv(&mut buf) {
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => return,
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    panic!("{context}: no port unreachable came back to the socket");
+}
+
+#[test]
+#[ignore = "root: needs clang and the wrapper's namespaces"]
+fn root_ipv6_egress_targets_nptv6_translate_on_their_exits() {
+    if !require_commands(&["ip", "sysctl", "tc", "ping", "modprobe", "rmmod"]) {
+        return;
+    }
+    let topology = Topology::setup();
+    let t = &topology;
+    let (isp1, isp2) = (&t.isps[0], &t.isps[1]);
+    // ISP2 routes back only the prefix it delegated, as a line that
+    // filters sources would: the LAN's own prefix gets nothing back.
+    ns_cmd(&isp2.ns, &["ip", "-6", "route", "del", "2001:db8:a::/64"]);
+    ns_cmd(&isp2.ns, &["ip", "-6", "route", "add", "2001:db8:b2::/56", "via", "2001:db8:f2::1", "dev", &isp2.ns_if]);
+    ns_cmd(&isp2.ns, &["ip", "-6", "route", "add", "2001:db8:c2::/56", "via", "2001:db8:f2::1", "dev", &isp2.ns_if]);
+    // An exit without a link-layer header: an ip6ip6 tunnel to ISP1's
+    // namespace, which routes back the tunnel's prefix.
+    let _module = Ip6TunnelModule::load(&isp1.ns, "t6n");
+    let tunnel = truncate_if_name(format!("t6h{}", std::process::id() % 100000));
+    let _tunnel = DelLink(tunnel.clone());
+    must_run_dataplane_perf_cmd(&["ip", "-6", "tunnel", "add", &tunnel, "mode", "ip6ip6", "local", "2001:db8:f1::1", "remote", "2001:db8:f1::3"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &tunnel, "up"]);
+    ns_cmd(&isp1.ns, &["ip", "-6", "tunnel", "add", "t6n", "mode", "ip6ip6", "local", "2001:db8:f1::3", "remote", "2001:db8:f1::1"]);
+    ns_cmd(&isp1.ns, &["ip", "link", "set", "t6n", "up"]);
+    ns_cmd(&isp1.ns, &["ip", "-6", "route", "add", "2001:db8:b3::/56", "dev", "t6n"]);
+    wait_dad(None, &tunnel);
+    wait_dad(Some(&isp1.ns), "t6n");
+
+    let plugins_root = TempDir::new();
+    if !write_steer6_plugin(&plugins_root.0, &t.lan_if) {
+        return;
+    }
+    let lan = "2001:db8:a::/64";
+    let target2 = nptv6_target(2, &isp2.host_if, lan, "2001:db8:b2::/56");
+    let target3 = nptv6_target(3, &tunnel, lan, "2001:db8:b3::/56");
+    // Conflicts: the same LAN prefix to another block on ISP2's exit, and a
+    // block that holds the host's address on ISP2's line.
+    let overlap = nptv6_target(6, &isp2.host_if, lan, "2001:db8:d2::/56");
+    let local = nptv6_target(7, &isp1.host_if, "2001:db8:a::/64", "2001:db8:f1::/56");
+    let rt = Tc::new(&pipeline_cfg(&plugins_root.0));
+    rt.set_egress_targets(vec![target2.clone(), target3.clone(), overlap, local]);
+    rt.reconcile(&[]).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    let state = rt.state_for("steer6");
+    assert!(state.as_ref().is_some_and(|state| state.error.is_empty() && state.attached), "steer6 plugin state = {state:?}");
+    steer(&rt, CLIENT_ISP2, 2);
+    steer(&rt, CLIENT_NOARP, 3);
+
+    let s2 = ipv6_status(&rt, 2);
+    assert_eq!((s2.status.as_str(), s2.out_ifindex as i32), ("running", link_index(&isp2.host_if)), "target 2: {s2:?}");
+    let s3 = ipv6_status(&rt, 3);
+    assert_eq!((s3.status.as_str(), s3.gateway.as_str()), ("running", ""), "target 3: {s3:?}");
+    let s6 = ipv6_status(&rt, 6);
+    assert!(s6.status == "down" && s6.error.contains("overlap"), "target 6: {s6:?}");
+    let s7 = ipv6_status(&rt, 7);
+    assert!(s7.status == "down" && s7.error.contains("holds address 2001:db8:f1::1"), "target 7: {s7:?}");
+    let item = rt.egress_target_statuses().into_iter().find(|status| status.target.egress_id == 2).unwrap().to_json(None);
+    assert_eq!((item["ipv6"]["mode"].as_str(), item["ipv6"]["mapped_prefix"].as_str()), (Some("nptv6"), Some("2001:db8:b2::/64")), "{item}");
+    // Two programs on each exit with a working target, none elsewhere, and
+    // a rule each way per exit.
+    assert_eq!(nptv6_attached_links(&rt), BTreeMap::from([(link_index(&isp2.host_if) as i64, 2), (link_index(&tunnel) as i64, 2)]));
+    assert_eq!(nptv6_map_entries(&rt), 4);
+
+    // TCP leaves with the line's prefix, and the replies find the client.
+    let servers = Servers::start(t);
+    let want2 = translated(&target2, CLIENT_ISP2);
+    assert!(want2.to_string().starts_with("2001:db8:b2:"), "{want2}");
+    assert_eq!(peer_seen(t, &servers, 1, CLIENT_ISP2).unwrap(), IpAddr::V6(want2), "target 2");
+    let want3 = translated(&target3, CLIENT_NOARP);
+    assert_eq!(peer_seen(t, &servers, 0, CLIENT_NOARP).unwrap(), IpAddr::V6(want3), "target 3 through the tunnel");
+    assert_exit(t, &servers, CLIENT_PLAIN, SERVER, 1, "no choice: the main routing, untranslated");
+
+    // UDP both ways.
+    let server_addr: SocketAddr = format!("[{SERVER}]:{PORT_UDP}").parse().unwrap();
+    let udp2 = in_named_netns(&isp2.ns, move || UdpSocket::bind(server_addr)).unwrap();
+    udp2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let source: SocketAddr = format!("[{CLIENT_ISP2}]:0").parse().unwrap();
+    let client = in_named_netns(&t.client_ns, move || UdpSocket::bind(source)).unwrap();
+    client.connect(server_addr).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client.send(b"ping").unwrap();
+    let mut buf = [0u8; 64];
+    let (n, peer) = udp2.recv_from(&mut buf).expect("ISP2 got the datagram");
+    assert_eq!((&buf[..n], peer.ip()), (&b"ping"[..], IpAddr::V6(want2)));
+    udp2.send_to(b"pong", peer).unwrap();
+    let n = client.recv(&mut buf).expect("the answer came back");
+    assert_eq!(&buf[..n], b"pong");
+
+    // ICMPv6 Echo.
+    let ping = std::process::Command::new("ip")
+        .args(["netns", "exec", &t.client_ns, "ping", "-6", "-c", "1", "-W", "2", "-I", CLIENT_ISP2, SERVER])
+        .output()
+        .unwrap();
+    assert!(ping.status.success(), "ping by target 2: {}", String::from_utf8_lossy(&ping.stdout));
+
+    // ICMPv6 errors carry the packet they answer, translated too: ISP2's
+    // port unreachable reaches the client's socket, and the client's
+    // reaches ISP2's.
+    let closed: SocketAddr = format!("[{SERVER}]:{}", PORT_UDP + 1).parse().unwrap();
+    let client_closed = in_named_netns(&t.client_ns, move || {
+        let socket = UdpSocket::bind(source)?;
+        socket.connect(closed)?;
+        Ok::<_, std::io::Error>(socket)
+    })
+    .unwrap();
+    refused(&client_closed, "ISP2's error to the client");
+    let to_client: SocketAddr = SocketAddr::new(IpAddr::V6(want2), PORT_UDP + 2);
+    let server_any: SocketAddr = format!("[{SERVER}]:0").parse().unwrap();
+    let isp_socket = in_named_netns(&isp2.ns, move || {
+        let socket = UdpSocket::bind(server_any)?;
+        socket.connect(to_client)?;
+        Ok::<_, std::io::Error>(socket)
+    })
+    .unwrap();
+    refused(&isp_socket, "the client's error to ISP2");
+
+    // A new line prefix: the record changes and the next connection leaves
+    // with it.
+    let target2 = nptv6_target(2, &isp2.host_if, lan, "2001:db8:c2::/56");
+    rt.set_egress_targets(vec![target2.clone(), target3.clone()]);
+    rt.reconcile(&[]).unwrap();
+    let want2 = translated(&target2, CLIENT_ISP2);
+    assert!(want2.to_string().starts_with("2001:db8:c2:"), "{want2}");
+    assert_eq!(peer_seen(t, &servers, 1, CLIENT_ISP2).unwrap(), IpAddr::V6(want2), "target 2 with its new prefix");
+    assert_eq!(nptv6_map_entries(&rt), 4);
+
+    // Route mode only: ISP2's exit loses its programs and the LAN prefix
+    // gets nothing back from ISP2; the tunnel keeps translating.
+    rt.set_egress_targets(vec![route_target(2, &isp2.host_if), target3.clone()]);
+    rt.reconcile(&[]).unwrap();
+    assert_eq!(nptv6_attached_links(&rt), BTreeMap::from([(link_index(&tunnel) as i64, 2)]));
+    assert_eq!(nptv6_map_entries(&rt), 2);
+    assert!(connect_from(t, CLIENT_ISP2, SERVER, PORT).is_err(), "untranslated, ISP2 has no route back");
+    assert!(servers.accepted().is_empty());
+    assert_eq!(peer_seen(t, &servers, 0, CLIENT_NOARP).unwrap(), IpAddr::V6(want3), "target 3 after the change");
+
+    // An exit that appears after the reconcile: the refresh brings the
+    // route up, the target waits (down) for its programs and asks for the
+    // reconcile that attaches them.
+    let late = truncate_if_name(format!("v6x{}", std::process::id() % 100000));
+    let _late = DelLink(late.clone());
+    let target8 = nptv6_target(8, &late, lan, "2001:db8:b8::/56");
+    rt.set_egress_targets(vec![route_target(2, &isp2.host_if), target3.clone(), target8]);
+    rt.reconcile(&[]).unwrap();
+    assert_eq!(ipv6_status(&rt, 8).status, "down");
+    must_run_dataplane_perf_cmd(&["ip", "link", "add", &late, "type", "veth", "peer", "name", &format!("{late}p")]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &late, "arp", "off"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &format!("{late}p"), "up"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &late, "up"]);
+    let refresh = rt.refresh_egress_targets(&BTreeSet::from([late.clone()]));
+    assert!(refresh.needs_reconcile, "refresh = {refresh:?}");
+    let s8 = ipv6_status(&rt, 8);
+    assert!(s8.status == "down" && s8.error.contains("waiting for the NPTv6 programs"), "target 8: {s8:?}");
+    rt.reconcile(&[]).unwrap();
+    assert_eq!(ipv6_status(&rt, 8).status, "running");
+    assert_eq!(nptv6_attached_links(&rt), BTreeMap::from([(link_index(&tunnel) as i64, 2), (link_index(&late) as i64, 2)]));
+    assert_eq!(nptv6_map_entries(&rt), 4);
+
+    // A stop takes every program off the exits.
+    drop(rt);
+    assert_eq!(programs_on(&isp2.host_if), 0, "programs left on ISP2's exit");
+    assert_eq!(programs_on(&tunnel), 0, "programs left on the tunnel");
+    assert_eq!(programs_on(&late), 0, "programs left on the late exit");
+}

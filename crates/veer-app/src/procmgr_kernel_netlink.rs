@@ -921,6 +921,14 @@ impl ProcessManager {
         if !refresh.changed.is_empty() {
             log::printf!("kernel dataplane retry: route change observed, {}", refresh.changed.join("; "));
         }
+        if refresh.needs_reconcile {
+            // A target in mode "nptv6" came up on an exit without its
+            // programs.
+            if !self.state.lock().redistribute.redistribute_pending {
+                log::printf!("kernel dataplane retry: route change observed, an egress target needs NPTv6 programs; falling back to full re-evaluation");
+            }
+            self.request_redistribute_workers(veer_gocompat::time::GoDuration(0));
+        }
     }
 
     /// Go `observeKernelIncrementalRetry`: records an attempted incremental

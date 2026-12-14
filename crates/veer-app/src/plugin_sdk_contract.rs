@@ -40,8 +40,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.read_only_events.v1`). 33: the `ipv6` field of
 /// `egress_target_plans` records (`{"mode": "route"}`) and the `ipv6`
 /// status of `dataplane.egressTargets.list()`
-/// (`dataplane.egress_targets.ipv6_route.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 33;
+/// (`dataplane.egress_targets.ipv6_route.v1`). 34: mode "nptv6" of that
+/// field, stateless prefix translation (RFC 6296) on the exit
+/// (`dataplane.egress_targets.ipv6_nptv6.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 34;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

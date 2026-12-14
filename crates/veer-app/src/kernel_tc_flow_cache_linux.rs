@@ -62,9 +62,15 @@ pub fn kernel_tc_flow_cache_disabled_by(reply_l2_cache: bool, redirect_neigh_fas
 
 impl TcRuntimeState {
     /// Go `completeAttachmentPrograms`: adds what this runtime decides for
-    /// every hook besides the core programs: the attach API.
-    pub fn complete_attachment_programs(&self, programs: &mut KernelAttachmentPrograms<'_>, _coll: &Collection) {
+    /// every hook besides the core programs: the attach API, and the NPTv6
+    /// programs of the collection (crate::kernel_nptv6_linux).
+    pub fn complete_attachment_programs<'a>(&self, programs: &mut KernelAttachmentPrograms<'a>, coll: &'a Collection) {
+        use crate::kernel_nptv6_linux::*;
         programs.tcx = self.conf.use_tcx();
+        programs.nptv6_ingress_prog = coll.programs.get(KERNEL_NPTV6_INGRESS_PROGRAM_NAME);
+        programs.nptv6_egress_prog = coll.programs.get(KERNEL_NPTV6_EGRESS_PROGRAM_NAME);
+        programs.nptv6_ingress_l3_prog = coll.programs.get(KERNEL_NPTV6_INGRESS_L3_PROGRAM_NAME);
+        programs.nptv6_egress_l3_prog = coll.programs.get(KERNEL_NPTV6_EGRESS_L3_PROGRAM_NAME);
     }
 }
 

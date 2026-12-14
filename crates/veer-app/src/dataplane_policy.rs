@@ -15,6 +15,7 @@ use crate::config::go_trim_space;
 use crate::egress_nat::{is_valid_egress_nat_redirect_mode, normalize_egress_nat_redirect_mode};
 use crate::kernel_rule_id::KERNEL_EGRESS_TARGET_RULE_ID_BASE;
 use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginResource};
+use crate::nptv6::{Nptv6Prefix, NPTV6_MAX_PREFIX_LEN};
 
 /// The plugin resource that declares egress targets.
 pub const PLUGIN_EGRESS_TARGET_PLANS_RESOURCE_ID: &str = "egress_target_plans";
@@ -28,8 +29,8 @@ pub const PLUGIN_PERMISSION_FLOW_EVICT: &str = "dataplane.flow_evict";
 pub const PLUGIN_PERMISSION_ACCOUNTING_READ: &str = "dataplane.accounting_read";
 
 /// An egress target a plugin declared: the exit an Egress NAT match can be
-/// steered to, and with `ipv6_mode` "route" the exit of the IPv6 packets
-/// that choose it.
+/// steered to, and with `ipv6_mode` "route" or "nptv6" the exit of the
+/// IPv6 packets that choose it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EgressTarget {
     pub egress_id: u32,
@@ -40,8 +41,13 @@ pub struct EgressTarget {
     pub redirect_mode: String,
     pub remark: String,
     /// What the target does with IPv6: empty (off, the packets follow the
-    /// main routing) or [`EGRESS_TARGET_IPV6_MODE_ROUTE`].
+    /// main routing), [`EGRESS_TARGET_IPV6_MODE_ROUTE`] or
+    /// [`EGRESS_TARGET_IPV6_MODE_NPTV6`].
     pub ipv6_mode: String,
+    /// In mode "nptv6": the LAN prefix whose sources the exit translates
+    /// and the line's prefix it translates them into ("addr/len").
+    pub ipv6_lan_prefix: String,
+    pub ipv6_prefix: String,
 }
 
 impl EgressTarget {
@@ -52,7 +58,18 @@ impl EgressTarget {
 
     /// Whether the IPv6 packets that choose the target leave by its exit.
     pub fn routes_ipv6(&self) -> bool {
-        self.ipv6_mode == EGRESS_TARGET_IPV6_MODE_ROUTE
+        self.ipv6_mode == EGRESS_TARGET_IPV6_MODE_ROUTE || self.ipv6_mode == EGRESS_TARGET_IPV6_MODE_NPTV6
+    }
+
+    /// The LAN prefix and the block of the line's prefix it maps to, for a
+    /// target in mode "nptv6".
+    pub fn nptv6_prefixes(&self) -> Option<(Nptv6Prefix, Nptv6Prefix)> {
+        if self.ipv6_mode != EGRESS_TARGET_IPV6_MODE_NPTV6 {
+            return None;
+        }
+        let lan = Nptv6Prefix::parse(&self.ipv6_lan_prefix).ok()?;
+        let prefix = Nptv6Prefix::parse(&self.ipv6_prefix).ok()?;
+        Some((lan, Nptv6Prefix::mapped(&lan, &prefix)))
     }
 }
 
@@ -60,6 +77,10 @@ impl EgressTarget {
 /// routed by its own routing table, which leaves by its exit
 /// (docs/EGRESS-IPV6.md).
 pub const EGRESS_TARGET_IPV6_MODE_ROUTE: &str = "route";
+/// `ipv6.mode` "nptv6": route mode, and the exit translates the source
+/// prefix of the packets from `lan_prefix` to the line's `prefix` (RFC
+/// 6296) and the destination prefix of what comes back.
+pub const EGRESS_TARGET_IPV6_MODE_NPTV6: &str = "nptv6";
 /// `ipv6.mode` "off", the default: the target does not apply to IPv6.
 pub const EGRESS_TARGET_IPV6_MODE_OFF: &str = "off";
 /// The firewall mark of the IPv6 packets that choose target `egress_id`:
@@ -177,7 +198,7 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
     }
     let mut remark = string_field(&data, "remark")?;
     remark.truncate(remark.char_indices().nth(128).map_or(remark.len(), |(index, _)| index));
-    let ipv6_mode = parse_egress_target_ipv6(data.get("ipv6"))?;
+    let (ipv6_mode, ipv6_lan_prefix, ipv6_prefix) = parse_egress_target_ipv6(data.get("ipv6"))?;
     Ok(Some(EgressTarget {
         egress_id,
         plugin_id: go_trim_space(&record.plugin_id).to_string(),
@@ -187,22 +208,57 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
         redirect_mode,
         remark,
         ipv6_mode,
+        ipv6_lan_prefix,
+        ipv6_prefix,
     }))
 }
 
-/// The `ipv6` object of a target record: its mode, empty for off.
-fn parse_egress_target_ipv6(value: Option<&Value>) -> Result<String> {
+/// The `ipv6` object of a target record: its mode (empty for off) and in
+/// mode "nptv6" the LAN prefix and the line's prefix.
+fn parse_egress_target_ipv6(value: Option<&Value>) -> Result<(String, String, String)> {
     let data = match value {
-        None | Some(Value::Null) => return Ok(String::new()),
+        None | Some(Value::Null) => return Ok(Default::default()),
         Some(Value::Object(data)) => data,
         Some(_) => return Err(anyhow!("ipv6 must be an object")),
     };
     let mode = string_field(data, "mode").map_err(|_| anyhow!("ipv6.mode must be a string"))?.to_ascii_lowercase();
     match mode.as_str() {
-        "" | EGRESS_TARGET_IPV6_MODE_OFF => Ok(String::new()),
-        EGRESS_TARGET_IPV6_MODE_ROUTE => Ok(mode),
-        _ => Err(anyhow!("invalid ipv6.mode {mode:?}: want \"off\" or \"route\"")),
+        "" | EGRESS_TARGET_IPV6_MODE_OFF => Ok(Default::default()),
+        EGRESS_TARGET_IPV6_MODE_ROUTE => Ok((mode, String::new(), String::new())),
+        EGRESS_TARGET_IPV6_MODE_NPTV6 => {
+            let (lan, prefix) = parse_egress_target_nptv6(data)?;
+            Ok((mode, lan.to_string(), prefix.to_string()))
+        }
+        _ => Err(anyhow!("invalid ipv6.mode {mode:?}: want \"off\", \"route\" or \"nptv6\"")),
     }
+}
+
+/// The prefixes of a target in mode "nptv6": a LAN prefix of /1 to /64 and
+/// a line prefix no longer than it that does not hold it.
+fn parse_egress_target_nptv6(data: &Map<String, Value>) -> Result<(Nptv6Prefix, Nptv6Prefix)> {
+    let field = |name: &str| -> Result<String> {
+        let text = string_field(data, name).map_err(|_| anyhow!("ipv6.{name} must be a string"))?;
+        if text.is_empty() {
+            return Err(anyhow!("ipv6.{name} is required in mode \"nptv6\""));
+        }
+        Ok(text)
+    };
+    let lan = Nptv6Prefix::parse(&field("lan_prefix")?).map_err(|err| anyhow!("ipv6.lan_prefix: {err}"))?;
+    if lan.len == 0 || lan.len > NPTV6_MAX_PREFIX_LEN {
+        return Err(anyhow!("ipv6.lan_prefix must be /1 to /{NPTV6_MAX_PREFIX_LEN}"));
+    }
+    let text = field("prefix")?;
+    if text.eq_ignore_ascii_case("auto") {
+        return Err(anyhow!("ipv6.prefix \"auto\" is not supported: give the line's prefix"));
+    }
+    let prefix = Nptv6Prefix::parse(&text).map_err(|err| anyhow!("ipv6.prefix: {err}"))?;
+    if prefix.len == 0 || prefix.len > lan.len {
+        return Err(anyhow!("ipv6.prefix must be /1 to /{} (no longer than ipv6.lan_prefix)", lan.len));
+    }
+    if prefix.overlaps(&lan) {
+        return Err(anyhow!("ipv6.prefix {prefix} holds ipv6.lan_prefix {lan}"));
+    }
+    Ok((lan, prefix))
 }
 
 /// The targets of the active plugins' records, ordered by egress_id. Of
@@ -264,6 +320,13 @@ pub struct EgressTargetIpv6Status {
     pub error: String,
 }
 
+impl EgressTargetIpv6Status {
+    /// The side of a target that is down.
+    pub fn down(error: String) -> EgressTargetIpv6Status {
+        EgressTargetIpv6Status { status: EGRESS_TARGET_STATUS_DOWN.to_string(), error, ..Default::default() }
+    }
+}
+
 impl EgressTargetStatus {
     pub fn to_json(&self, stats: Option<(u64, u64, i64)>) -> Value {
         let mut item = json!({
@@ -286,7 +349,7 @@ impl EgressTargetStatus {
             let pending = EgressTargetIpv6Status { status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() };
             let ipv6 = self.ipv6.as_ref().unwrap_or(&pending);
             let mut side = json!({
-                "mode": EGRESS_TARGET_IPV6_MODE_ROUTE,
+                "mode": self.target.ipv6_mode,
                 "out_ifindex": ipv6.out_ifindex,
                 "gateway": ipv6.gateway,
                 "table": egress_target_ipv6_table(self.target.egress_id),
@@ -295,6 +358,11 @@ impl EgressTargetStatus {
             });
             if !ipv6.error.is_empty() {
                 side["error"] = json!(ipv6.error);
+            }
+            if let Some((lan, mapped)) = self.target.nptv6_prefixes() {
+                side["lan_prefix"] = json!(lan.to_string());
+                side["prefix"] = json!(self.target.ipv6_prefix);
+                side["mapped_prefix"] = json!(mapped.to_string());
             }
             item["ipv6"] = side;
         }
@@ -805,6 +873,43 @@ mod tests {
         assert!(item["ipv6"].get("error").is_none());
         let plain = EgressTargetStatus { target: target(Value::Null).unwrap().unwrap(), ..Default::default() };
         assert!(plain.to_json(None).get("ipv6").is_none());
+    }
+
+    #[test]
+    fn egress_target_nptv6_mode() {
+        let target = |ipv6: Value| parse_egress_target_plan_record(&record("p", "k", json!({"egress_id": 3, "out_interface": "wan2", "ipv6": ipv6})));
+        let nptv6 = target(json!({"mode": "NPTv6", "lan_prefix": " 2001:db8:a:5::/64", "prefix": "2001:db8:b200::/56"})).unwrap().unwrap();
+        assert_eq!(nptv6.ipv6_mode, EGRESS_TARGET_IPV6_MODE_NPTV6);
+        assert_eq!((nptv6.ipv6_lan_prefix.as_str(), nptv6.ipv6_prefix.as_str()), ("2001:db8:a:5::/64", "2001:db8:b200::/56"));
+        assert!(nptv6.routes_ipv6());
+        let (lan, mapped) = nptv6.nptv6_prefixes().unwrap();
+        assert_eq!((lan.to_string(), mapped.to_string()), ("2001:db8:a:5::/64".to_string(), "2001:db8:b200:5::/64".to_string()));
+        let routed = target(json!({"mode": "route", "lan_prefix": "2001:db8:a::/64"})).unwrap().unwrap();
+        assert_eq!((routed.ipv6_lan_prefix.as_str(), routed.nptv6_prefixes()), ("", None));
+
+        let error = |ipv6: Value| target(ipv6).unwrap_err().to_string();
+        assert!(error(json!({"mode": "nptv6", "prefix": "2001:db8:b2::/48"})).contains("ipv6.lan_prefix is required"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/64"})).contains("ipv6.prefix is required"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": 5, "prefix": "2001:db8:b2::/48"})).contains("ipv6.lan_prefix must be a string"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::1/64", "prefix": "2001:db8:b2::/48"})).contains("bits set after"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/72", "prefix": "2001:db8:b2::/48"})).contains("/1 to /64"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/56", "prefix": "2001:db8:b2::/64"})).contains("no longer than"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/64", "prefix": "2001:db8::/32"})).contains("holds ipv6.lan_prefix"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/64", "prefix": "auto"})).contains("\"auto\" is not supported"));
+        assert!(error(json!({"mode": "nptv6", "lan_prefix": "2001:db8:a::/64", "prefix": "10.0.0.0/8"})).contains("ipv6.prefix"));
+
+        let status = EgressTargetStatus {
+            target: nptv6.clone(),
+            ipv6: Some(EgressTargetIpv6Status::down("prefix overlap".into())),
+            ..Default::default()
+        };
+        let item = status.to_json(None);
+        assert_eq!(item["ipv6"]["mode"], "nptv6");
+        assert_eq!(item["ipv6"]["status"], "down");
+        assert_eq!(item["ipv6"]["error"], "prefix overlap");
+        assert_eq!(item["ipv6"]["lan_prefix"], "2001:db8:a:5::/64");
+        assert_eq!(item["ipv6"]["prefix"], "2001:db8:b200::/56");
+        assert_eq!(item["ipv6"]["mapped_prefix"], "2001:db8:b200:5::/64");
     }
 
     struct Resolver;

@@ -12,11 +12,14 @@ use veer_gocompat::log;
 
 use crate::dataplane::normalize_kernel_transient_fallback_interface;
 use crate::dataplane_policy::{
-    egress_target_id_for_rule_id, EgressTarget, EgressTargetRefresh, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime, PolicyAccountingGroup,
-    EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_PENDING, EGRESS_TARGET_STATUS_RUNNING, POLICY_ACCOUNTING_GROUPS,
+    egress_target_id_for_rule_id, EgressTarget, EgressTargetIpv6Status, EgressTargetRefresh, EgressTargetStatus, FlowEvictFilter, FlowEvictResult,
+    KernelPolicyRuntime, PolicyAccountingGroup, EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_PENDING, EGRESS_TARGET_STATUS_RUNNING,
+    POLICY_ACCOUNTING_GROUPS,
 };
 use crate::egress_nat::{normalize_egress_nat_redirect_mode, EGRESS_NAT_REDIRECT_MODE_PREPARED_L2};
 use crate::kernel_dualstack_maps_linux::{kernel_rule_flow_revision_v4, TcFlowKeyV6, TcFlowValueV6};
+use crate::kernel_nptv6_linux::{local_ipv6_addresses, sync_kernel_nptv6_map, KERNEL_NPTV6_MAP_NAME};
+use crate::kernel_plugin_pipeline_linux::KernelAttachmentRuleSets;
 use crate::kernel_egress_nat_redirect_linux::{kernel_egress_nat_exit_without_arp, resolve_kernel_egress_nat_prepared_l2_redirect};
 use crate::kernel_egress_route_v6_linux::{
     prepare_egress_route_v6, remove_kernel_egress_routes_v6, sync_kernel_egress_routes_v6, EgressRouteV6Routes, PreparedEgressRouteV6,
@@ -38,6 +41,7 @@ use crate::kernel_runtime_tc_bridge_linux::resolve_tc_reply_attachments;
 use crate::kernel_runtime_view_linux::{kernel_runtime_map_refs_from_collection, KernelRuntimeMapRefs};
 use crate::kernel_tc_flow_cache_linux::{settle_kernel_tc_flow_cache, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME};
 use crate::model::Rule;
+use crate::nptv6::{plan_nptv6, Nptv6Exit, Nptv6Plan};
 
 veer_ebpf::pod! {
     /// struct tc_policy_accounting_v1 (per CPU, 32 bytes).
@@ -636,10 +640,10 @@ impl TcRuntimeState {
         }
         if changed {
             self.log_egress_target_errors_locked();
-            self.finish_egress_targets_locked();
+            refresh.needs_reconcile |= self.finish_egress_targets_locked();
         } else if changed_v6 {
             self.log_egress_target_errors_locked();
-            self.sync_egress_routes_v6_locked();
+            refresh.needs_reconcile |= self.sync_egress_routes_v6_locked();
         }
         refresh
     }
@@ -664,29 +668,51 @@ impl TcRuntimeState {
         }
         if !refresh.changed.is_empty() {
             self.log_egress_target_errors_locked();
-            self.sync_egress_routes_v6_locked();
+            refresh.needs_reconcile |= self.sync_egress_routes_v6_locked();
         }
         refresh
     }
 
     /// Writes the IPv6 sides of the targets into the kernel: the current
-    /// collection's egress_targets_v6, the targets' tables and rules. With
-    /// no target that routes IPv6 it does nothing once the kernel holds
-    /// nothing of them (checked once after a start: a stop may have left
-    /// them).
-    pub fn sync_egress_routes_v6_locked(&mut self) {
+    /// collection's egress_targets_v6 and nptv6_v1, the targets' tables and
+    /// rules. With no target that routes IPv6 it does nothing once the
+    /// kernel holds nothing of them (checked once after a start: a stop may
+    /// have left them). Returns whether a target in mode "nptv6" waits for
+    /// programs only a reconcile attaches.
+    pub fn sync_egress_routes_v6_locked(&mut self) -> bool {
         let coll = self.coll.clone();
-        self.sync_egress_routes_v6_with_map_locked(coll.as_ref().and_then(|coll| coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6)));
+        let attached = self.attachment_rule_sets.nptv6.clone();
+        self.sync_egress_routes_v6_with_maps_locked(
+            coll.as_ref().and_then(|coll| coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V6)),
+            coll.as_ref().and_then(|coll| coll.maps.get(KERNEL_NPTV6_MAP_NAME)),
+            Some(&attached),
+        )
     }
 
-    /// [`Self::sync_egress_routes_v6_locked`] with the egress_targets_v6 of
-    /// a collection about to attach.
-    pub fn sync_egress_routes_v6_with_map_locked(&mut self, map: Option<&Map>) {
-        let mut desired = prepared_egress_routes_v6(&self.egress_target_prepared);
-        if desired.is_empty() && self.egress_routes_v6_clean {
-            return;
+    /// [`Self::sync_egress_routes_v6_locked`] with the maps of a collection
+    /// about to attach (`attached` None: every exit will run its programs).
+    /// The translations go in before the marks that send packets to them.
+    pub fn sync_egress_routes_v6_with_maps_locked(&mut self, marks: Option<&Map>, nptv6: Option<&Map>, attached: Option<&BTreeMap<i64, bool>>) -> bool {
+        let plan = self.plan_nptv6_locked(attached);
+        if let Some(map) = nptv6 {
+            if let Err(err) = sync_kernel_nptv6_map(map, &plan.entries) {
+                log::printf!("kernel dataplane: sync NPTv6 entries failed: {err:#}");
+                self.fail_nptv6_targets_locked(&plan, &format!("write {KERNEL_NPTV6_MAP_NAME}: {err:#}"));
+            }
+        } else if !plan.entries.is_empty() {
+            self.fail_nptv6_targets_locked(&plan, &format!("kernel object is missing map {KERNEL_NPTV6_MAP_NAME}"));
         }
-        let result = sync_kernel_egress_routes_v6(map, &mut desired);
+        let mut desired = prepared_egress_routes_v6(&self.egress_target_prepared);
+        // A target in mode "nptv6" without its translation goes nowhere.
+        for (egress_id, error) in &self.egress_target_nptv6_errors {
+            if let Some(item) = desired.get_mut(egress_id) {
+                *item = PreparedEgressRouteV6::down(error.clone());
+            }
+        }
+        if desired.is_empty() && self.egress_routes_v6_clean {
+            return plan.awaiting_attach;
+        }
+        let result = sync_kernel_egress_routes_v6(marks, &mut desired);
         self.egress_routes_v6_clean = desired.is_empty() && result.is_ok();
         if let Err(err) = result {
             log::printf!("kernel dataplane: sync IPv6 egress target routes failed: {err:#}");
@@ -694,6 +720,9 @@ impl TcRuntimeState {
         // A target whose default route the kernel refused is down.
         let mut refused = false;
         for item in &mut self.egress_target_prepared {
+            if self.egress_target_nptv6_errors.contains_key(&item.target.egress_id) {
+                continue;
+            }
             if let (Some(current), Some(synced)) = (item.ipv6.as_mut(), desired.get(&item.target.egress_id)) {
                 if current != synced {
                     *current = synced.clone();
@@ -704,6 +733,89 @@ impl TcRuntimeState {
         if refused {
             self.log_egress_target_errors_locked();
         }
+        plan.awaiting_attach
+    }
+
+    /// Plans the translations of the targets in mode "nptv6" whose IPv6
+    /// side is up (crate::nptv6::plan_nptv6) and keeps why the others got
+    /// none, which takes their IPv6 side down. `attached`: the exits whose
+    /// programs the last reconcile attached; None before an attach.
+    pub fn plan_nptv6_locked(&mut self, attached: Option<&BTreeMap<i64, bool>>) -> Nptv6Plan {
+        let targets: Vec<Nptv6Exit> = self
+            .egress_target_prepared
+            .iter()
+            .filter_map(|item| {
+                let (lan, mapped) = item.target.nptv6_prefixes()?;
+                let ipv6 = item.ipv6.as_ref().filter(|ipv6| ipv6.up())?;
+                Some(Nptv6Exit {
+                    egress_id: item.target.egress_id,
+                    out_interface: item.target.out_interface.clone(),
+                    ifindex: ipv6.out_ifindex,
+                    l2: ipv6.l2,
+                    lan,
+                    mapped,
+                })
+            })
+            .collect();
+        // An exit whose programs failed to attach says so and waits for
+        // the next reconcile, which tries again.
+        let mut failed = BTreeMap::new();
+        let targets: Vec<Nptv6Exit> = targets
+            .into_iter()
+            .filter(|target| match self.nptv6_attach_failures.get(&i64::from(target.ifindex)) {
+                Some(failure) => {
+                    failed.insert(target.egress_id, failure.clone());
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        let mut plan = Nptv6Plan::default();
+        if !targets.is_empty() {
+            match local_ipv6_addresses() {
+                Ok(local) => plan = plan_nptv6(&targets, &local, attached),
+                Err(err) => {
+                    for target in &targets {
+                        plan.errors.insert(target.egress_id, format!("{err:#}"));
+                    }
+                }
+            }
+        }
+        plan.errors.extend(failed);
+        if plan.errors != self.egress_target_nptv6_errors {
+            for (egress_id, error) in &plan.errors {
+                if self.egress_target_nptv6_errors.get(egress_id) != Some(error) {
+                    log::printf!("kernel dataplane egress target {egress_id}: IPv6 down: {error}");
+                }
+            }
+            self.egress_target_nptv6_errors = plan.errors.clone();
+        }
+        plan
+    }
+
+    /// Takes down every target the plan translates (its entries could not
+    /// be written).
+    fn fail_nptv6_targets_locked(&mut self, plan: &Nptv6Plan, error: &str) {
+        for item in &self.egress_target_prepared {
+            let Some(ipv6) = item.ipv6.as_ref() else { continue };
+            if item.target.nptv6_prefixes().is_some() && plan.exits.contains_key(&i64::from(ipv6.out_ifindex)) {
+                self.egress_target_nptv6_errors.entry(item.target.egress_id).or_insert_with(|| error.to_string());
+            }
+        }
+    }
+
+    /// An NPTv6 program could not attach on an exit: the exit leaves the
+    /// sets (its other hook is skipped too) and its targets go down until
+    /// the next reconcile.
+    pub fn record_nptv6_attach_failure_locked(
+        &mut self,
+        sets: &mut KernelAttachmentRuleSets,
+        plan: &crate::kernel_runtime_linux::KernelAttachmentPlan<'_>,
+        err: &anyhow::Error,
+    ) {
+        log::printf!("kernel dataplane attach failed: program={} ifindex={} err={err:#}", plan.name, plan.ifindex);
+        sets.nptv6.remove(&plan.ifindex);
+        self.nptv6_attach_failures.insert(plan.ifindex, format!("attach {} on ifindex {}: {err:#}", plan.name, plan.ifindex));
     }
 
     /// Removes the targets' IPv6 routing (a stop without a hot restart).
@@ -718,14 +830,15 @@ impl TcRuntimeState {
     }
 
     /// After a reconcile: the current collection's map holds the prepared
-    /// targets, and the flows they no longer carry are gone.
-    pub fn finish_egress_targets_locked(&mut self) {
-        let Some(coll) = self.coll.clone() else { return };
-        self.sync_egress_routes_v6_locked();
+    /// targets, and the flows they no longer carry are gone. Returns whether
+    /// a target in mode "nptv6" waits for programs a reconcile attaches.
+    pub fn finish_egress_targets_locked(&mut self) -> bool {
+        let Some(coll) = self.coll.clone() else { return false };
+        let awaiting = self.sync_egress_routes_v6_locked();
         let map = coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4);
         if let Err(err) = sync_kernel_egress_targets_map(map, &self.egress_target_prepared) {
             log::printf!("kernel dataplane reconcile: sync egress targets failed: {err:#}");
-            return;
+            return awaiting;
         }
         let refs = kernel_runtime_map_refs_from_collection(Some(&coll));
         let (purge, next) = egress_target_flows_to_purge(&self.egress_target_revisions, &self.egress_target_prepared);
@@ -757,6 +870,7 @@ impl TcRuntimeState {
             }
             Err(err) => log::printf!("kernel dataplane reconcile: purge egress target flows failed: {err:#}"),
         }
+        awaiting
     }
 
     /// Evicts flows under the lock, keeping the stats in step.
@@ -813,7 +927,13 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
         st.egress_targets
             .iter()
             .map(|target| match prepared.get(&target.egress_id) {
-                Some(item) if item.target == *target => item.status(),
+                Some(item) if item.target == *target => {
+                    let mut status = item.status();
+                    if let (Some(error), Some(_)) = (st.egress_target_nptv6_errors.get(&target.egress_id), status.ipv6.as_ref()) {
+                        status.ipv6 = Some(EgressTargetIpv6Status::down(error.clone()));
+                    }
+                    status
+                }
                 _ => EgressTargetStatus { target: target.clone(), status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() },
             })
             .collect()

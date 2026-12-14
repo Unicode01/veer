@@ -844,7 +844,7 @@ int tc_steer(struct __sk_buff *skb)
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
-对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.accounting.v1`。
+对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.egress_targets.ipv6_nptv6.v1`（IPv6 前缀转换）、`dataplane.accounting.v1`。
 
 #### 出口目标：`egress_target_plans`
 
@@ -856,7 +856,7 @@ int tc_steer(struct __sk_buff *skb)
 
 - `egress_id` 取 `1..65535`，全机唯一。重复时按插件 ID、记录 key 排序，先出现的生效，其余记录报错并跳过。
 - `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
-- `ipv6` 可选：`{"mode": "route"}` 让选中该目标的 IPv6 包也从这个出口离开（见下文“IPv6 路由模式”）；省略或 `{"mode": "off"}` 时目标只作用于 IPv4。
+- `ipv6` 可选：`{"mode": "route"}` 让选中该目标的 IPv6 包也从这个出口离开（见下文“IPv6 路由模式”）；`{"mode": "nptv6", "lan_prefix": …, "prefix": …}` 在此基础上把 LAN 前缀换成线路的前缀（见下文“IPv6 前缀转换（NPTv6）”）；省略或 `{"mode": "off"}` 时目标只作用于 IPv4。
 - 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
 - 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
 - 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。这些 flow 的 LAN 主机发出的 ICMP 差错（端口不可达等）同样丢弃，不会经内核默认路由发出。
@@ -883,6 +883,24 @@ Veer 没有 IPv6 Egress NAT，LAN 发往公网的 IPv6 包由内核路由。出�
 - 刷新：宿主跟随出口网卡的 link 事件和所有路由表中 IPv6 默认路由的变化重新准备目标表。守护进程停止时删除这些规则和表；热重启时保留，由新进程接管。
 - 状态：路由模式的目标在 `GET /api/egress-targets` 和 `dataplane.egressTargets.list()` 里多一个 `ipv6` 对象：`{"mode": "route", "out_ifindex", "gateway", "table", "mark", "status", "error"}`。`status` 为 `running`、`down`（`error` 给出原因）或尚未应用的 `pending`；`gateway` 为空表示 `default dev`。IPv4 侧和 IPv6 侧相互独立：在没有 IPv4 地址的出口上，目标的 `status` 是 `down`，`ipv6.status` 可以是 `running`。
 - feature：`dataplane.egress_targets.ipv6_route.v1`（Linux，SDK contract 33）。
+
+#### IPv6 前缀转换（NPTv6）
+
+多条运营商线路共用一个 LAN 前缀时，从非本线路发出的包会被运营商的源地址过滤丢弃。`"mode": "nptv6"` 在路由模式之外，按 RFC 6296 在出口网卡上做无状态前缀转换：出去的包把源地址的 LAN 前缀换成线路的前缀，回来的包把目的地址换回去。
+
+```json
+{"egress_id": 3, "out_interface": "wan2", "ipv6": {"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"}}
+```
+
+- `lan_prefix`（必填）：LAN 设备使用的前缀，/1 到 /64，主机位为 0。多个 LAN 子网可以用一个较短的前缀一起写。
+- `prefix`（必填）：这条线路分到的前缀，通常是 wan_core 会话的委派前缀（`pd_prefix`）。不长于 `lan_prefix`，主机位为 0，不能包含 `lan_prefix`。转换使用的映射块由 `prefix` 的位加上 `lan_prefix` 在 `prefix` 长度之后的位组成，长度与 `lan_prefix` 相同（状态里的 `mapped_prefix`），所以 LAN 的第 k 个子网对应线路前缀的第 k 个子网。宿主不知道线路的委派前缀，不支持 `"auto"`：插件从 wan_core 的会话状态读出前缀写进记录，前缀变化时更新记录。
+- 转换算法与 Linux 的 `ip6tables -j SNPT/DNPT` 相同：替换前缀位，再给一个 16 位字加上反码调整值，使地址的反码和不变，所以 TCP、UDP、ICMPv6 的校验和都不用改，分片和其他协议同样转换。`lan_prefix` 不长于 /48 时调整子网 ID（第 4 个字）；否则调整接口标识里第一个不是 `0xffff` 的字，四个字都是 `0xffff` 的地址无法转换，这些包被丢弃。
+- ICMPv6 差错报文（Packet Too Big、不可达、超时等）里的原始包同样转换：出向改内层的目的地址，入向改内层的源地址。路由器自己发出的差错（外层不转换）也改内层，所以 PMTU 发现和端口不可达照常送到发送方。
+- 程序：每个 NPTv6 出口的 TC 入向和出向各挂一个程序（`nptv6_ingress`、`nptv6_egress`；没有链路层头的出口，如 TUN、PPP、隧道，用 `_l3` 版本），优先级 2，在出口上其他 Veer 程序之前。它们只查 `nptv6_v1` 表（LPM，键为出口、方向和前缀，512 项），只转换源地址（出向）或目的地址（入向）落在表项前缀里的 IPv6 包，其他包原样放行。转换按出口进行，不看防火墙标记：本机从 LAN 前缀地址经这个出口发出的包也会转换。没有 NPTv6 目标的网卡不挂这些程序，转发路径没有任何额外开销。运行时视图里这些挂载的程序标签为 `nptv6`。
+- 冲突与 fail-closed：以下情况目标的 IPv6 侧为 `down`（`error` 给出原因），选中它的包被内核以 ICMPv6 不可达拒绝：映射块含有本机地址（例如线路前缀已经分给了某个 LAN，或者就配在出口上）；同一出口上与另一个目标的前缀重叠（`lan_prefix` 和 `prefix` 都相同的两个目标共用一组转换）；出口上的程序挂载失败（下一次 reconcile 重试）；出口新出现、程序还没挂上（宿主自动做一次完整 reconcile 后恢复）。按 `egress_id` 从小到大处理，先处理的目标生效。路由模式的 fail-closed 规则（出口断开、没有默认路由）同样适用。
+- 线路要把映射块路由到出口（委派前缀就是这样）。前缀若直接配在出口链路上，运营商会用邻居发现找映射块里的地址，宿主不代答，这种前缀不能用。
+- 状态：`ipv6` 对象的 `mode` 为 `nptv6`，另有 `lan_prefix`、`prefix`、`mapped_prefix`。
+- feature：`dataplane.egress_targets.ipv6_nptv6.v1`（Linux，SDK contract 34）。
 
 ### 只看新连接的 Hook（`flow_cache`）
 

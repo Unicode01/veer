@@ -1,5 +1,5 @@
 {
-  "version": 33,
+  "version": 34,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -87,6 +87,7 @@
       "dataplane.policy.v1",
       "dataplane.egress_targets.v1",
       "dataplane.egress_targets.ipv6_route.v1",
+      "dataplane.egress_targets.ipv6_nptv6.v1",
       "dataplane.flow_evict.v1",
       "dataplane.accounting.v1",
       "dataplane.kfuncs.handoff.v1",
