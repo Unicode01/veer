@@ -120,6 +120,7 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
         per_cpu: Some(controller.clone()),
         scan: Some(controller.clone()),
         ring_read: Some(controller.clone()),
+        open: Some(controller.clone()),
         transaction: Some(controller.clone()),
         data_applier_provider: Some(controller.clone()),
         update_provider: Some(controller.clone()),

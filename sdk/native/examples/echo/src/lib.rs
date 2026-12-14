@@ -1,6 +1,6 @@
 //! A minimal native plugin. The host's conformance tests use it to check
 //! loading, message delivery, host calls, errors, panics, crashes, worker
-//! restarts, timeouts and wake messages.
+//! restarts, timeouts, wake messages and worker timers.
 
 use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value, ValueExt};
 
@@ -29,6 +29,18 @@ impl Plugin for Echo {
             MsgKind::Action => self.action(host, msg),
             MsgKind::Wake => {
                 host.call("kv.set", json!(["woke", msg.ctx.field("payload").clone()]))?;
+                Ok(Outcome::Done)
+            }
+            MsgKind::Timer if msg.handler == "onLocalTimer" => {
+                // A worker timer runs in the worker, where host methods
+                // are refused: report what kv.set said through a wake.
+                let denied = host.call("kv.set", json!(["timer", "local"])).err().map(|err| err.message().to_string());
+                host.post(&json!({
+                    "local_timer": msg.ctx.path("timer.name").clone(),
+                    "local": msg.ctx.path("timer.local").clone(),
+                    "payload": msg.ctx.path("timer.payload").clone(),
+                    "denied": denied,
+                }))?;
                 Ok(Outcome::Done)
             }
             MsgKind::Timer => {

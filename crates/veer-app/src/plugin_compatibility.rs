@@ -65,6 +65,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.socket_events.v1",
     "control.sockets",
     "control.workers",
+    "control.worker_timers.v1",
     "dataplane.packet_metadata.v1",
     "dataplane.policy.v1",
     "dataplane.egress_targets.v1",

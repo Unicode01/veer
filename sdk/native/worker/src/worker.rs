@@ -6,11 +6,17 @@
 //! host writes MSG, CALL_REPLY and UNLOAD; the instance's dispatch thread
 //! writes LOADED, RESULT, CALL and UNLOADED. A message therefore costs one
 //! wake-up in each direction, with no thread in between.
+//!
+//! While it waits for the host, the dispatch thread also keeps the
+//! instance's worker timers (`timer.local.*`): it polls the instance socket
+//! with the earliest timer as the timeout and runs `onLocalTimer` itself.
+//! The CALL_REPLY of `ebpf.mapOpen` carries the map's descriptor
+//! (SCM_RIGHTS), which the instance keeps for map reads in those handlers.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::io::{self, BufReader, Write};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::io::{self, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
@@ -23,6 +29,16 @@ use crate::local::Local;
 
 const MAX_HOST_FRAME: usize = 72 << 20;
 const MAX_KEPT_REPLY_BUFFER: usize = 256 << 10;
+const MAX_KEPT_READ_BUFFER: usize = 256 << 10;
+/// Descriptors an instance socket may hold unclaimed; more are closed.
+const MAX_QUEUED_FDS: usize = 16;
+/// The deadline of an onLocalTimer handler.
+const LOCAL_HANDLER_DEADLINE_MS: u64 = 5_000;
+/// Worker timers run per wake-up before the socket is looked at again.
+const LOCAL_TIMERS_PER_WAKE: usize = 8;
+/// Request ids of onLocalTimer handlers (never sent to the host).
+const LOCAL_REQUEST: u64 = 1 << 63;
+const MSG_TIMER: u32 = 4;
 const RTLD_NOW: c_int = 2;
 const PR_SET_PDEATHSIG: c_int = 1;
 const PR_SET_NAME: c_int = 15;
@@ -101,25 +117,47 @@ impl Control {
     }
 }
 
-/// Reads frames from the control socket with recvmsg, collecting the
-/// descriptors the host attaches to LOAD frames in arrival order.
-struct ControlReader {
+/// Reads frames from a unix socket with recvmsg, keeping the descriptors
+/// that come with them (SCM_RIGHTS) in arrival order: the host attaches an
+/// instance socket to each LOAD on the control socket, and a map descriptor
+/// to the CALL_REPLY of ebpf.mapOpen on an instance socket.
+struct FrameReader {
     fd: RawFd,
     buffer: Vec<u8>,
     start: usize,
     fds: VecDeque<RawFd>,
+    /// The least a read asks for.
+    min_read: usize,
 }
 
-impl ControlReader {
-    fn fill(&mut self) -> io::Result<()> {
-        if self.start > 0 && self.start == self.buffer.len() {
-            self.buffer.clear();
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        for fd in self.fds.drain(..) {
+            unsafe { close(fd) };
+        }
+    }
+}
+
+impl FrameReader {
+    fn new(fd: RawFd, min_read: usize) -> FrameReader {
+        FrameReader { fd, buffer: Vec::new(), start: 0, fds: VecDeque::new(), min_read }
+    }
+
+    /// Reads at least once, asking for `want` more bytes or `min_read`.
+    fn fill(&mut self, want: usize) -> io::Result<()> {
+        if self.start > 0 {
+            self.buffer.drain(..self.start);
             self.start = 0;
         }
-        let mut chunk = vec![0u8; 64 << 10];
+        if self.buffer.is_empty() && self.buffer.capacity() > MAX_KEPT_READ_BUFFER {
+            self.buffer = Vec::new();
+        }
+        let len = self.buffer.len();
+        let room = want.max(self.min_read);
+        self.buffer.resize(len + room, 0);
         let mut control = [0u64; 32];
         loop {
-            let mut iov = Iovec { base: chunk.as_mut_ptr() as *mut c_void, len: chunk.len() };
+            let mut iov = Iovec { base: self.buffer[len..].as_mut_ptr() as *mut c_void, len: room };
             let mut header = Msghdr {
                 name: std::ptr::null_mut(),
                 namelen: 0,
@@ -135,14 +173,35 @@ impl ControlReader {
                 if err.raw_os_error() == Some(EINTR) {
                     continue;
                 }
+                self.buffer.truncate(len);
                 return Err(err);
             }
-            if received == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "host closed the control socket"));
-            }
             self.collect_fds(&header, control.as_ptr() as *const u8);
-            self.buffer.extend_from_slice(&chunk[..received as usize]);
+            self.buffer.truncate(len + received as usize);
+            if received == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "host closed the socket"));
+            }
             return Ok(());
+        }
+    }
+
+    /// A whole frame (or a malformed length, which read_frame reports) is
+    /// buffered: reading it does not block.
+    fn frame_buffered(&self) -> bool {
+        let available = &self.buffer[self.start..];
+        if available.len() < 4 {
+            return false;
+        }
+        let length = u32::from_le_bytes(available[0..4].try_into().unwrap()) as usize;
+        !(frame::HEADER_LEN..=MAX_HOST_FRAME).contains(&length) || available.len() >= 4 + length
+    }
+
+    /// Closes descriptors past what a well-behaved host leaves unclaimed.
+    fn trim_fds(&mut self, keep: usize) {
+        while self.fds.len() > keep {
+            if let Some(stray) = self.fds.pop_front() {
+                unsafe { close(stray) };
+            }
         }
     }
 
@@ -168,19 +227,23 @@ impl ControlReader {
     fn read_frame(&mut self) -> io::Result<Frame> {
         loop {
             let available = &self.buffer[self.start..];
-            if available.len() >= 4 {
-                let length = u32::from_le_bytes(available[0..4].try_into().unwrap()) as usize;
-                if !(frame::HEADER_LEN..=MAX_HOST_FRAME).contains(&length) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("control frame length {length} is out of range")));
-                }
-                if available.len() >= 4 + length {
-                    let mut slice = &available[..4 + length];
-                    let parsed = frame::read_frame(&mut slice, MAX_HOST_FRAME)?;
-                    self.start += 4 + length;
-                    return Ok(parsed);
-                }
+            if available.len() < 4 {
+                let want = 4 - available.len();
+                self.fill(want)?;
+                continue;
             }
-            self.fill()?;
+            let length = u32::from_le_bytes(available[0..4].try_into().unwrap()) as usize;
+            if !(frame::HEADER_LEN..=MAX_HOST_FRAME).contains(&length) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame length {length} is out of range")));
+            }
+            if available.len() >= 4 + length {
+                let mut slice = &available[..4 + length];
+                let parsed = frame::read_frame(&mut slice, MAX_HOST_FRAME)?;
+                self.start += 4 + length;
+                return Ok(parsed);
+            }
+            let want = 4 + length - available.len();
+            self.fill(want)?;
         }
     }
 }
@@ -201,7 +264,7 @@ pub fn run() -> i32 {
         return 1;
     }
     let libraries: Libraries = Arc::new(Mutex::new(HashMap::new()));
-    let mut reader = ControlReader { fd, buffer: Vec::new(), start: 0, fds: VecDeque::new() };
+    let mut reader = FrameReader::new(fd, 64 << 10);
     loop {
         let incoming = match reader.read_frame() {
             Ok(incoming) => incoming,
@@ -235,11 +298,7 @@ pub fn run() -> i32 {
             }
         }
         // Descriptors that arrived without a LOAD frame are not ours to keep.
-        while reader.fds.len() > 64 {
-            if let Some(stray) = reader.fds.pop_front() {
-                unsafe { close(stray) };
-            }
-        }
+        reader.trim_fds(64);
     }
 }
 
@@ -256,8 +315,10 @@ fn hello_payload() -> String {
 
 /// The instance socket, used only by the dispatch thread.
 struct Channel {
-    reader: BufReader<UnixStream>,
+    reader: FrameReader,
     writer: UnixStream,
+    /// Owns the descriptor `reader` reads.
+    _socket: UnixStream,
 }
 
 impl Channel {
@@ -267,7 +328,7 @@ impl Channel {
     }
 
     fn receive(&mut self) -> io::Result<Frame> {
-        frame::read_frame(&mut self.reader, MAX_HOST_FRAME)
+        self.reader.read_frame()
     }
 }
 
@@ -286,6 +347,8 @@ struct HostCtx {
     deferred: std::cell::RefCell<VecDeque<Frame>>,
     unloading: std::cell::Cell<bool>,
     local: Local,
+    /// The plugin's id, name and version, for onLocalTimer contexts.
+    plugin_info: Value,
 }
 
 unsafe impl Sync for HostCtx {}
@@ -354,11 +417,15 @@ unsafe extern "C" fn host_call(ctx: *mut c_void, method: veer_slice, arguments: 
         return VEER_ESHUTDOWN;
     }
     // Methods that are only system calls run here, without the host.
-    if let Ok(name) = std::str::from_utf8(method.as_bytes()) {
-        if let Some((status, bytes)) = ctx.local.call(ctx.current_kind.get(), name, arguments.as_bytes()) {
-            let filled = fill(reply, &bytes);
-            return if filled != VEER_OK { filled } else { status };
-        }
+    let name = std::str::from_utf8(method.as_bytes()).unwrap_or("");
+    if let Some((status, bytes)) = ctx.local.call(ctx.current_kind.get(), name, arguments.as_bytes()) {
+        let filled = fill(reply, &bytes);
+        return if filled != VEER_OK { filled } else { status };
+    }
+    if ctx.local.in_local_handler() {
+        let message = format!("{name} is not available in onLocalTimer, which runs in the plugin worker without the host; post a wake (host.post) and continue in onWake");
+        fill(reply, message.as_bytes());
+        return VEER_EPERM;
     }
     let call_id = ctx.next_call.get() + 1;
     ctx.next_call.set(call_id);
@@ -377,6 +444,19 @@ unsafe extern "C" fn host_call(ctx: *mut c_void, method: veer_slice, arguments: 
         };
         match incoming.kind {
             frame::CALL_REPLY if incoming.reference == call_id => {
+                // Only the reply of ebpf.mapOpen carries a descriptor.
+                if name == "ebpf.mapOpen" && incoming.status == VEER_OK {
+                    let Some(fd) = channel.reader.fds.pop_front() else {
+                        fill(reply, b"ebpf.mapOpen: the host passed no map descriptor");
+                        return VEER_ERROR;
+                    };
+                    let fd = OwnedFd::from_raw_fd(fd);
+                    if let Err(message) = ctx.local.register_map(arguments.as_bytes(), &incoming.payload, fd) {
+                        fill(reply, message.as_bytes());
+                        return VEER_ERROR;
+                    }
+                }
+                channel.reader.trim_fds(MAX_QUEUED_FDS);
                 let status = fill(reply, &incoming.payload);
                 return if status != VEER_OK { status } else { incoming.status };
             }
@@ -480,7 +560,7 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, librarie
             return;
         }
     };
-    let mut channel = Channel { reader: BufReader::with_capacity(16 << 10, socket), writer };
+    let mut channel = Channel { reader: FrameReader::new(socket.as_raw_fd(), 16 << 10), writer, _socket: socket };
     let path = String::from_utf8_lossy(&load.name).into_owned();
     let config: Value = parse_json(&load.payload);
     let expected_id = config.pointer("/plugin/id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -531,6 +611,7 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, librarie
             deferred: std::cell::RefCell::new(VecDeque::new()),
             unloading: std::cell::Cell::new(false),
             local: Local::new(&config),
+            plugin_info: config.get("plugin").cloned().unwrap_or(Value::Null),
         },
     }));
     unsafe {
@@ -559,10 +640,21 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, librarie
         let next = ctx.deferred.borrow_mut().pop_front();
         let incoming = match next {
             Some(incoming) => incoming,
-            None => match ctx.channel.borrow_mut().receive() {
-                Ok(incoming) => incoming,
-                Err(_) => break,
-            },
+            None => {
+                if !wait_for_host(ctx) {
+                    for _ in 0..LOCAL_TIMERS_PER_WAKE {
+                        let due = ctx.local.timers.borrow_mut().take_due(crate::local::monotonic_ms());
+                        let Some(timer) = due else { break };
+                        sequence += 1;
+                        run_local_timer(ctx, state, handle, &mut reply, sequence, timer);
+                    }
+                    continue;
+                }
+                match ctx.channel.borrow_mut().receive() {
+                    Ok(incoming) => incoming,
+                    Err(_) => break,
+                }
+            }
         };
         match incoming.kind {
             frame::MSG => {
@@ -616,6 +708,110 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, librarie
         destroy(state);
         reserve(&mut reply, 0);
         drop(Box::from_raw(glue));
+    }
+}
+
+/// Waits until the host has written to the instance socket (true) or a
+/// worker timer is due (false). With no timer set it waits for the host.
+fn wait_for_host(ctx: &HostCtx) -> bool {
+    loop {
+        let fd = {
+            let channel = ctx.channel.borrow();
+            if channel.reader.frame_buffered() {
+                return true;
+            }
+            channel.reader.fd
+        };
+        let timeout = match ctx.local.timers.borrow().next_due() {
+            None => -1,
+            Some(due) => {
+                let now = crate::local::monotonic_ms();
+                if due <= now {
+                    return false;
+                }
+                (due - now).min(i32::MAX as u64) as c_int
+            }
+        };
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            // The read reports what went wrong.
+            return true;
+        }
+        if ready > 0 {
+            return true;
+        }
+    }
+}
+
+/// Runs one worker timer: `onLocalTimer` with a timer context, in the
+/// worker, where only the methods it serves itself are available.
+fn run_local_timer(
+    ctx: &HostCtx,
+    state: *mut c_void,
+    handle: unsafe extern "C" fn(*mut c_void, *const veer_msg, *mut veer_buf) -> i32,
+    reply: &mut veer_buf,
+    sequence: u64,
+    timer: crate::local::timers::LocalTimer,
+) {
+    let fired_at = veer_plugin::js::now_ms() as u64;
+    let payload = veer_plugin::json!({
+        "kind": "timer",
+        "plugin": ctx.plugin_info,
+        "timer": {
+            "name": timer.name,
+            "kind": timer.kind(),
+            "delay_ms": timer.delay_ms,
+            "payload": timer.payload,
+            "fired_at": fired_at,
+            "local": true,
+        },
+    })
+    .to_string();
+    let message = veer_msg {
+        struct_size: std::mem::size_of::<veer_msg>() as u32,
+        kind: MSG_TIMER,
+        sequence,
+        handler: veer_slice::from_bytes(b"onLocalTimer"),
+        payload: veer_slice::from_bytes(payload.as_bytes()),
+    };
+    reply.len = 0;
+    ctx.current_request.set(LOCAL_REQUEST | sequence);
+    ctx.current_kind.set(MSG_TIMER);
+    ctx.local.set_deadline_ms(fired_at + LOCAL_HANDLER_DEADLINE_MS);
+    ctx.local.set_local_handler(true);
+    let status = unsafe { handle(state, &message, reply) };
+    ctx.local.set_local_handler(false);
+    ctx.current_request.set(0);
+    ctx.current_kind.set(0);
+    ctx.local.set_deadline_ms(0);
+    let text = if reply.data.is_null() || reply.len == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(reply.data, reply.len.min(reply.cap)) }).into_owned()
+    };
+    if reply.cap > MAX_KEPT_REPLY_BUFFER {
+        unsafe { reserve(reply, 0) };
+    }
+    let log = |level: i32, message: String| {
+        ctx.control.send(frame::LOG, ctx.instance, level, message.as_bytes());
+    };
+    match status {
+        VEER_OK => {}
+        VEER_UNHANDLED => {
+            ctx.local.timers.borrow_mut().clear(&timer.name);
+            log(VEER_LOG_WARN, format!("worker timer {} cleared: the plugin does not handle onLocalTimer", timer.name));
+        }
+        VEER_ESHUTDOWN => {
+            // The instance is unusable (it panicked); the host finds out
+            // with its next message and starts a fresh one.
+            ctx.local.timers.borrow_mut().clear_all();
+            log(VEER_LOG_ERROR, format!("onLocalTimer {} stopped the instance: {}", timer.name, text.trim()));
+        }
+        _ => log(VEER_LOG_ERROR, format!("onLocalTimer {} failed: {}", timer.name, text.trim())),
     }
 }
 

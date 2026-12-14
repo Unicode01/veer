@@ -174,6 +174,7 @@ pub mod plugin_control_exec;
 pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
+pub mod plugin_control_worker_local;
 pub mod plugin_control_dataplane_policy;
 pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;

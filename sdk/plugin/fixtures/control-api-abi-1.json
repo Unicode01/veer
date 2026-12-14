@@ -56,6 +56,11 @@
     "devices.list",
     "net.qdisc.list",
     "net.qdisc.replace",
-    "net.qdisc.delete"
+    "net.qdisc.delete",
+    "ebpf.mapOpen",
+    "timer.local.setTimeout",
+    "timer.local.setInterval",
+    "timer.local.clear",
+    "timer.local.list"
   ]
 }

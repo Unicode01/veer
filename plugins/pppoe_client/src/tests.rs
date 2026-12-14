@@ -116,6 +116,8 @@ struct Opts {
     per_cpu_values: Vec<String>,
     kfuncs: bool,
     direct: bool,
+    // The host offers worker timers (control.worker_timers.v1).
+    worker_timers: bool,
 }
 
 fn auth(auth: &'static str) -> Opts {
@@ -725,11 +727,17 @@ struct T {
 impl T {
     fn new(o: Opts) -> T {
         let fake = FakeHost::new();
-        match (o.kfuncs, o.direct) {
-            (true, true) => fake.set_available_features(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.wan.v1"]),
-            (true, false) => fake.set_available_features(&["dataplane.kfuncs.handoff.v1"]),
-            _ => {}
+        let mut features = Vec::new();
+        if o.kfuncs {
+            features.push("dataplane.kfuncs.handoff.v1");
+            if o.direct {
+                features.push("dataplane.kfuncs.wan.v1");
+            }
         }
+        if o.worker_timers {
+            features.push("control.worker_timers.v1");
+        }
+        fake.set_available_features(&features);
         let world = Arc::new(Mutex::new(World { o, random_byte: 1, ..World::default() }));
         for &(method, handler) in HOST {
             let world = world.clone();
@@ -914,6 +922,19 @@ impl T {
                 (parsed.protocol == PPP_LCP && cp.code == 9).then(|| cp.data_hex.clone())
             })
             .collect()
+    }
+
+    /// Fires the worker's keepalive timer, then hands what it posted to
+    /// the host (onWake). Returns how many posts there were.
+    fn local_tick(&mut self) -> usize {
+        if let Err(err) = self.h.fire_local_timer("lcp_echo") {
+            panic!("worker lcp_echo failed: {err}");
+        }
+        self.h.deliver_posts().unwrap_or_else(|err| panic!("onWake failed: {err}"))
+    }
+
+    fn local_payload(&self) -> Value {
+        self.h.fake.local_timer("lcp_echo").unwrap_or_else(|| panic!("worker timer lcp_echo is not set"))["payload"].clone()
     }
 
     /// A session that is up, with its WAN link, as a dial leaves them.
@@ -2488,7 +2509,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
     let original = t.data("tunnel_configs", "active");
     assert_eq!(original["repair_preparation"]["wan_core_prepared_interfaces"], true);
     for enhanced in [true, false] {
-        t.h.plugin.features = Some((enhanced, false));
+        t.h.plugin.features = Some((enhanced, false, false));
         t.w().net_calls.clear();
         t.w().map_puts.clear();
         let sends = t.w().l2_sends.len();
@@ -2510,7 +2531,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
         t.repair();
         assert_eq!(t.w().net_calls.len(), 0, "stable mode must not repeatedly reconfigure interfaces");
     }
-    t.h.plugin.features = Some((true, false));
+    t.h.plugin.features = Some((true, false, false));
     t.w().set_gso_error = "GSO preparation failed".to_string();
     t.repair();
     assert_eq!(t.last_put(), zero(), "failed mode switch must stop forwarding");
@@ -2603,7 +2624,7 @@ fn direct_helper_boundary() {
             local["up"] = json!(change != "down");
             local["kind"] = json!(if change == "wrong-kind" { "dummy" } else { "veerwan" });
         }
-        t.h.plugin.features = Some((true, change != "missing-helper"));
+        t.h.plugin.features = Some((true, change != "missing-helper", false));
         t.repair();
         assert_eq!(t.last_put(), zero(), "{change} must stop this tunnel");
         {
@@ -2612,7 +2633,7 @@ fn direct_helper_boundary() {
             local["up"] = json!(true);
             local["kind"] = json!("veerwan");
         }
-        t.h.plugin.features = Some((true, true));
+        t.h.plugin.features = Some((true, true, false));
         t.repair();
         assert_eq!(t.last_put(), js::text(&original["value_hex"]));
     }
@@ -2633,5 +2654,225 @@ fn direct_helper_boundary() {
     // Helper 1.0/1.1 (no direct feature) keeps the veth pair.
     let mut legacy = T::new(Opts { kfuncs: true, ..auth("none") });
     legacy.reconcile();
-    assert_eq!(legacy.h.plugin.features, Some((true, false)), "helper 1.0/1.1 must keep veth");
+    assert_eq!(legacy.h.plugin.features, Some((true, false, false)), "helper 1.0/1.1 must keep veth");
+}
+
+// ------------------------------------------------------------ worker keepalive
+
+/// What the plugin worker serves itself; anything else in a worker tick
+/// would reach the host.
+const WORKER_LOCAL: &[&str] = &[
+    "crypto.md5", "crypto.randomBytes", "ebpf.mapGet", "ebpf.mapGetPerCPU", "net.l2.exchange", "net.l2.exchangeMany", "net.l2.recv",
+    "net.l2.recvMany", "net.l2.send", "net.link.get", "net.link.getOffloads", "net.link.list", "timer.local.clear", "timer.local.list",
+    "timer.local.setInterval", "timer.local.setTimeout",
+];
+
+/// A session dialed on a host with worker timers.
+fn worker_dial(extra: Value) -> T {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.run("dial", plain_dial(js::merge(&json!({"auth": "none", "keepalive_interval_ms": 10000}), &extra)));
+    t
+}
+
+#[test]
+fn a_healthy_keepalive_stays_in_the_worker() {
+    let mut t = worker_dial(json!({}));
+    assert!(!t.has_timer("lcp_echo"), "the keepalive is the worker's");
+    let timer = t.h.fake.local_timer("lcp_echo").expect("worker keepalive timer");
+    assert_eq!(timer["kind"], "interval");
+    assert_eq!(timer["delay_ms"], 10000);
+    let maps = t.h.fake.open_maps();
+    assert!(maps.contains(&"pppoe_tunnel/pppoe_traffic_stats".to_string()) && maps.contains(&"pppoe_tunnel/pppoe_session_events".to_string()), "{maps:?}");
+
+    // The first tick has a record to write: the host writes it.
+    t.h.fake.clear_calls();
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(keepalive_writes(&t), 1);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    assert_eq!(t.lcp_echo_requests().len(), 1, "the host takes the worker's echo and sends none");
+
+    // Then a healthy tick ends in the worker.
+    t.h.fake.clear_calls();
+    for _ in 0..5 {
+        assert_eq!(t.local_tick(), 0);
+    }
+    assert_eq!(t.lcp_echo_requests().len(), 6, "a quiet peer is probed every tick");
+    assert_eq!(keepalive_writes(&t), 0);
+    let host_calls: Vec<String> = t.h.fake.call_names().into_iter().filter(|name| !WORKER_LOCAL.contains(&name.as_str())).collect();
+    assert!(host_calls.is_empty(), "a healthy tick reached the host: {host_calls:?}");
+
+    // Past the refresh the record is written again.
+    crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + lease::KEEPALIVE_RECORD_REFRESH_MS + 1.0));
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(keepalive_writes(&t), 1);
+    assert_eq!(t.local_tick(), 0);
+    crate::CLOCK_SHIFT.with(|shift| shift.set(0.0));
+}
+
+#[test]
+fn a_missed_worker_echo_is_counted_and_redialed_by_the_host() {
+    let mut t = worker_dial(json!({"auto_redial": true, "keepalive_failure_threshold": 2, "keepalive_confirm_timeout_ms": 100,
+        "redial_retry_initial_ms": 250}));
+    assert_eq!(t.local_tick(), 1);
+    t.w().o.echo_replies = false;
+    let echoes = t.lcp_echo_requests().len();
+    assert_eq!(t.local_tick(), 1, "a missed echo goes to the host");
+    assert_eq!(t.lcp_echo_requests().len(), echoes + 1, "the host counts the worker's echo and sends none of its own");
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "keepalive_timeout");
+    assert_eq!(keepalive["keepalive_failures"], 1);
+    assert_eq!(t.local_payload()["keepalive_failures"], 1);
+    assert!(!t.has_timer("lcp_echo"));
+
+    // The recovery goes to the host too, which clears the count.
+    t.w().o.echo_replies = true;
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.data("sessions", "keepalive")["keepalive_failures"], 0);
+    assert_eq!(t.local_payload()["keepalive_failures"], 0);
+
+    // Two misses in a row: the host confirms, then redials, and the lost
+    // session's worker keepalive stops.
+    t.w().o.echo_replies = false;
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.local_tick(), 1);
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "redial_wait", "{keepalive}");
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "the lost session's worker keepalive must stop");
+    assert!(t.has_timer("redial_retry"));
+
+    // The new session's keepalive is the worker's again.
+    t.w().o.echo_replies = true;
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "redial_ok");
+    assert!(t.h.fake.local_timer("lcp_echo").is_some());
+    assert!(!t.has_timer("lcp_echo"));
+}
+
+#[test]
+fn the_worker_skips_the_echo_while_the_peer_sends() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    let echoes = t.lcp_echo_requests().len();
+    t.w().o.per_cpu_values = vec![format!("{}{}", u64le(5), "00".repeat(24))];
+    assert_eq!(t.local_tick(), 1, "the switch to peer traffic is recorded");
+    assert_eq!(t.lcp_echo_requests().len(), echoes, "an echo went out while the peer was sending");
+    assert_eq!(t.data("sessions", "keepalive")["liveness"], "peer_traffic");
+    // A peer that keeps sending keeps the keepalive in the worker.
+    for packets in 6..9 {
+        t.w().o.per_cpu_values = vec![format!("{}{}", u64le(packets), "00".repeat(24))];
+        assert_eq!(t.local_tick(), 0);
+    }
+    assert_eq!(t.lcp_echo_requests().len(), echoes);
+    // A control frame counts as well.
+    t.set_session_events(1, 0, 0);
+    assert_eq!(t.local_tick(), 0);
+    assert_eq!(t.lcp_echo_requests().len(), echoes);
+    // A quiet peer is probed again.
+    t.local_tick();
+    assert_eq!(t.lcp_echo_requests().len(), echoes + 1);
+}
+
+#[test]
+fn a_restart_moves_the_host_keepalive_into_the_worker() {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.set("profiles", "default", json!({"interface": "eth0", "auth": "none", "keepalive_interval_ms": 1000, "keepalive_failure_threshold": 3,
+        "wan_core_sync": false}));
+    t.set("sessions", "last", json!({"phase": "session_probe", "profile_key": "default", "session_id": SESSION_ID, "ac_mac": AC_MAC,
+        "lcp_ready": true, "padt_sent": false}));
+    t.reconcile();
+    assert_eq!(t.h.fake.timer("lcp_echo").expect("the first tick after a restart is the host's")["kind"], "timeout");
+    assert!(t.h.fake.local_timer("lcp_echo").is_none());
+    t.refire("lcp_echo");
+    assert!(!t.has_timer("lcp_echo"), "the host keepalive must go once the worker has it");
+    assert_eq!(t.h.fake.local_timer("lcp_echo").expect("worker keepalive")["delay_ms"], 1000);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    assert_eq!(t.local_tick(), 0);
+}
+
+#[test]
+fn the_repair_check_restores_a_lost_worker_keepalive() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    t.h.fake.reset_worker();
+    t.repair();
+    assert_eq!(t.h.fake.timer("lcp_echo").expect("a session without a worker keepalive gets a host tick")["kind"], "timeout");
+    t.refire("lcp_echo");
+    t.h.fake.remove_timer("lcp_echo");
+    assert!(t.h.fake.local_timer("lcp_echo").is_some(), "the host tick sets the worker keepalive again");
+    t.repair();
+    assert!(!t.has_timer("lcp_echo"), "a worker keepalive that is set needs no host tick");
+}
+
+#[test]
+fn a_stale_worker_tick_stops_its_timer() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    let mut last = t.data("sessions", "last");
+    last["session_generation"] = json!("ffffffffffffffff");
+    t.set("sessions", "last", last);
+    t.w().o.echo_replies = false;
+    assert_eq!(t.local_tick(), 1);
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "a stale session's worker keepalive must stop");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok", "a stale tick writes nothing");
+}
+
+#[test]
+fn without_worker_timers_the_keepalive_stays_a_host_timer() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", plain_dial(json!({"auth": "none", "keepalive_interval_ms": 10000})));
+    assert!(t.has_timer("lcp_echo"));
+    assert!(t.h.fake.local_timers().is_empty());
+    assert!(t.h.fake.open_maps().is_empty());
+    assert!(t.h.fake.calls_to("timer.local.clear").is_empty(), "an older host has no worker timers to clear");
+}
+
+#[test]
+fn the_worker_keepalive_sends_with_the_session_identity() {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.run("dial", plain_dial(json!({"auth": "none", "profile_key": "default", "mac_mode": "random", "keepalive_interval_ms": 10000})));
+    let mac = js::text(&t.data("l2_identities", "default")["mac_address"]);
+    assert!(mac.starts_with("02:") && mac != LOCAL_MAC, "{mac}");
+    assert_eq!(js::text(&t.local_payload()["mac_address"]), mac);
+    // An adaptive tick handled on the host arms the worker with the same
+    // identity, though that path does not prepare it.
+    t.local_tick();
+    t.w().o.per_cpu_values = vec![format!("{}{}", u64le(5), "00".repeat(24))];
+    t.local_tick();
+    assert_eq!(js::text(&t.local_payload()["mac_address"]), mac);
+    // The peer goes quiet (its count stays where it was).
+    t.w().l2_exchanges.clear();
+    t.local_tick();
+    let exchanges = t.w().l2_exchanges.clone();
+    assert!(!exchanges.is_empty(), "a quiet peer is probed");
+    assert!(exchanges.iter().all(|req| req["src_mac"] == mac.as_str()), "the worker's echo must use the session MAC: {exchanges:?}");
+    // The interface losing promiscuous mode hands the tick to the host,
+    // which turns it on again.
+    t.w().link_mut("eth0")["promiscuous"] = json!(false);
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.w().link("eth0")["promiscuous"], true);
+    assert_eq!(t.local_tick(), 0, "back in the worker");
+}
+
+#[test]
+fn a_wake_that_waited_keeps_the_keepalive_cadence() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3}));
+    t.w().o.echo_replies = false;
+    // The failed tick's wake waits 400 ms behind another handler: the next
+    // tick comes 400 ms sooner, where a host tick would have set it.
+    t.h.fire_local_timer("lcp_echo").unwrap();
+    crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + 400.0));
+    assert_eq!(t.h.deliver_posts().unwrap(), 1);
+    crate::CLOCK_SHIFT.with(|shift| shift.set(0.0));
+    let timer = t.h.fake.local_timer("lcp_echo").expect("worker keepalive");
+    assert_eq!(timer["payload"]["keepalive_failures"], 1);
+    let delay = js::number(&timer["delay_ms"]);
+    assert!((9590.0..=9600.0).contains(&delay), "delay after a 400 ms wait = {delay}");
+    // A wake handled at once keeps the full interval.
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.h.fake.local_timer("lcp_echo").unwrap()["delay_ms"], 10000);
+    // So does the next steady tick in the worker.
+    t.w().o.echo_replies = true;
+    assert_eq!(t.local_tick(), 1, "the recovery goes to the host");
+    assert_eq!(t.local_tick(), 0);
+    assert_eq!(t.h.fake.local_timer("lcp_echo").unwrap()["delay_ms"], 10000);
 }

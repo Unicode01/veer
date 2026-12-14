@@ -787,6 +787,32 @@ mod linux {
         wait_for("timer", || h.kv("timer") == r#""echo_timer""#);
     }
 
+    /// A worker timer (timer.local) fires onLocalTimer in the worker, which
+    /// refuses host methods there and hands work to the host with a wake.
+    #[test]
+    fn native_plugin_worker_timer_fires_in_the_worker() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let set = h.query("host_call", r#"{"method": "timer.local.setTimeout", "args": ["echo_local", 20, {"n": 3}]}"#).unwrap();
+        assert!(!set.contains("error"), "timer.local.setTimeout = {set}");
+        wait_for("local timer wake", || h.kv("woke").contains("echo_local"));
+        let woke: serde_json::Value = serde_json::from_str(&h.kv("woke")).unwrap();
+        assert_eq!(woke["local"], true, "{woke}");
+        assert_eq!(woke["payload"], serde_json::json!({"n": 3}), "{woke}");
+        let denied = woke["denied"].as_str().unwrap_or_default();
+        assert!(denied.contains("onLocalTimer"), "kv.set in onLocalTimer = {denied:?}, want a refusal");
+        assert!(h.kv("timer").is_empty(), "kv.set ran in onLocalTimer");
+        // An interval keeps firing until it is cleared; the host knows
+        // nothing of it.
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_every", 1000, {}]}"#).unwrap();
+        let listed = h.query("host_call", r#"{"method": "timer.local.list", "args": []}"#).unwrap();
+        assert!(listed.contains("echo_every") && !listed.contains("echo_local"), "timer.local.list = {listed}");
+        let host_list = h.query("host_call", r#"{"method": "timer.list", "args": []}"#).unwrap();
+        assert!(!host_list.contains("echo_every"), "timer.list = {host_list}");
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_every"]}"#).unwrap();
+        let listed = h.query("host_call", r#"{"method": "timer.local.list", "args": []}"#).unwrap();
+        assert!(!listed.contains("echo_every"), "after clear: {listed}");
+    }
+
     /// The PID of the worker that runs the echo plugin (0 when none does).
     fn echo_worker_pid(h: &EchoHarness) -> i64 {
         let pool = h.rt.ext.native_pool.clone().unwrap();

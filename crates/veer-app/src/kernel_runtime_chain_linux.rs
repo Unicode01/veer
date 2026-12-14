@@ -200,6 +200,11 @@ impl OrderedKernelRuleRuntime {
         self.first_plugin_map_controller(|c| c.map_controller().map(|m| m.put_plugin_map_value(plugin_id, object_id, map_name, key, value)))
     }
 
+    /// Opens a plugin map for `ebpf.mapOpen`.
+    pub fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<crate::plugin_ebpf_maps::PluginEBPFMapHandle> {
+        self.first_plugin_map_controller(|c| c.controllers().open.map(|m| m.open_plugin_map(plugin_id, object_id, map_name)))
+    }
+
     /// Go `TransactionPluginMaps`.
     pub fn transaction_plugin_maps(&self, plugin_id: &str, request: &PluginEBPFMapTransactionRequest) -> Result<()> {
         self.first_plugin_map_controller(|c| c.transaction_controller().map(|m| m.transaction_plugin_maps(plugin_id, request)))

@@ -718,6 +718,9 @@ pub struct ProcessManager {
     /// it instead of reloading in place.
     pub managed_runtime_reload_loop: AtomicBool,
     pub redistribute_wake: Notify,
+    /// Brings the monitor's next pass forward (not in Go: its loop sleeps
+    /// until something is due).
+    pub monitor_wake: Arc<crate::procmgr_monitor::MonitorWake>,
     /// Go `shutdownCh`.
     pub shutdown: Latch,
     pub monitor_done: Latch,
@@ -765,6 +768,7 @@ impl ProcessManager {
             managed_runtime_reload_wake: Notify::new(),
             managed_runtime_reload_loop: AtomicBool::new(false),
             redistribute_wake: Notify::new(),
+            monitor_wake: Arc::default(),
             shutdown: Latch::new(),
             monitor_done: Latch::new(),
             managed_runtime_reload_done: Latch::new(),

@@ -58,6 +58,15 @@ impl ProcessManager {
     /// retry) or the prepared generation. Blocks.
     pub fn run_dataplane_reconcile(&self, generation: u64) {
         let _serial = self.dataplane_reconcile_mu.lock();
+        // Workers, fallbacks and the inventory it leaves may want the
+        // monitor's 2 s pass, which an idle monitor would only find later.
+        struct WakeMonitor<'a>(&'a ProcessManager);
+        impl Drop for WakeMonitor<'_> {
+            fn drop(&mut self) {
+                self.0.wake_monitor();
+            }
+        }
+        let _wake = WakeMonitor(self);
         let generation = if generation == 0 {
             self.begin_dataplane_reconcile()
         } else {
@@ -564,6 +573,7 @@ impl ProcessManager {
             st.shutting_down = true;
         }
         self.shutdown.close();
+        self.wake_monitor();
     }
 }
 

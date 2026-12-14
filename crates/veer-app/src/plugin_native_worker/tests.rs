@@ -94,7 +94,18 @@ fn worker_local_methods_follow_the_host_implementations() {
         out.sort();
         out
     };
-    let crypto = ["crypto.md5", "crypto.randomBytes"];
+    // Crypto, worker timers and handle map reads have no host state behind
+    // them and are always the worker's.
+    let crypto = [
+        "crypto.md5",
+        "crypto.randomBytes",
+        "ebpf.mapGet",
+        "ebpf.mapGetPerCPU",
+        "timer.local.clear",
+        "timer.local.list",
+        "timer.local.setInterval",
+        "timer.local.setTimeout",
+    ];
     // The host's own net admin and its L2 and UDP transports let the worker
     // serve the link reads, L2 and UDP (on Linux; elsewhere they refuse
     // everything and the methods stay here).

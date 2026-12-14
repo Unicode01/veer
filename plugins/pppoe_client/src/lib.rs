@@ -8,6 +8,12 @@
 //! and link events of the tunnel's interfaces trigger its repair; a check
 //! every 5 minutes covers anything an event missed, and a failed repair
 //! retries with backoff until it works.
+//!
+//! During a session the LCP keepalive runs in the plugin worker
+//! (`control.worker_timers.v1`): a worker timer reads the tunnel's
+//! counters and sends the echo there, and only a tick that has something
+//! to record or a failure to count reaches the host (`host.post`, then
+//! onWake), so an idle session does not wake the daemon every interval.
 
 #![recursion_limit = "256"]
 
@@ -61,6 +67,20 @@ const TUNNEL_STATS_BUILD_NOTE: &str =
     "Per-packet tunnel counters are compiled out in the default object. Rebuild with PPPOE_TUNNEL_DIAG=1 to enable non-zero diagnostic counters.";
 const KFUNCS_FEATURE: &str = "dataplane.kfuncs.handoff.v1";
 const DIRECT_FEATURE: &str = "dataplane.kfuncs.wan.v1";
+const WORKER_TIMERS_FEATURE: &str = "control.worker_timers.v1";
+
+/// What the instance keeps for the worker's keepalive: whether it opened
+/// the tunnel counters for the worker, and whether it cleared a keepalive
+/// timer a host timer may still hold (from an older version).
+#[derive(Default)]
+pub(crate) struct WorkerKeepalive {
+    pub maps_open: std::cell::Cell<bool>,
+    pub host_timer_cleared: std::cell::Cell<bool>,
+    /// How long the wake being handled waited for this instance (ms, 0
+    /// below the noise floor): the worker timer set from it comes that
+    /// much sooner, so the tick keeps the cadence of a host tick.
+    pub wake_lag_ms: std::cell::Cell<f64>,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -97,27 +117,34 @@ pub(crate) fn iso_at(ms: f64) -> String {
 }
 
 pub struct PppoeClient {
-    /// (kfuncs, direct), learned on the first message. They hold for the
-    /// life of the instance: the host chose the tunnel object for them, and
-    /// when the kernel module comes or goes it registers a new instance,
-    /// which takes over the session like an upgrade.
-    features: Option<(bool, bool)>,
+    /// (kfuncs, direct, worker timers), learned on the first message. They
+    /// hold for the life of the instance: the host chose the tunnel object
+    /// for them, and when the kernel module comes or goes it registers a
+    /// new instance, which takes over the session like an upgrade.
+    features: Option<(bool, bool, bool)>,
+    worker: WorkerKeepalive,
 }
 
 impl Plugin for PppoeClient {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(PppoeClient { features: None })
+        Ok(PppoeClient { features: None, worker: WorkerKeepalive::default() })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
-        if self.features.is_none() {
+        // A worker timer is only set by a host message, which came first.
+        if self.features.is_none() && msg.handler != "onLocalTimer" {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
             let has = |name: &str| js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(name));
             let kfuncs = has(KFUNCS_FEATURE);
-            self.features = Some((kfuncs, kfuncs && has(DIRECT_FEATURE)));
+            self.features = Some((kfuncs, kfuncs && has(DIRECT_FEATURE), has(WORKER_TIMERS_FEATURE)));
         }
-        let (kfuncs, direct) = self.features.unwrap();
-        let ctx = Ctx { host, kfuncs, direct };
+        let (kfuncs, direct, worker_timers) = self.features.unwrap_or((false, false, true));
+        if msg.handler == "onReconcile" {
+            // The tunnel object may have been loaded again: open its
+            // counters for the worker anew.
+            self.worker.maps_open.set(false);
+        }
+        let ctx = Ctx { host, kfuncs, direct, worker_timers, worker: &self.worker };
         let c = &msg.ctx;
         match msg.handler.as_str() {
             "onUpgradeSnapshot" => {
@@ -149,6 +176,14 @@ impl Plugin for PppoeClient {
                 ctx.on_timer(c)?;
                 Ok(Outcome::Done)
             }
+            "onLocalTimer" => {
+                ctx.on_local_timer(c)?;
+                Ok(Outcome::Done)
+            }
+            "onWake" => {
+                ctx.on_wake(c)?;
+                Ok(Outcome::Done)
+            }
             "onSessionEnd" => {
                 ctx.on_session_end();
                 Ok(Outcome::Done)
@@ -172,6 +207,9 @@ pub(crate) struct Ctx<'a> {
     pub host: &'a Host,
     pub kfuncs: bool,
     pub direct: bool,
+    /// The worker keeps the keepalive timer (control.worker_timers.v1).
+    pub worker_timers: bool,
+    pub worker: &'a WorkerKeepalive,
 }
 
 /// The local boundary of the tunnel: a veth pair, or the direct helper netdev.
@@ -234,6 +272,9 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn timer_clear(&self, name: &str) -> Result<()> {
+        if name == "lcp_echo" && self.worker_timers {
+            self.host.timer_local_clear(name)?;
+        }
         self.host.timer_clear(name)
     }
 
@@ -370,6 +411,9 @@ impl<'a> Ctx<'a> {
                 // Terminate-Request at once; this catches a lost wake.
                 if let Err(err) = self.check_peer_termination() {
                     self.info(&format!("pppoe peer termination check deferred: {}", error_message(&err)));
+                }
+                if let Err(err) = self.ensure_worker_keepalive() {
+                    self.info(&format!("pppoe keepalive check deferred: {}", error_message(&err)));
                 }
                 self.arm_tunnel_repair()
             }
