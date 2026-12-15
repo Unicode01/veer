@@ -1730,6 +1730,8 @@ textarea.veer-input { min-height: 88px; line-height: 1.6; }
 .veer-table { min-width: 100%; }
 .veer-table th, .veer-table td { white-space: nowrap; }
 .veer-table td { overflow-wrap: normal; word-break: normal; }
+/* Free text (errors, descriptions) wraps in its cell instead of widening the table. */
+.veer-table td.veer-cell-wrap { min-width: 14em; white-space: normal; overflow-wrap: anywhere; }
 div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 @media (max-width: 859px) {
   .veer-page > .veer-stack > .veer-grid:has(> .veer-stat) { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 12px; }
@@ -1851,7 +1853,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         input: 'veer-input',
         mono: 'veer-mono',
         cellStatus: 'veer-cell-status',
-        cellActions: 'veer-cell-actions'
+        cellActions: 'veer-cell-actions',
+        cellWrap: 'veer-cell-wrap'
       }
     };
     return `
