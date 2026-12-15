@@ -883,3 +883,137 @@ test('DDNS page keeps many long profiles readable and guards unsaved edits when 
   await page.locator('#confirmCancelBtn').click();
   expect(writes).toEqual([]);
 });
+
+test('Multi-WAN page keeps long members, rules and events readable and guards edits, modes and evictions', async ({ page }, testInfo) => {
+  test.setTimeout(150000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const wans = Array.from({ length: 8 }, (_, i) => ({ key: 'wan' + (i + 1), enabled: true, data: {
+    name: i % 2 ? 'ISP-' + i : longKey + '-' + i, enabled: true, interface: 'enp3s0f1np1.40' + i, wan_id: i % 2 ? '' : longKey, source_ip: '', slot: i + 1, weight: 10 + i, tier: 1 + (i % 3),
+    ipv6_mode: ['off', 'route', 'nptv6'][i % 3], ipv6_lan_prefix: i % 3 === 2 ? fullV6Prefix : '', ipv6_prefix: i % 3 === 2 ? fullV6Prefix : '',
+    probe_mode: i === 7 ? 'ping' : ['http', 'tcp', 'ping'][i % 3], probe_targets: i === 7 ? ['223.5.5.5', '1.1.1.1'] : [longURL, longURL.replace('https', 'http')].slice(0, 1 + (i % 2)),
+    probe_port: 443, expected_status: 0, resolver_ip: '', remark: longNode } }));
+  const status = { enabled: true, active: true, healthy_wans: 6, enabled_wans: 8, active_tier: 1, active_rules: 15, total_rules: 15, steer_interfaces: ['br-lan'],
+    warnings: ['WAN ' + longKey + ': NPTv6 waiting for wan_core pd_prefix ' + fullV6Prefix], missing_interfaces: ['br-guest-' + longKey.slice(0, 20)],
+    wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, wan_id: w.data.wan_id, egress_id: 63001 + i, tier: w.data.tier, weight: w.data.weight,
+      share_percent: Math.round(100 / 8), ring_slots: 32, role: ['active', 'standby', 'down', 'disabled'][i % 4], probe_mode: w.data.probe_mode, probe_targets: w.data.probe_targets,
+      ipv6_mode: w.data.ipv6_mode, ipv6_prefix: w.data.ipv6_prefix, egress_target: { bytes: 123456789 * (i + 1), ipv6: { status: 'waiting' } },
+      health: { ewma_rtt_ms: 12 + i, last_error: i % 4 === 2 ? longError : '', override_mode: i === 3 ? 'down' : 'auto' } })),
+    events: Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 60000, kind: i % 2 ? 'failover' : 'probe_down', wan: wans[i % 8].key + '-' + longKey, detail: longError })) };
+  const rules = Array.from({ length: 15 }, (_, i) => ({ key: 'rule' + (i + 1), enabled: i % 4 !== 3, data: {
+    name: i % 2 ? 'bank-' + i : longKey + '-' + i, enabled: i % 4 !== 3, priority: 100 + i, match_type: ['dest_cidr', 'mac', 'source_cidr', 'interface'][i % 4],
+    match_value: [fullV6Prefix, '02:11:22:33:44:55', '192.168.100.0/24', 'br-guest'][i % 4], action: ['wan', 'pool', 'direct', 'blackhole'][i % 4],
+    target_wan: 'wan1', fallback: 'pool', pool_wans: wans.map((w) => w.key), remark: '' } }));
+  const settings = { key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan', 'br-guest'], ipv6_lan_prefix: fullV6Prefix, sticky_mode: 'src_ip', fail_policy: 'fallback' } };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name, body }) => {
+    if (kind === 'resources' && method === 'GET' && name === 'settings') return { records: [settings] };
+    if (kind === 'resources' && method === 'GET' && name === 'wans') return { records: wans };
+    if (kind === 'resources' && method === 'GET' && name === 'rules') return { records: rules };
+    if (kind === 'actions' && name === 'status') return { result: status };
+    writes.push({ method, kind, name, body });
+    return {};
+  }, locale);
+  const wanRows = frame.locator('tbody').nth(0).locator('tr');
+  const ruleRows = frame.locator('tbody').nth(1).locator('tr');
+  await expect(wanRows).toHaveCount(8);
+  await expect(ruleRows).toHaveCount(15);
+  await expect(frame.locator('tbody').nth(2).locator('tr')).toHaveCount(20);
+  await expectCleanLayout(page, frame, 'multiwan with long data');
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({ path: testInfo.outputPath('multiwan.png'), fullPage: true });
+  await expectTip(page, frame, frame.locator('main > .veer-stack > .mwan-title-row .veer-tip'), 'new_flows');
+  await expect(frame.locator('.mwan-note.is-error')).toContainText(text('找不到这些 LAN 接口', 'LAN interfaces not found'));
+
+  // Unsaved settings survive a refresh and say so.
+  const lan = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true });
+  await expect(lan).toHaveValue('br-lan, br-guest');
+  await lan.fill('br-lan');
+  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(lan).toHaveValue('br-lan');
+  await expect(frame.locator('.veer-card').filter({ has: lan }).locator('.mwan-title-row .veer-status')).toHaveText(text('未保存', 'Unsaved'));
+
+  // Edit on the last member: the editor comes into view; fields follow the probe and IPv6 modes.
+  const wanEd = frame.locator('.mwan-editor').nth(0);
+  await wanRows.last().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(wanEd).toBeInViewport();
+  await expect(wanEd.getByLabel(text('显示名称', 'Display Name'), { exact: true })).toBeFocused();
+  await expect(wanEd.getByLabel(text('成员标识', 'Member Key'), { exact: true })).toBeDisabled();
+  await expect(wanEd.getByLabel(text('成员标识', 'Member Key'), { exact: true })).toHaveAttribute('title', text('标识创建后不能修改。', 'The key cannot change after creation.'));
+  const probeMode = wanEd.getByLabel(text('探测协议', 'Probe Protocol'), { exact: true });
+  const targets = wanEd.getByLabel(text('探测目标', 'Probe Targets'), { exact: true });
+  const port = wanEd.getByLabel(text('TCP 默认端口', 'Default TCP Port'), { exact: true });
+  const expected = wanEd.getByLabel(text('HTTP 期望状态码', 'Expected HTTP Status'), { exact: true });
+  await expect(targets).toHaveValue('223.5.5.5, 1.1.1.1');
+  await expect(port).toBeHidden();
+  await probeMode.selectOption('http');
+  await expect(targets).toHaveValue('');
+  await expect(expected).toBeVisible();
+  await expect(port).toBeHidden();
+  await probeMode.selectOption('tcp');
+  await expect(port).toBeVisible();
+  await expect(expected).toBeHidden();
+  await probeMode.selectOption('link');
+  await expect(targets).toBeHidden();
+  await probeMode.selectOption('ping');
+  await expect(targets).toHaveValue('223.5.5.5, 1.1.1.1');
+  const linePrefix = wanEd.getByLabel(text('线路 IPv6 前缀', 'Line IPv6 Prefix'), { exact: true });
+  await wanEd.getByLabel(text('IPv6 出口模式', 'IPv6 Egress Mode'), { exact: true }).selectOption('off');
+  await expect(linePrefix).toBeHidden();
+  await wanEd.getByLabel(text('IPv6 出口模式', 'IPv6 Egress Mode'), { exact: true }).selectOption('nptv6');
+  await expect(linePrefix).toBeVisible();
+  await expectTip(page, frame, wanEd.locator('.mwan-label').filter({ hasText: text('优先级层级', 'Priority Tier') }).locator('.veer-tip'), '8');
+  await expectCleanLayout(page, frame, 'multiwan editor');
+  // Another member asks before the edits are dropped.
+  await expect(wanEd.locator('.mwan-title-row .veer-status')).toBeVisible();
+  await wanRows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('wan8');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(wanEd.getByLabel(text('显示名称', 'Display Name'), { exact: true })).toHaveValue('ISP-7');
+  await wanRows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(wanEd.getByLabel(text('显示名称', 'Display Name'), { exact: true })).toHaveValue(longKey + '-0');
+  await expect(wanEd.locator('.mwan-title-row .veer-status')).toBeHidden();
+  await wanEd.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await expect(wanEd).toBeHidden();
+
+  // A new rule: only the fields its action uses, with the fallback default following the action.
+  const ruleEd = frame.locator('.mwan-editor').nth(1);
+  await frame.getByRole('button', { name: text('添加规则', 'Add Rule'), exact: true }).click();
+  await expect(ruleEd).toBeInViewport();
+  const ruleKey = ruleEd.getByLabel(text('规则标识', 'Rule Key'), { exact: true });
+  await expect(ruleKey).toBeFocused();
+  await expect(ruleKey).toHaveValue('rule16');
+  const target = ruleEd.getByLabel(text('指定 WAN 成员', 'Target WAN Member'), { exact: true });
+  const fallback = ruleEd.getByLabel(text('目标不可用时回退', 'Fallback when Unavailable'), { exact: true });
+  const pool = ruleEd.getByLabel(text('池成员', 'Pool WANs'), { exact: true });
+  await expect(target.locator('option')).toHaveCount(8);
+  await expect(fallback).toHaveValue('pool');
+  await expect(pool).toBeHidden();
+  const action = ruleEd.getByLabel(text('动作', 'Action'), { exact: true });
+  await action.selectOption('pool');
+  await expect(fallback).toHaveValue('direct');
+  await expect(pool).toBeVisible();
+  await expect(target).toBeHidden();
+  await action.selectOption('direct');
+  await expect(fallback).toBeHidden();
+  await ruleEd.getByLabel(text('匹配类型', 'Match Type'), { exact: true }).selectOption('mac');
+  await expect(ruleEd.getByLabel(text('匹配值', 'Match Value'), { exact: true })).toHaveAttribute('placeholder', '02:11:22:33:44:55');
+  await ruleEd.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+
+  // Evicting and resetting ask first; Cancel sends nothing.
+  await wanRows.first().getByRole('button', { name: text('驱逐流', 'Evict Flows'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('wan1');
+  await page.locator('#confirmCancelBtn').click();
+  await frame.getByRole('button', { name: text('驱逐全部流', 'Evict All Flows'), exact: true }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('驱逐全部流', 'Evict All Flows'));
+  await page.locator('#confirmCancelBtn').click();
+  await frame.getByRole('button', { name: text('重置健康状态', 'Reset Health'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await ruleRows.first().getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('删除', 'Delete'));
+  await page.locator('#confirmCancelBtn').click();
+  expect(writes).toEqual([]);
+});

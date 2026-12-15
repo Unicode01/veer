@@ -1685,7 +1685,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   await expect(wanEditor.locator('input[type="checkbox"]')).toBeChecked();
   const wanField = (zh, en) => wanEditor.locator('.veer-field').filter({ hasText: text(zh, en) }).locator('input, select');
   await wanField('成员标识', 'Member Key').fill('wan2');
-  await wanField('Linux 出口网卡', 'Linux Egress Interface').fill('eth2');
+  await wanField('出口网卡', 'Egress Interface').fill('eth2');
   await wanField('出口槽位', 'Egress Slot').fill('2');
   await wanField('IPv6 出口模式', 'IPv6 Egress Mode').selectOption('route');
   await wanField('探测目标', 'Probe Targets').fill('1.1.1.1, 8.8.8.8');
