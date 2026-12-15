@@ -18,7 +18,12 @@
       color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
     }
     .upnp-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
-    .upnp-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    /* A title, label or check box with its "?" help beside it. */
+    .upnp-title-row, .upnp-label, .upnp-check { gap: 2px; }
+    .upnp-title-row, .upnp-label { display: flex; align-items: center; min-width: 0; }
+    .upnp-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .upnp-check label { min-width: 0; }
+    .upnp-intro { display: flex; align-items: center; gap: 2px; min-width: 0; }
     .upnp-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
     .upnp-notes { display: grid; gap: 8px; }
     @media (max-width: 960px) {
@@ -43,7 +48,8 @@
 
       const messages = {
         'zh-CN': {
-          'desc': 'UPnP IGD 端口映射服务：在插件独立服务线程内提供 SSDP（239.255.255.250:1900）发现与 SOAP 控制接口，自动写入 Veer 端口转发计划（forward_rule_plans）并在租约到期时清理。',
+          'desc': 'UPnP IGD 端口映射：局域网程序自己申请端口转发，到期自动清理。',
+          'desc.more': '在插件独立服务线程内提供 SSDP（239.255.255.250:1900）发现与 SOAP 控制接口，自动写入 Veer 端口转发计划（forward_rule_plans）并在租约到期时清理。',
           'kpi.state': '服务状态',
           'kpi.wanIp': '公网 IPv4',
           'kpi.mappings': '活跃映射',
@@ -72,19 +78,26 @@
           'col.error': '说明',
           'field.enabled': '启用 UPnP 服务',
           'field.wanId': 'WAN Core 线路 ID',
-          'field.wanInterface': '或显式 WAN 接口（留空读 WAN Core）',
-          'field.lanInterfaces': 'LAN 监听接口（逗号或空格分隔）',
+          'field.wanInterface': 'WAN 接口',
+          'help.wanInterface': '留空时读 WAN Core 线路的接口；填写后直接使用这个接口。',
+          'field.lanInterfaces': 'LAN 监听接口',
+          'help.lanInterfaces': '只在这些接口上监听 SSDP 与 SOAP，用逗号或空格分隔。',
           'field.httpPort': 'SOAP HTTP 端口',
           'field.friendlyName': '设备名称（friendlyName）',
-          'field.secureMode': '安全模式（仅允许客户端映射自身 IP）',
-          'field.soapReadOnly': 'SOAP 只读模式（拒绝新增与删除映射）',
-          'field.allowedCidrs': '允许客户端网段（CIDR，逗号分隔；留空默认仅限 LAN 自身网段）',
-          'field.extPorts': '公网端口白名单（如 1024-65535）',
-          'field.intPorts': '内网端口白名单（如 1024-65535）',
+          'field.secureMode': '安全模式',
+          'help.secureMode': '只允许客户端映射到它自己的 IP。建议保持开启，并把端口白名单限制在 1024 以上，避免特权端口被内网程序映射。',
+          'field.soapReadOnly': 'SOAP 只读模式',
+          'help.soapReadOnly': '拒绝局域网客户端新增和删除映射，查询照常。',
+          'field.allowedCidrs': '允许的客户端网段',
+          'help.allowedCidrs': 'IPv4 CIDR，逗号分隔；留空时只允许监听接口自身的网段。',
+          'field.extPorts': '公网端口白名单',
+          'help.ports': '端口或范围，逗号分隔，如 1024-65535, 8080。',
+          'field.intPorts': '内网端口白名单',
           'field.maxMappings': '最大映射条数',
           'field.defaultLease': '默认租约（秒）',
           'field.maxLease': '最长租约（秒）',
-          'field.allowPermanent': '允许永久租约（租约 0 不自动回收）',
+          'field.allowPermanent': '允许永久租约',
+          'help.allowPermanent': '租约为 0 的映射不会到期回收，只能手动撤销。',
           'field.notifyInterval': 'SSDP 广播间隔（秒）',
           'lease.permanent': '永久',
           'value.listening': '监听中',
@@ -95,7 +108,11 @@
           'action.revoke': '撤销',
           'action.clearAll': '清空全部映射',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
-          'hint.security': '建议保持“安全模式”开启，并把端口白名单限制在 1024 以上，避免特权端口被内网程序映射。',
+          'status.unsaved': '设置有未保存的更改',
+          'confirm.discardTitle': '放弃未保存的更改？',
+          'confirm.discardMessage': '重新加载会用已保存的设置替换表单里的修改。',
+          'action.discard': '放弃并重新加载',
+          'action.cancel': '取消',
           'notice.hostReadOnly': '宿主只读模式已开启：UPnP 后台服务已实时暂停局域网 SOAP 端口映射增删，查询保持可用。',
           'notice.soapReadOnly': '已开启 SOAP 只读模式：局域网客户端的端口映射增删请求将被拒绝。',
           'confirm.revokeTitle': '撤销端口映射',
@@ -114,7 +131,8 @@
           'error.lanRequired': '启用 UPnP 时请至少填写一个 LAN 监听接口。'
         },
         'en-US': {
-          'desc': 'UPnP IGD port mapping service: runs SSDP (239.255.255.250:1900) and UPnP IGD SOAP on a dedicated service thread, syncing temporary port forwards into Veer forward_rule_plans with automatic lease expiration.',
+          'desc': 'UPnP IGD port mapping: LAN programs ask for their own port forwards, which expire on their own.',
+          'desc.more': 'Runs SSDP (239.255.255.250:1900) and UPnP IGD SOAP on a dedicated service thread, syncing temporary port forwards into Veer forward_rule_plans with automatic lease expiration.',
           'kpi.state': 'Service State',
           'kpi.wanIp': 'External IPv4',
           'kpi.mappings': 'Active Mappings',
@@ -143,19 +161,26 @@
           'col.error': 'Details',
           'field.enabled': 'Enable UPnP Service',
           'field.wanId': 'WAN Core ID',
-          'field.wanInterface': 'Or Explicit WAN Interface (blank = WAN Core)',
-          'field.lanInterfaces': 'LAN Listen Interfaces (comma or space separated)',
+          'field.wanInterface': 'WAN Interface',
+          'help.wanInterface': 'Empty: the interface of the WAN Core line. Filled: this interface.',
+          'field.lanInterfaces': 'LAN Listen Interfaces',
+          'help.lanInterfaces': 'SSDP and SOAP listen only on these interfaces, separated by commas or spaces.',
           'field.httpPort': 'SOAP HTTP Port',
           'field.friendlyName': 'Device Friendly Name',
-          'field.secureMode': 'Secure Mode (clients may only map their own IP)',
-          'field.soapReadOnly': 'SOAP Read-Only (reject Add/Delete SOAP calls)',
-          'field.allowedCidrs': 'Allowed Client CIDRs (blank = bound LAN subnets only)',
-          'field.extPorts': 'Allowed External Port Ranges (e.g. 1024-65535)',
-          'field.intPorts': 'Allowed Internal Port Ranges (e.g. 1024-65535)',
+          'field.secureMode': 'Secure Mode',
+          'help.secureMode': 'Clients may only map their own IP. Keep it on and keep the port ranges at 1024 and above, so LAN programs cannot claim privileged ports.',
+          'field.soapReadOnly': 'SOAP Read-Only',
+          'help.soapReadOnly': 'LAN clients cannot add or delete mappings; queries still work.',
+          'field.allowedCidrs': 'Allowed Client CIDRs',
+          'help.allowedCidrs': 'IPv4 CIDRs, comma separated; empty allows only the subnets of the listen interfaces.',
+          'field.extPorts': 'Allowed External Ports',
+          'help.ports': 'Ports or ranges, comma separated, such as 1024-65535, 8080.',
+          'field.intPorts': 'Allowed Internal Ports',
           'field.maxMappings': 'Max Mappings',
           'field.defaultLease': 'Default Lease (seconds)',
           'field.maxLease': 'Max Lease (seconds)',
-          'field.allowPermanent': 'Allow Permanent Leases (duration 0 never expires)',
+          'field.allowPermanent': 'Allow Permanent Leases',
+          'help.allowPermanent': 'A mapping with lease 0 never expires; only a revoke removes it.',
           'field.notifyInterval': 'SSDP Notify Interval (seconds)',
           'lease.permanent': 'Permanent',
           'value.listening': 'Listening',
@@ -166,7 +191,11 @@
           'action.revoke': 'Revoke',
           'action.clearAll': 'Clear All',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
-          'hint.security': 'Keep Secure Mode enabled and restrict port ranges to >= 1024 to prevent LAN apps from claiming privileged ports.',
+          'status.unsaved': 'The settings have unsaved changes',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'Reloading replaces the changes in the form with the saved settings.',
+          'action.discard': 'Discard and Reload',
+          'action.cancel': 'Cancel',
           'notice.hostReadOnly': 'Host read-only mode is active: the UPnP service thread has paused LAN SOAP mapping changes while queries remain available.',
           'notice.soapReadOnly': 'SOAP read-only mode is enabled: LAN client port mapping mutations are rejected.',
           'confirm.revokeTitle': 'Revoke Port Mapping',
@@ -315,14 +344,27 @@
         el.textContent = T(key, params);
         return el;
       }
-      function fieldBox(labelKey, input, cls) {
-        const label = bindText(F.h('label'), labelKey);
-        return F.h('div', { className: F.classes.field + (cls ? ' ' + cls : '') }, [label, input]);
+      const attrBindings = [];
+      // Help behind a "?": the host's tip, or a title on older hosts.
+      function tip(key) {
+        const el = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        const attr = F.tip ? 'aria-label' : 'title';
+        el.setAttribute(attr, T(key));
+        attrBindings.push({ el, attr, key });
+        return el;
       }
-      function cardHead(titleKey, descKey, actions) {
-        const title = bindText(F.h('h3', { className: F.classes.title }), titleKey);
-        const desc = bindText(F.h('p', { className: F.classes.description }), descKey);
-        const left = F.h('div', null, [title, desc]);
+      let labelSeq = 0;
+      // A field whose control is named by its label text alone, with its help behind a "?".
+      function fieldBox(labelKey, input, cls, helpKey) {
+        const text = bindText(F.h('span', { attrs: { id: 'upnp-label-' + (++labelSeq) } }), labelKey);
+        input.setAttribute('aria-labelledby', text.id);
+        return F.h('label', { className: F.classes.field + (cls ? ' ' + cls : '') }, [helpKey ? F.h('span', { className: 'upnp-label' }, [text, tip(helpKey)]) : text, input]);
+      }
+      function checkBox(input, labelKey, cls, helpKey) {
+        return F.h('div', { className: 'upnp-check' + (cls ? ' ' + cls : '') }, [F.h('label', null, [input, bindText(F.h('span'), labelKey)]), helpKey ? tip(helpKey) : null]);
+      }
+      function cardHead(titleKey, helpKey, actions) {
+        const left = F.h('div', { className: 'upnp-title-row' }, [bindText(F.h('h3', { className: F.classes.title }), titleKey), tip(helpKey)]);
         return F.h('div', { className: F.classes.toolbar }, actions ? [left, actions] : [left]);
       }
 
@@ -336,7 +378,8 @@
       }
 
       // F.table turns every cell into text; these rows hold pills and buttons.
-      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
+      // or 'wrap' for free text that wraps in its cell.
       function nodeTable(headers, rows, roles) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
@@ -347,6 +390,7 @@
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
               if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              if (roles[index] === 'wrap') cell.className = F.classes.cellWrap || 'veer-cell-wrap';
               return cell;
             }));
           }))
@@ -366,8 +410,20 @@
         });
       }
 
+      // Settings edits not saved yet: the status line says so and Reload asks before dropping them.
+      let dirty = false;
+      const dirtyNote = F.h('p', { className: 'upnp-note', attrs: { hidden: true } });
+      function setDirty(value) {
+        dirty = value;
+        dirtyNote.hidden = !dirty;
+        dirtyNote.textContent = T('status.unsaved');
+      }
       const saveBtn = F.button('', saveSettings, false);
-      const reloadBtn = F.button('', loadAll, true);
+      const reloadBtn = F.button('', async function () {
+        if (busy) return;
+        if (dirty && !await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true })) return;
+        await loadAll();
+      }, true);
       const refreshBtn = F.button('', loadStatus, true);
       const clearAllBtn = F.button('', clearAllMappings, true);
 
@@ -417,6 +473,7 @@
         fMaxLease.value = String(d.max_lease_seconds != null ? d.max_lease_seconds : 86400);
         fAllowPerm.checked = d.allow_permanent_lease === true;
         fNotify.value = String(d.notify_interval_seconds != null ? d.notify_interval_seconds : 900);
+        setDirty(false);
       }
 
       async function saveSettings() {
@@ -449,6 +506,7 @@
         syncButtons();
         try {
           await F.data.upsert('settings', RECORD_KEY, payload, { enabled: true });
+          setDirty(false);
           notify(T('toast.saved'), 3000, 'success');
           await loadStatus();
         } catch (err) {
@@ -464,6 +522,8 @@
         const ok = await F.confirm({
           title: T('confirm.revokeTitle'),
           message: T('confirm.revokeMessage', { proto: m.protocol, port: m.external_port }),
+          confirmText: T('action.revoke'),
+          cancelText: T('action.cancel'),
           danger: true
         });
         if (!ok) return;
@@ -488,6 +548,8 @@
         const ok = await F.confirm({
           title: T('confirm.clearTitle'),
           message: T('confirm.clearMessage', { count: count }),
+          confirmText: T('action.clearAll'),
+          cancelText: T('action.cancel'),
           danger: true
         });
         if (!ok) return;
@@ -539,7 +601,7 @@
           mappingsBody.appendChild(F.h('p', { className: 'veer-empty', text: T('mappings.empty') }));
         } else {
           const rows = mappings.map(function (m) {
-            const revokeBtn = F.button(T('action.revoke'), function () { revokeMapping(m); }, false);
+            const revokeBtn = F.button(T('action.revoke'), function () { revokeMapping(m); }, true);
             F.setButtonState(revokeBtn, {
               disabled: readOnly() || busy,
               title: readOnly() ? T('hint.readOnly') : '',
@@ -558,7 +620,7 @@
           mappingsBody.appendChild(nodeTable(
             [T('col.proto'), T('col.extPort'), T('col.target'), T('col.desc'), T('col.lease'), T('col.lan'), T('col.actions')],
             rows,
-            [null, null, null, null, null, null, 'actions']
+            [null, null, null, 'wrap', null, null, 'actions']
           ));
         }
 
@@ -585,7 +647,7 @@
               l.error || ''
             ]);
           });
-          listenersBody.appendChild(nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status']));
+          listenersBody.appendChild(nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status', 'wrap']));
         }
 
         syncButtons();
@@ -629,7 +691,7 @@
       }
 
       // Mount page
-      const intro = bindText(F.h('p', { className: F.classes.description }), 'desc');
+      const intro = F.h('div', { className: 'upnp-intro' }, [bindText(F.h('p', { className: F.classes.description }), 'desc'), tip('desc.more')]);
       const mappingsCard = F.card([
         cardHead('mappings.title', 'mappings.desc', F.h('div', { className: 'upnp-head-actions' }, [clearAllBtn, refreshBtn])),
         warningsWrap,
@@ -637,26 +699,28 @@
       ]);
       const settingsCard = F.card([
         cardHead('settings.title', 'settings.desc', F.h('div', { className: 'upnp-head-actions' }, [reloadBtn, saveBtn])),
+        dirtyNote,
         F.h('div', { className: 'upnp-form-grid' }, [
-          F.h('div', { className: 'upnp-check' }, [F.h('label', null, [fEnabled, bindText(F.h('span'), 'field.enabled')])]),
+          checkBox(fEnabled, 'field.enabled'),
           fieldBox('field.wanId', fWanId),
-          fieldBox('field.wanInterface', fWanIface),
+          fieldBox('field.wanInterface', fWanIface, '', 'help.wanInterface'),
           fieldBox('field.httpPort', fHttpPort),
-          fieldBox('field.lanInterfaces', fLanIfaces, 'upnp-wide'),
+          fieldBox('field.lanInterfaces', fLanIfaces, 'upnp-wide', 'help.lanInterfaces'),
           fieldBox('field.friendlyName', fFriendly, 'upnp-wide'),
-          fieldBox('field.allowedCidrs', fCidrs, 'upnp-wide'),
-          fieldBox('field.extPorts', fExtPorts),
-          fieldBox('field.intPorts', fIntPorts),
+          fieldBox('field.allowedCidrs', fCidrs, 'upnp-wide', 'help.allowedCidrs'),
+          fieldBox('field.extPorts', fExtPorts, '', 'help.ports'),
+          fieldBox('field.intPorts', fIntPorts, '', 'help.ports'),
           fieldBox('field.maxMappings', fMaxMappings),
           fieldBox('field.defaultLease', fDefaultLease),
           fieldBox('field.maxLease', fMaxLease),
           fieldBox('field.notifyInterval', fNotify),
-          F.h('div', { className: 'upnp-check upnp-wide' }, [F.h('label', null, [fSecure, bindText(F.h('span'), 'field.secureMode')])]),
-          F.h('div', { className: 'upnp-check upnp-wide' }, [F.h('label', null, [fSoapRo, bindText(F.h('span'), 'field.soapReadOnly')])]),
-          F.h('div', { className: 'upnp-check upnp-full' }, [F.h('label', null, [fAllowPerm, bindText(F.h('span'), 'field.allowPermanent')])])
-        ]),
-        bindText(F.h('p', { className: 'upnp-hints' }), 'hint.security')
+          checkBox(fSecure, 'field.secureMode', 'upnp-wide', 'help.secureMode'),
+          checkBox(fSoapRo, 'field.soapReadOnly', 'upnp-wide', 'help.soapReadOnly'),
+          checkBox(fAllowPerm, 'field.allowPermanent', 'upnp-full', 'help.allowPermanent')
+        ])
       ]);
+      settingsCard.querySelector('.upnp-form-grid').addEventListener('input', function () { setDirty(true); });
+      settingsCard.querySelector('.upnp-form-grid').addEventListener('change', function () { setDirty(true); });
       const listenersCard = F.card([
         cardHead('listeners.title', 'listeners.desc'),
         listenersBody
@@ -670,6 +734,8 @@
       F.onReadOnlyChange(function () { syncButtons(); renderAll(); });
       F.onLocaleChange(function () {
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
+        attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
+        dirtyNote.textContent = T('status.unsaved');
         renderAll();
       });
 

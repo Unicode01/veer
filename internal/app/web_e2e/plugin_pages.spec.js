@@ -524,3 +524,53 @@ test('VTap To Local page keeps long addresses, routes and errors readable and gu
   await expect(page.locator('#confirmMessage')).toBeHidden();
   await expect(frame.getByLabel(text('本地接口', 'Local Interface'), { exact: true })).toHaveValue('veerlocal2');
 });
+
+test('UPnP page keeps many long mappings readable, names its fields and guards unsaved settings', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const mappings = Array.from({ length: 24 }, (_, i) => ({ key: (i % 2 ? 'udp' : 'tcp') + '-' + (40000 + i), protocol: i % 2 ? 'UDP' : 'TCP', external_port: 40000 + i,
+    internal_ip: '192.168.100.' + (100 + i), internal_port: 65000 + i, description: i % 3 ? longNode : 'qBittorrent ' + longKey, lan_interface: 'br-guest-wifi12', permanent: i === 3, remaining_seconds: 86399 - i }));
+  const status = { status: { state: 'degraded', wan_ip: '203.0.113.7', max_mappings: 256, warnings: [longError], ssdp_listening: false, ssdp_error: 'bind 239.255.255.250:1900 on br-guest-wifi12: ' + longError,
+    listeners: [{ interface: 'br-guest-wifi12', address: '[' + fullV6.split('/')[0] + ']:49152', listening: true }, { interface: 'br-iot-cameras', address: '', listening: false, error: longError }],
+    soap_read_only: true, stats: { soap_requests: 123456789, mappings_rejected: 98765 } }, mappings, stats: { soap_requests: 123456789, mappings_rejected: 98765 } };
+  const settings = { key: 'default', enabled: true, data: { enabled: true, wan_id: longKey.slice(0, 40), lan_interfaces: ['br-guest-wifi12', 'br-iot-cameras', 'br-office', 'br-lan'], friendly_name: longNode.slice(0, 64),
+    allowed_client_cidrs: ['192.168.100.0/24', '172.31.255.0/24', '10.200.0.0/16'], allowed_external_ports: ['1024-65535', '8080'], allowed_internal_ports: ['1024-65535'], http_port: 49152, max_mappings: 256 } };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'upnp', ({ method, kind, name, body }) => {
+    if (kind === 'actions' && name === 'status') return { result: status };
+    if (kind === 'resources' && name === 'settings' && method === 'GET') return { records: [settings] };
+    if (kind === 'resources' && name === 'settings') { writes.push(body); return settings; }
+    return undefined;
+  }, locale);
+  // 24 mappings, then SSDP and two SOAP listeners.
+  await expect(frame.locator('tbody tr')).toHaveCount(27);
+  await expectCleanLayout(page, frame, 'upnp with long data');
+  // Long errors and descriptions wrap in their cells, so neither table needs a side scroll.
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({ path: testInfo.outputPath('upnp.png'), fullPage: true });
+  // Every field is named by its short label; the details are behind its "?".
+  await expect(frame.getByLabel(text('LAN 监听接口', 'LAN Listen Interfaces'), { exact: true })).toHaveValue('br-guest-wifi12, br-iot-cameras, br-office, br-lan');
+  await expect(frame.getByLabel(text('允许的客户端网段', 'Allowed Client CIDRs'), { exact: true })).toHaveValue('192.168.100.0/24, 172.31.255.0/24, 10.200.0.0/16');
+  await expect(frame.locator('.upnp-hints')).toHaveCount(0);
+  await expectTip(page, frame, frame.locator('.upnp-check').filter({ hasText: text('安全模式', 'Secure Mode') }).locator('.veer-tip'), '1024');
+  await expectTip(page, frame, frame.locator('.upnp-intro .veer-tip'), 'SSDP');
+  // Revoke is a secondary button in each row and asks first.
+  const revoke = frame.locator('tbody tr').first().getByRole('button', { name: text('撤销', 'Revoke'), exact: true });
+  await expect(revoke).toHaveClass(/secondary/);
+  await revoke.click();
+  await expect(page.locator('#confirmMessage')).toContainText('40000');
+  await page.locator('#confirmCancelBtn').click();
+  // An edit is called out; Reload asks before it drops it.
+  const port = frame.getByLabel(text('SOAP HTTP 端口', 'SOAP HTTP Port'), { exact: true });
+  await port.fill('50000');
+  await expect(frame.locator('.upnp-note').filter({ hasText: text('未保存', 'unsaved') })).toBeVisible();
+  await frame.getByRole('button', { name: text('重新加载', 'Reload'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(port).toHaveValue('50000');
+  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  await expect(frame.locator('.upnp-note').filter({ hasText: text('未保存', 'unsaved') })).toBeHidden();
+});
