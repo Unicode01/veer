@@ -110,9 +110,11 @@ test('firewall UI numeric and set-key validators reject invalid inputs cleanly',
 
 test('firewall UI guards read-only mode, pending apply, visibility and pagehide cleanup', () => {
   assert.match(html, /if \(readOnly\(\) \|\| busyAction\) return;/);
-  assert.match(html, /writeButton\(t\('apply'\), apply, false, !!\(state\.status && state\.status\.pending\)\)/);
+  assert.match(html, /writeButton\(t\('apply'\), apply, false, !!\(state\.status && state\.status\.pending\), t\('pendingDisabled'\)\)/);
   assert.match(html, /if \(stRes && stRes\.dirty/);
   assert.match(html, /document\.visibilityState === 'hidden'/);
   assert.match(html, /addEventListener\('pagehide'/);
-  assert.match(html, /if \(!state\.editing && !state\.editingSet\) render\(\);/);
+  // Status ticks replace the status and policy cards only, so open forms keep what was typed.
+  assert.match(html, /cards\.status\.replaceWith\(status\);/);
+  assert.match(html, /if \(kept && kept\.dirty && kept\.target === target\) return kept\.el;/);
 });

@@ -2974,7 +2974,7 @@ test('firewall page edits ICMP and catch-all policies, sets and connection track
 
   // Settings keep tracking, the blocklist and the baseline.
   await expect(frame.getByText('连接跟踪', { exact: true })).toBeVisible();
-  await frame.getByRole('combobox', { name: '反向路径检查（Veer 转发绕过了内核 rp_filter）', exact: true }).selectOption('strict');
+  await frame.getByRole('combobox', { name: '反向路径检查', exact: true }).selectOption('strict');
   await frame.getByRole('button', { name: '保存设置', exact: true }).click();
   await expect.poll(() => writes.filter((w) => w.resource === 'settings').length).toBe(1);
   expect(writes.find((w) => w.resource === 'settings').data).toMatchObject({

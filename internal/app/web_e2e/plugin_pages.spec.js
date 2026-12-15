@@ -44,7 +44,9 @@ async function openPlugin(page, testInfo, id, handler, locale, providers) {
   const plugin = bundledPluginEntry(id);
   const calls = [];
   const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
-  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, ...(providers || []).map(provider), plugin] } }));
+  // The catalog fixture's nf_counter page is also called firewall.
+  const others = pluginCatalog.plugins.filter((item) => !(item.ui && item.ui.page === plugin.ui.page));
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...others, ...(providers || []).map(provider), plugin] } }));
   await page.route('**/api/plugins/*/**', async (route) => {
     const url = new URL(route.request().url());
     const [pid, ...rest] = url.pathname.split('/api/plugins/')[1].split('/');
@@ -626,4 +628,103 @@ test('WAN Core page keeps long sessions, IPv6 state and errors readable and guar
   await picker.selectOption('pppoe-wan');
   await expect(page.locator('#confirmMessage')).toBeHidden();
   await expect(header.getByRole('button', { name: text('更新边界', 'Update Boundary'), exact: true })).toBeVisible();
+});
+
+test('Firewall page keeps long policies, sets and logs readable and keeps unsaved edits across redraws', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const setKey = 'blocklist-honeypot-ssh-bruteforce-sources-2026-12';
+  const policies = Array.from({ length: 18 }, (_, i) => ({ key: 'p' + String(i).padStart(2, '0'), enabled: i % 5 !== 4, data: {
+    name: i ? longNode + ' #' + i : 'ssh', protocol: ['tcp', 'udp', 'tcp+udp', 'icmpv6', 'ip', 'any'][i % 6], ports: ['22', '80', '443', '8000-8999', '10000-20000', '51413'],
+    icmp_types: ['echo-request', '3/4', '128'], ip_protocols: ['gre', 'esp', '47'], destinations: [fullV6Prefix, '198.51.100.0/24'], default_action: i % 2 ? 'allow' : 'drop',
+    sources: [{ cidr: fullV6Prefix, action: 'allow' }, { set: setKey, action: 'drop' }], tcp_new_only: i % 3 === 0,
+    syn_limit: i % 4 ? { max_new: 1000000, window_seconds: 3600, ban_seconds: 604800, ipv6_prefix: 64 } : undefined,
+    add_to_set: i % 3 ? undefined : { set: setKey, timeout_seconds: 2592000, ipv6_prefix: 48 } } }));
+  const sets = [setKey, 'office-and-branch-networks-trusted-for-management', 'deny'].map((key, i) => ({ key, enabled: true, data: { elements: Array.from({ length: 6 * (i + 1) }, (_, j) => '2001:db8:' + j + '::/48') } }));
+  const ifaces = ['enp3s0f1np1', 'enp3s0f1np1.4094', 'br-guest-wifi12', 'br-iot-cameras', 'pppoe-wan-tele', 'wg-site-to-site-branch'].map((name, i) => ({ name, kind: i > 1 ? 'bridge' : 'device', up: true, master: i === 1 ? 'br-lan-office-very-long' : '', l3: i !== 1 }));
+  const counters = (n) => ({ pass: 123456789 + n, drop: 98765432, trusted: 1234567, banned: 7654321, rate_limited: 1000000 });
+  const status = {
+    generation: 4294967295, loaded: true, pending: null, draft_changed: true, last_error: longError, interfaces: ifaces.map((l) => l.name),
+    policies: policies.map((p, i) => ({ key: p.key, counters: counters(i) })), sets: sets.map((s, i) => ({ key: s.key, id: i + 1 })),
+    global: { established: 98321123456, related: 4, essential: 17, blocklist: 55, bogon: 3, urpf: 1, tcp_flags: 2, fragment: 0, ct_new: 812, ct_full: 1, ct_short: 2, set_add: 3, set_full: 4 },
+    connection_tracking: { available: true, enabled: true }, core: { prefers_xdp: true, pinned_to_tc: true },
+    attachments: { error: '', reason: '', interfaces: ifaces.map((l, i) => ({ interface: l.name, attached: i !== 3, mode: i ? 'tc' : 'driver', error: i === 3 ? longError : '', egress: i !== 2 })) },
+    drop_log: { logged: 123456789, lost: 98765 },
+  };
+  const events = Array.from({ length: 12 }, (_, i) => ({ at_ms: Date.now() - i * 60000, reason: ['acl', 'blocklist', 'rate', 'urpf'][i % 4], interface: ifaces[i % ifaces.length].name,
+    source: '2001:0db8:85a3:0000:0000:8a2e:0370:' + (7000 + i), source_port: 65000 + i, protocol: i % 3 ? 'tcp' : 'icmpv6', icmp_type: 128, icmp_code: 0,
+    destination: '2001:0db8:85a3:1234:5678:9abc:def0:0001', port: 51413, policy: 'p01', policy_name: longNode, set: i % 4 === 1 ? setKey : '' }));
+  const bans = { items: Array.from({ length: 6 }, (_, i) => ({ key: 'b' + i, source: '2001:0db8:85a3:' + i + '::/64', policy: 'p01', policy_name: longNode, remaining_seconds: 604800 - i })), cursor: 'next', done: false, clock: true };
+  const settings = { key: 'default', enabled: true, data: { interfaces: [...ifaces.map((l) => l.name), 'gone-interface-from-last-week'], trusted_sources: [fullV6Prefix, '198.51.100.0/24'], connection_tracking: true,
+    blocklists: [setKey, 'removed-set'], baseline: { bogon_sources: 'all', urpf: 'strict', invalid_tcp_flags: true, drop_fragments: true }, confirm_timeout_seconds: 600, log_per_second: 1000 } };
+  const writes = [];
+  const { frame } = await openPlugin(page, testInfo, 'firewall', ({ method, kind, name, key, body }) => {
+    if (kind === 'actions') {
+      const results = { status, check: { errors: [], warnings: [{ message: longError }], token: 'tok' }, interfaces: ifaces, bans, events,
+        set_list: { items: [{ cidr: '2001:0db8:85a3:0000:0000:8a2e:0370:7334/128', kind: 'api', remaining_seconds: 2592000 }, { cidr: '198.51.100.7/32', kind: 'policy', remaining_seconds: null }], cursor: '', done: true } };
+      return { status: 'completed', result: results[name] || {} };
+    }
+    if (kind === 'resources' && method === 'GET') return { records: name === 'policies' ? policies : name === 'sets' ? sets : name === 'settings' ? [settings] : [] };
+    if (kind === 'resources') { writes.push({ method, name, key, body }); return { key: key || 'new', enabled: true, data: body && body.data }; }
+    return undefined;
+  }, locale);
+  await expect(frame.locator('.fw-table').first().locator('tbody tr')).toHaveCount(18);
+  await expectCleanLayout(page, frame, 'firewall with long data');
+  // Long names, matches and counters wrap, so no table hides its buttons behind a side scroll.
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect.soft(await box.evaluate((el) => el.scrollWidth - el.clientWidth), await box.evaluate((el) => el.closest('.veer-card').querySelector('h3, h2').textContent)).toBeLessThanOrEqual(1);
+  }
+  // A set used by many policies names the first few.
+  await expect(frame.locator('.fw-table').nth(1).locator('tbody tr').first()).toContainText(text('等另外', 'more'));
+  await page.screenshot({ path: testInfo.outputPath('firewall.png'), fullPage: true });
+  // Long help sits behind "?"; the interfaces are a named group of check boxes, not one label.
+  await expectTip(page, frame, frame.locator('.fw-title-row').first().locator('.veer-tip'), 'XDP');
+  const ifaceGroup = frame.getByRole('group', { name: text('挂载接口', 'Interfaces'), exact: true });
+  await expect(ifaceGroup.getByRole('checkbox')).toHaveCount(7);
+  await expect(ifaceGroup).toContainText(text('不存在', 'not present'));
+  await expectTip(page, frame, ifaceGroup.locator('.veer-tip'), 'XDP');
+  await expect(frame.getByRole('combobox', { name: text('反向路径检查', 'Reverse-path check'), exact: true })).toHaveValue('strict');
+
+  // A settings edit survives a reload of the lists and says it is unsaved.
+  const trusted = frame.getByLabel(text('信任来源', 'Trusted sources'), { exact: true });
+  await trusted.fill('192.0.2.0/24');
+  await expect(frame.locator('.fw-unsaved:visible')).toHaveCount(1);
+  await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(trusted).toHaveValue('192.0.2.0/24');
+
+  // Edit on the last policy opens the editor at the top, in view, with the caret in it.
+  await frame.locator('.fw-table').first().locator('tbody tr').last().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  const editor = frame.locator('.fw-policy-editor');
+  await expect(editor).toBeInViewport();
+  await expect(frame.getByLabel(text('名称', 'Name'), { exact: true })).toBeFocused();
+  await frame.getByLabel(text('名称', 'Name'), { exact: true }).fill('edited');
+  // Another policy asks before dropping the edit; Cancel keeps it.
+  await frame.locator('.fw-table').first().locator('tbody tr').first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('放弃更改', 'Discard Changes'));
+  await page.locator('#confirmCancelBtn').click();
+  await expect(frame.getByLabel(text('名称', 'Name'), { exact: true })).toHaveValue('edited');
+  // Apply says the open edits are not part of it.
+  await frame.getByRole('button', { name: text('应用', 'Apply'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText(text('未保存的编辑', 'not saved'));
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('应用', 'Apply'));
+  await page.locator('#confirmCancelBtn').click();
+  // The catch-all explains itself only while it is chosen.
+  const protocol = frame.getByRole('combobox', { name: text('协议', 'Protocol'), exact: true });
+  await protocol.selectOption('any');
+  await expectTip(page, frame, editor.locator('.veer-tip').first(), text('默认拒绝入站', 'default-deny'));
+  await protocol.selectOption('tcp');
+  await expect(editor.locator('.veer-tip').first()).toBeHidden();
+  await expect(frame.getByLabel(text('端口', 'Ports'), { exact: true })).toBeVisible();
+  // A set opens with its runtime list; deleting a policy names its button.
+  await frame.locator('.fw-table').nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).first().click();
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+  await expect(frame.locator('.fw-set-editor')).toBeInViewport();
+  await expect(frame.locator('.fw-set-editor')).toContainText('2001:0db8:85a3:0000:0000:8a2e:0370:7334/128');
+  await expect(frame.getByLabel(text('名称', 'Name'), { exact: true })).toHaveValue('edited');
+  await frame.locator('.fw-table').first().locator('tbody tr').first().getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('删除', 'Delete'));
+  await page.locator('#confirmCancelBtn').click();
+  await expectCleanLayout(page, frame, 'firewall with both editors open');
+  expect(writes).toEqual([]);
 });
