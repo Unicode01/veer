@@ -9,21 +9,35 @@
     .pppoe-form { display: grid; gap: 0; }
     .pppoe-section { display: grid; gap: 16px; min-width: 0; }
     .pppoe-section + .pppoe-section { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--veer-border); }
-    .pppoe-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
     .pppoe-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
-    .pppoe-section-desc { color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5; }
+    .pppoe-page [hidden] { display: none !important; }
+    /* A title or label, its "?" and (for the profile) the unsaved pill. */
+    .pppoe-title-row, .pppoe-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .pppoe-title-row { flex-wrap: wrap; column-gap: 4px; }
+    .pppoe-title-row > :first-child, .pppoe-label > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .pppoe-note {
+      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
+      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
+    }
     .pppoe-field-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .pppoe-field-grid > :has(.veer-record-picker, .pppoe-profile-picker) { grid-column: span 2; }
     .pppoe-field-grid:has(> :nth-child(2):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .pppoe-profile-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; align-items: end; min-width: 0; }
     .pppoe-profile-key[hidden] { display: none; }
-    /* Settings applied on save: checkbox, then its label. */
+    /* Settings applied on save: checkbox, its label, then its "?". */
     .pppoe-toggle-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 16px; }
-    .veer-field.pppoe-toggle-field {
-      display: flex; flex-direction: row-reverse; align-items: center; justify-content: flex-end; gap: 8px;
-      min-height: 32px; cursor: pointer;
-    }
-    .veer-field.pppoe-toggle-field > span:first-child { min-width: 0; color: var(--veer-text); font-size: var(--veer-fs-md); overflow-wrap: anywhere; }
+    .pppoe-check { display: flex; align-items: center; gap: 2px; min-height: 32px; min-width: 0; }
+    .pppoe-check label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    .pppoe-check label span { overflow-wrap: anywhere; }
+    .pppoe-check:has(input:disabled) label { color: var(--veer-muted); cursor: default; }
+    /* Addresses, prefixes and phases wrap instead of hiding behind an ellipsis. */
+    .pppoe-runtime .veer-stat { align-content: start; }
+    .pppoe-runtime .veer-stat-value { white-space: normal; overflow-wrap: anywhere; }
+    .pppoe-details summary { cursor: pointer; color: var(--veer-muted); font-size: var(--veer-fs-sm); }
+    .pppoe-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: var(--veer-fs-sm); }
+    .pppoe-details dt { color: var(--veer-muted); }
+    .pppoe-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-family: var(--veer-mono); }
+    .pppoe-page .veer-table td.pppoe-cell-wrap { min-width: 9em; white-space: normal; overflow-wrap: anywhere; }
     .pppoe-runtime-status[data-state="degraded"],
     .pppoe-runtime-status[data-state="redialing"] { background: var(--veer-warn-bg); color: var(--veer-warn); }
     .pppoe-runtime-status[data-state="offline"],
@@ -37,6 +51,8 @@
     @media (max-width: 620px) {
       .pppoe-field-grid, .pppoe-field-grid:has(> :nth-child(2):last-child), .pppoe-toggle-grid { grid-template-columns: minmax(0, 1fr); }
       .pppoe-field-grid > :has(.veer-record-picker, .pppoe-profile-picker) { grid-column: auto; }
+      .pppoe-details dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+      .pppoe-details dd { margin-bottom: 6px; }
     }
   </style>
 </head>
@@ -69,11 +85,11 @@
           'status.probing': '探测中',
           'status.installingTunnel': '安装隧道中',
           'title': 'PPPoE 客户端',
-          'desc': 'PPPoE 拨号、会话保持、IPv4/IPv6 协商和 TC 隧道，用于接入 WAN Core / veer。',
+          'desc': 'PPPoE 拨号、保活与 TC 隧道。',
           'badge.rawL2': 'raw L2',
           'badge.native': 'Native',
           'profile.title': '配置',
-          'profile.desc': '配置物理口、单个本地 L3 边界和协商参数。保存会持久化配置；动作直接使用当前表单值。',
+          'profile.desc': '配置物理口、单个本地 L3 边界和协商参数。保存会持久化配置。下方操作直接使用当前表单的值，不需要先保存：发现只发送 PADI，看哪些服务器应答；探测会话完整协商一次；隧道探测协商并安装隧道；拨号建立并保持会话。',
           'section.basic': '基础',
           'section.basic.desc': '接口和认证信息',
           'section.negotiation': '协商',
@@ -93,14 +109,14 @@
           'error.tunnelMtuRange': '隧道 MTU 必须是 576 到 1492 之间的整数。',
           'error.readOnly': '当前为只读模式，无法修改或操作 PPPoE。',
           'field.interface': '接口',
-          'field.macMode': 'PPPoE MAC 模式',
+          'field.macMode': 'MAC 模式',
           'field.macAddress': '指定 MAC',
           'field.username': '用户名',
           'field.password': '密码',
           'field.service': '服务名',
           'field.auth': '认证',
-          'field.timeout': '超时',
-          'field.keepalive': 'Keepalive 毫秒',
+          'field.timeout': '超时 (ms)',
+          'field.keepalive': 'Keepalive 间隔 (ms)',
           'field.keepaliveFailures': '连续失败阈值',
           'field.autoRedial': '自动重拨',
           'field.ipv4': 'IPCP IPv4',
@@ -114,7 +130,7 @@
           'field.prepareInterfaces': '准备接口',
           'field.prepareLocalMtu': '设置本地接口 MTU',
           'field.prepareWanMtu': '设置 WAN MTU',
-          'field.prepareOffloads': '关闭 offload',
+          'field.prepareOffloads': '调整 offload',
           'field.allowUnsafeOffloads': '忽略 offload 准备失败',
           'action.save': '保存配置',
           'action.load': '加载配置',
@@ -194,7 +210,53 @@
           'toast.tunnelDone': '隧道探测已完成。',
           'toast.probeDone': '会话探测已完成。',
           'toast.dialed': 'PPPoE 会话已打开。',
-          'toast.disconnected': 'PADT 已发送。'
+          'toast.disconnected': 'PADT 已发送。',
+          'desc.more': 'PPPoE 拨号、会话保持、IPv4/IPv6 协商和 TC 隧道，用于接入 WAN Core / veer。',
+          'help.profile': '每个配置保存一套拨号参数。切换到其他配置会载入它保存的值；有未保存的修改时先确认。',
+          'help.interface': '承载 PPPoE 的物理网卡或 VLAN 子接口，1-15 个字符，如 eth0、enp3s0.100。',
+          'help.macMode': '网卡 MAC：用网卡自己的地址。随机：生成一个随机地址并一直沿用。手动：使用「指定 MAC」里的地址。',
+          'help.macAddress': '只在「手动 MAC」模式下使用，需为单播地址，如 02:11:22:33:44:55。',
+          'help.password': '保存后不再显示。留空表示沿用已保存的密码。',
+          'help.service': '运营商要求指定 Service-Name 时才填写；留空接受任意服务。',
+          'help.auth': '自动：按服务器的要求使用 PAP 或 CHAP。',
+          'help.timeout': '发现和协商时等待每个应答的时间，50-5000 毫秒。',
+          'help.keepalive': 'LCP echo 的间隔，0 表示不检测。这段时间里收到过对端的帧就不发 echo。',
+          'help.keepaliveFailures': '连续多少次 echo 没有应答就判定掉线（1-10）；开启自动重拨时随后重拨。',
+          'help.ipv4': '通过 IPCP 获取 IPv4 地址。',
+          'help.ipv6': '协商 IPv6CP，并通过 RA 和 DHCPv6 获取地址。关闭时同时关闭 DHCPv6-PD。',
+          'help.pd': '通过 DHCPv6 请求前缀委派，供 LAN 分配 IPv6。需要 IPv6CP，勾选时一并开启。',
+          'help.autoRedial': '会话被对端断开或保活失败后自动重新拨号。',
+          'help.syncWan': '把会话交给 WAN Core，作为一条 WAN 线路（需要安装隧道）。',
+          'help.applyWan': '同步后让 WAN Core 立即应用；关闭时只保存，不应用。',
+          'help.localInterface': '解封装后的流量交给这个本地 L3 接口，WAN Core 在它上面配置地址和路由。',
+          'help.tunnelMtu': '隧道接口的 MTU，576-1492。PPPoE 头占 8 字节，通常为 1492。',
+          'help.installTunnel': '在物理 WAN 与本地 L3 接口之间安装双向 TC 隧道。关闭时只协商，不转发流量。',
+          'help.prepareInterfaces': '拨号后调整隧道接口（MTU、GSO、offload）。关闭时右侧几项不生效。',
+          'help.prepareLocalMtu': '把本地 L3 接口的 MTU 设为隧道 MTU。',
+          'help.prepareWanMtu': '同时把物理 WAN 的 MTU 设为隧道 MTU，默认不改。',
+          'help.prepareOffloads': '按隧道的需要调整本地接口的 offload（GRO、GSO、TSO 等）。',
+          'help.allowUnsafeOffloads': '调整 offload 失败时仍继续拨号，可能影响大包转发。',
+          'opt.macInterface': '网卡 MAC',
+          'opt.macRandom': '随机（一直沿用）',
+          'opt.macManual': '手动 MAC',
+          'opt.authAuto': '自动（PAP / CHAP）',
+          'opt.authNone': '不认证',
+          'ph.username': '宽带账号',
+          'ph.password': '宽带密码',
+          'ph.passwordStored': '已保存，留空不变',
+          'ph.service': '可选',
+          'ph.keepalive': '0 = 不检测',
+          'status.unsaved': '未保存',
+          'confirm.discardTitle': '放弃未保存的修改？',
+          'confirm.discardMessage': '配置 {{profile}} 有未保存的修改，载入配置会丢弃它们。',
+          'action.discard': '放弃修改',
+          'action.keepEditing': '继续编辑',
+          'hint.stateUnknown': '正在读取会话状态，稍后可用。',
+          'hint.macManualOnly': '选择「手动 MAC」后可以填写。',
+          'hint.needPrepare': '先开启「准备接口」。',
+          'hint.needSync': '先开启「同步 WAN Core」。',
+          'hint.loadNew': '新配置还没有保存，没有可载入的值。',
+          'details.title': '诊断详情'
         },
         'en-US': {
           'status.idle': 'Idle',
@@ -213,11 +275,11 @@
           'status.probing': 'Probing',
           'status.installingTunnel': 'Installing Tunnel',
           'title': 'PPPoE Client',
-          'desc': 'PPPoE dialing, keepalive, IPv4/IPv6 negotiation and TC tunneling for WAN Core / veer integration.',
+          'desc': 'PPPoE dialing, keepalive and TC tunneling.',
           'badge.rawL2': 'raw L2',
           'badge.native': 'Native',
           'profile.title': 'Profile',
-          'profile.desc': 'Configure the physical link, one local L3 boundary and negotiation. Save stores the profile; actions use current form values.',
+          'profile.desc': 'Configure the physical link, one local L3 boundary and negotiation. Save stores the profile. The actions below use the values in the form, with no need to save first: Discover only sends PADI to see which servers answer, Probe Session negotiates once, Tunnel Probe negotiates and installs the tunnel, and Dial opens a session and keeps it up.',
           'section.basic': 'Basic',
           'section.basic.desc': 'Interface and credentials',
           'section.negotiation': 'Negotiation',
@@ -237,14 +299,14 @@
           'error.tunnelMtuRange': 'Tunnel MTU must be an integer between 576 and 1492.',
           'error.readOnly': 'Read-only mode is active; PPPoE changes are disabled.',
           'field.interface': 'Interface',
-          'field.macMode': 'PPPoE MAC mode',
+          'field.macMode': 'MAC Mode',
           'field.macAddress': 'Manual MAC',
           'field.username': 'Username',
           'field.password': 'Password',
           'field.service': 'Service',
           'field.auth': 'Auth',
-          'field.timeout': 'Timeout',
-          'field.keepalive': 'Keepalive ms',
+          'field.timeout': 'Timeout (ms)',
+          'field.keepalive': 'Keepalive Interval (ms)',
           'field.keepaliveFailures': 'Failures before redial',
           'field.autoRedial': 'Auto redial',
           'field.ipv4': 'IPCP IPv4',
@@ -258,7 +320,7 @@
           'field.prepareInterfaces': 'Prepare interfaces',
           'field.prepareLocalMtu': 'Set Local MTU',
           'field.prepareWanMtu': 'Set WAN MTU',
-          'field.prepareOffloads': 'Disable offloads',
+          'field.prepareOffloads': 'Adjust offloads',
           'field.allowUnsafeOffloads': 'Ignore offload prep failure',
           'action.save': 'Save Profile',
           'action.load': 'Load Profile',
@@ -338,7 +400,53 @@
           'toast.tunnelDone': 'Tunnel probe completed.',
           'toast.probeDone': 'Session probe completed.',
           'toast.dialed': 'PPPoE session is open.',
-          'toast.disconnected': 'PADT sent.'
+          'toast.disconnected': 'PADT sent.',
+          'desc.more': 'PPPoE dialing, keepalive, IPv4/IPv6 negotiation and TC tunneling for WAN Core / veer integration.',
+          'help.profile': 'Each profile stores one set of dial settings. Switching to another profile loads its saved values and asks first if you have unsaved edits.',
+          'help.interface': 'The physical NIC or VLAN subinterface that carries PPPoE, 1-15 characters, such as eth0 or enp3s0.100.',
+          'help.macMode': 'Interface MAC uses the address of the NIC. Random picks a random address once and keeps it. Manual uses the address in Manual MAC.',
+          'help.macAddress': 'Used only in Manual MAC mode. Must be a unicast address such as 02:11:22:33:44:55.',
+          'help.password': 'Not shown after saving. Leave empty to keep the saved password.',
+          'help.service': 'Fill in only if your ISP requires a Service-Name; empty accepts any service.',
+          'help.auth': 'Auto uses PAP or CHAP, whichever the server asks for.',
+          'help.timeout': 'How long discovery and negotiation wait for each reply, 50-5000 ms.',
+          'help.keepalive': 'Interval between LCP echoes; 0 turns the check off. No echo is sent when the peer was heard in the meantime.',
+          'help.keepaliveFailures': 'Unanswered echoes in a row before the session counts as lost (1-10); auto redial then dials again.',
+          'help.ipv4': 'Get an IPv4 address through IPCP.',
+          'help.ipv6': 'Negotiate IPv6CP and get addresses through RA and DHCPv6. Turning it off also turns off DHCPv6-PD.',
+          'help.pd': 'Request a delegated prefix through DHCPv6 for LAN IPv6. Needs IPv6CP, which turns on with it.',
+          'help.autoRedial': 'Dial again after the peer ends the session or keepalive fails.',
+          'help.syncWan': 'Hand the session to WAN Core as a WAN line (needs the tunnel).',
+          'help.applyWan': 'Have WAN Core apply the line right after syncing; off only stores it.',
+          'help.localInterface': 'Decapsulated traffic goes to this local L3 interface, where WAN Core sets the address and routes.',
+          'help.tunnelMtu': 'MTU of the tunnel interfaces, 576-1492. The PPPoE header takes 8 bytes, so 1492 is usual.',
+          'help.installTunnel': 'Install the bidirectional TC tunnel between the physical WAN and the local L3 interface. Off only negotiates and forwards nothing.',
+          'help.prepareInterfaces': 'Adjust the tunnel interfaces (MTU, GSO, offloads) after dialing. When off, the options next to it do nothing.',
+          'help.prepareLocalMtu': 'Set the MTU of the local L3 interface to the tunnel MTU.',
+          'help.prepareWanMtu': 'Also set the MTU of the physical WAN to the tunnel MTU; off by default.',
+          'help.prepareOffloads': 'Adjust offloads (GRO, GSO, TSO and so on) of the local interfaces for the tunnel.',
+          'help.allowUnsafeOffloads': 'Keep dialing when adjusting offloads fails. Large packets may then misbehave.',
+          'opt.macInterface': 'Interface MAC',
+          'opt.macRandom': 'Random (kept)',
+          'opt.macManual': 'Manual MAC',
+          'opt.authAuto': 'Auto (PAP / CHAP)',
+          'opt.authNone': 'None',
+          'ph.username': 'Broadband account',
+          'ph.password': 'Broadband password',
+          'ph.passwordStored': 'Saved; leave empty to keep',
+          'ph.service': 'Optional',
+          'ph.keepalive': '0 = off',
+          'status.unsaved': 'Unsaved',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'Profile {{profile}} has unsaved changes. Loading a profile discards them.',
+          'action.discard': 'Discard',
+          'action.keepEditing': 'Keep Editing',
+          'hint.stateUnknown': 'Reading the session state; available in a moment.',
+          'hint.macManualOnly': 'Choose Manual MAC to enter one.',
+          'hint.needPrepare': 'Turn on Prepare interfaces first.',
+          'hint.needSync': 'Turn on Sync WAN Core first.',
+          'hint.loadNew': 'This new profile is not saved yet, so there is nothing to load.',
+          'details.title': 'Diagnostics'
         }
       };
       const textBindings = [];
@@ -354,6 +462,17 @@
       function textNode(tag, opts, key, params) {
         return bindText(F.h(tag, opts || {}), key, params);
       }
+      const attrBindings = [];
+      function bindAttr(node, attr, key) {
+        node.setAttribute(attr, T(key));
+        attrBindings.push({ node, attr, key });
+        return node;
+      }
+      // Help behind a "?": the host's tip (hover, focus or tap), or a title on older hosts.
+      function tip(key) {
+        const el = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        return bindAttr(el, F.tip ? 'aria-label' : 'title', key);
+      }
       function i18nButton(key, handler, secondary) {
         const button = F.button(T(key), handler, secondary);
         return bindText(button, key);
@@ -366,8 +485,13 @@
         textBindings.forEach((item) => {
           item.node.textContent = T(item.key, item.params);
         });
+        attrBindings.forEach((item) => {
+          item.node.setAttribute(item.attr, T(item.key));
+        });
         profileKey.placeholder = T('profile.newPlaceholder');
+        syncPasswordPlaceholder();
         renderProfileOptions(profileSelect.value !== NEW_PROFILE_VALUE ? profileSelect.value : '');
+        updateDependentFields();
         status.textContent = T(statusKey);
         renderState(lastStateRecord, lastKeepaliveRecord, lastRedialRecord);
         F.requestResize();
@@ -377,6 +501,24 @@
       const runtimeStatus = F.status(T('runtime.unknown'));
       runtimeStatus.classList.add('pppoe-runtime-status');
       runtimeStatus.dataset.state = 'unknown';
+      // Edits not saved yet: loading a profile over them asks first.
+      let formDirty = false;
+      const dirtyPill = bindText(F.h('span', { className: F.classes.status, attrs: { 'data-tone': 'warn' } }), 'status.unsaved');
+      dirtyPill.hidden = true;
+      function setDirty(on) {
+        if (formDirty === !!on) return;
+        formDirty = !!on;
+        dirtyPill.hidden = !formDirty;
+        F.requestResize();
+      }
+      // Why the form cannot be changed right now, in words rather than greyed-out fields alone.
+      const lockNote = F.h('p', { className: 'pppoe-note' });
+      lockNote.hidden = true;
+      // A password is stored for the profile shown: an empty field keeps it.
+      let passwordStored = false;
+      const toggleBoxes = new Map();
+      let labelSeq = 0;
+      let detailsOpen = false;
       const stateBody = F.h('div', { className: F.classes.stack });
       let lastStateRecord = null;
       let lastKeepaliveRecord = null;
@@ -400,28 +542,30 @@
       profileKey.classList.add('pppoe-profile-key');
       profileKey.hidden = true;
       const profilePicker = F.h('div', { className: 'pppoe-profile-picker' }, [profileSelect, profileKey]);
-      const iface = mono(input('', 'eth0 / vmbr0 / wan'));
+      const iface = mono(input('', 'eth0 / enp3s0.100'));
       const macMode = select([
-        ['interface', 'Interface MAC'],
-        ['random', 'Random persistent MAC'],
-        ['manual', 'Manual MAC']
+        ['interface', 'opt.macInterface'],
+        ['random', 'opt.macRandom'],
+        ['manual', 'opt.macManual']
       ]);
-      const macAddress = mono(input('', '02:xx:xx:xx:xx:xx'));
-      const username = input('', 'username');
-      const password = input('', 'password', 'password');
-      const service = input('', 'optional service name');
+      const macAddress = mono(input('', '02:11:22:33:44:55'));
+      const username = bindAttr(input('', ''), 'placeholder', 'ph.username');
+      const password = input('', '', 'password');
+      password.setAttribute('autocomplete', 'new-password');
+      const service = bindAttr(input('', ''), 'placeholder', 'ph.service');
       const auth = select([
-        ['auto', 'Auto (PAP / CHAP)'],
+        ['auto', 'opt.authAuto'],
         ['pap', 'PAP'],
         ['chap', 'CHAP'],
-        ['none', 'None']
+        ['none', 'opt.authNone']
       ]);
-      const timeout = input('700', 'timeout ms', 'number');
+      const timeout = input('700', '700', 'number');
       timeout.min = '50'; timeout.max = '5000'; timeout.step = '1';
       const negotiateIPv4 = checkbox(true);
       const negotiateIPv6 = checkbox(false);
       const requestPD = checkbox(false);
-      const keepalive = input('10000', '0 disables keepalive', 'number');
+      const keepalive = input('10000', '', 'number');
+      bindAttr(keepalive, 'placeholder', 'ph.keepalive');
       keepalive.min = '0'; keepalive.max = '86400000'; keepalive.step = '1';
       const keepaliveFailures = input('3', '1-10', 'number');
       keepaliveFailures.min = '1'; keepaliveFailures.max = '10'; keepaliveFailures.step = '1';
@@ -436,7 +580,7 @@
       let knownProfileKeys = [];
       const autoRedial = checkbox(true);
       const installTunnel = checkbox(true);
-      const localInterface = mono(input('veerlocal0', 'single local L3 boundary'));
+      const localInterface = mono(input('veerlocal0', 'veerlocal0'));
       const tunnelMTU = input('1492', '576-1492', 'number');
       tunnelMTU.min = '576'; tunnelMTU.max = '1492'; tunnelMTU.step = '1';
       const prepareInterfaces = checkbox(true);
@@ -463,7 +607,9 @@
       function select(options) {
         const el = F.h('select', { className: F.classes.input });
         options.forEach(([value, label]) => {
-          el.appendChild(F.h('option', { text: label, attrs: { value } }));
+          const option = F.h('option', { attrs: { value } });
+          if (/^opt\./.test(label)) bindText(option, label); else option.textContent = label;
+          el.appendChild(option);
         });
         return el;
       }
@@ -515,6 +661,7 @@
           profileKey.value = selectedKey || typedKey || (knownProfileKeys.length ? '' : 'default');
           profileKey.hidden = false;
         }
+        shownProfileValue = profileSelect.value;
       }
 
       async function refreshProfileOptions(preferredKey) {
@@ -545,11 +692,37 @@
           profileSelect.value = key;
           profileKey.value = key;
           profileKey.hidden = true;
+          shownProfileValue = key;
           return;
         }
+        shownProfileValue = NEW_PROFILE_VALUE;
         profileSelect.value = NEW_PROFILE_VALUE;
         profileKey.value = key;
         profileKey.hidden = false;
+      }
+
+      // The profile the form shows, so a refused switch can put the list back.
+      let shownProfileValue = '';
+      function shownProfileName() {
+        return profileSelect.value !== NEW_PROFILE_VALUE ? profileSelect.value : profileKey.value.trim();
+      }
+      function syncPasswordPlaceholder() {
+        password.placeholder = T(passwordStored ? 'ph.passwordStored' : 'ph.password');
+      }
+      async function discardOk(name) {
+        if (!formDirty) return true;
+        try {
+          return !!(await F.confirm({
+            title: T('confirm.discardTitle'),
+            message: T('confirm.discardMessage', { profile: name || '—' }),
+            confirmText: T('action.discard'),
+            cancelText: T('action.keepEditing'),
+            danger: true
+          }));
+        } catch (e) {
+          notifyError(e);
+          return false;
+        }
       }
 
       function validInterfaceName(name) {
@@ -630,7 +803,7 @@
           installTunnel, localInterface, tunnelMTU, prepareInterfaces, prepareLocalMTU,
           prepareWanMTU, prepareOffloads, allowUnsafeOffloads, wanCoreSync, wanCoreApply
         ].forEach(function (control) { control.disabled = fieldsLocked; });
-        updateMACFields();
+        updateDependentFields();
       }
 
       // Read-only mode (VeerPluginHost.readOnly): the host refuses every
@@ -649,6 +822,13 @@
         const activeProfileReady = !active || !activeProfileKey || loadedProfileKey === activeProfileKey;
         const lockHint = active ? T('hint.connectedLock') : (redialing ? T('hint.redialingLock') : '');
         setConfigurationLocked(active || redialing || pending);
+        const lockText = locked ? readOnlyHint : lockHint;
+        if (lockNote.textContent !== lockText) lockNote.textContent = lockText;
+        if (lockNote.hidden !== !lockText) {
+          lockNote.hidden = !lockText;
+          F.requestResize();
+        }
+        const nothingToLoad = profileSelect.value === NEW_PROFILE_VALUE;
 
         F.setButtonState(saveButton, {
           label: T(pendingAction === 'save' ? 'busy.save' : 'action.save'),
@@ -659,8 +839,8 @@
         F.setButtonState(loadButton, {
           label: T(pendingAction === 'load' ? 'busy.load' : 'action.load'),
           busy: pendingAction === 'load',
-          disabled: active || redialing || (pending && pendingAction !== 'load'),
-          title: active || redialing ? lockHint : ''
+          disabled: active || redialing || nothingToLoad || (pending && pendingAction !== 'load'),
+          title: active || redialing ? lockHint : (nothingToLoad ? T('hint.loadNew') : '')
         });
         [
           [discoverButton, 'discover', 'action.discover', 'busy.discover'],
@@ -687,7 +867,7 @@
           disabled: locked || (!active && runtimeConnectionState === 'unknown') || (active && !activeProfileReady) || (pending && !connectionBusy),
           tone: active ? 'danger' : '',
           state: connectionAction,
-          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (redialing && !active ? T('hint.redialingLock') : ''))
+          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (redialing && !active ? T('hint.redialingLock') : (!active && runtimeConnectionState === 'unknown' ? T('hint.stateUnknown') : '')))
         });
         F.setButtonState(refreshButton, {
           label: T(pendingAction === 'refresh' ? 'busy.refresh' : 'action.refresh'),
@@ -746,6 +926,11 @@
           stats.push(F.stat(T('stat.redialTrigger'), redial.trigger || '—', redial.error || ''));
         }
         stateBody.appendChild(F.h('div', { className: F.classes.grid }, stats));
+        // The detail under each stat (phases, IPv6 lease, times) is a hover
+        // title on the stat; touch screens get it here too.
+        const diagnostics = stats.filter(function (node) { return node.title; }).map(function (node) {
+          return [node.firstChild ? node.firstChild.textContent : '', node.title];
+        });
         const errorParts = [];
         [data.handoff_error, data.padt_error, data.message, keepaliveData && keepaliveData.redial_error,
           keepaliveData && keepaliveData.message, data.dhcpv6_pd && data.dhcpv6_pd.last_renew_error]
@@ -756,29 +941,61 @@
         if (errorParts.length) {
           stateBody.appendChild(F.h('div', { className: 'pppoe-error-banner', text: T('runtime.errorNotice') + ': ' + errorParts.join(' / ') }));
         }
+        if (diagnostics.length) {
+          const details = F.h('details', { className: 'pppoe-details' }, [
+            F.h('summary', { text: T('details.title') }),
+            F.h('dl', null, diagnostics.reduce(function (list, item) {
+              list.push(F.h('dt', { text: item[0] }), F.h('dd', { text: item[1] }));
+              return list;
+            }, []))
+          ]);
+          // Redrawn every 5 s: an opened list stays open.
+          details.open = detailsOpen;
+          details.addEventListener('toggle', function () {
+            detailsOpen = details.open;
+            F.requestResize();
+          });
+          stateBody.appendChild(details);
+        }
         if (Array.isArray(data.frames) && data.frames.length) {
           stateBody.appendChild(F.card([
             F.h('h2', { className: F.classes.title, text: T('frames.title') }),
-            F.table([T('frames.index'), T('frames.protocol'), T('frames.event'), T('frames.code')], data.frames.map((frame, index) => [
+            table([T('frames.index'), T('frames.protocol'), T('frames.event'), T('frames.code')], data.frames.map((frame, index) => [
               index + 1,
               frame.protocol || '—',
               frame.event || '—',
               frame.code == null ? '—' : frame.code
-            ]))
+            ]), ['', '', 'wrap', ''])
           ]));
         }
         if (Array.isArray(data.tags) && data.tags.length) {
           stateBody.appendChild(F.card([
             F.h('h2', { className: F.classes.title, text: T('tags.title') }),
-            F.table([T('tags.type'), T('tags.bytes'), T('tags.text')], data.tags.map((tag) => [
+            table([T('tags.type'), T('tags.bytes'), T('tags.text')], data.tags.map((tag) => [
               tag.type,
               tag.bytes,
               tag.text || '—'
-            ]))
+            ]), ['', '', 'wrap'])
           ]));
         }
         F.requestResize();
         syncActionButtons();
+      }
+
+      // F.table with a column class: 'wrap' columns (event names, tag text)
+      // wrap instead of widening the table.
+      function table(headers, rows, roles) {
+        return F.h('div', null, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, rows.map(function (row) {
+            return F.h('tr', null, row.map(function (value, index) {
+              const cell = F.h('td', { text: value == null || value === '' ? '—' : String(value) });
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index] === 'wrap') cell.className = 'pppoe-cell-wrap';
+              return cell;
+            }));
+          }))
+        ])]);
       }
 
       function updateTraffic(data) {
@@ -1002,7 +1219,10 @@
           allowUnsafeOffloads.checked = !!(data.allow_unsafe_offloads || data.allow_offload_prepare_failure);
           wanCoreSync.checked = data.wan_core_sync !== false;
           wanCoreApply.checked = data.wan_core_apply !== false;
-          updateMACFields();
+          passwordStored = data.password === '__redacted__' || !!data.password;
+          syncPasswordPlaceholder();
+          updateDependentFields();
+          setDirty(false);
           loadedProfileKey = key;
           syncActionButtons();
           if (!silent) notify(T('toast.profileLoaded'));
@@ -1044,6 +1264,9 @@
           const payload = profilePayload();
           await F.data.upsert('profiles', key, payload);
           password.value = '';
+          passwordStored = passwordStored || !!payload.password;
+          syncPasswordPlaceholder();
+          setDirty(false);
           await refreshProfileOptions(key);
           loadedProfileKey = key;
           syncActionButtons();
@@ -1061,6 +1284,7 @@
 
       async function loadSelectedProfile() {
         if (pendingAction) return;
+        if (!(await discardOk(shownProfileName())) || pendingAction) return;
         pendingAction = 'load';
         syncActionButtons();
         try {
@@ -1080,6 +1304,7 @@
         try {
           const payload = profilePayload();
           payload.profile_key = requireProfileKey();
+          if (action === 'traffic_probe') payload.install_tunnel = true;
           await F.action(action, payload);
           await loadState();
           setStatus('status.completed');
@@ -1202,7 +1427,6 @@
       }, true);
       bindText(probeButton, 'action.probe');
       tunnelProbeButton = F.button(T('action.tunnelProbe'), function () {
-        installTunnel.checked = true;
         runAction('traffic_probe', tunnelProbeButton, 'busy.tunnel', 'action.tunnelProbe');
       }, true);
       bindText(tunnelProbeButton, 'action.tunnelProbe');
@@ -1211,29 +1435,73 @@
       loadButton = i18nButton('action.load', loadSelectedProfile, true);
       refreshButton = i18nButton('action.refresh', refreshState, true);
       syncActionButtons();
-      profileSelect.addEventListener('change', function () {
+      profileSelect.addEventListener('change', async function () {
+        const next = profileSelect.value;
+        // A new profile starts from the values in the form; any saved one
+        // replaces them, so unsaved edits are confirmed first.
+        if (next !== NEW_PROFILE_VALUE && formDirty) {
+          profileSelect.value = shownProfileValue;
+          if (!(await discardOk(shownProfileName()))) return;
+          profileSelect.value = next;
+        }
         profileKeyEdited = true;
-        if (profileSelect.value === NEW_PROFILE_VALUE) {
+        shownProfileValue = next;
+        syncActionButtons();
+        if (next === NEW_PROFILE_VALUE) {
           profileKey.value = '';
           profileKey.hidden = false;
+          // Saving under a new name stores no password unless one is typed.
+          passwordStored = false;
+          syncPasswordPlaceholder();
           profileKey.focus();
           F.requestResize();
           return;
         }
-        profileKey.value = profileSelect.value;
+        profileKey.value = next;
         profileKey.hidden = true;
-        loadProfile({ key: profileSelect.value, silent: false }).finally(F.requestResize);
+        loadProfile({ key: next, silent: false }).finally(F.requestResize);
       });
       profileKey.addEventListener('input', function () {
         profileKeyEdited = true;
       });
+      [
+        profileKey, iface, macMode, macAddress, username, password, service, auth, timeout,
+        negotiateIPv4, negotiateIPv6, requestPD, keepalive, keepaliveFailures, autoRedial,
+        installTunnel, localInterface, tunnelMTU, prepareInterfaces, prepareLocalMTU,
+        prepareWanMTU, prepareOffloads, allowUnsafeOffloads, wanCoreSync, wanCoreApply
+      ].forEach(function (control) {
+        control.addEventListener('input', function () { setDirty(true); });
+        control.addEventListener('change', function () { setDirty(true); });
+      });
+      // DHCPv6-PD needs IPv6CP (the plugin turns IPv6CP on for it anyway).
+      requestPD.addEventListener('change', function () {
+        if (requestPD.checked) negotiateIPv6.checked = true;
+      });
+      negotiateIPv6.addEventListener('change', function () {
+        if (!negotiateIPv6.checked) requestPD.checked = false;
+      });
+      [prepareInterfaces, wanCoreSync].forEach(function (control) {
+        control.addEventListener('change', updateDependentFields);
+      });
 
+      const runtimeCard = F.card([
+        F.h('div', { className: F.classes.toolbar }, [
+          F.h('div', { className: 'pppoe-title-row' }, [
+            textNode('h2', { className: F.classes.title }, 'runtime.title'),
+            tip('runtime.desc')
+          ]),
+          runtimeStatus
+        ]),
+        stateBody
+      ]);
+      runtimeCard.classList.add('pppoe-runtime');
       const page = F.h('main', { className: F.classes.page + ' pppoe-page' }, [
         F.stack([
           F.h('section', { className: 'veer-context' }, [
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [
-                textNode('p', { className: F.classes.description }, 'desc')
+              F.h('div', { className: 'pppoe-title-row' }, [
+                textNode('p', { className: F.classes.description }, 'desc'),
+                tip('desc.more')
               ]),
               F.h('div', { className: F.classes.toolbar }, [
                 bindText(F.badge('raw L2'), 'badge.rawL2'),
@@ -1244,53 +1512,55 @@
           ]),
           F.card([
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [
+              F.h('div', { className: 'pppoe-title-row' }, [
                 textNode('h2', { className: F.classes.title }, 'profile.title'),
-                textNode('p', { className: F.classes.description }, 'profile.desc')
+                tip('profile.desc'),
+                dirtyPill
               ]),
               F.h('div', { className: F.classes.toolbar }, [
                 saveButton,
                 loadButton
               ])
             ]),
+            lockNote,
             F.h('div', { className: 'pppoe-form' }, [
               section('section.basic', 'section.basic.desc', [
                 F.h('div', { className: 'pppoe-field-grid' }, [
-                  field('field.profile', profilePicker),
-                  field('field.interface', iface),
-                  field('field.macMode', macMode),
-                  field('field.macAddress', macAddress),
+                  field('field.profile', profilePicker, 'help.profile'),
+                  field('field.interface', iface, 'help.interface'),
+                  field('field.macMode', macMode, 'help.macMode'),
+                  field('field.macAddress', macAddress, 'help.macAddress'),
                   field('field.username', username),
-                  field('field.password', password),
-                  field('field.service', service),
-                  field('field.auth', auth),
-                  field('field.timeout', timeout),
-                  field('field.keepalive', keepalive),
-                  field('field.keepaliveFailures', keepaliveFailures)
+                  field('field.password', password, 'help.password'),
+                  field('field.service', service, 'help.service'),
+                  field('field.auth', auth, 'help.auth'),
+                  field('field.timeout', timeout, 'help.timeout'),
+                  field('field.keepalive', keepalive, 'help.keepalive'),
+                  field('field.keepaliveFailures', keepaliveFailures, 'help.keepaliveFailures')
                 ])
               ]),
               section('section.negotiation', 'section.negotiation.desc', [
                 F.h('div', { className: 'pppoe-toggle-grid' }, [
-                  toggleField('field.ipv4', negotiateIPv4),
-                  toggleField('field.ipv6', negotiateIPv6),
-                  toggleField('field.pd', requestPD),
-                  toggleField('field.autoRedial', autoRedial),
-                  toggleField('field.syncWan', wanCoreSync),
-                  toggleField('field.applyWan', wanCoreApply)
+                  toggleField('field.ipv4', negotiateIPv4, 'help.ipv4'),
+                  toggleField('field.ipv6', negotiateIPv6, 'help.ipv6'),
+                  toggleField('field.pd', requestPD, 'help.pd'),
+                  toggleField('field.autoRedial', autoRedial, 'help.autoRedial'),
+                  toggleField('field.syncWan', wanCoreSync, 'help.syncWan'),
+                  toggleField('field.applyWan', wanCoreApply, 'help.applyWan')
                 ])
               ]),
               section('section.tunnel', 'section.tunnel.desc', [
                 F.h('div', { className: 'pppoe-field-grid' }, [
-                  field('field.localInterface', localInterface),
-                  field('field.tunnelMtu', tunnelMTU)
+                  field('field.localInterface', localInterface, 'help.localInterface'),
+                  field('field.tunnelMtu', tunnelMTU, 'help.tunnelMtu')
                 ]),
                 F.h('div', { className: 'pppoe-toggle-grid' }, [
-                  toggleField('field.installTunnel', installTunnel),
-                  toggleField('field.prepareInterfaces', prepareInterfaces),
-                  toggleField('field.prepareLocalMtu', prepareLocalMTU),
-                  toggleField('field.prepareWanMtu', prepareWanMTU),
-                  toggleField('field.prepareOffloads', prepareOffloads),
-                  toggleField('field.allowUnsafeOffloads', allowUnsafeOffloads)
+                  toggleField('field.installTunnel', installTunnel, 'help.installTunnel'),
+                  toggleField('field.prepareInterfaces', prepareInterfaces, 'help.prepareInterfaces'),
+                  toggleField('field.prepareLocalMtu', prepareLocalMTU, 'help.prepareLocalMtu'),
+                  toggleField('field.prepareWanMtu', prepareWanMTU, 'help.prepareWanMtu'),
+                  toggleField('field.prepareOffloads', prepareOffloads, 'help.prepareOffloads'),
+                  toggleField('field.allowUnsafeOffloads', allowUnsafeOffloads, 'help.allowUnsafeOffloads')
                 ])
               ])
             ]),
@@ -1302,38 +1572,37 @@
               refreshButton
             ])
           ]),
-          F.card([
-            F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [
-                textNode('h2', { className: F.classes.title }, 'runtime.title'),
-                textNode('p', { className: F.classes.description }, 'runtime.desc')
-              ]),
-              runtimeStatus
-            ]),
-            stateBody
-          ])
+          runtimeCard
         ])
       ]);
 
-      function field(labelKey, control) {
+      // A field named by its label text alone (not its "?"), help behind the "?".
+      function field(labelKey, control, helpKey) {
+        const text = textNode('span', { attrs: { id: 'pppoe-label-' + (++labelSeq) } }, labelKey);
+        const targets = control.matches('input, select, textarea') ? [control] : Array.from(control.querySelectorAll('input, select, textarea'));
+        targets.forEach(function (el) { el.setAttribute('aria-labelledby', text.id); });
         return F.h('label', { className: F.classes.field }, [
-          textNode('span', null, labelKey),
+          F.h('span', { className: 'pppoe-label' }, helpKey ? [text, tip(helpKey)] : [text]),
           control
         ]);
       }
 
-      function toggleField(labelKey, control) {
-        return F.h('label', { className: F.classes.field + ' pppoe-toggle-field' }, [
-          textNode('span', { title: T(labelKey) }, labelKey),
-          control
+      // Checkbox, its label, then the "?" outside the label so a tap on the
+      // help does not tick the box.
+      function toggleField(labelKey, control, helpKey) {
+        const box = F.h('div', { className: 'pppoe-check' }, [
+          F.h('label', null, [control, textNode('span', null, labelKey)]),
+          helpKey ? tip(helpKey) : null
         ]);
+        toggleBoxes.set(control, box);
+        return box;
       }
 
       function section(titleKey, descriptionKey, children) {
         const body = Array.isArray(children) ? children : [children];
-        return F.h('section', { className: 'pppoe-section' }, [F.h('div', { className: 'pppoe-section-head' }, [
+        return F.h('section', { className: 'pppoe-section' }, [F.h('div', { className: 'pppoe-title-row' }, [
             textNode('h3', { className: 'pppoe-section-title' }, titleKey),
-            textNode('span', { className: 'pppoe-section-desc' }, descriptionKey)
+            tip(descriptionKey)
           ])].concat(body));
       }
 
@@ -1351,15 +1620,30 @@
         return parts.length ? parts.join(' / ') : 'enabled';
       }
 
-      function updateMACFields() {
+      // Fields that only matter with another one set are greyed out, with the reason.
+      function updateDependentFields() {
         macAddress.disabled = configurationLocked || readOnly() || macMode.value !== 'manual';
+        const fieldsLocked = configurationLocked || readOnly();
+        macAddress.title = !fieldsLocked && macMode.value !== 'manual' ? T('hint.macManualOnly') : '';
+        [prepareLocalMTU, prepareWanMTU, prepareOffloads, allowUnsafeOffloads].forEach(function (control) {
+          dependOn(control, prepareInterfaces, 'hint.needPrepare', fieldsLocked);
+        });
+        dependOn(wanCoreApply, wanCoreSync, 'hint.needSync', fieldsLocked);
       }
 
-      macMode.addEventListener('change', updateMACFields);
+      function dependOn(control, parent, hintKey, locked) {
+        const off = !parent.checked;
+        control.disabled = locked || off;
+        const box = toggleBoxes.get(control);
+        if (box) box.title = !locked && off ? T(hintKey) : '';
+      }
+
+      macMode.addEventListener('change', updateDependentFields);
 
       document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([saveButton, connectionButton]);
-      updateMACFields();
+      syncPasswordPlaceholder();
+      updateDependentFields();
       loadState().then(loadInitialProfile).finally(F.requestResize);
       const stateRefreshTimer = window.setInterval(function () {
         if (document.visibilityState !== 'hidden') loadState({ silent: true });

@@ -1017,3 +1017,149 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
   await page.locator('#confirmCancelBtn').click();
   expect(writes).toEqual([]);
 });
+
+test('PPPoE page keeps a long session readable, explains locked fields and guards unsaved profile edits', async ({ page }, testInfo) => {
+  test.setTimeout(150000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const base = { interface: 'enp3s0f1np1.409', mac_mode: 'manual', mac_address: '02:11:22:33:44:55', username: 'user-' + longKey + '@broadband.example.net', password: '__redacted__',
+    service: longKey, auth: 'chap', timeout_ms: 700, negotiate_ipv4: true, negotiate_ipv6: true, request_pd: true, keepalive_interval_ms: 10000, keepalive_failure_threshold: 3,
+    auto_redial: true, install_tunnel: true, local_interface: 'veerlocal0', tunnel_mtu: 1492, prepare_interfaces: true, prepare_local_mtu: true, prepare_wan_mtu: false,
+    prepare_offloads: true, allow_unsafe_offloads: false, wan_core_sync: true, wan_core_apply: true };
+  const profiles = [
+    { key: 'default', enabled: true, data: base },
+    { key: 'backup-line', enabled: true, data: { ...base, interface: 'eth1', mac_mode: 'interface', mac_address: '', username: 'backup', password: '', service: '', negotiate_ipv6: false, request_pd: false, prepare_interfaces: false, wan_core_sync: false } },
+    { key: longKey, enabled: true, data: { ...base, username: longKey + '@' + longHost } }
+  ];
+  const now = new Date().toISOString();
+  let online = true;
+  const session = () => ({ profile_key: 'default', wan_id: 'default', session_id: 4660, session_id_hex: '1234', lcp_ready: true, phase: online ? 'session_ready' : 'disconnected', padt_sent: !online,
+    interface: 'enp3s0f1np1.409', auth_sent: true, auth_method: 'chap', updated_at: now, ipcp: { address: '100.64.12.34' },
+    ipv6cp: { phase: 'opened', link_local: 'fe80::1234:5678:9abc:def0', peer_link_local: 'fe80::ffff:eeee:dddd:cccc' },
+    ipv6_ra: { router: 'fe80::ffff:eeee:dddd:cccc', prefix: fullV6Prefix, address: fullV6 },
+    dhcpv6_pd: { phase: 'bound', address: fullV6, prefix: fullV6Prefix, renew_at: now, expires_at: now, dns_servers: [fullV6, fullV6], last_renew_error: longError },
+    tunnel: { mode: 'tc-redirect-kfuncs-direct-' + longKey, prepared_l2_note: longError }, handoff_error: longError,
+    frames: Array.from({ length: 30 }, (_, i) => ({ protocol: ['PADI', 'PADO', 'PADR', 'PADS', 'LCP', 'CHAP', 'IPCP', 'IPv6CP'][i % 8], event: i % 5 ? 'Configure-Request' : 'Configure-Nak-' + longKey, code: i })),
+    tags: Array.from({ length: 12 }, (_, i) => ({ type: ['AC-Name', 'Service-Name', 'AC-Cookie', 'Host-Uniq'][i % 4], bytes: 64 + i, text: i % 2 ? longNode : longKey + '-' + longHost })) });
+  const sessions = () => [
+    { key: 'last', data: session() },
+    { key: 'keepalive', data: { session_id: 4660, profile_key: 'default', phase: 'keepalive_ok', keepalive_failures: 0, keepalive_failure_threshold: 3, updated_at: now } },
+    { key: 'redial_last', data: { phase: 'redial_ok', trigger: 'keepalive_failure_threshold_reached_' + longKey, error: longError, updated_at: now } }
+  ];
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'pppoe_client', ({ method, kind, name, key, payload }) => {
+    if (kind === 'resources' && method === 'GET' && name === 'profiles') return key ? profiles.find((r) => r.key === key) : { records: profiles };
+    if (kind === 'resources' && method === 'GET' && name === 'sessions') return { records: sessions() };
+    if (kind === 'actions' && name === 'traffic_stats') return { result: online ? { available: true, profile_key: 'default', session_id: 4660, sampled_at_ms: Date.now(), rx_packets: 123456789, tx_packets: 98765432, rx_bytes: 987654321098, tx_bytes: 123456789012 } : { available: false, reason: 'no session' } };
+    writes.push({ method, kind, name, key, payload });
+    return {};
+  }, locale);
+  const profile = frame.getByRole('combobox', { name: text('配置', 'Profile'), exact: true });
+  const iface = frame.getByRole('textbox', { name: text('接口', 'Interface'), exact: true });
+  const note = frame.locator('.pppoe-note');
+  const dirty = frame.locator('.pppoe-title-row > .veer-status');
+  await expect(profile).toHaveValue('default');
+  await expect(iface).toHaveValue('enp3s0f1np1.409');
+
+  // Online: the long session fits, and the form says why it cannot be changed.
+  await expect(frame.locator('.pppoe-runtime-status')).toHaveText(text('在线', 'Online'));
+  await expect(frame.locator('.pppoe-runtime tbody').nth(0).locator('tr')).toHaveCount(30);
+  await expect(frame.locator('.pppoe-runtime tbody').nth(1).locator('tr')).toHaveCount(12);
+  await expect(frame.locator('.pppoe-error-banner')).toContainText('core exited with status 1');
+  await expect(note).toHaveText(text('请先断开当前 PPPoE 会话，再修改配置或执行探测。', 'Disconnect the active PPPoE session before changing the profile or running probes.'));
+  await expect(iface).toBeDisabled();
+  await expectCleanLayout(page, frame, 'pppoe online with long data');
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({ path: testInfo.outputPath('pppoe-online.png'), fullPage: true });
+  // The details behind each stat are a list a touch screen can open; it stays open across redraws.
+  const details = frame.locator('.pppoe-details');
+  await details.locator('summary').click();
+  await expect(details).toContainText('dhcpv6=bound');
+  await frame.getByRole('button', { name: text('刷新状态', 'Refresh State'), exact: true }).click();
+  await expect(frame.locator('.pppoe-details')).toHaveAttribute('open', '');
+  await expectCleanLayout(page, frame, 'pppoe diagnostics');
+  await expectTip(page, frame, frame.locator('.pppoe-title-row').filter({ hasText: text('配置', 'Profile') }).first().locator('.veer-tip'), text('保存会持久化配置', 'Save stores the profile'));
+  // Disconnecting asks first; Cancel sends nothing.
+  await header.getByRole('button', { name: text('断开', 'Disconnect'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('default');
+  await page.locator('#confirmCancelBtn').click();
+
+  // Offline: the form opens up.
+  online = false;
+  await frame.getByRole('button', { name: text('刷新状态', 'Refresh State'), exact: true }).click();
+  await expect(note).toBeHidden();
+  await expect(iface).toBeEnabled();
+  // Clicking the label text focuses the field, not its "?".
+  await frame.locator('.pppoe-label').filter({ hasText: text('接口', 'Interface') }).first().locator('span').first().click();
+  await expect(iface).toBeFocused();
+  await expect(frame.locator('#veer-tip-box')).toBeHidden();
+  await expectTip(page, frame, frame.locator('.pppoe-label').filter({ hasText: text('Keepalive 间隔', 'Keepalive Interval') }).locator('.veer-tip'), 'LCP echo');
+  const password = frame.getByLabel(text('密码', 'Password'), { exact: true });
+  await expect(password).toHaveAttribute('placeholder', text('已保存，留空不变', 'Saved; leave empty to keep'));
+
+  // Fields that need another one say so.
+  const mac = frame.getByRole('textbox', { name: text('指定 MAC', 'Manual MAC'), exact: true });
+  await expect(mac).toBeEnabled();
+  await frame.getByRole('combobox', { name: text('MAC 模式', 'MAC Mode'), exact: true }).selectOption('interface');
+  await expect(mac).toBeDisabled();
+  await expect(mac).toHaveAttribute('title', text('选择「手动 MAC」后可以填写。', 'Choose Manual MAC to enter one.'));
+  const ipv6 = frame.getByRole('checkbox', { name: 'IPv6CP', exact: true });
+  const pd = frame.getByRole('checkbox', { name: 'DHCPv6-PD', exact: true });
+  await ipv6.uncheck();
+  await expect(pd).not.toBeChecked();
+  await pd.check();
+  await expect(ipv6).toBeChecked();
+  const localMtu = frame.getByRole('checkbox', { name: text('设置本地接口 MTU', 'Set Local MTU'), exact: true });
+  await frame.getByRole('checkbox', { name: text('准备接口', 'Prepare interfaces'), exact: true }).uncheck();
+  await expect(localMtu).toBeDisabled();
+  await expect(frame.locator('.pppoe-check').filter({ has: localMtu })).toHaveAttribute('title', text('先开启「准备接口」。', 'Turn on Prepare interfaces first.'));
+  const apply = frame.getByRole('checkbox', { name: text('应用 WAN Core', 'Apply WAN Core'), exact: true });
+  await frame.getByRole('checkbox', { name: text('同步 WAN Core', 'Sync WAN Core'), exact: true }).uncheck();
+  await expect(apply).toBeDisabled();
+  await iface.fill('eth9');
+  await expect(dirty).toHaveText(text('未保存', 'Unsaved'));
+
+  // Another profile asks before dropping the edits; Keep Editing keeps them.
+  await profile.selectOption('backup-line');
+  await expect(page.locator('#confirmMessage')).toContainText('default');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(profile).toHaveValue('default');
+  await expect(iface).toHaveValue('eth9');
+  await profile.selectOption('backup-line');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(iface).toHaveValue('eth1');
+  await expect(frame.getByRole('textbox', { name: text('用户名', 'Username'), exact: true })).toHaveValue('backup');
+  await expect(dirty).toBeHidden();
+  await expect(password).toHaveAttribute('placeholder', text('宽带密码', 'Broadband password'));
+  await expect(localMtu).toBeDisabled();
+  // Without edits a switch loads at once.
+  await profile.selectOption('default');
+  await expect(iface).toHaveValue('enp3s0f1np1.409');
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+
+  // Tunnel Probe installs the tunnel for the probe without ticking the box.
+  const tunnel = frame.getByRole('checkbox', { name: text('安装隧道', 'Install Tunnel'), exact: true });
+  await tunnel.uncheck();
+  await frame.getByRole('button', { name: text('隧道探测', 'Tunnel Probe'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ kind: 'actions', name: 'traffic_probe', payload: { profile_key: 'default', install_tunnel: true } });
+  await expect(tunnel).not.toBeChecked();
+  await expectTip(page, frame, frame.locator('.pppoe-title-row').filter({ hasText: text('配置', 'Profile') }).first().locator('.veer-tip'), text('隧道探测', 'Tunnel Probe'));
+
+  // The long-named profile loads after a confirm and still fits.
+  await profile.selectOption(longKey);
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(frame.getByRole('textbox', { name: text('用户名', 'Username'), exact: true })).toHaveValue(longKey + '@' + longHost);
+  // A new profile has nothing to load and stores no password unless one is typed.
+  await profile.selectOption('__new_profile__');
+  const newKey = frame.getByRole('textbox', { name: text('配置', 'Profile'), exact: true });
+  await expect(newKey).toBeFocused();
+  const load = frame.getByRole('button', { name: text('加载配置', 'Load Profile'), exact: true });
+  await expect(load).toBeDisabled();
+  await expect(load).toHaveAttribute('title', text('新配置还没有保存，没有可载入的值。', 'This new profile is not saved yet, so there is nothing to load.'));
+  await expect(password).toHaveAttribute('placeholder', text('宽带密码', 'Broadband password'));
+  await expectCleanLayout(page, frame, 'pppoe offline form');
+  await page.screenshot({ path: testInfo.outputPath('pppoe-offline.png'), fullPage: true });
+  expect(writes).toHaveLength(1);
+});
