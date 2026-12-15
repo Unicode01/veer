@@ -179,7 +179,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "8f5c0214f5718d65853a929cc7292bd346c6f6dfd1aed8abaaee252f6d7ec588",
+        "sha256": "ebe1457aa2b3b794f9a17accb39db24db89753cdbb62f346cd5df2180f75a872",
         "page": "wan",
         "page_title": "WAN",
         "resources": [

@@ -574,3 +574,56 @@ test('UPnP page keeps many long mappings readable, names its fields and guards u
   await expect.poll(() => writes.length).toBe(1);
   await expect(frame.locator('.upnp-note').filter({ hasText: text('未保存', 'unsaved') })).toBeHidden();
 });
+
+test('WAN Core page keeps long sessions, IPv6 state and errors readable and guards unsaved edits', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const routes = Array.from({ length: 8 }, (_, i) => ({ dst: i ? '2001:0db8:85a3:' + i + '000:0000:8a2e:0370:0000/64' : '0.0.0.0/0', gateway: i ? 'fe80::1:2:3:' + i : '100.64.0.1', dev: 'pppoe-wan-telecom', src: '', table: 2147483647 - i, metric: 4294967 + i }));
+  const sessionKeys = ['pppoe-wan', longKey, 'ipoe-backup-unicom-link'];
+  const sessions = sessionKeys.map((key, i) => ({ key, enabled: true, data: { wan_id: key, state: i === 1 ? 'down' : 'up', usable: i !== 1, driver: i === 2 ? 'ipoe' : 'pppoe_client', real_interface: 'enp3s0f1np1.4094',
+    local_interface: 'pppoe-wan-tele', mtu: 1492, ipv4: '100.64.' + i + '.123/32', ipv6: fullV6, ipv6_link_local: 'fe80::1234:5678:9abc:def0', ipv6_gateway: 'fe80::ffff:eeee:dddd:cccc', pd_prefix: fullV6Prefix, routes,
+    last_error: i === 1 ? longError : '', updated_at: new Date().toISOString() } }));
+  const profiles = sessionKeys.map((key) => ({ key, enabled: true, data: { wan_id: key, profile_key: key, local_interface: 'pppoe-wan-tele', mtu: 1492, addresses: ['198.51.100.2/32', fullV6], routes: routes.slice(0, 3), route_metric: 100 } }));
+  const status = sessionKeys.map((key, i) => ({ key, data: { ...sessions[i].data, phase: i === 1 ? 'error' : 'applied', local_ifindex: 4242 + i, veer_core: { mode: 'tc_redirect', parent_interface: 'enp3s0f1np1.4094' }, addresses: ['100.64.' + i + '.123/32', fullV6, 'fe80::1234:5678:9abc:def0/64'],
+    cleanup_errors: i === 1 ? ['route ' + fullV6Prefix + ' table 2147483647: ' + longError] : [] } }));
+  const { frame, header } = await openPlugin(page, testInfo, 'wan_core', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET' && name === 'profiles') return { records: profiles };
+    if (kind === 'resources' && method === 'GET' && name === 'sessions') return { records: sessions };
+    if (kind === 'resources' && method === 'GET' && name === 'status') return { records: status };
+    return undefined;
+  }, locale);
+  const picker = frame.locator('.veer-record-picker select');
+  const mtu = frame.getByLabel('MTU', { exact: true });
+  await expect(mtu).toHaveValue('1492');
+  await picker.selectOption(longKey);
+  await expect(frame.locator('.wan-error-list li')).toHaveCount(2);
+  const advanced = frame.locator('details.wan-advanced');
+  await advanced.locator('summary > span').first().click();
+  await expect(advanced).toHaveAttribute('open', '');
+  await expectCleanLayout(page, frame, 'wan_core with long data');
+  await page.screenshot({ path: testInfo.outputPath('wan_core.png'), fullPage: true });
+  await expectTip(page, frame, frame.locator('.wan-title-row .veer-tip'), text('driver', 'Driver'));
+  await expectTip(page, frame, frame.locator('.wan-stat-label .veer-tip').last(), 'PPPoE');
+  // The help in the summary opens without folding the section.
+  await expectTip(page, frame, advanced.locator('summary .veer-tip'), 'driver');
+  await expect(advanced).toHaveAttribute('open', '');
+
+  // An edit shows as unsaved; another session asks first, and Cancel keeps the form and the selection.
+  await frame.getByLabel(text('IPv4 路由 Metric', 'IPv4 Route Metric'), { exact: true }).fill('300');
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await picker.selectOption('pppoe-wan');
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(picker).toHaveValue(longKey);
+  await expect(frame.getByLabel(text('IPv4 路由 Metric', 'IPv4 Route Metric'), { exact: true })).toHaveValue('300');
+  // Refresh keeps the edit; Reload asks and Discard brings the saved value back.
+  await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await frame.getByRole('button', { name: text('重新加载', 'Reload'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(frame.getByLabel(text('IPv4 路由 Metric', 'IPv4 Route Metric'), { exact: true })).toHaveValue('100');
+  await picker.selectOption('pppoe-wan');
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+  await expect(header.getByRole('button', { name: text('更新边界', 'Update Boundary'), exact: true })).toBeVisible();
+});

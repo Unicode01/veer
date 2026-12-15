@@ -16,7 +16,12 @@
     .wan-effective-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .wan-addresses { display: flex; flex-wrap: wrap; gap: 8px; }
     .wan-errors { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: color-mix(in srgb, var(--veer-danger, #dc2626) 8%, transparent); }
-    .wan-error-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); }
+    .wan-error-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); overflow-wrap: anywhere; }
+    /* A title or stat label with its "?" help beside it. */
+    .wan-title-row, .wan-stat-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .wan-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .wan-addresses .veer-badge { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+    .wan-page .veer-stat-value { overflow-wrap: anywhere; }
     .wan-route-wrap { overflow-x: auto; }
     /* Route rows hold addresses and interface names. */
     .veer-collection-row .veer-input { font-family: var(--veer-mono); }
@@ -50,6 +55,10 @@
           'status.deleting': '拆除中',
           'status.deleted': '已拆除',
           'status.deleteFailed': '拆除失败',
+          'status.unsaved': '有未保存的更改',
+          'confirm.discardTitle': '放弃未保存的更改？',
+          'confirm.discardMessage': '表单里的修改还没有保存，继续会用已保存的配置替换它们。',
+          'action.discard': '放弃更改',
           'title': 'WAN Core',
           'desc': '将协议插件发布的 WAN 会话映射到本机与 Veer 共用的 Linux L3 边界。',
           'badge.netAdmin': 'net.admin',
@@ -142,6 +151,10 @@
           'status.deleting': 'Tearing down',
           'status.deleted': 'Removed',
           'status.deleteFailed': 'Teardown failed',
+          'status.unsaved': 'Unsaved changes',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'The changes in the form are not saved; going on replaces them with the saved configuration.',
+          'action.discard': 'Discard Changes',
           'title': 'WAN Core',
           'desc': 'Maps protocol-driver WAN sessions to a Linux L3 boundary shared by the host and Veer.',
           'badge.netAdmin': 'net.admin',
@@ -279,13 +292,28 @@
       function field(labelKey, control) {
         return F.h('label', { className: F.classes.field }, [textNode('span', null, labelKey), control]);
       }
+      // Help behind a "?": the host's tip, or a title on older hosts.
+      function tip(key) {
+        const node = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        return bindAttr(node, F.tip ? 'aria-label' : 'title', key);
+      }
       function i18nStat(labelKey, valueKey, detailKey) {
-        const node = F.h('div', { className: F.classes.stat }, [
-          textNode('span', { className: F.classes.statLabel }, labelKey),
+        return F.h('div', { className: F.classes.stat }, [
+          F.h('span', { className: F.classes.statLabel + ' wan-stat-label' }, [textNode('span', null, labelKey), detailKey ? tip(detailKey) : null]),
           textNode('span', { className: F.classes.statValue }, valueKey)
         ]);
-        if (detailKey) bindAttr(node, 'title', detailKey);
-        return node;
+      }
+      // Edits not saved yet: shown in the status; another session or Reload asks before dropping them.
+      let dirty = false;
+      function markDirty() {
+        if (dirty) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
+      async function keepEdits() {
+        if (!dirty) return false;
+        const discard = await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true });
+        return !discard;
       }
       function toggleField(labelKey, control) {
         return F.h('label', { className: 'wan-toggle' }, [control, textNode('span', null, labelKey)]);
@@ -462,6 +490,8 @@
         });
       }
 
+      // The session or profile the form shows, to go back to when a switch is cancelled.
+      let shown = { key: 'default', isNew: true };
       function resetForm(key) {
         localInterface.value = 'veerlocal0';
         mtu.value = '1492';
@@ -474,6 +504,8 @@
         routeEditor.setValues([]);
         lastSessionData = key ? recordData('sessions', key) : null;
         lastStatusData = key ? recordData('status', key) : null;
+        dirty = false;
+        shown = { key: profilePicker.value(), isNew: true };
       }
 
       function fillForm(key) {
@@ -490,6 +522,8 @@
         routeEditor.setValues(Array.isArray(profile.routes) ? profile.routes : []);
         lastSessionData = recordData('sessions', key);
         lastStatusData = recordData('status', key);
+        dirty = false;
+        shown = { key, isNew: false };
       }
 
       async function listResource(resource) {
@@ -536,13 +570,17 @@
         setStatus('status.loading');
         try {
           const key = await refreshRecords(options.key || (profilePicker.isNew() ? '' : profilePicker.value()));
-          if (profilePicker.isNew()) {
+          // Refresh and teardown read the state again but keep edits that are not saved.
+          if (options.keepEdits && dirty) {
+            lastSessionData = profilePicker.isNew() ? null : recordData('sessions', key);
+            lastStatusData = profilePicker.isNew() ? null : recordData('status', key);
+          } else if (profilePicker.isNew()) {
             resetForm('');
           } else {
             fillForm(key);
           }
           renderStatus();
-          setStatus('status.idle');
+          setStatus(dirty ? 'status.unsaved' : 'status.idle');
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
           setStatus('status.idle');
@@ -624,7 +662,7 @@
         setStatus('status.deleting');
         try {
           await F.action('teardown', { key: key, wan_id: key, profile_key: key });
-          await loadSelection({ key: key, silent: true });
+          await loadSelection({ key: key, silent: true, keepEdits: true });
           setStatus('status.deleted');
           notify(T('toast.deleted'));
         } catch (e) {
@@ -708,7 +746,13 @@
         syncActionButtons();
       }
 
-      profilePicker.onChange(function (selection) {
+      profilePicker.onChange(async function (selection) {
+        // Typing the name of a new profile keeps the form.
+        if (selection.isNew && shown.isNew) return;
+        if (await keepEdits()) {
+          if (shown.isNew) profilePicker.resetNew(shown.key); else profilePicker.selectKey(shown.key);
+          return;
+        }
         if (selection.isNew) {
           resetForm('');
           renderStatus();
@@ -722,16 +766,22 @@
         F.requestResize();
       });
 
+      [localInterface, mtu, addresses, metricV4, metricV6].forEach(function (control) { control.addEventListener('input', markDirty); });
+      [installDefaultV4, installDefaultV6, redirectMode].forEach(function (control) { control.addEventListener('change', markDirty); });
+      routeEditor.element.addEventListener('input', markDirty);
+      routeEditor.element.addEventListener('click', function (event) { if (event.target.closest && event.target.closest('button')) markDirty(); });
+
       saveButton = i18nButton('action.save', function () {
         runButtonTask(saveButton, T('status.saving'), function () { return saveProfile(); }).catch(function () {});
       }, true);
-      loadButton = i18nButton('action.load', function () {
+      loadButton = i18nButton('action.load', async function () {
+        if (pendingButton || await keepEdits()) return;
         runButtonTask(loadButton, T('status.loading'), function () { return loadSelection({ silent: false }); }).catch(function () {});
       }, true);
       applyButton = i18nButton('action.apply', function () { apply(applyButton); });
       teardownButton = i18nButton('action.teardown', function () { teardown(teardownButton); }, true);
       refreshButton = i18nButton('action.refresh', function () {
-        runButtonTask(refreshButton, T('status.loading'), function () { return loadSelection({ silent: true }); }).catch(function (e) { notifyError(e); });
+        runButtonTask(refreshButton, T('status.loading'), function () { return loadSelection({ silent: true, keepEdits: true }); }).catch(function (e) { notifyError(e); });
       }, true);
       syncActionButtons();
       wanProfileField = field('field.wanID', profilePicker.element);
@@ -756,17 +806,15 @@
             i18nStat('stat.core', 'stat.core.value', 'stat.core.detail')
           ]),
           F.card([
-            textNode('h2', { className: F.classes.title }, 'profile.title'),
-            textNode('p', { className: F.classes.description }, 'profile.desc'),
+            F.h('div', { className: 'wan-title-row' }, [textNode('h2', { className: F.classes.title }, 'profile.title'), tip('profile.desc')]),
             F.h('div', { className: 'wan-config-grid' }, [
               wanProfileField,
               field('field.localInterface', localInterface),
               field('field.mtu', mtu)
             ]),
             F.h('details', { className: 'wan-advanced' }, [
-              textNode('summary', null, 'advanced.title'),
+              F.h('summary', null, [textNode('span', null, 'advanced.title'), tip('advanced.desc')]),
               F.h('div', { className: 'wan-advanced-body' }, [
-                textNode('p', { className: F.classes.description }, 'advanced.desc'),
                 field('field.addresses', addresses),
                 F.h('div', { className: 'wan-toggle-grid' }, [
                   toggleField('field.defaultV4', installDefaultV4),
