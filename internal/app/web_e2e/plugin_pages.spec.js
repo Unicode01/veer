@@ -1163,3 +1163,92 @@ test('PPPoE page keeps a long session readable, explains locked fields and guard
   await page.screenshot({ path: testInfo.outputPath('pppoe-offline.png'), fullPage: true });
   expect(writes).toHaveLength(1);
 });
+
+test('LAN page keeps long status and plans readable and guards unsaved edits when switching LANs', async ({ page }, testInfo) => {
+  test.setTimeout(150000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const v6gw = '2001:0db8:85a3:1234:5678:9abc:def0:0001/64';
+  const profiles = [
+    { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['enp3s0f1np1', 'enp3s0f2np2', 'enp3s0f3np3', 'wlan0', 'lan-port-veth9'], addresses: ['192.168.100.1/24', v6gw],
+      mtu: 1500, wan_ref: 'pppoe-wan', wan_egress_interface: 'pppoe-wan-tele', wan_egress_source_ip: '203.0.113.7', nat_type: 'full_cone', protocol: 'tcp+udp+icmp',
+      dhcpv4_enabled: true, dns_mode: 'manual', dns_servers: [fullV6, '223.5.5.5'], dhcpv4_pool_start: '192.168.100.100', dhcpv4_pool_end: '192.168.100.200', ipv6_subnet_id: 4095 } },
+    { key: 'iot', enabled: true, data: { lan_id: 'iot', bridge: 'br-iot', ports: ['eth3'], addresses: ['10.10.0.1/24'], mtu: 1500, wan_ref: 'pppoe-wan', dhcpv4_enabled: false, dns_mode: 'auto' } },
+    { key: 'guest-' + longKey.slice(0, 40), enabled: true, data: { lan_id: 'guest-' + longKey.slice(0, 40), bridge: 'br-guest', ports: [], addresses: ['192.168.200.1/24'], dns_mode: 'auto' } }
+  ];
+  const members = Array.from({ length: 12 }, (_, i) => ({ name: ['enp3s0f' + i + 'np' + i, 'wlan' + i, 'veth-guest-' + i, 'tap10' + i + 'i0'][i % 4], kind: ['ethernet', 'wifi', 'veth', 'tap'][i % 4], oper_state: i % 5 ? 'up' : 'down', configured: i < 5, managed: i < 4, gro: i % 3 !== 0 }));
+  const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_members: members, configured_ports: profiles[0].data.ports, managed_ports: profiles[0].data.ports.slice(0, 4),
+    bridge_addresses: ['192.168.100.1/24', v6gw, 'fe80::1234:5678:9abc:def0/64'], member_gro: { required: true, members: members.slice(0, 6).map((m) => m.name), errors: [longError] }, wan_ref: 'pppoe-wan',
+    dns: { mode: 'manual', servers: [fullV6, fullV6.replace('0db8', '0db9'), '223.5.5.5'] }, bridge_mtu: 1500, updated_at: new Date().toISOString(),
+    missing_ports: ['enp9s0f9np9', 'lan-port-veth9'], failed_ports: [{ name: 'wlan0', error: longError }], cleanup_errors: [longError], last_error: longError } };
+  const plans = { key: 'default', enabled: true, data: { enabled: true, parent_interface: 'enp3s0f1np1.4094', out_interface: 'pppoe-wan-tele', out_source_ip: '203.0.113.7', protocol: 'tcp+udp+icmp', nat_type: 'full_cone', redirect_mode: 'prepared_l2', note: longError } };
+  const ipv6Plans = { key: 'default', enabled: true, data: { parent_prefix: '2001:0db8:85a3:1200:0000:0000:0000:0000/56', assigned_prefix: fullV6Prefix, target_interface: 'br-lan', enabled: true, last_error: longError } };
+  const dhcpv4Plans = { key: 'default', enabled: true, data: { enabled: true, dns_mode: 'manual', dns_servers: [fullV6, '223.5.5.5'], pool_start: '192.168.100.100', pool_end: '192.168.100.200' } };
+  const lists = { profiles, status: [status], egress_nat_plans: [plans], ipv6_assignment_plans: [ipv6Plans], dhcpv4_plans: [dhcpv4Plans] };
+  const portStats = (name, i) => ({ name, up: true, statistics: { rx_packets: 1e6 * (i + 1), tx_packets: 2e6 * (i + 1), rx_bytes: 1e9 * (i + 1), tx_bytes: 3e9 * (i + 1), rx_errors: 0, tx_errors: 0 } });
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name }) => {
+    if (plugin === 'wan_core') return { records: [{ key: 'pppoe-wan', enabled: true, data: { phase: 'applied', usable: true } }, { key: longKey, enabled: true, data: { phase: 'down', usable: false } }] };
+    if (kind === 'resources' && method === 'GET' && lists[name]) return { records: lists[name] };
+    if (kind === 'actions' && name === 'traffic_stats') return { result: { available: true, profile_key: 'default', sampled_at_ms: Date.now(), total: { ports: members.slice(0, 6).map((m) => m.name), statistics: portStats('', 20).statistics }, ports: members.slice(0, 6).map((m, i) => portStats(m.name, i)) } };
+    if (kind === 'actions' && name === 'dns_local_status') return { result: { provider: true, state: 'running', bridges: { 'br-lan': { available: false, code: 'not_bound', reason: longError } } } };
+    writes.push({ method, kind, name });
+    return {};
+  }, locale, ['wan_core']);
+  const picker = frame.locator('.veer-record-picker select').first();
+  const ports = frame.getByRole('textbox', { name: text('LAN 端口', 'LAN Ports'), exact: true });
+  const dirty = frame.locator('.lan-form-section .lan-title-row > .veer-status');
+  await expect(picker).toHaveValue('default');
+  await expect(ports).toHaveValue(profiles[0].data.ports.join(', '));
+  await expect(frame.locator('.lan-effective-list').first().locator('.veer-badge')).toHaveCount(12);
+  await expect(frame.locator('.lan-traffic-table tbody tr')).toHaveCount(6);
+  await expect(frame.locator('.lan-output-card').first()).toContainText(text('找不到这些端口：enp9s0f9np9', 'Ports not found: enp9s0f9np9'));
+  await expectCleanLayout(page, frame, 'lan with long data');
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({ path: testInfo.outputPath('lan.png'), fullPage: true });
+
+  // Help sits behind "?": the intro, a field, a checkbox, the overview and the traffic card.
+  await expectTip(page, frame, frame.locator('.veer-context .lan-title-row .veer-tip'), 'Linux bridge');
+  await expectTip(page, frame, frame.locator('.lan-field-label').filter({ hasText: text('LAN 端口', 'LAN Ports') }).locator('.veer-tip'), text('逗号分隔', 'Comma'));
+  await expectTip(page, frame, frame.locator('.lan-check-field').filter({ hasText: text('自动下放 IPv6 PD', 'Auto IPv6 PD') }).locator('.veer-tip'), '/64');
+  await expectTip(page, frame, frame.locator('.lan-overview .veer-tip').first(), 'bridge');
+  await expectTip(page, frame, frame.locator('.lan-title-row').filter({ hasText: text('流量', 'Traffic') }).locator('.veer-tip'), text('成员口', 'member ports'));
+  await expect(frame.getByRole('group', { name: text('协议', 'Protocols'), exact: true }).getByRole('checkbox')).toHaveCount(3);
+  // Clicking the label text focuses the field, not its "?".
+  await frame.locator('.lan-field-label').filter({ hasText: text('LAN 端口', 'LAN Ports') }).locator('span').first().click();
+  await expect(ports).toBeFocused();
+  await expect(frame.locator('#veer-tip-box')).toBeHidden();
+
+  // Another LAN asks before the edits are dropped; Keep Editing keeps them.
+  await ports.fill('eth9, eth10');
+  await expect(dirty).toHaveText(text('未保存', 'Unsaved'));
+  await picker.selectOption('iot');
+  await expect(page.locator('#confirmMessage')).toContainText('default');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(picker).toHaveValue('default');
+  await expect(ports).toHaveValue('eth9, eth10');
+  // So does Load, which reads the stored profile back.
+  await frame.locator('.lan-actions').getByRole('button', { name: text('加载配置', 'Load Profile'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('default');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(ports).toHaveValue('eth9, eth10');
+  await picker.selectOption('iot');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(ports).toHaveValue('eth3');
+  await expect(dirty).toBeHidden();
+  // Without edits a switch loads at once; a new LAN starts blank.
+  await picker.selectOption('default');
+  await expect(ports).toHaveValue(profiles[0].data.ports.join(', '));
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+
+  // Teardown names the LAN and its bridge; Cancel sends nothing.
+  await frame.locator('.lan-actions').getByRole('button', { name: text('拆除', 'Teardown'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('default');
+  await expect(page.locator('#confirmMessage')).toContainText('br-lan');
+  await page.locator('#confirmCancelBtn').click();
+  await picker.selectOption({ index: 0 });
+  await expect(frame.getByRole('textbox', { name: 'Bridge', exact: true })).toHaveValue('br-lan');
+  await expectCleanLayout(page, frame, 'lan after switching');
+  expect(writes).toEqual([]);
+});
