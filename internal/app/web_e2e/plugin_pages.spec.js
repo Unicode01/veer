@@ -757,6 +757,14 @@ test('Router page keeps long status and steps readable, names its fields and gua
   // Field help opens on hover, focus or tap, not only as a mouse tooltip.
   await expectTip(page, frame, frame.locator('.router-check-field').filter({ hasText: 'DHCPv4' }).locator('.veer-tip'), 'DHCPv4');
   await expect(frame.getByRole('button', { name: text('NAT 协议 TCP / UDP / ICMP', 'NAT Protocol TCP / UDP / ICMP'), exact: true })).toBeVisible();
+  // Clicking a label's text focuses its field, not the "?" beside it; the "?" itself still opens.
+  await frame.getByText(text('LAN 端口', 'LAN Ports'), { exact: true }).click();
+  await expect(frame.getByLabel(text('LAN 端口', 'LAN Ports'), { exact: true })).toBeFocused();
+  await expect(frame.locator('#veer-tip-box')).toBeHidden();
+  await frame.getByText(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true }).click();
+  await expect(frame.getByLabel(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true })).toBeChecked();
+  await frame.getByText(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true }).click();
+  await expect(frame.getByLabel(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true })).not.toBeChecked();
   // An edit is unsaved until saved; Reload asks first.
   await frame.getByLabel('LAN MTU', { exact: true }).fill('1492');
   await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));

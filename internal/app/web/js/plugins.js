@@ -2064,6 +2064,27 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   document.addEventListener('focusout', function (event) {
     if (event.target === tipFor) hideTip();
   });
+  // A click on a label's text goes to the first control in the label; when
+  // that is a "?" placed before the field, focus the field instead.
+  var labelClickFrom = null;
+  document.addEventListener('click', function (event) {
+    var el = tipOf(event.target);
+    var label = el && el.closest('label');
+    if (label && labelClickFrom && labelClickFrom !== el && label.contains(labelClickFrom)) {
+      labelClickFrom = null;
+      event.preventDefault();
+      event.stopPropagation();
+      var control = Array.prototype.find.call(label.querySelectorAll('input, select, textarea, button'), function (node) {
+        return !node.classList.contains('veer-tip') && !node.disabled;
+      });
+      if (!control) return;
+      control.focus();
+      if (control.type === 'checkbox' || control.type === 'radio') control.click();
+      return;
+    }
+    labelClickFrom = el ? null : event.target;
+    if (labelClickFrom) setTimeout(function () { labelClickFrom = null; }, 0);
+  }, true);
   // A tap shows the tip; inside a label or summary it does not toggle the control.
   document.addEventListener('click', function (event) {
     var el = tipOf(event.target);
