@@ -12,6 +12,11 @@
       background: var(--veer-surface-soft);
     }
     .veer-card .veer-stack > .veer-card + .veer-card { padding-top: 12px; border-top: 1px solid var(--veer-border); }
+    /* A title or stat label with its "?" help beside it. */
+    .po-title-row, .po-stat-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .po-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .po-record-name { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+    .veer-field > .veer-status { justify-self: start; }
   </style>
 </head>
 <body>
@@ -175,6 +180,15 @@
         return bindText(F.button(T(key), handler, secondary), key);
       }
 
+      // Help behind a "?": the host's tip, or a title on older hosts.
+      function tip(key, params) {
+        const node = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        return bindAttr(node, F.tip ? 'aria-label' : 'title', key, params);
+      }
+      function titleRow(titleKey, helpKey) {
+        return F.h('div', { className: 'po-title-row' }, [textNode('h2', { className: F.classes.title }, titleKey), tip(helpKey)]);
+      }
+
       function setStatus(key, params) {
         statusKey = key;
         status.textContent = T(key, params);
@@ -267,14 +281,12 @@
       }
 
       function i18nStat(labelKey, value, detailKey, valueIsKey) {
-        const node = F.h('div', { className: F.classes.stat }, [
-          textNode('span', { className: F.classes.statLabel }, labelKey),
+        return F.h('div', { className: F.classes.stat }, [
+          F.h('span', { className: F.classes.statLabel + ' po-stat-label' }, [textNode('span', null, labelKey), detailKey ? tip(detailKey) : null]),
           valueIsKey
             ? textNode('span', { className: F.classes.statValue }, value)
             : F.h('span', { className: F.classes.statValue, text: value == null || value === '' ? '—' : String(value) })
         ]);
-        if (detailKey) bindAttr(node, 'title', detailKey);
-        return node;
       }
 
       function renderRecords(records) {
@@ -321,7 +333,7 @@
           rowWriteButtons.push(removeButton);
           recordsBody.appendChild(F.card([
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [
+              F.h('div', { className: 'po-record-name' }, [
                 F.h('strong', { text: data.name || record.key }),
                 F.h('p', {
                   className: F.classes.description + ' veer-mono',
@@ -421,16 +433,12 @@
             i18nStat('stat.action', 'stat.action.value', 'stat.action.detail', true)
           ]),
           F.card([
-            textNode('h2', { className: F.classes.title }, 'contract.title'),
-            textNode('p', { className: F.classes.description }, 'contract.desc'),
+            titleRow('contract.title', 'contract.desc'),
             contractBody
           ]),
           F.card([
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [
-                textNode('h2', { className: F.classes.title }, 'data.title'),
-                textNode('p', { className: F.classes.description }, 'data.desc')
-              ]),
+              titleRow('data.title', 'data.desc'),
               F.h('div', { className: F.classes.toolbar }, [
                 status,
                 applyButton

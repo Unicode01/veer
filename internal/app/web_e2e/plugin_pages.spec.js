@@ -457,3 +457,25 @@ test('QoS page keeps many long lines, LANs and shapers readable and guards unsav
   await expect(frame.locator('.veer-context')).toContainText(text('已保存', 'Saved'));
   await expectCleanLayout(page, frame, 'qos after edits');
 });
+
+test('Packet Observer page keeps many long records readable and asks before deleting', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const records = Array.from({ length: 14 }, (_, i) => ({ key: 'binding-' + i + '-' + longKey, revision: 1000 + i, enabled: true,
+    data: { name: i % 2 ? longKey.slice(0, 64) : longNode, key_hex: '0102030' + (i % 10), value_hex: '1112131415161718' } }));
+  const { frame } = await openPlugin(page, testInfo, 'packet_observer', ({ method, kind, name }) => {
+    if (kind === 'resources' && name === 'bindings' && method === 'GET') return { records };
+    return undefined;
+  }, locale);
+  await expect(frame.locator('.po-record-name')).toHaveCount(14);
+  await expectCleanLayout(page, frame, 'packet observer records');
+  await page.screenshot({ path: testInfo.outputPath('packet-observer.png'), fullPage: true });
+  // The card intros and stat details are behind a "?".
+  await expect(frame.locator('main')).not.toContainText(text('它不会拿到 API Token', 'receives no API token'));
+  await expectTip(page, frame, frame.locator('.po-title-row .veer-tip').first(), 'sandbox');
+  await expectTip(page, frame, frame.locator('.po-stat-label .veer-tip').first(), text('Veer Core', 'Veer Core'));
+  // Delete asks first; Cancel keeps the record.
+  await frame.getByRole('button', { name: text('删除', 'Delete'), exact: true }).first().click();
+  await expect(page.locator('#confirmMessage')).toContainText('binding-0-');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(frame.locator('.po-record-name')).toHaveCount(14);
+});
