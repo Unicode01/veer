@@ -1976,6 +1976,16 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
     var rect = element.getBoundingClientRect();
     var y = window.scrollY || 0;
+    // Past the frame's height limit the page scrolls inside its frame: bring the element
+    // into the frame first, then say where it shows in the frame.
+    if (measureHeight() + 2 > ${PLUGIN_FRAME_MAX_HEIGHT}) {
+      var view = window.innerHeight || 0;
+      if (rect.top < 0 || rect.bottom > view) {
+        window.scrollBy(0, rect.top < 0 || rect.bottom - rect.top > view ? rect.top : rect.bottom - view);
+        rect = element.getBoundingClientRect();
+      }
+      y = 0;
+    }
     postHeight();
     window.parent.postMessage({
       type: 'veer-plugin-ui-reveal',
@@ -2849,12 +2859,15 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     iframe.setAttribute('allow', "camera 'none'; microphone 'none'; geolocation 'none'; payment 'none'; usb 'none'; serial 'none'; bluetooth 'none'; clipboard-read 'none'; clipboard-write 'none'");
   }
 
+  // A frame grows with its page up to this height (a guard against pages that grow with
+  // their frame); a longer page scrolls inside it. The frame helper knows it too.
+  const PLUGIN_FRAME_MAX_HEIGHT = 20000;
   function setPluginFrameHeight(iframe, height) {
     const value = Math.ceil(Number(height) || 0);
     if (!iframe || value <= 0) return;
     // The first height report means the page has rendered; the host placeholder can step aside.
     if (iframe.dataset) iframe.dataset.ready = '1';
-    iframe.style.height = Math.min(Math.max(value + 2, 180), 6000) + 'px';
+    iframe.style.height = Math.min(Math.max(value + 2, 180), PLUGIN_FRAME_MAX_HEIGHT) + 'px';
   }
 
   // VeerPluginHost.scrollIntoView: scrolls the dashboard by the least amount that shows the
