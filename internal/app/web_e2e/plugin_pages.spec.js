@@ -779,3 +779,107 @@ test('Router page keeps long status and steps readable, names its fields and gua
   expect(writes[0].data.lan.mtu).toBe(1492);
   await expect(frame.locator('.veer-context')).not.toContainText(text('有未保存的更改', 'Unsaved changes'));
 });
+
+test('DDNS page keeps many long profiles readable and guards unsaved edits when switching', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const v6 = '2001:0db8:85a3:0000:0000:8a2e:0370:7334';
+  const providers = ['cloudflare', 'aliyun', 'dnspod', 'webhook'];
+  const records = Array.from({ length: 12 }, (_, i) => ({ key: 'p' + i, enabled: i !== 3, data: {
+    name: i % 3 ? 'home-' + i : longKey + '-' + i, provider: providers[i % 4], domain: i % 2 ? longHost : 'example.com', record: i % 2 ? '' : 'branch-' + i,
+    source_mode: ['wan', 'interface', 'http'][i % 3], wan_id: longKey, interface: 'enp3s0f1np1.4094', ip_version: ['ipv4', 'ipv6', 'both'][i % 3],
+    ttl: i % 4 === 0 ? 1 : 600, interval_seconds: 300, webhook_url: longURL } }));
+  const profiles = records.map((r, i) => ({ key: r.key, fqdn: (r.data.record ? r.data.record + '.' : '') + r.data.domain,
+    state: i % 4 === 1 ? 'error' : (i % 4 === 2 ? 'waiting_credentials' : 'synced'), credential_configured: i % 4 !== 2,
+    current_ipv4: '203.0.113.' + i, current_ipv6: i % 3 ? v6 : '', last_error: i % 4 === 1 ? longError : '', last_update_at: Date.now() - i * 60000, resolved_interface: 'enp3s0f1np1.4094' }));
+  const history = Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 3600000, name: records[i % 12].data.name, fqdn: profiles[i % 12].fqdn,
+    trigger: i % 2 ? 'wan_event' : 'manual', family: i % 2 ? 'ipv6' : 'ipv4', ip: i % 2 ? v6 : '203.0.113.' + i,
+    result: i % 5 === 0 ? 'error' : 'updated', message: i % 5 === 0 ? longError : 'record ' + longHost + ' updated' }));
+  const status = { summary: { total: 12, synced: 6, waiting: 3, error: 3 }, profiles, history };
+  const testResult = { ok: false, key: 'p11', fqdn: profiles[11].fqdn, resolved_interface: 'enp3s0f1np1.4094', warnings: [longError],
+    records: [{ record_type: 'A', ip: '203.0.113.11', remote_ip: '198.51.100.1', result: 'updated', message: longError }, { record_type: 'AAAA', ip: v6, remote_ip: v6, result: 'error', message: longError }] };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'ddns', ({ method, kind, name, body }) => {
+    if (kind === 'resources' && name === 'profiles' && method === 'GET') return { records };
+    if (kind === 'actions' && name === 'status') return { result: status };
+    if (kind === 'actions' && name === 'interfaces') return { result: { wans: [{ key: longKey }], interfaces: [{ name: 'enp3s0f1np1.4094' }] } };
+    if (kind === 'actions' && name === 'test_profile') return { result: testResult };
+    writes.push({ method, kind, name, body });
+    return {};
+  }, locale);
+  const rows = frame.locator('tbody').first().locator('tr');
+  await expect(rows).toHaveCount(12);
+  await expect(frame.locator('tbody').nth(1).locator('tr')).toHaveCount(20);
+  await expectCleanLayout(page, frame, 'ddns with long data');
+  for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({ path: testInfo.outputPath('ddns.png'), fullPage: true });
+  await expectTip(page, frame, frame.locator('main > .veer-stack > .ddns-title-row .veer-tip'), 'Cloudflare');
+  await expect(frame.getByRole('button', { name: text('全部立即更新', 'Update All'), exact: true })).toBeEnabled();
+
+  // Edit on the last row: the editor comes into view with its name field focused.
+  const name = frame.getByLabel(text('名称', 'Name'), { exact: true });
+  await rows.last().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(frame.locator('.ddns-editor').first()).toBeInViewport();
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('home-11');
+  await expectTip(page, frame, frame.locator('.ddns-label').filter({ hasText: 'TTL' }).locator('.veer-tip'), '86400');
+  await frame.locator('.ddns-editor .ddns-label').getByText(text('主机记录', 'Record'), { exact: true }).click();
+  await expect(frame.getByLabel(text('主机记录', 'Record'), { exact: true })).toBeFocused();
+  await expectCleanLayout(page, frame, 'ddns editor');
+  // An unsaved edit is marked; another profile asks first, and Keep Editing keeps it.
+  await frame.getByLabel(text('主域名 / 完整域名', 'Domain / FQDN'), { exact: true }).fill('edited.example.com');
+  await expect(frame.locator('.ddns-editor-head .veer-status').first()).toHaveText(text('未保存', 'Unsaved'));
+  await rows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('home-11');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(name).toHaveValue('home-11');
+  await rows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(name).toHaveValue(longKey + '-0');
+  await expect(frame.locator('.ddns-editor-head .veer-status').first()).toBeHidden();
+
+  // A new profile: a TTL left at the provider's default follows the provider; a typed TTL stays.
+  await header.getByRole('button', { name: text('添加任务', 'Add Profile'), exact: true }).click();
+  await expect(name).toBeFocused();
+  const provider = frame.getByLabel(text('服务商', 'Provider'), { exact: true });
+  const ttl = frame.getByLabel(text('TTL（秒）', 'TTL (seconds)'), { exact: true });
+  await expect(ttl).toHaveValue('1');
+  await provider.selectOption('aliyun');
+  await expect(ttl).toHaveValue('300');
+  await provider.selectOption('cloudflare');
+  await expect(ttl).toHaveValue('1');
+  await ttl.fill('600');
+  await provider.selectOption('dnspod');
+  await expect(ttl).toHaveValue('600');
+  await frame.locator('.ddns-editor').first().getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await expect(frame.locator('.ddns-editor').first()).toBeHidden();
+
+  // Credentials for a profile with none saved: Clear says why it is off.
+  await rows.nth(2).getByRole('button', { name: text('凭据', 'Credentials'), exact: true }).click();
+  const creds = frame.locator('.ddns-editor').nth(1);
+  await expect(creds).toBeInViewport();
+  await expect(creds.getByRole('button', { name: text('清除凭据', 'Clear Credentials'), exact: true })).toBeDisabled();
+  await expect(creds.getByRole('button', { name: text('清除凭据', 'Clear Credentials'), exact: true })).toHaveAttribute('title', text('这个任务还没有保存凭据。', 'This profile has no saved credentials.'));
+  await expect(creds.locator('.veer-status').first()).toHaveText(text('未配置', 'Missing'));
+  await creds.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await expect(creds).toBeHidden();
+
+  // Test shows its result in view, readable, and Close puts it away.
+  await rows.last().getByRole('button', { name: text('测试', 'Test'), exact: true }).click();
+  const result = frame.locator('.veer-card').filter({ hasText: text('手动测试结果', 'Dry-Run Test Result') });
+  await expect(result).toBeInViewport();
+  await expectCleanLayout(page, frame, 'ddns test result');
+  for (const box of await result.locator('div:has(> .veer-table)').all()) {
+    expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'test table scrolls sideways').toBeLessThanOrEqual(1);
+  }
+  await result.getByRole('button', { name: text('关闭', 'Close'), exact: true }).click();
+  await expect(result).toBeHidden();
+
+  // Delete names its button; cancelling writes nothing.
+  await rows.first().getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('删除', 'Delete'));
+  await page.locator('#confirmCancelBtn').click();
+  expect(writes).toEqual([]);
+});

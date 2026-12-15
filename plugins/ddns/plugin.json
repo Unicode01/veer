@@ -309,7 +309,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "4d43cb55397f8cfb30a0536daca98eee83ae46d15da615cc98a7ae397f29fc82",
+        "sha256": "883e3d1a560524e24ef114ccd796dda5e27a941c77dde1135a35686188e3b30d",
         "page": "ddns",
         "page_title": "DDNS",
         "resources": [

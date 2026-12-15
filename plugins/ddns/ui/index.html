@@ -10,7 +10,7 @@
     .ddns-form-grid > .ddns-wide { grid-column: span 2; }
     .ddns-form-grid > .ddns-full { grid-column: 1 / -1; }
     .ddns-check { display: flex; align-items: center; min-height: 32px; }
-    .ddns-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    .ddns-check label { display: inline-flex; min-width: 0; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .ddns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .ddns-editor [hidden] { display: none; }
     .ddns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
@@ -25,7 +25,18 @@
     .ddns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; font-size: var(--veer-fs-sm); }
     .ddns-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
     .ddns-ips { display: flex; flex-direction: column; gap: 2px; }
-    .ddns-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    .ddns-title-row, .ddns-label, .ddns-check { gap: 2px; }
+    .ddns-title-row, .ddns-label { display: flex; align-items: center; min-width: 0; }
+    .ddns-title-row > :first-child, .ddns-label > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .ddns-editor-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+    .ddns-editor-head > :first-child { min-width: 0; }
+    .ddns-editor h4 { margin: 0; overflow-wrap: anywhere; }
+    .ddns-page .veer-table td.ddns-cell-wrap { min-width: 9em; white-space: normal; overflow-wrap: anywhere; }
+    .ddns-cell-wrap .veer-mono, .ddns-cell-wrap strong { overflow-wrap: anywhere; }
+    .ddns-row-actions { min-width: 13em; }
+    /* On a phone a cell is a grid row: a badge keeps its own width. */
+    .ddns-page .veer-table td > .veer-status { justify-self: start; }
+    .ddns-check label span { overflow-wrap: anywhere; }
     @media (max-width: 960px) {
       .ddns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
@@ -53,7 +64,7 @@
           'status.saving': '保存中',
           'status.saved': '已保存',
           'status.saveFailed': '保存失败',
-          'desc': '动态域名解析（DDNS）：监听 WAN 与网卡地址变化，自动同步 IPv4 / IPv6 到 Cloudflare、阿里云、腾讯云 DNSPod 或通用 Webhook。所有凭据由宿主加密存储，不回填到页面或状态记录中。',
+          'desc': '动态域名：地址变化时把 IPv4 / IPv6 同步到 DNS 服务商或 Webhook。',
           'kpi.total': '配置数',
           'kpi.synced': '已同步',
           'kpi.waiting': '待配置 / 等待',
@@ -87,7 +98,7 @@
           'profiles.new': '添加 DDNS 任务',
           'profiles.edit': '编辑任务：{{name}}',
           'creds.title': '配置加密凭据：{{name}}',
-          'creds.desc': '凭据仅写入宿主加密 Secret 存储，保存后不再回显明文。',
+          'creds.desc': '凭据只写入宿主的加密存储，保存后不再回显。保存新值会整体替换旧凭据，也可以用“清除凭据”删除。',
           'creds.statusSet': '已配置',
           'creds.statusMissing': '未配置',
           'test.title': '手动测试结果',
@@ -98,8 +109,7 @@
           'history.desc': '最近 50 条自动与手动更新记录（不包含任何密钥或令牌）。',
           'history.empty': '还没有更新历史。',
           'col.name': '任务 / 域名',
-          'col.provider': '服务商',
-          'col.source': '地址来源',
+          'col.provider': '服务商 / 来源',
           'col.ips': '当前 / 已同步地址',
           'col.creds': '凭据',
           'col.state': '状态',
@@ -114,39 +124,39 @@
           'field.provider': '服务商',
           'field.enabled': '启用自动更新',
           'field.domain': '主域名 / 完整域名',
-          'field.record': '主机记录（如 home、@，可空）',
+          'field.record': '主机记录',
           'field.sourceMode': '地址来源',
           'field.wanId': 'WAN ID',
-          'field.interface': '网卡接口（出口 / 取址）',
+          'field.interface': '网卡接口',
           'field.ipVersion': 'IP 协议族',
           'field.allowPrivate': '允许私网 / ULA 地址',
           'field.ttl': 'TTL（秒）',
-          'field.interval': '定期复检间隔（秒，0 仅事件触发）',
+          'field.interval': '复检间隔（秒）',
           'field.proxied': 'Cloudflare 代理（橙云）',
-          'field.zoneId': 'Zone ID（可空，自动查询）',
-          'field.line': '线路（DNSPod）',
-          'field.apiBase': '自定义 API 地址（可空）',
-          'field.ipCheckV4': 'IPv4 探测 URL（可空）',
-          'field.ipCheckV6': 'IPv6 探测 URL（可空）',
-          'field.webhookUrl': 'Webhook URL（支持 {ip} {domain} {fqdn} {type} {token}）',
+          'field.zoneId': 'Zone ID',
+          'field.line': '线路',
+          'field.apiBase': 'API 地址',
+          'field.ipCheckV4': 'IPv4 探测 URL',
+          'field.ipCheckV6': 'IPv6 探测 URL',
+          'field.webhookUrl': 'Webhook URL',
           'field.webhookMethod': 'HTTP 方法',
           'field.webhookContentType': 'Content-Type',
-          'field.webhookBody': '请求体模板（留空发默认 JSON）',
-          'field.webhookExpect': '期望响应子串（可空）',
+          'field.webhookBody': '请求体模板',
+          'field.webhookExpect': '期望响应',
           'field.apiToken': 'Cloudflare API Token',
-          'field.apiEmail': 'Global Key 邮箱（可选）',
-          'field.apiKey': 'Global API Key（可选）',
+          'field.apiEmail': 'Global Key 邮箱',
+          'field.apiKey': 'Global API Key',
           'field.accessKeyId': '阿里云 AccessKey ID',
           'field.accessKeySecret': '阿里云 AccessKey Secret',
-          'field.secretId': '腾讯云 SecretId（API 3.0）',
-          'field.secretKey': '腾讯云 SecretKey（API 3.0）',
-          'field.loginToken': '或旧版 DNSPod Token（id,token）',
-          'field.secretWebhookUrl': '加密 Webhook URL（覆盖配置中的 URL，可含密钥）',
-          'field.authHeaderName': '认证 Header 名（如 Authorization）',
-          'field.authHeaderValue': '认证 Header 值（如 Bearer xxx）',
-          'field.basicUser': 'Basic Auth 用户名（可选）',
-          'field.basicPassword': 'Basic Auth 密码（可选）',
-          'field.secretToken': '模板 {token} 密钥值（可选）',
+          'field.secretId': '腾讯云 SecretId',
+          'field.secretKey': '腾讯云 SecretKey',
+          'field.loginToken': '旧版 DNSPod Token',
+          'field.secretWebhookUrl': '加密 Webhook URL',
+          'field.authHeaderName': '认证 Header 名',
+          'field.authHeaderValue': '认证 Header 值',
+          'field.basicUser': 'Basic Auth 用户名',
+          'field.basicPassword': 'Basic Auth 密码',
+          'field.secretToken': '{token} 密钥',
           'action.add': '添加任务',
           'action.refresh': '刷新状态',
           'action.updateAll': '全部立即更新',
@@ -159,9 +169,32 @@
           'action.delete': '删除',
           'action.saveCreds': '保存加密凭据',
           'action.clearCreds': '清除凭据',
+          'desc.more': '监听 WAN 与网卡的地址变化，自动同步到 Cloudflare、阿里云、腾讯云 DNSPod 或通用 Webhook。凭据由宿主加密存储，不会回填到页面或状态记录。',
+          'help.record': '例如 home 或 @，可留空。',
+          'help.interface': '从这个网卡取地址，向服务商发请求也走它。',
+          'help.interval': '定期复检地址；0 表示只在地址变化时更新。',
+          'help.zoneId': '可留空，按域名自动查询。',
+          'help.line': 'DNSPod 记录线路，一般用“默认”。',
+          'help.apiBase': '可留空；只在使用自定义或代理的服务商 API 时填写。',
+          'help.ipCheck': '可留空，使用内置探测地址。',
+          'help.webhookUrl': '可用占位符 {ip} {domain} {fqdn} {type} {token}。',
+          'help.webhookBody': '留空时发送默认 JSON；占位符与 URL 相同。',
+          'help.webhookExpect': '可留空；填写后响应里含有这段文字才算成功。',
+          'help.apiToken': '填 API Token，或者同时填 Global Key 邮箱和 Global API Key。',
+          'help.secretId': '腾讯云 API 3.0 密钥；也可以只填旧版 DNSPod Token（id,token）。',
+          'help.secretWebhookUrl': '可含密钥，加密保存，并覆盖任务里的 Webhook URL。',
+          'help.authHeader': '例如名称 Authorization、值 Bearer xxx。',
+          'help.secretToken': '替换模板里的 {token}，可留空。',
+          'status.unsaved': '未保存',
+          'confirm.discardTitle': '放弃未保存的修改？',
+          'confirm.discardMessage': '“{{name}}”的修改还没有保存，离开后会丢失。',
+          'action.discard': '放弃修改',
+          'action.keepEditing': '继续编辑',
+          'action.close': '关闭',
+          'hint.noProfiles': '还没有 DDNS 任务。',
+          'hint.noCreds': '这个任务还没有保存凭据。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'hint.ttl': '普通服务商为 60–86400 秒；Cloudflare 可填 1 表示自动 TTL。',
-          'hint.credsEncrypted': '为安全起见，已保存的密钥不会回显。填写新值保存即可覆盖，或点“清除凭据”删除。',
           'confirm.deleteTitle': '删除 DDNS 任务',
           'confirm.deleteMessage': '确定删除任务 {{name}} 及其加密凭据吗？远端 DNS 记录不会被自动删除。',
           'confirm.clearCredsTitle': '清除凭据',
@@ -184,7 +217,7 @@
           'status.saving': 'Saving',
           'status.saved': 'Saved',
           'status.saveFailed': 'Save failed',
-          'desc': 'Dynamic DNS (DDNS): listens to WAN and interface address changes and syncs IPv4 / IPv6 records to Cloudflare, Aliyun, Tencent DNSPod or custom webhooks. Credentials are stored encrypted in the host secret store and never echoed back.',
+          'desc': 'Dynamic DNS: syncs IPv4 / IPv6 to a DNS provider or webhook when addresses change.',
           'kpi.total': 'Profiles',
           'kpi.synced': 'Synced',
           'kpi.waiting': 'Waiting',
@@ -218,7 +251,7 @@
           'profiles.new': 'Add DDNS Profile',
           'profiles.edit': 'Edit Profile: {{name}}',
           'creds.title': 'Encrypted Credentials: {{name}}',
-          'creds.desc': 'Stored in the host encrypted secret store. Saved secrets are never displayed again.',
+          'creds.desc': 'Credentials go to the host encrypted secret store and are never shown again. Saving new values replaces the old ones; Clear Credentials removes them.',
           'creds.statusSet': 'Configured',
           'creds.statusMissing': 'Missing',
           'test.title': 'Dry-Run Test Result',
@@ -229,8 +262,7 @@
           'history.desc': 'Latest 50 automatic and manual update events (credentials redacted).',
           'history.empty': 'No update history yet.',
           'col.name': 'Profile / Domain',
-          'col.provider': 'Provider',
-          'col.source': 'Source',
+          'col.provider': 'Provider / Source',
           'col.ips': 'Current / Synced IP',
           'col.creds': 'Credentials',
           'col.state': 'State',
@@ -245,39 +277,39 @@
           'field.provider': 'Provider',
           'field.enabled': 'Enable automatic updates',
           'field.domain': 'Domain / FQDN',
-          'field.record': 'Record / Subdomain (e.g. home, @, optional)',
+          'field.record': 'Record',
           'field.sourceMode': 'Address Source',
           'field.wanId': 'WAN ID',
-          'field.interface': 'Interface (source / egress)',
+          'field.interface': 'Interface',
           'field.ipVersion': 'IP Family',
           'field.allowPrivate': 'Allow private / ULA addresses',
           'field.ttl': 'TTL (seconds)',
-          'field.interval': 'Periodic Check Interval (s, 0 = events only)',
+          'field.interval': 'Check Interval (s)',
           'field.proxied': 'Cloudflare Proxied',
-          'field.zoneId': 'Zone ID (optional, auto-discovered)',
-          'field.line': 'Record Line (DNSPod)',
-          'field.apiBase': 'Custom API Base URL (optional)',
-          'field.ipCheckV4': 'IPv4 Check URL (optional)',
-          'field.ipCheckV6': 'IPv6 Check URL (optional)',
-          'field.webhookUrl': 'Webhook URL ({ip} {domain} {fqdn} {type} {token})',
+          'field.zoneId': 'Zone ID',
+          'field.line': 'Record Line',
+          'field.apiBase': 'API Base URL',
+          'field.ipCheckV4': 'IPv4 Check URL',
+          'field.ipCheckV6': 'IPv6 Check URL',
+          'field.webhookUrl': 'Webhook URL',
           'field.webhookMethod': 'HTTP Method',
           'field.webhookContentType': 'Content-Type',
-          'field.webhookBody': 'Request Body Template (blank = default JSON)',
-          'field.webhookExpect': 'Expected Response Substring (optional)',
+          'field.webhookBody': 'Request Body Template',
+          'field.webhookExpect': 'Expected Response',
           'field.apiToken': 'Cloudflare API Token',
-          'field.apiEmail': 'Global Key Email (optional)',
-          'field.apiKey': 'Global API Key (optional)',
+          'field.apiEmail': 'Global Key Email',
+          'field.apiKey': 'Global API Key',
           'field.accessKeyId': 'Aliyun AccessKey ID',
           'field.accessKeySecret': 'Aliyun AccessKey Secret',
-          'field.secretId': 'Tencent Cloud SecretId (API 3.0)',
-          'field.secretKey': 'Tencent Cloud SecretKey (API 3.0)',
-          'field.loginToken': 'Or Classic DNSPod Token (id,token)',
-          'field.secretWebhookUrl': 'Secret Webhook URL (overrides profile URL)',
-          'field.authHeaderName': 'Auth Header Name (e.g. Authorization)',
-          'field.authHeaderValue': 'Auth Header Value (e.g. Bearer xxx)',
-          'field.basicUser': 'Basic Auth Username (optional)',
-          'field.basicPassword': 'Basic Auth Password (optional)',
-          'field.secretToken': 'Template {token} Secret (optional)',
+          'field.secretId': 'Tencent Cloud SecretId',
+          'field.secretKey': 'Tencent Cloud SecretKey',
+          'field.loginToken': 'Classic DNSPod Token',
+          'field.secretWebhookUrl': 'Secret Webhook URL',
+          'field.authHeaderName': 'Auth Header Name',
+          'field.authHeaderValue': 'Auth Header Value',
+          'field.basicUser': 'Basic Auth Username',
+          'field.basicPassword': 'Basic Auth Password',
+          'field.secretToken': '{token} Secret',
           'action.add': 'Add Profile',
           'action.refresh': 'Refresh',
           'action.updateAll': 'Update All',
@@ -290,9 +322,32 @@
           'action.delete': 'Delete',
           'action.saveCreds': 'Save Credentials',
           'action.clearCreds': 'Clear Credentials',
+          'desc.more': 'Watches WAN and interface address changes and syncs them to Cloudflare, Aliyun, Tencent DNSPod or a custom webhook. Credentials are stored encrypted by the host and never shown on the page or in status records.',
+          'help.record': 'For example home or @; may be blank.',
+          'help.interface': 'The address is read from this interface, and requests to the provider leave through it.',
+          'help.interval': 'Re-checks the address periodically; 0 updates only when the address changes.',
+          'help.zoneId': 'May be blank: looked up from the domain.',
+          'help.line': 'DNSPod record line; usually 默认 (default).',
+          'help.apiBase': 'May be blank; set it only for a custom or proxied provider API.',
+          'help.ipCheck': 'May be blank to use the built-in check address.',
+          'help.webhookUrl': 'Placeholders: {ip} {domain} {fqdn} {type} {token}.',
+          'help.webhookBody': 'Blank sends the default JSON; same placeholders as the URL.',
+          'help.webhookExpect': 'May be blank; when set, the response must contain this text.',
+          'help.apiToken': 'Enter an API token, or both the Global Key email and the Global API key.',
+          'help.secretId': 'Tencent Cloud API 3.0 keys; or only a classic DNSPod token (id,token).',
+          'help.secretWebhookUrl': 'May contain secrets; stored encrypted and overrides the profile webhook URL.',
+          'help.authHeader': 'For example name Authorization, value Bearer xxx.',
+          'help.secretToken': 'Replaces {token} in the templates; may be blank.',
+          'status.unsaved': 'Unsaved',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'The changes to "{{name}}" are not saved and will be lost.',
+          'action.discard': 'Discard',
+          'action.keepEditing': 'Keep Editing',
+          'action.close': 'Close',
+          'hint.noProfiles': 'No DDNS profiles yet.',
+          'hint.noCreds': 'This profile has no saved credentials.',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'hint.ttl': '60–86400 seconds (Cloudflare also accepts 1 for auto TTL).',
-          'hint.credsEncrypted': 'Saved secrets are never echoed back. Submit new values to replace them, or click Clear Credentials.',
           'confirm.deleteTitle': 'Delete DDNS Profile',
           'confirm.deleteMessage': 'Delete profile {{name}} and its encrypted credentials? Remote DNS records are not removed.',
           'confirm.clearCredsTitle': 'Clear Credentials',
@@ -450,22 +505,38 @@
       function readOnly() { return F.readOnly === true; }
 
       const textBindings = [];
+      const attrBindings = [];
       function bindText(el, key, params) {
         textBindings.push({ el, key, params });
         el.textContent = T(key, params);
         return el;
       }
-
-      function fieldBox(labelKey, input, cls) {
-        const label = bindText(F.h('label'), labelKey);
-        return F.h('div', { className: F.classes.field + (cls ? ' ' + cls : '') }, [label, input]);
+      // Help behind a "?": the host's tip (hover, focus or tap), or a title on older hosts.
+      function tip(key) {
+        const el = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        const attr = F.tip ? 'aria-label' : 'title';
+        el.setAttribute(attr, T(key));
+        attrBindings.push({ el, attr, key });
+        return el;
       }
-
-      function cardHead(titleKey, descKey, actions) {
-        const title = bindText(F.h('h3', { className: F.classes.title }), titleKey);
-        const desc = bindText(F.h('p', { className: F.classes.description }), descKey);
-        const left = F.h('div', null, [title, desc]);
+      let labelSeq = 0;
+      // A field named by its label text alone, with its help behind a "?".
+      function fieldBox(labelKey, input, cls, helpKey) {
+        const text = bindText(F.h('span', { attrs: { id: 'ddns-label-' + (++labelSeq) } }), labelKey);
+        input.setAttribute('aria-labelledby', text.id);
+        return F.h('label', { className: F.classes.field + (cls ? ' ' + cls : '') }, [F.h('span', { className: 'ddns-label' }, helpKey ? [text, tip(helpKey)] : [text]), input]);
+      }
+      function checkBox(input, labelKey, helpKey) {
+        return F.h('div', { className: 'ddns-check' }, [F.h('label', null, [input, bindText(F.h('span'), labelKey)]), helpKey ? tip(helpKey) : null]);
+      }
+      function cardHead(titleKey, helpKey, actions) {
+        const left = F.h('div', { className: 'ddns-title-row' }, [bindText(F.h('h3', { className: F.classes.title }), titleKey), tip(helpKey)]);
         return F.h('div', { className: F.classes.toolbar }, actions ? [left, actions] : [left]);
+      }
+      function reveal(el, focus) {
+        F.requestResize();
+        if (F.scrollIntoView) F.scrollIntoView(el, { block: 'start' }); else if (el.scrollIntoView) el.scrollIntoView({ block: 'start' });
+        if (focus) focus.focus({ preventScroll: true });
       }
 
       // F.action() resolves to the API response; a query action's data is in
@@ -476,7 +547,8 @@
       }
 
       // F.table turns every cell into text; these rows hold pills and buttons.
-      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
+      // or 'wrap' for long names, addresses and errors that wrap instead of widening the table.
       function nodeTable(headers, rows, roles) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
@@ -487,6 +559,7 @@
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
               if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              if (roles[index] === 'wrap') cell.className = 'ddns-cell-wrap';
               return cell;
             }));
           }))
@@ -501,6 +574,10 @@
       let editingProfile = null;
       let editingCreds = null;
       let lastTestResult = null;
+      // Edits in the open editor not saved yet: switching to another profile asks first.
+      let editorDirty = false;
+      let pTitleSpec = ['profiles.new'];
+      let cTitleSpec = ['creds.title', { name: '' }];
 
       function buttonState(button, labelKey, writes, opts) {
         const o = opts || {};
@@ -575,6 +652,9 @@
       const pProxied = F.h('input', { attrs: { type: 'checkbox' } });
       const pZoneId = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text' } });
       const pLine = F.h('input', { className: F.classes.input, attrs: { type: 'text', placeholder: '默认' } });
+      const pDirty = F.h('span', { className: F.classes.status, attrs: { hidden: true, 'data-tone': 'warn' } });
+      const cDirty = F.h('span', { className: F.classes.status, attrs: { hidden: true, 'data-tone': 'warn' } });
+      const cStatus = F.h('span', { className: F.classes.status });
       const pApiBase = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://...' } });
       const pIpCheckV4 = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://api.ipify.org' } });
       const pIpCheckV6 = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'https://api6.ipify.org' } });
@@ -588,21 +668,19 @@
       const pWebhookBody = F.h('textarea', { className: F.classes.input + ' veer-mono', attrs: { rows: 3 } });
 
       const fWanId = fieldBox('field.wanId', pWanId);
-      const fZoneId = fieldBox('field.zoneId', pZoneId);
-      const fLine = fieldBox('field.line', pLine);
-      const fProxied = F.h('div', { className: 'ddns-check' }, [
-        F.h('label', null, [pProxied, bindText(F.h('span'), 'field.proxied')])
-      ]);
-      const fIpCheckV4 = fieldBox('field.ipCheckV4', pIpCheckV4, 'ddns-wide');
-      const fIpCheckV6 = fieldBox('field.ipCheckV6', pIpCheckV6, 'ddns-wide');
-      const fWebhookUrl = fieldBox('field.webhookUrl', pWebhookUrl, 'ddns-full');
+      const fZoneId = fieldBox('field.zoneId', pZoneId, '', 'help.zoneId');
+      const fLine = fieldBox('field.line', pLine, '', 'help.line');
+      const fProxied = checkBox(pProxied, 'field.proxied');
+      const fIpCheckV4 = fieldBox('field.ipCheckV4', pIpCheckV4, 'ddns-wide', 'help.ipCheck');
+      const fIpCheckV6 = fieldBox('field.ipCheckV6', pIpCheckV6, 'ddns-wide', 'help.ipCheck');
+      const fWebhookUrl = fieldBox('field.webhookUrl', pWebhookUrl, 'ddns-full', 'help.webhookUrl');
       const fWebhookMethod = fieldBox('field.webhookMethod', pWebhookMethod);
       const fWebhookContentType = fieldBox('field.webhookContentType', pWebhookContentType);
-      const fWebhookExpect = fieldBox('field.webhookExpect', pWebhookExpect, 'ddns-wide');
-      const fWebhookBody = fieldBox('field.webhookBody', pWebhookBody, 'ddns-full');
+      const fWebhookExpect = fieldBox('field.webhookExpect', pWebhookExpect, 'ddns-wide', 'help.webhookExpect');
+      const fWebhookBody = fieldBox('field.webhookBody', pWebhookBody, 'ddns-full', 'help.webhookBody');
 
       const saveProfileBtn = F.button('', saveProfile, false);
-      const cancelProfileBtn = F.button('', function () { editingProfile = null; profileEditorWrap.hidden = true; F.requestResize(); }, true);
+      const cancelProfileBtn = F.button('', closeEditors, true);
 
       function syncProviderFields() {
         const prov = pProvider.value;
@@ -621,27 +699,34 @@
         fWebhookBody.hidden = !isWh;
         F.requestResize();
       }
+      // A TTL left at one provider's default follows the new provider's default.
+      let lastProvider = 'cloudflare';
+      function defaultTtl(provider) { return provider === 'cloudflare' ? '1' : '300'; }
+      pProvider.addEventListener('change', function () {
+        if (!String(pTtl.value).trim() || pTtl.value === defaultTtl(lastProvider)) pTtl.value = defaultTtl(pProvider.value);
+        lastProvider = pProvider.value;
+      });
       pProvider.addEventListener('change', syncProviderFields);
       pSource.addEventListener('change', syncProviderFields);
 
-      profileEditorWrap.appendChild(pTitle);
+      profileEditorWrap.appendChild(F.h('div', { className: 'ddns-editor-head' }, [pTitle, pDirty]));
       profileEditorWrap.appendChild(F.h('div', { className: 'ddns-form-grid' }, [
         fieldBox('field.name', pName),
         fieldBox('field.provider', pProvider),
         fieldBox('field.domain', pDomain),
-        fieldBox('field.record', pRecord),
+        fieldBox('field.record', pRecord, '', 'help.record'),
         fieldBox('field.sourceMode', pSource),
         fWanId,
-        fieldBox('field.interface', pIface),
+        fieldBox('field.interface', pIface, '', 'help.interface'),
         fieldBox('field.ipVersion', pIpVersion),
-        fieldBox('field.ttl', pTtl),
-        fieldBox('field.interval', pInterval),
-        F.h('div', { className: 'ddns-check' }, [F.h('label', null, [pEnabled, bindText(F.h('span'), 'field.enabled')])]),
-        F.h('div', { className: 'ddns-check' }, [F.h('label', null, [pAllowPrivate, bindText(F.h('span'), 'field.allowPrivate')])]),
+        fieldBox('field.ttl', pTtl, '', 'hint.ttl'),
+        fieldBox('field.interval', pInterval, '', 'help.interval'),
+        checkBox(pEnabled, 'field.enabled'),
+        checkBox(pAllowPrivate, 'field.allowPrivate'),
         fZoneId,
         fProxied,
         fLine,
-        fieldBox('field.apiBase', pApiBase, 'ddns-wide'),
+        fieldBox('field.apiBase', pApiBase, 'ddns-wide', 'help.apiBase'),
         fIpCheckV4,
         fIpCheckV6,
         fWebhookUrl,
@@ -650,12 +735,10 @@
         fWebhookExpect,
         fWebhookBody
       ]));
-      profileEditorWrap.appendChild(bindText(F.h('p', { className: 'ddns-hints' }), 'hint.ttl'));
       profileEditorWrap.appendChild(F.h('div', { className: 'ddns-head-actions' }, [cancelProfileBtn, saveProfileBtn]));
 
       // Credentials editor inputs
       const cTitle = F.h('h4', { className: F.classes.title });
-      const cHint = bindText(F.h('p', { className: 'ddns-note' }), 'hint.credsEncrypted');
       const cApiToken = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
       const cApiEmail = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', autocomplete: 'off' } });
       const cApiKey = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
@@ -672,7 +755,7 @@
       const cSecretToken = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
 
       const cGroupCf = F.h('div', { className: 'ddns-form-grid' }, [
-        fieldBox('field.apiToken', cApiToken, 'ddns-wide'),
+        fieldBox('field.apiToken', cApiToken, 'ddns-wide', 'help.apiToken'),
         fieldBox('field.apiEmail', cApiEmail),
         fieldBox('field.apiKey', cApiKey)
       ]);
@@ -681,34 +764,89 @@
         fieldBox('field.accessKeySecret', cAliyunSecret, 'ddns-wide')
       ]);
       const cGroupDnspod = F.h('div', { className: 'ddns-form-grid' }, [
-        fieldBox('field.secretId', cTcId, 'ddns-wide'),
+        fieldBox('field.secretId', cTcId, 'ddns-wide', 'help.secretId'),
         fieldBox('field.secretKey', cTcKey, 'ddns-wide'),
         fieldBox('field.loginToken', cLoginToken, 'ddns-full')
       ]);
       const cGroupWebhook = F.h('div', { className: 'ddns-form-grid' }, [
-        fieldBox('field.secretWebhookUrl', cWebhookUrl, 'ddns-full'),
-        fieldBox('field.authHeaderName', cAuthHeaderName),
+        fieldBox('field.secretWebhookUrl', cWebhookUrl, 'ddns-full', 'help.secretWebhookUrl'),
+        fieldBox('field.authHeaderName', cAuthHeaderName, '', 'help.authHeader'),
         fieldBox('field.authHeaderValue', cAuthHeaderValue),
         fieldBox('field.basicUser', cBasicUser),
         fieldBox('field.basicPassword', cBasicPass),
-        fieldBox('field.secretToken', cSecretToken, 'ddns-wide')
+        fieldBox('field.secretToken', cSecretToken, 'ddns-wide', 'help.secretToken')
       ]);
 
       const saveCredsBtn = F.button('', saveCredentials, false);
       const clearCredsBtn = F.button('', clearCredentials, true);
-      const cancelCredsBtn = F.button('', function () { editingCreds = null; credsEditorWrap.hidden = true; F.requestResize(); }, true);
+      const cancelCredsBtn = F.button('', closeEditors, true);
 
-      credsEditorWrap.appendChild(cTitle);
-      credsEditorWrap.appendChild(cHint);
+      credsEditorWrap.appendChild(F.h('div', { className: 'ddns-editor-head' }, [
+        F.h('div', { className: 'ddns-title-row' }, [cTitle, tip('creds.desc')]),
+        F.h('div', { className: F.classes.toolbar }, [cStatus, cDirty])
+      ]));
       credsEditorWrap.appendChild(cGroupCf);
       credsEditorWrap.appendChild(cGroupAliyun);
       credsEditorWrap.appendChild(cGroupDnspod);
       credsEditorWrap.appendChild(cGroupWebhook);
       credsEditorWrap.appendChild(F.h('div', { className: 'ddns-head-actions' }, [clearCredsBtn, cancelCredsBtn, saveCredsBtn]));
 
-      function openNewProfile() {
+      function setEditorDirty(value) {
+        editorDirty = !!value;
+        pDirty.hidden = !editorDirty;
+        cDirty.hidden = !editorDirty;
+      }
+      function markEditorDirty(event) {
+        if (editorDirty || (event && event.target && event.target.closest && event.target.closest('.veer-tip'))) return;
+        setEditorDirty(true);
+      }
+      [profileEditorWrap, credsEditorWrap].forEach(function (wrap) {
+        wrap.addEventListener('input', markEditorDirty);
+        wrap.addEventListener('change', markEditorDirty);
+      });
+      function syncEditorTexts() {
+        pTitle.textContent = T(pTitleSpec[0], pTitleSpec[1]);
+        cTitle.textContent = T(cTitleSpec[0], cTitleSpec[1]);
+        pDirty.textContent = T('status.unsaved');
+        cDirty.textContent = T('status.unsaved');
+        const configured = !!(editingCreds && editingCreds.configured);
+        cStatus.textContent = T(configured ? 'creds.statusSet' : 'creds.statusMissing');
+        cStatus.setAttribute('data-tone', configured ? 'ok' : 'warn');
+      }
+      // Leaving an editor with unsaved changes asks first; false keeps it open.
+      async function leaveEditor() {
+        if (!editorDirty) return true;
+        const name = !credsEditorWrap.hidden && editingCreds ? editingCreds.name : (pName.value.trim() || T('profiles.new'));
+        return !!(await F.confirm({
+          title: T('confirm.discardTitle'),
+          message: T('confirm.discardMessage', { name: name }),
+          confirmText: T('action.discard'),
+          cancelText: T('action.keepEditing'),
+          danger: true
+        }));
+      }
+      function showEditor(wrap, focus) {
+        profileEditorWrap.hidden = wrap !== profileEditorWrap;
+        credsEditorWrap.hidden = wrap !== credsEditorWrap;
+        setEditorDirty(false);
+        syncEditorTexts();
+        syncButtons();
+        reveal(wrap, focus);
+      }
+      function closeEditors() {
+        editingProfile = null;
+        editingCreds = null;
+        profileEditorWrap.hidden = true;
+        credsEditorWrap.hidden = true;
+        setEditorDirty(false);
+        syncButtons();
+        F.requestResize();
+      }
+
+      async function openNewProfile() {
+        if (readOnly() || !await leaveEditor()) return;
         editingProfile = { key: '' };
-        pTitle.textContent = T('profiles.new');
+        pTitleSpec = ['profiles.new'];
         pName.value = '';
         pProvider.value = 'cloudflare';
         pEnabled.checked = true;
@@ -732,15 +870,20 @@
         pWebhookContentType.value = 'application/json';
         pWebhookExpect.value = '';
         pWebhookBody.value = '';
-        credsEditorWrap.hidden = true;
-        profileEditorWrap.hidden = false;
+        lastProvider = pProvider.value;
         syncProviderFields();
+        showEditor(profileEditorWrap, pName);
       }
 
-      function openEditProfile(rec) {
+      async function openEditProfile(rec) {
+        if (!profileEditorWrap.hidden && editingProfile && editingProfile.key === rec.key) {
+          reveal(profileEditorWrap, pName);
+          return;
+        }
+        if (!await leaveEditor()) return;
         const d = rec.data || {};
         editingProfile = { key: rec.key };
-        pTitle.textContent = T('profiles.edit', { name: d.name || rec.key });
+        pTitleSpec = ['profiles.edit', { name: d.name || rec.key }];
         pName.value = d.name || rec.key;
         pProvider.value = d.provider || 'cloudflare';
         pEnabled.checked = rec.enabled !== false && d.enabled !== false;
@@ -764,16 +907,25 @@
         pWebhookContentType.value = d.webhook_content_type || 'application/json';
         pWebhookExpect.value = d.webhook_expect || '';
         pWebhookBody.value = d.webhook_body || '';
-        credsEditorWrap.hidden = true;
-        profileEditorWrap.hidden = false;
+        lastProvider = pProvider.value;
         syncProviderFields();
+        showEditor(profileEditorWrap, pName);
       }
 
-      function openCredsEditor(rec) {
+      function credentialConfigured(key) {
+        return ((statusData && statusData.profiles) || []).some(function (item) { return item.key === key && item.credential_configured === true; });
+      }
+
+      async function openCredsEditor(rec) {
+        if (!credsEditorWrap.hidden && editingCreds && editingCreds.key === rec.key) {
+          reveal(credsEditorWrap);
+          return;
+        }
+        if (!await leaveEditor()) return;
         const d = rec.data || {};
         const prov = d.provider || 'cloudflare';
-        editingCreds = { key: rec.key, provider: prov, name: d.name || rec.key };
-        cTitle.textContent = T('creds.title', { name: editingCreds.name });
+        editingCreds = { key: rec.key, provider: prov, name: d.name || rec.key, configured: credentialConfigured(rec.key) };
+        cTitleSpec = ['creds.title', { name: editingCreds.name }];
         for (const el of [cApiToken, cApiEmail, cApiKey, cAliyunId, cAliyunSecret, cTcId, cTcKey, cLoginToken, cWebhookUrl, cAuthHeaderName, cAuthHeaderValue, cBasicUser, cBasicPass, cSecretToken]) {
           el.value = '';
         }
@@ -781,9 +933,8 @@
         cGroupAliyun.hidden = prov !== 'aliyun';
         cGroupDnspod.hidden = prov !== 'dnspod';
         cGroupWebhook.hidden = prov !== 'webhook';
-        profileEditorWrap.hidden = true;
-        credsEditorWrap.hidden = false;
-        F.requestResize();
+        const group = [cGroupCf, cGroupAliyun, cGroupDnspod, cGroupWebhook].find(function (node) { return !node.hidden; });
+        showEditor(credsEditorWrap, group && group.querySelector('input'));
       }
 
       async function saveProfile() {
@@ -825,8 +976,7 @@
         syncButtons();
         try {
           await F.data.upsert('profiles', key, data, { enabled: data.enabled });
-          editingProfile = null;
-          profileEditorWrap.hidden = true;
+          closeEditors();
           notify(T('toast.saved'), 3000, 'success');
           await loadAll();
         } catch (err) {
@@ -865,8 +1015,7 @@
         syncButtons();
         try {
           await F.action('set_credentials', payload);
-          editingCreds = null;
-          credsEditorWrap.hidden = true;
+          closeEditors();
           notify(T('toast.credsSaved'), 3000, 'success');
           await loadAll();
         } catch (err) {
@@ -882,6 +1031,8 @@
         const ok = await F.confirm({
           title: T('confirm.clearCredsTitle'),
           message: T('confirm.clearCredsMessage', { name: editingCreds.name }),
+          confirmText: T('action.clearCreds'),
+          cancelText: T('action.cancel'),
           danger: true
         });
         if (!ok) return;
@@ -889,8 +1040,7 @@
         syncButtons();
         try {
           await F.action('set_credentials', { key: editingCreds.key, clear: true });
-          editingCreds = null;
-          credsEditorWrap.hidden = true;
+          closeEditors();
           notify(T('toast.credsCleared'), 3000, 'info');
           await loadAll();
         } catch (err) {
@@ -907,6 +1057,8 @@
         const ok = await F.confirm({
           title: T('confirm.deleteTitle'),
           message: T('confirm.deleteMessage', { name: name }),
+          confirmText: T('action.delete'),
+          cancelText: T('action.cancel'),
           danger: true
         });
         if (!ok) return;
@@ -914,6 +1066,11 @@
         syncButtons();
         try {
           await F.action('delete_profile', { key: rec.key });
+          if ((editingProfile && editingProfile.key === rec.key) || (editingCreds && editingCreds.key === rec.key)) closeEditors();
+          if (lastTestResult && lastTestResult.key === rec.key) {
+            lastTestResult = null;
+            renderTestResult();
+          }
           notify(T('toast.deleted', { name: name }), 3000, 'info');
           await loadAll();
         } catch (err) {
@@ -947,6 +1104,7 @@
         try {
           lastTestResult = await query('test_profile', { key: key });
           renderTestResult();
+          if (lastTestResult) reveal(testResultWrap);
         } catch (err) {
           notifyError(err);
         } finally {
@@ -981,11 +1139,11 @@
             F.h('strong', { text: d.name || rec.key }),
             F.h('span', { className: 'ddns-sub veer-mono', text: st.fqdn || d.domain || rec.key })
           ]);
-          const providerText = T('provider.' + (d.provider || 'cloudflare'));
           const sourceLabel = T('source.' + (d.source_mode || 'wan'));
           const sourceSub = d.source_mode === 'wan' ? (d.wan_id || 'default') : (st.resolved_interface || d.interface || '—');
           const sourceCell = F.h('div', null, [
-            F.h('span', { text: sourceLabel }),
+            F.h('span', { text: T('provider.' + (d.provider || 'cloudflare')) }),
+            F.h('span', { className: 'ddns-sub', text: sourceLabel }),
             F.h('span', { className: 'ddns-sub veer-mono', text: sourceSub + ' · ' + (d.ip_version || 'ipv4').toUpperCase() })
           ]);
           const ipLines = [];
@@ -1004,19 +1162,16 @@
           });
 
           const stateKey = st.state || (rec.enabled === false ? 'disabled' : 'idle');
-          const stateChildren = [
-            F.h('span', {
-              className: F.classes.status,
-              text: T('state.' + stateKey),
-              attrs: { 'data-tone': stateTone(stateKey) }
-            })
-          ];
-          if (st.last_error) {
-            stateChildren.push(F.h('span', { className: 'ddns-error-text ddns-sub', text: st.last_error }));
-          } else if (st.last_update_at) {
-            stateChildren.push(F.h('span', { className: 'ddns-sub', text: formatTime(st.last_update_at) }));
-          }
-          const stateCell = F.h('div', null, stateChildren);
+          const stateCell = F.h('span', {
+            className: F.classes.status,
+            text: T('state.' + stateKey),
+            attrs: { 'data-tone': stateTone(stateKey) }
+          });
+          // The last error, or when it last updated: its own column, so a long error wraps
+          // there instead of crowding the status pill (which heads the card on a phone).
+          const detailCell = st.last_error
+            ? F.h('span', { className: 'ddns-error-text', text: st.last_error })
+            : (st.last_update_at ? F.h('span', { className: 'ddns-sub', text: formatTime(st.last_update_at) }) : '');
 
           const actionsCell = F.h('div', { className: 'ddns-row-actions' }, [
             rowButton('action.test', function () { testProfile(rec.key); }, false, false),
@@ -1026,12 +1181,12 @@
             rowButton('action.delete', function () { deleteProfile(rec); }, true, true)
           ]);
 
-          return [nameCell, providerText, sourceCell, ipsCell, credBadge, stateCell, actionsCell];
+          return [nameCell, sourceCell, ipsCell, credBadge, stateCell, detailCell, actionsCell];
         });
         profilesBody.appendChild(nodeTable(
-          [T('col.name'), T('col.provider'), T('col.source'), T('col.ips'), T('col.creds'), T('col.state'), T('col.actions')],
+          [T('col.name'), T('col.provider'), T('col.ips'), T('col.creds'), T('col.state'), T('col.message'), T('col.actions')],
           rows,
-          [null, null, null, null, 'status', 'status', 'actions']
+          ['wrap', 'wrap', 'wrap', null, 'status', 'wrap', 'actions']
         ));
       }
 
@@ -1061,9 +1216,14 @@
               rec.message || ''
             ];
           });
-          items.push(nodeTable([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows, [null, null, null, 'status']));
+          items.push(nodeTable([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows, [null, 'wrap', 'wrap', 'status', 'wrap']));
         }
-        testResultWrap.appendChild(F.card([cardHead('test.title', 'test.desc')].concat(items)));
+        const closeTest = F.button(T('action.close'), function () {
+          lastTestResult = null;
+          renderTestResult();
+          F.requestResize();
+        }, true);
+        testResultWrap.appendChild(F.card([cardHead('test.title', 'test.desc', closeTest)].concat(items)));
         F.requestResize();
       }
 
@@ -1091,18 +1251,19 @@
         historyBody.appendChild(nodeTable(
           [T('col.time'), T('col.name'), T('col.trigger'), T('col.family'), T('col.ip'), T('col.result'), T('col.message')],
           rows,
-          [null, null, null, null, null, 'status']
+          [null, 'wrap', null, null, 'wrap', 'status', 'wrap']
         ));
       }
 
       function syncButtons() {
         buttonState(addButton, 'action.add', true);
-        buttonState(updateAllButton, 'action.updateAll', true, { disabled: profileRecords.length === 0 });
+        buttonState(updateAllButton, 'action.updateAll', true, { disabled: profileRecords.length === 0, title: profileRecords.length === 0 ? T('hint.noProfiles') : '' });
         buttonState(refreshButton, 'action.refresh', false);
         buttonState(saveProfileBtn, 'action.save', true);
         buttonState(cancelProfileBtn, 'action.cancel', false);
         buttonState(saveCredsBtn, 'action.saveCreds', true);
-        buttonState(clearCredsBtn, 'action.clearCreds', true, { tone: 'danger' });
+        const noCreds = !!editingCreds && !editingCreds.configured;
+        buttonState(clearCredsBtn, 'action.clearCreds', true, { tone: 'danger', disabled: noCreds, title: noCreds ? T('hint.noCreds') : '' });
         buttonState(cancelCredsBtn, 'action.cancel', false);
       }
 
@@ -1143,7 +1304,7 @@
       }
 
       // Mount page
-      const intro = bindText(F.h('p', { className: F.classes.description }), 'desc');
+      const intro = F.h('div', { className: 'ddns-title-row' }, [bindText(F.h('p', { className: F.classes.description }), 'desc'), tip('desc.more')]);
       const profilesCard = F.card([
         cardHead('profiles.title', 'profiles.desc', F.h('div', { className: 'ddns-head-actions' }, [addButton, updateAllButton, refreshButton])),
         profileEditorWrap,
@@ -1162,6 +1323,8 @@
       F.onReadOnlyChange(function () { syncButtons(); renderProfiles(); });
       F.onLocaleChange(function () {
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
+        attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
+        syncEditorTexts();
         syncButtons();
         renderKpis();
         renderProfiles();
