@@ -324,7 +324,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   // Selecting the front node itself drops it from the chain.
   await frame.getByLabel('使用节点').selectOption('0');
   await expect(frame.getByLabel('链式代理：第一跳',{exact:true})).toHaveValue('');
-  await expect(frame.locator('.vpn-via-path')).toContainText('第一跳直接从实际出站接口连接');
+  // No chain, no path line; how a chain dials is behind the "?" of its first hop.
+  await expect(frame.locator('.vpn-via-path')).toBeHidden();
+  await expect(frame.locator('.vpn-via .veer-tip')).toHaveAttribute('aria-label', /第一跳直接从实际出站接口连接/);
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>coreConfigs.core_sing_box_vpn1.selected).toBe(0);
   expect(actions.at(-1).payload.value).toBe('');expect(actions.at(-1).payload.via).toEqual([]);
@@ -603,8 +605,10 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(phone).toContainText('10.66.0.2/32');
   await expect(phone).toContainText('私钥由本机保存');
   await expect(card('srv')).toContainText('1 个');
-  // The server's editor shows only server fields and keeps the clients its actions added.
+  await details.screenshot({path:testInfo.outputPath('vpn-wireguard-clients.png')});
+  // The server's editor shows only server fields and keeps the clients its actions added; it takes the place of the clients.
   await card('srv').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(details).toBeHidden();
   await expect(frame.getByRole('button', {name:'WireGuard 服务端', exact:true})).toHaveAttribute('aria-pressed', 'true');
   await expect(frame.getByLabel('监听端口（UDP）', {exact:true})).toHaveValue('51820');
   await expect(frame.getByLabel('服务端地址', {exact:true})).toHaveValue('10.66.0.1/24');
@@ -619,9 +623,11 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   expect(records.srv.data).toMatchObject({role:'server', listen_port:51820, masquerade:true, peers:[{name:'phone', public_key:clientKey, key_secret:'wgc_srv_1'}]});
   expect(records.srv.data.slot).toBeUndefined();
   await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await expect(frame.locator('.vpn-editor')).toBeHidden();
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
+  await expect(phone).toContainText('私钥由本机保存');
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));
-  await details.screenshot({path:testInfo.outputPath('vpn-wireguard-clients.png')});
   await phone.getByRole('button', {name:'忘记私钥', exact:true}).click();
   await page.locator('#confirmSubmitBtn').click();
   await expect(phone).toContainText('客户端自带私钥');
@@ -707,10 +713,12 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(frame.getByRole('button', {name:'添加规则', exact:true})).toBeEnabled();
   await frame.getByRole('button', {name:'刷新统计', exact:true}).click();
   await frame.getByRole('tab', {name:/^出口/}).click();
+  await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
   await expect(proxy.getByRole('button', {name:'切换', exact:true})).toBeDisabled();
   await expect(api.getByRole('button', {name:'断开全部连接', exact:true})).toBeDisabled();
   await expect(api.getByRole('button', {name:'断开', exact:true})).toBeDisabled();
   await expect(proxy.getByRole('button', {name:'测延迟', exact:true})).toBeEnabled();
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
   await expect(details.getByRole('button', {name:'添加客户端', exact:true})).toBeDisabled();
   await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
   await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
@@ -804,16 +812,17 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await page.evaluate(() => window.VeerApp.setLocale('en-US'));
   await frame.getByRole('tab', {name:/^Outlets/}).click();
   await expect(frame.locator('.vpn-target-line')).toHaveText('Egress targetPending0 active flows');
-  // An applied exit changes its role only after a teardown.
-  await frame.getByRole('button', {name:'WireGuard server', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('Tear down');
+  // An applied exit changes its role only after a teardown: the other roles are off and the editor says why.
+  await expect(frame.getByRole('button', {name:'WireGuard server', exact:true})).toBeDisabled();
+  await expect(frame.locator('.vpn-type-lock')).toContainText('tear it down');
   await header.getByRole('button', {name:'New outlet', exact:true}).click();
   await page.locator('#confirmSubmitBtn').click();
   await frame.getByRole('button', {name:'WireGuard server', exact:true}).click();
   await expect(frame.getByLabel('Listen port (UDP)', {exact:true})).toHaveValue('51820');
   expect(await chinese()).toEqual([]);
+  // Only defaults so far: another type replaces them without asking.
   await frame.getByRole('button', {name:'Mihomo', exact:true}).click();
-  await page.locator('#confirmSubmitBtn').click();
+  await expect(page.locator('#confirmMessage')).toBeHidden();
   await frame.getByRole('button', {name:'Add listener', exact:true}).click();
   await frame.locator('.vpn-inbound').getByLabel('Protocol', {exact:true}).selectOption('trojan');
   await expect(frame.locator('.vpn-inbound')).toContainText('Server name (SNI)');

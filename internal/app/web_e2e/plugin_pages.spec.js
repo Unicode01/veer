@@ -1,0 +1,372 @@
+// Bundled plugin pages with real and extreme data: long names and keys, long
+// domains and URLs, full IPv6 prefixes, long node names, public keys and errors,
+// many records with many buttons. Each page is checked at desktop width and at
+// 375 px for sideways scrolling, cut text and panels that do not fit, and its
+// interactions are walked as a person would use them.
+const { expect, test } = require('@playwright/test');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  pluginCatalog,
+  browserErrors,
+  openDashboard,
+  expectNoPageOverflow,
+  navigatePage,
+  bundledPluginEntry,
+  countPluginFrameRequests,
+  pacePluginFrameRequests
+} = require('./fixtures.cjs');
+
+const key32 = (n) => Buffer.alloc(32, n).toString('base64');
+const longKey = 'branch-office-shanghai-pudong-datacenter-uplink-primary-0123456789';
+// VPN outlet keys are at most 11 characters.
+const vpnKey = 'branch_shan';
+const longHost = 'very-long-subdomain-name-for-layout-testing.region-1.example-provider-network.com';
+const longURL = 'https://' + longHost + '/api/v1/subscriptions/0123456789abcdef0123456789abcdef?token=REDACTED&flag=clash-meta';
+const fullV6 = '2001:0db8:85a3:0000:0000:8a2e:0370:7334/128';
+const fullV6Prefix = '2001:0db8:85a3:1234:5678:9abc:def0:0000/64';
+const longError = 'core exited with status 1: failed to parse configuration at line 4096: proxy "' + longKey + '" references unknown group "' + longKey + '-fallback" and the controller refused the reload request from 127.0.0.1:9090';
+const longNode = '🇭🇰 香港 HKG 01 | IPLC 专线 x1.5 倍率 | 超长节点名称用于测试换行与省略效果 Premium-Node-With-A-Very-Long-Name';
+
+test.afterEach(async ({ page }) => {
+  expect(browserErrors.get(page) || [], 'browser console and page errors').toEqual([]);
+});
+
+// Serves one bundled plugin's page; every other call goes to handler(call),
+// which returns the JSON body, {status, json} or undefined for "no fixture".
+async function openPlugin(page, testInfo, id, handler, locale) {
+  await openDashboard(page, testInfo);
+  if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+  const plugin = bundledPluginEntry(id);
+  const calls = [];
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, plugin] } }));
+  await page.route('**/api/plugins/' + id + '/**', async (route) => {
+    const url = new URL(route.request().url());
+    const endpoint = url.pathname.split('/api/plugins/' + id + '/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins', id, 'ui', endpoint.slice('assets/'.length));
+      return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
+    }
+    const method = route.request().method();
+    let body = null;
+    try { body = route.request().postDataJSON(); } catch (_) { body = null; }
+    const parts = endpoint.split('/');
+    const call = { method, endpoint, body, kind: parts[0], name: parts[1], key: parts[2] ? decodeURIComponent(parts[2]) : '', payload: body && body.payload };
+    calls.push(call);
+    const out = await handler(call);
+    if (out === undefined) {
+      // The browser logs only the status; this names the call that has no fixture.
+      console.log('missing fixture: ' + method + ' ' + endpoint);
+      return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + endpoint } });
+    }
+    if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
+    return route.fulfill({ json: out });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-' + plugin.ui.page);
+  const frame = page.frameLocator('#tab-plugin-' + plugin.ui.page + ' iframe');
+  await expect(frame.locator('main')).toBeVisible();
+  return { frame, panel: page.locator('#tab-plugin-' + plugin.ui.page), header: page.locator('#tab-plugin-' + plugin.ui.page + ' .plugin-header-actions'), calls };
+}
+
+// What a person would see as broken: the page scrolling sideways, an element
+// past the page edge, text cut by a hidden overflow, or an ellipsis that
+// leaves no way to read the whole text.
+async function layoutIssues(frame) {
+  return frame.locator('body').evaluate(() => {
+    const issues = [], root = document.documentElement, width = root.clientWidth;
+    if (root.scrollWidth > width + 1) issues.push('page scrolls sideways by ' + (root.scrollWidth - width) + ' px');
+    const name = (el) => el.tagName.toLowerCase() + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/).join('.') : '') +
+      ' "' + (el.textContent || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 40) + '"';
+    const scroller = (el) => {
+      for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+        const style = getComputedStyle(p);
+        if (/(auto|scroll|hidden|clip)/.test(style.overflowX)) return p;
+      }
+      return null;
+    };
+    document.querySelectorAll('body *').forEach((el) => {
+      if (el.closest('.veer-tip-box, script, style, option') || !el.checkVisibility()) return;
+      const box = el.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      const clip = scroller(el), style = getComputedStyle(el);
+      if (!clip) {
+        const parent = el.parentElement.getBoundingClientRect();
+        if ((box.right > width + 1 || box.left < -1) && parent.right <= width + 1 && parent.left >= -1) issues.push(name(el) + ' passes the page edge (' + Math.round(box.left) + '..' + Math.round(box.right) + ' of ' + width + ')');
+      } else if (/(hidden|clip)/.test(getComputedStyle(clip).overflowX) && style.textOverflow !== 'ellipsis' && el.children.length === 0 && (el.textContent || '').trim()) {
+        const limit = clip.getBoundingClientRect();
+        if (box.right > limit.right + 1) issues.push(name(el) + ' is cut by a hidden overflow');
+      }
+      if (style.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && !el.closest('[title]')) issues.push(name(el) + ' ends in an ellipsis without a title');
+    });
+    return [...new Set(issues)].slice(0, 30);
+  });
+}
+
+async function expectCleanLayout(page, frame, label) {
+  await page.evaluate(() => document.fonts.ready);
+  expect.soft(await layoutIssues(frame), label).toEqual([]);
+  expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), label + ': dashboard scrolls sideways').toBeLessThanOrEqual(1);
+}
+
+// Long descriptions live behind a "?" whose text shows on hover, focus or tap.
+async function expectTip(page, frame, tip, text) {
+  await tip.scrollIntoViewIfNeeded();
+  if (page.viewportSize().width < 600) await tip.tap(); else await tip.hover();
+  const box = frame.locator('#veer-tip-box');
+  await expect(box).toBeVisible();
+  if (text) await expect(box).toContainText(text);
+  const inside = await box.evaluate((el) => {
+    const r = el.getBoundingClientRect(), w = document.documentElement.clientWidth;
+    return r.left >= 0 && r.right <= w + 1;
+  });
+  expect(inside, 'tip stays inside the page').toBe(true);
+  await tip.press('Escape');
+  await expect(box).toBeHidden();
+}
+
+test('VPN page holds many outlets with long names, keys, IPv6 prefixes and errors', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const records = {
+    [vpnKey]: { key: vpnKey, revision: 1, enabled: true, data: { driver: 'wireguard', slot: 1, mtu: 1420, addresses: ['10.77.0.1/32', fullV6],
+      peers: [{ public_key: key32(2), endpoint: longHost + ':51820', allowed_ips: ['0.0.0.0/0', '::/0', fullV6Prefix], keepalive: 25 }], remote_routes: [fullV6Prefix] } },
+    mihomo_hk: { key: 'mihomo_hk', revision: 1, enabled: true, data: { driver: 'mihomo', slot: 2, mtu: 1420, upstream_interface: 'pppoe-wan-backup-line-02', config_secret: 'core_mihomo_mihomo_hk', controller: true } },
+    xray_jp: { key: 'xray_jp', revision: 1, enabled: true, data: { driver: 'xray', slot: 3, mtu: 1420, upstream_interface: 'eth0', config_secret: 'core_xray_xray_jp' } },
+    sb_service: { key: 'sb_service', revision: 1, enabled: true, data: { driver: 'sing_box', role: 'service', config_secret: 'core_sing_box_sb_service', controller: false } },
+    tun_corp: { key: 'tun_corp', revision: 1, enabled: true, data: { driver: 'tun', slot: 4, mtu: 1400, tun_interface: 'tun-corp-vpn-0123', tun_alias: 'Corporate VPN tunnel to the headquarters datacenter in Frankfurt' } },
+    srv: { key: 'srv', revision: 1, enabled: true, data: { driver: 'wireguard', role: 'server', listen_port: 51820, mtu: 1420, addresses: ['10.66.0.1/24', fullV6Prefix], endpoint_host: longHost,
+      client_dns: ['10.66.0.1', '2001:4860:4860::8888'], client_allowed_ips: ['0.0.0.0/0', '::/0'], masquerade: true,
+      peers: Array.from({ length: 6 }, (_, i) => ({ name: 'phone-of-someone-with-a-long-device-name-' + i, public_key: key32(10 + i), allowed_ips: ['10.66.0.' + (i + 2) + '/32', '2001:db8:66::' + (i + 2) + '/128'], keepalive: 0, key_secret: 'wgc_srv_' + i })) } }
+  };
+  const statuses = {
+    [vpnKey]: { phase: 'applied', local_interface: 'veerwg1', profile_revision: 1, wan_addresses: ['10.77.0.1/32', fullV6] },
+    mihomo_hk: { phase: 'error', local_interface: 'veervpn2', profile_revision: 1, controller: true, error: longError, error_code: 'core_start_failed', node: { name: longNode, type: 'vless' } },
+    xray_jp: { phase: 'applied', local_interface: 'veervpn3', profile_revision: 0, node: { name: longNode, type: 'trojan' } },
+    sb_service: { phase: 'applied', role: 'service', driver: 'sing_box', controller: false, profile_revision: 1 },
+    tun_corp: { phase: 'down' },
+    srv: { phase: 'applied', role: 'server', driver: 'wireguard', interface: 'vwgsrv', listen_port: 51820, profile_revision: 1 }
+  };
+  const forms = {
+    mihomo_hk: { mode: 'links', driver: 'mihomo', nodes: Array.from({ length: 12 }, (_, i) => ({ name: longNode + ' #' + i, type: i % 2 ? 'trojan' : 'vless' })), selected: 3, via: [], options: { direct_cidrs: [fullV6Prefix], direct_domains: [longHost] },
+      inbounds: [{ tag: 'socks-in-' + longKey, type: 'socks', listen: '::', port: 1080, users: [{ name: 'user-with-a-long-name-' + longKey, has_password: true }], udp: true }], overlay_bytes: 120 },
+    xray_jp: { mode: 'native', driver: 'xray', nodes: [], selected: 0, via: [], options: {}, inbounds: [], overlay_bytes: 0 }
+  };
+  const groups = [{ name: 'PROXY-' + longKey, type: 'Selector', now: longNode + ' #1', all: Array.from({ length: 10 }, (_, i) => longNode + ' #' + i) },
+    { name: 'AUTO', type: 'URLTest', now: longNode + ' #2', all: [longNode + ' #2', longNode + ' #3'] }];
+  const connections = Array.from({ length: 6 }, (_, i) => ({ id: 'c' + i, upload: 1e6 * i, download: 3e7 * i, chains: [longNode + ' #1', 'PROXY-' + longKey],
+    metadata: { network: i % 2 ? 'udp' : 'tcp', sourceIP: '2001:db8:85a3::8a2e:370:' + (7334 + i), sourcePort: '50000', host: longHost, destinationPort: '443' } }));
+  const subs = [{ key: 'airport-' + longKey, name: 'Airport subscription with a long display name ' + longKey, url: longURL, format: 'clash', node_count: 128,
+    userinfo: { upload: 5e9, download: 9.5e10, total: 2e11, expire: 1893456000 }, last_error: longError,
+    nodes: Array.from({ length: 8 }, (_, i) => ({ name: longNode + ' #' + i, protocol: 'vless', server: longHost, port: 443, compatible_drivers: ['mihomo', 'sing_box', 'xray'] })) }];
+  const plan = { interfaces: ['br-lan', 'br-guest-network-0'], bypass: [fullV6Prefix, '192.168.0.0/16'], rules: Array.from({ length: 4 }, (_, i) => ({ id: 'r' + i, group: i + 1, match: ['mac', 'src', 'iface', 'mac'][i],
+    value: ['aa:bb:cc:dd:ee:0' + i, fullV6Prefix, 'br-guest-network-0', 'aa:bb:cc:dd:ee:ff'][i], action: i === 3 ? 'direct' : 'exit', exit: 'mihomo_hk', ipv6: 'block', enabled: true, remark: 'Remark for a device with a long description ' + longKey })) };
+  const exitsView = Object.keys(records).filter((k) => records[k].data.role !== 'server' && records[k].data.role !== 'service').map((k, i) => ({ key: k, egress_id: 64001 + i, interface: statuses[k].local_interface || 'veerwg' + (i + 1) }));
+  const targets = exitsView.map((e) => ({ egress_id: e.egress_id, record_key: e.key, out_interface: e.interface, status: 'running', bytes_in: 123456789012, bytes_out: 98765432101, active_flows: 1234 }));
+  const { frame, header } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload, method }) => {
+    if (kind === 'resources' && name === 'profiles' && !key) return { records: Object.values(records) };
+    if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    if (kind === 'resources' && name === 'profiles' && key) {
+      if (method === 'PUT') records[key] = { key, revision: (records[key]?.revision || 0) + 1, enabled: true, data: payload || {} };
+      return records[key];
+    }
+    if (kind !== 'actions') return undefined;
+    switch (name) {
+      case 'health_status': return { result: { items: [{ key: vpnKey, settings: { enabled: true }, state: 'unhealthy', result: { reason: 'http_status', status_code: 503, message: longError, latency_ms: 1234, checked_at: Date.now(), consecutive_failures: 12 } }] } };
+      case 'upstream_interfaces': return { result: { items: [{ name: 'pppoe-wan-backup-line-02', kind: 'ppp', up: true, addresses: ['100.64.12.34/32', fullV6] }, { name: 'eth0', kind: 'ether', up: true, addresses: ['192.0.2.9/24'] }] } };
+      case 'core_status': return { result: { driver: payload && payload.driver || 'mihomo', current: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2), previous: 'v1.19.32', versions: [{ version: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2) }, { version: 'v1.19.32' }], installed: true } };
+      case 'core_form': return { result: forms[payload.key] || { mode: 'empty' } };
+      case 'inspect':
+        if (payload.key === 'srv') return { result: { role: 'server', driver: 'wireguard', interface: 'vwgsrv', listen_port: 51820, addresses: records.srv.data.addresses, masquerade: true, endpoint_host: longHost, phase: 'applied', public_key: key32(7),
+          traffic: { rx_bytes: 4096e6, tx_bytes: 8192e6 }, peers: records.srv.data.peers.map((p) => ({ ...p, endpoint: '[2001:db8:85a3::8a2e:370:7334]:40000', latest_handshake: Math.floor(Date.now() / 1000) - 20, rx_bytes: 1024e6, tx_bytes: 2048e6, has_key: true })) } };
+        return { result: { phase: 'applied', driver: records[payload.key].data.driver, interface: 'veertun1', local_interface: statuses[payload.key].local_interface, handoff_mode: 'direct', dataplane: 'bpf', boundary_gso: true, node: { name: longNode, type: 'vless' },
+          process: { state: 'running', pid: 4141, starts: 3, started_at: Date.now() - 60000, last_error: longError },
+          peers: [{ public_key: key32(2), endpoint: longHost + ':51820', latest_handshake: Math.floor(Date.now() / 1000) - 5, rx_bytes: 1e9, tx_bytes: 2e9, allowed_ips: ['0.0.0.0/0', '::/0', fullV6Prefix] }] } };
+      case 'core_logs': return { result: { stdout: Array.from({ length: 40 }, (_, i) => '2026-12-15T10:00:' + String(i).padStart(2, '0') + 'Z info [TCP] ' + longHost + ':443 --> ' + longNode + ' using ' + longKey).join('\n'), stderr: longError, cursor: 'c1' } };
+      case 'core_api': {
+        const route = payload.path.join('/');
+        if (route === 'version') return { result: { status: 200, data: { version: 'v1.19.33', meta: true }, truncated: false } };
+        if (route === 'group') return { result: { status: 200, data: { proxies: groups }, truncated: false } };
+        if (route === 'connections') return { result: { status: 200, data: { downloadTotal: 104857600000, uploadTotal: 2048000000, connections }, truncated: false } };
+        if (route === 'rules') return { result: { status: 200, data: { rules: [{ type: 'DOMAIN-SUFFIX', payload: longHost, proxy: 'PROXY-' + longKey }] }, truncated: false } };
+        return { result: { status: 200, data: { delay: 87 }, truncated: false } };
+      }
+      case 'sub_list': return { result: { items: subs } };
+      case 'steering_get': return { result: { plan, exits: exitsView, targets, interfaces: [{ name: 'br-lan', kind: 'bridge', up: true }, { name: 'br-guest-network-0', kind: 'bridge', up: true }, { name: 'eth1', kind: 'ether', up: false }], missing: ['lan9-removed-port'], active: true, steer_interfaces: plan.interfaces } };
+      case 'steering_stats': return { result: { rules: plan.rules.map((r) => ({ id: r.id, group: r.group, forward_packets: 123456789, forward_bytes: 98765432101, reply_packets: 87654321, reply_bytes: 123456789012 })), targets, at: Date.now() } };
+      case 'health_check': case 'apply': case 'teardown': return { status: 'completed' };
+    }
+    return undefined;
+  });
+  await countPluginFrameRequests(page);
+  await expect(frame.locator('.vpn-outlet')).toHaveCount(6);
+  await expectCleanLayout(page, frame, 'outlet cards');
+  await page.screenshot({ path: testInfo.outputPath('vpn-outlets.png'), fullPage: true });
+  const card = (name) => frame.locator('.vpn-outlet').filter({ has: frame.getByRole('heading', { name, exact: true }) });
+  const panels = frame.locator('.vpn-editor:visible, .vpn-details:visible, .vpn-api:visible');
+  // The gap between a panel and the bottom of the row of the card that opened it.
+  const gapBelow = (selector, name) => frame.locator('.vpn-list').evaluate((list, [selector, name]) => {
+    const panel = list.querySelector(selector), cards = [...list.querySelectorAll(':scope > .vpn-outlet')];
+    const opener = cards.find((el) => el.dataset.key === name), row = cards.filter((el) => el.offsetTop === opener.offsetTop);
+    return Math.round(panel.getBoundingClientRect().top - Math.max(...row.map((el) => el.getBoundingClientRect().bottom)));
+  }, [selector, name]);
+  // One panel at a time, right under the row of the card that opened it, with the usual gap.
+  const clients = card('srv').getByRole('button', { name: /^(Clients|客户端)$/ });
+  await clients.click();
+  await expect(frame.locator('.vpn-details')).toBeVisible();
+  await expect(clients).toHaveAttribute('aria-expanded', 'true');
+  expect(await gapBelow('.vpn-details', 'srv')).toBe(16);
+  await expect(frame.locator('.vpn-details')).toBeInViewport();
+  await expectCleanLayout(page, frame, 'server clients');
+  await pacePluginFrameRequests(page);
+  const details = card(vpnKey).getByRole('button', { name: /^(Details|详情)$/ });
+  await details.click();
+  await expect(panels).toHaveCount(1);
+  await expect(clients).toHaveAttribute('aria-expanded', 'false');
+  expect(await gapBelow('.vpn-details', vpnKey)).toBe(16);
+  await expect(frame.locator('.vpn-outlet[data-open]')).toHaveCount(1);
+  await expectCleanLayout(page, frame, 'runtime details');
+  await page.screenshot({ path: testInfo.outputPath('vpn-details.png'), fullPage: true });
+  // The same button closes it again.
+  await details.click();
+  await expect(panels).toHaveCount(0);
+  await expect(frame.locator('.vpn-outlet[data-open]')).toHaveCount(0);
+  await pacePluginFrameRequests(page);
+  await card('mihomo_hk').getByRole('button', { name: /^(Edit|编辑)$/ }).click();
+  await expect(frame.locator('.vpn-editor')).toBeVisible();
+  await expect(panels).toHaveCount(1);
+  expect(await gapBelow('.vpn-editor', 'mihomo_hk')).toBe(16);
+  await expect(frame.locator('.vpn-editor')).toBeInViewport();
+  // Help is behind the "?" of each field and section, and its text stays inside the page.
+  await expect(frame.locator('.vpn-editor .vpn-field-help:visible')).toHaveCount(0);
+  await expectTip(page, frame, frame.locator('.vpn-editor .veer-field .veer-tip').first());
+  await expectTip(page, frame, frame.locator('.vpn-editor .vpn-title-row .veer-tip').first());
+  await expectCleanLayout(page, frame, 'editor');
+  await page.screenshot({ path: testInfo.outputPath('vpn-editor.png'), fullPage: true });
+  await pacePluginFrameRequests(page);
+  await frame.getByRole('tab', { name: /^(Subscriptions|订阅)$/ }).click();
+  await expect(frame.locator('.vpn-sub-card:visible')).toHaveCount(1);
+  await frame.locator('.vpn-sub-card:visible').getByRole('button', { name: /^(Nodes|节点列表)$/ }).click();
+  await expectCleanLayout(page, frame, 'subscriptions');
+  await page.screenshot({ path: testInfo.outputPath('vpn-subscriptions.png'), fullPage: true });
+  await pacePluginFrameRequests(page);
+  await frame.getByRole('tab', { name: /^(Steering|分流)$/ }).click();
+  await expect(frame.locator('.vpn-steer-rule')).toHaveCount(4);
+  await expectCleanLayout(page, frame, 'steering');
+  await page.screenshot({ path: testInfo.outputPath('vpn-steering.png'), fullPage: true });
+  await pacePluginFrameRequests(page);
+  await frame.getByRole('tab', { name: /^(Cores|核心管理)$/ }).click();
+  await expectCleanLayout(page, frame, 'cores');
+  await page.screenshot({ path: testInfo.outputPath('vpn-cores.png'), fullPage: true });
+  void header;
+});
+
+test('VPN editor switches between outlets, drivers and roles without leftovers or needless questions', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const records = {
+    wg_exit: { key: 'wg_exit', revision: 1, enabled: true, data: { driver: 'wireguard', slot: 1, mtu: 1420, addresses: ['10.77.0.1/32', fullV6], peers: [{ public_key: key32(2), endpoint: '[2001:db8::2]:51820', allowed_ips: ['0.0.0.0/0'], keepalive: 25 }] } },
+    hk: { key: 'hk', revision: 1, enabled: true, data: { driver: 'mihomo', slot: 2, mtu: 1420, upstream_interface: 'ppp0', config_secret: 'core_mihomo_hk', controller: true } },
+    jp: { key: 'jp', revision: 1, enabled: true, data: { driver: 'xray', slot: 3, mtu: 1400, upstream_interface: 'eth0', config_secret: 'core_xray_jp' } },
+    svc: { key: 'svc', revision: 1, enabled: true, data: { driver: 'sing_box', role: 'service', config_secret: 'core_sing_box_svc', controller: false } },
+    corp: { key: 'corp', revision: 1, enabled: true, data: { driver: 'tun', slot: 4, mtu: 1400, tun_interface: 'tun7', tun_alias: 'corp vpn' } },
+    srv: { key: 'srv', revision: 1, enabled: true, data: { driver: 'wireguard', role: 'server', listen_port: 51999, mtu: 1420, addresses: ['10.66.0.1/24'], endpoint_host: 'vpn.example.com', client_dns: [], client_allowed_ips: ['0.0.0.0/0'], masquerade: false, peers: [] } }
+  };
+  const statuses = { wg_exit: { phase: 'down' }, hk: { phase: 'down' }, jp: { phase: 'applied', local_interface: 'veervpn3', profile_revision: 1 }, svc: { phase: 'down' }, corp: { phase: 'down' }, srv: { phase: 'down' } };
+  const forms = {
+    hk: { mode: 'links', driver: 'mihomo', nodes: [{ name: 'hk-1', type: 'ss' }, { name: 'hk-2', type: 'trojan' }], selected: 1, via: [], options: { direct_cidrs: ['10.0.0.0/8'] },
+      inbounds: [{ tag: 'socks-in', type: 'socks', listen: '192.168.1.1', port: 1080, users: [], udp: true }], overlay_bytes: 0 },
+    jp: { mode: 'native', driver: 'xray', nodes: [], selected: 0, via: [], options: {}, inbounds: [], overlay_bytes: 0 },
+    svc: { mode: 'links', driver: 'sing_box', nodes: [], selected: 0, via: [], options: {}, inbounds: [{ tag: 'mixed-in', type: 'mixed', listen: '127.0.0.1', port: 7890, users: [], udp: true }], overlay_bytes: 0 }
+  };
+  const { frame, header } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload }) => {
+    if (kind === 'resources' && name === 'profiles') return key ? records[key] : { records: Object.values(records) };
+    if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    if (kind !== 'actions') return undefined;
+    if (name === 'core_form') return { result: forms[payload.key] || { mode: 'empty' } };
+    if (name === 'health_status') return { result: { items: [] } };
+    if (name === 'upstream_interfaces') return { result: { items: [{ name: 'eth0', kind: 'ether', up: true, addresses: ['192.0.2.9/24'] }] } };
+    if (name === 'inspect') return { result: { key: payload.key, phase: 'applied', interface: 'veervpn3' } };
+    if (name === 'steering_get') return { result: { plan: { interfaces: [], bypass: [], rules: [] }, exits: [], targets: [], interfaces: [], missing: [], active: false, steer_interfaces: [] } };
+    return undefined;
+  }, 'en-US');
+  const card = (name) => frame.locator('.vpn-outlet').filter({ has: frame.getByRole('heading', { name, exact: true }) });
+  const editor = frame.locator('.vpn-editor');
+  const title = editor.locator('h2').first();
+  const nodes = frame.getByLabel('Node', { exact: true });
+  let confirms = 0;
+  page.on('dialog', () => {});
+  const countConfirm = () => page.locator('#confirmMessage').isVisible().then((shown) => { if (shown) confirms++; return shown; });
+
+  await card('hk').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(title).toHaveText('Edit outlet · hk');
+  await expect(nodes.locator('option')).toHaveCount(2);
+  await expect(nodes).toHaveValue('1');
+  await expect(editor.locator('.vpn-inbound')).toHaveCount(1);
+  // Another outlet replaces the form: no node, listener or field of the previous one is left.
+  await card('jp').getByRole('button', { name: 'Edit', exact: true }).click();
+  expect(await countConfirm()).toBe(false);
+  await expect(title).toHaveText('Edit outlet · jp');
+  await expect(editor.locator('.vpn-inbound')).toHaveCount(0);
+  await expect(frame.getByLabel('Core configuration', { exact: true })).toHaveValue('native');
+  await expect(frame.getByLabel('Outbound interface', { exact: true })).toHaveValue('eth0');
+  // jp is running: its type and role stay, and the editor says why.
+  await expect(editor.getByRole('button', { name: 'Mihomo', exact: true })).toBeDisabled();
+  await expect(editor.getByRole('button', { name: 'Service only', exact: true })).toBeDisabled();
+  await expect(editor.locator('.vpn-type-lock')).toBeVisible();
+  // An unsaved change asks before another outlet is opened; Stay keeps it.
+  await frame.getByLabel('Outbound interface', { exact: true }).fill('eth9');
+  await card('srv').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(title).toHaveText('Edit outlet · jp');
+  await expect(frame.getByLabel('Outbound interface', { exact: true })).toHaveValue('eth9');
+  await card('srv').getByRole('button', { name: 'Edit', exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(title).toHaveText('Edit outlet · srv');
+  await expect(frame.getByLabel('Listen port (UDP)', { exact: true })).toHaveValue('51999');
+  await expect(frame.getByLabel('Address for clients', { exact: true })).toHaveValue('vpn.example.com');
+  await expect(editor.locator('.vpn-type-lock')).toBeHidden();
+  await card('wg_exit').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(title).toHaveText('Edit outlet · wg_exit');
+  await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('10.77.0.1/32, ' + fullV6);
+  await expect(frame.getByLabel('Peer endpoint').first()).toHaveValue('[2001:db8::2]:51820');
+  await card('svc').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(title).toHaveText('Edit outlet · svc');
+  await expect(editor.getByRole('button', { name: 'Service only', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(editor.locator('.vpn-inbound')).toHaveCount(1);
+  await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveCount(0);
+  await card('corp').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(frame.getByLabel('TUN interface', { exact: true })).toHaveValue('tun7');
+
+  // A new outlet starts from the defaults; trying types and roles asks nothing until something is typed.
+  await header.getByRole('button', { name: 'New outlet', exact: true }).click();
+  await expect(title).toHaveText('New outlet');
+  await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('');
+  await expect(frame.getByLabel('Peer endpoint')).toHaveCount(1);
+  await expect(frame.getByLabel('Peer endpoint')).toHaveValue('');
+  // The new outlet's editor comes first, above the cards.
+  expect(await frame.locator('.vpn-list').evaluate((list) => list.firstElementChild.classList.contains('vpn-editor'))).toBe(true);
+  for (const [type, heading] of [['Mihomo', 'Mihomo proxy outlet'], ['sing-box', 'sing-box proxy outlet'], ['Xray', 'Xray proxy outlet'], ['External TUN', 'Attach an existing TUN'], ['WireGuard', 'WireGuard connection']]) {
+    await editor.getByRole('button', { name: type, exact: true }).click();
+    await expect(editor.locator('.vpn-title-row h3').first()).toHaveText(heading);
+    await expect(page.locator('#confirmMessage')).toBeHidden();
+  }
+  await editor.getByRole('button', { name: 'WireGuard server', exact: true }).click();
+  await expect(frame.getByLabel('Listen port (UDP)', { exact: true })).toHaveValue('51820');
+  await editor.getByRole('button', { name: 'Exit', exact: true }).click();
+  await expect(frame.getByLabel('Peer endpoint')).toHaveCount(1);
+  await editor.getByRole('button', { name: 'sing-box', exact: true }).click();
+  await editor.getByRole('button', { name: 'Service only', exact: true }).click();
+  await expect(editor.locator('.vpn-title-row h3').first()).toHaveText('sing-box service');
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+  // Typed data is not dropped silently: switching the type now asks first.
+  await editor.getByRole('button', { name: 'WireGuard', exact: true }).click();
+  await frame.getByLabel('Local WireGuard address', { exact: true }).fill('10.88.0.1/32');
+  await editor.getByRole('button', { name: 'Mihomo', exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(editor.locator('.vpn-title-row h3').first()).toHaveText('Mihomo proxy outlet');
+  await editor.getByRole('button', { name: 'WireGuard', exact: true }).click();
+  await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('');
+  await expectCleanLayout(page, frame, 'new outlet editor');
+  await page.screenshot({ path: testInfo.outputPath('vpn-new-outlet.png'), fullPage: true });
+});

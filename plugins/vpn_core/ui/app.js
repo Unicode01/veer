@@ -34,9 +34,15 @@
   }
   function area(label) { return bind(h('textarea',{className:F.classes.input+' vpn-json',attrs:{spellcheck:'false'}}),'aria-label',label); }
   function option(value,label) { return bind(h('option',{attrs:{value}}),'text',label); }
-  function field(label,el,help,wide) { return h('label',{className:F.classes.field+(wide?' vpn-wide':'')},[node('span','',label),el,help?node('span','vpn-field-help',help):null]); }
+  // Help text sits behind the host's "?" beside its label (a title on older hosts); the control keeps its own aria-label.
+  function tip(text) { return F.tip?bind(F.tip(),'aria-label',text):bind(h('span',{className:'veer-tip',text:'?'}),'title',text); }
+  // The dashboard scrolls, not the page: the host brings a part of it into view.
+  function reveal(el,block) { if (F.scrollIntoView) F.scrollIntoView(el,{block});else el.scrollIntoView({block:block || 'nearest'}); }
+  function label(text,help) { return h('span',{className:'vpn-label'},[node('span','',text),help?tip(help):null]); }
+  function titleRow(tag,text,help,headClass) { return h('div',{className:'vpn-title-row'},[node(tag,headClass || 'vpn-section-title veer-section-title',text),help?tip(help):null]); }
+  function field(label_,el,help,wide) { return h('label',{className:F.classes.field+(wide?' vpn-wide':'')},[label(label_,help),el]); }
   function checkbox(label,checked) { const el=h('input',{attrs:{type:'checkbox'}});el.checked=!!checked;return bind(el,'aria-label',label); }
-  function checkField(label,el,help) { return h('div',{className:F.classes.field+' vpn-check'},[h('label',{className:'vpn-check-row'},[el,node('span','',label)]),help?node('span','vpn-field-help',help):null]); }
+  function checkField(text,el,help) { return h('div',{className:F.classes.field+' vpn-check'},[h('div',{className:'vpn-check-line'},[h('label',{className:'vpn-check-row'},[el,node('span','',text)]),help?tip(help):null])]); }
   // A select whose options are rebuilt with the text of the current locale.
   function choice(label,options,value,change) {
     const el=h('select',{className:F.classes.input},options.map(([v,text])=>h('option',{attrs:{value:v},text})));
@@ -84,7 +90,7 @@
     busy=true; controlNodes().forEach(el => {el.disabled=true;});
     try { await task(); }
     catch (error) { showError(F.errorText(error)); }
-    finally { busy=false;controlNodes().forEach(el => {el.disabled=false;});lockWrites();keyInput.readOnly=editing;renderProxyMode();F.requestResize(); }
+    finally { busy=false;controlNodes().forEach(el => {el.disabled=false;});lockWrites();lockTypes();keyInput.readOnly=editing;renderProxyMode();F.requestResize(); }
   }
   function button(text,task,secondary) { return bind(F.button('',() => run(task),secondary),'text',text); }
   // Read-only mode (VeerPluginHost.readOnly): the host refuses every change from
@@ -164,7 +170,7 @@
   // uplink and the selected node is reached through the last (see share.js).
   const viaSelects=[0,1].map(i=>bind(h('select',{className:F.classes.input}),'aria-label',L(i?'field.via.second':'field.via.first')));
   const viaPath=h('span',{className:'vpn-field-help vpn-via-path'}), viaSecond=field(L('field.via.second'),viaSelects[1]);
-  const viaPanel=h('div',{className:'vpn-via'},[h('div',{className:'vpn-fields'},[field(L('field.via.first'),viaSelects[0]),viaSecond]),viaPath]);
+  const viaPanel=h('div',{className:'vpn-via'},[h('div',{className:'vpn-fields'},[field(L('field.via.first'),viaSelects[0],L('field.via.help')),viaSecond]),viaPath]);
   function currentVia() {return viaSelects.map(select=>select.value).filter(v=>v!=='').map(Number);}
   function renderVia(via) {
     const selectedNode=Number(nodeSelect.value);
@@ -181,7 +187,9 @@
     viaPanel.hidden=nodeNames.length<2;
     viaSecond.hidden=!via.length || nodeNames.length<3;
     const target=nodeNames[selectedNode];
-    viaPath.textContent=via.length && target?T('field.via.path',{path:[upstream.value.trim() || T('field.via.uplink'),...via.map(i=>nodeNames[i].name),target.name,T('field.via.target')].join(' → ')}):T('field.via.help');
+    // The chain in use stays in view; how chaining works is behind the "?".
+    viaPath.textContent=via.length && target?T('field.via.path',{path:[upstream.value.trim() || T('field.via.uplink'),...via.map(i=>nodeNames[i].name),target.name,T('field.via.target')].join(' → ')}):'';
+    viaPath.hidden=!viaPath.textContent;
     F.requestResize();
   }
   viaSelects.forEach(select=>select.addEventListener('change',()=>renderVia()));
@@ -276,7 +284,8 @@
     refill(overlayPanel,
       node('h4','vpn-section-title veer-section-title',T('overlay.ruleBuilder')),
       builder,
-      field(T('field.overlay'),overlayInput,overlayBytes?T('field.overlay.saved',{bytes:overlayBytes}):T('field.overlay.help')),
+      // What is saved stays in view; how an overlay merges is behind the "?".
+      h('label',{className:F.classes.field},[label(T('field.overlay'),T('field.overlay.help')),overlayInput,overlayBytes?node('span','vpn-field-help',T('field.overlay.saved',{bytes:overlayBytes})):null]),
       overlayBytes?checkField(T('field.overlay.clear'),clearOverlay):null);
   }
 
@@ -341,7 +350,7 @@
     const extra=[];
     if (v.type==='wireguard') {
       const key=keyPair(linked(T('inbound.wgKey'),v.wg,'private_key','password',kept(v.saved.wg)),false,v.wg.public);
-      fields.push(h('label',{className:F.classes.field},[node('span','',T('inbound.wgKey')),...key,node('span','vpn-field-help',T('inbound.wgKey.help'))]),
+      fields.push(h('label',{className:F.classes.field},[label(T('inbound.wgKey'),T('inbound.wgKey.help')),...key]),
         field(T('inbound.wgAddress'),linked(T('inbound.wgAddress'),v.wg,'address','text','10.67.0.1/24')),field(T('field.mtu'),linked(T('field.mtu'),v.wg,'mtu','number')));
       extra.push(h('div',{className:'vpn-users'},[node('h4','vpn-subhead',T('inbound.wgPeers')),...v.wg.peers.map((p,i)=>h('div',{className:'vpn-user'},[
         field(T('inbound.wgPeerName'),linked(T('inbound.wgPeerName'),p,'name')),field(T('peer.publicKey.label'),linked(T('peer.publicKey.label'),p,'public_key')),
@@ -353,8 +362,7 @@
       fields.push(field(T('inbound.method'),choice(T('inbound.method'),ssMethods.map(m=>[m,m]),v.method,value=>{v.method=value;inboundsTouched=dirty=true;})),
         field(T('inbound.password'),generated(secret,()=>ssKey(v.method)),T('inbound.ss.help')));
     } else {
-      extra.push(h('div',{className:'vpn-users'},[node('h4','vpn-subhead',T('inbound.users')),
-        ['socks','http','mixed'].includes(v.type)?node('p','vpn-field-help',T('inbound.users.optional')):null,
+      extra.push(h('div',{className:'vpn-users'},[titleRow('h4',T('inbound.users'),['socks','http','mixed'].includes(v.type)?T('inbound.users.optional'):null,'vpn-subhead'),
         ...v.users.map((u,i)=>h('div',{className:'vpn-user'},[
           field(T('inbound.userName'),linked(T('inbound.userName'),u,'name','text','user'+(i+1))),
           kinds.uuid.includes(v.type)?field('UUID',generated(linked('UUID',u,'uuid','text',kept(u.has_uuid)),uuid)):null,
@@ -380,8 +388,7 @@
         field(T('inbound.key'),linkedArea(T('inbound.key'),t,'key',kept(v.saved.key) || '-----BEGIN PRIVATE KEY-----'),T('inbound.key.help'),true));
       if (t.mode==='reality') tls.push(field(T('inbound.serverName'),linked(T('inbound.serverName'),t,'server_name','text','www.example.com'),T('inbound.reality.help')),
         field(T('inbound.handshake'),linked(T('inbound.handshake'),t,'handshake','text',(t.server_name || 'www.example.com')+':443')),
-        h('label',{className:F.classes.field},[node('span','',T('inbound.realityKey')),...keyPair(linked(T('inbound.realityKey'),t,'private_key','password',kept(v.saved.private_key)),true,t.public),
-          node('span','vpn-field-help',T('inbound.realityKey.help'))]),
+        h('label',{className:F.classes.field},[label(T('inbound.realityKey'),T('inbound.realityKey.help')),...keyPair(linked(T('inbound.realityKey'),t,'private_key','password',kept(v.saved.private_key)),true,t.public)]),
         field(T('inbound.shortIds'),linked(T('inbound.shortIds'),t,'short_ids','text','0123456789abcdef'),T('inbound.shortIds.help')));
       // REALITY runs over plain TCP.
       if (kinds.ws.includes(v.type) && t.mode!=='reality') {
@@ -459,7 +466,7 @@
     field(L('field.wanAddress.optional'),wanAddressInput,L('field.wanAddress.help'),true)
   ]);
   const wgImport=h('details',{className:'vpn-advanced'},[
-    node('summary',null,L('wg.import')),node('p','vpn-subtle',L('wg.import.intro')),importConfig,
+    h('summary',{},[node('span','',L('wg.import')),tip(L('wg.import.intro'))]),importConfig,
     button(L('wg.import.action'),async () => {
       const imported=M.importWG(importConfig.value);
       fill({...imported.profile,slot:Number(slotInput.value)},false);
@@ -526,7 +533,7 @@
         if (id===currentRole) return;
         const status=statuses[selected()];
         if (editing && status && !['down','deleted'].includes(status.phase)) throw new Error(T('error.teardownFirst'));
-        currentRole=id;dirty=true;
+        currentRole=id;dirty=dirty || editing;
         if (id==='exit' && currentDriver==='wireguard' && !peers.length) addPeer();
         renderDriver();
       },true);
@@ -544,33 +551,28 @@
     slotField.hidden=!exit;mtuField.hidden=currentRole==='service';
     driverSpecific.replaceChildren();
     if (currentDriver==='wireguard' && currentRole==='server') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
-      node('h3','vpn-section-title veer-section-title',T('server.title')),
-      node('p','vpn-subtle',T('server.intro')),
+      titleRow('h3',T('server.title'),T('server.intro')+'\n'+T('server.clientsHint')),
       h('div',{className:'vpn-fields'},[
         field(T('field.serverPort'),serverPort,T('field.serverPort.help')),field(T('field.serverAddresses'),serverAddresses,T('field.serverAddresses.help')),
         field(T('field.endpointHost'),endpointHost,T('field.endpointHost.help')),field(T('field.clientDNS'),clientDNS,T('field.clientDNS.help')),
-        field(T('field.clientAllowed'),clientAllowed,T('field.clientAllowed.help')),checkField(T('field.masquerade'),masquerade,T('field.masquerade.help'))]),
-      node('p','vpn-field-help',T('server.clientsHint'))
+        field(T('field.clientAllowed'),clientAllowed,T('field.clientAllowed.help')),checkField(T('field.masquerade'),masquerade,T('field.masquerade.help'))])
     ]));
     else if (currentDriver==='wireguard') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
-      node('h3','vpn-section-title veer-section-title',T('wg.title')),
-      node('p','vpn-subtle',T('wg.intro')),wgImport,
+      titleRow('h3',T('wg.title'),T('wg.intro')),wgImport,
       h('div',{className:'vpn-fields'},[
         field(T('field.wgAddress'),addressInput,T('field.wgAddress.help')),
         field(T('field.localPrivateKey'),privateKey,T('field.localPrivateKey.help'))]),
       h('div',{className:'vpn-subsection'},[node('h3','vpn-section-title veer-section-title',T('wg.peers')),peerList,button(T('peer.add'),async () => {if(peers.length>=8)throw new Error(T('error.maxPeers'));addPeer();dirty=true;},true)])
     ]));
     else if (currentDriver==='tun') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
-      node('h3','vpn-section-title veer-section-title',T('tun.title')),
-      node('p','vpn-subtle',T('tun.intro')),
+      titleRow('h3',T('tun.title'),T('tun.intro')),
       h('div',{className:'vpn-fields'},[field(T('field.tunName'),tunName,T('field.tunName.help')),field(T('field.tunAliasShort'),tunAlias,T('field.tunAlias.help'))])
     ]));
     else {
       const name=M.drivers[currentDriver].name, service=currentRole==='service', yaml=currentDriver==='mihomo';
       coreConfig.setAttribute('aria-label',T(yaml?'field.nativeConfigYAML':'field.nativeConfig',{name}));
       driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
-        node('h3','vpn-section-title veer-section-title',T(service?'service.title':'proxy.title',{name})),
-        node('p','vpn-subtle',T(service?'service.intro':'proxy.intro')),
+        titleRow('h3',T(service?'service.title':'proxy.title',{name}),T(service?'service.intro':'proxy.intro')),
         h('div',{className:'vpn-fields'},[
           field(T(service?'field.upstream.optional':'field.upstream'),upstream,T(service?'field.upstream.serviceHelp':'field.upstream.help'),currentDriver!=='sing_box'),upstreamList,upstreamIPList,
           currentDriver==='sing_box'?field(T('field.upstreamIP.optional'),upstreamIP,T('field.upstreamIP.help')):null,
@@ -578,15 +580,15 @@
         ]),
         linksPanel,inboundPanel,
         h('details',{className:'vpn-advanced vpn-proxy-advanced'},[
-          node('summary',null,T('proxy.advanced')),field(T('field.configMode'),configMode),routingPanel,overlayPanel,nativePanel
+          h('summary',{},[node('span','',T('proxy.advanced')),tip(T('proxy.routingIntro'))]),field(T('field.configMode'),configMode),routingPanel,overlayPanel,nativePanel
         ]),
-        h('div',{className:'vpn-check-bar'},[node('p','vpn-field-help',T('proxy.storageHint')),actions([checkButton])])
+        h('div',{className:'vpn-check-bar'},[actions([checkButton,tip(T('proxy.storageHint'))])])
       ]));
       renderLinks();
-      inboundPanel.replaceChildren(node('h3','vpn-section-title veer-section-title',T('inbound.title')),node('p','vpn-subtle',T('inbound.intro')),inboundList,
+      inboundPanel.replaceChildren(titleRow('h3',T('inbound.title'),T('inbound.intro')),inboundList,
         actions([button(T('inbound.add'),async()=>addInbound(),true)]));
       renderInbounds();
-      routingPanel.replaceChildren(node('p','vpn-subtle',T('proxy.routingIntro')),
+      routingPanel.replaceChildren(
         h('div',{className:'vpn-fields'},[field(T('field.directCIDRs'),directCIDRs,T('field.directCIDRs.help')),field(T('field.directDomainsLong'),directDomains,T('field.directDomains.help')),
           field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))])
       );
@@ -595,19 +597,44 @@
       loadUpstreams();
       renderProxyMode();
     }
+    lockTypes();
+  }
+  // A running outlet keeps its type and role: the other choices are off, and the editor says why.
+  function lockTypes() {
+    const status=editing?statuses[keyInput.value.trim()]:null, locked=!!(status && !['down','deleted'].includes(status.phase));
+    typeLock.hidden=!locked;
+    Object.keys(driverButtons).forEach(id=>{driverButtons[id].disabled=locked && id!==currentDriver;});
+    roleRow.querySelectorAll('button').forEach(el=>{el.disabled=locked && el.getAttribute('aria-pressed')!=='true';});
   }
   async function openEditor(record) {
-    if (dirty && !await F.confirm({title:T('confirm.leave.title'),message:T('confirm.leave.message'),confirmText:T('confirm.leave.confirm'),cancelText:T('confirm.leave.cancel')})) return;
-    editing=!!record;savedDriver=record?(record.data.driver || 'wireguard'):'';keyInput.readOnly=editing;
-    const next=record ? {key:record.key,...record.data} : M.allocation(records);
-    keyInput.value=next.key;
-    fill(record ? record.data : {driver:'wireguard',slot:next.slot,mtu:1420,addresses:[],listen_port:0,peers:[{allowed_ips:['0.0.0.0/0'],keepalive:25}],remote_routes:[]});
-    if(record && M.cores.includes(currentDriver)) {
-      const response=await F.action('core_form',{key:record.key});proxyForm(response.result||{mode:'empty'});
-      if(storedMode==='native')driverSpecific.querySelector('details').open=true;
+    const key=record?record.key:'';
+    // Edit on the card of the outlet being edited closes the editor; New outlet goes back to an open new draft.
+    if (panelKind==='editor' && (record?panelFor===key:!editing)) {
+      if (!record) {reveal(editor);return;}
+      if (dirty && !await F.confirm({title:T('confirm.discard.title'),message:T('confirm.discard.message'),confirmText:T('confirm.discard.confirm'),cancelText:T('confirm.discard.cancel')})) return;
+      closePanel();return;
+    }
+    const seq=await switchPanel('editor',key);
+    if (!seq) return;
+    try {
+      editing=!!record;savedDriver=record?(record.data.driver || 'wireguard'):'';keyInput.readOnly=editing;
+      advanced.open=false;wgImport.open=false;importConfig.value='';
+      const next=record ? {key:record.key,...record.data} : M.allocation(records);
+      keyInput.value=next.key;
+      fill(record ? record.data : {driver:'wireguard',slot:next.slot,mtu:1420,addresses:[],listen_port:0,peers:[{allowed_ips:['0.0.0.0/0'],keepalive:25}],remote_routes:[]});
+      if(record && M.cores.includes(currentDriver)) {
+        const response=await F.action('core_form',{key:record.key});
+        // Another outlet was opened meanwhile: its form stays as it is.
+        if (seq!==panelSeq) return;
+        proxyForm(response.result||{mode:'empty'});
+        if(storedMode==='native')driverSpecific.querySelector('details').open=true;
+      }
+    } catch (error) {
+      if (seq===panelSeq) closePanel();
+      throw error;
     }
     if (editing) setMessage(editorTitle,'editor.edit',{key:record.key});else setMessage(editorTitle,'editor.new');
-    editor.hidden=false;createOutletButton.classList.add('secondary');list.hidden=!records.length;dirty=false;message('');editor.scrollIntoView({block:'start',behavior:'smooth'});
+    createOutletButton.classList.add('secondary');dirty=false;message('');lockTypes();placePanel();reveal(editor);
   }
   const types=h('div',{className:'vpn-types'},Object.keys(M.drivers).map(id => {
     const driver=M.drivers[id];
@@ -618,7 +645,8 @@
       if (dirty && !await F.confirm({title:T('confirm.switch.title'),message:T('confirm.switch.message'),confirmText:T('confirm.switch.confirm'),cancelText:T('action.cancel')})) return;
       const slot=Number(slotInput.value)||1;
       fill({driver:id,slot,mtu:1420,peers:id==='wireguard'?[{allowed_ips:['0.0.0.0/0'],keepalive:25}]:undefined});
-      dirty=true;
+      // A new outlet only shows the defaults of the other type; a saved one has changed.
+      dirty=editing;
     },true);
     el.className='vpn-type';bind(el,'aria-label',()=>driver.name);el.append(node('strong','',()=>driver.name),node('span','',()=>driver.description));driverButtons[id]=el;return el;
   }));
@@ -710,19 +738,20 @@
     privateKey.value='';coreConfig.value='';shareLinks.value='';importConfig.value='';overlayInput.value='';peers.forEach(p=>{p.psk.value='';});
     inbounds=[];inboundsTouched=false;inboundList.replaceChildren();
   }
+  const typeLock=setMessage(h('p',{className:'vpn-pending vpn-type-lock',attrs:{hidden:true}}),'editor.typeLocked');
   editor.append(
     h('div',{className:'vpn-heading'},[editorTitle,button(L('editor.close'),async () => {
       if(dirty && !await F.confirm({title:T('confirm.discard.title'),message:T('confirm.discard.message'),confirmText:T('confirm.discard.confirm'),cancelText:T('confirm.discard.cancel')}))return;
-      clearSecrets();dirty=false;editor.hidden=true;list.hidden=false;createOutletButton.classList.remove('secondary');
-    },true)]),types,roleRow,
+      closePanel();
+    },true)]),types,roleRow,typeLock,
     h('div',{className:'vpn-fields'},[field(L('field.key'),keyInput,L('field.key.help'))]),
     driverSpecific,advanced,
-    h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',L('editor.saveHint')),actions([writeButton(L('editor.saveDraft'),()=>save(false),true),writeButton(L('editor.saveApply'),()=>save(true))])])
+    h('div',{className:'vpn-savebar'},[actions([tip(L('editor.saveHint')),writeButton(L('editor.saveDraft'),()=>save(false),true),writeButton(L('editor.saveApply'),()=>save(true))])])
   );
   editor.addEventListener('input',()=>{dirty=true;});
   const detailPanel=h('section',{className:F.classes.card+' vpn-panel vpn-details',attrs:{hidden:true}}), detailOutput=h('pre',{className:'vpn-raw'}), detailBody=h('div',{className:'vpn-detail-body'});
   const detailTitle=setMessage(h('h2'),'details.title');
-  detailPanel.append(h('div',{className:'vpn-heading'},[detailTitle,button(L('details.close'),async()=>{detailPanel.hidden=true;detailKey='';shownConfig=null;detailOutput.textContent='';detailBody.replaceChildren();},true)]),detailBody,detailOutput);
+  detailPanel.append(h('div',{className:'vpn-heading'},[detailTitle,button(L('details.close'),async()=>closePanel(),true)]),detailBody,detailOutput);
   function pill(text,tone) { return h('span',{className:F.classes.status,attrs:{'data-tone':tone},text}); }
   const healthPhases={unknown:['health.unknown','off'],checking:['health.checking','off'],healthy:['health.healthy','live'],unhealthy:['health.unhealthy','error'],stale:['health.stale','warn'],unavailable:['health.unavailable','']};
   // Results carry a reason code; the runtime's own text is the fallback for unknown reasons.
@@ -955,7 +984,7 @@
   async function showClientConfig(key,publicKey) {
     const response=await F.action('wg_peer_config',{key,public_key:publicKey});
     shownConfig={key,public_key:publicKey,...(response && response.result || {})};
-    renderClientConfig();clientConfig.scrollIntoView({block:'nearest',behavior:'smooth'});
+    renderClientConfig();reveal(clientConfig);
   }
   function qrElement(text) {
     const ns='http://www.w3.org/2000/svg', q=Q.encode(text), n=q.size+8, svg=document.createElementNS(ns,'svg'), make=(tag,attrs)=>{
@@ -1032,7 +1061,15 @@
     F.requestResize();
   }
   async function showDetails(key,logs) {
-    const value=await F.action(logs?'core_logs':'inspect',{key}), record=records.find(r=>r.key===key);
+    const kind=logs?'logs':'details';
+    if (panelKind===kind && panelFor===key) {closePanel();return;}
+    const seq=await switchPanel(kind,key);
+    if (!seq) return;
+    let value;
+    try {value=await F.action(logs?'core_logs':'inspect',{key});}
+    catch (error) {if(seq===panelSeq)closePanel();throw error;}
+    if (seq!==panelSeq) return;
+    const record=records.find(r=>r.key===key);
     setMessage(detailTitle,logs?'details.logs':M.role(record && record.data)==='server'?'details.clients':'details.runtime',{key});
     if (detailKey!==key) shownConfig=null;
     if (logs) {
@@ -1042,8 +1079,8 @@
     } else {
       stopLogsPoll();logsKey='';logsCursor='';logsNodes=null;detailKey=key;runtime[key]=value.result || value;detailOutput.hidden=true;detailOutput.textContent='';renderDetails(key);
     }
-    detailPanel.hidden=false;
-    detailPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
+    placePanel();
+    reveal(detailPanel);
   }
 
   // The core's control API (Mihomo, sing-box): reads and delay tests go
@@ -1058,8 +1095,8 @@
       if (document.visibilityState!=='hidden' && apiState && !apiPanel.hidden) refreshApiConnections(apiState.key).catch(()=>{});
     },2000);
   }
-  apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),()=>openApi(apiState.key),true),
-    button(L('api.close'),async()=>{stopApiPoll();apiPanel.hidden=true;apiState=null;apiConnPrev=null;apiBody.replaceChildren();},true)])]),apiBody);
+  apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),()=>loadApi(apiState.key,panelSeq),true),
+    button(L('api.close'),async()=>closePanel(),true)])]),apiBody);
   async function coreApi(key,method,path,extra) {
     const response=await F.action(method==='GET'?'core_api':'core_api_call',{key,method,path,...(extra || {})}), r=response && response.result || {};
     if (r.status>=400) throw new Error(T('api.status',{status:r.status}));
@@ -1088,16 +1125,25 @@
     renderApi();
   }
   async function openApi(key) {
+    if (panelKind==='api' && panelFor===key) {closePanel();return;}
+    const seq=await switchPanel('api',key);
+    if (!seq) return;
+    try {await loadApi(key,seq);}
+    catch (error) {if(seq===panelSeq)closePanel();throw error;}
+    if (seq!==panelSeq) return;
+    placePanel();startApiPoll();
+    reveal(apiPanel);
+  }
+  async function loadApi(key,seq) {
     const [version,groups,connections,rules]=await Promise.all([
       settle(coreApi(key,'GET',['version'])),
       settle(apiGroups(key)),
       settle(coreApi(key,'GET',['connections'])),
       settle(coreApi(key,'GET',['rules']))
     ]);
+    if (seq!==panelSeq) return;
     apiState={key,version,groups,connections,rules,connAt:Date.now(),delays:apiState && apiState.key===key?apiState.delays:{},testingGroup:''};
     setMessage(apiTitle,'api.title',{key});renderApi();
-    apiPanel.hidden=false;startApiPoll();
-    apiPanel.scrollIntoView({block:'nearest',behavior:'smooth'});
   }
   function delayTone(ms) {
     if (typeof ms!=='number' || ms<=0) return 'error';
@@ -1144,7 +1190,7 @@
     const isSelector=/^selector$/i.test(g.type || '');
     const change=writeButton(T('api.switch'),async()=>{
       await coreApi(key,'PUT',['proxies',g.name],{body:{name:select.value}});
-      say('api.switched',{group:g.name,node:select.value});await openApi(key);
+      say('api.switched',{group:g.name,node:select.value});await loadApi(key,panelSeq);
     },true);
     change.hidden=!isSelector;
     const testOne=button(T('api.delay'),async()=>{
@@ -1164,7 +1210,7 @@
       ]);
       chip.disabled=!isSelector || readOnly();
       if (isSelector && !readOnly()) chip.addEventListener('click',()=>{
-        coreApi(key,'PUT',['proxies',g.name],{body:{name}}).then(()=>{say('api.switched',{group:g.name,node:name});return openApi(key);}).catch(notifyError);
+        coreApi(key,'PUT',['proxies',g.name],{body:{name}}).then(()=>{say('api.switched',{group:g.name,node:name});return loadApi(key,panelSeq);}).catch(notifyError);
       });
       return chip;
     }));
@@ -1174,7 +1220,7 @@
   }
   function apiConnection(key,c) {
     const m=c.metadata || {}, target=(m.host || m.destinationIP || '?')+(m.destinationPort?':'+m.destinationPort:'');
-    const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await openApi(key);},true);
+    const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await loadApi(key,panelSeq);},true);
     const ruleText=[c.rule,c.rulePayload].filter(Boolean).join(': ');
     let ratePart='';
     if (apiConnPrev && apiConnPrev.dt>0) {
@@ -1227,7 +1273,7 @@
       if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.slice(0,30).map(c=>apiConnection(key,c))));
       if (allOpen.length || r.truncated) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
         if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
-        await coreApi(key,'DELETE',['connections']);say('api.closed');await openApi(key);
+        await coreApi(key,'DELETE',['connections']);say('api.closed');await loadApi(key,panelSeq);
       },true))]));
     }
 
@@ -1239,7 +1285,7 @@
       const q=apiFilter.trim().toLowerCase();
       const shown=q?allRules.filter(x=>[x.type,x.payload,x.proxy].join(' ').toLowerCase().includes(q)):allRules;
       parts.push(node('p','vpn-subtle',shown.length?T('api.ruleCount',{count:shown.length}):T('api.noRules')));
-      if (shown.length) parts.push(monoColumns(F.table(['Type','Payload','Proxy'],shown.slice(0,40).map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
+      if (shown.length) parts.push(monoColumns(F.table([T('api.rules.type'),T('api.rules.payload'),T('api.rules.proxy')],shown.slice(0,40).map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
     }
     apiBody.replaceChildren(...parts);F.requestResize();
   }
@@ -1258,10 +1304,11 @@
     await reload();
   }
   function renderList() {
-    count.textContent=String(records.length);list.replaceChildren();slots.clear();renderKpis();list.className=records.length?'vpn-list':'';list.hidden=!records.length && !editor.hidden;
+    // The open panel stays where it is, so a refresh never takes the focus out of the editor.
+    count.textContent=String(records.length);[...list.children].forEach(el=>{if(!panels.includes(el))el.remove();});slots.clear();renderKpis();list.className=records.length?'vpn-list':'';
     if (!records.length) {list.appendChild(h('div',{className:'veer-empty vpn-empty'},[
       node('div','vpn-icon','↗'),node('h2','',T('list.emptyTitle')),node('p','',T('list.emptyBody')),writeButton(T('list.create'),()=>openEditor(),true)
-    ]));return;}
+    ]));placePanel();return;}
     records.forEach(record=>{
       const profile=record.data, driver=M.drivers[profile.driver || 'wireguard'] || {name:profile.driver,short:'?'}, status=statuses[record.key] || {};
       const kind=M.role(profile), exit=kind==='exit', server=kind==='server', core=M.cores.includes(profile.driver);
@@ -1290,8 +1337,8 @@
       const remove=writeButton(T('list.delete'),async()=>{
         if (!await F.confirm({title:T('confirm.delete.title',{key:record.key}),message:T('confirm.delete.message'),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
         await F.action('delete_profile',{key:record.key});
-        if(editing && keyInput.value===record.key) {editor.hidden=true;editing=false;dirty=false;original={};}
-        detailPanel.hidden=true;detailKey='';await reload();say('list.deleted',{key:record.key});
+        if(panelFor===record.key || (panelKind==='editor' && editing && keyInput.value===record.key)) {dirty=false;closePanel();editing=false;original={};}
+        await reload();say('list.deleted',{key:record.key});
       },true);
       const teardown=applied || status.phase==='error' || status.phase==='failed'?writeButton(T('list.teardown'),async()=>{
         if (!await F.confirm({title:T('confirm.teardown.title',{key:record.key}),message:T('confirm.teardown.message'),confirmText:T('list.teardown'),cancelText:T('action.cancel'),danger:true}))return;
@@ -1300,15 +1347,16 @@
       [remove,teardown].forEach(b=>{if(b)danger(b);});
       // Rarely used and destructive actions stay one click away, not beside Edit.
       const moreRow=h('div',{className:'vpn-more-actions',attrs:{hidden:!expanded.has(record.key)}},[
-        core?button(T('list.coreLogs'),async()=>{
+        core?panelButton(T('list.coreLogs'),'logs',record.key,async()=>{
+          if(panelKind==='logs' && panelFor===record.key) {closePanel();return;}
           if(await F.confirm({title:T('confirm.logs.title'),message:T('confirm.logs.message'),confirmText:T('confirm.logs.confirm'),cancelText:T('action.cancel')}))await showDetails(record.key,true);
-        },true):null,teardown,remove]);
+        }):null,teardown,remove]);
       const more=F.button(T('list.more'),()=>{
         moreRow.hidden=!moreRow.hidden;if(moreRow.hidden)expanded.delete(record.key);else expanded.add(record.key);
         more.setAttribute('aria-expanded',String(!moreRow.hidden));F.requestResize();
       },true);
       more.setAttribute('aria-expanded',String(!moreRow.hidden));
-      const card=h('article',{className:F.classes.card+' vpn-outlet'},[
+      const card=h('article',{className:F.classes.card+' vpn-outlet',attrs:{'data-key':record.key}},[
         h('div',{className:'vpn-card-top'},[h('div',{className:'vpn-card-heading'},[node('div','vpn-icon',driver.short),h('div',{},[node('h3','',record.key),
           node('p','vpn-caption',exit?driver.name:driver.name+' · '+T(server?'role.server':'role.service'))])]),pill(T(phase[0]),phase[1])]),
         stale?node('p','vpn-pending',T('list.pendingChanges')):null,
@@ -1316,18 +1364,71 @@
         status.error || status.error_code?errorView(statusError(status),'vpn-card-error'):null,
         slot.health,
         h('div',{className:'vpn-card-footer'},[
-          button(T('list.edit'),()=>openEditor(record),true),
+          panelButton(T('list.edit'),'editor',record.key,()=>openEditor(record)),
           stale || !applied?writeButton(T('list.apply'),()=>applyOutlet(record.key),true):null,
           exit && applied?button(T('list.healthCheck'),async()=>{await F.action('health_check',{key:record.key});await refreshHealth();},true):null,
-          server?button(T('list.clients'),()=>showDetails(record.key,false),true):
-            applied || status.phase==='failed' || status.phase==='error'?button(T('list.details'),()=>showDetails(record.key,false),true):null,
-          controlled?button(T('list.controlApi'),()=>openApi(record.key),true):null,
+          server?panelButton(T('list.clients'),'details',record.key,()=>showDetails(record.key,false)):
+            applied || status.phase==='failed' || status.phase==='error'?panelButton(T('list.details'),'details',record.key,()=>showDetails(record.key,false)):null,
+          controlled?panelButton(T('list.controlApi'),'api',record.key,()=>openApi(record.key)):null,
           more
         ]),moreRow
       ]);list.appendChild(card);slots.set(record.key,slot);fillRuntime(record.key);fillHealth(record.key);
     });
-    fillTargets();
+    fillTargets();placePanel();
   }
+
+  // Panels below the outlets (editor, details or logs, control API): one at a time, under the row
+  // of the card it belongs to (a new outlet's editor first), the card and its button marked open.
+  let panelSeq=0, panelKind='', panelFor='', panelWidth=0;
+  const panels=[editor,detailPanel,apiPanel];
+  const panelOf=kind=>kind==='editor'?editor:kind==='api'?apiPanel:detailPanel;
+  function panelButton(text,kind,key,task) {
+    const el=button(text,task,true);el.dataset.vpnPanel=kind;el.dataset.vpnKey=key;
+    el.setAttribute('aria-expanded',String(panelKind===kind && panelFor===key));return el;
+  }
+  function placeNotice() {
+    const open=panelKind && !outletPanel.hidden?panelOf(panelKind):null;
+    if (open===editor) editor.querySelector('.vpn-savebar').before(notice);
+    else if (open) open.firstElementChild.after(notice);
+    else if (notice.nextElementSibling!==outletPanel) outletPanel.before(notice);
+  }
+  function placePanel() {
+    const open=panelKind?panelOf(panelKind):null;
+    panels.forEach(el=>{if(el!==open){el.hidden=true;if(el.isConnected)el.remove();}});
+    list.querySelectorAll('[data-vpn-panel]').forEach(el=>el.setAttribute('aria-expanded',String(el.dataset.vpnPanel===panelKind && el.dataset.vpnKey===panelFor)));
+    const cards=[...list.querySelectorAll(':scope > .vpn-outlet')];
+    cards.forEach(el=>el.toggleAttribute('data-open',!!open && el.dataset.key===panelFor));
+    const empty=list.querySelector(':scope > .vpn-empty');
+    if (empty) empty.hidden=!!open;
+    placeNotice();
+    if (!open) {F.requestResize();return;}
+    open.hidden=false;
+    if (!open.isConnected) list.append(open);
+    // Cards move around the panel; the panel itself is never taken out of the page.
+    const card=panelFor?cards.find(el=>el.dataset.key===panelFor):null;
+    let split=0;
+    if (card) {
+      cards.forEach(el=>{if(open.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)open.before(el);});
+      split=cards.indexOf(card)+1;
+      while (split<cards.length && cards[split].offsetTop===card.offsetTop) split++;
+    }
+    for (let i=cards.length-1;i>=split;i--) open.after(cards[i]);
+    F.requestResize();
+  }
+  function closePanel() {
+    ++panelSeq;
+    if (panelKind==='api') {stopApiPoll();apiState=null;apiConnPrev=null;apiBody.replaceChildren();}
+    if (panelKind==='details' || panelKind==='logs') {stopLogsPoll();detailKey='';logsKey='';logsNodes=null;shownConfig=null;detailOutput.textContent='';detailBody.replaceChildren();}
+    if (panelKind==='editor') {clearSecrets();dirty=false;createOutletButton.classList.remove('secondary');}
+    panelKind='';panelFor='';placePanel();
+  }
+  // Closes the open panel for another; 0 when the user keeps an unsaved draft instead.
+  async function switchPanel(kind,key) {
+    if (panelKind==='editor' && dirty && !await F.confirm({title:T('confirm.leave.title'),message:T('confirm.leave.message'),confirmText:T('confirm.leave.confirm'),cancelText:T('confirm.leave.cancel')})) return 0;
+    dirty=false;closePanel();panelKind=kind;panelFor=key || '';
+    return panelSeq;
+  }
+  window.addEventListener('resize',()=>{const width=document.documentElement.clientWidth;if(width!==panelWidth){panelWidth=width;if(panelKind)placePanel();}});
   async function reload() {
     const results=await Promise.all([F.data.list('profiles'),F.data.list('status')]);
     records=Array.isArray(results[0])?results[0]:results[0].records || [];
@@ -1387,11 +1488,10 @@
       return h('label',{className:'vpn-check-row vpn-steer-iface'},[box,mono(i.name),node('span','vpn-caption',i.missing?T('steer.missing'):[i.kind,T(i.up?'field.upstream.up':'field.upstream.down')].filter(Boolean).join(' · '))]);
     }));
     refill(steerBody,
-      h('div',{className:'vpn-heading'},[node('h2','',T('steer.title')),pill(T(s.active?'steer.on':'steer.off'),s.active?'live':'off')]),
-      node('p','vpn-subtle',T('steer.intro')),
+      h('div',{className:'vpn-heading'},[titleRow('h2',T('steer.title'),T('steer.intro'),' '),pill(T(s.active?'steer.on':'steer.off'),s.active?'live':'off')]),
       s.active?node('p','vpn-status-line',T('steer.active',{interfaces:(s.steer_interfaces || []).join(', ') || '—'})):null,
       (s.missing || []).length?node('p','vpn-pending',T('steer.missingList',{names:s.missing.join(', ')})):null,
-      node('h3','vpn-section-title veer-section-title',T('steer.interfaces')),node('p','vpn-field-help',T('steer.interfaces.help')),
+      titleRow('h3',T('steer.interfaces'),T('steer.interfaces.help')),
       names.size?ifaces:node('p','vpn-subtle',T('steer.noInterfaces')),
       node('h3','vpn-section-title veer-section-title',T('steer.rules')),
       exits.length?null:node('p','vpn-pending',T('steer.noExits')),
@@ -1401,7 +1501,7 @@
         steerRules.push({match:'mac',value:'',action:'exit',exit:exits[0] || '',ipv6:'block',enabled:true,remark:''});renderSteering();
       },true)]),
       field(T('steer.bypass'),bypassInput,T('steer.bypass.help'),true),
-      h('div',{className:'vpn-savebar'},[node('span','vpn-field-help',T('steer.applyHint')),actions([writeButton(T('steer.apply'),applySteering)])])
+      h('div',{className:'vpn-savebar'},[actions([tip(T('steer.applyHint')),writeButton(T('steer.apply'),applySteering)])])
     );
     F.requestResize();
   }
@@ -1438,7 +1538,7 @@
           bytes(c.forward_bytes)+' · '+T('steer.packets',{count:c.forward_packets}),bytes(c.reply_bytes)+' · '+T('steer.packets',{count:c.reply_packets})];
       })));
     } else if (s.flow_cache==='new_flows') {
-      parts.push(node('p','vpn-field-help',T('steer.newFlowsNote')));
+      parts.push(titleRow('h3',T('steer.byRule'),T('steer.newFlowsNote')),node('p','vpn-subtle',T('steer.noStats')));
     } else {
       parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
       parts.push(node('p','vpn-subtle',T('steer.noStats')));
@@ -1590,7 +1690,7 @@
       }
       if (item.last_error) parts.push(errorView(errorInfo(item.last_error)));
       if (subPreviewKey===item.key && Array.isArray(item.nodes) && item.nodes.length) {
-        parts.push(monoColumns(F.table(['Name','Protocol','Endpoint','Drivers'],item.nodes.slice(0,50).map(n=>[
+        parts.push(monoColumns(F.table([T('sub.col.name'),T('sub.col.protocol'),T('sub.col.endpoint'),T('sub.col.drivers')],item.nodes.slice(0,50).map(n=>[
           n.name || '',n.protocol || '',(n.server || '')+':'+(n.port || ''),(n.compatible_drivers || []).join(', ')
         ])),[2]));
       }
@@ -1604,8 +1704,8 @@
     renderSubs();
   }
   subPanel.append(
-    h('div',{className:'vpn-heading'},[node('h2','',L('sub.title')),actions([writeButton(L('sub.new'),async()=>openSubEditor(null)),button(L('api.refresh'),loadSubs,true)])]),
-    node('p','vpn-subtle',L('sub.intro')),subEditorBox,subApplyBox,subBody
+    h('div',{className:'vpn-heading'},[titleRow('h2',L('sub.title'),L('sub.intro'),' '),actions([writeButton(L('sub.new'),async()=>openSubEditor(null)),button(L('api.refresh'),loadSubs,true)])]),
+    subEditorBox,subApplyBox,subBody
   );
 
   const outletTab=h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'true'}},[bind(document.createTextNode(''),'text',L('tab.outlets')),count]);
@@ -1620,10 +1720,9 @@
     if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
     if(tab==='subscriptions')loadSubs().catch(error=>showError(F.errorText(error)));
     if(tab!=='outlets'){stopApiPoll();stopLogsPoll();}
-    F.requestResize();
+    placeNotice();F.requestResize();
   }
   outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));
-  outletPanel.append(editor,detailPanel,apiPanel);
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
   const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab('outlets');await openEditor();});
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
@@ -1645,7 +1744,7 @@
     if(subsList.length) renderSubs();
     if(!detailPanel.hidden && detailKey) renderDetails(detailKey);
     renderApi();
-    lockWrites();
+    lockWrites();lockTypes();
     F.requestResize();
   }
   if (F.onLocaleChange) F.onLocaleChange(relocalize);
