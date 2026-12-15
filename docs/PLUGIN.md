@@ -595,8 +595,14 @@ async function saveProfile() {
 - `VeerPluginHost.errorText(error)`
 - `VeerPluginHost.confirm({title, message, confirmText, cancelText, danger})`
 - `VeerPluginHost.requestResize()`
+- `VeerPluginHost.tip(text)`
+- `VeerPluginHost.scrollIntoView(element, {block})`
 
 新页面优先使用 `notify` / `notifyError`，通知由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。旧 `toast` / `toastError` 仍返回 iframe 内的元素，兼容已有插件。
+
+`tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
+
+iframe 的高度跟随内容，页面自己不滚动，元素的 `scrollIntoView()` 带不动外层页面。`scrollIntoView(element, {block})` 先同步一次高度，再请宿主滚动面板，以最小距离让该元素露出在顶栏下方；元素比可视区高或 `block: "start"` 时对齐顶部。只有当前可见的插件页面会滚动。这两个方法在旧宿主上不存在，插件应先判断再调用（例如退回带 `title` 的“?”和元素自身的 `scrollIntoView`）。
 
 `headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用、隐藏状态和提示（`title`，最多 300 字符）自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
 

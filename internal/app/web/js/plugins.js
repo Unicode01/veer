@@ -1760,6 +1760,22 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   .veer-table td.veer-cell-status { display: block; grid-row: 1; grid-column: 2; justify-self: end; }
   .veer-table td.veer-cell-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 }
+/* Help tip: the "?" beside a label or title; its text shows on hover, focus or tap. */
+.veer-tip {
+  position: relative; display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
+  width: 16px; height: 16px; margin: 0 0 0 4px; padding: 0; vertical-align: middle;
+  border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius-pill); background: transparent;
+  color: var(--veer-muted); font: 600 var(--veer-fs-xs)/1 var(--veer-sans, inherit); letter-spacing: 0; text-transform: none; cursor: help;
+}
+.veer-tip::after { content: ""; position: absolute; inset: -8px; }
+.veer-tip:hover, .veer-tip[aria-describedby] { color: var(--veer-text); border-color: var(--veer-text); }
+.veer-tip:focus-visible { outline: 2px solid var(--veer-primary); outline-offset: 1px; }
+.veer-tip-box {
+  position: absolute; z-index: 60; max-width: 320px; padding: 8px 10px; pointer-events: none;
+  border: 1px solid var(--veer-border); border-radius: var(--veer-radius); background: var(--veer-surface); color: var(--veer-text);
+  box-shadow: var(--veer-shadow, 0 6px 20px rgba(0, 0, 0, .12)); font-size: var(--veer-fs-sm); font-weight: 400; line-height: 1.5;
+  letter-spacing: 0; text-transform: none; white-space: pre-line; overflow-wrap: anywhere; text-align: left;
+}
 `;  }
 
   function pluginHostComponentJS(plugin) {
@@ -1943,6 +1959,109 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       postHeight();
     });
   }
+  // The frame is as tall as its page, so only the dashboard scrolls: the page says which part
+  // of it to bring into view, right after its current height.
+  function revealElement(element, options) {
+    if (!element || typeof element.getBoundingClientRect !== 'function') return;
+    if (!window.parent || window.parent === window) {
+      if (element.scrollIntoView) element.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    var rect = element.getBoundingClientRect();
+    var y = window.scrollY || 0;
+    postHeight();
+    window.parent.postMessage({
+      type: 'veer-plugin-ui-reveal',
+      pluginId: host.pluginId,
+      top: rect.top + y,
+      bottom: rect.bottom + y,
+      block: options && options.block === 'start' ? 'start' : 'nearest'
+    }, '*');
+  }
+  // Help tips: a "?" button whose aria-label shows in one box on hover, focus or tap, kept inside the page.
+  var tipBox = null;
+  var tipFor = null;
+  function tipButton(text) {
+    var el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'veer-tip';
+    el.textContent = '?';
+    if (text != null) el.setAttribute('aria-label', String(text));
+    return el;
+  }
+  function placeTip() {
+    if (!tipFor || !tipBox) return;
+    var root = document.documentElement;
+    var width = root.clientWidth;
+    var height = Math.max(root.clientHeight, root.scrollHeight);
+    tipBox.style.maxWidth = Math.max(160, Math.min(320, width - 16)) + 'px';
+    tipBox.style.left = '0px';
+    tipBox.style.top = '0px';
+    var at = tipFor.getBoundingClientRect();
+    var box = tipBox.getBoundingClientRect();
+    var y = window.scrollY || 0;
+    var left = Math.max(8, Math.min(at.left + at.width / 2 - box.width / 2, width - box.width - 8));
+    var top = at.bottom + 6 + y;
+    if (top + box.height > height - 4 && at.top + y - box.height - 6 >= 4) top = at.top + y - box.height - 6;
+    tipBox.style.left = Math.round(left + (window.scrollX || 0)) + 'px';
+    tipBox.style.top = Math.round(top) + 'px';
+  }
+  function showTip(el) {
+    var text = el.getAttribute('aria-label') || '';
+    if (!text || !document.body) return;
+    if (!tipBox) {
+      tipBox = document.createElement('div');
+      tipBox.className = 'veer-tip-box';
+      tipBox.id = 'veer-tip-box';
+      tipBox.setAttribute('role', 'tooltip');
+    }
+    if (tipFor && tipFor !== el) tipFor.removeAttribute('aria-describedby');
+    if (!tipBox.isConnected) document.body.appendChild(tipBox);
+    tipFor = el;
+    tipBox.textContent = text;
+    tipBox.hidden = false;
+    el.setAttribute('aria-describedby', tipBox.id);
+    placeTip();
+  }
+  function hideTip() {
+    if (tipFor) tipFor.removeAttribute('aria-describedby');
+    tipFor = null;
+    if (tipBox) tipBox.hidden = true;
+  }
+  function tipOf(target) {
+    return target && target.closest ? target.closest('.veer-tip') : null;
+  }
+  document.addEventListener('mouseover', function (event) {
+    var el = tipOf(event.target);
+    if (el && el !== tipFor) showTip(el);
+  });
+  document.addEventListener('mouseout', function (event) {
+    var el = tipOf(event.target);
+    if (el && el === tipFor && !el.contains(event.relatedTarget) && document.activeElement !== el) hideTip();
+  });
+  document.addEventListener('focusin', function (event) {
+    var el = tipOf(event.target);
+    if (el) showTip(el);
+    else if (tipFor) hideTip();
+  });
+  document.addEventListener('focusout', function (event) {
+    if (event.target === tipFor) hideTip();
+  });
+  // A tap shows the tip; inside a label or summary it does not toggle the control.
+  document.addEventListener('click', function (event) {
+    var el = tipOf(event.target);
+    if (el) {
+      event.preventDefault();
+      showTip(el);
+    } else if (tipFor) hideTip();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' || !tipFor) return;
+    var el = tipFor;
+    hideTip();
+    if (el.blur) el.blur();
+  });
+  window.addEventListener('resize', placeTip);
   var rpcSeq = 0;
   var rpcEpoch = Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
   var pendingRPC = Object.create(null);
@@ -2568,6 +2687,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }).then(function (confirmed) { return confirmed === true; });
   };
   host.requestResize = scheduleHeight;
+  host.scrollIntoView = revealElement;
+  host.tip = tipButton;
   delete host.readOnly;
   Object.defineProperty(host, 'readOnly', {
     enumerable: true,
@@ -2727,6 +2848,24 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     // The first height report means the page has rendered; the host placeholder can step aside.
     if (iframe.dataset) iframe.dataset.ready = '1';
     iframe.style.height = Math.min(Math.max(value + 2, 180), 6000) + 'px';
+  }
+
+  // VeerPluginHost.scrollIntoView: scrolls the dashboard by the least amount that shows the
+  // given part of a visible plugin page below the sticky top bar (its top when it does not fit).
+  function revealPluginFrameArea(frame, data) {
+    const top = Number(data.top), bottom = Number(data.bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bottom) || bottom < top || !frame.getClientRects().length) return;
+    const rect = frame.getBoundingClientRect();
+    const bar = document.querySelector('.topbar');
+    const barBottom = bar ? Math.max(0, bar.getBoundingClientRect().bottom) : 0;
+    const viewTop = barBottom + 12, viewBottom = window.innerHeight - 12;
+    const areaTop = rect.top + Math.max(0, top), areaBottom = rect.top + Math.min(bottom, rect.height);
+    let delta = 0;
+    if (data.block === 'start' || areaTop < viewTop || areaBottom - areaTop > viewBottom - viewTop) delta = areaTop - viewTop;
+    else if (areaBottom > viewBottom) delta = areaBottom - viewBottom;
+    if (Math.abs(delta) < 1) return;
+    const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollBy({ top: delta, behavior: reduce ? 'auto' : 'smooth' });
   }
 
   function findPluginFrameBySource(source) {
@@ -3270,6 +3409,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (frame.dataset && data.pluginId && frame.dataset.pluginId && data.pluginId !== frame.dataset.pluginId) return;
     if (data.type === 'veer-plugin-ui-height') {
       setPluginFrameHeight(frame, data.height);
+      return;
+    }
+    if (data.type === 'veer-plugin-ui-reveal') {
+      revealPluginFrameArea(frame, data);
       return;
     }
     if (data.type === 'veer-plugin-rpc') {

@@ -136,6 +136,17 @@ declare global {
     }): Promise<boolean>;
     requestResize(): void;
     /**
+     * A "?" button whose aria-label (`text`) the host shows in one tooltip on
+     * hover, focus or tap. Missing on older hosts: check before calling.
+     */
+    tip(text: string): HTMLButtonElement;
+    /**
+     * Scrolls the dashboard (the frame is as tall as its page) by the least
+     * amount that shows `element` below the top bar; `block: "start"` aligns
+     * its top. Missing on older hosts: check before calling.
+     */
+    scrollIntoView(element: Element, options?: { block?: 'start' | 'nearest' }): void;
+    /**
      * Open a host page (`core:<page>`) or a plugin page (`plugin:<id>`) listed
      * in `ui.navigate` (ui.navigate.v1). Params (at most 16 string values) go
      * to the target plugin page only. Rejects when the target is not allowed,
