@@ -728,3 +728,46 @@ test('Firewall page keeps long policies, sets and logs readable and keeps unsave
   await expectCleanLayout(page, frame, 'firewall with both editors open');
   expect(writes).toEqual([]);
 });
+
+test('Router page keeps long status and steps readable, names its fields and guards unsaved edits', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const config = { key: 'default', enabled: true, data: { wan: { mode: 'pppoe', pppoe: { interface: 'enp3s0f1np1', mac_mode: 'random', username: 'user-' + longKey + '@isp.example', password: '__redacted__', service: longNode.slice(0, 40), auth: 'chap', negotiate_ipv6: true, request_pd: true } },
+    lan: { bridge: 'br-lan', ports: ['enp4s0f0np0', 'enp4s0f1np1', 'enp5s0', 'enp6s0', 'wlan0-guest'], addresses: ['192.168.100.1/24', fullV6Prefix], mtu: 1500, dns_mode: 'manual', dns_servers: ['223.5.5.5', '2400:3200:baba:0000:0000:0000:0000:0001'], protocol: 'tcp+udp+icmp' } } };
+  const step = (i, ok) => ({ name: 'lan_core.apply_bridge_member_' + longKey + '_' + i, ok, detail: ok ? 'ifindex=' + (4000 + i) + ' ' + fullV6 : '', error: ok ? '' : longError });
+  const status = { key: 'default', data: { phase: 'error', wan_mode: 'pppoe', lan_id: longKey, lan_bridge: 'br-lan', wan_egress_interface: 'pppoe-wan-tele', updated_at: new Date().toISOString(), last_error: longError,
+    steps: Array.from({ length: 8 }, (_, i) => step(i, i !== 5)), rollback_steps: [step(9, false), step(10, true)],
+    downstream: { wan_core: { phase: 'applied', interface: 'pppoe-wan-tele', parent_interface: 'enp3s0f1np1.4094' }, lan_core: { phase: 'error', interface: 'br-lan', last_error: longError },
+      egress_nat: { phase: 'applied', out_interface: 'pppoe-wan-tele', source_ip: '203.0.113.7' }, pppoe_link: { phase: 'applied', interface: 'pppoe-wan-tele', note: fullV6Prefix } } } };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name, body }) => {
+    if (kind === 'resources' && name === 'config' && method === 'GET') return config;
+    if (kind === 'resources' && name === 'status' && method === 'GET') return status;
+    if (kind === 'resources' && name === 'config') { writes.push(body); return config; }
+    if (kind === 'actions' && name === 'refresh_status') return { result: status.data };
+    return undefined;
+  }, locale);
+  const user = frame.getByLabel(text('PPPoE 用户名', 'PPPoE Username'), { exact: true });
+  await expect(user).toHaveValue(config.data.wan.pppoe.username);
+  await expect(frame.locator('.router-step')).toHaveCount(10);
+  await expectCleanLayout(page, frame, 'router with long data');
+  await page.screenshot({ path: testInfo.outputPath('router_wizard.png'), fullPage: true });
+  // A saved password is not shown, and the field says so.
+  await expect(frame.getByLabel(text('PPPoE 密码', 'PPPoE Password'), { exact: true })).toHaveAttribute('placeholder', text('已保存，留空则不变', 'saved; leave empty to keep it'));
+  // Field help opens on hover, focus or tap, not only as a mouse tooltip.
+  await expectTip(page, frame, frame.locator('.router-check-field').filter({ hasText: 'DHCPv4' }).locator('.veer-tip'), 'DHCPv4');
+  await expect(frame.getByRole('button', { name: text('NAT 协议 TCP / UDP / ICMP', 'NAT Protocol TCP / UDP / ICMP'), exact: true })).toBeVisible();
+  // An edit is unsaved until saved; Reload asks first.
+  await frame.getByLabel('LAN MTU', { exact: true }).fill('1492');
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await frame.getByRole('button', { name: text('加载', 'Load'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(frame.getByLabel('LAN MTU', { exact: true })).toHaveValue('1492');
+  await header.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].data.lan.mtu).toBe(1492);
+  await expect(frame.locator('.veer-context')).not.toContainText(text('有未保存的更改', 'Unsaved changes'));
+});

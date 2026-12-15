@@ -26,7 +26,9 @@
       display: flex; align-items: center; justify-content: flex-start; gap: 4px; min-width: 0;
       color: var(--veer-muted); font-size: var(--veer-fs-sm); font-weight: 500;
     }
-    .router-field-label > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .router-field-label > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+    .router-check-field { gap: 2px; }
+    .router-port-value { overflow-wrap: anywhere; }
     .router-hint {
       display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 16px; height: 16px;
       border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius-pill);
@@ -111,6 +113,15 @@
           'status.tearing': '拆除中',
           'status.deleted': '已拆除',
           'status.refreshing': '刷新中',
+          'status.unsaved': '有未保存的更改',
+          'confirm.discardTitle': '放弃未保存的更改？',
+          'confirm.discardMessage': '表单里的修改还没有保存，重新加载会用已保存的配置替换它们。',
+          'action.discard': '放弃并重新加载',
+          'ph.optional': '可选',
+          'ph.username': '宽带账号',
+          'ph.password': '宽带密码',
+          'ph.passwordStored': '已保存，留空则不变',
+          'ph.redirect': '留空 / prepared_l2',
           'title': 'Router',
           'desc': '单 WAN / LAN 配置入口：WAN 选择系统已有出口或 PPPoE，LAN 创建 bridge 并生成 Egress NAT。',
           'badge.control': 'control only',
@@ -223,6 +234,15 @@
           'status.tearing': 'Tearing down',
           'status.deleted': 'Deleted',
           'status.refreshing': 'Refreshing',
+          'status.unsaved': 'Unsaved changes',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'The changes in the form are not saved; reloading replaces them with the saved configuration.',
+          'action.discard': 'Discard and Reload',
+          'ph.optional': 'optional',
+          'ph.username': 'account name',
+          'ph.password': 'password',
+          'ph.passwordStored': 'saved; leave empty to keep it',
+          'ph.redirect': 'blank / prepared_l2',
           'title': 'Router',
           'desc': 'Single WAN / LAN config entry: WAN uses an existing system egress or PPPoE, LAN creates a bridge and generated Egress NAT.',
           'badge.control': 'control only',
@@ -362,13 +382,13 @@
 
       const wanMode = select([['existing', 'value.existing'], ['pppoe', 'value.pppoe']]);
       const wanEgress = mono(input('', 'eth0 / pppoe-wan'));
-      const wanSource = mono(input('', 'optional source IP'));
+      const wanSource = mono(input('', ''));
       const pppoeInterface = mono(input('', 'eth0'));
       const pppoeRandomMac = checkbox(true);
       const pppoeMacAddress = mono(input('', '02:xx:xx:xx:xx:xx'));
-      const pppoeUsername = input('', 'username');
-      const pppoePassword = input('', 'password', 'password');
-      const pppoeService = input('', 'optional');
+      const pppoeUsername = input('', '');
+      const pppoePassword = input('', '', 'password');
+      const pppoeService = input('', '');
       const pppoeAuth = select([['pap', 'PAP'], ['chap', 'CHAP']]);
       const pppoeIPv6 = checkbox(false);
       const pppoePD = checkbox(false);
@@ -385,12 +405,12 @@
       let lanDNSServersField = null;
       const protocolOptions = [['tcp', 'TCP'], ['udp', 'UDP'], ['icmp', 'ICMP']];
       const protocolChecks = {};
-      const protocolSummary = F.h('span', { className: 'router-multi-value' });
+      const protocolSummary = F.h('span', { className: 'router-multi-value', attrs: { id: 'router-protocol-value' } });
       let protocolButton = null;
       let protocolMenu = null;
       const natProtocol = protocolMultiSelect();
       const natType = select([['symmetric', 'value.symmetric'], ['full_cone', 'value.fullCone']]);
-      const redirectMode = input('', 'blank / prepared_l2');
+      const redirectMode = input('', '');
       F.onLocaleChange(refreshI18n);
       if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
@@ -641,26 +661,41 @@
           F.requestResize();
         }
       }
-      function field(labelKey, control, hintKey) {
-        const labelChildren = [textNode('span', null, labelKey)];
-        if (hintKey) labelChildren.push(bindAttr(F.h('span', { className: 'router-hint', text: '?' }), 'title', hintKey));
-        return F.h('label', { className: F.classes.field }, [
-          F.h('span', { className: 'router-field-label' }, labelChildren),
-          control
-        ]);
+      // Help behind a "?": the host's tip (hover, focus or tap), or a title on older hosts.
+      function tip(key) {
+        const node = F.tip ? F.tip('') : F.h('span', { className: 'router-hint', text: '?' });
+        return bindAttr(node, F.tip ? 'aria-label' : 'title', key);
       }
+      let labelSeq = 0;
+      function labelRow(labelKey, hintKey) {
+        const text = textNode('span', { attrs: { id: 'router-label-' + (++labelSeq) } }, labelKey);
+        return { id: text.id, node: F.h('span', { className: 'router-field-label' }, hintKey ? [text, tip(hintKey)] : [text]) };
+      }
+      // A field whose control is named by its label text alone, with its help behind a "?".
+      function field(labelKey, control, hintKey) {
+        const label = labelRow(labelKey, hintKey);
+        control.setAttribute('aria-labelledby', label.id);
+        return F.h('label', { className: F.classes.field }, [label.node, control]);
+      }
+      // The protocol picker is a button: its name is the label and the current choice.
       function controlField(labelKey, control, hintKey) {
-        const labelChildren = [textNode('span', null, labelKey)];
-        if (hintKey) labelChildren.push(bindAttr(F.h('span', { className: 'router-hint', text: '?' }), 'title', hintKey));
-        return F.h('div', { className: F.classes.field }, [
-          F.h('span', { className: 'router-field-label' }, labelChildren),
-          control
-        ]);
+        const label = labelRow(labelKey, hintKey);
+        if (protocolButton && control.contains(protocolButton)) protocolButton.setAttribute('aria-labelledby', label.id + ' router-protocol-value');
+        return F.h('div', { className: F.classes.field }, [label.node, control]);
       }
       function checkboxField(labelKey, control, hintKey) {
         const label = F.h('label', null, [control, textNode('span', null, labelKey)]);
-        if (hintKey) bindAttr(label, 'title', hintKey);
-        return F.h('div', { className: F.classes.field + ' router-check-field' }, [label]);
+        return F.h('div', { className: F.classes.field + ' router-check-field' }, hintKey ? [label, tip(hintKey)] : [label]);
+      }
+      // Edits not saved yet: shown in the status; Reload asks before dropping them.
+      let dirty = false;
+      function markDirty(event) {
+        if (dirty || (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button'))) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
+      function syncPasswordPlaceholder() {
+        pppoePassword.setAttribute('placeholder', T(pppoePasswordStored ? 'ph.passwordStored' : 'ph.password'));
       }
       function section(titleKey, children) {
         return F.h('section', { className: 'router-section' }, [
@@ -672,6 +707,7 @@
         textBindings.forEach((item) => { item.node.textContent = T(item.key, item.params); });
         attrBindings.forEach((item) => { item.node.setAttribute(item.attr, T(item.key, item.params)); });
         status.textContent = T(statusKey);
+        syncPasswordPlaceholder();
         renderStatus();
         renderTopology();
         updateModeVisibility();
@@ -694,6 +730,8 @@
             pppoePasswordStored = true;
             pppoePassword.value = '';
           }
+          syncPasswordPlaceholder();
+          dirty = false;
           setStatus('status.saved');
           if (!options.silent) notify(T('toast.saved'));
         } catch (e) {
@@ -740,6 +778,7 @@
         const password = pppoe.password || data.pppoe_password || data.password || '';
         pppoePasswordStored = password === '__redacted__';
         pppoePassword.value = pppoePasswordStored ? '' : password;
+        syncPasswordPlaceholder();
         pppoeService.value = pppoe.service || data.pppoe_service || '';
         pppoeAuth.value = pppoe.auth || data.pppoe_auth || 'pap';
         pppoeIPv6.checked = pppoe.negotiate_ipv6 === true || data.pppoe_negotiate_ipv6 === true;
@@ -759,6 +798,7 @@
         redirectMode.value = lan.redirect_mode || data.redirect_mode || '';
         updateModeVisibility();
         updateLANAddressingVisibility();
+        dirty = false;
       }
 
       function updateLANAddressingVisibility() {
@@ -788,7 +828,7 @@
           } else {
             await loadStatusOnly();
           }
-          setStatus('status.idle');
+          setStatus(dirty ? 'status.unsaved' : 'status.idle');
         } catch (e) {
           setStatus('status.failed');
           notifyError(e);
@@ -807,6 +847,8 @@
             pppoePasswordStored = true;
             pppoePassword.value = '';
           }
+          syncPasswordPlaceholder();
+          dirty = false;
           await loadStatusOnly();
           setStatus('status.applied');
           notify(T('toast.applied'));
@@ -991,7 +1033,9 @@
       saveButton = i18nButton('action.save', function () {
         runButtonTask(saveButton, T('status.saving'), function () { return saveConfig(); }).catch(function () {});
       }, true);
-      loadButton = i18nButton('action.load', function () {
+      loadButton = i18nButton('action.load', async function () {
+        if (pendingButton) return;
+        if (dirty && !await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true })) return;
         runButtonTask(loadButton, T('status.loading'), function () { return loadConfig({ silent: false }); }).catch(function () {});
       }, true);
       applyButton = i18nButton('action.apply', function () { applyRouter(applyButton); });
@@ -1001,6 +1045,11 @@
       }, true);
       syncActionButtons();
       updateLANAddressingVisibility();
+      const configGrid = F.h('div', { className: 'router-config-grid' }, [wanSection, lanSection]);
+      configGrid.addEventListener('input', markDirty);
+      configGrid.addEventListener('change', markDirty);
+      [[wanSource, 'ph.optional'], [pppoeUsername, 'ph.username'], [pppoeService, 'ph.optional'], [redirectMode, 'ph.redirect']].forEach(function (item) { bindAttr(item[0], 'placeholder', item[1]); });
+      syncPasswordPlaceholder();
       const page = F.h('main', { className: F.classes.page + ' router-page' }, [
         F.stack([
           F.h('section', { className: 'veer-context' }, [
@@ -1017,7 +1066,7 @@
           ]),
           F.card([topologyBody]),
           F.card([
-            F.h('div', { className: 'router-config-grid' }, [wanSection, lanSection]),
+            configGrid,
             F.h('div', { className: F.classes.toolbar + ' router-actions' }, [
               saveButton,
               loadButton,
