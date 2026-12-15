@@ -221,7 +221,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "4df8cf9a3ef248876de3013c6c1aff0f82d04378ea8958bbbc369f56d4b0b27b",
+        "sha256": "a35489c77798f99e96b352895cf036000332b5860ce37300c3ed7447b508c26b",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

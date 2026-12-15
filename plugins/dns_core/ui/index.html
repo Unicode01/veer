@@ -10,9 +10,16 @@
     .dns-form-grid > .dns-wide { grid-column: span 2; }
     .dns-form-grid > .dns-full { grid-column: 1 / -1; }
     .dns-form-grid > .dns-top { align-self: start; }
-    .dns-check { display: flex; align-items: center; min-height: 32px; }
-    .dns-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
-    .dns-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    .dns-check { display: flex; align-items: center; gap: 2px; min-height: 32px; }
+    .dns-check label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    .dns-field-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .dns-field-label > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+    .dns-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; min-width: 0; }
+    .dns-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .dns-page [hidden] { display: none !important; }
+    /* Lookup results (a source with a long server or group) wrap instead of ending in an ellipsis. */
+    .dns-lookup-stats .veer-stat { align-content: start; }
+    .dns-lookup-stats .veer-stat-value { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .dns-editor-actions { justify-content: flex-end; }
     .dns-note {
@@ -20,14 +27,13 @@
       color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
     }
     .dns-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
-    .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+    .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
     .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 12px; align-items: end; }
     .dns-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
     .dns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; }
     .dns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .dns-list-state { gap: 2px; white-space: normal; }
-    .dns-editor [hidden] { display: none; }
     @media (max-width: 960px) {
       .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
@@ -55,7 +61,8 @@
           'status.saving': '保存中',
           'status.saved': '已保存',
           'status.saveFailed': '保存失败',
-          'desc': '给 LAN 用的缓存 DNS 转发器：本地名称由本机直接回答，其余查询转发给上游并缓存。服务跑在插件自己的 worker 进程里，查询不经过宿主。',
+          'desc': '给 LAN 用的缓存 DNS 转发器。',
+          'desc.more': '给 LAN 用的缓存 DNS 转发器：本地名称由本机直接回答，其余查询转发给上游并缓存。服务跑在插件自己的 worker 进程里，查询不经过宿主。',
           'kpi.state': '状态',
           'kpi.queries': '查询',
           'kpi.hitRate': '缓存命中率',
@@ -105,6 +112,8 @@
           'col.port': '端口',
           'col.state': '状态',
           'value.listening': '监听中',
+          'value.bindFailed': '绑定失败',
+          'col.error': '错误',
           'stats.title': '上游统计',
           'stats.desc': '服务启动以来每个上游组里每台服务器的查询数和应答延迟。',
           'col.server': '服务器',
@@ -200,7 +209,7 @@
           'field.domains': '域名（每行一个）',
           'field.url': '订阅地址（可空）',
           'field.interval': '检查间隔（小时）',
-          'field.listInterface': '下载接口（空 = 自动）',
+          'field.listInterface': '下载接口',
           'col.action': '动作',
           'col.entries': '条目',
           'col.list': '订阅',
@@ -226,7 +235,26 @@
           'toast.ruleDeleted': '已删除 {{name}}。',
           'toast.refreshing': '已开始检查订阅，稍后刷新状态查看结果。',
           'source.blocked': '已拦截',
-          'unit.ms': '{{value}} ms'
+          'unit.ms': '{{value}} ms',
+          'help.interfaces': '逗号或空格分隔，最多 16 个。',
+          'help.cacheEntries': '缓存最多保留多少条应答，0 = 不缓存。',
+          'help.minTtl': '正应答至少缓存这么久，0 = 按应答自己的 TTL。否定应答不受影响。',
+          'help.maxTtl': '任何应答最多缓存这么久。',
+          'help.negativeTtl': '"名字不存在"和空应答按 SOA 缓存，最多这么久；没有 SOA 的不缓存。',
+          'help.localTtl': '本机回答本地名称时给出的 TTL。',
+          'help.blockResponse': '被规则集拦截的名字怎么回答。',
+          'help.groupKey': '小写字母、数字和 _ . -，以字母或数字开头；保存后不能修改。',
+          'hint.groupKeyFixed': '组名保存后不能修改；要换名字，请新建一个组再删除这个组。',
+          'help.url': '订阅 hosts、AdBlock、dnsmasq 或纯域名格式的列表，按检查间隔重新下载。',
+          'help.listInterface': '订阅列表从这个接口下载；留空由路由表决定。',
+          'hint.noGroups': '还没有其他上游组：先在"其他上游组"里添加一个，才能分流。',
+          'status.unsaved': '未保存',
+          'value.new': '新条目',
+          'confirm.discardTitle': '放弃未保存的修改？',
+          'confirm.discardMessage': '{{name}} 有未保存的修改，切换或重新加载会丢弃它们。',
+          'action.discard': '放弃修改',
+          'action.keepEditing': '继续编辑',
+          'confirm.deleteGroupUsed': '规则集 {{rules}} 正把域名分流到 {{name}}；删除后这些规则集不再生效。'
         },
         'en-US': {
           'status.idle': 'Idle',
@@ -234,7 +262,8 @@
           'status.saving': 'Saving',
           'status.saved': 'Saved',
           'status.saveFailed': 'Save failed',
-          'desc': 'A caching DNS forwarder for the LAN: local names are answered here, everything else goes to the upstream servers and is cached. The server runs in the plugin\'s own worker process; queries never pass through the host.',
+          'desc': 'A caching DNS forwarder for the LAN.',
+          'desc.more': 'A caching DNS forwarder for the LAN: local names are answered here, everything else goes to the upstream servers and is cached. The server runs in the plugin\'s own worker process; queries never pass through the host.',
           'kpi.state': 'State',
           'kpi.queries': 'Queries',
           'kpi.hitRate': 'Cache Hit Rate',
@@ -284,6 +313,8 @@
           'col.port': 'Port',
           'col.state': 'State',
           'value.listening': 'Listening',
+          'value.bindFailed': 'Bind failed',
+          'col.error': 'Error',
           'stats.title': 'Upstream Statistics',
           'stats.desc': 'Queries and answer times per upstream server of every group since the server started.',
           'col.server': 'Server',
@@ -379,7 +410,7 @@
           'field.domains': 'Domains (one per line)',
           'field.url': 'Subscription URL (optional)',
           'field.interval': 'Check Every (hours)',
-          'field.listInterface': 'Download Interface (empty = automatic)',
+          'field.listInterface': 'Download Interface',
           'col.action': 'Action',
           'col.entries': 'Entries',
           'col.list': 'Subscription',
@@ -405,7 +436,26 @@
           'toast.ruleDeleted': 'Deleted {{name}}.',
           'toast.refreshing': 'The lists are being checked; refresh the status for the result.',
           'source.blocked': 'Blocked',
-          'unit.ms': '{{value}} ms'
+          'unit.ms': '{{value}} ms',
+          'help.interfaces': 'Separated by commas or spaces, at most 16.',
+          'help.cacheEntries': 'How many answers the cache holds; 0 turns the cache off.',
+          'help.minTtl': 'A positive answer is cached at least this long; 0 keeps its own TTL. Negative answers are not raised.',
+          'help.maxTtl': 'No answer is cached longer than this.',
+          'help.negativeTtl': 'NXDOMAIN and empty answers are cached by their SOA, at most this long; without an SOA they are not cached.',
+          'help.localTtl': 'The TTL of the answers given here for local names.',
+          'help.blockResponse': 'How a name blocked by a rule set is answered.',
+          'help.groupKey': 'Lowercase letters, digits and _ . -, starting with a letter or digit; it cannot change once saved.',
+          'hint.groupKeyFixed': 'A group key cannot change once saved; to rename, add a new group and delete this one.',
+          'help.url': 'A list in hosts, AdBlock, dnsmasq or plain domain format, fetched again at every check.',
+          'help.listInterface': 'The list is downloaded over this interface; empty leaves the choice to the routing table.',
+          'hint.noGroups': 'There is no other upstream group yet: add one under Other Upstream Groups to forward to it.',
+          'status.unsaved': 'Unsaved',
+          'value.new': 'The new entry',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': '{{name}} has unsaved changes. Switching or reloading discards them.',
+          'action.discard': 'Discard',
+          'action.keepEditing': 'Keep Editing',
+          'confirm.deleteGroupUsed': 'Rule sets {{rules}} forward their domains to {{name}}; after it is deleted they stop working.'
         }
       };
 
@@ -440,6 +490,11 @@
       let lookupError = '';
       let pendingButton = null;
       let pendingLabel = '';
+      // Edits not saved yet, per form: a reload or another record asks first.
+      const dirty = { settings: false, upstreams: false, host: false, group: false, rule: false };
+      const dirtyPills = {};
+      const tipBindings = [];
+      let labelSeq = 0;
 
       function T(key, params) { return F.t(messages, key, params); }
       function bindText(node, key, params) {
@@ -467,22 +522,79 @@
       function checkbox(checked) {
         return F.h('input', { className: F.classes.input, attrs: { type: 'checkbox', checked: !!checked } });
       }
-      function field(labelKey, control, extraClass) {
-        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [textNode('span', null, labelKey), control]);
+      // Help behind a "?" (hover, focus or tap): one message key or several
+      // read one after the other.
+      function tip(keys) {
+        keys = [].concat(keys);
+        const el = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        const attr = F.tip ? 'aria-label' : 'title';
+        const apply = function () { el.setAttribute(attr, keys.map(function (key) { return T(key); }).join(' ')); };
+        apply();
+        tipBindings.push(apply);
+        return el;
+      }
+      // A field is named by its label text alone, not by its "?".
+      function field(labelKey, control, extraClass, helpKey) {
+        const text = textNode('span', { attrs: { id: 'dns-label-' + (++labelSeq) } }, labelKey);
+        control.setAttribute('aria-labelledby', text.id);
+        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [
+          F.h('span', { className: 'dns-field-label' }, [text, helpKey ? tip(helpKey) : null]),
+          control
+        ]);
       }
       function checkField(labelKey, control, extraClass) {
         return F.h('div', { className: F.classes.field + ' dns-check' + (extraClass ? ' ' + extraClass : '') }, [
           F.h('label', null, [control, textNode('span', null, labelKey)])
         ]);
       }
-      function cardHead(titleKey, descKey, extra) {
+      // A card's title with its explanation behind a "?", and an "Unsaved"
+      // pill for a form that has one.
+      function cardHead(titleKey, descKey, extra, form) {
+        let pillNode = null;
+        if (form) {
+          pillNode = bindText(F.h('span', { className: F.classes.status, attrs: { 'data-tone': 'warn' } }), 'status.unsaved');
+          pillNode.hidden = true;
+          dirtyPills[form] = pillNode;
+        }
         return F.h('div', { className: F.classes.toolbar }, [
-          F.h('div', null, [
+          F.h('div', { className: 'dns-title-row' }, [
             textNode('h2', { className: F.classes.title }, titleKey),
-            descKey ? textNode('p', { className: F.classes.description }, descKey) : null
+            descKey ? tip(descKey) : null,
+            pillNode
           ]),
           extra || null
         ]);
+      }
+      function setDirty(form, on) {
+        if (dirty[form] === !!on) return;
+        dirty[form] = !!on;
+        if (dirtyPills[form]) dirtyPills[form].hidden = !dirty[form];
+        F.requestResize();
+      }
+      function trackDirty(form, controls) {
+        controls.forEach(function (control) {
+          control.addEventListener('input', function () { setDirty(form, true); });
+          control.addEventListener('change', function () { setDirty(form, true); });
+        });
+      }
+      async function discardOk(name) {
+        try {
+          return !!(await F.confirm({
+            title: T('confirm.discardTitle'),
+            message: T('confirm.discardMessage', { name: name || T('value.new') }),
+            confirmText: T('action.discard'),
+            cancelText: T('action.keepEditing'),
+            danger: true
+          }));
+        } catch (e) {
+          notifyError(e);
+          return false;
+        }
+      }
+      // An editor that opens shows in the dashboard with its first field ready.
+      function reveal(panel, first) {
+        if (F.scrollIntoView) F.scrollIntoView(panel, { block: 'nearest' });
+        if (first && !first.disabled) first.focus({ preventScroll: true });
       }
       function empty(text) {
         return F.h('p', { className: F.classes.description, text });
@@ -606,7 +718,14 @@
       }));
 
       const saveSettingsButton = i18nButton('action.saveSettings', function () { saveSettings(); });
-      const reloadButton = i18nButton('action.reload', function () {
+      const reloadButton = i18nButton('action.reload', async function () {
+        if (pendingButton) return;
+        if (dirty.settings || dirty.upstreams) {
+          const names = [dirty.settings ? T('settings.title') : '', dirty.upstreams ? T('upstreams.title') : ''].filter(Boolean).join(' / ');
+          if (!(await discardOk(names))) return;
+        }
+        setDirty('settings', false);
+        setDirty('upstreams', false);
         runTask(reloadButton, T('status.loading'), function () { return loadRecords(); }).catch(function (e) { notifyError(e); });
       }, true);
       const saveUpstreamsButton = i18nButton('action.saveUpstreams', function () { saveUpstreams(); });
@@ -626,13 +745,14 @@
       const ruleSaveButton = i18nButton('action.save', function () { saveRule(); });
       const ruleCancelButton = i18nButton('action.cancel', function () { closeRuleEditor(); }, true);
       const groupField = field('field.upstreamGroup', ruleGroupSelect);
+      const noGroupsNote = textNode('p', { className: 'dns-note dns-full' }, 'hint.noGroups');
       const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         groupEditorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.groupKey', groupKeyInput),
-          field('field.upstreamInterface', groupInterfaceInput),
-          field('field.strategy', groupStrategySelect),
-          field('field.timeout', numberInputs.group_timeout_ms),
+          field('field.groupKey', groupKeyInput, '', 'help.groupKey'),
+          field('field.upstreamInterface', groupInterfaceInput, '', 'hint.interface'),
+          field('field.strategy', groupStrategySelect, '', ['hint.race', 'hint.order']),
+          field('field.timeout', numberInputs.group_timeout_ms, '', 'hint.timeout'),
           field('field.servers', groupServersInput, 'dns-full')
         ]),
         groupErrorBody,
@@ -645,11 +765,11 @@
           field('field.action', ruleActionSelect),
           groupField,
           checkField('field.hostEnabled', ruleEnabledInput),
-          field('field.domains', ruleDomainsInput, 'dns-full'),
-          textNode('p', { className: 'dns-hints dns-full' }, 'rules.domainsHint'),
-          field('field.url', ruleUrlInput, 'dns-wide'),
+          noGroupsNote,
+          field('field.domains', ruleDomainsInput, 'dns-full', 'rules.domainsHint'),
+          field('field.url', ruleUrlInput, 'dns-wide', 'help.url'),
           field('field.interval', numberInputs.interval_hours),
-          field('field.listInterface', ruleInterfaceInput)
+          field('field.listInterface', ruleInterfaceInput, '', 'help.listInterface')
         ]),
         ruleErrorBody,
         F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [ruleCancelButton, ruleSaveButton])
@@ -658,7 +778,7 @@
       const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         editorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.name', hostNameInput),
+          field('field.name', hostNameInput, '', 'hosts.wildcard'),
           field('field.addresses', hostAddressesInput, 'dns-wide'),
           checkField('field.hostEnabled', hostEnabledInput)
         ]),
@@ -730,8 +850,10 @@
         groupRecords = values[1].filter(function (record) { return record && record.key && record.key !== RECORD_KEY; });
         hostRecords = values[2].filter(function (record) { return record && record.key; });
         ruleRecords = values[3].filter(function (record) { return record && record.key; });
-        fillSettings();
-        fillUpstreams();
+        // A form with unsaved edits keeps them: saving the settings must not
+        // drop the edits in the upstream form, and the other way round.
+        if (!dirty.settings) fillSettings();
+        if (!dirty.upstreams) fillUpstreams();
         renderHosts();
         renderGroups();
         renderRules();
@@ -773,6 +895,7 @@
         setStatus('status.saving');
         try {
           await F.data.upsert(resource, RECORD_KEY, data, { enabled: true });
+          setDirty(resource, false);
           await loadRecords();
           setStatus('status.saved');
           notify(T(toastKey));
@@ -838,19 +961,29 @@
       function hostEnabled(record) {
         return record.enabled !== false && !(record.data && record.data.enabled === false);
       }
-      function openEditor(record) {
+      async function openEditor(record) {
+        const key = record ? record.key : '';
+        // The entry already open stays as it is; another one asks before
+        // unsaved edits go.
+        if (editing && editing.key === key) {
+          reveal(editor, hostNameInput);
+          return;
+        }
+        if (editing && dirty.host && !(await discardOk(editing.name))) return;
         editing = record ? { key: record.key, name: hostName(record) } : { key: '', name: '' };
         editorError = '';
         const data = record && record.data || {};
         hostNameInput.value = editing.name;
         hostAddressesInput.value = Array.isArray(data.addresses) ? data.addresses.join(', ') : '';
         hostEnabledInput.checked = record ? hostEnabled(record) : true;
+        setDirty('host', false);
         renderEditor();
-        hostNameInput.focus();
+        reveal(editor, hostNameInput);
       }
       function closeEditor() {
         editing = null;
         editorError = '';
+        setDirty('host', false);
         renderEditor();
       }
       function renderEditor() {
@@ -881,6 +1014,7 @@
           if (previous && previous !== key) await F.data.delete('hosts', previous);
           editing = null;
           editorError = '';
+          setDirty('host', false);
           setStatus('status.saved');
           notify(T('toast.hostSaved'));
         } catch (e) {
@@ -923,7 +1057,10 @@
         renderHosts();
       }
       // F.table turns every cell into text; these rows hold pills and buttons.
-      // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout.
+      // roles[i] marks a column as 'status' or 'actions' for the stacked phone
+      // layout, 'mono', or 'wrap' for long values that wrap in their cell;
+      // several roles are separated by spaces.
+      const ROLE_CLASSES = { status: F.classes.cellStatus, actions: F.classes.cellActions, mono: F.classes.mono, wrap: F.classes.cellWrap || 'veer-cell-wrap' };
       function nodeTable(headers, rows, roles) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
@@ -932,9 +1069,7 @@
             return F.h('tr', null, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
-              if (roles[index] === 'status') cell.className = F.classes.cellStatus;
-              if (roles[index] === 'actions') cell.className = F.classes.cellActions;
-              if (roles[index] === 'mono') cell.className = F.classes.mono;
+              if (roles[index]) cell.className = roles[index].split(' ').map(function (role) { return ROLE_CLASSES[role]; }).filter(Boolean).join(' ');
               return cell;
             }));
           }))
@@ -976,7 +1111,7 @@
               ])
             ];
           }),
-          [null, null, 'status', 'actions']
+          ['wrap', 'wrap', 'status', 'actions']
         ));
         F.requestResize();
       }
@@ -984,22 +1119,31 @@
       // ---- upstream groups ----------------------------------------------
 
       function groupData(record) { return Object.assign({}, UPSTREAM_DEFAULTS, record && record.data || {}); }
-      function openGroupEditor(record) {
+      async function openGroupEditor(record) {
+        const key = record ? record.key : '';
+        if (groupEditing && groupEditing.key === key) {
+          reveal(groupEditor, key ? groupServersInput : groupKeyInput);
+          return;
+        }
+        if (groupEditing && dirty.group && !(await discardOk(groupEditing.key))) return;
         groupEditing = record ? { key: record.key } : { key: '' };
         groupError = '';
         const data = groupData(record);
         groupKeyInput.value = record ? record.key : '';
         groupKeyInput.disabled = !!record;
+        groupKeyInput.title = record ? T('hint.groupKeyFixed') : '';
         groupServersInput.value = Array.isArray(data.servers) ? data.servers.join('\n') : '';
         groupStrategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.group_timeout_ms.value = String(data.timeout_ms);
         groupInterfaceInput.value = String(data.interface || '');
+        setDirty('group', false);
         renderGroupEditor();
-        (record ? groupServersInput : groupKeyInput).focus();
+        reveal(groupEditor, record ? groupServersInput : groupKeyInput);
       }
       function closeGroupEditor() {
         groupEditing = null;
         groupError = '';
+        setDirty('group', false);
         renderGroupEditor();
       }
       function renderGroupEditor() {
@@ -1039,6 +1183,7 @@
         try {
           await F.data.upsert('upstreams', key, data, { enabled: true });
           groupEditing = null;
+          setDirty('group', false);
           setStatus('status.saved');
           notify(T('toast.groupSaved'));
         } catch (e) {
@@ -1054,9 +1199,11 @@
       async function deleteGroup(record) {
         if (readOnly() || pendingButton) return;
         try {
+          // Name the forward rule sets that stop working with it.
+          const users = ruleRecords.filter(function (rule) { return ruleData(rule).action === 'forward' && ruleData(rule).upstream === record.key; }).map(ruleName);
           const confirmed = await F.confirm({
             title: T('confirm.deleteGroupTitle'),
-            message: T('confirm.deleteGroupMessage', { name: record.key }),
+            message: users.length ? T('confirm.deleteGroupUsed', { name: record.key, rules: users.join(', ') }) : T('confirm.deleteGroupMessage', { name: record.key }),
             confirmText: T('action.delete'),
             cancelText: T('action.cancel'),
             danger: true
@@ -1105,7 +1252,7 @@
               ])
             ];
           }),
-          [null, null, null, null, 'actions']
+          ['mono wrap', 'mono wrap', null, 'mono wrap', 'actions']
         ));
         F.requestResize();
       }
@@ -1121,9 +1268,16 @@
         ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
         if (keys.includes(current)) ruleGroupSelect.value = current;
         groupField.hidden = ruleActionSelect.value !== 'forward';
+        noGroupsNote.hidden = ruleActionSelect.value !== 'forward' || keys.length > 0;
         F.requestResize();
       }
-      function openRuleEditor(record) {
+      async function openRuleEditor(record) {
+        const key = record ? record.key : '';
+        if (ruleEditing && ruleEditing.key === key) {
+          reveal(ruleEditor, ruleNameInput);
+          return;
+        }
+        if (ruleEditing && dirty.rule && !(await discardOk(ruleEditing.name))) return;
         ruleEditing = record ? { key: record.key, name: ruleName(record) } : { key: '', name: '' };
         ruleError = '';
         const data = ruleData(record);
@@ -1139,12 +1293,14 @@
         numberInputs.interval_hours.value = String(data.interval_hours);
         ruleInterfaceInput.value = String(data.interface || '');
         ruleEnabledInput.checked = record ? ruleEnabled(record) : true;
+        setDirty('rule', false);
         renderRuleEditor();
-        ruleNameInput.focus();
+        reveal(ruleEditor, ruleNameInput);
       }
       function closeRuleEditor() {
         ruleEditing = null;
         ruleError = '';
+        setDirty('rule', false);
         renderRuleEditor();
       }
       function renderRuleEditor() {
@@ -1185,6 +1341,7 @@
         try {
           await F.data.upsert('rules', key, data, { enabled });
           ruleEditing = null;
+          setDirty('rule', false);
           setStatus('status.saved');
           notify(T('toast.ruleSaved'));
         } catch (e) {
@@ -1285,7 +1442,7 @@
               F.h('div', { className: 'dns-row-actions' }, buttons)
             ];
           }),
-          [null, null, null, null, null, 'status', 'actions']
+          ['wrap', 'wrap', null, 'wrap', null, 'status', 'actions']
         ));
         F.requestResize();
       }
@@ -1348,17 +1505,22 @@
         }
         const listeners = Array.isArray(record.listeners) ? record.listeners : [];
         if (listeners.length) {
+          // The state is a short pill (on a phone it shares a line with the
+          // interface); a bind error gets a column of its own.
+          const failed = listeners.some(function (listener) { return !listener.listening; });
           listenBody.appendChild(nodeTable(
-            [T('col.interface'), T('col.address'), T('col.port'), T('col.state')],
+            [T('col.interface'), T('col.address'), T('col.port'), T('col.state')].concat(failed ? [T('col.error')] : []),
             listeners.map(function (listener) {
-              return [
+              const row = [
                 mono(F.h('span', { text: String(listener.interface || '—') })),
                 mono(F.h('span', { text: String(listener.address || '—') })),
                 mono(F.h('span', { text: String(listener.port || '—') })),
-                listener.listening ? pill(T('value.listening'), 'live') : F.h('span', { className: 'dns-error-text', text: String(listener.error || '—') })
+                listener.listening ? pill(T('value.listening'), 'live') : pill(T('value.bindFailed'), 'error')
               ];
+              if (failed) row.push(listener.error ? F.h('span', { className: 'dns-error-text', text: String(listener.error) }) : '—');
+              return row;
             }),
-            [null, null, null, 'status']
+            ['mono', 'mono wrap', null, 'status', 'wrap']
           ));
         } else {
           listenBody.appendChild(empty(T('empty.listeners')));
@@ -1416,7 +1578,8 @@
               answered > 0 ? ms(server.average_ms) : '—',
               answered > 0 ? ms(server.last_ms) : '—'
             ];
-          })
+          }),
+          ['wrap']
         ));
       }
       function renderStatus() {
@@ -1473,7 +1636,7 @@
         if (result.rule) source += ' · ' + result.rule;
         if (result.server) source += ' · ' + result.server;
         if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + T('stats.group', { name: result.upstream });
-        lookupBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        lookupBody.appendChild(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
           F.stat(T('lookup.source'), source),
           F.stat(T('lookup.rcode'), result.rcode || '—'),
           F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms))
@@ -1484,7 +1647,8 @@
             [T('col.type'), T('col.ttl'), T('col.data')],
             answers.map(function (answer) {
               return [answer.type, answer.ttl, mono(F.h('span', { text: String(answer.data == null ? '' : answer.data) }))];
-            })
+            }),
+            [null, null, 'wrap']
           ));
         } else {
           lookupBody.appendChild(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
@@ -1497,6 +1661,8 @@
       function refreshI18n() {
         textBindings.forEach(function (item) { item.node.textContent = T(item.key, item.params); });
         attrBindings.forEach(function (item) { item.node.setAttribute(item.attr, T(item.key, item.params)); });
+        tipBindings.forEach(function (apply) { apply(); });
+        if (groupKeyInput.disabled) groupKeyInput.title = T('hint.groupKeyFixed');
         status.textContent = T(statusKey);
         syncButtons();
         renderEditor();
@@ -1513,45 +1679,44 @@
       lookupNameInput.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') lookup();
       });
+      trackDirty('settings', [enabledInput, interfacesInput, numberInputs.port, numberInputs.cache_entries, numberInputs.min_ttl, numberInputs.max_ttl, numberInputs.negative_max_ttl, numberInputs.local_ttl, blockResponseSelect]);
+      trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput]);
+      trackDirty('host', [hostNameInput, hostAddressesInput, hostEnabledInput]);
+      trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput]);
+      trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleDomainsInput, ruleUrlInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput]);
 
       const page = F.h('main', { className: F.classes.page + ' dns-page' }, [
         F.stack([
           F.h('section', { className: 'veer-context' }, [
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [textNode('p', { className: F.classes.description }, 'desc')]),
+              F.h('div', { className: 'dns-title-row' }, [textNode('p', { className: F.classes.description }, 'desc'), tip('desc.more')]),
               status
             ])
           ]),
           kpiStrip,
           F.card([
-            cardHead('settings.title', 'settings.desc'),
+            cardHead('settings.title', 'settings.desc', null, 'settings'),
             F.h('div', { className: 'dns-form-grid' }, [
               checkField('field.enabled', enabledInput, 'dns-full'),
-              field('field.interfaces', interfacesInput, 'dns-wide'),
+              field('field.interfaces', interfacesInput, 'dns-wide', 'help.interfaces'),
               field('field.port', numberInputs.port),
-              field('field.cacheEntries', numberInputs.cache_entries),
-              field('field.minTtl', numberInputs.min_ttl),
-              field('field.maxTtl', numberInputs.max_ttl),
-              field('field.negativeTtl', numberInputs.negative_max_ttl),
-              field('field.localTtl', numberInputs.local_ttl),
-              field('field.blockResponse', blockResponseSelect, 'dns-wide')
+              field('field.cacheEntries', numberInputs.cache_entries, '', 'help.cacheEntries'),
+              field('field.minTtl', numberInputs.min_ttl, '', 'help.minTtl'),
+              field('field.maxTtl', numberInputs.max_ttl, '', 'help.maxTtl'),
+              field('field.negativeTtl', numberInputs.negative_max_ttl, '', 'help.negativeTtl'),
+              field('field.localTtl', numberInputs.local_ttl, '', 'help.localTtl'),
+              field('field.blockResponse', blockResponseSelect, 'dns-wide', 'help.blockResponse')
             ]),
             F.h('div', { className: F.classes.toolbar }, [reloadButton, saveSettingsButton])
           ]),
           F.card([
-            cardHead('upstreams.title', 'upstreams.desc'),
+            cardHead('upstreams.title', 'upstreams.desc', null, 'upstreams'),
             F.h('div', { className: 'dns-form-grid' }, [
               field('field.servers', serversInput, 'dns-wide dns-top'),
               F.h('div', { className: F.classes.stack + ' dns-wide dns-top' }, [
-                field('field.strategy', strategySelect),
-                field('field.timeout', numberInputs.timeout_ms),
-                field('field.upstreamInterface', upstreamInterfaceInput)
-              ]),
-              F.h('ul', { className: 'dns-hints dns-full' }, [
-                textNode('li', null, 'hint.race'),
-                textNode('li', null, 'hint.order'),
-                textNode('li', null, 'hint.timeout'),
-                textNode('li', null, 'hint.interface')
+                field('field.strategy', strategySelect, '', ['hint.race', 'hint.order']),
+                field('field.timeout', numberInputs.timeout_ms, '', 'hint.timeout'),
+                field('field.upstreamInterface', upstreamInterfaceInput, '', 'hint.interface')
               ])
             ]),
             F.h('div', { className: F.classes.toolbar }, [saveUpstreamsButton])
@@ -1567,8 +1732,7 @@
             rulesBody
           ]),
           F.card([
-            cardHead('hosts.title', 'hosts.desc', addHostButton),
-            textNode('p', { className: F.classes.description }, 'hosts.wildcard'),
+            cardHead('hosts.title', ['hosts.desc', 'hosts.wildcard'], addHostButton),
             editor,
             hostsBody
           ]),

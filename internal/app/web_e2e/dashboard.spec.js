@@ -1487,7 +1487,8 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(upstreamStats.locator('table')).toHaveCount(2);
   await expect(upstreamStats).toContainText(text('组 office · wg0', 'Group office · wg0'));
   await expect(upstreamStats).toContainText('31.2 ms');
-  await expect(listening.getByRole('button')).toHaveCount(0);
+  // The listening card only shows state: no buttons but its "?".
+  await expect(listening.locator('button:not(.veer-tip)')).toHaveCount(0);
 
   // Settings: the form starts from the record; a value out of range is
   // refused before anything is sent.
@@ -1513,7 +1514,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   // Local names: the table lists the records; a new one is saved under a
   // key made from its name.
   await pacePluginFrameRequests(page);
-  const hosts = frame.locator('section').filter({ hasText: text('本地名称', 'Local Names') }).filter({ hasText: '*.' });
+  const hosts = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加名称', 'Add Name'), exact: true }) });
   await expect(hosts.locator('tbody tr')).toHaveCount(2);
   await expect(hosts.locator('tbody tr').nth(1)).toContainText(text('停用', 'Disabled'));
   await hosts.getByRole('button', { name: text('添加名称', 'Add Name') }).click();
@@ -1528,7 +1529,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   // Rule sets: the table shows the subscription's state and hits; a new
   // forward rule set names its group; a list can be updated at once.
   await pacePluginFrameRequests(page);
-  const rules = frame.locator('section').filter({ hasText: text('规则集', 'Rule Sets') }).filter({ hasText: 'AdBlock' });
+  const rules = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }) });
   const adsRow = rules.locator('tbody tr').filter({ hasText: 'Ads' });
   await expect(adsRow).toContainText('1 + 120,001');
   await expect(adsRow).toContainText(text('失败：HTTP 503', 'Failed: HTTP 503'));
@@ -1549,7 +1550,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
 
   // Upstream groups besides default.
-  const groups = frame.locator('section').filter({ hasText: text('其他上游组', 'Other Upstream Groups') });
+  const groups = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加上游组', 'Add Group'), exact: true }) });
   await expect(groups.locator('tbody tr')).toHaveCount(1);
   await groups.getByRole('button', { name: text('添加上游组', 'Add Group') }).click();
   await groups.getByLabel(text('组名', 'Group Key')).fill('default');
@@ -1567,20 +1568,20 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await pacePluginFrameRequests(page);
   const lookup = frame.locator('section').filter({ hasText: text('解析测试', 'Lookup Test') });
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('nas.lan');
-  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
   await expect(lookup).toContainText(text('本地名称', 'Local names'));
   await expect(lookup).toContainText('NOERROR');
   await expect(lookup.locator('tbody')).toContainText('192.168.1.10');
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('example.com');
   await lookup.getByLabel(text('类型', 'Type')).selectOption('AAAA');
-  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
   await expect(lookup).toContainText(text('上游 · 223.5.5.5:53', 'Upstream · 223.5.5.5:53'));
   await expect(lookup.locator('tbody')).toContainText('2606:2800:21f:cb07:6820:80da:af6b:8b2c');
   await expect(lookup).toContainText('12.4 ms');
   // A blocked name names its rule set.
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('ads.example');
   await lookup.getByLabel(text('类型', 'Type')).selectOption('A');
-  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
   await expect(lookup).toContainText(text('已拦截 · ads', 'Blocked · ads'));
   await expect(lookup.locator('tbody')).toContainText('0.0.0.0');
   expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }, { name: 'ads.example', type: 'A' }]);
@@ -1591,7 +1592,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await page.screenshot({ path: testInfo.outputPath('dns-core.png'), fullPage: true });
   await page.setViewportSize(viewport);
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('bad..name');
-  await lookup.getByRole('button', { name: text('解析', 'Look Up') }).click();
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
   await expect(lookup.locator('.dns-note.is-error')).toHaveText('"bad..name" is not a host name');
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
 
