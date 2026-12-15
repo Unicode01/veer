@@ -479,3 +479,48 @@ test('Packet Observer page keeps many long records readable and asks before dele
   await page.locator('#confirmCancelBtn').click();
   await expect(frame.locator('.po-record-name')).toHaveCount(14);
 });
+
+test('VTap To Local page keeps long addresses, routes and errors readable and guards unsaved edits', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const routes = Array.from({ length: 10 }, (_, i) => ({ dst: '2001:0db8:85a3:' + i + '000:0000:8a2e:0370:0000/64', gateway: 'fe80::1:2:3:' + i, dev: 'veerlocal0', src: '2001:0db8:85a3:0000:0000:8a2e:0370:7334', table: 2147483647 - i, metric: 4294967 + i }));
+  const profile = (key, i) => ({ key, enabled: true, data: { local_interface: 'veerlocal' + i, mtu: 1492, addresses: ['192.0.2.2/32', fullV6, fullV6Prefix], routes } });
+  const links = [profile('default', 0), profile(longKey, 1), profile('lab', 2)];
+  const status = links.map((record, i) => ({ key: record.key, data: { ...record.data, phase: i === 1 ? 'error' : 'applied', local_ifindex: 4242 + i, managed_link: true, updated_at: new Date().toISOString(),
+    last_error: i === 1 ? longError : '', cleanup_errors: i === 1 ? ['route ' + fullV6Prefix + ' via fe80::1 dev veerlocal1 table 2147483647: ' + longError] : [] } }));
+  const { frame, header } = await openPlugin(page, testInfo, 'vtolocal', ({ method, kind, name }) => {
+    if (kind === 'resources' && name === 'links' && method === 'GET') return { records: links };
+    if (kind === 'resources' && name === 'status' && method === 'GET') return { records: status };
+    return undefined;
+  }, locale);
+  const picker = frame.locator('.veer-record-picker select');
+  const mtu = frame.getByLabel('MTU', { exact: true });
+  await expect(mtu).toHaveValue('1492');
+  await picker.selectOption(longKey);
+  await expect(frame.locator('.local-error-list li')).toHaveCount(2);
+  await expectCleanLayout(page, frame, 'vtolocal with long data');
+  await page.screenshot({ path: testInfo.outputPath('vtolocal.png'), fullPage: true });
+  await expectTip(page, frame, frame.locator('.local-title-row .veer-tip'), 'Linux');
+  await expectTip(page, frame, frame.locator('.local-stat-label .veer-tip').first(), 'veth');
+
+  // An edit shows as unsaved; another profile asks first, and Cancel keeps the form and the selection.
+  await mtu.fill('1400');
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await picker.selectOption('lab');
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(picker).toHaveValue(longKey);
+  await expect(mtu).toHaveValue('1400');
+  // Refresh reads the state again without dropping the edit; Reload asks.
+  await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await expect(mtu).toHaveValue('1400');
+  await header.getByRole('button', { name: text('重新加载', 'Reload'), exact: true }).click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(mtu).toHaveValue('1492');
+  // With nothing unsaved, another profile opens at once.
+  await picker.selectOption('lab');
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+  await expect(frame.getByLabel(text('本地接口', 'Local Interface'), { exact: true })).toHaveValue('veerlocal2');
+});

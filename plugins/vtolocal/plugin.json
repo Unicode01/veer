@@ -147,7 +147,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "a5859572b20172c527df62d1317bc49396172a123949c9b2731001fb656f6d3a",
+        "sha256": "30a2abcec351f53cc148691b44da5650044579742af22e8b1d8986220c181e82",
         "page": "vtolocal",
         "page_title": "VToLocal",
         "resources": [
