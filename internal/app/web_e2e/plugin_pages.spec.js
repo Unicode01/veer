@@ -32,18 +32,25 @@ test.afterEach(async ({ page }) => {
   expect(browserErrors.get(page) || [], 'browser console and page errors').toEqual([]);
 });
 
+// The locale a test page uses: Chinese on the desktop project, English on the phone one.
+const localeOf = (testInfo) => testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
+
 // Serves one bundled plugin's page; every other call goes to handler(call),
 // which returns the JSON body, {status, json} or undefined for "no fixture".
-async function openPlugin(page, testInfo, id, handler, locale) {
+// Calls to the plugins in `providers` (status lists the page reads) carry their id in call.plugin.
+async function openPlugin(page, testInfo, id, handler, locale, providers) {
   await openDashboard(page, testInfo);
   if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
   const plugin = bundledPluginEntry(id);
   const calls = [];
-  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, plugin] } }));
-  await page.route('**/api/plugins/' + id + '/**', async (route) => {
+  const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, ...(providers || []).map(provider), plugin] } }));
+  await page.route('**/api/plugins/*/**', async (route) => {
     const url = new URL(route.request().url());
-    const endpoint = url.pathname.split('/api/plugins/' + id + '/')[1];
-    if (endpoint.startsWith('assets/')) {
+    const [pid, ...rest] = url.pathname.split('/api/plugins/')[1].split('/');
+    if (pid !== id && !(providers || []).includes(pid)) return route.fallback();
+    const endpoint = rest.join('/');
+    if (pid === id && endpoint.startsWith('assets/')) {
       const file = path.resolve(__dirname, '../../../plugins', id, 'ui', endpoint.slice('assets/'.length));
       return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
     }
@@ -51,13 +58,13 @@ async function openPlugin(page, testInfo, id, handler, locale) {
     let body = null;
     try { body = route.request().postDataJSON(); } catch (_) { body = null; }
     const parts = endpoint.split('/');
-    const call = { method, endpoint, body, kind: parts[0], name: parts[1], key: parts[2] ? decodeURIComponent(parts[2]) : '', payload: body && body.payload };
+    const call = { plugin: pid, method, endpoint, body, kind: parts[0], name: parts[1], key: parts[2] ? decodeURIComponent(parts[2]) : '', payload: body && body.payload };
     calls.push(call);
     const out = await handler(call);
     if (out === undefined) {
       // The browser logs only the status; this names the call that has no fixture.
-      console.log('missing fixture: ' + method + ' ' + endpoint);
-      return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + endpoint } });
+      console.log('missing fixture: ' + method + ' ' + pid + '/' + endpoint);
+      return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + pid + '/' + endpoint } });
     }
     if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
     return route.fulfill({ json: out });
@@ -369,4 +376,84 @@ test('VPN editor switches between outlets, drivers and roles without leftovers o
   await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('');
   await expectCleanLayout(page, frame, 'new outlet editor');
   await page.screenshot({ path: testInfo.outputPath('vpn-new-outlet.png'), fullPage: true });
+});
+
+test('QoS page keeps many long lines, LANs and shapers readable and guards unsaved edits', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const wanKeys = ['pppoe_branch_office_shanghai_pudong_primary', 'dhcp_backup_line_02', 'cellular_5g_modem_wwan0_failover_line', 'wan4', 'wan5', 'wan6'];
+  const wanStatus = wanKeys.map((key, i) => ({ key, enabled: true, data: { usable: i % 3 !== 2, real_interface: 'enp3s0f' + i + 'np1', driver: i ? 'dhcp' : 'pppoe' } }));
+  const lanKeys = ['lan', 'guest_wireless_network_for_visitors_floor_12', 'iot_devices_cameras_and_sensors', 'office'];
+  const lanStatus = lanKeys.map((key, i) => ({ key, enabled: true, data: { phase: 'applied', bridge: ['br-lan', 'br-guest-wifi12', 'br-iot-cameras', 'br-office'][i] } }));
+  const settings = { key: 'default', enabled: true, data: { enabled: true, lan_shares: { lan: 40, office: 20 }, lines: [
+    ...wanKeys.slice(0, 5).map((wan, i) => ({ wan, interface: null, upload_kbps: 19000 + i, download_kbps: 950000, link: ['pppoe', 'auto', 'docsis', 'vdsl2-pppoe', 'custom'][i], overhead: i === 4 ? 44 : null, mpu: i === 4 ? 84 : null, link_layer: i === 4 ? 'ptm' : null, ack_filter: 'auto' })),
+    { wan: null, interface: 'enp3s0f1np1.40', upload_kbps: 8000, download_kbps: 0, link: 'ethernet', overhead: null, mpu: null, link_layer: null, ack_filter: 'on' }
+  ] } };
+  const status = { enabled: true, warnings: [{ code: 'xdp_engine', message: 'xdp' }, { code: 'remove_failed', message: longError }],
+    interfaces: [
+      ...wanKeys.slice(0, 5).map((line, i) => ({ interface: 'enp3s0f' + i + 'np1', role: 'upload', line, lines: [line, longKey], state: ['active', 'waiting', 'error', 'active', 'unsupported'][i], bandwidth_kbps: 19000 + i, link: 'pppoe', message: i === 2 ? longError : '' })),
+      ...lanStatus.map((lan, i) => ({ interface: lan.data.bridge, role: 'download', lan: lan.key, state: i === 1 ? 'conflict' : 'active', bandwidth_kbps: 237500, link: 'pppoe', message: i === 1 ? 'net.qdisc.replace: ' + lan.data.bridge + ' has a root qdisc fq_codel 8001: that this plugin did not set; refusing to replace it' : '' }))
+    ] };
+  let reading = 0;
+  const stats = () => {
+    reading += 1;
+    const tins = [1, 2, 3, 4].map((n) => ({ avg_delay_us: 1200 * n, peak_delay_us: 45000 * n, ecn_marked_packets: n * reading }));
+    const item = (name, bytes) => ({ interface: name, kind: 'cake', handle: '8001:', options: {}, stats: { bytes: bytes * reading, packets: 100 * reading, drops: 7 * reading, backlog_bytes: 1234567, cake: { tins } } });
+    return { status, interfaces: status.interfaces.map((entry, i) => item(entry.interface, 12500000 * (i + 1))), sampled_at_ms: 1765600000000 + 2000 * reading };
+  };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'qos', ({ plugin, method, kind, name, body }) => {
+    if (plugin === 'wan_core') return { records: wanStatus };
+    if (plugin === 'lan_core') return { records: lanStatus };
+    if (kind === 'actions' && name === 'stats') return { result: stats(), status: 'completed' };
+    if (kind === 'resources' && name === 'settings' && method === 'GET') return { records: [settings] };
+    if (kind === 'resources' && name === 'settings') { writes.push(body); settings.data = body.data; return settings; }
+    return undefined;
+  }, locale, ['wan_core', 'lan_core']);
+  const lines = frame.locator('.qos-line');
+  await expect(lines).toHaveCount(7);
+  await expect(frame.locator('.qos-shares input')).toHaveCount(4);
+  await expect(frame.locator('table').first().locator('tbody tr')).toHaveCount(9);
+  await expect(frame.locator('main > .veer-stack > .veer-grid')).toContainText('Mbit/s', { timeout: 10000 });
+  await expectCleanLayout(page, frame, 'qos with data');
+  await page.screenshot({ path: testInfo.outputPath('qos-full.png'), fullPage: true });
+
+  // The settings card has room between its parts, and its help is behind the "?" beside each title and field.
+  const gaps = await frame.locator('.qos-line').last().evaluate((line) => {
+    const card = line.closest('.veer-card'), parts = [...card.children].filter((el) => el.checkVisibility());
+    return parts.slice(1).map((el, i) => Math.round(el.getBoundingClientRect().top - parts[i].getBoundingClientRect().bottom));
+  });
+  expect(Math.min(...gaps), 'gaps between the parts of the settings card: ' + gaps).toBeGreaterThanOrEqual(12);
+  await expect(frame.locator('.qos-hints')).toHaveCount(0);
+  await expectTip(page, frame, frame.locator('.veer-context .veer-tip'), text('物理口', 'physical interface'));
+  await expectTip(page, frame, frame.locator('.qos-title-row').filter({ has: frame.locator('h3', { hasText: text('线路', 'Lines') }) }).locator('.veer-tip'), '90%');
+  await expectTip(page, frame, lines.first().locator('.qos-label .veer-tip'), text('LAN 网桥', 'LAN bridge'));
+  // The download field is named by its label alone, not by its help.
+  await expect(lines.first().getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)'), { exact: true })).toHaveValue('950');
+  await lines.first().locator('summary').click();
+  await expect(lines.first().getByLabel(text('链路层', 'Link Layer'), { exact: true }).locator('option')).toHaveText(text(['按线路类型', '无', 'ATM', 'PTM'], ['From the line type', 'None', 'ATM', 'PTM']));
+
+  // A new line comes into view with its interface field focused, and the page says there are unsaved changes.
+  await frame.getByRole('button', { name: text('添加接口线路', 'Add Interface Line') }).click();
+  await expect(lines).toHaveCount(8);
+  await expect(lines.last()).toBeInViewport();
+  await expect(lines.last().getByLabel(text('出口接口', 'Egress Interface'))).toBeFocused();
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  // Reload asks before it drops them; Cancel keeps them.
+  const reload = frame.getByRole('button', { name: text('重新加载', 'Reload') });
+  await reload.click();
+  await expect(page.locator('#confirmMessage')).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(lines).toHaveCount(8);
+  await reload.click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(lines).toHaveCount(7);
+  await expect(frame.locator('.veer-context')).not.toContainText(text('有未保存的更改', 'Unsaved changes'));
+  // Saving clears the unsaved state too.
+  await lines.nth(5).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)'), { exact: true }).fill('9');
+  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await header.getByRole('button', { name: text('保存设置', 'Save Settings') }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  await expect(frame.locator('.veer-context')).toContainText(text('已保存', 'Saved'));
+  await expectCleanLayout(page, frame, 'qos after edits');
 });

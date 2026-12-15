@@ -15,7 +15,11 @@
     .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
     .qos-check { display: flex; align-items: center; min-height: 32px; }
     .qos-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
-    .qos-hints { margin: 0; padding: 0; list-style: none; color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.6; }
+    /* A title or label with its "?" help beside it. */
+    .qos-title-row, .qos-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .qos-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .qos-shares .veer-field > span { overflow-wrap: anywhere; }
+    .qos-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
     .qos-note {
       margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
       color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
@@ -50,7 +54,13 @@
           'status.saving': '保存中',
           'status.saved': '已保存',
           'status.saveFailed': '保存失败',
-          'desc': '智能流控（SQM）：在每条 WAN 线路的物理口上整形上行、在每个 LAN 网桥上整形下行，都用 cake。线路跑满时包在路由器上排队并公平调度，而不是堆在运营商的缓冲里，延迟不再上涨。',
+          'status.unsaved': '有未保存的更改',
+          'desc': '智能流控（SQM）：用 cake 整形 WAN 上行和 LAN 下行，线路跑满时延迟不再上涨。',
+          'desc.more': '上行在每条 WAN 线路的物理口上整形，下行在每个 LAN 网桥上整形。线路跑满时包在路由器上排队并公平调度，而不是堆在运营商的缓冲里。',
+          'confirm.reload.title': '放弃未保存的更改？',
+          'confirm.reload.message': '重新加载会用已保存的设置替换表单里的修改。',
+          'confirm.reload.confirm': '放弃并重新加载',
+          'confirm.cancel': '取消',
           'kpi.state': '状态',
           'kpi.upload': '上行整形',
           'kpi.download': '下行整形',
@@ -152,7 +162,13 @@
           'status.saving': 'Saving',
           'status.saved': 'Saved',
           'status.saveFailed': 'Save failed',
-          'desc': 'Smart queue management (SQM): a cake shaper on each WAN line\'s physical interface for the upload and on each LAN bridge for the download. With the line full, packets queue on the router and are scheduled fairly instead of piling up in the provider\'s buffers, so latency stays low.',
+          'status.unsaved': 'Unsaved changes',
+          'desc': 'Smart queue management (SQM): cake shapes the WAN upload and the LAN download, so latency stays low with the line full.',
+          'desc.more': 'The upload is shaped on each WAN line\'s physical interface, the download on each LAN bridge. With the line full, packets queue on the router and are scheduled fairly instead of piling up in the provider\'s buffers.',
+          'confirm.reload.title': 'Discard unsaved changes?',
+          'confirm.reload.message': 'Reloading replaces the changes in the form with the saved settings.',
+          'confirm.reload.confirm': 'Discard and Reload',
+          'confirm.cancel': 'Cancel',
           'kpi.state': 'State',
           'kpi.upload': 'Upload Shapers',
           'kpi.download': 'Download Shapers',
@@ -206,7 +222,7 @@
           'link.raw': 'No compensation',
           'link.custom': 'Custom',
           'layer.default': 'From the line type',
-          'layer.none': '无',
+          'layer.none': 'None',
           'layer.atm': 'ATM',
           'layer.ptm': 'PTM',
           'ack.auto': 'Automatic (on when the download is 10× the upload)',
@@ -362,6 +378,13 @@
       let statsInFlight = false;
       let pendingButton = null;
       let pendingLabel = '';
+      // Edits not saved yet: shown in the status, and Reload asks before dropping them.
+      let dirty = false;
+      function markDirty() {
+        if (dirty) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
 
       function T(key, params) { return F.t(messages, key, params); }
       function bindText(node, key, params) {
@@ -369,26 +392,43 @@
         textBindings.push({ node, key, params });
         return node;
       }
+      // Help behind a "?": the host's tip, or a title on older hosts. Bound tips follow the
+      // locale; the ones made while rendering are made again.
+      function tipNode(text) {
+        return F.tip ? F.tip(text) : F.h('span', { className: 'veer-tip', text: '?', title: text });
+      }
+      function boundTip(key) {
+        const node = tipNode(T(key));
+        textBindings.push({ node, key, attr: F.tip ? 'aria-label' : 'title' });
+        return node;
+      }
+      function titleRow(tag, className, titleKey, helpKey) {
+        return F.h('div', { className: 'qos-title-row' }, [textNode(tag, { className }, titleKey), helpKey ? boundTip(helpKey) : null]);
+      }
+      // The dashboard scrolls, not the frame: the host brings a part of the page into view.
+      function reveal(node) {
+        if (F.scrollIntoView) F.scrollIntoView(node);
+        else node.scrollIntoView({ block: 'nearest' });
+      }
       function textNode(tag, opts, key, params) { return bindText(F.h(tag, opts || {}), key, params); }
       function i18nButton(key, handler, secondary) { return bindText(F.button(T(key), handler, secondary), key); }
       function mono(node) {
         node.classList.add('veer-mono');
         return node;
       }
-      function localField(labelKey, control, extraClass) {
-        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [F.h('span', { text: T(labelKey) }), control]);
+      let labelSeq = 0;
+      // A field label, with its help behind a "?". The control is named by the label text alone
+      // (not by the help, nor, for a list, by the option it shows).
+      function localField(labelKey, control, help) {
+        const text = F.h('span', { text: T(labelKey), attrs: { id: 'qos-label-' + (++labelSeq) } });
+        control.setAttribute('aria-labelledby', text.id);
+        return F.h('label', { className: F.classes.field }, [help ? F.h('span', { className: 'qos-label' }, [text, tipNode(help)]) : text, control]);
       }
       function field(labelKey, control, extraClass) {
         return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [textNode('span', null, labelKey), control]);
       }
-      function cardHead(titleKey, descKey, extra) {
-        return F.h('div', { className: F.classes.toolbar }, [
-          F.h('div', null, [
-            textNode('h2', { className: F.classes.title }, titleKey),
-            descKey ? textNode('p', { className: F.classes.description }, descKey) : null
-          ]),
-          extra || null
-        ]);
+      function cardHead(titleKey, helpKey, extra) {
+        return F.h('div', { className: F.classes.toolbar }, [titleRow('h2', F.classes.title, titleKey, helpKey), extra || null]);
       }
       function empty(text) {
         return F.h('p', { className: F.classes.description, text });
@@ -454,14 +494,26 @@
       const liveBody = F.h('div', { className: F.classes.stack });
       const enabledInput = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const saveButton = i18nButton('action.save', function () { save(); });
-      const reloadButton = i18nButton('action.reload', function () {
-        runTask(reloadButton, T('status.loading'), function () { return loadRecords(); }).catch(function (e) { notifyError(e); });
+      const reloadButton = i18nButton('action.reload', async function () {
+        if (pendingButton) return;
+        if (dirty && !await F.confirm({ title: T('confirm.reload.title'), message: T('confirm.reload.message'), confirmText: T('confirm.reload.confirm'), cancelText: T('confirm.cancel'), danger: true })) return;
+        runTask(reloadButton, T('status.loading'), async function () {
+          await loadRecords();
+          setStatus('status.idle');
+        }).catch(function (e) { notifyError(e); });
       }, true);
+      // A new line goes last: it comes into view with its interface field focused.
       const addLineButton = i18nButton('action.addLine', function () {
         if (readOnly()) return;
         rows.push(newRow({ interface: '' }));
+        markDirty();
         renderLines();
+        const added = linesBody.lastElementChild;
+        reveal(added);
+        const input = added.querySelector('input');
+        if (input) input.focus({ preventScroll: true });
       }, true);
+      enabledInput.addEventListener('change', markDirty);
       const refreshButton = i18nButton('action.refresh', function () {
         runTask(refreshButton, T('status.loading'), function () { return loadStats(); }).catch(function () {});
       }, true);
@@ -543,6 +595,7 @@
         wanRecords = records(values[1]);
         lanRecords = records(values[2]);
         fillForm();
+        dirty = false;
       }
       function newRow(line) {
         return {
@@ -574,8 +627,8 @@
 
       function bindInput(control, row, key) {
         control.value = row[key];
-        control.addEventListener('input', function () { row[key] = control.value; });
-        control.addEventListener('change', function () { row[key] = control.value; });
+        control.addEventListener('input', function () { row[key] = control.value; markDirty(); });
+        control.addEventListener('change', function () { row[key] = control.value; markDirty(); });
         return control;
       }
       function numberInput(row, key, attrs, placeholder) {
@@ -614,7 +667,7 @@
             F.h('div', { className: 'qos-line-grid' }, [
               name,
               localField('field.upload', uploadInput),
-              localField('field.download', downloadInput),
+              localField('field.download', downloadInput, T('hint.lan') + '\n' + T('hint.fastpath')),
               localField('field.link', linkSelect)
             ]),
             F.h('details', null, [
@@ -630,6 +683,7 @@
           if (!row.wan || !wanExists) {
             parts.push(F.h('div', { className: 'qos-line-actions' }, [rowButton('action.remove', function () {
               rows.splice(index, 1);
+              markDirty();
               renderLines();
             })]));
           }
@@ -650,12 +704,12 @@
         }
         sharesBody.hidden = false;
         const shares = settingsData().lan_shares;
-        sharesBody.appendChild(F.h('h3', { className: 'qos-section-title', text: T('shares.title') }));
-        sharesBody.appendChild(F.h('p', { className: F.classes.description, text: T('shares.desc') }));
+        sharesBody.appendChild(F.h('div', { className: 'qos-title-row' }, [F.h('h3', { className: 'qos-section-title', text: T('shares.title') }), tipNode(T('shares.desc'))]));
         sharesBody.appendChild(F.h('div', { className: 'qos-shares' }, list.map(function (record) {
           const control = mono(F.h('input', { className: F.classes.input, attrs: { type: 'number', min: '0', max: '100', step: '1', placeholder: '%' } }));
           control.value = Object.prototype.hasOwnProperty.call(prevValues, record.key) ? prevValues[record.key] : (shares[record.key] == null ? '' : String(shares[record.key]));
           control.disabled = readOnly();
+          control.addEventListener('input', markDirty);
           shareInputs[record.key] = control;
           return F.h('label', { className: F.classes.field }, [F.h('span', { text: record.key + ' · ' + record.data.bridge + ' (%)' }), control]);
         })));
@@ -823,7 +877,10 @@
       // ---- page ---------------------------------------------------------
 
       function refreshI18n() {
-        textBindings.forEach(function (item) { item.node.textContent = T(item.key, item.params); });
+        textBindings.forEach(function (item) {
+          if (item.attr) item.node.setAttribute(item.attr, T(item.key, item.params));
+          else item.node.textContent = T(item.key, item.params);
+        });
         status.textContent = T(statusKey);
         syncButtons();
         renderLines();
@@ -837,7 +894,7 @@
         F.stack([
           F.h('section', { className: 'veer-context' }, [
             F.h('div', { className: F.classes.toolbar }, [
-              F.h('div', null, [textNode('p', { className: F.classes.description }, 'desc')]),
+              F.h('div', { className: 'qos-title-row' }, [textNode('p', { className: F.classes.description }, 'desc'), boundTip('desc.more')]),
               status
             ])
           ]),
@@ -848,17 +905,12 @@
             shapedBody
           ]),
           F.card([
-            cardHead('settings.title', 'settings.desc', addLineButton),
+            // Save sits in the page header (here on hosts without header actions), Reload beside Add.
+            cardHead('settings.title', 'settings.desc', F.h('div', { className: 'qos-actions' }, [reloadButton, addLineButton, saveButton])),
             F.h('div', { className: 'qos-check' }, [F.h('label', null, [enabledInput, textNode('span', null, 'field.enabled')])]),
-            textNode('h3', { className: 'qos-section-title' }, 'lines.title'),
+            titleRow('h3', 'qos-section-title', 'lines.title', 'hint.rate'),
             linesBody,
-            sharesBody,
-            F.h('ul', { className: 'qos-hints' }, [
-              textNode('li', null, 'hint.rate'),
-              textNode('li', null, 'hint.lan'),
-              textNode('li', null, 'hint.fastpath')
-            ]),
-            F.h('div', { className: F.classes.toolbar }, [reloadButton, saveButton])
+            sharesBody
           ]),
           F.card([
             cardHead('live.title', 'live.desc'),

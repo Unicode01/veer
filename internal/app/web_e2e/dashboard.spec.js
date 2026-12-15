@@ -1813,7 +1813,7 @@ test('QoS page shows the shapers and live counters and saves the lines', async (
   await expect(lines.nth(0).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)'))).toHaveValue('19');
   await expect(lines.nth(0).getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)'))).toHaveValue('95');
   await expect(lines.nth(1)).toContainText(text('当前不可用', 'Not usable now'));
-  await expect(form).toContainText(text('填实测速率的 90%–95%', 'Enter 90%–95% of the measured rate'));
+  await expect(form.locator('.qos-title-row').filter({ has: frame.locator('h3') }).first().locator('.veer-tip')).toHaveAttribute('aria-label', text(/填实测速率的 90%–95%/, /Enter 90%–95% of the measured rate/));
   const save = panel.locator('.plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings') });
   // Out of range: refused before anything is sent.
   await lines.nth(1).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('0.01');

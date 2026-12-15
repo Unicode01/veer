@@ -268,7 +268,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "0dfd2711e3f749cb9fc39dbe51596fd9a3df56a982162fa439bdc58353204c27",
+        "sha256": "2cc1d820e2d6e17b417183d6c7a2735ac48915f534610f7ed76f20ae8b89f39e",
         "page": "qos",
         "page_title": "QoS",
         "resources": [
