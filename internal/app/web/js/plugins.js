@@ -1761,15 +1761,19 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   .veer-table td.veer-cell-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 }
 /* Help tip: the "?" beside a label or title; its text shows on hover, focus or tap. */
+/* A 24 px touch target with the 16 px ring drawn in its middle: nothing reaches past its own box,
+   so a tip at the page edge never makes the page scroll sideways. The negative margins keep rows
+   as tall as their text. */
 .veer-tip {
+  --veer-tip-ring: var(--veer-border-strong);
   position: relative; display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
-  width: 16px; height: 16px; margin: 0 0 0 4px; padding: 0; vertical-align: middle;
-  border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius-pill); background: transparent;
+  width: 24px; height: 24px; margin: -4px 0; padding: 0; vertical-align: middle;
+  border: 0; border-radius: var(--veer-radius-pill);
+  background: radial-gradient(circle closest-side, transparent 6.5px, var(--veer-tip-ring) 7px, var(--veer-tip-ring) 8px, transparent 8.5px);
   color: var(--veer-muted); font: 600 var(--veer-fs-xs)/1 var(--veer-sans, inherit); letter-spacing: 0; text-transform: none; cursor: help;
 }
-.veer-tip::after { content: ""; position: absolute; inset: -8px; }
-.veer-tip:hover, .veer-tip[aria-describedby] { color: var(--veer-text); border-color: var(--veer-text); }
-.veer-tip:focus-visible { outline: 2px solid var(--veer-primary); outline-offset: 1px; }
+.veer-tip:hover, .veer-tip[aria-describedby] { --veer-tip-ring: var(--veer-text); color: var(--veer-text); }
+.veer-tip:focus-visible { outline: 2px solid var(--veer-primary); outline-offset: -2px; }
 .veer-tip-box {
   position: absolute; z-index: 60; max-width: 320px; padding: 8px 10px; pointer-events: none;
   border: 1px solid var(--veer-border); border-radius: var(--veer-radius); background: var(--veer-surface); color: var(--veer-text);
