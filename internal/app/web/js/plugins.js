@@ -1769,20 +1769,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 .veer-tip {
   --veer-tip-ring: var(--veer-border-strong);
   position: relative; display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
-  width: 22px; height: 22px; margin: -3px 0; padding: 0; vertical-align: middle;
-  border: 0; border-radius: var(--veer-radius-pill); background: transparent;
-  color: transparent; font: 500 10px/1 var(--veer-sans, inherit); letter-spacing: 0; text-transform: none; cursor: help;
+  width: 24px; height: 24px; margin: -4px -2px; padding: 0; vertical-align: middle;
+  border: 0; border-radius: var(--veer-radius-pill);
+  background: radial-gradient(circle closest-side, transparent 6px, var(--veer-tip-ring) 6.5px, var(--veer-tip-ring) 7.5px, transparent 8px);
+  color: var(--veer-muted); font: 500 11px/1 var(--veer-sans, inherit); letter-spacing: 0; text-transform: none; cursor: help;
+  transform: scale(0.82);
 }
-.veer-tip::before {
-  content: '?'; position: absolute; inset: 0; margin: auto;
-  display: flex; align-items: center; justify-content: center;
-  width: 15px; height: 15px; box-sizing: border-box;
-  border: 1px solid var(--veer-tip-ring); border-radius: var(--veer-radius-pill);
-  color: var(--veer-muted); font: 500 10px/1 var(--veer-sans, inherit);
-  transform: scale(0.84); opacity: 0.72;
-  transition: opacity .15s, border-color .15s, color .15s;
-}
-.veer-tip:hover::before, .veer-tip[aria-describedby]::before { border-color: var(--veer-text); color: var(--veer-text); opacity: 1; }
+.veer-tip:hover, .veer-tip[aria-describedby] { --veer-tip-ring: var(--veer-text); color: var(--veer-text); }
 .veer-tip:focus-visible { outline: 2px solid var(--veer-primary); outline-offset: -2px; }
 .veer-tip-box {
   position: absolute; z-index: 60; max-width: 320px; padding: 8px 10px; pointer-events: none;
