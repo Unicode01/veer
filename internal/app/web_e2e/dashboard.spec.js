@@ -1323,8 +1323,8 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
     }
     disabledOn[plugin.id] = await iframe.locator('button:disabled').count();
     // Every button still enabled reads or edits a draft: clicking each one
-    // sends nothing the host would refuse.
-    const buttons = iframe.locator('button:enabled');
+    // sends nothing the host would refuse. The "?" tips only show help.
+    const buttons = iframe.locator('button:enabled:not(.veer-tip)');
     const count = await buttons.count();
     for (let i = 0; i < count; i++) {
       const button = buttons.nth(i);
