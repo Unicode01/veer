@@ -25,8 +25,10 @@ test('PPPoE page defaults keepalive to a 10 s echo, 3 misses, no grace, adaptive
   assert.match(source, /'peer_terminated'\]\.includes\(sessionPhase\)/);
 });
 
-test('manifest declares read-only capability and secret password redaction', () => {
-  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+test('manifest leaves read-only optional and redacts the password', () => {
+  // Read-only support is optional: an older host has no read-only mode and
+  // must still load the plugin, as after a rollback that keeps it.
+  assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
   const profiles = manifest.control.register.resources.find((r) => r.id === 'profiles');
   assert.ok(profiles && profiles.secret_fields.includes('password'));
 });

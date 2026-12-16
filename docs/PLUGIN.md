@@ -308,6 +308,8 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 
 自带插件的做法：页面在只读时禁用会修改东西的按钮（保存、应用、拆除、拨号/断开、探测、删除、内核安装与切换等，以及只用来新建的按钮），提示里写明用 `veer readonly off` 关闭只读；加载、刷新、查看详情、日志和翻页照常可用，表单仍可编辑但不能保存。以下动作声明了 `"read_only": "plugin"`，只读时照常执行：PPPoE Client 的 `debug_stats`（读隧道计数，写一条诊断记录）、Router Wizard 的 `refresh_status`（刷新状态快照，不改网络）、VPN 插件的 `health_check`（发起一次路径探测）和 `core_api_call`（经核心控制 API 测速；切换节点、断开连接仍被插件拒绝）；它的 `core_check`（用已安装的核心检查配置，不改运行中的出口）是 runtime_query，本来就不受只读限制。注意 HTTP 动作接口只为 runtime_query 动作回传插件的 `result`，runtime_apply 动作只回 `status` 与 `runtime_status`：界面要读结果的动作声明为 query，apply 之后需要的状态由界面另行查询。防火墙的“确认”只读时同样被拒，若开启只读时正有一套规则等待确认，到期后按设计恢复上一次确认的规则。
 
+不要把 `control.read_only.v1` 写进 `compatibility.features`，除非插件离开只读模式就会做错事：没有这个 feature 的旧宿主也没有只读模式，`ctx.request` 里没有 `read_only`（Rust SDK 读出 `false`），插件照常运行；写进去之后旧宿主拒绝加载。五个 stable 自带插件因此不要求它，回退到 v0.6.1 时 `deploy.sh` 保留的新版插件仍能运行。
+
 需要复用核心网络能力时，使用约定资源而不是直接修改 Veer 全局配置表：`forward_rule_plans` 编排端口转发，`egress_nat_plans` 编排 Egress NAT，`dhcpv4_plans` 在已有 LAN bridge 上启用 DHCPv4，`ipv6_assignment_plans` 编排 IPv6 路由、网关地址、RA 与 DHCPv6。这些记录只生成带稳定负数 ID 的 synthetic runtime，不复制到核心业务表；插件禁用或记录失活后会随下一次 runtime apply 撤销。
 
 `egress_nat_plans` 与手工出向 NAT、托管网络自动 NAT 统一按接口范围和协议编排：`parent_interface` 不带 `child_interface` 时提供默认出口；指定子接口的启用规则覆盖该子接口上相交的协议，其余子接口和协议继续使用默认出口。同一范围上的协议重叠仍视为冲突。覆盖规则暂时缺少接口或出口、或运行失败时，不会自动恢复父接口默认出口；只有禁用或删除覆盖规则才恢复继承。接口增删会重新计算实际子集，所有子接口及协议均已覆盖的默认规则显示为 `overridden`。

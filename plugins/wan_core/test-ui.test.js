@@ -21,11 +21,13 @@ test('WAN page uses host button states for update and danger actions', () => {
   assert.match(source, /tone: 'danger'/);
 });
 
-test('manifest pins ui.sha256 and declares read-only capability', () => {
+test('manifest pins ui.sha256 and leaves read-only optional', () => {
   const normalized = source.replace(/\r\n/g, '\n');
   const digest = crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
   assert.equal(manifest.control.register.ui.sha256, digest);
-  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  // Read-only support is optional: an older host has no read-only mode and
+  // must still load the plugin, as after a rollback that keeps it.
+  assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
 });
 
 test('zh-CN and en-US message catalogs are complete and symmetric', () => {

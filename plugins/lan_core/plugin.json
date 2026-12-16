@@ -15,7 +15,6 @@
       "control.net_admin",
       "control.net_events.v1",
       "control.typed_services.v1",
-      "control.read_only.v1",
       "plans.core.v1",
       "ui.capabilities.v1"
     ]

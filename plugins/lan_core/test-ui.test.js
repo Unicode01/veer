@@ -96,7 +96,9 @@ test('LAN UI maintains full zh-CN/en-US parity and guards startup, read-only, IC
   for (const [k, zh] of Object.entries(messages['zh-CN'])) {
     assert.equal(ph(messages['en-US'][k]), ph(zh), 'placeholder mismatch for ' + k);
   }
-  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  // Read-only support is optional: an older host has no read-only mode and
+  // must still load the plugin, as after a rollback that keeps it.
+  assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
   // VeerPluginHost null check must precede F.notify dereference.
   assert.ok(source.indexOf('if (!F)') < source.indexOf('F.notify || F.toast'));
   assert.match(source, /protocolICMP\.checked = true;/);

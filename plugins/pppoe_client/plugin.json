@@ -17,7 +17,6 @@
       "control.net_events.v1",
       "control.net_offloads.v1",
       "control.raw_l2",
-      "control.read_only.v1",
       "control.typed_services.v1",
       "dataplane.hook_bindings.v1",
       "dataplane.tc_pipeline.v2",

@@ -43,13 +43,15 @@ function loadHelpers() {
   return new Function('t', helpers + '\nreturn { validSetKey, parseStrictInt, parseSourceLines, lines, list, endpoint, eventTarget };')(t);
 }
 
-test('firewall manifest pins LF-normalized ui.sha256 and declares read-only & UI capabilities cleanly', () => {
+test('firewall manifest pins LF-normalized ui.sha256, needs UI capabilities and leaves read-only optional', () => {
   const normalized = html.replace(/\r\n/g, '\n');
   const sha = crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
   assert.equal(manifest.control.register.ui.sha256, sha);
   assert.equal(manifest.stability, 'stable');
   assert.ok(manifest.compatibility.features.includes('ui.capabilities.v1'));
-  assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
+  // Read-only support is optional: an older host has no read-only mode and
+  // must still load the plugin, as after a rollback that keeps it.
+  assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
 
   const actionIds = manifest.control.register.actions.map((a) => a.id);
   assert.deepEqual([...manifest.control.register.ui.actions].sort(), [...actionIds].sort());

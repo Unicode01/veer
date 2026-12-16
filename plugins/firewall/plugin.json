@@ -24,7 +24,6 @@
       "ebpf.ring_push.v1",
       "control.net_admin",
       "control.resource_schema.v1",
-      "control.read_only.v1",
       "ui.capabilities.v1"
     ]
   },
