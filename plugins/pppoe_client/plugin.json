@@ -345,7 +345,19 @@
           "description": "Read PPPoE tunnel dataplane counters and build-mode diagnostics.",
           "runtime_update": "runtime_apply",
           "read_only": "plugin",
-          "max_payload_bytes": 1024
+          "max_payload_bytes": 1024,
+          "when": {
+            "feature": "control.read_only.v1"
+          }
+        },
+        {
+          "id": "debug_stats",
+          "description": "Read PPPoE tunnel dataplane counters and build-mode diagnostics.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024,
+          "when": {
+            "not_feature": "control.read_only.v1"
+          }
         },
         {
           "id": "traffic_stats",

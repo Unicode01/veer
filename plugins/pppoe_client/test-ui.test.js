@@ -29,6 +29,19 @@ test('manifest leaves read-only optional and redacts the password', () => {
   // Read-only support is optional: an older host has no read-only mode and
   // must still load the plugin, as after a rollback that keeps it.
   assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
+  // Older hosts refuse an action field they do not know, so debug_stats
+  // carries read_only only where the host has read-only mode.
+  const debug = manifest.control.register.actions.filter((a) => a.id === 'debug_stats');
+  assert.deepEqual(debug.map((a) => [a.read_only, a.when]), [
+    ['plugin', { feature: 'control.read_only.v1' }],
+    [undefined, { not_feature: 'control.read_only.v1' }],
+  ]);
+  const { read_only: _ro, when: _w1, ...withMode } = debug[0];
+  const { when: _w2, ...without } = debug[1];
+  assert.deepEqual(withMode, without);
+  for (const action of manifest.control.register.actions) {
+    if (action.read_only !== undefined) assert.equal(action.when?.feature, 'control.read_only.v1', action.id);
+  }
   const profiles = manifest.control.register.resources.find((r) => r.id === 'profiles');
   assert.ok(profiles && profiles.secret_fields.includes('password'));
 });
