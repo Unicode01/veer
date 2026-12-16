@@ -431,6 +431,39 @@
     document.body.classList.toggle('overlay-open', modal || sidebarOpen);
   }
 
+  // The sidebar badge: a resource's rows, the plugins, and the devices the
+  // router knows (devices.js keeps their count).
+  function navCount(id, resource) {
+    if (resource) return (app.state[resource.state].data || []).length;
+    if (id === 'plugins') return (app.state.plugins.data || []).length;
+    if (id === 'devices') {
+      const devices = app.state.devices;
+      return devices && Number.isFinite(devices.count) ? devices.count : null;
+    }
+    return null;
+  }
+
+  function renderNav() {
+    const tab = app.state.activeTab || 'rules';
+    document.querySelectorAll('.tabs .tab').forEach((button) => {
+      const id = button.dataset.tab;
+      const resource = configForTab(id);
+      button.setAttribute('aria-current', id === tab ? 'page' : 'false');
+      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
+        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
+      }
+      if (resource) button.dataset.resourceColor = resource.color;
+      if (id.startsWith('plugin-')) {
+        const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
+        button.dataset.pluginStatus = plugin ? plugin.status : '';
+      }
+      const count = navCount(id, resource);
+      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
+      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
+    });
+  }
+  app.renderNavCounts = function renderNavCounts() { if (shell.heading) renderNav(); };
+
   function renderShell() {
     if (!shell.heading) return;
     const tab = app.state.activeTab || 'rules';
@@ -454,22 +487,7 @@
     shell.create.hidden = !cfg || (tab === 'managed-networks' && selectedNetworkID > 0);
     shell.networkTools.hidden = tab !== 'managed-networks' || selectedNetworkID > 0;
     if (cfg) shell.create.textContent = text('patchbay.create.' + cfg.state);
-    document.querySelectorAll('.tabs .tab').forEach((button) => {
-      const id = button.dataset.tab;
-      const resource = configForTab(id);
-      button.setAttribute('aria-current', id === tab ? 'page' : 'false');
-      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
-      }
-      if (resource) button.dataset.resourceColor = resource.color;
-      if (id.startsWith('plugin-')) {
-        const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
-        button.dataset.pluginStatus = plugin ? plugin.status : '';
-      }
-      const count = resource ? (app.state[resource.state].data || []).length : id === 'plugins' ? (app.state.plugins.data || []).length : null;
-      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
-      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
-    });
+    renderNav();
     if (cfg) {
       renderKPIs(cfg);
       sampleTraffic(cfg);

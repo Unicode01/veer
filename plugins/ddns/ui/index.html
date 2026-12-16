@@ -15,12 +15,6 @@
     .ddns-editor [hidden] { display: none; }
     .ddns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .ddns-row-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
-    .ddns-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
-    .ddns-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
-    .ddns-note.is-ok { background: var(--veer-success-bg, rgba(22, 163, 74, .12)); color: var(--veer-success-text, #15803d); }
     .ddns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .ddns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; font-size: var(--veer-fs-sm); }
     .ddns-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
@@ -532,6 +526,11 @@
       function cardHead(titleKey, helpKey, actions) {
         const left = F.h('div', { className: 'ddns-title-row' }, [bindText(F.h('h3', { className: F.classes.title }), titleKey), tip(helpKey)]);
         return F.h('div', { className: F.classes.toolbar }, actions ? [left, actions] : [left]);
+      }
+      // Notices (F.notice) on the page's own ground; an older host shows the text.
+      function note(text, tone, className, dismissible) {
+        if (F.notice) return F.notice(text, { tone, className, dismissible });
+        return F.h('p', { className, text });
       }
       function reveal(el, focus) {
         F.requestResize();
@@ -1198,13 +1197,11 @@
         }
         testResultWrap.hidden = false;
         const r = lastTestResult;
-        const banner = F.h('p', {
-          className: 'ddns-note ' + (r.ok ? 'is-ok' : 'is-error'),
-          text: (r.ok ? T('test.ok') : T('test.fail')) + ' · ' + (r.fqdn || r.key) + ' (' + (r.resolved_interface || '—') + ')'
-        });
-        const items = [banner];
+        // The card's own Close puts the summary away; a warning line closes on its own.
+        const summary = (r.ok ? T('test.ok') : T('test.fail')) + ' · ' + (r.fqdn || r.key) + ' (' + (r.resolved_interface || '—') + ')';
+        const items = [note(summary, r.ok ? 'ok' : 'danger', 'ddns-note ' + (r.ok ? 'is-ok' : 'is-error'), false)];
         if (Array.isArray(r.warnings) && r.warnings.length) {
-          items.push(F.h('p', { className: 'ddns-note', text: r.warnings.join('; ') }));
+          items.push(note(r.warnings.join('; '), 'warn', 'ddns-note', true));
         }
         if (Array.isArray(r.records) && r.records.length) {
           const rows = r.records.map(function (rec) {

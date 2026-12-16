@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -24,6 +24,7 @@
       "ui.capabilities.v1",
       "control.process.v1",
       "control.process_binaries.v1",
+      "control.files.v1",
       "control.http_client.v1",
       "control.durable_operations.v1",
       "control.workers",
@@ -71,7 +72,46 @@
       "crypto",
       "timer",
       "ui",
+      "files",
       "dataplane.flow_evict"
+    ],
+    "files": [
+      {
+        "area": "cores",
+        "description": "A core uploaded from the page, kept until it is imported.",
+        "max_bytes": 268435456,
+        "max_files": 4,
+        "verify_action": "file_verify",
+        "ui": [
+          "list",
+          "put",
+          "delete"
+        ]
+      },
+      {
+        "area": "rulesets",
+        "description": "Rule sets and geodata the managed cores read.",
+        "max_bytes": 134217728,
+        "max_files": 128,
+        "extensions": [
+          ".mrs",
+          ".yaml",
+          ".yml",
+          ".txt",
+          ".list",
+          ".srs",
+          ".json",
+          ".dat",
+          ".mmdb"
+        ],
+        "verify_action": "file_verify",
+        "ui": [
+          "list",
+          "get",
+          "put",
+          "delete"
+        ]
+      }
     ],
     "net_access": [
       {
@@ -104,7 +144,15 @@
           "ppp*",
           "vlan*",
           "bond*",
-          "br*"
+          "br*",
+          "vmbr*",
+          "team*",
+          "wl*",
+          "wwan*",
+          "usb*",
+          "pppoe*",
+          "veerwan*",
+          "veerlocal*"
         ],
         "operations": [
           "http"
@@ -668,8 +716,20 @@
         },
         {
           "id": "core_install",
-          "description": "Download and verify an official core release in the background.",
+          "description": "Download and verify an official core release in the background, directly or through an applied exit.",
           "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "core_import",
+          "description": "Install a core uploaded from the page as a new version.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "file_verify",
+          "description": "Check an uploaded core or rule set, or a delete, before it takes effect.",
+          "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
         },
         {
@@ -792,6 +852,7 @@
           "core_api_call",
           "core_status",
           "core_install",
+          "core_import",
           "core_select",
           "core_rollback",
           "core_remove",

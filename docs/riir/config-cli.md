@@ -136,6 +136,8 @@ Each value: `0` -> default, `< min` -> min, `> max` -> max (negative becomes min
 | `blob_object_mb` | 64 | 1 | 4096 |
 | `plugin_blob_mb` | 256 | 1 | 65536 |
 | `global_blob_mb` | 2048 | 1 | 262144 |
+| `plugin_file_mb` | 4096 | 1 | 1048576 |
+| `global_file_mb` | 16384 | 1 | 4194304 |
 | `control_memory_mb` | 512 | 32 | 16384 |
 | `global_control_memory_mb` | 2048 | 32 | 65536 |
 | `control_process_memory_mb` | 224 | 16 | 16384 |
@@ -149,6 +151,7 @@ Cross-checks after clamping, each fatal with message
 `map_memory_mb <= plugin_map_memory_mb <= global_map_memory_mb`,
 `plugin_database_mb <= global_database_mb`,
 `blob_object_mb <= plugin_blob_mb <= global_blob_mb`,
+`plugin_file_mb <= global_file_mb`,
 `control_memory_mb <= global_control_memory_mb`,
 `control_process_memory_mb <= control_memory_mb`,
 `control_pids <= global_control_pids`.

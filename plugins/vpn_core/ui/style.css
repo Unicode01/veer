@@ -67,8 +67,7 @@
 .vpn-peer .vpn-heading { margin-bottom:14px; }
 .vpn-peer .vpn-heading h3 { font-size: var(--veer-fs-sm); margin:0; }
 .vpn-subtle { color:var(--veer-muted); font-size: var(--veer-fs-sm); line-height:1.7; }
-.vpn-notice { border-left:3px solid var(--veer-border-strong); padding:10px 13px; background:var(--veer-surface-soft); border-radius:0 var(--veer-radius) var(--veer-radius) 0; font-size: var(--veer-fs-sm); line-height:1.7; overflow-wrap:anywhere; }
-.vpn-notice[data-tone="error"] { border-color:var(--veer-danger); }
+.vpn-notice-text .vpn-error-title { color:var(--veer-text); }
 .vpn-savebar { margin-top:24px; border-top:1px solid var(--veer-border); padding-top:18px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
 .vpn-savebar { justify-content:flex-end; }
 .vpn-savebar .vpn-actions { justify-content:flex-end; align-items:center; }
@@ -142,7 +141,30 @@
 .vpn-chip-delay[data-tone='ok'] { color:var(--veer-success-text, #15803d); }
 .vpn-chip-delay[data-tone='warn'] { color:var(--veer-warn, #d97706); }
 .vpn-chip-delay[data-tone='error'] { color:var(--veer-danger, #dc2626); }
+/* A chip of an automatic group is a label, not a control; a locked
+   Selector chip says so instead of only fading. */
+.vpn-chip.is-static { cursor:default; border-style:dashed; background:var(--veer-surface-soft); }
+.vpn-chip:disabled { cursor:not-allowed; border-style:dashed; color:var(--veer-muted); background:var(--veer-surface-soft); }
+.vpn-api-group > .vpn-api-chips { grid-column:1 / -1; }
+.vpn-api-title { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.vpn-api-mode { display:inline-flex; align-items:center; padding:1px 8px; border:1px solid var(--veer-border); border-radius:999px; color:var(--veer-text); font-size:var(--veer-fs-xs); font-weight:500; white-space:nowrap; }
+.vpn-api-mode[data-mode='manual'] { border-color:var(--veer-primary, #2563eb); }
+.vpn-api-mode[data-mode='auto'] { border-style:dashed; background:var(--veer-surface-soft); }
+.vpn-api-auto { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; font-size:var(--veer-fs-sm); overflow-wrap:anywhere; }
+.vpn-api-poll { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; padding:6px 10px; border:1px solid var(--veer-warn, #d97706); border-radius:var(--veer-radius); color:var(--veer-text); font-size:var(--veer-fs-sm); }
 .vpn-rule-builder { display:grid; grid-template-columns:160px minmax(0,1fr) 140px auto; gap:8px; align-items:end; margin-bottom:10px; }
 .vpn-logs-box { display:grid; gap:8px; }
 .vpn-logs-pre { max-height:320px; overflow:auto; margin:0; padding:10px; border:1px solid var(--veer-border); border-radius:var(--veer-radius); font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; }
 @media(max-width:720px) { .vpn-rule-builder { grid-template-columns:1fr; } }
+/* Rule sets: uploaded files, their references, and rule-set routing rows in the outlet editor. */
+.vpn-ruleset-name { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px; min-width:0; overflow-wrap:anywhere; }
+.vpn-ruleset-name .vpn-caption, .vpn-ruleset-name time { color:var(--veer-muted); font-size:var(--veer-fs-sm); }
+.vpn-ruleset-path { margin:0; overflow-wrap:anywhere; }
+.vpn-snippet { margin:0; padding:12px; max-height:260px; overflow:auto; white-space:pre; background:var(--veer-surface-soft); border:1px solid var(--veer-border); border-radius:var(--veer-radius); font-size:var(--veer-fs-sm); }
+.vpn-page .vpn-ruleset-text { min-height:280px; }
+.vpn-ruleset-rule { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px 12px; align-items:end; padding:12px 0; border-bottom:1px dashed var(--veer-border); }
+.vpn-ruleset-rule .veer-field { min-width:0; }
+.vpn-ruleset-remove { display:flex; justify-content:flex-end; }
+.vpn-core-import { margin-top:16px; }
+.vpn-core-import .vpn-subtle { margin:8px 0 12px; }
+@media(max-width:420px) { .vpn-ruleset-rule { grid-template-columns:1fr; } .vpn-ruleset-remove { justify-content:stretch; } .vpn-ruleset-remove .veer-button { flex:1; } }

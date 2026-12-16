@@ -178,6 +178,8 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
       if (method === 'PUT') records[key] = { key, revision: (records[key]?.revision || 0) + 1, enabled: true, data: payload || {} };
       return records[key];
     }
+    // The manifest's rule-set area: the editor reads it for rule-set routing.
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 0, files: [] };
     if (kind !== 'actions') return undefined;
     switch (name) {
       case 'health_status': return { result: { items: [{ key: vpnKey, settings: { enabled: true }, state: 'unhealthy', result: { reason: 'http_status', status_code: 503, message: longError, latency_ms: 1234, checked_at: Date.now(), consecutive_failures: 12 } }] } };
@@ -289,6 +291,8 @@ test('VPN editor switches between outlets, drivers and roles without leftovers o
   const { frame, header } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload }) => {
     if (kind === 'resources' && name === 'profiles') return key ? records[key] : { records: Object.values(records) };
     if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    // The manifest's rule-set area: the editor reads it for rule-set routing.
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 0, files: [] };
     if (kind !== 'actions') return undefined;
     if (name === 'core_form') return { result: forms[payload.key] || { mode: 'empty' } };
     if (name === 'health_status') return { result: { items: [] } };
@@ -941,6 +945,12 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
   await expect(wanEd.getByLabel(text('显示名称', 'Display Name'), { exact: true })).toBeFocused();
   await expect(wanEd.getByLabel(text('成员标识', 'Member Key'), { exact: true })).toBeDisabled();
   await expect(wanEd.getByLabel(text('成员标识', 'Member Key'), { exact: true })).toHaveAttribute('title', text('标识创建后不能修改。', 'The key cannot change after creation.'));
+  // The fixed key does not look like the fields beside it.
+  const fixed = await wanEd.getByLabel(text('成员标识', 'Member Key'), { exact: true }).evaluate((el) => {
+    const open = el.closest('.mwan-editor').querySelector('input.veer-input:not(:disabled):not([type=checkbox])');
+    return { cursor: getComputedStyle(el).cursor, sameGround: getComputedStyle(el).backgroundColor === getComputedStyle(open).backgroundColor };
+  });
+  expect(fixed).toEqual({ cursor: 'not-allowed', sameGround: false });
   const probeMode = wanEd.getByLabel(text('探测协议', 'Probe Protocol'), { exact: true });
   const targets = wanEd.getByLabel(text('探测目标', 'Probe Targets'), { exact: true });
   const port = wanEd.getByLabel(text('TCP 默认端口', 'Default TCP Port'), { exact: true });
@@ -1114,6 +1124,8 @@ test('PPPoE page keeps a long session readable, explains locked fields and guard
   await frame.getByRole('checkbox', { name: text('准备接口', 'Prepare interfaces'), exact: true }).uncheck();
   await expect(localMtu).toBeDisabled();
   await expect(frame.locator('.pppoe-check').filter({ has: localMtu })).toHaveAttribute('title', text('先开启「准备接口」。', 'Turn on Prepare interfaces first.'));
+  // A disabled box's label is not a click target.
+  expect(await localMtu.evaluate((el) => getComputedStyle(el.closest('label')).cursor)).not.toBe('pointer');
   const apply = frame.getByRole('checkbox', { name: text('应用 WAN Core', 'Apply WAN Core'), exact: true });
   await frame.getByRole('checkbox', { name: text('同步 WAN Core', 'Sync WAN Core'), exact: true }).uncheck();
   await expect(apply).toBeDisabled();
@@ -1403,4 +1415,155 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expectCleanLayout(page, frame, 'dns after edits and a lookup');
   await page.screenshot({ path: testInfo.outputPath('dns-after.png'), fullPage: true });
   expect(writes.length).toBe(1);
+});
+
+// Status polls rewrite what ticks in place: the row a person is on keeps its
+// buttons, its focus and a click in progress. A changed record rebuilds it.
+const keptAcrossPolls = (handle) => handle.evaluate((el) => el.isConnected && document.activeElement === el);
+
+test('Multi-WAN status polls update rows in place and back off when the status fails', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let polls = 0, fail = false, override = 'auto';
+  const wans = ['wan1', 'wan2'].map((key, i) => ({ key, enabled: true, data: { name: 'ISP ' + (i + 1), enabled: true, interface: 'eth' + (i + 1), slot: i + 1, weight: 10, tier: 1, ipv6_mode: 'off', probe_mode: 'ping', probe_targets: ['223.5.5.5'] } }));
+  const rules = [{ key: 'r1', enabled: true, data: { name: 'bank', enabled: true, priority: 100, match_type: 'source_cidr', match_value: '192.168.1.0/24', action: 'wan', target_wan: 'wan1', fallback: 'pool' } }];
+  const status = () => ({ enabled: true, active: true, healthy_wans: 2, enabled_wans: 2, active_tier: 1, active_rules: 1, total_rules: 1, steer_interfaces: ['br-lan'], warnings: [], missing_interfaces: [], events: [],
+    wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, egress_id: 63001 + i, tier: 1, weight: 10, share_percent: 50, ring_slots: 128, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'],
+      egress_target: { bytes: 1048576 * (polls + 1) }, health: { ewma_rtt_ms: 10 + polls, override_mode: i === 0 ? override : 'auto' } })) });
+  const failures = [];
+  const { frame } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET') return { records: name === 'wans' ? wans : name === 'rules' ? rules : name === 'settings' ? [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'] } }] : [] };
+    if (kind === 'actions' && name === 'status') {
+      polls += 1;
+      if (fail) { failures.push(Date.now()); return { status: 502, json: { error: 'status unavailable' } }; }
+      return { result: status() };
+    }
+    return undefined;
+  }, locale);
+  const wanRows = frame.locator('tbody').nth(0).locator('tr');
+  await expect(wanRows).toHaveCount(2);
+  const edit = await wanRows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).elementHandle();
+  const ruleEdit = await frame.locator('tbody').nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).elementHandle();
+  await edit.focus();
+  const before = await wanRows.first().locator('.mwan-sub').last().innerText();
+  const seen = polls;
+  await expect.poll(() => polls, { timeout: 12000 }).toBeGreaterThan(seen + 1);
+  // Traffic and RTT moved on; the row, its buttons and the focus stayed.
+  await expect(wanRows.first().locator('.mwan-sub').last()).not.toHaveText(before);
+  await expect(wanRows.first().locator('.mwan-sub').last()).toHaveText(/^RTT: \d+ ms$/);
+  expect(await keptAcrossPolls(edit)).toBe(true);
+  expect(await ruleEdit.evaluate((el) => el.isConnected)).toBe(true);
+  // An override changes the row's buttons: the row is rebuilt.
+  override = 'down';
+  await expect(wanRows.first().getByRole('button', { name: text('恢复自动', 'Auto'), exact: true })).toBeVisible({ timeout: 12000 });
+  expect(await edit.evaluate((el) => el.isConnected)).toBe(false);
+  expect(await ruleEdit.evaluate((el) => el.isConnected)).toBe(true);
+  // A failing status says so once, then polls less often.
+  fail = true;
+  await expect.poll(() => failures.length, { timeout: 12000 }).toBeGreaterThanOrEqual(1);
+  await expect(page.locator('#toastStack > *')).toHaveCount(1);
+  await expect.poll(() => failures.length, { timeout: 25000 }).toBeGreaterThanOrEqual(2);
+  expect(failures[1] - failures[0]).toBeGreaterThan(8000);
+  // The first toast has gone; the second failure posts none.
+  await expect(page.locator('#toastStack > *')).toHaveCount(0);
+  // The status answers again: no more failed loads after this one is seen.
+  fail = false;
+  const failed = failures.length, answered = polls;
+  await expect.poll(() => polls, { timeout: 30000 }).toBeGreaterThan(answered);
+  expect(failures.length).toBe(failed);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
+});
+
+test('DNS status polls update rule hits in place and keep the rule buttons', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let polls = 0;
+  const rules = [{ key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example'], url: longURL, interval_hours: 24 } }];
+  const { frame } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET') return { records: name === 'rules' ? rules : [] };
+    if (name === 'status') {
+      polls += 1;
+      return { result: { status: { state: 'running', listeners: [], problems: [] }, stats: { queries: 1000 * polls, cache_hits: 10, cache_misses: 5, rules: [{ key: 'ads', hits: 7000 + polls }] },
+        lists: { ads: { state: 'ok', entries: 1234 + polls, revision: polls, fetched_at: 1765500000000, next_at: 1765590300000 } } } };
+    }
+    return undefined;
+  }, locale);
+  const row = frame.locator('tr').filter({ hasText: 'Ads' });
+  await expect(row).toHaveCount(1);
+  const edit = await row.getByRole('button', { name: text('编辑', 'Edit'), exact: true }).elementHandle();
+  await edit.focus();
+  const seen = polls;
+  await expect.poll(() => polls, { timeout: 12000 }).toBeGreaterThan(seen);
+  await expect(row).toContainText((7000 + polls).toLocaleString(locale));
+  await expect(row).toContainText('1 + ' + (1234 + polls).toLocaleString(locale));
+  expect(await keptAcrossPolls(edit)).toBe(true);
+});
+
+test('Firewall confirmation countdown ticks without replacing the Keep and Roll back buttons', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let polls = 0, fail = false;
+  const policies = [{ key: 'ssh', enabled: true, data: { name: 'ssh', protocol: 'tcp', ports: ['22'], default_action: 'drop', sources: [] } }];
+  const status = () => ({ generation: 7, loaded: true, draft_changed: false, pending: { remaining_seconds: 120 - polls }, interfaces: ['eth0'],
+    policies: [{ key: 'ssh', counters: { pass: 100 + polls, drop: 5, trusted: 0 } }], sets: [], global: { established: 1000 + polls },
+    connection_tracking: { available: true, enabled: true }, attachments: { interfaces: [{ interface: 'eth0', attached: true, mode: 'tc', egress: true }] } });
+  const { frame } = await openPlugin(page, testInfo, 'firewall', ({ method, kind, name }) => {
+    if (kind === 'actions') {
+      if (name === 'status') {
+        if (fail) return { status: 502, json: { error: 'status unavailable' } };
+        polls += 1;
+        return { status: 'completed', result: status() };
+      }
+      const results = { check: { errors: [], warnings: [], token: '' }, interfaces: [{ name: 'eth0', kind: 'device', up: true, l3: true }], bans: { items: [], done: true }, events: [] };
+      return { status: 'completed', result: results[name] || {} };
+    }
+    if (kind === 'resources' && method === 'GET') return { records: name === 'policies' ? policies : name === 'settings' ? [{ key: 'default', enabled: true, data: { interfaces: ['eth0'], confirm_timeout_seconds: 120 } }] : [] };
+    return undefined;
+  }, locale);
+  const keep = frame.getByRole('button', { name: text('确认保留', 'Keep'), exact: true });
+  await expect(keep).toBeVisible();
+  const handle = await keep.elementHandle();
+  const rollback = await frame.getByRole('button', { name: text('立即回滚', 'Roll back now'), exact: true }).elementHandle();
+  await handle.focus();
+  const seen = polls;
+  await expect.poll(() => polls, { timeout: 8000 }).toBeGreaterThan(seen + 1);
+  await expect(frame.locator('.fw-countdown')).toContainText(String(120 - polls));
+  await expect(frame.locator('.fw-counter')).toContainText(String(100 + polls) + ' / 5 / 0');
+  expect(await keptAcrossPolls(handle)).toBe(true);
+  expect(await rollback.evaluate((el) => el.isConnected)).toBe(true);
+  // A failed read is said, not swallowed; the next good one clears it.
+  fail = true;
+  await expect(frame.locator('.fw-status-error')).toContainText('status unavailable', { timeout: 8000 });
+  await expect(frame.getByRole('button', { name: text('确认保留', 'Keep'), exact: true })).toBeVisible();
+  fail = false;
+  await expect(frame.locator('.fw-status-error')).toHaveCount(0, { timeout: 8000 });
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
+});
+
+test('VPN cards are not rebuilt by the starting poll while nothing changes', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let polls = 0, phase = 'starting';
+  const record = { key: 'wg1', revision: 1, enabled: true, data: { driver: 'wireguard', slot: 1, mtu: 1420, addresses: ['10.77.0.1/32'], peers: [{ public_key: key32(2), endpoint: 'vpn.example:51820', allowed_ips: ['0.0.0.0/0'], keepalive: 25 }] } };
+  const { frame } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key }) => {
+    if (kind === 'resources' && name === 'profiles' && !key) return { records: [record] };
+    if (kind === 'resources' && name === 'status') { polls += 1; return { records: [{ key: 'wg1', data: { phase, local_interface: 'veerwg1', profile_revision: 1 } }] }; }
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 0, files: [] };
+    if (kind !== 'actions') return undefined;
+    if (name === 'health_status') return { result: { items: [] } };
+    if (name === 'steering_get') return { result: { plan: { interfaces: [], bypass: [], rules: [] }, exits: [], targets: [], interfaces: [], missing: [], active: false, steer_interfaces: [] } };
+    if (name === 'inspect') return { result: { phase, driver: 'wireguard', local_interface: 'veerwg1', peers: [] } };
+    return undefined;
+  }, locale);
+  const card = frame.locator('.vpn-outlet');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText(text('启动中', 'Starting'));
+  const edit = await card.getByRole('button', { name: text('编辑', 'Edit'), exact: true }).elementHandle();
+  await edit.focus();
+  const seen = polls;
+  await expect.poll(() => polls, { timeout: 10000 }).toBeGreaterThan(seen + 1);
+  expect(await keptAcrossPolls(edit)).toBe(true);
+  phase = 'applied';
+  await expect(card).not.toContainText(text('启动中', 'Starting'), { timeout: 10000 });
+  expect(await edit.evaluate((el) => el.isConnected)).toBe(false);
 });

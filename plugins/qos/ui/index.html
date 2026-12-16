@@ -20,11 +20,6 @@
     .qos-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
     .qos-shares .veer-field > span { overflow-wrap: anywhere; }
     .qos-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
-    .qos-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
-    .qos-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
     .qos-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .qos-message { white-space: normal; overflow-wrap: anywhere; }
     .qos-tins { display: flex; flex-direction: column; gap: 2px; white-space: nowrap; }
@@ -433,8 +428,12 @@
       function empty(text) {
         return F.h('p', { className: F.classes.description, text });
       }
+      // Notices close with their own button (F.notice) and stay closed while their text is
+      // the same; an older host shows the text.
       function note(text, error) {
-        return F.h('p', { className: 'qos-note' + (error ? ' is-error' : ''), text });
+        const className = 'qos-note' + (error ? ' is-error' : '');
+        if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className });
+        return F.h('p', { className, text });
       }
       function pill(text, tone) {
         return F.h('span', { className: F.classes.status, text, attrs: { 'data-tone': tone } });

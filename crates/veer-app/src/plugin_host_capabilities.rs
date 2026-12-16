@@ -268,6 +268,7 @@ fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapabil
         &["blob.begin", "blob.write", "blob.commit", "blob.abort", "blob.put", "blob.read", "blob.stat", "blob.list", "blob.delete", "blob.verify"],
         Options { permissions: &["blob"], ..o() },
     );
+    add(&["files.list", "files.stat", "files.read", "files.put", "files.delete"], Options { permissions: &["files"], ..o() });
     add(&["log.info", "log.error", "log.warn", "log.debug"], Options { phases: ALL_PHASES, ..o() });
 
     // Go sort.Slice by method (methods are unique, so the order is total).
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn table_has_every_method_once_and_sorted() {
         let table = plugin_host_control_capability_table();
-        assert_eq!(table.len(), 190);
+        assert_eq!(table.len(), 195);
         assert!(table.windows(2).all(|pair| pair[0].method < pair[1].method));
         let kv = table.iter().find(|c| c.method == "kv.get").unwrap();
         assert_eq!(kv.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["kv"]);

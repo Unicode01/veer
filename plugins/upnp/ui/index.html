@@ -13,11 +13,6 @@
     .upnp-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .upnp-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .upnp-row-actions { display: flex; gap: 6px; justify-content: flex-end; }
-    .upnp-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
-    .upnp-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
     /* A title, label or check box with its "?" help beside it. */
     .upnp-title-row, .upnp-label, .upnp-check { gap: 2px; }
     .upnp-title-row, .upnp-label { display: flex; align-items: center; min-width: 0; }
@@ -411,12 +406,25 @@
       }
 
       // Settings edits not saved yet: the status line says so and Reload asks before dropping them.
+      // Notices (F.notice) close with their own button and stay closed while their key and
+      // text are the same; an older host shows the text.
+      function note(text, tone, key) {
+        if (F.notice) return F.notice(text, { tone, key, className: 'upnp-note' });
+        return F.h('p', { className: 'upnp-note', text });
+      }
       let dirty = false;
-      const dirtyNote = F.h('p', { className: 'upnp-note', attrs: { hidden: true } });
-      function setDirty(value) {
-        dirty = value;
+      // A closed "unsaved" notice stays closed until the edits are saved or dropped.
+      let dirtyEpoch = 0;
+      const dirtyNote = F.h('div', { attrs: { hidden: true } });
+      function renderDirtyNote() {
+        dirtyNote.replaceChildren.apply(dirtyNote, dirty ? [note(T('status.unsaved'), 'warn', 'unsaved:' + dirtyEpoch)] : []);
         dirtyNote.hidden = !dirty;
-        dirtyNote.textContent = T('status.unsaved');
+      }
+      function setDirty(value) {
+        if (value === dirty) return;
+        if (value) dirtyEpoch += 1;
+        dirty = value;
+        renderDirtyNote();
       }
       const saveBtn = F.button('', saveSettings, false);
       const reloadBtn = F.button('', async function () {
@@ -592,7 +600,7 @@
           warnings.unshift(T('notice.soapReadOnly'));
         }
         warnings.forEach(function (w) {
-          warningsWrap.appendChild(F.h('p', { className: 'upnp-note', text: w }));
+          warningsWrap.appendChild(note(w, 'warn'));
         });
 
         // Mappings table
@@ -735,7 +743,7 @@
       F.onLocaleChange(function () {
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
         attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
-        dirtyNote.textContent = T('status.unsaved');
+        renderDirtyNote();
         renderAll();
       });
 

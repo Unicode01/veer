@@ -2996,3 +2996,268 @@ mod core;
 mod steer;
 mod subs;
 mod wgserver;
+
+// ------------------------------------------------------------ file areas
+
+const FILE_FEATURES: [&str; 2] = ["control.process.work_dir.v1", "control.files.v1"];
+
+/// A fixture whose host serves `uploaded` as the rulesets area.
+fn vpn_files(driver: &str, uploaded: &[&str]) -> Env {
+    let h = vpn_with(driver, json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    let list: Vec<Value> = uploaded.iter().map(|name| json!({"area": "rulesets", "name": name, "bytes": 10, "sha256": "ab".repeat(32)})).collect();
+    h.fake().adapter("files.list", move |args| {
+        assert_eq!(args[0]["area"], "rulesets");
+        Ok(json!(list))
+    });
+    h
+}
+
+fn import_links() -> String {
+    format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"))
+}
+
+#[test]
+fn vpn_rule_sets_reach_the_generated_config_and_the_core_work_directory() {
+    let mut h = vpn_files("mihomo", &["cn.mrs", "GeoSite.dat", "ads.srs", "country.mmdb"]);
+    let rules = json!([
+        {"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"},
+        {"file": "GeoSite.dat", "value": "category-ads-all", "target": "REJECT"},
+        {"file": "cn.mrs", "behavior": "domain", "target": "PROXY"}
+    ]);
+    let saved = h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "options": {"direct_cidrs": ["10.0.0.0/8"]}, "rule_sets": rules}));
+    assert_eq!(saved["form"]["rule_sets"][1], json!({"file": "GeoSite.dat", "value": "category-ads-all", "target": "REJECT"}));
+    // Saving without rule_sets keeps them; the form shows them.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "options": {"direct_cidrs": ["10.0.0.0/8"]}}));
+    assert_eq!(js::array(&h.act("core_form", json!({}))["rule_sets"]).len(), 3);
+    h.apply();
+    let spec = h.specs()[0].clone();
+    let config = spec_config(&spec);
+    assert_eq!(config["rule-providers"]["cn.mrs"], json!({"type": "file", "behavior": "domain", "format": "mrs", "path": "./veer-rulesets/cn.mrs"}));
+    let lines: Vec<String> = js::array(&config["rules"]).iter().map(js::string).collect();
+    let at = |line: &str| lines.iter().position(|l| l == line).unwrap_or_else(|| panic!("{line} missing from {lines:?}"));
+    assert!(at("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve") < at("RULE-SET,cn.mrs,DIRECT"));
+    assert!(at("RULE-SET,cn.mrs,DIRECT") < at("GEOSITE,category-ads-all,REJECT"));
+    assert!(at("RULE-SET,cn.mrs,veer-node") < at("MATCH,veer-node"));
+    assert_eq!(lines.last().unwrap(), "MATCH,veer-node");
+    assert_eq!(config["sniffer"]["enable"], true);
+    assert_eq!(spec["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}, {"name": "GeoSite.dat", "file": "rulesets/GeoSite.dat"}]));
+    assert_eq!(spec["work_dir"], true);
+
+    // Rules are checked against this core and its nodes.
+    for (rule, code) in [
+        (json!({"file": "cn.mrs", "target": "nowhere"}), "rule_set_invalid"),
+        (json!({"file": "ads.srs", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "GeoSite.dat", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "cn.mrs", "behavior": "classical", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "../cn.mrs", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "cn.exe", "target": "DIRECT"}), "rule_set_invalid"),
+    ] {
+        let err = h.act_err("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [rule]}));
+        assert!(err.contains(code), "{rule}: {err}");
+    }
+    let err = h.act_err("set_core_config", json!({"format": "links", "driver": "xray", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs"}]}));
+    assert!(err.contains("rule_sets_unsupported_driver"), "{err}");
+
+    // GEOIP reads one database; GeoIP.dat turns on geodata mode.
+    let err = h.act_err(
+        "set_core_config",
+        json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [{"file": "Country.mmdb", "value": "CN"}, {"file": "GeoIP.dat", "value": "CN"}]}),
+    );
+    assert!(err.contains("rule_set_invalid"), "{err}");
+
+    // A rule set the configuration names but nobody uploaded stops the start.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [{"file": "gone.mrs", "behavior": "ipcidr"}]}));
+    let err = h.try_apply().unwrap_err();
+    assert!(err.contains("ruleset_missing") && err.contains("gone.mrs"), "{err}");
+}
+
+#[test]
+fn vpn_sing_box_rule_sets_and_native_configs_get_their_files() {
+    let mut h = vpn_files("sing_box", &["ads.srs", "direct.json", "cn.mrs"]);
+    h.act(
+        "set_core_config",
+        json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 1,
+            "rule_sets": [{"file": "ads.srs", "target": "REJECT"}, {"file": "direct.json", "target": "DIRECT"}, {"file": "ads.srs", "target": "PROXY"}]}),
+    );
+    h.apply();
+    let spec = h.specs()[0].clone();
+    let config = spec_config(&spec);
+    assert_eq!(
+        config["route"]["rule_set"],
+        json!([{"type": "local", "tag": "ads.srs", "format": "binary", "path": "veer-rulesets/ads.srs"}, {"type": "local", "tag": "direct.json", "format": "source", "path": "veer-rulesets/direct.json"}])
+    );
+    let rules = js::array(&config["route"]["rules"]);
+    assert_eq!(rules[0]["action"], "sniff");
+    assert!(rules.contains(&json!({"rule_set": ["ads.srs"], "action": "reject"})));
+    assert!(rules.contains(&json!({"rule_set": ["direct.json"], "action": "route", "outbound": "direct"})));
+    assert!(rules.contains(&json!({"rule_set": ["ads.srs"], "action": "route", "outbound": "veer-node"})));
+    assert_eq!(spec["files"], json!([{"name": "veer-rulesets/ads.srs", "file": "rulesets/ads.srs"}, {"name": "veer-rulesets/direct.json", "file": "rulesets/direct.json"}]));
+    let err = h.act_err("set_core_config", json!({"format": "links", "driver": "sing_box", "value": "", "selected": 1, "rule_sets": [{"file": "cn.mrs"}]}));
+    assert!(err.contains("rule_set_invalid"), "{err}");
+
+    // A native configuration names the path itself; nothing else is copied.
+    let mut h = vpn_files("sing_box", &["ads.srs", "other.srs"]);
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "ads", "format": "binary", "path": "veer-rulesets/ads.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    h.apply();
+    assert_eq!(h.specs()[0]["files"], json!([{"name": "veer-rulesets/ads.srs", "file": "rulesets/ads.srs"}]));
+    // Without rule sets in the configuration the area is not even listed.
+    let mut h = vpn_with("sing_box", json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
+    h.apply();
+    assert!(h.specs()[0]["files"].is_null());
+}
+
+/// The host side of an upload: `files.read` of the staged data.
+fn serve_uploads(h: &Env, uploads: Vec<(&'static str, Vec<u8>)>) {
+    let uploads: BTreeMap<String, Vec<u8>> = uploads.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    h.fake().adapter("files.read", move |args| {
+        let data = &uploads[&js::string(&args[0]["upload"])];
+        let offset = args[0]["offset"].as_u64().unwrap_or(0) as usize;
+        let max = args[0]["max_bytes"].as_u64().unwrap() as usize;
+        let chunk = &data[offset.min(data.len())..(offset + max).min(data.len())];
+        Ok(json!({"payload_hex": chunk.iter().map(|b| format!("{b:02x}")).collect::<String>(), "eof": offset + max >= data.len()}))
+    });
+}
+
+#[test]
+fn vpn_verifies_uploads_and_keeps_rule_sets_in_use() {
+    let mut h = vpn_files("mihomo", &["cn.mrs"]);
+    let mut mmdb = vec![0u8; 300 << 10];
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    mmdb.extend_from_slice(&[0; 64]);
+    serve_uploads(
+        &h,
+        vec![
+            ("elf", b"\x7fELF\x02\x01\x01".to_vec()),
+            ("script", b"#!/bin/sh\necho".to_vec()),
+            ("tgz", vec![0x1f, 0x8b, 8, 0]),
+            ("mrs", vec![0x28, 0xb5, 0x2f, 0xfd, 4, 0]),
+            ("yaml", "payload:\n  - '+.example.cn'\n".as_bytes().to_vec()),
+            ("srs", b"SRS\x03rest".to_vec()),
+            ("geosite", vec![0x0a, 0x20, 0x0a]),
+            ("mmdb", mmdb.clone()),
+            ("text", b"plain text".to_vec()),
+        ],
+    );
+    let verify = |h: &mut Env, area: &str, name: &str, upload: &str, bytes: usize| {
+        h.act("file_verify", json!({"op": "put", "area": area, "name": name, "upload": upload, "bytes": bytes, "sha256": "ab".repeat(32)}))
+    };
+    for (area, name, upload, bytes) in [
+        ("cores", "mihomo", "elf", 7),
+        ("cores", "sing-box-1.12.0-linux-amd64.tar.gz", "tgz", 4),
+        ("rulesets", "cn.mrs", "mrs", 6),
+        ("rulesets", "ads.yaml", "yaml", 26),
+        ("rulesets", "ads.srs", "srs", 8),
+        ("rulesets", "geosite.dat", "geosite", 3),
+        ("rulesets", "Country.mmdb", "mmdb", mmdb.len()),
+    ] {
+        assert_eq!(verify(&mut h, area, name, upload, bytes), json!({"accept": true}), "{area}/{name}");
+    }
+    for (area, name, upload, bytes, code) in [
+        ("cores", "mihomo", "script", 14, "core_file_invalid"),
+        ("cores", "mihomo.zip", "tgz", 4, "core_file_invalid"),
+        ("rulesets", "cn.mrs", "yaml", 26, "ruleset_invalid"),
+        ("rulesets", "ads.srs", "text", 10, "ruleset_invalid"),
+        ("rulesets", "GeoIP.dat", "text", 10, "ruleset_invalid"),
+        ("rulesets", "Country.mmdb", "text", 10, "ruleset_invalid"),
+        ("rulesets", "custom.dat", "geosite", 3, "ruleset_unsupported"),
+        ("rulesets", "ads.json", "text", 10, "ruleset_invalid"),
+        ("rulesets", "ads.yaml", "elf", 0, "file_empty"),
+    ] {
+        let answer = verify(&mut h, area, name, upload, bytes);
+        assert_eq!(answer["accept"], false, "{area}/{name}: {answer}");
+        assert!(js::string(&answer["error"]).starts_with(&format!("[{code}]")), "{area}/{name}: {answer}");
+    }
+    // A rule set a profile uses stays until the profile drops it.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs", "behavior": "domain"}]}));
+    let answer = h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "cn.mrs"}));
+    assert_eq!(answer["accept"], false);
+    assert!(js::string(&answer["error"]).starts_with("[ruleset_in_use]") && js::string(&answer["error"]).contains("default"), "{answer}");
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "other.mrs"})), json!({"accept": true}));
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "cores", "name": "mihomo"})), json!({"accept": true}));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": []}));
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "cn.mrs"})), json!({"accept": true}));
+}
+
+#[test]
+fn vpn_imports_uploaded_cores_and_drops_the_upload() {
+    // Hosts without file areas say so.
+    let mut h = vpn("mihomo");
+    assert!(h.act_err("core_import", json!({"driver": "mihomo", "name": "mihomo"})).contains("files_unsupported"));
+
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"id": args[0]["id"], "install": {"state": "resolving"}}))
+    });
+    let d = deleted.clone();
+    h.fake().adapter("files.delete", move |args| {
+        d.lock().unwrap().push(args[0].clone());
+        Ok(json!({"deleted": true}))
+    });
+    h.fake().adapter("files.stat", |args| {
+        let name = js::string(&args[0]["name"]);
+        Ok(if name == "missing" { Value::Null } else { json!({"area": "cores", "name": name, "bytes": 100, "sha256": "0123456789ab".repeat(5) + "cdef"}) })
+    });
+    let result = h.act("core_import", json!({"driver": "sing_box", "name": "sing-box-1.12.0-linux-amd64.tar.gz"}));
+    assert_eq!(result["install"]["state"], "resolving");
+    assert_eq!(
+        requests.lock().unwrap()[0],
+        json!({"id": "sing_box", "executable": "sing-box", "version": "local-0123456789ab", "format": "tar.gz",
+            "file": "cores/sing-box-1.12.0-linux-amd64.tar.gz", "archive_path": "sing-box", "check_args": ["version"]})
+    );
+    h.act("core_import", json!({"driver": "mihomo", "name": "mihomo-linux-amd64.gz", "version": "v1.19.9"}));
+    assert_eq!(
+        requests.lock().unwrap()[1],
+        json!({"id": "mihomo", "executable": "mihomo", "version": "v1.19.9", "format": "gzip", "file": "cores/mihomo-linux-amd64.gz", "check_args": ["-v"]})
+    );
+    h.act("core_import", json!({"driver": "xray", "name": "Xray-linux-64.zip", "member": "bin/xray"}));
+    assert_eq!(requests.lock().unwrap()[2]["archive_path"], "bin/xray");
+    for (payload, code) in [
+        (json!({"driver": "mihomo", "name": "mihomo", "version": "../x"}), "core_version_invalid"),
+        (json!({"driver": "xray", "name": "x.zip", "member": "../xray"}), "core_member_invalid"),
+        (json!({"driver": "mihomo", "name": "missing"}), "core_file_missing"),
+        (json!({"driver": "mihomo", "name": "../etc"}), "core_file_missing"),
+    ] {
+        let err = h.act_err("core_import", payload.clone());
+        assert!(err.contains(code), "{payload}: {err}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    // Every import that found its upload removed it, the failed ones too.
+    let names: Vec<String> = deleted.lock().unwrap().iter().map(|d| js::string(&d["name"])).collect();
+    assert_eq!(names, ["sing-box-1.12.0-linux-amd64.tar.gz", "mihomo-linux-amd64.gz", "Xray-linux-64.zip", "mihomo", "x.zip"]);
+    assert!(deleted.lock().unwrap().iter().all(|d| d["area"] == "cores"));
+}
+
+#[test]
+fn vpn_downloads_cores_through_an_applied_exit() {
+    for supported in [false, true] {
+        let features = if supported { vec!["control.process_binaries.interface.v1"] } else { vec![] };
+        let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(features), host_info: json!({"os": "linux", "arch": "amd64"}), ..Opts::default() });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let r = requests.clone();
+        h.fake().adapter("process.binaryInstall", move |args| {
+            r.lock().unwrap().push(args[0].clone());
+            Ok(json!({"install": {"state": "resolving"}}))
+        });
+        h.apply();
+        let local = js::string(&h.lease()["plan"]["local"]);
+        assert!(!local.is_empty());
+        if !supported {
+            assert!(h.act_err("core_install", json!({"driver": "mihomo", "via_exit": "default"})).contains("via_exit_unsupported"));
+            continue;
+        }
+        h.act("core_install", json!({"driver": "sing_box", "via_exit": "default"}));
+        let request = requests.lock().unwrap()[0].clone();
+        assert_eq!(request["interface"], json!(local));
+        assert!(request["source_ip"].is_null() || js::string(&request["source_ip"]).parse::<std::net::IpAddr>().is_ok(), "{request}");
+        assert!(h.act_err("core_install", json!({"driver": "mihomo", "via_exit": "other"})).contains("via_exit_unavailable"));
+        // Without via_exit the host's routes carry the download.
+        h.act("core_install", json!({"driver": "mihomo"}));
+        assert!(requests.lock().unwrap()[1]["interface"].is_null());
+    }
+}

@@ -161,11 +161,17 @@ test('Multi-WAN UI validates settings, WAN members (including IPv6 route/NPTv6),
 
 test('Multi-WAN UI locks write controls in read-only mode and handles visibility/pagehide cleanly', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ syncButtons\(\); renderAll\(\); \}\)/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ wansShape = ''; rulesShape = ''; syncButtons\(\); renderAll\(\); \}\)/);
+  // A poll keeps the WAN rows only while their shape, language and read-only mode are unchanged.
+  assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), rows\.map\(wanShape\)\]\);/);
+  assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
   assert.match(source, /btn\.disabled = \(writes && readOnly\(\)\) \|\| busy \|\| Boolean\(opts\.disabled\);/);
   assert.match(source, /veer readonly off/);
   assert.match(source, /const STATUS_REFRESH_MS = 5000;/);
-  assert.match(source, /if \(document\.visibilityState !== 'hidden'\) loadStatus\(\);/);
+  assert.match(source, /if \(document\.visibilityState === 'hidden'\) return;\n\s+if \(statusSkips > 0\) \{ statusSkips -= 1; return; \}\n\s+loadStatus\(\);/);
+  // Failed reads back off to 10, 20, 40, then 60 s, with one error toast per outage.
+  assert.match(source, /statusSkips = Math\.min\(11, Math\.pow\(2, statusFailures\) - 1\);/);
+  assert.match(source, /if \(statusFailures === 1\) notifyError\(err\);/);
   assert.match(source, /addEventListener\('visibilitychange', function \(\) \{\n\s+if \(document\.visibilityState === 'visible'\) loadStatus\(\);/);
   assert.match(source, /addEventListener\('pagehide', function \(\) \{\n\s+window\.clearInterval\(statusTimer\);/);
   assert.match(source, /if \(statusInFlight\) return;/);

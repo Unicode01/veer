@@ -16,6 +16,8 @@ use crate::{coreconf, drivers, fail, flag, iface, now, redact_keys, share, token
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
 const MAX_SUBSCRIPTIONS: usize = 32;
 const MAX_SUB_NODES: usize = 128;
+/// Nodes `sub_list` returns for the subscription the page previews.
+const SUB_PREVIEW_NODES: usize = 50;
 /// Host `net.http.request` response body limit: 8 MiB with SDK contract 29
 /// (`control.http_large_response.v1`, requires `response_body: "text"`), or
 /// 4 MiB on earlier hosts.
@@ -631,15 +633,29 @@ fn entry_summary(e: &ParsedEntry) -> Value {
 }
 
 impl Ctx<'_> {
-    pub(crate) fn sub_list(&self) -> Result<Value> {
+    /// The subscriptions without their node lists: 32 of them with 128 nodes
+    /// each would pass the 64 KiB runtime_query result bound and the whole list
+    /// would fail. The one the page previews (`nodes`: its key) carries its
+    /// first [`SUB_PREVIEW_NODES`]; `node_count` has the total.
+    pub(crate) fn sub_list(&self, payload: &Value) -> Result<Value> {
+        let preview = js::text(g(payload, "nodes")).trim().to_string();
         let records = self.host.resources_list("subscriptions")?;
         let items: Vec<Value> = records
             .into_iter()
             .filter(|r| !r.is_null())
             .map(|r| {
+                let key = g(&r, "key").clone();
                 let mut data = g(&r, "data").clone();
                 if let Some(obj) = data.as_object_mut() {
-                    obj.insert("key".into(), g(&r, "key").clone());
+                    let nodes = obj.remove("nodes");
+                    if !preview.is_empty() && key.as_str() == Some(preview.as_str()) {
+                        let first: Vec<Value> = match nodes {
+                            Some(Value::Array(list)) => list.into_iter().take(SUB_PREVIEW_NODES).collect(),
+                            _ => Vec::new(),
+                        };
+                        obj.insert("nodes".into(), Value::Array(first));
+                    }
+                    obj.insert("key".into(), key);
                 }
                 data
             })
@@ -749,24 +765,26 @@ impl Ctx<'_> {
         Ok(json!({"key": key, "deleted": true}))
     }
 
+    /// The boundary interface and source address of an applied exit: a
+    /// download through it leaves by the exit's tunnel.
+    pub(crate) fn exit_route(&self, via_exit: &str, code: &str) -> Result<(String, Option<String>)> {
+        let leases = self.all_leases()?;
+        let Some(lease) = leases.get(via_exit).filter(|l| flag(l, "active")) else {
+            return Err(fail(code, "Selected via_exit is not applied"));
+        };
+        let plan = g(lease, "plan");
+        let local = js::text(g(plan, "local"));
+        if local.is_empty() || crate::service::is_service(plan) {
+            return Err(fail(code, "Selected via_exit has no boundary interface"));
+        }
+        let source_ip = self.wan_payload(plan, true).ok().map(|w| js::text(g(&w, "ipv4"))).filter(|s| !s.is_empty());
+        Ok((local, source_ip))
+    }
+
     fn resolve_sub_interface(&self, data: &Value) -> Result<(String, Option<String>)> {
         let via_exit = js::text(g(data, "via_exit"));
         if !via_exit.is_empty() {
-            let leases = self.all_leases()?;
-            let Some(lease) = leases.get(&via_exit).filter(|l| flag(l, "active")) else {
-                return Err(fail("sub_fetch_failed", "Selected via_exit is not applied"));
-            };
-            let plan = g(lease, "plan");
-            let local = js::text(g(plan, "local"));
-            if local.is_empty() {
-                return Err(fail("sub_fetch_failed", "Selected via_exit has no boundary interface"));
-            }
-            let source_ip = self
-                .wan_payload(plan, true)
-                .ok()
-                .map(|w| js::text(g(&w, "ipv4")))
-                .filter(|s| !s.is_empty());
-            return Ok((local, source_ip));
+            return self.exit_route(&via_exit, "sub_fetch_failed");
         }
         let configured = js::text(g(data, "interface"));
         if !configured.is_empty() {
@@ -944,6 +962,9 @@ impl Ctx<'_> {
             if !g(&previous, "groups").is_null() {
                 next["groups"] = g(&previous, "groups").clone();
             }
+            if !g(&previous, "rule_sets").is_null() {
+                next["rule_sets"] = g(&previous, "rule_sets").clone();
+            }
             if coreconf::generate(&next).is_err() {
                 continue;
             }
@@ -1015,6 +1036,9 @@ impl Ctx<'_> {
             }
             if !g(&previous, "overlay").is_null() {
                 imported["overlay"] = g(&previous, "overlay").clone();
+            }
+            if !g(&previous, "rule_sets").is_null() {
+                imported["rule_sets"] = g(&previous, "rule_sets").clone();
             }
         }
 

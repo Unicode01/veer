@@ -293,6 +293,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `PUT /api/plugins/<id>/resources/<resource>/<key>`
 - `DELETE /api/plugins/<id>/resources/<resource>/<key>`
 - `POST /api/plugins/<id>/actions/<action>`
+- `GET /api/plugins/<id>/files[/<area>]`
+- `GET|HEAD|PUT|DELETE /api/plugins/<id>/files/<area>/<name>`
 - `GET /api/plugin-admin/status`
 - `POST /api/plugin-packages/stage`（插件管理员）
 - `POST /api/plugin-packages/apply`（插件管理员）
@@ -596,7 +598,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `DELETE /api/plugins/<id>/resources/<resource>/<key>`：删除插件注册且允许 `delete` 的记录。成功响应包含 `status=deleted` 和该资源的 `runtime_status`
 - `control_methods`：资源可选字段，只影响本插件控制面的 `resources.*` 权限校验；HTTP/UI 资源 API 和跨插件 `plugins.resources.*` 都只看目标资源的 `methods`。未声明 `control_methods` 时按 `methods` 处理。生产插件可用它把 `status`、`egress_nat_plans` 等派生资源对外和对其他插件设为只读，同时允许自身控制脚本维护。
 - `POST /api/plugins/<id>/actions/<action>`：执行插件注册的动作，请求体为 `{"payload":{...}}`。请求会先按 Action 的 `request_schema` 校验；`runtime_update=runtime_query` 的动作会把通过 `response_schema` 校验的 `onAction` handler JSON 返回值放入响应 `result`，且不写 action runtime status、不触发 core 重分发
-- 上述资源 CRUD 和 Action 接口只要求普通 Bearer Token，并由目标资源的 `methods` 或 Action 注册 surface 决定是否允许；它们不要求 `X-Veer-Plugin-Admin`
+- 插件文件区（`control.files`，feature `control.files.v1`）：插件在 manifest 声明的文件区，数据以原始请求体流式传输，不做 JSON 或 Base64 编码，不进 SQLite。名字为 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`。
+  - `GET /api/plugins/<id>/files`：列出所有区域，响应 `{plugin_id, bytes, limit_bytes, areas}`；每个区域含 `area/description/max_bytes/max_files/extensions/verified/ui/bytes/files`，文件为 `{area, name, bytes, sha256, updated_at}`
+  - `GET /api/plugins/<id>/files/<area>`：只列出一个区域
+  - `GET|HEAD /api/plugins/<id>/files/<area>/<name>`：下载文件，`Content-Type: application/octet-stream`，头 `X-Veer-File-Sha256` 和 `ETag` 为内容摘要
+  - `PUT /api/plugins/<id>/files/<area>/<name>`：请求体即文件内容，流式写入并计算 SHA-256；可带 `X-Veer-File-Sha256` 让宿主比对。区域声明了 `verify_action` 时，提交前由插件校验，拒绝时返回 `422 {"error": "<插件给的原因>", "code": "plugin_file_rejected"}`，旧文件不变。成功返回文件信息。超出区域大小返回 `413`，个数已满 `409`，超出 `plugins_resource_limits.plugin_file_mb`/`global_file_mb` 配额 `507`，同时上传过多 `429`
+  - `DELETE /api/plugins/<id>/files/<area>/<name>`：删除前同样经过插件校验（插件可以拒绝删除正在使用的文件），成功返回 `{"deleted": true}`
+  - 写入和删除记入插件审计日志（`file.put`/`file.delete`），只读模式下返回 `423`。插件页面经 `VeerPluginHost.files` 使用这些接口，能用的方法由区域的 `ui` 决定
+- 上述资源 CRUD、Action 和文件区接口只要求普通 Bearer Token，并由目标资源的 `methods` 或 Action 注册 surface 决定是否允许；它们不要求 `X-Veer-Plugin-Admin`
 - `GET /api/plugins/<id>/logs?level=<level>&limit=<n>&before_id=<id>`：读取该插件持久化的结构化日志，最新记录优先。`level` 可选 `debug/info/warn/error`，`limit` 为 `1..500`；`before_id` 是正整数游标，用当前页最后一项的 `sequence` 读取更早记录。正常持久化部署中，响应的 `state.entries` 是当前保留记录数，`state.dropped` 是运行时速率限制丢弃量，`state.persistence_dropped` 是异步持久化队列丢弃量。日志字段会递归脱敏，异步批量写入 SQLite，服务重启后仍可查询已提交记录
 
 插件包和运维接口：

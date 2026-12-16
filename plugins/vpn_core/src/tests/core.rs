@@ -349,8 +349,33 @@ fn the_control_api_is_whitelisted_proxied_and_honours_read_only() {
     let err = api(&mut h, "core_api_call", json!({"path": "proxies/GLOBAL", "method": "PUT", "body": {"name": "gone"}}), false).unwrap_err();
     assert!(err.contains("core_api_failed") && err.contains("HTTP 400: Selector update error: not found"), "{err}");
     assert_eq!(api(&mut h, "core_api", json!({"path": "proxies/gone"}), false).unwrap()["status"], 400);
-    h.st().api_reply = json!({"status_code": 200, "bytes": 61440, "body_text": "{\"connections\":["});
-    assert_eq!(api(&mut h, "core_api", json!({"path": "connections"}), false).unwrap()["truncated"], true);
+    // Lists are read whole (MiB) and paged for the page.
+    let many: Vec<Value> = (0..5000).map(|i| json!({"id": format!("c{i}"), "upload": i, "download": 1, "chains": ["n"], "metadata": {"host": format!("h{i}.example")}})).collect();
+    let body = json!({"uploadTotal": 5, "downloadTotal": 6, "connections": many}).to_string();
+    h.st().api_reply = json!({"status_code": 200, "bytes": body.len(), "body_text": body});
+    let out = api(&mut h, "core_api", json!({"path": "connections", "limit": 20, "filter": "h49", "sort": "traffic"}), false).unwrap();
+    assert_eq!(out["truncated"], false);
+    assert_eq!((out["data"]["total"].clone(), out["data"]["matched"].clone(), out["data"]["uploadTotal"].clone()), (json!(5000), json!(111), json!(5)));
+    assert_eq!(out["data"]["connections"][0]["id"], "c4999");
+    assert_eq!(out["data"]["connections"].as_array().unwrap().len(), 20);
+    let call = h.st().api_calls.last().unwrap().clone();
+    assert_eq!(call["response_body"], "text");
+    assert!(call["max_response_bytes"].as_i64().unwrap() >= 4 << 20, "{call}");
+    h.st().api_reply = Value::Null;
+    for (host_error, code) in [
+        ("HTTP response body exceeds 8388608 bytes", "core_api_too_large"),
+        ("GET \"http://127.0.0.1:39090/connections\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "core_api_timeout"),
+        ("read: connection reset by peer", "core_api_unreachable"),
+        ("HTTP destination is outside declared remote_cidrs", "core_api_failed"),
+    ] {
+        let text = host_error.to_string();
+        h.fake().adapter("net.http.request", move |_| Err(text.clone()));
+        let err = api(&mut h, "core_api", json!({"path": "connections"}), false).unwrap_err();
+        assert!(err.contains(code), "{host_error}: {err}");
+    }
+    assert!(api(&mut h, "core_api", json!({"path": "connections"}), false).unwrap_err().contains("outside declared remote_cidrs"), "an unclassified failure keeps its cause");
+    assert!(api(&mut h, "core_api", json!({"path": "connections", "limit": 9999}), false).unwrap_err().contains("core_api_denied"));
+    serve_api(&h);
     // The second exit talks to its own port and secret.
     api(&mut h, "core_api", json!({"key": "home", "path": "version"}), false).unwrap();
     let call = h.st().api_calls.last().unwrap().clone();
@@ -369,7 +394,11 @@ fn the_control_api_is_whitelisted_proxied_and_honours_read_only() {
     // A failing core answers without echoing the request.
     h.fake().adapter("net.http.request", |_| Err(format!("connect: connection refused (Bearer {})", "x".repeat(32))));
     let err = api(&mut h, "core_api", json!({"path": "version"}), false).unwrap_err();
-    assert!(err.contains("not listening") && !err.contains("Bearer"), "{err}");
+    assert!(err.contains("core_api_unreachable") && err.contains("not listening") && !err.contains("Bearer"), "{err}");
+    let echoed = format!("proxy said Bearer {renewed}");
+    h.fake().adapter("net.http.request", move |_| Err(echoed.clone()));
+    let err = api(&mut h, "core_api", json!({"path": "version"}), false).unwrap_err();
+    assert!(err.contains("core_api_failed") && !err.contains(&renewed), "{err}");
 }
 
 #[test]
@@ -538,6 +567,20 @@ fn the_manifest_declares_the_control_api_and_listener_roles() {
     assert_eq!(lo["remote_cidrs"], json!(["127.0.0.1/32"]));
     let ports: Vec<u64> = js::array(&lo["remote_ports"]).iter().map(|p| p.as_u64().unwrap()).collect();
     assert_eq!(ports, inbounds::CONTROLLER_PORTS.map(u64::from).collect::<Vec<_>>());
+    // Every uplink a subscription or core download may leave through,
+    // PPPoE over a veerwan device included.
+    let http_on = |link: &str| {
+        js::array(&m["control"]["net_access"]).iter().any(|n| {
+            js::array(&n["operations"]).contains(&json!("http"))
+                && js::array(&n["interfaces"]).iter().any(|p| {
+                    let p = js::string(p);
+                    p == link || p.strip_suffix('*').is_some_and(|prefix| link.starts_with(prefix))
+                })
+        })
+    };
+    for link in ["eth0", "enp1s0", "wan0", "ppp0", "veerwan0", "vlan10", "bond0", "br-wan", "veerwg1", "veervpn2"] {
+        assert!(http_on(link), "{link}");
+    }
     let profiles = js::array(&m["control"]["register"]["resources"]).into_iter().find(|r| r["id"] == "profiles").unwrap();
     assert_eq!(profiles["max_records"], 16);
     assert_eq!(profiles["schema"]["properties"]["role"]["enum"], json!(["exit", "service", "server"]));

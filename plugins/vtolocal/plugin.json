@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vtolocal",
   "name": "VTap To Local",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "kind": "control",
   "stability": "stable",
   "description": "Creates one Linux L3 boundary for host egress and Veer reply injection without a veth peer.",
@@ -146,7 +146,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "30a2abcec351f53cc148691b44da5650044579742af22e8b1d8986220c181e82",
+        "sha256": "afe6316eeb77cb1014bd883675177a894b8fe958bf32af556be81d1b87589773",
         "page": "vtolocal",
         "page_title": "VToLocal",
         "resources": [

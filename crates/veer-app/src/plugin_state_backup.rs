@@ -344,8 +344,8 @@ pub fn collect_plugin_state_backup_sources(database_snapshot: &str, key_snapshot
     Ok(sources)
 }
 
-/// Go `pluginStateBackupSkipVolatile`: blob uploads and core staging are
-/// not backed up, nor the work directories of managed processes: caches a
+/// Go `pluginStateBackupSkipVolatile`: blob uploads, core staging and file
+/// area uploads are not backed up, nor the work directories of managed processes: caches a
 /// running program rewrites at any time (rule sets, cache files), which
 /// would also make the before/after fingerprint of a backup differ.
 pub fn plugin_state_backup_skip_volatile(rel: &str, _is_dir: bool) -> bool {
@@ -356,6 +356,8 @@ pub fn plugin_state_backup_skip_volatile(rel: &str, _is_dir: bool) -> bool {
         || rel.starts_with(&format!("{uploads}/"))
         || rel == "cores/.staging"
         || rel.starts_with("cores/.staging/")
+        || rel == "files/.staging"
+        || rel.starts_with("files/.staging/")
         || rel == work
         || rel.starts_with(&format!("{work}/"))
 }

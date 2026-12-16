@@ -62,15 +62,17 @@ td {
     gap: 8px;
 }
 
+/* The selected updates and their button: the page's own ground, a dot for
+   "pending"; it goes away with the selection. */
 .plugin-update-selection {
     display: flex;
     align-items: center;
     gap: 10px;
     min-height: 40px;
     padding: 5px 6px 5px 10px;
-    border: 1px solid var(--warning-border);
+    border: 1px solid var(--line);
     border-radius: var(--r-md);
-    background: var(--warning-bg);
+    background: var(--surface-2);
 }
 
 .plugin-update-selection[hidden] {
@@ -78,10 +80,22 @@ td {
 }
 
 .plugin-update-selection-meta {
-    color: var(--warning-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--ink-2);
     font-size: var(--fs-sm);
     font-weight: 600;
     white-space: nowrap;
+}
+
+.plugin-update-selection-meta::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--r-pill);
+    background: var(--warn);
 }
 
 .table-meta-row {
@@ -1185,28 +1199,6 @@ td {
     color: var(--text-muted);
     font-size: var(--fs-xs);
     overflow-wrap: anywhere;
-}
-
-.plugin-manager-notice {
-    padding: 8px 10px;
-    border: 1px solid var(--info-border);
-    border-radius: var(--r-md);
-    background: var(--info-bg);
-    color: var(--info-text);
-    font-size: var(--fs-sm);
-    line-height: 1.5;
-}
-
-.plugin-manager-notice.is-warning {
-    border-color: var(--warning-border);
-    background: var(--warning-bg);
-    color: var(--warning-text);
-}
-
-.plugin-manager-notice.is-danger {
-    border-color: var(--danger-border);
-    background: var(--danger-bg);
-    color: var(--danger-text);
 }
 
 .plugin-manager-approval {
@@ -2376,7 +2368,6 @@ tr.row-pending td {
 .patchbay .rule-list .table-scroll { border: 0; border-radius: 0; }
 .patchbay .resource-table tbody tr td { background: transparent; }
 .patchbay .resource-table tbody tr:hover td { background: transparent; }
-.patchbay .table-meta-row { margin-top: 8px; }
 .patchbay .table-meta { font-size: var(--fs-xs); color: var(--ink-2); }
 .status-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .has-selection .status-chips { display: none; }
@@ -2472,15 +2463,106 @@ tr.row-pending td {
 }
 
 /* Devices page (docs/DEVICES.md 7.5) */
-.devices-notice {
-    margin: 0 0 16px;
-    padding: 8px 10px;
-    border: 1px solid var(--warning-border);
+/* A quiet one-line hint in the theme's neutral colours; the small amber dot
+   carries the "not counting" state, the text stays readable body text. */
+/* Notices: a quiet line on the page's own ground. A dot carries the tone,
+   the text keeps the secondary ink in both themes, and a drawn cross puts
+   it away (the text stays the message alone). */
+.ui-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    box-sizing: border-box;
+    width: fit-content;
+    max-width: 100%;
+    padding: 4px 4px 4px 10px;
+    border: 1px solid var(--line);
     border-radius: var(--r-md);
-    background: var(--warning-bg);
-    color: var(--warning-text);
+    background: var(--surface-2);
+    color: var(--ink-2);
     font-size: var(--fs-sm);
     line-height: 1.5;
+}
+
+.ui-notice[hidden] {
+    display: none;
+}
+
+.ui-notice::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin-top: calc(0.75em + 2px - 3px);
+    border-radius: var(--r-pill);
+    background: var(--warn);
+}
+
+.ui-notice[data-tone="danger"]::before {
+    background: var(--danger);
+}
+
+.ui-notice[data-tone="info"]::before {
+    background: var(--line-strong);
+}
+
+.ui-notice-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+}
+
+.ui-notice-close {
+    position: relative;
+    flex: none;
+    box-sizing: border-box;
+    width: 24px;
+    height: 24px;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+}
+
+.ui-notice-close::before,
+.ui-notice-close::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: currentColor;
+}
+
+.ui-notice-close::before {
+    transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.ui-notice-close::after {
+    transform: translate(-50%, -50%) rotate(-45deg);
+}
+
+.ui-notice-close:hover {
+    background: var(--surface);
+    color: var(--ink);
+}
+
+.ui-notice-close:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
+
+.devices-notice {
+    margin: 0 0 16px;
 }
 
 .devices-kpis {

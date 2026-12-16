@@ -29,7 +29,7 @@ use crate::gosync::{Condvar, Mutex};
 use crate::model::Config;
 use crate::plugin_blob_store::pending::{ensure_plugin_package_directory, remove_plugin_package_managed_path, PLUGIN_PACKAGE_STATE_SUFFIX};
 use crate::plugin_control_runtime::pending::{filepath_abs, filepath_eval_symlinks, filepath_join};
-pub use crate::model::{PluginProcessRequest, PluginProcessStatus};
+pub use crate::model::{PluginProcessFile, PluginProcessRequest, PluginProcessStatus};
 use crate::plugin_control_exec::pending::record_plugin_audit;
 use crate::plugin_control_exec::{validate_plugin_exec_request, PluginExecRequest, PLUGIN_EXEC_MAX_OUTPUT_BYTES};
 use crate::plugin_control_runtime::{throwf, HostResult, Latch, PluginControlHost};
@@ -400,7 +400,114 @@ pub fn validate_plugin_process_request(req: &mut PluginProcessRequest) -> Result
     if !req.work_dir && req.args.iter().any(|arg| arg.contains(PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER)) {
         return Err(anyhow!("{{work_dir}} requires work_dir"));
     }
+    validate_plugin_process_files(req)
+}
+
+/// Most files one `process.start` may place in its work directory.
+pub const PLUGIN_PROCESS_MAX_FILES: usize = 32;
+
+/// One segment of a process file name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
+fn plugin_process_file_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    !bytes.is_empty() && bytes.len() <= 64 && bytes[0].is_ascii_alphanumeric() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// `files` of a request: with `work_dir`, at most 32, each a file
+/// (`<area>/<name>`) of the plugin's file areas at a name of one or two
+/// segments, names unique.
+pub fn validate_plugin_process_files(req: &PluginProcessRequest) -> Result<()> {
+    if req.files.is_empty() {
+        return Ok(());
+    }
+    if !req.work_dir {
+        return Err(anyhow!("files require work_dir"));
+    }
+    if req.files.len() > PLUGIN_PROCESS_MAX_FILES {
+        return Err(anyhow!("at most {PLUGIN_PROCESS_MAX_FILES} files are allowed"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for file in req.files.iter() {
+        let segments: Vec<&str> = file.name.split('/').collect();
+        if segments.len() > 2 || !segments.iter().all(|segment| plugin_process_file_segment(segment)) || file.name.contains("..") {
+            return Err(anyhow!("file name {} is invalid", veer_gocompat::fmt::quote(&file.name)));
+        }
+        if crate::plugin_file_store::parse_plugin_file_ref(&file.file).is_err() {
+            return Err(anyhow!("file {} must name <area>/<name> of the plugin's file areas", file.name));
+        }
+        if !names.insert(file.name.to_ascii_lowercase()) {
+            return Err(anyhow!("file {} is listed twice", file.name));
+        }
+    }
     Ok(())
+}
+
+/// The SHA256 of a regular file (not a link), or None.
+fn plugin_process_file_sha256(path: &str, bytes: i64) -> Option<String> {
+    let info = std::fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || info.len() as i64 != bytes {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Copies the request's files into the work directory `dir`: a file
+/// already holding the source's bytes stays, any other is replaced
+/// atomically (0600). Reports how many were written.
+pub fn materialize_plugin_process_files(dir: &str, files: &[PluginProcessFile], open: &dyn Fn(&str) -> Result<(crate::model::PluginFileInfo, std::fs::File)>) -> Result<usize> {
+    use std::io::Read as _;
+    let mut written = 0;
+    for file in files {
+        let (info, mut reader) = open(&file.file).map_err(|err| anyhow!("file {}: {}: {err:#}", file.name, file.file))?;
+        let target = filepath_join(dir, &file.name);
+        if let Some((parent, _)) = file.name.split_once('/') {
+            ensure_plugin_package_directory(&filepath_join(dir, parent), 0o700).map_err(|err| anyhow!("file {}: {err:#}", file.name))?;
+        }
+        if std::fs::symlink_metadata(&target).is_ok_and(|info| !info.is_file()) {
+            return Err(anyhow!("file {}: the path exists and is not a regular file", file.name));
+        }
+        if plugin_process_file_sha256(&target, info.bytes).as_deref() == Some(info.sha256.as_str()) {
+            continue;
+        }
+        let temp = format!("{target}.veer-{}.tmp", std::process::id());
+        let result = (|| -> Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut out = options.open(&temp).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("open", &temp, &err)))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 << 10];
+            let mut total = 0i64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|err| anyhow!("read {}: {err}", file.file))?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut out, &buf[..n]).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("write", &temp, &err)))?;
+                hasher.update(&buf[..n]);
+                total += n as i64;
+            }
+            let sum: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if total != info.bytes || sum != info.sha256 {
+                return Err(anyhow!("{} failed SHA256 verification", file.file));
+            }
+            out.sync_all().map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("sync", &temp, &err)))?;
+            std::fs::rename(&temp, &target).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("rename", &target, &err)))?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(anyhow!("file {}: {err:#}", file.name));
+        }
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// Go `pluginProcessFingerprint`: sha256 of the request's JSON.
@@ -1143,6 +1250,19 @@ impl PluginControlHost {
         }
         if let Err(err) = validate_plugin_process_request(&mut req) {
             throwf!("{API}: {err:#}");
+        }
+        if !req.files.is_empty() {
+            // The plugin's files land in the work directory before the
+            // process starts; the work directory keeps them for restarts.
+            let placed = (|| -> Result<usize> {
+                let state_root = plugin_process_state_root(self.cfg().as_deref())?;
+                let dir = prepare_plugin_process_work_dir(&state_root, self.plugin().id(), &req.id)?;
+                materialize_plugin_process_files(&dir, &req.files, &|file| self.plugin_file_open(file))
+            })();
+            if let Err(err) = placed {
+                self.audit(API, "error", vec![("id", GoValue::String(req.id.clone())), ("files", GoValue::Int(req.files.len() as i64))]);
+                throwf!("{API}: {err:#}");
+            }
         }
         let (id, command) = (req.id.clone(), req.command.clone());
         let result = registry.start(self.plugin().id(), &self.control_generation, req, self.process_owner_stop());

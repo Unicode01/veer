@@ -15,8 +15,7 @@
     .wan-effective { display: grid; gap: 8px; }
     .wan-effective-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .wan-addresses { display: flex; flex-wrap: wrap; gap: 8px; }
-    .wan-errors { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: color-mix(in srgb, var(--veer-danger, #dc2626) 8%, transparent); }
-    .wan-error-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); overflow-wrap: anywhere; }
+    .wan-error-list { margin: 0; padding-left: 18px; display: grid; gap: 2px; overflow-wrap: anywhere; }
     /* A title or stat label with its "?" help beside it. */
     .wan-title-row, .wan-stat-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
     .wan-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
@@ -708,10 +707,11 @@
         push(data.link_delete_skip_reason);
         if (Array.isArray(data.cleanup_errors)) data.cleanup_errors.forEach(push);
         if (!items.length) return null;
-        return F.h('div', { className: 'wan-effective wan-errors' }, [
-          F.h('h3', { className: 'wan-effective-title', text: T('effective.errors') }),
-          F.h('ul', { className: 'wan-error-list' }, items.map(function (item) { return F.h('li', { text: item }); }))
-        ]);
+        const list = F.h('ul', { className: 'wan-error-list' }, items.map(function (item) { return F.h('li', { text: item }); }));
+        // A notice (F.notice) that closes with its own button and stays closed while the
+        // errors are the same; an older host shows the title and the list.
+        if (F.notice) return F.notice([F.h('strong', { text: T('effective.errors') }), list], { tone: 'danger', className: 'wan-errors' });
+        return F.h('div', { className: 'wan-effective wan-errors' }, [F.h('h3', { className: 'wan-effective-title', text: T('effective.errors') }), list]);
       }
 
       function renderStatus() {

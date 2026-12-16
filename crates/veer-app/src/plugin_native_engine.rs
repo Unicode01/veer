@@ -234,7 +234,16 @@ fn native_handler(
             if message.is_empty() {
                 message = format!("status {status}");
             }
-            Err((true, anyhow!("control handler {} failed: {}", request.handler, bounded_plugin_host_error(&message))))
+            // The handler ran and refused or failed on its own: not a
+            // runtime fault (plugin_control_health.rs).
+            Err((
+                true,
+                anyhow::Error::new(crate::plugin_control_health::PluginControlHandlerError(format!(
+                    "control handler {} failed: {}",
+                    request.handler,
+                    bounded_plugin_host_error(&message)
+                ))),
+            ))
         }
     }
 }

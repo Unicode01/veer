@@ -22,11 +22,6 @@
     .dns-lookup-stats .veer-stat-value { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .dns-editor-actions { justify-content: flex-end; }
-    .dns-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
-    .dns-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
     .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
     .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 12px; align-items: end; }
     .dns-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
@@ -483,6 +478,8 @@
       let ruleError = '';
       let view = null;
       let viewError = '';
+      let rulesShape = '';
+      const ruleLive = new Map();
       let statusInFlight = false;
       let editing = null;
       let editorError = '';
@@ -599,8 +596,12 @@
       function empty(text) {
         return F.h('p', { className: F.classes.description, text });
       }
-      function note(text, error) {
-        return F.h('p', { className: 'dns-note' + (error ? ' is-error' : ''), text });
+      // Notices close with their own button (F.notice); an older host shows the text. An
+      // action error passes onClose to clear itself, so the next failure shows again.
+      function note(text, error, onClose) {
+        const className = 'dns-note' + (error ? ' is-error' : '');
+        if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className, remember: !onClose, onClose });
+        return F.h('p', { className, text });
       }
       // A status pill whose tone comes from the value, not from its text.
       function pill(text, tone) {
@@ -745,7 +746,7 @@
       const ruleSaveButton = i18nButton('action.save', function () { saveRule(); });
       const ruleCancelButton = i18nButton('action.cancel', function () { closeRuleEditor(); }, true);
       const groupField = field('field.upstreamGroup', ruleGroupSelect);
-      const noGroupsNote = textNode('p', { className: 'dns-note dns-full' }, 'hint.noGroups');
+      const noGroupsNote = F.h('div', { className: 'dns-full', attrs: { hidden: true } });
       const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         groupEditorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
@@ -989,7 +990,7 @@
       function renderEditor() {
         editor.hidden = !editing;
         editorTitle.textContent = editing ? (editing.key ? T('hosts.edit', { name: editing.name }) : T('hosts.new')) : '';
-        if (editorError) editorErrorBody.replaceChildren(note(editorError, true)); else editorErrorBody.replaceChildren();
+        if (editorError) editorErrorBody.replaceChildren(note(editorError, true, function () { editorError = ''; })); else editorErrorBody.replaceChildren();
         F.requestResize();
       }
       async function saveHost() {
@@ -1149,7 +1150,7 @@
       function renderGroupEditor() {
         groupEditor.hidden = !groupEditing;
         groupEditorTitle.textContent = groupEditing ? (groupEditing.key ? T('groups.edit', { name: groupEditing.key }) : T('groups.new')) : '';
-        if (groupError) groupErrorBody.replaceChildren(note(groupError, true)); else groupErrorBody.replaceChildren();
+        if (groupError) groupErrorBody.replaceChildren(note(groupError, true, function () { groupError = ''; })); else groupErrorBody.replaceChildren();
         F.requestResize();
       }
       async function saveGroup() {
@@ -1268,7 +1269,9 @@
         ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
         if (keys.includes(current)) ruleGroupSelect.value = current;
         groupField.hidden = ruleActionSelect.value !== 'forward';
-        noGroupsNote.hidden = ruleActionSelect.value !== 'forward' || keys.length > 0;
+        const noGroups = ruleActionSelect.value === 'forward' && keys.length === 0;
+        noGroupsNote.replaceChildren.apply(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
+        noGroupsNote.hidden = !noGroups;
         F.requestResize();
       }
       async function openRuleEditor(record) {
@@ -1306,7 +1309,7 @@
       function renderRuleEditor() {
         ruleEditor.hidden = !ruleEditing;
         ruleEditorTitle.textContent = ruleEditing ? (ruleEditing.key ? T('rules.edit', { name: ruleEditing.name }) : T('rules.new')) : '';
-        if (ruleError) ruleErrorBody.replaceChildren(note(ruleError, true)); else ruleErrorBody.replaceChildren();
+        if (ruleError) ruleErrorBody.replaceChildren(note(ruleError, true, function () { ruleError = ''; })); else ruleErrorBody.replaceChildren();
         F.requestResize();
       }
       async function saveRule() {
@@ -1411,7 +1414,33 @@
         const found = rules.find(function (rule) { return rule.key === key; });
         return found ? count(found.hits) : '—';
       }
+      // A status poll keeps the rule rows (their Update/Edit/Delete buttons,
+      // focus and a click in progress) and rewrites only entries, list state
+      // and hits; changed records, read-only mode or language rebuild them.
+      function setLive(holder, value) {
+        if (value instanceof Node) { holder.replaceChildren(value); return; }
+        const text = value == null || value === '' ? '—' : String(value);
+        if (holder.textContent !== text || holder.children.length) holder.textContent = text;
+      }
+      function ruleEntries(record) {
+        const data = ruleData(record);
+        const state = view && view.lists && view.lists[record.key];
+        const domains = Array.isArray(data.domains) ? data.domains.length : 0;
+        return state && state.revision ? count(domains) + ' + ' + count(state.entries) : count(domains);
+      }
+      function fillRuleLive(live, record) {
+        setLive(live.entries, ruleEntries(record));
+        setLive(live.list, listCell(record));
+        setLive(live.hits, ruleHits(record.key));
+      }
       function renderRules() {
+        const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
+        if (shape === rulesShape) {
+          ruleRecords.forEach(function (record) { const live = ruleLive.get(record.key); if (live) fillRuleLive(live, record); });
+          return;
+        }
+        rulesShape = shape;
+        ruleLive.clear();
         rulesBody.replaceChildren();
         if (!ruleRecords.length) {
           rulesBody.appendChild(empty(T('empty.rules')));
@@ -1425,9 +1454,9 @@
             const data = ruleData(record);
             const enabled = ruleEnabled(record);
             const action = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
-            const state = view && view.lists && view.lists[record.key];
-            const domains = Array.isArray(data.domains) ? data.domains.length : 0;
-            const entries = state && state.revision ? count(domains) + ' + ' + count(state.entries) : count(domains);
+            const live = { entries: F.h('span'), list: F.h('div'), hits: F.h('span') };
+            ruleLive.set(record.key, live);
+            fillRuleLive(live, record);
             const buttons = [];
             if (enabled && data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
             buttons.push(rowButton('action.edit', function () { openRuleEditor(record); }));
@@ -1435,9 +1464,9 @@
             return [
               F.h('span', { text: ruleName(record) }),
               T('value.' + action) + (action === 'forward' ? ' → ' + String(data.upstream || '') : ''),
-              entries,
-              listCell(record),
-              ruleHits(record.key),
+              live.entries,
+              live.list,
+              live.hits,
               pill(T(enabled ? 'value.enabled' : 'value.disabled'), enabled ? 'live' : 'off'),
               F.h('div', { className: 'dns-row-actions' }, buttons)
             ];
@@ -1626,7 +1655,7 @@
       }
       function renderLookup() {
         lookupBody.replaceChildren();
-        if (lookupError) lookupBody.appendChild(note(lookupError, true));
+        if (lookupError) lookupBody.appendChild(note(lookupError, true, function () { lookupError = ''; }));
         const result = lookupResult;
         if (!result) {
           F.requestResize();
@@ -1674,8 +1703,8 @@
         renderStatus();
         renderLookup();
       }
-      F.onLocaleChange(refreshI18n);
-      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); renderGroups(); renderRules(); });
+      F.onLocaleChange(function () { rulesShape = ''; refreshI18n(); syncRuleForm(); });
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { rulesShape = ''; syncButtons(); renderHosts(); renderGroups(); renderRules(); });
       lookupNameInput.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') lookup();
       });

@@ -183,6 +183,11 @@ fn subscription_lifecycle_refresh_backoff_redaction_timer_and_read_only() {
     assert_eq!(item["total_parsed"], 3);
     assert_eq!(item["userinfo"]["total"], 1000);
     assert!(!list_ok.to_string().contains("hy2-secret"));
+    // The list leaves the nodes out; the previewed subscription has them.
+    assert!(item.get("nodes").is_none(), "{item}");
+    let preview = h.act("sub_list", json!({"nodes": "provider_main_2026"}));
+    assert_eq!(preview["items"][0]["nodes"].as_array().unwrap().len(), 2);
+    assert!(!preview.to_string().contains("hy2-secret"));
 
     // Subsequent fetch error must keep previous nodes intact, redact URL, and back off
     h.fake().adapter("net.http.request", move |_| {
@@ -192,7 +197,7 @@ fn subscription_lifecycle_refresh_backoff_redaction_timer_and_read_only() {
     assert!(err.contains("sub_fetch_failed"));
     assert!(!err.contains("SUPER_SECRET_TOKEN_123"), "URL leaked in error: {err}");
     assert_eq!(h.secret("sub_nodes_provider_main_2026").unwrap(), nodes_secret_before);
-    let list_err = h.act("sub_list", json!({}));
+    let list_err = h.act("sub_list", json!({"nodes": "provider_main_2026"}));
     assert_eq!(list_err["items"][0]["state"], "error");
     assert_eq!(list_err["items"][0]["consecutive_failures"], 1);
     assert_eq!(list_err["items"][0]["nodes"].as_array().unwrap().len(), 2);
@@ -349,4 +354,60 @@ fn sub_apply_to_profile_and_strategy_groups_for_mihomo_sing_box_and_xray() {
         json!({"subscription": "corp", "profile": "default", "group_preset": "none"}),
     );
     assert_eq!(ok["node_count"], 1);
+}
+
+#[test]
+fn subscription_list_stays_inside_the_query_result_bound_with_full_subscriptions() {
+    let mut h = vpn_with_eth0("mihomo");
+    let long = "🇭🇰 香港 HKG 01 | IPLC 专线 x1.5 倍率 | 超长节点名称用于测试换行与省略效果 Premium-Node-With-A-Very-Long-Name";
+    let host = "very-long-subdomain-name-for-layout-testing.region-1.example-provider-network.com";
+    for s in 0..32 {
+        let nodes: Vec<Value> = (0..128)
+            .map(|n| json!({"id": format!("{s}-{n}"), "name": format!("{long} #{n}"), "protocol": "vless", "server": host, "port": 443, "compatible_drivers": ["mihomo", "sing_box", "xray"]}))
+            .collect();
+        h.fake().put_record(
+            "subscriptions",
+            &format!("sub_{s:02}"),
+            json!({"name": format!("Subscription {s} {long}"), "has_url": true, "state": "ready", "format": "clash", "node_count": 128, "total_parsed": 128, "nodes": nodes,
+                "userinfo": {"upload": 5_000_000_000u64, "download": 95_000_000_000u64, "total": 200_000_000_000u64, "expire": 1_893_456_000}, "last_error": "", "interval_hours": 24}),
+            true,
+        );
+    }
+    // 64 KiB is the host's runtime_query result bound (escaping included).
+    let bound = 64 << 10;
+    let list = h.act("sub_list", json!({}));
+    assert_eq!(list["items"].as_array().unwrap().len(), 32);
+    assert!(serde_json::to_string(&list).unwrap().len() < bound / 2);
+    let preview = h.act("sub_list", json!({"nodes": "sub_07"}));
+    let items = preview["items"].as_array().unwrap();
+    let shown: Vec<_> = items.iter().filter(|i| i.get("nodes").is_some()).collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["key"], "sub_07");
+    assert_eq!(shown[0]["nodes"].as_array().unwrap().len(), 50);
+    assert_eq!(shown[0]["node_count"], 128);
+    assert!(serde_json::to_string(&preview).unwrap().len() < bound, "{}", serde_json::to_string(&preview).unwrap().len());
+}
+
+#[test]
+fn http_net_access_covers_the_usual_uplinks_and_keeps_loopback_to_the_core_ports() {
+    // Subscriptions and core downloads go out on the chosen (or first) uplink or
+    // on an exit's boundary; a name the manifest misses fails with a denial.
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(MANIFEST).unwrap()).unwrap();
+    let rules = manifest["control"]["net_access"].as_array().unwrap().clone();
+    let glob = |pattern: &str, name: &str| match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    };
+    let open_http = |name: &str| {
+        rules.iter().any(|r| {
+            r["operations"].as_array().unwrap().iter().any(|o| o == "http")
+                && r.get("remote_ports").is_none()
+                && r["interfaces"].as_array().unwrap().iter().any(|p| glob(p.as_str().unwrap(), name))
+        })
+    };
+    for name in ["eth0", "enp3s0", "wan", "ppp0", "pppoe-wan", "vlan100", "bond0", "team0", "br-wan", "vmbr0", "wlan0", "wlp2s0", "wwan0", "usb0", "veerwan0", "veerlocal0", "veerwg3", "veervpn2"] {
+        assert!(open_http(name), "{name} is not allowed for http");
+    }
+    assert!(!open_http("lo"), "loopback stays bound to the core controller ports");
+    assert!(!rules.iter().any(|r| r["operations"].as_array().unwrap().iter().any(|o| o == "http") && r["interfaces"].as_array().unwrap().iter().any(|p| p == "*")));
 }

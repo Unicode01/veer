@@ -760,6 +760,7 @@
     appendDashboardLoader(tasks, 'loadManagedNetworkReservations');
     appendDashboardLoader(tasks, 'loadEgressNATs');
     appendDashboardLoader(tasks, 'loadIPv6Assignments');
+    appendDashboardLoader(tasks, 'loadDeviceCount');
     if (opts.includePlugins) appendDashboardLoader(tasks, 'loadPlugins');
     if (opts.includeWorkers) appendDashboardLoader(tasks, 'loadWorkers');
     if (opts.includeStats) appendDashboardLoader(tasks, 'loadAllStats');

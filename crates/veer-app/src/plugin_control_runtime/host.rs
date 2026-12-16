@@ -502,6 +502,13 @@ impl PluginControlHost {
             ("delete", Self::blob_delete),
             ("verify", Self::blob_verify),
         ])?;
+        let files = object(&[
+            ("list", Self::files_list),
+            ("stat", Self::files_stat),
+            ("read", Self::files_read),
+            ("put", Self::files_put),
+            ("delete", Self::files_delete),
+        ])?;
         let log = object(&[("info", Self::log_info), ("error", Self::log_error), ("warn", Self::log_warn), ("debug", Self::log_debug)])?;
         let dataplane = vm.new_object();
         set(&dataplane, "flows", object(&[("evict", Self::dataplane_flows_evict)])?)?;
@@ -527,6 +534,7 @@ impl PluginControlHost {
         vm.set("crypto", crypto);
         vm.set("secret", secret);
         vm.set("blob", blob);
+        vm.set("files", files);
         vm.set("log", log);
         vm.set("dataplane", dataplane);
         vm.set("devices", devices);

@@ -568,3 +568,95 @@ fn xray_release_installs_switches_and_rolls_back() {
     }
     store.cancel_owner("", true);
 }
+
+/// An import from a file area (control.files.v1): the opened file is the
+/// source, nothing is downloaded, its SHA256 is checked, and an archive's
+/// executable may be named by its base name only.
+#[test]
+fn file_imports_install_without_a_download() {
+    let (store, _dir) = test_store(|path, _| Err(anyhow!("unexpected download of {path}")));
+    let data = test_elf();
+    for (i, (format, member, archive_path)) in [("raw", "", ""), ("gzip", "", ""), ("tar.gz", "sing-box-1.2.3-linux-amd64/sing-box", "sing-box"), ("zip", "Xray/xray", "xray")].into_iter().enumerate() {
+        let archive = test_archive(format, member, &data, true);
+        let req = PluginBinaryRequest {
+            id: "core".into(),
+            executable: "core".into(),
+            version: format!("v1.0.{i}"),
+            format: format.into(),
+            archive_path: archive_path.into(),
+            file: "cores/upload.bin".into(),
+            sha256: hex(&Sha256::digest(&archive)),
+            ..Default::default()
+        };
+        // The file and its digest come together.
+        assert!(store.install_from("vpn_test", req.clone(), None).is_err());
+        let source = PluginBinaryDownload { body: Box::new(Cursor::new(archive.clone())), content_length: archive.len() as i64 };
+        store.install_from("vpn_test", req.clone(), Some(source)).unwrap_or_else(|err| panic!("{format}: {err:#}"));
+        let job = store.job("vpn_test", "core").unwrap();
+        assert!(job.done.wait_timeout(Duration::from_secs(10)), "{format}: import did not finish");
+        let status = store.status("vpn_test", "core").unwrap();
+        assert!(install_state(&status) == "ready" && status.version == req.version, "{format}: {status:?}");
+        assert_eq!(std::fs::read(&status.path).unwrap(), data, "{format}");
+    }
+    // A wrong digest fails the import and keeps the selected version.
+    let archive = test_archive("raw", "", &data, true);
+    let req = PluginBinaryRequest { id: "core".into(), executable: "core".into(), version: "v9.0.0".into(), format: "raw".into(), file: "cores/x.bin".into(), sha256: "0".repeat(64), ..Default::default() };
+    store.install_from("vpn_test", req, Some(PluginBinaryDownload { body: Box::new(Cursor::new(archive.clone())), content_length: archive.len() as i64 })).unwrap();
+    assert!(store.job("vpn_test", "core").unwrap().done.wait_timeout(Duration::from_secs(10)));
+    let status = store.status("vpn_test", "core").unwrap();
+    assert!(install_state(&status) == "failed" && status.version == "v1.0.3", "{status:?}");
+    // Base names are for imports only: a download names the exact member.
+    let never = || false;
+    let dir = TempDir::new();
+    let archive = test_archive("tar.gz", "pkg/core", &data, true);
+    let download = PluginBinaryRequest { format: "tar.gz".into(), archive_path: "core".into(), ..Default::default() };
+    assert!(extract_plugin_binary(&never, &mut Cursor::new(archive.clone()), &dir.join("a"), &download).is_err());
+    let import = PluginBinaryRequest { file: "cores/x.tgz".into(), ..download };
+    extract_plugin_binary(&never, &mut Cursor::new(archive), &dir.join("b"), &import).unwrap();
+    store.cancel_owner("", true);
+}
+
+#[test]
+fn file_and_interface_requests_are_validated() {
+    let file = PluginBinaryRequest { id: "core".into(), executable: "core".into(), version: "v1.0.0".into(), format: "raw".into(), file: "cores/core.bin".into(), ..Default::default() };
+    assert!(validate_plugin_binary_request(&file).is_ok());
+    let release = PluginBinaryRequest {
+        id: "mihomo".into(),
+        executable: "mihomo".into(),
+        format: "gzip".into(),
+        release_url: "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest".into(),
+        asset: "mihomo-linux-amd64-{tag}.gz".into(),
+        interface: "veervpn1".into(),
+        source_ip: "10.0.0.2".into(),
+        ..Default::default()
+    };
+    assert!(validate_plugin_binary_request(&release).is_ok());
+    for (req, want) in [
+        (PluginBinaryRequest { file: "core.bin".into(), ..file.clone() }, "file must name"),
+        (PluginBinaryRequest { file: "cores/../x".into(), ..file.clone() }, "file must name"),
+        (PluginBinaryRequest { url: "https://example.com/core".into(), ..file.clone() }, "cannot be combined with download fields"),
+        (PluginBinaryRequest { version: String::new(), ..file.clone() }, "invalid binary version"),
+        (PluginBinaryRequest { interface: "lo".into(), ..release.clone() }, "interface lo cannot reach a binary source"),
+        (PluginBinaryRequest { interface: "bad name!".into(), ..release.clone() }, "interface"),
+        (PluginBinaryRequest { interface: String::new(), ..release.clone() }, "source_ip must be an IP address and needs interface"),
+        (PluginBinaryRequest { source_ip: "not-an-ip".into(), ..release.clone() }, "source_ip must be an IP address"),
+    ] {
+        let err = format!("{:#}", validate_plugin_binary_request(&req).unwrap_err());
+        assert!(err.contains(want), "{req:?}: {err}");
+    }
+}
+
+/// A fetcher that cannot bind an interface refuses a routed download
+/// instead of leaving through the host's routes.
+#[test]
+fn a_routed_download_needs_a_fetcher_that_binds_the_interface() {
+    let data = test_elf();
+    let served = data.clone();
+    let (store, _dir) = test_store(move |_, _| Ok(served.clone()));
+    let mut req = test_request(SOURCE, &data);
+    req.interface = "veervpn1".into();
+    let status = test_install(&store, &req);
+    let error = status.install.as_ref().map(|install| install.error.clone()).unwrap_or_default();
+    assert!(install_state(&status) == "failed" && error.contains("cannot bind an interface"), "{status:?}");
+    store.cancel_owner("", true);
+}

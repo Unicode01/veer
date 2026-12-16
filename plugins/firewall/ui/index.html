@@ -8,16 +8,7 @@
     /* Firewall */
     .fw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .fw-actions { flex: 0 0 auto; }
-    .fw-banner {
-      padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--veer-warn) 30%, transparent);
-      border-radius: var(--veer-radius); background: var(--veer-warn-bg); color: var(--veer-text);
-    }
-    .fw-banner > strong { color: var(--veer-warn); font-weight: 600; }
-    .fw-banner p, .fw-banner ul { margin: 4px 0 0; line-height: 1.6; }
-    .fw-banner ul { padding-left: 20px; }
-    .fw-banner .fw-row { margin-top: 12px; }
-    .fw-banner.fw-error { border-color: color-mix(in srgb, var(--veer-danger) 30%, transparent); background: var(--veer-danger-soft); }
-    .fw-banner.fw-error > strong { color: var(--veer-danger); }
+    .fw-banner .fw-row { margin-top: 8px; }
     .fw-error { margin: 0; color: var(--veer-danger); white-space: pre-wrap; overflow-wrap: anywhere; }
     .fw-banner li, .fw-wrap { overflow-wrap: anywhere; }
     .fw-chips .veer-badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
@@ -132,7 +123,7 @@
       attachEgress: '，出向跟踪已挂载', attachEgressMissing: '，出向跟踪未挂载',
       corePinned: 'Veer 配置为优先使用 XDP 转发引擎；防火墙挂载期间，核心改走 TC 引擎。',
       corePrefersXDP: 'Veer 配置为优先使用 XDP 转发引擎；防火墙挂载到接口后，核心会改走 TC 引擎，直到防火墙不再挂载。',
-      saved: '已保存（草稿）。', rolledBackNow: '已回滚。', lastError: '最近错误',
+      saved: '已保存（草稿）。', rolledBackNow: '已回滚。', lastError: '最近错误', statusFailed: '状态读取失败，显示的是上一次的结果',
       tracking: '连接跟踪', trackingHint: '在挂载接口的 TC 出口记录本机和经 Veer 转发出去的连接（TCP 只记本侧发起的 SYN，UDP 只记不被 UDP 策略覆盖的本地端口，ICMP 记 echo 请求），它们的回包在所有策略之前放行，ICMP 差错报文按引用的连接放行。入站发起的连接仍然逐包按策略判断。每个出站 skb 多一次哈希查找。',
       trackingUnavailable: '这个 Veer 不支持连接跟踪（缺少 dataplane.xdp_tc_egress.v1），请先升级 Veer。',
       blocklists: '黑名单集合', blocklistsHint: '来源在这些集合里的包，任何端口、协议都丢弃；信任来源除外。最多选 4 个。',
@@ -196,7 +187,7 @@
       attachEgress: ', egress tracking attached', attachEgressMissing: ', egress tracking not attached',
       corePinned: 'Veer prefers its XDP forwarding engine, but while the firewall is attached the core runs on its TC engine.',
       corePrefersXDP: 'Veer prefers its XDP forwarding engine; once the firewall attaches to an interface the core moves to its TC engine until the firewall detaches.',
-      saved: 'Saved (draft).', rolledBackNow: 'Rolled back.', lastError: 'Last error',
+      saved: 'Saved (draft).', rolledBackNow: 'Rolled back.', lastError: 'Last error', statusFailed: 'Could not read the status; showing the last one',
       tracking: 'Connection tracking', trackingHint: 'Records, at TC egress of the bound interfaces, the connections the host and Veer forwarding open (TCP: this side\'s SYNs; UDP: local ports no UDP policy covers; ICMP: echo requests). Their replies pass ahead of every policy, and ICMP errors pass for the connection they quote. Connections that come in are still judged packet by packet. Costs one hash lookup per outgoing skb.',
       trackingUnavailable: 'This Veer cannot track connections (no dataplane.xdp_tc_egress.v1); upgrade Veer first.',
       blocklists: 'Blocklist sets', blocklistsHint: 'Packets from sources in these sets drop on every port and protocol; trusted sources excepted. At most 4.',
@@ -224,6 +215,12 @@
   // off; refreshing, viewing, editing a draft without saving and paging
   // still work. The page is rendered again when the mode changes.
   function readOnly() { return F.readOnly === true; }
+  // Notices (F.notice) on the page's own ground; an older host shows the content plainly.
+  // A closed notice stays closed while its text is the same.
+  function notice(children, tone, className, dismissible) {
+    if (F.notice) return F.notice(children, {tone: tone, className: className, dismissible: dismissible});
+    return F.h('div', {className: className}, children);
+  }
   var busyAction = false;
   function writeButton(label, handler, secondary, disabled, reason) {
     var button = F.button(label, async function () {
@@ -382,7 +379,7 @@
     var results = await Promise.all([
       F.data.list('policies', {limit: 256}),
       F.data.list('settings', {limit: 1}),
-      F.action('status', {}).catch(function () { return {}; }),
+      F.action('status', {}).then(function (r) { statusError = ''; return r; }, function (e) { statusError = F.errorText(e); return {}; }),
       F.action('interfaces', {}).catch(function () { return {}; }),
       F.action('check', {}).catch(function () { return {}; }),
       F.action('bans', {limit: 100}).catch(function () { return {}; }),
@@ -403,9 +400,17 @@
 
   async function refreshStatus() {
     if (document.visibilityState === 'hidden') { scheduleTick(); return; }
-    try { state.status = (await F.action('status', {})).result || null; } catch (e) { /* keep the last one */ }
+    var before = statusShape(state.status) + statusError;
+    // A failed read keeps the last status and says so under it.
+    try { state.status = (await F.action('status', {})).result || null; statusError = ''; } catch (e) { statusError = F.errorText(e); }
     // Only the status and the policy counters change: the forms stay as they are.
     if (cards.status && root.contains(cards.status) && cards.policies && root.contains(cards.policies)) {
+      if (statusShape(state.status) + statusError === before) {
+        tickStatus();
+        F.requestResize();
+        scheduleTick();
+        return;
+      }
       var status = statusCard(), policies = policiesCard();
       cards.status.replaceWith(status);
       cards.policies.replaceWith(policies);
@@ -501,11 +506,12 @@
     var ck = state.check;
     if (ck && (ck.errors.length || ck.warnings.length)) {
       var items = ck.errors.length ? ck.errors : ck.warnings.map(function (w) { return w.message; });
-      children.push(F.h('div', {className: 'fw-banner' + (ck.errors.length ? ' fw-error' : '')}, [
+      children.push(notice([
         F.h('strong', {text: ck.errors.length ? t('errorsTitle') : t('warningsTitle')}),
         F.h('ul', {}, items.map(function (text) { return F.h('li', {text: text}); }))
-      ]));
+      ], ck.errors.length ? 'danger' : 'warn', 'fw-banner fw-check'));
     }
+    if (statusError) children.push(F.h('p', {className: 'fw-error fw-status-error', text: t('statusFailed') + ': ' + statusError}));
     if (st) {
       var badges = F.h('div', {className: 'fw-row fw-chips'}, [
         F.badge(t('generation') + ' ' + st.generation),
@@ -513,11 +519,12 @@
       ]);
       children.push(badges);
       if (st.pending) {
-        children.push(F.h('div', {className: 'fw-banner'}, [
+        // A decision with a deadline: no close button, the change rolls back unless it is kept.
+        children.push(notice([
           F.h('strong', {text: t('pendingTitle')}),
-          F.h('p', {text: t('pendingBody', {seconds: st.pending.remaining_seconds})}),
+          F.h('p', {className: 'fw-countdown', text: t('pendingBody', {seconds: st.pending.remaining_seconds})}),
           F.h('div', {className: 'fw-row'}, [writeButton(t('confirm'), confirmNow), writeButton(t('rollback'), rollbackNow, true)])
-        ]));
+        ], 'warn', 'fw-banner fw-pending', false));
       } else if (st.rolled_back_at && (!st.confirmed_at || st.rolled_back_at > st.confirmed_at)) {
         var locale = document.documentElement.lang === 'en-US' ? 'en-US' : 'zh-CN';
         children.push(F.h('p', {className: C.muted, text: t('rolledBack', {time: new Date(st.rolled_back_at).toLocaleString(locale), reason: t('reason_' + (st.rollback_reason || 'manual'))})}));
@@ -535,16 +542,46 @@
       }
       if (st.core && st.core.pinned_to_tc) children.push(F.h('p', {className: C.muted, text: t('corePinned')}));
       if (st.last_error) children.push(F.h('p', {className: 'fw-error', text: t('lastError') + ': ' + st.last_error}));
-      var stats = [];
-      if (st.evasive_drops) stats.push(F.stat(t('evasive'), st.evasive_drops));
-      if (st.global) {
-        GLOBAL_SHOWN.forEach(function (name) {
-          if (st.global[name]) stats.push(F.stat(t('g_' + name), st.global[name]));
-        });
-      }
-      if (stats.length) children.push(F.h('div', {className: C.grid}, stats));
+      var stats = statsGrid(st);
+      children.push(F.h('div', {className: 'fw-stats', attrs: stats ? {} : {hidden: ''}}, stats ? [stats] : []));
     }
     return F.card(children);
+  }
+
+  function statsGrid(st) {
+    var stats = [];
+    if (st.evasive_drops) stats.push(F.stat(t('evasive'), st.evasive_drops));
+    if (st.global) {
+      GLOBAL_SHOWN.forEach(function (name) {
+        if (st.global[name]) stats.push(F.stat(t('g_' + name), st.global[name]));
+      });
+    }
+    return stats.length ? F.h('div', {className: C.grid}, stats) : null;
+  }
+
+  // What the status and policy cards are built from, apart from what ticks
+  // while a change waits for confirmation: the countdown and the counters.
+  function statusShape(st) {
+    return JSON.stringify(st || null, function (key, value) {
+      return key === 'remaining_seconds' || key === 'counters' || key === 'global' || key === 'evasive_drops' ? undefined : value;
+    });
+  }
+
+  // Rewrite the ticking parts in place: the Confirm and Roll back buttons
+  // (and a click on them) stay where they are.
+  function tickStatus() {
+    var st = state.status;
+    var countdown = cards.status.querySelector('.fw-countdown');
+    if (countdown && st && st.pending) countdown.textContent = t('pendingBody', {seconds: st.pending.remaining_seconds});
+    var holder = cards.status.querySelector('.fw-stats');
+    if (holder && st) {
+      var stats = statsGrid(st);
+      holder.replaceChildren.apply(holder, stats ? [stats] : []);
+      holder.hidden = !stats;
+    }
+    cards.policies.querySelectorAll('.fw-counter[data-fw-key]').forEach(function (el) {
+      el.textContent = countersFor(el.getAttribute('data-fw-key'));
+    });
   }
 
   function settingsCard() {
@@ -680,7 +717,7 @@
       t(d.default_action === 'allow' ? 'allow' : 'drop') + (d.add_to_set ? ' → @' + d.add_to_set.set : ''),
       allows + ' ' + t('allow') + ', ' + drops + ' ' + t('drop'),
       limitText(d.syn_limit),
-      F.h('span', {className: 'fw-counter', text: countersFor(record.key)}),
+      F.h('span', {className: 'fw-counter', text: countersFor(record.key), attrs: {'data-fw-key': record.key}}),
       F.h('span', {className: 'fw-state' + (record.enabled === false ? ' is-off' : ''), text: record.enabled === false ? t('off') : t('on')}),
       F.h('div', {className: 'fw-row fw-row-actions'}, [
         F.button(t('edit'), function () { return openPolicy(record); }, true),
@@ -1098,6 +1135,7 @@
   }
 
   var cards = {status: null, policies: null};
+  var statusError = '';
   function render() {
     // A kept form is moved, not rebuilt: put the caret back where it was.
     var active = document.activeElement, start = null, end = null;

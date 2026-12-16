@@ -110,6 +110,7 @@ pub fn handle_plugin_api_route(w: &mut ResponseWriter, r: &mut Request, cfg: &Co
         "state" => handle_plugin_state_api(w, r, cfg, db, pm, &parts),
         "resources" => handle_plugin_resource_api(w, r, cfg, db, pm, &parts),
         "actions" => handle_plugin_action_api(w, r, cfg, db, pm, &parts),
+        "files" => super::plugin_files::handle_plugin_files_api(w, r, cfg, db, pm, &parts),
         "logs" => {
             let query = r.query();
             let get = |key: &str| query.get(key);

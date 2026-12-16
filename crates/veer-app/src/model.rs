@@ -2248,6 +2248,20 @@ veer_gocompat::go_json_struct! {
         /// so the fingerprint of a request without it is unchanged and a
         /// hot restart still hands its process over.
         pub work_dir: bool => "work_dir" [omitempty],
+        /// Files of the plugin's file areas copied into the work directory
+        /// before the start (control.files.v1).
+        pub files: GoSlice<PluginProcessFile> => "files" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file of `process.start`: file `file` (`<area>/<name>`) of the
+    /// plugin's file areas at `name` (one optional directory level) in the
+    /// work directory.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginProcessFile ["app.pluginProcessFile"] {
+        pub name: String => "name",
+        pub file: String => "file",
     }
 }
 
@@ -3198,6 +3212,14 @@ veer_gocompat::go_json_struct! {
         pub format: String => "format",
         pub archive_path: String => "archive_path" [omitempty],
         pub check_args: GoSlice<String> => "check_args" [omitempty],
+        /// Download through this interface, from `source_ip` when set
+        /// (control.process_binaries.interface.v1).
+        pub interface: String => "interface" [omitempty],
+        pub source_ip: String => "source_ip" [omitempty],
+        /// Install from this file of the plugin's file areas,
+        /// `<area>/<name>`, instead of a download
+        /// (control.files.v1).
+        pub file: String => "file" [omitempty],
     }
 }
 
@@ -3654,6 +3676,8 @@ veer_gocompat::go_json_struct! {
         pub blob_object_mb: i64 => "blob_object_mb" [omitempty] as "int",
         pub plugin_blob_mb: i64 => "plugin_blob_mb" [omitempty] as "int",
         pub global_blob_mb: i64 => "global_blob_mb" [omitempty] as "int",
+        pub plugin_file_mb: i64 => "plugin_file_mb" [omitempty] as "int",
+        pub global_file_mb: i64 => "global_file_mb" [omitempty] as "int",
         pub control_memory_mb: i64 => "control_memory_mb" [omitempty] as "int",
         pub global_control_memory_mb: i64 => "global_control_memory_mb" [omitempty] as "int",
         pub control_process_memory_mb: i64 => "control_process_memory_mb" [omitempty] as "int",
@@ -3687,6 +3711,8 @@ veer_gocompat::go_json_struct! {
         pub blob_object_bytes: i64 => "blob_object_bytes" as "int64",
         pub plugin_blob_bytes: i64 => "plugin_blob_bytes" as "int64",
         pub global_blob_bytes: i64 => "global_blob_bytes" as "int64",
+        pub plugin_file_bytes: i64 => "plugin_file_bytes" as "int64",
+        pub global_file_bytes: i64 => "global_file_bytes" as "int64",
         pub control_memory_bytes: i64 => "control_memory_bytes" as "int64",
         pub global_control_memory_bytes: i64 => "global_control_memory_bytes" as "int64",
         pub control_process_memory_bytes: u64 => "control_process_memory_bytes" as "uint64",
@@ -4108,6 +4134,43 @@ veer_gocompat::go_json_struct! {
         pub worker: String => "worker" [omitempty],
         pub upgrade_state: bool => "upgrade_state" [omitempty],
         pub register: Option<Box<PluginNativeRegistration>> => "register" [omitempty],
+        /// The plugin's file areas (control.files.v1).
+        pub files: GoSlice<PluginFileArea> => "files" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file area a plugin declares (`control.files`, control.files.v1):
+    /// plain files under `<plugins_dir>.veer-state/files/<plugin>/<area>/`,
+    /// uploaded and read as raw HTTP bodies. The plugin sets the business
+    /// limits; config.json's plugins_resource_limits caps the total.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginFileArea ["app.PluginFileArea"] {
+        pub area: String => "area",
+        pub description: String => "description" [omitempty],
+        /// The largest file, in bytes.
+        pub max_bytes: i64 => "max_bytes" as "int64",
+        /// The most files in the area.
+        pub max_files: i64 => "max_files" as "int",
+        /// Allowed name suffixes (case-insensitive); empty allows any.
+        pub extensions: GoSlice<String> => "extensions" [omitempty],
+        /// A runtime_query action of the plugin that accepts or refuses an
+        /// upload (and a delete) before it takes effect.
+        pub verify_action: String => "verify_action" [omitempty],
+        /// What the plugin's own page may do: list, get, put, delete.
+        pub ui: GoSlice<String> => "ui" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file of a plugin file area.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginFileInfo ["app.PluginFileInfo"] {
+        pub area: String => "area",
+        pub name: String => "name",
+        pub bytes: i64 => "bytes" as "int64",
+        pub sha256: String => "sha256",
+        pub updated_at: String => "updated_at",
     }
 }
 

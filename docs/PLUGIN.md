@@ -156,6 +156,8 @@ handler 收到一条消息：handler 名（`onReconcile`、`onResourceApply`、`
 
 worker 与主进程之间是有界的长度前缀帧：限制单帧大小、64 层 JSON 深度、单事件 4096 次 host call 和 20 秒执行时间；JSON 数字按 IEEE double 传递，需要精确表达超过 2^53 的计数或标识时应使用十进制字符串。插件 panic 由 SDK 在 ABI 边界捕获并作为错误返回，实例随后重建；handler 超时、worker 崩溃或协议错误会结束该实例（共享 worker 中的插件被降到独立 worker），不会自动重放失败事件，后续事件按 250 ms 到 30 s 的指数退避重建实例。`runtime.isolation` 报告承载插件实例的 worker 进程（PID、RSS）、重启次数与退避状态。
 
+每个控制 handler 有独立的熔断：连续 5 次运行时故障后暂停 1 秒，之后每次翻倍、最长 1 分钟，同一时间只放一个恢复探测。只有运行时自身的故障计数：worker 崩溃或 panic、执行超时、帧或协议损坏。handler 正常运行后返回的错误（拒绝请求、上游不可达、外部 API 报错）说明运行时是好的，按完成的调用计，不会让这个 handler 或经它的其他调用被熔断。插件不必为了避免熔断而把业务错误包装成成功返回。熔断状态在 catalog 插件视图的 `runtime.control_health` 中可见。
+
 原生插件运行在宿主授予的 worker 进程中，没有进程内沙箱：manifest 的权限、`net_access`、`resource_access` 等约束经宿主的调用和 worker 代为执行的方法；worker 的这层检查用于防止插件误操作，不构成安全边界，库自身直接执行的系统调用不受它们限制。只安装来源可信、签名验证通过的插件包。
 
 插件管理的外部进程（`process.start` 等）放在每插件 cgroup v2 中并受 `plugins_resource_limits` 约束；`plugins_min_sandbox_level=full`（默认）时无法建立这些限制会拒绝启动进程，旧内核或开发环境可降为 `partial`、`minimal` 或 `none`。
@@ -257,6 +259,31 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 ```
 
 较大数据使用 `begin -> write -> commit`，每个 write 必须给出连续 offset，单块最大 1 MiB；可在 begin 声明 `expected_bytes` 和 `sha256`，commit 不匹配时不会替换旧对象。另有 `abort/stat/list/delete`。每插件最多 8 个、全局最多 64 个在途 upload，临时字节也受独立配额；禁用、冷替换、进程退出和 generation 切换会中止未提交 upload，已提交 Blob 保留。Blob 以 `0600` 明文存储，不应用来替代会自动加密和脱敏的 `secret` API。该能力对应 `control.blobs.v1`。
+
+### 文件区（`control.files`）
+
+规则集、地理数据库、要导入的程序包这类由用户上传、可能有几百 MiB 的文件放在文件区，不经过 action JSON、Base64 或 Blob。插件在 manifest 的 `control.files` 里声明区域，并申请 `files` 权限；对应 feature `control.files.v1`（SDK 契约 35）：
+
+```json
+"permissions": ["files"],
+"control": {"files": [{
+  "area": "rulesets",
+  "description": "Rule sets and geodata",
+  "max_bytes": 134217728,
+  "max_files": 128,
+  "extensions": [".srs", ".mrs", ".dat"],
+  "verify_action": "file_verify",
+  "ui": ["list", "get", "put", "delete"]
+}]}
+```
+
+- `area` 为 `^[a-z0-9][a-z0-9_-]{0,31}$`，每插件最多 16 个。`max_bytes` 是单文件上限，`max_files` 为 1–4096，`extensions` 最多 16 个后缀，省略时不限。文件名是一段 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，没有子目录。
+- 数据流式写进 `<plugins_dir>.veer-state/files/<plugin>/`：边写边算 SHA-256，按摘要存成不可变对象，再原子替换名字指向的记录，所以同名替换提交前旧文件照常可读。SQLite 里没有这些数据。同时进行的上传每插件最多 4 个、全局最多 16 个。
+- 宿主只检查身份、只读模式、名字、区域声明的大小、个数和后缀，以及管理员在 `config.json` 设的兜底配额 `plugins_resource_limits.plugin_file_mb`（默认 4096）和 `global_file_mb`（默认 16384）。文件内容能不能用由插件判断：声明了 `verify_action` 时，宿主在提交写入或删除前以 `runtime_query` 方式调用这个动作，载荷为 `{"op":"put","area","name","bytes","sha256","upload","replaces"}` 或 `{"op":"delete","area","name","bytes","sha256"}`。返回 `{"accept": false, "error": "..."}` 时拒绝，HTTP 应答 `422`、`code=plugin_file_rejected`，`error` 原样是插件给的原因；动作本身失败也按拒绝处理。校验时用 `files.read({upload, offset, max_bytes})` 读还没提交的数据。
+- 控制面方法：`files.list({area})`、`files.stat({area, name})`（不存在时为 null）、`files.read({area, name | upload, offset, max_bytes, encoding})`（每次最多 1 MiB；`encoding` 为 `hex`（默认，返回 `payload_hex`）或 `text`）、`files.put({area, name, payload_hex | text})`（最多 8 MiB，同样经过校验）、`files.delete({area, name})`。文件信息为 `{area, name, bytes, sha256, updated_at}`。
+- 大文件不必经过插件：`process.binaryInstall` 的 `file: "<area>/<name>"` 直接从文件区安装程序，`process.start` 的 `files` 把文件复制进进程的工作目录（见下文 `process.start` 的 `work_dir` 说明）。
+- `ui` 决定插件自己的页面能用哪些方法，页面通过 `VeerPluginHost.files` 上传、读取和删除（见“WebUI 和插件通信”）；HTTP 接口见 [API.md](API.md) 的“插件文件区”。
+- 文件区进入 `veer plugin backup/restore`（不含进行中的上传），清除数据的卸载会删除它。
 
 资源的 `methods` 控制 HTTP/UI 可访问能力：
 
@@ -598,15 +625,33 @@ async function saveProfile() {
 - `VeerPluginHost.confirm({title, message, confirmText, cancelText, danger})`
 - `VeerPluginHost.requestResize()`
 - `VeerPluginHost.tip(text)`
+- `VeerPluginHost.notice(content, {tone, key, dismissible, remember, className, onClose})`
 - `VeerPluginHost.scrollIntoView(element, {block})`
 
 新页面优先使用 `notify` / `notifyError`，通知由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。旧 `toast` / `toastError` 仍返回 iframe 内的元素，兼容已有插件。
 
 `tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
 
+`notice(content, options)` 返回一条轻量提示：页面自身的底色、细边框和次要文字色，语气只由行首的小圆点表示（`tone` 为 `warn`（默认）、`danger`、`info` 或 `ok`），两种主题下都和页面融为一体；`danger` 的角色是 `alert`，其余是 `status`。`content` 可以是文字、节点或它们的数组。右侧有一个画出来的关闭按钮（名称随语言切换），点击后隐藏提示并调用 `onClose`；默认记住关闭（按 `key` 和提示文字），同一页面重绘出同样的提示时保持隐藏，换了文字会再次出现。需要用户做决定的提示（例如带确认按钮的倒计时）传 `dismissible: false`；一次性的操作错误传 `remember: false` 或在 `onClose` 里清掉错误。提示文字写给用户看：说明状态和下一步，不要直接露出内部配置字段名。旧宿主没有这个方法，插件应先判断再调用（例如退回带类名的 `<p>`）。
+
 iframe 的高度跟随内容（最高 20000 px，更长的页面在框内滚动），页面自己通常不滚动，元素的 `scrollIntoView()` 带不动外层页面。`scrollIntoView(element, {block})` 先同步一次高度，再请宿主滚动面板，以最小距离让该元素露出在顶栏下方；元素比可视区高或 `block: "start"` 时对齐顶部；页面超过高度上限时先在框内把元素滚到可见处。只有当前可见的插件页面会滚动。这两个方法在旧宿主上不存在，插件应先判断再调用（例如退回带 `title` 的“?”和元素自身的 `scrollIntoView`）。
 
 `headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用、隐藏状态和提示（`title`，最多 300 字符）自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
+
+#### 文件区（`VeerPluginHost.files`）
+
+manifest 区域的 `ui` 授予页面 `list/get/put/delete`。`files.areas` 列出页面可用的区域（`area/description/max_bytes/max_files/extensions/verified/methods`）。数据以 Blob 从页面直接流式上传给宿主，不做 JSON 或 Base64 编码，也不占用页面 RPC 的载荷上限：
+
+```js
+const area = await VeerPluginHost.files.list('rulesets');      // {..., bytes, files: [{name, bytes, sha256, updated_at}]}
+await VeerPluginHost.files.put('rulesets', 'cn.srs', input.files[0], {
+  onProgress: ({loaded, total}) => { bar.value = total ? loaded / total : 0; }
+});
+const {text} = await VeerPluginHost.files.text('rulesets', 'mine.json');  // 文本最多 8 MiB
+await VeerPluginHost.files.remove('rulesets', 'old.srs');
+```
+
+`put` 接受 `File`、`Blob`、`ArrayBuffer` 或字符串，可带 `sha256`（宿主比对），120 秒没有进展时失败。插件的校验动作拒绝时，Promise 以插件给出的原因拒绝。`get` 返回 `{blob, sha256, bytes}`，`download` 让浏览器保存文件。只读模式下 `put` 和 `remove` 返回 `423`。
 
 #### 深链跳转（`ui.navigate`）
 
@@ -1553,6 +1598,8 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 需要跨重启保留文件的程序（Mihomo 的 rule-providers、sing-box 的 rule_set 与 cache_file）在请求里加 `work_dir: true`（feature `control.process.work_dir.v1`，SDK 契约 30）：程序的当前目录改为持久工作目录 `<plugins_dir>.veer-state/processes/<plugin>/<id>/`，argv 中的 `{work_dir}` 替换为它的路径，例如 `["-d", "{work_dir}", "-f", "{config}"]`（Mihomo）或 `["run", "-c", "{config.json}", "-D", "{work_dir}"]`（sing-box）。目录权限 0700，按插件和进程 ID 隔离；进程重启、插件停用和升级、Veer 热重启和机器重启都保留它，只有清除数据的卸载才删除；备份不包含它，应只放可重建的缓存。配置文件仍写在私有临时目录，不进工作目录。每次启动和重启前宿主检查该插件所有工作目录合计不超过 1 GiB，超过时启动失败，重启失败的原因写进该进程的 stderr（`process.logs` 可读）；运行期间不限制写入。`process.clearWorkDir(id)` 删除这个目录并返回 `{id, bytes}`（删除前的字节数），进程运行、退避重启或等待认领时拒绝。没有 `work_dir` 时 argv 不能含 `{work_dir}`；不带该字段的请求与之前完全相同，热重启时照常认领。
 
+`work_dir` 的进程还可以带 `files: [{name, file}]`：`file` 为 `<area>/<name>`，指向插件文件区里的文件；`name` 是它在工作目录里的路径（一到两段，每段 `[A-Za-z0-9._-]`、最长 64 个字符）。每次 `start` 前宿主把这些文件复制进工作目录（0600，内容相同的已有文件不重写，其余原子替换），最多 32 个，名字不区分大小写不能重复。工作目录在重启时保留，复制只发生在 `start`；文件区里的文件之后变化，要再调用一次 `start`（规格不同会先停止旧进程）。没有 `work_dir` 时不能带 `files`。
+
 进程 ID 按插件隔离；同代际同配置的 start 幂等，改变配置或代际需先 stop。`process.status(id)`、`list()` 返回状态、PID、启动次数、时间和退出码，不含配置和参数。`process.logs(id)` 显式读取 stdout/stderr 各自最多 64 KiB 的尾部，可能包含凭据，不能直接加入公开状态。结果另带游标 `next`，界面轮询时把它传回 `process.logs(id, {since: next})`，只拿到这之后的新输出（feature `control.process.logs_cursor.v1`，SDK 契约 31）：`truncated` 表示游标之后有输出已被挤出 64 KiB 尾部、中间有缺口；`reset` 为 `true` 表示游标不属于这个进程（进程停止后重新启动，或 Veer 热重启后由新 daemon 接管），返回的是完整尾部，界面应清空后重新显示，而不是追加。游标格式不透明，无法解析时抛异常。流里尚未写完的 UTF-8 字符留到下一次随后续字节一起返回；同一进程的自动重启和 `process.restart` 不换游标，新一轮输出接在后面。restart 默认为 never；on-failure 按 1、2、4、8、16 秒退避，最多连续重启 max_restarts 次（0–10）。一次运行持续 10 分钟以上后，之前的重启不再计入预算，退避也从 1 秒重新开始，所以偶尔崩溃的程序每次都会被拉起，而启动即崩溃的程序仍会耗尽预算；耗尽后进程保持退出，相同 start 不重置预算。`process.restart(id)` 用于健康检查发现的故障，先优雅停止再退避重启，与失败退出共用同一重启预算。热重启交接进程时，已用的预算随进程一起交给新 daemon。每插件最多 8 项，全局最多 32 项。
 
 `process.stop(id)` 先 TERM，默认 1 秒后 KILL（可设 1–3000 ms），并清理同组子进程；这些后代退出（或超过 2 秒）后才返回，有 cgroup 时也等 cgroup 清空。插件实例停止、插件停用及运行时关闭都会停止所属进程。每个进程由一个 keeper 托管：keeper 是内嵌的插件 worker 程序以 `veer-process-keeper` 名义运行（进程名 `veer-keeper`，约 1 MB 内存），设置父进程死亡信号启动程序、转发输出并上报退出码；Veer 异常退出时 keeper 立即强杀程序，效果与原来的父进程死亡信号相同。旧版的 `veer --plugin-process-keeper` 仍可用，它直接转为这个 keeper，供升级时尚未交接的旧 Veer 使用。完整保护要求 cgroup 限额成功，并通过独立 cgroup 清理后代；keeper 与程序位于同一 cgroup，计入同一限额。CPU/内存/PID 复用插件配置；这些资源限制约束的是被托管的进程，不是插件库本身。
@@ -1562,6 +1609,10 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求本地 `exec` 权限和关闭远程插件安装。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
 
 安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`；宿主声明 feature `control.process_binaries.zip.v1` 时还可用 `zip`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 与 zip 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。zip 只接受 stored / deflate 成员，不支持 zip64 和加密，按中央目录的大小与 CRC-32 校验。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
+
+导入本地文件时（feature `control.files.v1`），请求用 `file: "<area>/<name>"` 代替下载来源，不能同时带 `url`、`release_url`、`asset` 或 `interface`。宿主在调用时打开文件区里的这个文件，必须给出 `version`；`sha256` 可选，给出时与文件比对。之后按 `format` 解包并做同样的 ELF 架构、大小和 `check_args` 检查；调用返回后插件可以立即删除该文件。导入时 `archive_path` 不含 `/` 则匹配包内任意目录下同名的成员，方便处理带版本号目录的官方包。
+
+宿主声明 `control.process_binaries.interface.v1`（仅 Linux）时，下载请求可带 `interface`（可选 `source_ip`）：GitHub API 请求和下载都绑定到这个接口发出，例如经已应用的 VPN 出口下载。带 `interface` 的请求要求该接口在插件 `net_access` 的 `http` 范围内；不带时仍走宿主网络，不经过 `net_access`。
 
 版本保存在 `<plugins_dir>.veer-state/cores/<plugin>/<id>/<os>-<arch>/<version>/`，重装代码包后保留。下载和可执行文件分别上限 256 MiB，每插件合计上限 1 GiB，最多 8 个二进制 ID，每 ID 最多 4 个版本。每插件最多一个下载，宿主最多四个，10 分钟超时；插件停用或运行时退出取消下载。`binaryStatus` 返回 `path/version/previous/versions/install`，安装阶段为 `resolving/downloading/verifying/ready/failed`。成功安装原子切换默认版本；正在运行的进程保持原文件，调用者决定何时重新应用。选择时重新校验可执行文件摘要；默认版本和被受管理进程引用的版本拒绝删除。回滚可将 `previous` 传给 `binarySelect`。下载残留按进程所有者清理，备份排除下载临时目录。
 

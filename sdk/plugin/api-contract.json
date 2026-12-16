@@ -1,5 +1,5 @@
 {
-  "version": 34,
+  "version": 35,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -27,6 +27,8 @@
       "blob_object_bytes": 67108864,
       "plugin_blob_bytes": 268435456,
       "global_blob_bytes": 2147483648,
+      "plugin_file_bytes": 4294967296,
+      "global_file_bytes": 17179869184,
       "control_memory_bytes": 536870912,
       "global_control_memory_bytes": 2147483648,
       "control_process_memory_bytes": 234881024,
@@ -43,6 +45,7 @@
       "control.durable_events.v1",
       "control.event_schema.v1",
       "control.events.v1",
+      "control.files.v1",
       "control.hot_reload",
       "control.http_client.v1",
       "control.http_large_response.v1",
@@ -72,6 +75,7 @@
       "control.process_events.v1",
       "control.process_binaries.v1",
       "control.process_binaries.zip.v1",
+      "control.process_binaries.interface.v1",
       "control.raw_l2",
       "control.read_only.v1",
       "control.read_only_events.v1",
@@ -809,6 +813,81 @@
         ],
         "phases": [
           "registration"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.delete",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.list",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.put",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.read",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.stat",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
         ],
         "contexts": [
           "main",
@@ -3360,6 +3439,11 @@
     "events.retry",
     "events.stats",
     "events.subscribe",
+    "files.delete",
+    "files.list",
+    "files.put",
+    "files.read",
+    "files.stat",
     "hooks.attach",
     "kv.delete",
     "kv.get",

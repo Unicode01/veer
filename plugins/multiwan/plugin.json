@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "multiwan",
   "name": "Multi-WAN",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Multi-WAN weighted load balancing, source-hash stickiness, net.icmp.ping/TCP/HTTP health probing with automatic failover, and IPv4/IPv6 (route/NPTv6) policy routing using TC new_flows hooks and egress_target_plans.",
@@ -601,7 +601,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "52e3a2e75c4f2acb30cc03b997be958d6e5635ce4e9e21ecc407a064566c42f3",
+        "sha256": "85bfd25129fc8e21eed922bb9014902830937eaa91251d578bd31335fb5c40a7",
         "page": "multiwan",
         "page_title": "Multi-WAN",
         "resources": [

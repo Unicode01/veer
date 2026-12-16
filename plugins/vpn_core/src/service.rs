@@ -16,11 +16,13 @@ use std::collections::BTreeSet;
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, json, Map, Result, Value};
 
-use crate::{drivers, fail, flag, iface, inbounds, integer, is_str, now, own_link_name, process_summary, redact_keys, text, token, Ctx, Leases};
+use crate::{api_page, drivers, fail, flag, iface, inbounds, integer, is_str, now, own_link_name, process_summary, redact_keys, text, token, Ctx, Leases};
 
-/// Response bodies of the control API are cut here; runtime_query
-/// responses are bounded at 64 KiB including escaping.
-const API_MAX_BYTES: i64 = 60 * 1024;
+/// What the plugin reads of a control API answer: a core answers whole
+/// lists (every connection, every rule), which api_page fits into one
+/// bounded page result.
+const API_FETCH_BYTES_LARGE: i64 = 8 << 20;
+const API_FETCH_BYTES_LEGACY: i64 = 4 << 20;
 const CHECK_DIR: &str = "/tmp/veer-vpn-check";
 /// process.exec takes at most 64 KiB per request, the configuration included.
 const CHECK_MAX_BYTES: usize = 60 * 1024;
@@ -110,6 +112,27 @@ fn query(raw: &Value) -> Result<(String, f64)> {
         parts.push(format!("{}={}", k, encode(&value)));
     }
     Ok((parts.join("&"), timeout))
+}
+
+/// Why a control API request failed. The host's text never carries the
+/// request headers, but the secret is cut from it anyway.
+fn api_failure(err: &str, secret: &str, max_bytes: i64) -> veer_plugin::Error {
+    let lower = err.to_lowercase();
+    if lower.contains("refused") {
+        return fail("core_api_unreachable", "Control API unreachable: the core is not listening");
+    }
+    if lower.contains("exceeds") && lower.contains("bytes") {
+        return fail("core_api_too_large", &format!("The core's answer is larger than {} MiB", max_bytes >> 20));
+    }
+    if lower.contains("deadline") || lower.contains("timeout") || lower.contains("timed out") {
+        return fail("core_api_timeout", "The core's control API did not answer in time");
+    }
+    if lower.contains("reset") || lower.contains("broken pipe") || lower.contains("eof") {
+        return fail("core_api_unreachable", "Control API unreachable: the core closed the connection");
+    }
+    let detail = if secret.is_empty() { err.to_string() } else { err.replace(secret, "[redacted]") };
+    let detail: String = redact_keys(&detail).chars().filter(|c| !c.is_control()).take(300).collect();
+    fail("core_api_failed", &format!("The control API request failed: {detail}"))
 }
 
 /// The last line that reads like an error, without key-shaped text.
@@ -370,11 +393,13 @@ impl Ctx<'_> {
         let port = g(&lease, "controller_port").as_u64().ok_or_else(|| fail("core_api_unavailable", "This core has no control API; apply the profile again"))?;
         let secret = self.secret_get(&ctl_secret(key))?.filter(|s| !s.is_empty()).ok_or_else(|| fail("core_api_unavailable", "Apply the profile again to restore the control API"))?;
         let (q, delay) = if access == Access::Probe { query(g(payload, "query"))? } else { (String::new(), 0.0) };
+        let page = api_page::Page::parse(payload)?;
+        let max_bytes = if self.large_http { API_FETCH_BYTES_LARGE } else { API_FETCH_BYTES_LEGACY };
         let mut url = format!("http://127.0.0.1:{port}/{}", path.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/"));
         if !q.is_empty() {
             url = format!("{url}?{q}");
         }
-        let mut request = json!({"interface": "lo", "url": url, "method": method, "follow_redirects": false, "max_response_bytes": API_MAX_BYTES,
+        let mut request = json!({"interface": "lo", "url": url, "method": method, "follow_redirects": false, "max_response_bytes": max_bytes, "response_body": "text",
             "timeout_ms": if delay > 0.0 { (delay + 3000.0).min(15000.0) } else { 10000.0 },
             "headers": {"Authorization": format!("Bearer {secret}")}});
         if method == "PUT" && path[0] == "proxies" {
@@ -385,16 +410,9 @@ impl Ctx<'_> {
             request["headers"]["Content-Type"] = json!("application/json");
             request["body_text"] = json!(json!({"name": name}).to_string());
         }
-        let response = self.host.call("net.http.request", json!([request])).map_err(|err| {
-            let text = err.to_string();
-            // Never echo the request: its headers carry the secret.
-            let reason = if text.to_lowercase().contains("refused") { "the core is not listening" } else { "the request failed" };
-            fail("core_api_failed", &format!("Control API unreachable: {reason}"))
-        })?;
-        let bytes = js::number(g(&response, "bytes"));
+        let response = self.host.call("net.http.request", json!([request])).map_err(|err| api_failure(&err.to_string(), &secret, max_bytes))?;
         let body = js::string(js::or(g(&response, "body_text"), &json!("")));
-        let truncated = bytes >= API_MAX_BYTES as f64;
-        let data = if truncated { Value::Null } else { serde_json::from_str::<Value>(&body).unwrap_or(if body.is_empty() { Value::Null } else { json!(body.chars().take(2000).collect::<String>()) }) };
+        let (data, truncated) = api_page::shape(if method == "GET" { &path } else { &[] }, &body, &page);
         // The host returns no result for an apply action: a change the
         // core refused must come back as an error.
         let status = js::number(g(&response, "status_code"));

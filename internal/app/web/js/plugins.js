@@ -1549,6 +1549,15 @@ textarea.veer-input {
 .veer-input:hover {
   border-color: var(--veer-border-strong);
 }
+/* A field that cannot be changed does not look like one that can: a soft
+   ground, no hover border, and a no-entry cursor when it is disabled. A
+   read-only value keeps its text colour and stays selectable. */
+.veer-input:disabled, .veer-input[readonly] { background-color: var(--veer-surface-soft); }
+.veer-input:disabled { color: var(--veer-muted); cursor: not-allowed; }
+.veer-input:disabled:hover, .veer-input[readonly]:hover { border-color: var(--veer-border); }
+.veer-input[readonly]:focus { border-color: var(--veer-border-strong); background-color: var(--veer-surface-soft); }
+/* A label around a disabled box or list is not a click target either. */
+label:has(input:disabled), label:has(select:disabled), label:has(textarea:disabled) { cursor: not-allowed; }
 .veer-input:focus {
   border-color: var(--veer-primary);
   box-shadow: none;
@@ -1783,6 +1792,39 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   box-shadow: var(--veer-shadow, 0 6px 20px rgba(0, 0, 0, .12)); font-size: var(--veer-fs-sm); font-weight: 400; line-height: 1.5;
   letter-spacing: 0; text-transform: none; white-space: pre-line; overflow-wrap: anywhere; text-align: left;
 }
+/* Notices (F.notice): a quiet line on the page's own ground. A dot carries the tone, the text keeps
+   the secondary ink in both themes, and a close button puts it away. */
+.veer-notice {
+  display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; width: fit-content; max-width: 100%; margin: 0;
+  padding: 4px 4px 4px 10px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius);
+  background: var(--veer-surface-soft); color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5;
+}
+.veer-notice[hidden] { display: none; }
+.veer-notice::before {
+  content: ''; flex: none; width: 6px; height: 6px; margin-top: calc(0.75em + 2px - 3px);
+  border-radius: var(--veer-radius-pill); background: var(--veer-warn);
+}
+.veer-notice[data-tone="danger"]::before { background: var(--veer-danger); }
+.veer-notice[data-tone="info"]::before { background: var(--veer-border-strong); }
+.veer-notice[data-tone="ok"]::before { background: var(--veer-live); }
+.veer-notice-body { flex: 1 1 auto; min-width: 0; padding: 2px 0; overflow-wrap: anywhere; }
+.veer-notice-body > * { margin: 0; }
+.veer-notice-body > * + * { margin-top: 4px; }
+.veer-notice-body strong { color: var(--veer-text); font-weight: 600; }
+.veer-notice-body ul { padding-left: 18px; }
+/* The cross is drawn, so the notice's text is its message alone. */
+/* Two classes, so a page's own button rules do not resize the cross. */
+.veer-notice > .veer-notice-close {
+  position: relative; flex: none; box-sizing: border-box; width: 24px; height: 24px; min-width: 0; min-height: 0; margin: 0; padding: 0;
+  border: 0; border-radius: var(--veer-radius-sm); background: transparent; color: var(--veer-muted); cursor: pointer;
+}
+.veer-notice-close::before, .veer-notice-close::after {
+  content: ''; position: absolute; top: 50%; left: 50%; width: 10px; height: 1.5px; border-radius: 1px; background: currentColor;
+}
+.veer-notice-close::before { transform: translate(-50%, -50%) rotate(45deg); }
+.veer-notice-close::after { transform: translate(-50%, -50%) rotate(-45deg); }
+.veer-notice-close:hover { background: var(--veer-surface); color: var(--veer-text); }
+.veer-notice-close:focus-visible { outline: 2px solid var(--veer-primary); outline-offset: -2px; }
 `;  }
 
   function pluginHostComponentJS(plugin) {
@@ -1800,6 +1842,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         max_payload_bytes: pluginUIRPCMaxPayloadBytes,
         max_pending_bytes: pluginUIRPCMaxPendingBytes
       },
+      fileAreas: pluginUIFileAreas(plugin).map(function (area) {
+        return {
+          area: area.area || '',
+          description: area.description || '',
+          max_bytes: area.max_bytes || 0,
+          max_files: area.max_files || 0,
+          extensions: Array.isArray(area.extensions) ? area.extensions.slice() : [],
+          verified: !!area.verify_action,
+          methods: Array.isArray(area.ui) ? area.ui.slice() : []
+        };
+      }).filter(function (area) { return area.area && area.methods.length > 0; }),
       resources: Array.isArray(plugin && plugin.resources) ? plugin.resources.map(function (resource) {
         const methods = pluginUIOwnResourceMethods(plugin, resource && resource.id);
         return {
@@ -1921,6 +1974,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (next === currentLocale) return;
     currentLocale = next;
     if (document && document.documentElement) document.documentElement.lang = currentLocale;
+    if (document && document.querySelectorAll) document.querySelectorAll('.veer-notice-close').forEach(function (button) {
+      button.setAttribute('aria-label', noticeCloseLabel());
+      button.title = noticeCloseLabel();
+    });
     localeListeners.slice().forEach(function (listener) {
       try {
         listener(currentLocale);
@@ -2157,7 +2214,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (pending.timeout) window.clearTimeout(pending.timeout);
     return pending;
   }
-  function rpc(op, payload) {
+  function rpc(op, payload, options) {
+    options = options || {};
     if (!window.parent || window.parent === window) {
       return Promise.reject(new Error('plugin host bridge is unavailable'));
     }
@@ -2176,13 +2234,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       return Promise.reject(rpcError('plugin host request queue is full', 429));
     }
     var id = host.pluginId + ':' + rpcEpoch + ':' + (++rpcSeq);
+    // A long request (a file upload) waits as long as the host reports
+    // progress; any other has 30 seconds.
+    var waitMs = options.idleTimeoutMs > 0 ? options.idleTimeoutMs : 30000;
     return new Promise(function (resolve, reject) {
-      var timeout = window.setTimeout(function () {
-        var pending = releasePendingRPC(id);
-        if (!pending) return;
-        pending.reject(rpcError('plugin host request timed out', 504));
-      }, 30000);
-      pendingRPC[id] = { resolve: resolve, reject: reject, timeout: timeout, bytes: bytes };
+      function arm() {
+        return window.setTimeout(function () {
+          var pending = releasePendingRPC(id);
+          if (!pending) return;
+          pending.reject(rpcError('plugin host request timed out', 504));
+        }, waitMs);
+      }
+      pendingRPC[id] = { resolve: resolve, reject: reject, timeout: arm(), bytes: bytes, onProgress: typeof options.onProgress === 'function' ? options.onProgress : null, arm: arm };
       pendingRPCCount++;
       pendingRPCBytes += bytes;
       try {
@@ -2223,6 +2286,19 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (data && data.type === 'veer-plugin-header-action' && data.pluginId === host.pluginId && data.epoch === rpcEpoch + ':' + headerRevision) {
       var button = headerButtons[Number(data.id)];
       if (button && !button.disabled && !button.hidden) button.click();
+      return;
+    }
+    if (data && data.type === 'veer-plugin-rpc-progress' && data.pluginId === host.pluginId && data.id && pendingRPC[data.id]) {
+      var waiting = pendingRPC[data.id];
+      window.clearTimeout(waiting.timeout);
+      waiting.timeout = waiting.arm();
+      if (waiting.onProgress) {
+        try {
+          waiting.onProgress({ loaded: Number(data.loaded) || 0, total: Number(data.total) || 0 });
+        } catch (error) {
+          if (window.console && typeof window.console.error === 'function') window.console.error(error);
+        }
+      }
       return;
     }
     if (!data || data.type !== 'veer-plugin-rpc-result' || data.pluginId !== host.pluginId || !data.id) return;
@@ -2715,6 +2791,41 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   host.action = function (name, payload) {
     return rpc('action', { action: name, payload: payload || {} });
   };
+  // File areas (control.files.v1): the data travels as a Blob to the
+  // panel, which streams it to the host; nothing is JSON-encoded.
+  function fileData(data) {
+    if (typeof Blob !== 'undefined' && data instanceof Blob) return data;
+    if (typeof data === 'string' || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return new Blob([data]);
+    throw rpcError('file data must be a File, a Blob, an ArrayBuffer or text', 400);
+  }
+  host.files = {
+    areas: Array.isArray(host.fileAreas) ? host.fileAreas.slice() : [],
+    list: function (area) {
+      return rpc('files.list', area ? { area: area } : {});
+    },
+    text: function (area, name) {
+      return rpc('files.text', { area: area, name: name });
+    },
+    get: function (area, name) {
+      return rpc('files.blob', { area: area, name: name });
+    },
+    download: function (area, name) {
+      return rpc('files.download', { area: area, name: name });
+    },
+    put: function (area, name, data, options) {
+      options = options || {};
+      var body;
+      try {
+        body = fileData(data);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return rpc('files.put', { area: area, name: name, data: body, sha256: options.sha256 || '' }, { onProgress: options.onProgress, idleTimeoutMs: 120000 });
+    },
+    remove: function (area, name) {
+      return rpc('files.delete', { area: area, name: name });
+    }
+  };
   host.confirm = function (options) {
     options = options || {};
     return rpc('ui.confirm', {
@@ -2728,6 +2839,35 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   host.requestResize = scheduleHeight;
   host.scrollIntoView = revealElement;
   host.tip = tipButton;
+  // Notices: content (text or nodes) with a tone dot and a close button. A
+  // notice closed once stays closed while the page lives, as long as its key
+  // (by default its text) is the same, so a redraw does not bring it back.
+  // remember: false only hides this one (an action error: the page clears it
+  // in onClose, and the next failure shows again).
+  var closedNotices = {};
+  function noticeCloseLabel() { return currentLocale === 'en-US' ? 'Dismiss' : '\u5173\u95ed\u63d0\u793a'; }
+  host.notice = function (content, options) {
+    options = options || {};
+    var tone = options.tone === 'danger' || options.tone === 'error' ? 'danger' : options.tone === 'info' || options.tone === 'ok' ? options.tone : 'warn';
+    var el = host.h('div', {
+      className: 'veer-notice' + (options.className ? ' ' + options.className : ''),
+      attrs: { 'data-tone': tone, role: tone === 'danger' ? 'alert' : 'status' }
+    });
+    var body = host.h('div', { className: 'veer-notice-body' }, content);
+    el.appendChild(body);
+    if (options.dismissible === false) return el;
+    var id = (options.key != null ? String(options.key) : '') + '\\u0000' + body.textContent;
+    var close = host.h('button', { className: 'veer-notice-close', attrs: { type: 'button', 'aria-label': noticeCloseLabel(), title: noticeCloseLabel() } });
+    close.addEventListener('click', function () {
+      if (options.remember !== false) closedNotices[id] = true;
+      el.hidden = true;
+      if (typeof options.onClose === 'function') options.onClose();
+      scheduleHeight();
+    });
+    el.appendChild(close);
+    if (options.remember !== false && closedNotices[id]) el.hidden = true;
+    return el;
+  };
   delete host.readOnly;
   Object.defineProperty(host, 'readOnly', {
     enumerable: true,
@@ -3225,6 +3365,134 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return pluginUIOwnResourceMethods(pluginUIByID(pluginID), resourceID).includes(method);
   }
 
+  // File areas (control.files.v1) the plugin declares, with the methods
+  // its own page may use (`ui`).
+  function pluginUIFileAreas(plugin) {
+    const control = plugin && plugin.control && typeof plugin.control === 'object' ? plugin.control : null;
+    return control && Array.isArray(control.files) ? control.files.filter((area) => area && typeof area === 'object') : [];
+  }
+
+  function pluginUIFileArea(pluginID, areaID, method) {
+    const area = pluginUIFileAreas(pluginUIByID(pluginID)).find((item) => item.area === areaID);
+    if (!area || !Array.isArray(area.ui) || !area.ui.includes(method)) {
+      throw pluginRPCFailure('plugin UI file capability denied', 403, 'plugin_ui_capability_denied');
+    }
+    return area;
+  }
+
+  const pluginFileNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  // The most a page opens as text (an editor holds it in memory).
+  const pluginFileTextMaxBytes = 8 * 1024 * 1024;
+
+  function pluginFilePath(pluginID, payload, method) {
+    const areaID = pluginRPCString(payload.area, 'file area');
+    const area = pluginUIFileArea(pluginID, areaID, method);
+    const name = pluginRPCString(payload.name, 'file name');
+    if (!pluginFileNamePattern.test(name)) throw pluginRPCFailure('file name must be 1-128 of A-Z a-z 0-9 . _ - and start with a letter or digit', 400, 'plugin_ui_invalid');
+    return { area, name, path: '/api/plugins/' + encodeURIComponent(pluginID) + '/files/' + encodeURIComponent(area.area) + '/' + encodeURIComponent(name) };
+  }
+
+  async function pluginFileResponseError(resp) {
+    const payload = await resp.json().catch(() => null);
+    const error = new Error(payload && payload.error || resp.statusText || 'request failed');
+    error.payload = payload;
+    error.status = resp.status;
+    return error;
+  }
+
+  // A raw PUT through XHR, for upload progress (fetch has none), with the
+  // panel's credentials and its handling of sign-out and read-only mode.
+  function uploadPluginFile(path, body, sha256, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', path);
+      xhr.withCredentials = true;
+      const headers = app.authHeaders('PUT', { 'Content-Type': 'application/octet-stream' });
+      if (sha256) headers['X-Veer-File-Sha256'] = sha256;
+      Object.keys(headers).forEach((key) => xhr.setRequestHeader(key, headers[key]));
+      if (xhr.upload && onProgress) {
+        xhr.upload.onprogress = (event) => onProgress(event.loaded || 0, event.lengthComputable ? event.total : 0);
+      }
+      xhr.onerror = () => reject(pluginRPCFailure('upload failed: the connection to the router was lost', 0, 'plugin_file_network'));
+      xhr.onabort = () => reject(pluginRPCFailure('upload was cancelled', 0, 'plugin_file_aborted'));
+      xhr.onload = () => {
+        const readOnly = xhr.getResponseHeader('X-Veer-Read-Only');
+        if (readOnly === '1' || readOnly === '0') app.setReadOnly(readOnly === '1');
+        let payload = null;
+        try {
+          payload = JSON.parse(xhr.responseText || 'null');
+        } catch (e) {
+          payload = null;
+        }
+        const response = { status: xhr.status, headers: { get: (key) => xhr.getResponseHeader(key) } };
+        if (xhr.status === 401 || (xhr.status === 403 && payload && (payload.code === 'csrf' || payload.code === 'cross_origin'))) {
+          app.handleUnauthorized(response);
+          reject(new Error('unauthorized'));
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          const error = new Error(payload && payload.error || xhr.statusText || 'upload failed');
+          error.payload = payload;
+          error.status = xhr.status;
+          reject(error);
+          return;
+        }
+        resolve(payload);
+      };
+      xhr.send(body);
+    });
+  }
+
+  async function callPluginFileRPC(pluginId, op, payload, progress) {
+    const id = encodeURIComponent(pluginId);
+    if (op === 'files.list') {
+      if (payload.area != null && payload.area !== '') {
+        const area = pluginUIFileArea(pluginId, pluginRPCString(payload.area, 'file area'), 'list');
+        return app.apiCall('GET', '/api/plugins/' + id + '/files/' + encodeURIComponent(area.area));
+      }
+      const listed = await app.apiCall('GET', '/api/plugins/' + id + '/files');
+      const allowed = new Set(pluginUIFileAreas(pluginUIByID(pluginId)).filter((area) => Array.isArray(area.ui) && area.ui.includes('list')).map((area) => area.area));
+      if (listed && Array.isArray(listed.areas)) listed.areas = listed.areas.filter((area) => area && allowed.has(area.area));
+      return listed;
+    }
+    if (op === 'files.text' || op === 'files.blob' || op === 'files.download') {
+      const target = pluginFilePath(pluginId, payload, 'get');
+      const resp = await app.authFetch(target.path, { method: 'GET' });
+      if (!resp.ok) throw await pluginFileResponseError(resp);
+      const sha256 = resp.headers.get('X-Veer-File-Sha256') || '';
+      const bytes = Number(resp.headers.get('Content-Length')) || 0;
+      if (op === 'files.text') {
+        if (bytes > pluginFileTextMaxBytes) throw pluginRPCFailure('the file is too large to open as text', 413, 'plugin_file_too_large');
+        return { name: target.name, text: await resp.text(), sha256, bytes };
+      }
+      const blob = await resp.blob();
+      if (op === 'files.blob') return { name: target.name, blob, sha256, bytes: blob.size };
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = target.name;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return true;
+    }
+    if (op === 'files.put') {
+      const target = pluginFilePath(pluginId, payload, 'put');
+      const body = payload.data;
+      if (typeof Blob === 'undefined' || !(body instanceof Blob)) throw pluginRPCFailure('file data must be a Blob', 400, 'plugin_ui_invalid');
+      if (target.area.max_bytes > 0 && body.size > target.area.max_bytes) throw pluginRPCFailure('the file is larger than the area allows', 413, 'plugin_file_too_large');
+      const sha256 = typeof payload.sha256 === 'string' && /^[0-9a-f]{64}$/.test(payload.sha256) ? payload.sha256 : '';
+      return uploadPluginFile(target.path, body, sha256, progress);
+    }
+    if (op === 'files.delete') {
+      const target = pluginFilePath(pluginId, payload, 'delete');
+      return app.apiCall('DELETE', target.path);
+    }
+    throw new Error('unsupported plugin operation');
+  }
+
   function pluginUIActionAccessAllowed(pluginID, actionID) {
     const plugin = pluginUIByID(pluginID);
     const ui = plugin && plugin.ui && typeof plugin.ui === 'object' ? plugin.ui : null;
@@ -3319,9 +3587,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return true;
   }
 
-  async function callPluginRPCAPI(pluginId, op, payload, frame) {
+  async function callPluginRPCAPI(pluginId, op, payload, frame, progress) {
     payload = payload && typeof payload === 'object' ? payload : {};
     const id = encodeURIComponent(pluginRPCString(pluginId, 'plugin id'));
+    if (op.startsWith('files.')) return callPluginFileRPC(pluginId, op, payload, progress);
     if (op === 'ui.confirm') return showPluginUIConfirm(pluginId, frame, payload);
     if (op === 'ui.navigate') return navigatePluginUI(pluginId, frame, payload);
     if (op === 'ui.toast' || op === 'ui.header') {
@@ -3434,7 +3703,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     let release;
     try {
       release = admitPluginFrameRPC(frame, data);
-      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame);
+      let lastProgress = 0;
+      const progress = (loaded, total) => {
+        const now = Date.now();
+        if (now - lastProgress < 200 && loaded < total) return;
+        lastProgress = now;
+        try {
+          event.source.postMessage({ type: 'veer-plugin-rpc-progress', pluginId, id: data.id, loaded, total }, '*');
+        } catch (e) {
+          // The page went away; the upload finishes or fails on its own.
+        }
+      };
+      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress);
       postPluginRPCResult(event.source, pluginId, data.id, true, result, '');
     } catch (e) {
       postPluginRPCResult(event.source, pluginId, data.id, false, null, e.message || String(e), e.payload || null, e.status || 0);

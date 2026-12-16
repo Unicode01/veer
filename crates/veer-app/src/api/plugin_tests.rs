@@ -1777,3 +1777,132 @@ fn plugin_runtime_apply_status_preserves_applied_revision() {
     assert!(listed.records.len() == 1 && listed.records[0].revision == 4, "records after missing status PUT = {:?}, want alpha revision 4", listed.records);
     let _ = pm.plugin_control_runtime().map(|rt| rt.close());
 }
+
+// ---- plugin file areas (control.files.v1) ----
+
+/// A raw upload streams into the area, the plugin's verify action reads
+/// the staged data and accepts or refuses it, replaces are atomic, and the
+/// area's size, count, suffix and SHA-256 checks answer with distinct
+/// statuses.
+#[test]
+fn plugin_files_api_streams_verifies_and_replaces() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "files_plugin",
+        r#"{"api_version":"v1","id":"files_plugin","name":"Files Plugin","version":"0.1.0","kind":"control","control":{"main":"control.js","permissions":["plugin.register","files"],"files":[{"area":"rules","max_bytes":64,"max_files":2,"extensions":[".txt"],"verify_action":"verify_file","ui":["list","get","put","delete"]}]}}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "files_plugin",
+        r#"
+plugin.action({id: 'verify_file', runtime_update: 'runtime_query', max_payload_bytes: 4096});
+exports.onAction = function (ctx) {
+  var p = ctx.payload;
+  if (p.op === 'delete') {
+    if (p.name === 'locked.txt') return {accept: false, error: 'the rule set is in use'};
+    return {accept: true};
+  }
+  var head = files.read({upload: p.upload, encoding: 'text'});
+  if (head.size !== p.bytes) return {accept: false, error: 'size mismatch'};
+  if (head.text.substring(0, 3) === 'bad') return {accept: false, error: 'not a rule list'};
+  return {accept: true};
+};
+"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugin_cfg(&dir));
+    let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::clone(&cfg)), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(&db.db, &cfg, Arc::downgrade(&pm)));
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
+    let auth = ("Authorization", "Bearer test-token");
+    let put = |name: &str, body: &[u8], headers: &[(&str, &str)]| {
+        let mut all = vec![auth];
+        all.extend_from_slice(headers);
+        serve(&handler, request("PUT", &format!("/api/plugins/files_plugin/files/rules/{name}"), body, &all))
+    };
+    let sha = |data: &[u8]| -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    let good = b"DOMAIN-SUFFIX,example.com\n";
+    let rec = put("good.txt", good, &[]);
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    assert!(body_has(&rec, &sha(good)), "{}", rec.body_string());
+    let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", ""));
+    assert_eq!(rec.code(), 200);
+    assert_eq!(rec.body(), good);
+    assert_eq!(rec.result_header().get("X-Veer-File-Sha256"), sha(good));
+    assert_eq!(rec.result_header().get("Content-Type"), "application/octet-stream");
+    let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files", ""));
+    assert!(rec.code() == 200 && body_has(&rec, "\"good.txt\"") && body_has(&rec, "\"max_files\":2"), "{}", rec.body_string());
+
+    // The plugin refuses what it does not accept; nothing is stored.
+    let rec = put("bad.txt", b"bad data", &[]);
+    assert!(rec.code() == 422 && body_has(&rec, "not a rule list"), "{} {}", rec.code(), rec.body_string());
+    assert_eq!(serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/bad.txt", "")).code(), 404);
+    // Host checks: size, suffix, digest, count, names.
+    assert_eq!(put("big.txt", &[b'x'; 65], &[]).code(), 413);
+    assert_eq!(put("rules.srs", b"x", &[]).code(), 400);
+    // (`..` never gets here: the mux redirects to the clean path.)
+    assert_eq!(put("-x.txt", b"x", &[]).code(), 400);
+    assert_eq!(put(".hidden.txt", b"x", &[]).code(), 400);
+    assert_eq!(put("digest.txt", b"x", &[("X-Veer-File-Sha256", &"0".repeat(64))]).code(), 400);
+    assert_eq!(put("locked.txt", b"rules", &[("X-Veer-File-Sha256", &sha(b"rules"))]).code(), 200);
+    assert_eq!(put("third.txt", b"x", &[]).code(), 409);
+    // A replace keeps the count and swaps the content.
+    assert_eq!(put("good.txt", b"replaced", &[]).code(), 200);
+    assert_eq!(serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", "")).body(), b"replaced");
+
+    // Deletes ask the plugin too.
+    let rec = serve(&handler, bearer_request("DELETE", "/api/plugins/files_plugin/files/rules/locked.txt", ""));
+    assert!(rec.code() == 422 && body_has(&rec, "in use"), "{} {}", rec.code(), rec.body_string());
+    assert_eq!(serve(&handler, bearer_request("DELETE", "/api/plugins/files_plugin/files/rules/good.txt", "")).code(), 200);
+    assert_eq!(serve(&handler, bearer_request("DELETE", "/api/plugins/files_plugin/files/rules/good.txt", "")).code(), 404);
+    // Unknown areas and plugins without areas.
+    assert_eq!(serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/other", "")).code(), 404);
+    assert_eq!(serve(&handler, request("GET", "/api/plugins/files_plugin/files", b"", &[])).code(), 401);
+    assert_eq!(serve(&handler, bearer_request("POST", "/api/plugins/files_plugin/files/rules/x.txt", "")).code(), 405);
+    let _ = pm.plugin_control_runtime().map(|rt| rt.close());
+}
+
+/// A handler that keeps answering with its own error (an unreachable
+/// upstream, a refused request) is working: the circuit stays closed and
+/// every call reaches it. Only runtime faults open it
+/// (plugin_control_health.rs).
+#[test]
+fn handler_errors_do_not_open_the_action_circuit() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "breaker_plugin",
+        r#"{"api_version":"v1","id":"breaker_plugin","name":"Breaker Plugin","version":"0.1.0","kind":"control","actions":[{"id":"core_api","runtime_update":"runtime_query","max_payload_bytes":1024}],"control":{"main":"control.js","permissions":["kv"]}}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "breaker_plugin",
+        "\nexports.onAction = function (ctx) {\n  if (ctx.payload.fail) throw new Error('[core_api_failed] Control API answered HTTP 502');\n  if (ctx.payload.huge) return {data: new Array(70 * 1024).join('x')};\n  return {status: 200};\n};\n",
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugin_cfg(&dir));
+    let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::clone(&cfg)), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(&db.db, &cfg, Arc::downgrade(&pm)));
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
+    let threshold = crate::plugin_control_health::PLUGIN_CONTROL_CIRCUIT_FAILURE_THRESHOLD as usize;
+    for i in 0..threshold * 3 {
+        let rec = serve(&handler, bearer_request("POST", "/api/plugins/breaker_plugin/actions/core_api", r#"{"payload":{"fail":true}}"#));
+        let body = rec.body_string();
+        assert!(rec.code() >= 400 && body.contains("HTTP 502") && !body.contains("circuit"), "call {i}: {} {body}", rec.code());
+    }
+    // A result over the runtime-query limit is refused, but the handler ran:
+    // it does not open the circuit either.
+    for i in 0..threshold * 2 {
+        let rec = serve(&handler, bearer_request("POST", "/api/plugins/breaker_plugin/actions/core_api", r#"{"payload":{"huge":true}}"#));
+        let body = rec.body_string();
+        assert!(rec.code() >= 400 && body.contains("exceeds") && !body.contains("circuit"), "huge call {i}: {} {body}", rec.code());
+    }
+    let rec = serve(&handler, bearer_request("POST", "/api/plugins/breaker_plugin/actions/core_api", r#"{"payload":{}}"#));
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    let _ = pm.plugin_control_runtime().map(|rt| rt.close());
+}

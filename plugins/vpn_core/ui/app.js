@@ -9,6 +9,7 @@
   let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false, logsCursor='', logsStdout='', logsStderr='', logsNodes=null;
   let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, apiPoll=null, apiAuto=true, apiFilter='', apiDelayTimeout=5000, apiConnPrev=null, shownConfig=null;
   let subsList=[], subEditing=null, subApplying=null, subPreviewKey='';
+  let ruleArea=null, ruleSetRules=[], ruleSetsTouched=false, formGroups=[], ruleEditing=null, viaSignature='';
   // Per-card runtime cells, updated in place so a poll never rebuilds buttons under the pointer.
   const slots=new Map(), expanded=new Set();
   // Locale: text built once is bound to its message (L) and refreshed when the host locale
@@ -65,7 +66,7 @@
     const encode=bytes => url?base64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''):base64(bytes);
     return {private:encode(pkcs8.slice(-32)),public:encode(raw)};
   }
-  function showNotice(error) { notice.hidden=!notice.textContent;notice.dataset.tone=error?'error':'';F.requestResize(); }
+  function showNotice(error) { noticeBox.hidden=!notice.textContent;noticeBox.dataset.tone=error?'danger':'info';F.requestResize(); }
   function message(text,error) { setRaw(notice,text || '');showNotice(error); }
   function say(key,params) { setMessage(notice,key,params);showNotice(false); }
   // The plugin prefixes errors it can explain with a stable [code]: show the
@@ -117,7 +118,12 @@
       F.stat(T('kpi.attention'),String(attention)),F.stat(T('kpi.traffic'),known?T('kpi.trafficValue',{tx:bytes(sent),rx:bytes(received)}):'—'));
     kpis.hidden=!records.length;
   }
-  const notice=h('div',{className:'vpn-notice',attrs:{role:'status','aria-live':'polite',hidden:true}});
+  // The page's message line: the host's quiet notice look (a dot for the tone) and a close
+  // button; the next message shows it again.
+  const notice=h('div',{className:'veer-notice-body vpn-notice-text'});
+  const noticeClose=bind(bind(h('button',{className:'veer-notice-close',attrs:{type:'button'}}),'aria-label',L('notice.close')),'title',L('notice.close'));
+  const noticeBox=h('div',{className:'veer-notice vpn-notice',attrs:{role:'status','aria-live':'polite','data-tone':'info',hidden:true}},[notice,noticeClose]);
+  noticeClose.addEventListener('click',()=>{noticeBox.hidden=true;F.requestResize();});
   const outletPanel=h('section',{},[list]);
   const corePanel=h('section',{attrs:{hidden:true}});
   const steerPanel=h('section',{className:F.classes.stack,attrs:{hidden:true}});
@@ -207,6 +213,58 @@
   // The expert overlay is merged into the generated configuration; the saved one never comes back.
   const overlayInput=area(L('field.overlay')), clearOverlay=checkbox(L('field.overlay.clear')), clearLinks=checkbox(L('field.clearLinks'));
   overlayInput.classList.add('vpn-rule-input');overlayInput.placeholder='{ }';
+  // Rule-set routing of a managed Mihomo or sing-box outlet: the plugin writes
+  // providers, paths and rules (src/files.rs); the page only picks files.
+  const ruleRulesBox=h('div',{className:'vpn-subsection vpn-ruleset-rules',attrs:{hidden:true}});
+  const fileArea=id=>(F.files && Array.isArray(F.files.areas))?F.files.areas.find(a=>a.area===id && Array.isArray(a.methods) && a.methods.includes('put')) || null:null;
+  const ruleNames=a=>((a && Array.isArray(a.files))?a.files:[]).map(f=>f.name).join('/');
+  // Read once when the editor opens; the rows are rebuilt only if the list changed.
+  function refreshRuleArea() {
+    if (!fileArea('rulesets') || !['mihomo','sing_box'].includes(currentDriver)) return;
+    F.files.list('rulesets').then(a=>{const changed=ruleNames(a)!==ruleNames(ruleArea);ruleArea=a;if(changed)renderRuleRules();}).catch(()=>{});
+  }
+  function ruleTargets() {
+    const out=[['PROXY',T('ruleset.target.proxy')],['DIRECT',T('ruleset.target.direct')],['REJECT',T('ruleset.target.reject')]];
+    formGroups.forEach(name=>out.push([name,T('ruleset.target.group',{name})]));
+    if (formGroups.length) nodeNames.forEach(n=>out.push([n.name,T('ruleset.target.node',{name:n.name})]));
+    return out;
+  }
+  function touchRules() { ruleSetsTouched=true;dirty=true; }
+  function renderRuleRules() {
+    if (!fileArea('rulesets') || !['mihomo','sing_box'].includes(currentDriver)) {ruleRulesBox.replaceChildren();ruleRulesBox.hidden=true;return;}
+    ruleRulesBox.hidden=false;
+    const files=((ruleArea && ruleArea.files) || []).map(f=>f.name).filter(name=>{const k=M.ruleFile(name);return !!k && k.driver===currentDriver;});
+    const rows=ruleSetRules.map((rule,i)=>{
+      const names=!rule.file || files.includes(rule.file)?files:[rule.file,...files];
+      if (!rule.file && names.length) rule.file=names[0];
+      const fileSel=h('select',{className:F.classes.input},names.map(name=>h('option',{attrs:{value:name},text:files.includes(name)?name:name+' · '+T('ruleset.missing')})));
+      fileSel.value=rule.file || '';fileSel.setAttribute('aria-label',T('ruleset.rule.file'));
+      const kind=M.ruleFile(rule.file), geo=!!kind && kind.kind==='geo';
+      const behaviors=kind && kind.kind==='provider'?(kind.format==='mrs'?['domain','ipcidr']:['classical','domain','ipcidr']):[];
+      if (behaviors.length && !behaviors.includes(rule.behavior)) rule.behavior=behaviors[0];
+      if (!behaviors.length) delete rule.behavior;
+      const value=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text',maxlength:64,autocomplete:'off',spellcheck:'false'}});
+      value.value=rule.value || '';value.setAttribute('aria-label',T('ruleset.rule.value'));
+      if (geo) value.placeholder=T(kind.name==='GeoSite.dat'?'ruleset.rule.value.geosite':kind.name==='GeoLite2-ASN.mmdb'?'ruleset.rule.value.asn':'ruleset.rule.value.geoip');
+      const targets=ruleTargets();
+      if (rule.target && !targets.some(t=>t[0]===rule.target)) targets.push([rule.target,rule.target]);
+      const target=choice(T('ruleset.rule.target'),targets,rule.target || 'DIRECT',v=>{rule.target=v;touchRules();});
+      rule.target=target.value;
+      fileSel.addEventListener('change',()=>{rule.file=fileSel.value;rule.value='';delete rule.behavior;touchRules();renderRuleRules();});
+      value.addEventListener('input',()=>{rule.value=value.value.trim();touchRules();});
+      return h('div',{className:'vpn-ruleset-rule'},[
+        field(T('ruleset.rule.file'),fileSel),
+        geo?field(T('ruleset.rule.value'),value,T('ruleset.rule.value.help')):null,
+        behaviors.length?field(T('ruleset.rule.behavior'),choice(T('ruleset.rule.behavior'),behaviors.map(b=>[b,T('ruleset.behavior.'+b)]),rule.behavior,v=>{rule.behavior=v;touchRules();}),T('ruleset.rule.behavior.help')):null,
+        field(T('ruleset.rule.target'),target),
+        h('div',{className:'vpn-ruleset-remove'},[button(T('ruleset.rule.remove'),async()=>{ruleSetRules.splice(i,1);touchRules();renderRuleRules();},true)])
+      ].filter(Boolean));
+    });
+    refill(ruleRulesBox,titleRow('h4',T('ruleset.rules.title'),T('ruleset.rules.help')),...rows,
+      files.length?null:node('p','vpn-subtle',T('ruleset.rules.none',{name:M.drivers[currentDriver].name})),
+      files.length?actions([button(T('ruleset.rules.add'),async()=>{ruleSetRules.push({file:files[0],target:'DIRECT'});touchRules();renderRuleRules();},true)]):null);
+    F.requestResize();
+  }
   const checkButton=button(L('proxy.check'),checkCore,true);
   function nodeOptions(nodes,selected,via) {
     nodeNames=nodes.map(n=>({name:n.name,type:n.type}));
@@ -225,7 +283,8 @@
     bootstrapDNS.value=o.bootstrap_dns;proxyDNS.value=o.proxy_dns;hijackDNS.value=o.dns_hijack?'on':'off';
     storedInbounds=form.inbounds || [];inbounds=storedInbounds.map(item=>inboundRow(inboundState(item)));inboundsTouched=false;
     overlayBytes=form.overlay_bytes || 0;overlayInput.value='';clearOverlay.checked=false;clearLinks.checked=false;
-    renderLinks();renderInbounds();renderOverlay();renderProxyMode();
+    formGroups=(form.groups || []).map(g=>g && g.name).filter(Boolean);ruleSetRules=(form.rule_sets || []).map(r=>Object.assign({},r));ruleSetsTouched=false;
+    renderLinks();renderInbounds();renderOverlay();renderProxyMode();renderRuleRules();refreshRuleArea();
   }
   function renderProxyMode() {
     const native=configMode.value==='native';linksPanel.hidden=native;nativePanel.hidden=!native;routingPanel.hidden=native;
@@ -590,8 +649,9 @@
       renderInbounds();
       routingPanel.replaceChildren(
         h('div',{className:'vpn-fields'},[field(T('field.directCIDRs'),directCIDRs,T('field.directCIDRs.help')),field(T('field.directDomainsLong'),directDomains,T('field.directDomains.help')),
-          field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))])
+          field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))]),ruleRulesBox
       );
+      renderRuleRules();
       renderOverlay();
       nativePanel.replaceChildren(field(T(yaml?'field.nativeConfigYAML':'field.nativeConfig',{name}),coreConfig,T(yaml?'field.nativeConfigYAML.help':'field.nativeConfig.help')));
       loadUpstreams();
@@ -658,12 +718,13 @@
       const value=JSON.parse(rawConfig.value);if(!value || typeof value!=='object' || Array.isArray(value))throw new Error(T('error.profileObject'));
       const keep=M.cores.includes(currentDriver) && value.driver===currentDriver && value.config_secret===original.config_secret;
       const draft=keep?{storedMode,mode:configMode.value,nodes:nodeNames,stored:storedNodes,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions(),links:shareLinks.value,native:coreConfig.value,
-        inbounds,storedInbounds,touched:inboundsTouched,overlay:overlayInput.value,overlayBytes}:null;
+        inbounds,storedInbounds,touched:inboundsTouched,overlay:overlayInput.value,overlayBytes,rules:ruleSetRules,rulesTouched:ruleSetsTouched,groups:formGroups}:null;
       fill(value);
       if(draft) {
-        proxyForm({mode:draft.storedMode,nodes:draft.nodes,selected:draft.selected,via:draft.via,options:draft.options,inbounds:draft.storedInbounds,overlay_bytes:draft.overlayBytes});
+        proxyForm({mode:draft.storedMode,nodes:draft.nodes,selected:draft.selected,via:draft.via,options:draft.options,inbounds:draft.storedInbounds,overlay_bytes:draft.overlayBytes,
+          rule_sets:draft.rules,groups:draft.groups.map(name=>({name}))});
         configMode.value=draft.mode;shareLinks.value=draft.links;coreConfig.value=draft.native;storedNodes=draft.stored;
-        inbounds=draft.inbounds;inboundsTouched=draft.touched;overlayInput.value=draft.overlay;renderLinks();renderInbounds();renderProxyMode();
+        inbounds=draft.inbounds;inboundsTouched=draft.touched;ruleSetsTouched=draft.rulesTouched;renderRuleRules();overlayInput.value=draft.overlay;renderLinks();renderInbounds();renderProxyMode();
       }
       dirty=true;notify(T('editor.jsonApplied'));
     },true)
@@ -708,6 +769,7 @@
       } else if(managed && configMode.value==='links') {
         const payload={key,...(profile.config_secret?{name:profile.config_secret}:{}),format:'links',driver:currentDriver,value:links,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions()};
         if(listeners)payload.inbounds=listeners;
+        if(ruleSetsTouched)payload.rule_sets=ruleSetRules.map(r=>Object.assign({file:r.file,target:r.target || 'DIRECT'},r.value?{value:r.value}:{},r.behavior?{behavior:r.behavior}:{}));
         if(overlay)payload.overlay=overlay;else if(clearOverlay.checked)payload.overlay='';
         if(!links && clearLinks.checked)payload.clear_links=true;
         const publics=inbounds.map(row=>({type:row.v.type,wg:row.v.wg.public.value,reality:row.v.tls.public.value}));
@@ -1085,17 +1147,38 @@
 
   // The core's control API (Mihomo, sing-box): reads and delay tests go
   // through core_api, changes through core_api_call. Never shows the secret.
+  // Each part (toolbar, groups, connections, rules) has its own container:
+  // the connection refresh rebuilds only the connection list, so an open
+  // select, the filter and the timeout field keep their state. The plugin
+  // pages the core's lists (filter, sort, limit) to fit one answer.
   const apiPanel=h('section',{className:F.classes.card+' vpn-panel vpn-api',attrs:{hidden:true}}), apiBody=h('div',{className:'vpn-detail-body'});
   const apiTitle=setMessage(h('h2'),'api.title',{key:''}), delayURL='https://www.gstatic.com/generate_204';
-  function stopApiPoll() { clearInterval(apiPoll); apiPoll=null; }
-  function startApiPoll() {
+  // A refresh every 2 s; each failure in a row doubles the wait (at most
+  // 60 s), and after 6 the refresh pauses until the user resumes it.
+  const API_POLL_MS=2000, API_POLL_MAX_MS=60000, API_POLL_PAUSE_AFTER=6, API_CONN_LIMIT=50, API_RULE_LIMIT=100, API_CHIPS=64;
+  let apiView=null, apiPollFailures=0, apiPollPaused=false, apiSort='traffic', apiFilterTimer=0, apiConnSeq=0, apiRuleSeq=0;
+  const apiPollWait=() => Math.min(API_POLL_MAX_MS,API_POLL_MS*2**apiPollFailures);
+  function stopApiPoll() { clearTimeout(apiPoll); apiPoll=null; }
+  function scheduleApiPoll() {
     stopApiPoll();
-    if (!apiAuto || !apiState || apiPanel.hidden) return;
-    apiPoll=setInterval(()=>{
-      if (document.visibilityState!=='hidden' && apiState && !apiPanel.hidden) refreshApiConnections(apiState.key).catch(()=>{});
-    },2000);
+    if (!apiAuto || apiPollPaused || !apiState || apiPanel.hidden) return;
+    apiPoll=setTimeout(pollApiOnce,apiPollWait());
   }
-  apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),()=>loadApi(apiState.key,panelSeq),true),
+  async function pollApiOnce() {
+    apiPoll=null;
+    const key=apiState && apiState.key;
+    if (!key || apiPanel.hidden) return;
+    if (document.visibilityState==='hidden') {scheduleApiPoll();return;}
+    const ok=await refreshApiConnections(key).catch(()=>false);
+    if (!apiState || apiState.key!==key) return;
+    if (ok) apiPollFailures=0;
+    else if (++apiPollFailures>=API_POLL_PAUSE_AFTER) apiPollPaused=true;
+    renderApiPollNote();
+    scheduleApiPoll();
+  }
+  function startApiPoll() { apiPollFailures=0;apiPollPaused=false;renderApiPollNote();scheduleApiPoll(); }
+  function resumeApiPoll() { apiPollFailures=0;apiPollPaused=false;stopApiPoll();renderApiPollNote();pollApiOnce(); }
+  apiPanel.append(h('div',{className:'vpn-heading'},[apiTitle,actions([button(L('api.refresh'),async()=>{await loadApi(apiState.key,panelSeq);startApiPoll();},true),
     button(L('api.close'),async()=>closePanel(),true)])]),apiBody);
   async function coreApi(key,method,path,extra) {
     const response=await F.action(method==='GET'?'core_api':'core_api_call',{key,method,path,...(extra || {})}), r=response && response.result || {};
@@ -1103,26 +1186,56 @@
     return r;
   }
   const settle=promise=>promise.then(value=>({value}),error=>({error:F.errorText(error)}));
-  // Selectable groups: Mihomo lists them at /group; others answer from /proxies.
+  // A button for a read (a delay test): it does not lock the page meanwhile.
+  function readButton(text,task) { return bind(F.button('',()=>{task().catch(error=>notifyError(F.errorText(error)));},true),'text',text); }
+  const apiFailed=text=>errorView(errorInfo(text));
+  const apiTimeout=() => Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
+  const fmtDelay=val=>val==null?'':val>0?val+' ms':T('api.delayFailed');
+  const connPage=() => ({limit:API_CONN_LIMIT,filter:apiFilter.trim(),sort:apiSort});
+  const rulePage=() => ({limit:API_RULE_LIMIT,filter:apiFilter.trim()});
+  // Groups: Mihomo lists them at /group; others answer from /proxies, which
+  // the plugin cuts down to the groups.
   async function apiGroups(key) {
     const listed=await coreApi(key,'GET',['group']).catch(()=>null), data=listed && !listed.truncated && listed.data;
     if (data && Array.isArray(data.proxies)) return data.proxies.filter(g=>g && Array.isArray(g.all));
-    const all=await coreApi(key,'GET',['proxies']);
+    const all=await coreApi(key,'GET',['proxies'],{groups_only:true});
     if (all.truncated) throw new Error(T('api.tooLarge'));
     return Object.values((all.data || {}).proxies || {}).filter(g=>g && Array.isArray(g.all));
   }
+  // Returns false when the core did not answer; a stale answer counts as one.
   async function refreshApiConnections(key) {
-    if (!apiState || apiState.key!==key) return;
-    const prev=apiState.connections && apiState.connections.value && apiState.connections.value.data;
-    const prevAt=apiState.connAt || 0;
-    const connections=await settle(coreApi(key,'GET',['connections']));
+    if (!apiState || apiState.key!==key) return false;
+    const seq=++apiConnSeq, prev=apiState.connections && apiState.connections.value && apiState.connections.value.data, prevAt=apiState.connAt || 0;
+    const connections=await settle(coreApi(key,'GET',['connections'],connPage()));
+    if (!apiState || apiState.key!==key || seq!==apiConnSeq) return true;
     const nowAt=Date.now();
-    if (prev && prevAt && nowAt>prevAt) {
+    if (prev && prevAt && nowAt>prevAt && !connections.error) {
       const prevMap=new Map((Array.isArray(prev.connections)?prev.connections:[]).map(c=>[String(c.id),c]));
       apiConnPrev={dt:(nowAt-prevAt)/1000, upTotal:Number(prev.uploadTotal || 0), downTotal:Number(prev.downloadTotal || 0), map:prevMap};
     }
-    apiState.connections=connections;apiState.connAt=nowAt;
-    renderApi();
+    apiState.connections=connections;
+    if (!connections.error) apiState.connAt=nowAt;
+    renderApiConnections();
+    return !connections.error;
+  }
+  async function refreshApiRules(key) {
+    if (!apiState || apiState.key!==key) return;
+    const seq=++apiRuleSeq, rules=await settle(coreApi(key,'GET',['rules'],rulePage()));
+    if (!apiState || apiState.key!==key || seq!==apiRuleSeq) return;
+    apiState.rules=rules;renderApiRules();
+  }
+  async function reloadApiGroups(key) {
+    const groups=await settle(apiGroups(key));
+    if (!apiState || apiState.key!==key) return;
+    apiState.groups=groups;renderApiGroups();
+  }
+  function apiFilterChanged(value) {
+    apiFilter=value;clearTimeout(apiFilterTimer);
+    apiFilterTimer=setTimeout(()=>{
+      if (!apiState) return;
+      const key=apiState.key;
+      refreshApiConnections(key).catch(()=>{});refreshApiRules(key).catch(()=>{});
+    },300);
   }
   async function openApi(key) {
     if (panelKind==='api' && panelFor===key) {closePanel();return;}
@@ -1138,89 +1251,124 @@
     const [version,groups,connections,rules]=await Promise.all([
       settle(coreApi(key,'GET',['version'])),
       settle(apiGroups(key)),
-      settle(coreApi(key,'GET',['connections'])),
-      settle(coreApi(key,'GET',['rules']))
+      settle(coreApi(key,'GET',['connections'],connPage())),
+      settle(coreApi(key,'GET',['rules'],rulePage()))
     ]);
     if (seq!==panelSeq) return;
-    apiState={key,version,groups,connections,rules,connAt:Date.now(),delays:apiState && apiState.key===key?apiState.delays:{},testingGroup:''};
-    setMessage(apiTitle,'api.title',{key});renderApi();
+    const same=!!(apiState && apiState.key===key);
+    apiState={key,version,groups,connections,rules,connAt:Date.now(),delays:same?apiState.delays:{},picked:same?apiState.picked:{},testingGroup:same?apiState.testingGroup:''};
+    if (!same) apiConnPrev=null;
+    ++apiConnSeq;++apiRuleSeq;
+    setMessage(apiTitle,'api.title',{key});
+    // A refresh keeps the toolbar (and what is typed in it).
+    if (same && apiView) {renderApiVersion();renderApiGroups();renderApiConnections();renderApiRules();}
+    else renderApi();
   }
   function delayTone(ms) {
     if (typeof ms!=='number' || ms<=0) return 'error';
     return ms<150?'ok':ms<400?'warn':'error';
   }
-  async function batchDelayTest(key, group) {
+  async function testNode(key,name) {
+    try {
+      const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout:apiTimeout()}});
+      return r.data && typeof r.data.delay==='number'?r.data.delay:0;
+    } catch (_) {return 0;}
+  }
+  // A delay result updates its chip and label in place.
+  function apiSetDelay(group,name,ms) {
+    if (!apiState) return;
+    apiState.delays[group+'\n'+name]=ms;
+    const refs=apiView && apiView.groupRefs.get(group);
+    if (!refs) return;
+    const span=refs.chips.get(name);
+    if (span) {span.textContent=fmtDelay(ms);span.dataset.tone=delayTone(ms);span.hidden=false;}
+    if (refs.delay && refs.shown()===name) refs.delay.textContent=fmtDelay(ms);
+  }
+  function markTesting(state,group,on) {
+    state.testingGroup=on?group:'';
+    const refs=apiState===state && apiView && apiView.groupRefs.get(group);
+    if (refs) {refs.testAll.textContent=T(on?'api.testing':'api.testGroup');refs.testAll.disabled=on;}
+  }
+  async function batchDelayTest(key,group) {
     const state=apiState;
-    if (!state || state.key!==key) return;
-    state.testingGroup=group.name;renderApi();
-    const timeout=Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
+    if (!state || state.key!==key || state.testingGroup===group.name) return;
+    markTesting(state,group.name,true);
+    const timeout=apiTimeout();
     try {
       const bulk=await coreApi(key,'GET',['group',group.name,'delay'],{query:{url:delayURL,timeout}}).catch(()=>null);
       if (bulk && bulk.data && typeof bulk.data==='object' && !Array.isArray(bulk.data) && Object.keys(bulk.data).length) {
         group.all.forEach(name=>{
           const ms=bulk.data[name];
-          state.delays[group.name+'\n'+name]=typeof ms==='number' && ms>0?ms:0;
+          if (apiState===state) apiSetDelay(group.name,name,typeof ms==='number' && ms>0?ms:0);
         });
       } else {
         // Fallback: bounded concurrency (8) per-node delay test.
         const queue=group.all.slice();
         const workers=Array.from({length:Math.min(8,queue.length)},async()=>{
           while (queue.length) {
-            const name=queue.shift();
-            try {
-              const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout}});
-              state.delays[group.name+'\n'+name]=r.data && typeof r.data.delay==='number'?r.data.delay:0;
-            } catch (_) {
-              state.delays[group.name+'\n'+name]=0;
-            }
+            const name=queue.shift(), ms=await testNode(key,name);
+            if (apiState===state) apiSetDelay(group.name,name,ms);
           }
         });
         await Promise.all(workers);
       }
     } finally {
-      if (apiState===state) { state.testingGroup=''; renderApi(); }
+      markTesting(state,group.name,false);
     }
   }
+  async function switchNode(key,group,name) {
+    await coreApi(key,'PUT',['proxies',group],{body:{name}});
+    if (apiState) delete apiState.picked[group];
+    say('api.switched',{group,node:name});await reloadApiGroups(key);
+  }
+  // A Selector is switched by hand; any other group (URLTest, Fallback,
+  // LoadBalance...) is the core's own choice: no select, no switch, chips
+  // that are not buttons, and an explicit test of its current node.
   function apiGroup(key,g) {
-    const select=h('select',{className:F.classes.input},g.all.map(name=>h('option',{attrs:{value:name},text:name})));
-    select.value=g.now || g.all[0] || '';select.setAttribute('aria-label',T('api.node',{group:g.name}));
-    const fmtDelay=val=>val==null?'':val>0?val+' ms':T('api.delayFailed');
-    const delay=node('span','vpn-api-delay',fmtDelay(apiState.delays[g.name+'\n'+select.value]));
-    select.addEventListener('change',()=>{delay.textContent=fmtDelay(apiState.delays[g.name+'\n'+select.value]);});
-    const isSelector=/^selector$/i.test(g.type || '');
-    const change=writeButton(T('api.switch'),async()=>{
-      await coreApi(key,'PUT',['proxies',g.name],{body:{name:select.value}});
-      say('api.switched',{group:g.name,node:select.value});await loadApi(key,panelSeq);
-    },true);
-    change.hidden=!isSelector;
-    const testOne=button(T('api.delay'),async()=>{
-      const name=select.value, state=apiState, timeout=Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
-      let ms=0;
-      try {const r=await coreApi(key,'GET',['proxies',name,'delay'],{query:{url:delayURL,timeout}});if(r.data && r.data.delay)ms=r.data.delay;} catch (_) {}
-      state.delays[g.name+'\n'+name]=ms;renderApi();
-    },true);
+    const selector=/^selector$/i.test(g.type || ''), delays=apiState.delays, refs={chips:new Map(),delay:null,shown:()=>g.now || '',testAll:null};
+    const mode=node('span','vpn-api-mode',T(selector?'api.mode.manual':'api.mode.auto'));
+    mode.dataset.mode=selector?'manual':'auto';
+    const head=h('div',{className:'vpn-api-name'},[h('div',{className:'vpn-api-title'},[node('strong','',g.name),mode]),
+      node('span','vpn-caption',[g.type,g.now?T('api.current',{node:g.now}):''].filter(Boolean).join(' · '))]);
     const testing=apiState.testingGroup===g.name;
-    const testAll=button(testing?T('api.testing'):T('api.testGroup'),()=>batchDelayTest(key,g),true);
-    testAll.disabled=testing;
-    const chips=h('div',{className:'vpn-api-chips'},g.all.slice(0,32).map(name=>{
-      const d=apiState.delays[g.name+'\n'+name];
-      const chip=h('button',{className:'vpn-chip',attrs:{type:'button','data-active':String(name===g.now)}},[
-        document.createTextNode(name),
-        d!=null?h('span',{className:'vpn-chip-delay',text:fmtDelay(d),attrs:{'data-tone':delayTone(d)}}):null
-      ]);
-      chip.disabled=!isSelector || readOnly();
-      if (isSelector && !readOnly()) chip.addEventListener('click',()=>{
-        coreApi(key,'PUT',['proxies',g.name],{body:{name}}).then(()=>{say('api.switched',{group:g.name,node:name});return loadApi(key,panelSeq);}).catch(notifyError);
-      });
+    const testAll=readButton(testing?T('api.testing'):T('api.testGroup'),()=>batchDelayTest(key,g));
+    testAll.disabled=testing;refs.testAll=testAll;
+    let control, buttons;
+    if (selector) {
+      const select=h('select',{className:F.classes.input},g.all.map(name=>h('option',{attrs:{value:name},text:name})));
+      const picked=apiState.picked[g.name];
+      select.value=picked && g.all.includes(picked)?picked:g.now || g.all[0] || '';
+      select.setAttribute('aria-label',T('api.node',{group:g.name}));
+      refs.shown=()=>select.value;
+      const delay=node('span','vpn-api-delay',fmtDelay(delays[g.name+'\n'+select.value]));refs.delay=delay;
+      select.addEventListener('change',()=>{apiState.picked[g.name]=select.value;delay.textContent=fmtDelay(apiState.delays[g.name+'\n'+select.value]);});
+      const change=writeButton(T('api.switch'),()=>switchNode(key,g.name,select.value),true);
+      const testOne=readButton(T('api.delay'),async()=>{const name=select.value;apiSetDelay(g.name,name,await testNode(key,name));});
+      control=[select,delay];buttons=[testOne,testAll,change];
+    } else {
+      const delay=node('span','vpn-api-delay',fmtDelay(delays[g.name+'\n'+(g.now || '')]));refs.delay=delay;
+      const current=h('div',{className:'vpn-api-auto'},[node('span','',g.now?T('api.autoNow',{node:g.now}):T('api.autoNone')),tip(T('api.autoHint'))]);
+      const testNow=readButton(T('api.delayCurrent'),async()=>{if(g.now)apiSetDelay(g.name,g.now,await testNode(key,g.now));});
+      testNow.hidden=!g.now;
+      control=[current,delay];buttons=[testNow,testAll];
+    }
+    const chips=h('div',{className:'vpn-api-chips'},g.all.slice(0,API_CHIPS).map(name=>{
+      const d=delays[g.name+'\n'+name], delaySpan=h('span',{className:'vpn-chip-delay',text:fmtDelay(d),attrs:{'data-tone':d==null?'':delayTone(d)}});
+      delaySpan.hidden=d==null;refs.chips.set(name,delaySpan);
+      const active=String(name===g.now);
+      if (!selector) return h('span',{className:'vpn-chip is-static',attrs:{'data-active':active}},[document.createTextNode(name),delaySpan]);
+      const chip=h('button',{className:'vpn-chip',attrs:{type:'button','data-active':active,'aria-pressed':active}},[document.createTextNode(name),delaySpan]);
+      chip.dataset.vpnWrite='1';lockWrite(chip);
+      chip.addEventListener('click',()=>run(()=>switchNode(key,g.name,name)));
       return chip;
     }));
-    return h('div',{className:'vpn-api-group'},[
-      h('div',{className:'vpn-api-name'},[node('strong','',g.name),node('span','vpn-caption',[g.type,g.now?T('api.current',{node:g.now}):''].filter(Boolean).join(' · '))]),
-      select,delay,actions([testOne,testAll,change]),chips]);
+    if (g.all.length>API_CHIPS) chips.append(node('span','vpn-subtle',T('api.moreNodes',{count:g.all.length-API_CHIPS})));
+    apiView.groupRefs.set(g.name,refs);
+    return h('div',{className:'vpn-api-group',attrs:{'data-mode':selector?'manual':'auto'}},[head,...control,actions(buttons),chips]);
   }
   function apiConnection(key,c) {
     const m=c.metadata || {}, target=(m.host || m.destinationIP || '?')+(m.destinationPort?':'+m.destinationPort:'');
-    const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await loadApi(key,panelSeq);},true);
+    const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await refreshApiConnections(key);},true);
     const ruleText=[c.rule,c.rulePayload].filter(Boolean).join(': ');
     let ratePart='';
     if (apiConnPrev && apiConnPrev.dt>0) {
@@ -1235,59 +1383,88 @@
       node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → '),ruleText?T('api.ruleMatch',{rule:ruleText}):''].filter(Boolean).join(' · ')),
       node('span','vpn-caption','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download)+ratePart),close]);
   }
+  function renderApiVersion() {
+    const s=apiState, version=s.version.value && s.version.value.data;
+    refill(apiView.version,detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']]),s.version.error?apiFailed(s.version.error):null);
+  }
+  function renderApiGroups() {
+    if (!apiView) return;
+    const s=apiState;apiView.groupRefs=new Map();
+    if (s.groups.error) refill(apiView.groups,apiFailed(s.groups.error));
+    else if (!s.groups.value.length) refill(apiView.groups,node('p','vpn-subtle',T('api.noGroups')));
+    else refill(apiView.groups,h('div',{className:'vpn-api-groups'},s.groups.value.map(g=>apiGroup(s.key,g))));
+    F.requestResize();
+  }
+  // Only this part changes on each refresh.
+  function renderApiConnections() {
+    if (!apiView) return;
+    const s=apiState, key=s.key;
+    if (s.connections.error) {refill(apiView.connections,apiFailed(s.connections.error));F.requestResize();return;}
+    const r=s.connections.value, data=r.data || {}, open=Array.isArray(data.connections)?data.connections:[];
+    if (r.truncated) {refill(apiView.connections,node('p','vpn-subtle',T('api.tooLarge')));F.requestResize();return;}
+    const total=Number(data.total!=null?data.total:open.length), matched=Number(data.matched!=null?data.matched:open.length);
+    let totalRate='';
+    if (apiConnPrev && apiConnPrev.dt>0) {
+      const upR=Math.max(0,(Number(data.uploadTotal || 0)-apiConnPrev.upTotal)/apiConnPrev.dt);
+      const downR=Math.max(0,(Number(data.downloadTotal || 0)-apiConnPrev.downTotal)/apiConnPrev.dt);
+      totalRate=' · '+T('api.rate',{up:bytes(upR),down:bytes(downR)});
+    }
+    const parts=[node('p','vpn-subtle',T('api.connectionCount',{count:total,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)})+totalRate)];
+    if (apiFilter.trim()) parts.push(node('p','vpn-subtle',T('api.connectionsMatched',{matched})));
+    if (open.length<matched) parts.push(node('p','vpn-subtle',T('api.connectionsShown',{shown:open.length,matched})));
+    if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.map(c=>apiConnection(key,c))));
+    if (total>0) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
+      if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
+      await coreApi(key,'DELETE',['connections']);say('api.closed');await refreshApiConnections(key);
+    },true))]));
+    refill(apiView.connections,...parts);F.requestResize();
+  }
+  function renderApiRules() {
+    if (!apiView) return;
+    const s=apiState;
+    if (s.rules && s.rules.error) {refill(apiView.rules,apiFailed(s.rules.error));F.requestResize();return;}
+    const r=s.rules && s.rules.value || {}, data=r.data || {}, rules=Array.isArray(data.rules)?data.rules:[];
+    if (r.truncated) {refill(apiView.rules,node('p','vpn-subtle',T('api.tooLarge')));F.requestResize();return;}
+    const total=Number(data.total!=null?data.total:rules.length), matched=Number(data.matched!=null?data.matched:rules.length);
+    const parts=[node('p','vpn-subtle',total?T('api.ruleCount',{count:total}):T('api.noRules'))];
+    if (apiFilter.trim() && total) parts.push(node('p','vpn-subtle',T('api.rulesMatched',{matched})));
+    if (rules.length<matched) parts.push(node('p','vpn-subtle',T('api.rulesShown',{shown:rules.length,matched})));
+    if (rules.length) parts.push(monoColumns(F.table([T('api.rules.type'),T('api.rules.payload'),T('api.rules.proxy')],rules.map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
+    refill(apiView.rules,...parts);F.requestResize();
+  }
+  function renderApiPollNote() {
+    if (!apiView) return;
+    const note=apiView.pollNote;
+    if (!apiAuto || (!apiPollFailures && !apiPollPaused)) {refill(note);note.hidden=true;F.requestResize();return;}
+    note.hidden=false;
+    if (apiPollPaused) {
+      const resume=bind(F.button('',resumeApiPoll,true),'text',T('api.pollResume'));
+      refill(note,node('span','',T('api.pollPaused',{count:apiPollFailures})),resume);
+    } else {
+      refill(note,node('span','',T('api.pollBackoff',{count:apiPollFailures,seconds:Math.round(apiPollWait()/1000)})));
+    }
+    F.requestResize();
+  }
+  // The whole panel: on opening it, and on a locale change.
   function renderApi() {
-    if (!apiState) return;
-    const s=apiState, key=s.key, failed=text=>errorView(errorInfo(text)), version=s.version.value && s.version.value.data;
-    const timeoutInput=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'number',min:1000,max:10000,value:String(apiDelayTimeout),style:'width:110px'}});
-    timeoutInput.addEventListener('change',()=>{apiDelayTimeout=Math.min(10000,Math.max(1000,Number(timeoutInput.value) || 5000));});
-    const filterInput=h('input',{className:F.classes.input,attrs:{type:'text',value:apiFilter,placeholder:T('api.filter')}});
-    filterInput.addEventListener('input',()=>{apiFilter=filterInput.value;renderApi();});
+    if (!apiState) {apiView=null;return;}
+    const timeoutInput=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'number',min:1000,max:10000,step:500,value:String(apiDelayTimeout),style:'width:110px'}});
+    timeoutInput.addEventListener('change',()=>{apiDelayTimeout=Math.min(10000,Math.max(1000,Number(timeoutInput.value) || 5000));timeoutInput.value=String(apiDelayTimeout);});
+    const filterInput=h('input',{className:F.classes.input,attrs:{type:'search',value:apiFilter,placeholder:T('api.filter')}});
+    filterInput.addEventListener('input',()=>apiFilterChanged(filterInput.value));
+    const sortSelect=choice(T('api.sort'),[['traffic',T('api.sort.traffic')],['newest',T('api.sort.newest')],['core',T('api.sort.core')]],apiSort,value=>{
+      apiSort=value;if (apiState) refreshApiConnections(apiState.key).catch(()=>{});
+    });
     const autoBox=checkbox(T('api.autoRefresh'));autoBox.checked=apiAuto;
-    autoBox.addEventListener('change',()=>{apiAuto=autoBox.checked;if(apiAuto)startApiPoll();else stopApiPoll();});
-
-    const parts=[
-      detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']]),
-      h('div',{className:'vpn-api-toolbar'},[field(T('api.timeout'),timeoutInput),filterInput,checkField(T('api.autoRefresh'),autoBox)])
-    ];
-    if (s.version.error) parts.push(failed(s.version.error));
-    parts.push(node('h3','vpn-section-title veer-section-title',T('api.groups')));
-    if (s.groups.error) parts.push(failed(s.groups.error));
-    else parts.push(s.groups.value.length?h('div',{className:'vpn-api-groups'},s.groups.value.map(g=>apiGroup(key,g))):node('p','vpn-subtle',T('api.noGroups')));
-
-    parts.push(node('h3','vpn-section-title veer-section-title',T('api.connections')));
-    if (s.connections.error) parts.push(failed(s.connections.error));
-    else {
-      const r=s.connections.value, data=r.data || {}, allOpen=Array.isArray(data.connections)?data.connections:[];
-      const q=apiFilter.trim().toLowerCase();
-      const open=q?allOpen.filter(c=>{
-        const m=c.metadata || {};
-        return [m.host,m.destinationIP,m.sourceIP,c.rule,c.rulePayload,...(c.chains || [])].join(' ').toLowerCase().includes(q);
-      }):allOpen;
-      let totalRate='';
-      if (apiConnPrev && apiConnPrev.dt>0) {
-        const upR=Math.max(0,(Number(data.uploadTotal || 0)-apiConnPrev.upTotal)/apiConnPrev.dt);
-        const downR=Math.max(0,(Number(data.downloadTotal || 0)-apiConnPrev.downTotal)/apiConnPrev.dt);
-        totalRate=' · '+T('api.rate',{up:bytes(upR),down:bytes(downR)});
-      }
-      parts.push(node('p','vpn-subtle',(r.truncated?T('api.connectionsMany'):T('api.connectionCount',{count:open.length,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)}))+totalRate));
-      if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.slice(0,30).map(c=>apiConnection(key,c))));
-      if (allOpen.length || r.truncated) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
-        if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
-        await coreApi(key,'DELETE',['connections']);say('api.closed');await loadApi(key,panelSeq);
-      },true))]));
-    }
-
-    parts.push(node('h3','vpn-section-title veer-section-title',T('api.rules')));
-    if (s.rules && s.rules.error) parts.push(failed(s.rules.error));
-    else {
-      const rdata=(s.rules && s.rules.value && s.rules.value.data) || {};
-      const allRules=Array.isArray(rdata.rules)?rdata.rules:[];
-      const q=apiFilter.trim().toLowerCase();
-      const shown=q?allRules.filter(x=>[x.type,x.payload,x.proxy].join(' ').toLowerCase().includes(q)):allRules;
-      parts.push(node('p','vpn-subtle',shown.length?T('api.ruleCount',{count:shown.length}):T('api.noRules')));
-      if (shown.length) parts.push(monoColumns(F.table([T('api.rules.type'),T('api.rules.payload'),T('api.rules.proxy')],shown.slice(0,40).map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
-    }
-    apiBody.replaceChildren(...parts);F.requestResize();
+    autoBox.addEventListener('change',()=>{apiAuto=autoBox.checked;if(apiAuto)startApiPoll();else {stopApiPoll();renderApiPollNote();}});
+    const status=h('div',{className:'vpn-api-poll',attrs:{role:'status'}});status.hidden=true;
+    apiView={version:h('div'),groups:h('div'),pollNote:status,connections:h('div'),rules:h('div'),groupRefs:new Map()};
+    refill(apiBody,apiView.version,
+      h('div',{className:'vpn-api-toolbar'},[field(T('api.timeout'),timeoutInput),field(T('api.filterLabel'),filterInput),field(T('api.sort'),sortSelect),checkField(T('api.autoRefresh'),autoBox)]),
+      node('h3','vpn-section-title veer-section-title',T('api.groups')),apiView.groups,
+      node('h3','vpn-section-title veer-section-title',T('api.connections')),apiView.pollNote,apiView.connections,
+      node('h3','vpn-section-title veer-section-title',T('api.rules')),apiView.rules);
+    renderApiVersion();renderApiGroups();renderApiConnections();renderApiRules();renderApiPollNote();
   }
 
   function appliedNotice(result) {
@@ -1379,7 +1556,7 @@
 
   // Panels below the outlets (editor, details or logs, control API): one at a time, under the row
   // of the card it belongs to (a new outlet's editor first), the card and its button marked open.
-  let panelSeq=0, panelKind='', panelFor='', panelWidth=0;
+  let panelSeq=0, panelKind='', panelFor='', panelWidth=0, listShape='';
   const panels=[editor,detailPanel,apiPanel];
   const panelOf=kind=>kind==='editor'?editor:kind==='api'?apiPanel:detailPanel;
   function panelButton(text,kind,key,task) {
@@ -1388,9 +1565,9 @@
   }
   function placeNotice() {
     const open=panelKind && !outletPanel.hidden?panelOf(panelKind):null;
-    if (open===editor) editor.querySelector('.vpn-savebar').before(notice);
-    else if (open) open.firstElementChild.after(notice);
-    else if (notice.nextElementSibling!==outletPanel) outletPanel.before(notice);
+    if (open===editor) editor.querySelector('.vpn-savebar').before(noticeBox);
+    else if (open) open.firstElementChild.after(noticeBox);
+    else if (noticeBox.nextElementSibling!==outletPanel) outletPanel.before(noticeBox);
   }
   function placePanel() {
     const open=panelKind?panelOf(panelKind):null;
@@ -1417,7 +1594,7 @@
   }
   function closePanel() {
     ++panelSeq;
-    if (panelKind==='api') {stopApiPoll();apiState=null;apiConnPrev=null;apiBody.replaceChildren();}
+    if (panelKind==='api') {stopApiPoll();clearTimeout(apiFilterTimer);apiState=null;apiView=null;apiConnPrev=null;apiBody.replaceChildren();}
     if (panelKind==='details' || panelKind==='logs') {stopLogsPoll();detailKey='';logsKey='';logsNodes=null;shownConfig=null;detailOutput.textContent='';detailBody.replaceChildren();}
     if (panelKind==='editor') {clearSecrets();dirty=false;createOutletButton.classList.remove('secondary');}
     panelKind='';panelFor='';placePanel();
@@ -1433,7 +1610,10 @@
     const results=await Promise.all([F.data.list('profiles'),F.data.list('status')]);
     records=Array.isArray(results[0])?results[0]:results[0].records || [];
     const state=Array.isArray(results[1])?results[1]:results[1].records || [];
-    statuses={};state.forEach(r=>{statuses[r.key]=r.data || {};});renderList();
+    statuses={};state.forEach(r=>{statuses[r.key]=r.data || {};});
+    // The 2.5 s poll while an outlet starts rebuilds the cards (and their buttons) only when a record or status changed.
+    const shape=JSON.stringify([records,statuses]);
+    if(shape!==listShape || !list.querySelector('.vpn-outlet, .vpn-empty')){listShape=shape;renderList();}
     clearTimeout(statusPoll);
     if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=setTimeout(()=>reload().catch(notifyError),2500);
     await Promise.all([refreshHealth(),refreshRuntime(),refreshTargets()]);
@@ -1555,11 +1735,38 @@
 
   const coreVersion=setMessage(h('div',{className:'vpn-core-version'}),'core.notInstalled'),coreInfo=node('p','vpn-status-line',''),coreProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
   const installVersion=bind(input(L('core.installVersion'),''),'placeholder',L('core.installVersion.placeholder')),installDigest=input('SHA256','');
+  // A download may leave through an applied outlet (process_binaries.interface.v1).
+  const viaExit=bind(h('select',{className:F.classes.input}),'aria-label',L('core.via'));
+  // A local core streams into the cores area and installs from there (files.v1).
+  const coreFileIn=bind(h('input',{className:F.classes.input,attrs:{type:'file'}}),'aria-label',L('core.import.file'));
+  const importVersion=bind(input(L('core.import.version'),''),'placeholder',L('core.import.version.placeholder'));
+  const importMember=bind(input(L('core.import.member'),''),'placeholder',L('core.import.member.placeholder'));
+  const importProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
+  // Rebuilt only when the applied outlets change, so an open list stays open.
+  function fillViaExits() {
+    const keys=records.filter(r=>!['service','server'].includes(M.role(r.data)) && (statuses[r.key] || {}).phase==='applied').map(r=>r.key);
+    const signature=keys.join(',')+'|'+I.locale();
+    if (signature===viaSignature) return;
+    viaSignature=signature;const chosen=viaExit.value;
+    viaExit.replaceChildren(h('option',{attrs:{value:''},text:T('core.via.direct')}),...keys.map(key=>h('option',{attrs:{value:key},text:T('core.via.exit',{key})})));
+    viaExit.value=keys.includes(chosen)?chosen:'';
+  }
+  async function importCore() {
+    const file=coreFileIn.files && coreFileIn.files[0];
+    if (!file) throw new Error(T('core.import.choose'));
+    const name=M.fileName(file.name) || 'core';
+    importProgress.hidden=false;importProgress.value=0;F.requestResize();
+    try {await F.files.put('cores',name,file,{onProgress:p=>{if(p && p.total)importProgress.value=Math.min(100,100*p.loaded/p.total);}});}
+    finally {importProgress.hidden=true;F.requestResize();}
+    ++coreSequence;clearTimeout(corePoll);
+    await F.action('core_import',{driver:coreDriver,name,version:importVersion.value.trim(),member:importMember.value.trim()});
+    coreFileIn.value='';importVersion.value='';importMember.value='';say('core.import.started',{name});await refreshCore();
+  }
   const installed=bind(h('select',{className:F.classes.input}),'aria-label',L('core.installedVersions.label'));
   const coreName=node('h2','','Mihomo'),coreOptions={},coreDetails=h('div',{className:F.classes.card+' vpn-panel'});
   const jobPhases=['resolving','downloading','verifying','ready','failed'];
   function setCoreStatus(status) {
-    coreStatus=status;
+    coreStatus=status;fillViaExits();
     if (status.version) setRaw(coreVersion,status.version);else setMessage(coreVersion,'core.notInstalled');
     installed.replaceChildren(h('option',{attrs:{value:''},text:T('core.chooseInstalled')}));
     (status.versions || []).forEach(v=>installed.appendChild(h('option',{attrs:{value:v.version},text:v.version+(v.version===status.version?' · '+T('core.default'):'')})));
@@ -1578,14 +1785,17 @@
     if(!response || !response.result)throw new Error(T('error.coreStatus'));
     if(setCoreStatus(response.result))corePoll=setTimeout(()=>refreshCore().catch(notifyError),1500);
   }
-  coreDetails.append(coreName,coreVersion,coreInfo,coreProgress,h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.installedVersions'),installed)]),
+  const importBox=h('details',{className:'vpn-advanced vpn-core-import',attrs:{hidden:!fileArea('cores')}},[node('summary',null,L('core.import.title')),node('p','vpn-subtle',L('core.import.intro')),
+    h('div',{className:'vpn-fields'},[field(L('core.import.file'),coreFileIn),field(L('core.import.version'),importVersion,L('core.import.version.help')),field(L('core.import.member'),importMember,L('core.import.member.help'))]),
+    importProgress,actions([writeButton(L('core.import.action'),importCore)])]);
+  coreDetails.append(coreName,coreVersion,coreInfo,coreProgress,h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.installedVersions'),installed),field(L('core.via'),viaExit,L('core.via.help'))]),
     h('details',{className:'vpn-advanced'},[node('summary',null,L('core.digest')),field('SHA256',installDigest,L('core.digest.help'))]),
     h('div',{className:'vpn-savebar'},[actions([
-      writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',{driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()});await refreshCore();}),
+      writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',Object.assign({driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()},viaExit.value?{via_exit:viaExit.value}:{}));await refreshCore();}),
       button(L('core.refresh'),refreshCore,true),writeButton(L('core.select'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));await F.action('core_select',{driver:coreDriver,version:installed.value});await refreshCore();},true),
       writeButton(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true),
       writeButton(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true)
-    ])]),node('p','vpn-subtle',L('core.selectHint')));
+    ])]),node('p','vpn-subtle',L('core.selectHint')),importBox);
   corePanel.appendChild(h('div',{className:'vpn-core-layout'},[
     h('div',{className:'vpn-core-options'},M.cores.map(id=>{
       const el=button('',async()=>{coreDriver=id;coreName.textContent=M.drivers[id].name;Object.keys(coreOptions).forEach(k=>coreOptions[k].setAttribute('aria-pressed',String(k===id)));installVersion.value='';installDigest.value='';await refreshCore();},true);
@@ -1671,7 +1881,8 @@
           h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'}))]),
           actions([
             writeButton(T('sub.refresh'),async()=>{await F.action('sub_refresh',{key:item.key});say('sub.refreshed');await loadSubs();},true),
-            button(T('sub.nodes'),async()=>{subPreviewKey=subPreviewKey===item.key?'':item.key;renderSubs();},true),
+            // The list comes without node lists; opening one reads that subscription's first nodes.
+            button(T('sub.nodes'),async()=>{subPreviewKey=subPreviewKey===item.key?'':item.key;if(subPreviewKey)await loadSubs();else renderSubs();},true),
             writeButton(T('sub.applyProfile'),async()=>openSubApply(item),true),
             writeButton(T('list.edit'),async()=>openSubEditor(item),true),
             danger(writeButton(T('list.delete'),async()=>{
@@ -1693,13 +1904,14 @@
         parts.push(monoColumns(F.table([T('sub.col.name'),T('sub.col.protocol'),T('sub.col.endpoint'),T('sub.col.drivers')],item.nodes.slice(0,50).map(n=>[
           n.name || '',n.protocol || '',(n.server || '')+':'+(n.port || ''),(n.compatible_drivers || []).join(', ')
         ])),[2]));
+        if ((item.node_count || 0)>item.nodes.length) parts.push(node('p','vpn-caption',T('sub.nodesFirst',{shown:item.nodes.length,total:item.node_count})));
       }
       subBody.appendChild(h('div',{className:'vpn-sub-card'},parts));
     });
     lockWrites();F.requestResize();
   }
   async function loadSubs() {
-    const res=await F.action('sub_list',{});
+    const res=await F.action('sub_list',subPreviewKey?{nodes:subPreviewKey}:{});
     subsList=(res && res.result && res.result.items) || (res && res.items) || [];
     renderSubs();
   }
@@ -1708,26 +1920,131 @@
     subEditorBox,subApplyBox,subBody
   );
 
+  // Rule sets (control.files.v1): a file streams straight into the plugin's
+  // rulesets area, file_verify checks it, and a core gets the ones its
+  // configuration names in its work directory. Nothing here polls.
+  const rulePanel=h('section',{className:F.classes.card+' vpn-panel',attrs:{hidden:true}}), ruleBody=h('div',{className:'vpn-sub-list'});
+  const ruleEditorBox=h('div',{className:'vpn-sub-card',attrs:{hidden:true}}), ruleRefBox=h('div',{className:'vpn-sub-card',attrs:{hidden:true}});
+  const ruleUsage=node('p','vpn-subtle',''), ruleProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
+  const ruleFileIn=bind(h('input',{attrs:{type:'file',multiple:true,hidden:true,accept:'.mrs,.yaml,.yml,.txt,.list,.srs,.json,.dat,.mmdb'}}),'aria-label',L('ruleset.upload'));
+  const ruleNameIn=bind(h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text',maxlength:64,autocomplete:'off',spellcheck:'false'}}),'aria-label',L('ruleset.name'));
+  const ruleTextIn=area(L('ruleset.content'));ruleTextIn.classList.add('vpn-ruleset-text');
+  // The chooser opens from the click itself: run() would disable the input first.
+  const ruleUploadButton=bind(F.button('',()=>{if(!busy && !readOnly())ruleFileIn.click();}),'text',L('ruleset.upload'));
+  ruleUploadButton.dataset.vpnWrite='1';lockWrite(ruleUploadButton);
+  const ruleFiles=()=>(ruleArea && Array.isArray(ruleArea.files))?ruleArea.files:[];
+  async function loadRuleSets() {
+    if (fileArea('rulesets')) ruleArea=await F.files.list('rulesets');
+    renderRuleSets();renderRuleRules();
+  }
+  const progressOf=bar => p=>{if(p && p.total)bar.value=Math.min(100,100*p.loaded/p.total);};
+  async function replaceOK(name) {
+    if (!ruleFiles().some(f=>f.name===name)) return true;
+    return F.confirm({title:T('ruleset.overwrite.title'),message:T('ruleset.overwrite.message',{name}),confirmText:T('ruleset.overwrite.confirm'),cancelText:T('action.cancel'),danger:true});
+  }
+  async function uploadRuleSets(list) {
+    const files=Array.from(list || []);ruleFileIn.value='';
+    if (!files.length) return;
+    ruleProgress.hidden=false;F.requestResize();
+    try {
+      for (const file of files) {
+        const name=M.fileName(file.name);
+        if (!name || !M.ruleFile(name)) throw new Error('[ruleset_unsupported] '+file.name);
+        if (!await replaceOK(name)) continue;
+        ruleProgress.value=0;
+        await F.files.put('rulesets',name,file,{onProgress:progressOf(ruleProgress)});
+        say('ruleset.uploaded',{name});
+      }
+    } finally {ruleProgress.hidden=true;await loadRuleSets().catch(()=>{});}
+  }
+  ruleFileIn.addEventListener('change',()=>run(()=>uploadRuleSets(ruleFileIn.files)));
+  const geoKinds={'GeoSite.dat':'ruleset.kind.geosite','GeoIP.dat':'ruleset.kind.geoip','Country.mmdb':'ruleset.kind.mmdb','GeoLite2-ASN.mmdb':'ruleset.kind.asn'};
+  function ruleKindText(name) { const k=M.ruleFile(name);return !k?'—':T(k.kind==='geo'?geoKinds[k.name]:'ruleset.kind.'+k.format); }
+  function renderRuleSets() {
+    if (!fileArea('rulesets')) {ruleUsage.hidden=true;refill(ruleBody,node('p','vpn-subtle',T('ruleset.unsupported')));F.requestResize();return;}
+    const files=ruleFiles();
+    ruleUsage.hidden=false;setMessage(ruleUsage,'ruleset.usage',{count:files.length,max:(ruleArea && ruleArea.max_files) || 0,size:bytes((ruleArea && ruleArea.bytes) || 0)});
+    if (!files.length) {refill(ruleBody,node('p','vpn-subtle',T('ruleset.empty')));F.requestResize();return;}
+    refill(ruleBody,...files.map(f=>{
+      const kind=M.ruleFile(f.name), editable=!!(kind && kind.text && f.bytes<=4*1048576);
+      return h('div',{className:'vpn-sub-card vpn-ruleset-item'},[h('div',{className:'vpn-heading'},[
+        h('div',{className:'vpn-ruleset-name'},[h('strong',{className:F.classes.mono,text:f.name}),node('span','vpn-caption',' · '+ruleKindText(f.name)+' · '+bytes(f.bytes)+' · '),when(Date.parse(f.updated_at) || 0)]),
+        actions([
+          button(T('ruleset.use'),async()=>openRuleRef(f),true),
+          editable?button(T('ruleset.edit'),async()=>openRuleEditor(f),true):null,
+          danger(writeButton(T('list.delete'),async()=>{
+            if(!await F.confirm({title:T('ruleset.delete.title'),message:T('ruleset.delete.message',{name:f.name}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
+            await F.files.remove('rulesets',f.name);say('ruleset.deleted',{name:f.name});await loadRuleSets();
+          },true))
+        ].filter(Boolean))
+      ])]);
+    }));
+    lockWrites();F.requestResize();
+  }
+  function closeRuleEditor() { ruleEditorBox.hidden=true;ruleEditing=null;ruleTextIn.value='';F.requestResize(); }
+  function openRuleEditor(f) {
+    ruleRefBox.hidden=true;ruleEditing=f?f.name:'';
+    ruleNameIn.value=f?f.name:'';ruleNameIn.readOnly=!!f;ruleTextIn.value='';ruleTextIn.placeholder=f?T('ruleset.loading'):'';
+    refill(ruleEditorBox,
+      node('h3','vpn-section-title veer-section-title',f?T('ruleset.editTitle',{name:f.name}):T('ruleset.newTitle')),
+      h('div',{className:'vpn-fields'},[field(T('ruleset.name'),ruleNameIn,T('ruleset.name.help'))]),
+      field(T('ruleset.content'),ruleTextIn,T('ruleset.content.help'),true),
+      actions([writeButton(T('ruleset.save'),saveRuleSet),button(T('action.cancel'),async()=>closeRuleEditor(),true)]));
+    ruleEditorBox.hidden=false;lockWrites();F.requestResize();reveal(ruleEditorBox);
+    // What the user already typed wins over a late read.
+    if (f) F.files.text('rulesets',f.name).then(got=>{if(ruleEditing===f.name && !ruleTextIn.value){ruleTextIn.value=got.text;ruleTextIn.placeholder='';F.requestResize();}})
+      .catch(error=>{if(ruleEditing===f.name){closeRuleEditor();showError(F.errorText(error));}});
+  }
+  async function saveRuleSet() {
+    const name=ruleEditing || M.fileName(ruleNameIn.value.trim()), kind=M.ruleFile(name);
+    if (!name || !kind || !kind.text) throw new Error(T('ruleset.textOnly'));
+    if (!ruleEditing && !await replaceOK(name)) return;
+    await F.files.put('rulesets',name,ruleTextIn.value);
+    closeRuleEditor();say('ruleset.saved',{name});await loadRuleSets();
+  }
+  async function copySnippet(text,el) {
+    try {await navigator.clipboard.writeText(text);say('ruleset.copied');}
+    catch (_) {const range=document.createRange();range.selectNodeContents(el);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);say('ruleset.copyManual');}
+  }
+  function openRuleRef(f) {
+    closeRuleEditor();
+    const kind=M.ruleFile(f.name), driver=kind?kind.driver:'mihomo', snippet=M.rulesetSnippet(f.name);
+    const pre=h('pre',{className:'vpn-snippet '+F.classes.mono,text:snippet});
+    refill(ruleRefBox,
+      node('h3','vpn-section-title veer-section-title',T('ruleset.useTitle',{name:f.name})),
+      node('p','vpn-subtle',T(kind && kind.kind==='geo'?'ruleset.useGeo':'ruleset.useManaged')),
+      kind && kind.kind!=='geo'?h('p',{className:'vpn-ruleset-path'},[node('span','vpn-caption',T('ruleset.path')+' '),h('code',{className:F.classes.mono,text:M.rulesetPath(f.name,driver)})]):null,
+      h('div',{className:F.classes.field+' vpn-wide'},[label(T('ruleset.snippet',{name:M.drivers[driver].name}),T('ruleset.snippet.help')),pre]),
+      actions([button(T('ruleset.copy'),async()=>copySnippet(snippet,pre),true),button(T('ruleset.close'),async()=>{ruleRefBox.hidden=true;F.requestResize();},true)]));
+    ruleRefBox.hidden=false;F.requestResize();reveal(ruleRefBox);
+  }
+  rulePanel.append(
+    h('div',{className:'vpn-heading'},[titleRow('h2',L('ruleset.title'),L('ruleset.intro'),' '),actions([ruleUploadButton,writeButton(L('ruleset.new'),async()=>openRuleEditor(null),true),button(L('api.refresh'),loadRuleSets,true)])]),
+    ruleUsage,ruleProgress,ruleFileIn,ruleEditorBox,ruleRefBox,ruleBody
+  );
+
   const outletTab=h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'true'}},[bind(document.createTextNode(''),'text',L('tab.outlets')),count]);
   const subTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.subscriptions'));
   const coreTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.cores'));
   const steerTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false'}}),'text',L('tab.steering'));
+  const ruleTab=bind(h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'false',hidden:!fileArea('rulesets')}}),'text',L('tab.rulesets'));
   function switchTab(tab) {
-    outletPanel.hidden=tab!=='outlets';subPanel.hidden=tab!=='subscriptions';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';
+    outletPanel.hidden=tab!=='outlets';subPanel.hidden=tab!=='subscriptions';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';rulePanel.hidden=tab!=='rulesets';
     createOutletButton.classList.toggle('secondary',tab!=='outlets' || !editor.hidden);
-    outletTab.setAttribute('aria-selected',String(tab==='outlets'));subTab.setAttribute('aria-selected',String(tab==='subscriptions'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));
+    outletTab.setAttribute('aria-selected',String(tab==='outlets'));subTab.setAttribute('aria-selected',String(tab==='subscriptions'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));ruleTab.setAttribute('aria-selected',String(tab==='rulesets'));
     if(tab==='cores')refreshCore().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
     if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
     if(tab==='subscriptions')loadSubs().catch(error=>showError(F.errorText(error)));
+    if(tab==='rulesets')loadRuleSets().catch(error=>showError(F.errorText(error)));
     if(tab!=='outlets'){stopApiPoll();stopLogsPoll();}
     placeNotice();F.requestResize();
   }
-  outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));
+  outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));ruleTab.addEventListener('click',()=>switchTab('rulesets'));
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
   const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab('outlets');await openEditor();});
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
     actions([refreshOutletButton, createOutletButton]),kpis,
-    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,subTab,coreTab,steerTab]),'aria-label',L('page.nav')),notice,outletPanel,subPanel,corePanel,steerPanel
+    bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,subTab,coreTab,ruleTab,steerTab]),'aria-label',L('page.nav')),noticeBox,outletPanel,subPanel,corePanel,rulePanel,steerPanel
   ])]);
   // Rerendering keeps every input value; only the open state of the rebuilt proxy section needs restoring.
   function relocalize() {
@@ -1742,6 +2059,8 @@
     // A steering tab shown once keeps its draft; rebuild it hidden or not.
     if(steering && steerBody.firstChild) {renderSteering();renderStats();}
     if(subsList.length) renderSubs();
+    if(ruleArea) renderRuleSets();
+    viaSignature='';fillViaExits();
     if(!detailPanel.hidden && detailKey) renderDetails(detailKey);
     renderApi();
     lockWrites();lockTypes();

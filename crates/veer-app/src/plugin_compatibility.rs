@@ -31,6 +31,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.durable_events.v1",
     "control.event_schema.v1",
     "control.events.v1",
+    "control.files.v1",
     "control.hot_reload",
     "control.http_client.v1",
     "control.http_large_response.v1",
@@ -60,6 +61,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process_events.v1",
     "control.process_binaries.v1",
     "control.process_binaries.zip.v1",
+    "control.process_binaries.interface.v1",
     "control.raw_l2",
     "control.read_only.v1",
     "control.read_only_events.v1",
@@ -129,6 +131,7 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                     **feature,
                     "control.process_binaries.v1"
                         | "control.process_binaries.zip.v1"
+                        | "control.process_binaries.interface.v1"
                         | "control.process.v1"
                         | "control.process.config_json.v1"
                         | "control.process.work_dir.v1"

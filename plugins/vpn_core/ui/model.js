@@ -199,7 +199,38 @@
     delete result._interface;
     return result;
   }
-  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG};
+  // Uploaded files (control.files.v1); the plugin decides the same way (src/files.rs).
+  const geodata={'geosite.dat':'GeoSite.dat','geoip.dat':'GeoIP.dat','country.mmdb':'Country.mmdb','geolite2-asn.mmdb':'GeoLite2-ASN.mmdb'};
+  const ruleKinds={mrs:['provider','mrs','mihomo',false],yaml:['provider','yaml','mihomo',true],yml:['provider','yaml','mihomo',true],
+    txt:['provider','text','mihomo',true],list:['provider','text','mihomo',true],srs:['ruleset','binary','sing_box',false],json:['ruleset','source','sing_box',true]};
+  function ruleFile(name) {
+    const lower=String(name || '').toLowerCase();
+    if (geodata[lower]) return {kind:'geo',name:geodata[lower],driver:'mihomo',text:false};
+    const dot=lower.lastIndexOf('.'), k=dot>0?ruleKinds[lower.slice(dot+1)]:null;
+    return k?{kind:k[0],format:k[1],driver:k[2],text:k[3]}:null;
+  }
+  // A local file's name as a file-area name: A-Z a-z 0-9 . _ -, at most 64, the extension kept.
+  function fileName(name) {
+    let out=String(name || '').replace(/[^A-Za-z0-9._-]+/g,'-').replace(/\.{2,}/g,'.').replace(/^[^A-Za-z0-9]+/,'');
+    if (out.length>64) out=out.slice(out.length-64).replace(/^[^A-Za-z0-9]+/,'');
+    return out;
+  }
+  // Where a core finds an uploaded rule set: its work directory.
+  function rulesetPath(name,driver) { return (driver==='mihomo'?'./':'')+'veer-rulesets/'+name; }
+  // What a native configuration adds to use an uploaded file.
+  function rulesetSnippet(name) {
+    const f=ruleFile(name);
+    if (!f) return '';
+    if (f.kind==='geo') {
+      if (f.name==='GeoSite.dat') return 'rules:\n  - GEOSITE,cn,DIRECT';
+      if (f.name==='GeoLite2-ASN.mmdb') return 'rules:\n  - IP-ASN,13335,DIRECT,no-resolve';
+      return (f.name==='GeoIP.dat'?'geodata-mode: true\n':'')+'rules:\n  - GEOIP,CN,DIRECT,no-resolve';
+    }
+    if (f.kind==='provider') return 'rule-providers:\n  '+JSON.stringify(name)+':\n    type: file\n    behavior: '+(f.format==='mrs'?'domain':'classical')+
+      '\n    format: '+f.format+'\n    path: '+rulesetPath(name,'mihomo')+'\nrules:\n  - RULE-SET,'+name+',DIRECT';
+    return JSON.stringify({route:{rule_set:[{type:'local',tag:name,format:f.format,path:rulesetPath(name,'sing_box')}],rules:[{rule_set:[name],action:'route',outbound:'direct'}]}},null,2);
+  }
+  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet};
   if (typeof module==='object' && module.exports) module.exports=api;
   else root.VPNConfig=api;
 })(typeof window==='object' ? window : globalThis);

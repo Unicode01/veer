@@ -50,7 +50,9 @@ test('DNS page reads the status every 5 s only while it is visible', () => {
 
 test('DNS page turns off its write buttons in read-only mode and keeps the queries', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); \}\)/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ rulesShape = ''; syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); \}\)/);
+  // A poll rewrites the rule rows in place only while records, language and read-only mode are unchanged.
+  assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
   assert.match(source, /disabled: \(writes && readOnly\(\)\) \|\| /);
   for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', true\\);"), key);

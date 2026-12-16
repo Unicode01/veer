@@ -22,8 +22,10 @@
 
 #![recursion_limit = "256"]
 
+pub mod api_page;
 pub mod coreconf;
 pub mod drivers;
+pub mod files;
 pub mod health;
 pub mod inbounds;
 pub mod service;
@@ -65,6 +67,7 @@ const LARGE_HTTP_FEATURE: &str = "control.http_large_response.v1";
 const WORK_DIR_FEATURE: &str = "control.process.work_dir.v1";
 const LOGS_CURSOR_FEATURE: &str = "control.process.logs_cursor.v1";
 const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
+const BINARY_INTERFACE_FEATURE: &str = "control.process_binaries.interface.v1";
 
 #[derive(Clone, Copy, Default)]
 struct HostFeatures {
@@ -74,6 +77,7 @@ struct HostFeatures {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    files: bool,
 }
 
 /// Errors the page can explain start with a stable [code]; the WebUI
@@ -139,6 +143,7 @@ impl Plugin for VpnCore {
                 work_dir: has(WORK_DIR_FEATURE),
                 logs_cursor: has(LOGS_CURSOR_FEATURE),
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
+                files: has(files::FEATURE),
             };
             self.features = Some(probed);
             probed
@@ -151,6 +156,7 @@ impl Plugin for VpnCore {
             work_dir: f.work_dir,
             logs_cursor: f.logs_cursor,
             ipv6_route: f.ipv6_route,
+            files: f.files,
             st: self,
         };
         let c = &msg.ctx;
@@ -204,6 +210,7 @@ pub struct Ctx<'a> {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    files: bool,
     st: &'a mut VpnCore,
 }
 
@@ -679,7 +686,7 @@ impl<'a> Ctx<'a> {
         let payload = js::or(g(c, "payload"), &json!({})).clone();
         let id = js::string(g(g(c, "action"), "id"));
         match id.as_str() {
-            "sub_list" => return self.sub_list(),
+            "sub_list" => return self.sub_list(&payload),
             "sub_save" => {
                 let read_only = js::is_true(g(g(c, "request"), "read_only"));
                 return self.sub_save(&payload, read_only);
@@ -696,6 +703,7 @@ impl<'a> Ctx<'a> {
                 let read_only = js::is_true(g(g(c, "request"), "read_only"));
                 return self.sub_apply_to_profile(&payload, read_only);
             }
+            "file_verify" => return self.file_verify(&payload),
             _ => {}
         }
         let key = profile_key(g(&payload, "key"))?;
@@ -719,14 +727,28 @@ impl<'a> Ctx<'a> {
                 }
                 if id == "health_settings" { self.health_configure(&key, g(&payload, "settings")) } else { self.health_start(&key) }
             }
-            "core_status" | "core_install" | "core_select" | "core_rollback" | "core_remove" => {
+            "core_status" | "core_install" | "core_import" | "core_select" | "core_rollback" | "core_remove" => {
                 let driver = drivers::driver(g(&payload, "driver"))?;
                 match id.as_str() {
                     "core_status" => self.host.call("process.binaryStatus", json!([driver])),
                     "core_install" => {
                         let host = self.host.call("plugin.host", json!([]))?;
-                        self.host.call("process.binaryInstall", json!([drivers::install(&payload, &host)?]))
+                        let mut request = drivers::install(&payload, &host)?;
+                        // A download through an applied exit leaves by its boundary.
+                        let via = js::text(g(&payload, "via_exit"));
+                        if !via.is_empty() {
+                            if !js::array(g(&host, "available_features")).iter().any(|f| f.as_str() == Some(BINARY_INTERFACE_FEATURE)) {
+                                return Err(fail("via_exit_unsupported", "This Veer version cannot download cores through an exit; upgrade Veer"));
+                            }
+                            let (interface, source_ip) = self.exit_route(&via, "via_exit_unavailable")?;
+                            request["interface"] = json!(interface);
+                            if let Some(ip) = source_ip {
+                                request["source_ip"] = json!(ip);
+                            }
+                        }
+                        self.host.call("process.binaryInstall", json!([request]))
                     }
+                    "core_import" => self.core_import(&driver, &payload),
                     "core_remove" => {
                         let version = js::string(js::or(g(&payload, "version"), &json!("")));
                         self.host.call("process.binaryRemove", json!([{"id": driver, "version": version}]))
@@ -864,6 +886,13 @@ impl<'a> Ctx<'a> {
             } else {
                 Value::Null
             };
+            let rule_sets = if js::has_own(payload, "rule_sets") {
+                files::normalize(g(payload, "rule_sets"), &driver)?
+            } else if same {
+                files::normalize(g(&previous, "rule_sets"), &driver)?
+            } else {
+                Value::Null
+            };
             if source.is_empty() && listeners.is_empty() {
                 if truthy(&previous) && !same {
                     return Err(fail("links_required", "请为当前核心重新导入分享链接"));
@@ -883,6 +912,9 @@ impl<'a> Ctx<'a> {
             }
             if !groups.is_null() {
                 imported["groups"] = groups;
+            }
+            if !rule_sets.is_null() {
+                imported["rule_sets"] = rule_sets;
             }
             if same && !g(&previous, "subscription").is_null() && !js::is_true(g(payload, "clear_links")) {
                 imported["subscription"] = g(&previous, "subscription").clone();
@@ -2125,6 +2157,15 @@ impl<'a> Ctx<'a> {
         });
         if self.work_dir {
             req["work_dir"] = json!(true);
+            // The rule sets the configuration names land in the work directory.
+            let config = js::string(&spec["config"]);
+            let lower = config.to_ascii_lowercase();
+            if lower.contains(files::DIR) || lower.contains("geo") || lower.contains("ip-asn") {
+                let list = files::process_files(driver, &config, &self.rule_set_files()?)?;
+                if !list.is_empty() {
+                    req["files"] = json!(list);
+                }
+            }
         }
         self.host.call("process.start", json!([req]))
     }

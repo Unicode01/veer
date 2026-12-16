@@ -63,6 +63,11 @@
     "timer.local.clear",
     "timer.local.list",
     "net.icmp.ping",
-    "process.clearWorkDir"
+    "process.clearWorkDir",
+    "files.list",
+    "files.stat",
+    "files.read",
+    "files.put",
+    "files.delete"
   ]
 }

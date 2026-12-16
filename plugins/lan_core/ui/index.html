@@ -44,10 +44,6 @@
     .lan-effective-row { display: grid; grid-template-columns: minmax(88px, 120px) minmax(0, 1fr); gap: 8px; align-items: start; }
     .lan-effective-label { padding-top: 4px; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .lan-effective-list { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-    .lan-runtime-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
     .lan-traffic-table { min-width: 0; overflow-x: auto; }
     /* Local DNS: why "this router" cannot be picked, and what it means. */
     .lan-dns-note { grid-column: 1 / -1; display: grid; gap: 8px; }
@@ -225,14 +221,14 @@
           'field.dnsLocalBackup': '同时下发上游 DNS 作为备用',
           'hint.dnsLocalBackup': '上游 DNS 跟在本机地址后面一起下发：终端可能直接去问上游，拦截和本地名称对这些查询不作数。',
           'hint.dnsLocal': '下发本路由器的地址，由 DNS 插件（dns_core）应答；它暂时没在监听时最多等 30 秒，之后退回上游 DNS。已拿到租约的终端到续租时才换地址；停用 DNS 插件后，拿着本机地址的终端在续租前解析不了域名。',
-          'dnsLocal.code.not_installed': 'DNS 插件（dns_core）没有安装或没有启用：先在插件管理里安装并启用它。',
+          'dnsLocal.code.not_installed': 'DNS Core 插件没有安装或没有启用：先在插件管理里安装并启用它。',
           'dnsLocal.code.disabled': 'DNS 插件没有启用：在 DNS 页打开“启用”。',
           'dnsLocal.code.not_listed': 'DNS 插件的监听接口里没有 {{bridge}}：在 DNS 页的监听接口里加上它。',
           'dnsLocal.code.port': 'DNS 插件用的不是 53 端口：在 DNS 页把端口改回 53。',
           'dnsLocal.code.not_bound': 'DNS 插件还没有在 {{bridge}} 上监听（{{reason}}）：确认网桥已有地址、53 端口没有被别的程序占用。',
           'dnsLocal.code.other': '本机 DNS 不可用：{{reason}}',
           'dnsLocal.state.active': '生效中',
-          'dnsLocal.state.pending': '等待 dns_core',
+          'dnsLocal.state.pending': '等待 DNS Core',
           'dnsLocal.state.fallback': '已退回上游',
           'stat.dnsLocal': '本机 DNS',
           'status.dnsLocalAddresses': '下发的本机地址',
@@ -392,14 +388,14 @@
           'field.dnsLocalBackup': 'Also hand out the upstream DNS as a backup',
           'hint.dnsLocalBackup': 'The upstream servers follow the router\'s address: clients may ask them directly, and blocking and local names do not apply to those queries.',
           'hint.dnsLocal': 'Hands out this router\'s address, answered by the DNS plugin (dns_core). While it is not listening the LAN waits up to 30 s, then gets the upstream DNS. Clients that already have a lease switch only when they renew it; after the DNS plugin is turned off, clients holding the router\'s address cannot resolve names until they renew.',
-          'dnsLocal.code.not_installed': 'The DNS plugin (dns_core) is not installed or not enabled: install and enable it under plugin management first.',
+          'dnsLocal.code.not_installed': 'The DNS Core plugin is not installed or not enabled: install and enable it under plugin management first.',
           'dnsLocal.code.disabled': 'The DNS plugin is turned off: turn on "Enabled" on the DNS page.',
           'dnsLocal.code.not_listed': '{{bridge}} is not among the DNS plugin\'s listen interfaces: add it on the DNS page.',
           'dnsLocal.code.port': 'The DNS plugin does not use port 53: set its port back to 53 on the DNS page.',
           'dnsLocal.code.not_bound': 'The DNS plugin is not listening on {{bridge}} yet ({{reason}}): check that the bridge has an address and that nothing else holds port 53.',
           'dnsLocal.code.other': 'This router cannot be the DNS server: {{reason}}',
           'dnsLocal.state.active': 'Active',
-          'dnsLocal.state.pending': 'Waiting for dns_core',
+          'dnsLocal.state.pending': 'Waiting for DNS Core',
           'dnsLocal.state.fallback': 'Fell back to upstream',
           'stat.dnsLocal': 'Local DNS',
           'status.dnsLocalAddresses': 'Router addresses handed out',
@@ -569,6 +565,13 @@
       F.onLocaleChange(refreshI18n);
       if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
+      // Notices (F.notice) close with their own button and stay closed while their text is
+      // the same; an older host shows the text.
+      function runtimeNote(text, extraClass) {
+        const className = 'lan-runtime-note' + (extraClass ? ' ' + extraClass : '');
+        if (F.notice) return F.notice(text, { tone: 'warn', className });
+        return F.h('p', { className, text });
+      }
       function input(value, placeholder, type) {
         return F.h('input', {
           className: F.classes.input,
@@ -1107,23 +1110,23 @@
         const effectiveDNS = data.dns && Array.isArray(data.dns.servers) ? data.dns.servers : [];
         appendEffectiveRow(stateBody, 'status.dns', effectiveDNS);
         renderDNSLocalStatus(data);
-        if (data.bridge_members_error) stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.bridge_members_error }));
+        if (data.bridge_members_error) stateBody.appendChild(runtimeNote(data.bridge_members_error));
         if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
-          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: T('note.missingPorts', { ports: data.missing_ports.join(', ') }) }));
+          stateBody.appendChild(runtimeNote(T('note.missingPorts', { ports: data.missing_ports.join(', ') })));
         }
         if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
-          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ') }));
+          stateBody.appendChild(runtimeNote(data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ')));
         }
         if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
-          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.cleanup_errors.join('; ') }));
+          stateBody.appendChild(runtimeNote(data.cleanup_errors.join('; ')));
         }
         if (data.bridge_delete_skip_reason) {
-          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.bridge_delete_skip_reason }));
+          stateBody.appendChild(runtimeNote(data.bridge_delete_skip_reason));
         }
         if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
-          stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: memberGRO.errors.join('; ') }));
+          stateBody.appendChild(runtimeNote(memberGRO.errors.join('; ')));
         }
-        if (data.last_error) stateBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.last_error }));
+        if (data.last_error) stateBody.appendChild(runtimeNote(data.last_error));
         syncActionButtons();
       }
 
@@ -1136,7 +1139,7 @@
           appendEffectiveRow(stateBody, 'status.dnsLocalAddresses', [].concat(local.ipv4 || [], local.ipv6 || []));
           if (local.state === 'pending' || local.state === 'fallback') {
             const text = dnsLocalStateLabel(local.state) + ': ' + dnsLocalHint({ code: local.code || '', reason: local.reason || '' }, data.bridge);
-            stateBody.appendChild(F.h('p', { className: 'lan-runtime-note lan-dns-local-state', text }));
+            stateBody.appendChild(runtimeNote(text, 'lan-dns-local-state'));
           }
           return;
         }
@@ -1227,7 +1230,7 @@
         const children = [];
         // A warning only for a LAN set to local mode; otherwise it says why
         // the option is off.
-        if (problem) children.push(F.h('p', { className: local ? 'lan-runtime-note' : 'lan-dns-info', text: dnsLocalHint(problem, name) }));
+        if (problem) children.push(local ? runtimeNote(dnsLocalHint(problem, name)) : F.h('p', { className: 'lan-dns-info', text: dnsLocalHint(problem, name) }));
         if (local) {
           children.push(F.h('p', { className: 'lan-dns-info', text: T('hint.dnsLocal') + (dnsLocalBackup.checked ? ' ' + T('hint.dnsLocalBackup') : '') }));
         }
@@ -1297,7 +1300,7 @@
             F.stat(T('stat.pool'), pool)
           ]));
           if (data.note || data.last_error) {
-            planBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.last_error || data.note }));
+            planBody.appendChild(runtimeNote(data.last_error || data.note));
           }
         }
         if (lastPlanData) {
@@ -1312,7 +1315,7 @@
             F.stat(T('stat.redirect'), data.redirect_mode || '—')
           ]));
           if (data.note || data.last_error) {
-            planBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.last_error || data.note }));
+            planBody.appendChild(runtimeNote(data.last_error || data.note));
           }
         }
         if (lastIPv6PlanData) {
@@ -1324,7 +1327,7 @@
             F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no'))
           ]));
           if (data.note || data.last_error) {
-            planBody.appendChild(F.h('p', { className: 'lan-runtime-note', text: data.last_error || data.note }));
+            planBody.appendChild(runtimeNote(data.last_error || data.note));
           }
         }
       }

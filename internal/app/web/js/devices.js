@@ -260,7 +260,8 @@
     const el = app.el;
     const st = app.state.devices;
     if (!st || !el.devicesBody) return;
-    if (el.devicesNotice) el.devicesNotice.hidden = st.enabled !== false;
+    // Closed once, the notice stays away until the page reloads.
+    if (el.devicesNotice) el.devicesNotice.hidden = st.enabled !== false || st.noticeClosed === true;
     renderKPIs();
 
     let filtered = (st.data || []).slice();
@@ -337,10 +338,28 @@
       st.data = Array.isArray(list && list.devices) ? list.devices : [];
       st.enabled = !!(list && list.enabled);
       st.rates = app.nextDeviceRates(st.rates, list);
+      setDeviceCount(st.data.length);
       app.markDataFresh();
       app.renderDevicesTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load devices:', e);
+    }
+  };
+
+  function setDeviceCount(count) {
+    app.state.devices.count = count;
+    if (typeof app.renderNavCounts === 'function') app.renderNavCounts();
+  }
+
+  // The sidebar badge on a full refresh: the list without the connection
+  // scan (docs/DEVICES.md 7.5); on the devices page the page's own load.
+  app.loadDeviceCount = async function loadDeviceCount() {
+    if (app.state.activeTab === 'devices') return app.loadDevices();
+    try {
+      const list = await app.apiCall('GET', '/api/devices');
+      setDeviceCount(Array.isArray(list && list.devices) ? list.devices.length : 0);
+    } catch (e) {
+      if (e.message !== 'unauthorized') console.error('load device count:', e);
     }
   };
 
@@ -500,11 +519,12 @@
     }
   }
 
-  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0 }, app.state.devices || {});
+  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0 }, app.state.devices || {});
   Object.assign(app.el, {
     devicesBody: app.$('devicesBody'),
     devicesKpis: app.$('devicesKpis'),
     devicesNotice: app.$('devicesNotice'),
+    devicesNoticeClose: app.$('devicesNoticeClose'),
     devicesSearchInput: app.$('devicesSearchInput'),
     devicesFilterMeta: app.$('devicesFilterMeta'),
     clearDevicesFilter: app.$('clearDevicesFilter'),
@@ -519,6 +539,12 @@
     deviceLimitCancelBtn: app.$('deviceLimitCancelBtn'),
     deviceLimitSubmitBtn: app.$('deviceLimitSubmitBtn')
   });
+  if (app.el.devicesNoticeClose) {
+    app.el.devicesNoticeClose.addEventListener('click', () => {
+      app.state.devices.noticeClosed = true;
+      app.el.devicesNotice.hidden = true;
+    });
+  }
   if (app.el.devicesBody) {
     app.el.devicesBody.addEventListener('click', (e) => {
       const button = e.target.closest('.btn-device-action');

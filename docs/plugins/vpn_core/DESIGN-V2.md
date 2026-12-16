@@ -250,6 +250,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
   - 解析响应头 `subscription-userinfo` 得到 `upload` / `download` / `total` / `expire` 并在订阅页展示进度条与到期时间。
   - 定时更新使用一次性定时器 `vpn_sub`，失败时保留上一版节点库并按指数退避重试（1 分钟起，上限 1 小时），错误消息对 URL 脱敏。
   - 动作 `sub_list` / `sub_save` / `sub_refresh` / `sub_delete` / `sub_apply_to_profile`（完整尊重 `read_only` 模式）；`sub_refresh` 成功后自动同步引用该订阅的受管 profile 配置，并重新应用运行中的受影响出口/服务。
+  - `sub_list` 不带节点列表，只给 `node_count`：32 个订阅各 128 个节点就会超过宿主 64 KiB 的查询结果上限，整个列表读取失败。页面点“节点列表”时以 `{"nodes": <订阅 key>}` 再读一次，只有这个订阅带前 50 个节点，页面写明“显示前 N 个，共 M 个节点”。
 - **SDK 契约 v29 适配与边界说明**：
   - 已升级为运行时检测 `control.http_large_response.v1`（v29），支持完整 8 MiB `max_response_bytes` 并显式传 `"response_body": "text"`（旧宿主优雅回退 4 MiB + `"text"`），解除此前 1 MiB 插件侧上限。
   - 节点库更新当前通过重新应用受影响 profile 生效，尚未走 Mihomo 控制 API `PUT /configs?force=true` 热加载（避免破坏 `core_api` 白名单边界；sing-box 亦无热加载 API）。
@@ -271,6 +272,16 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
   - **v31 增量日志游标（`control.process.logs_cursor.v1`）**：`core_logs` 接受可选 `since` 参数并透传至 `process.logs(id, {since})`，返回增量 `stdout`/`stderr`、新游标 `next` 与 `reset` 标志；WebUI 日志查看器原地追加增量片段（遇 `reset` 重置缓冲区）且保持筛选输入框焦点不丢失。
 - **与 `docs/PLUGIN-P2-EVAL.md` 对照说明（DNS 跟随出口）**：
   - 直连公网 53 的 DNS 流量已随 `veer_policy_select_egress` 走代理出口并被核心 `dns-hijack` 接管；针对发往路由器本机 53 端口的查询，宿主评估不引入 TC 本机 DNAT（见 `docs/PLUGIN-P2-EVAL.md` §1），后续在插件侧由 `dns_core` 扩展按客户端匹配并读取 `vpn_core` 规则资源实现协同。
+
+### 4.4 规则集、本地核心与大列表（`0.17.0`，SDK 契约 35）
+
+- **文件区**：`plugin.json` 声明 `control.files` 两个区：`cores`（256 MiB × 4，页面 `list/put/delete`）与 `rulesets`（128 MiB × 128，`list/get/put/delete`），两者的 `verify_action` 都是 `file_verify`（`runtime_query`）。宿主负责流式落盘、SHA-256、原子替换与配额；`file_verify`（`src/files.rs`）按名字与魔数判断内容：核心为 ELF / gzip / zip，规则集按扩展名分别检查 zstd 头、`SRS` 头、UTF-8 文本、JSON 对象、`.dat` 的 protobuf 首字节和 MaxMind 元数据标记；地理数据只接受规范文件名。删除规则集前扫描所有出口保存的配置，仍被引用则拒绝（`ruleset_in_use`）。
+- **本地核心**：`core_import({driver, name, version?, member?})` 调用 `process.binaryInstall({file: "cores/<name>", ...})`，宿主解包、核对架构与版本命令；插件随后总是删除上传文件。版本号缺省为 `local-<sha256 前 12 位>`。
+- **经出口下载**：`core_install` 的 `via_exit` 取该出口的本地接口与源地址（与订阅拉取共用 `exit_route`），以 `interface` / `source_ip` 交给 `process.binaryInstall`；`net_access` 的 `http` 覆盖出口的本地接口 `veervpn*` / `veerwg*`，常见的 WAN 上联（`eth*`、`en*`、`wan*`、`ppp*`、`pppoe*`、`vlan*`、`bond*`、`team*`、`br*`、`vmbr*`、`wl*`、`wwan*`、`usb*`）和 wan_core 的 `veerwan*` / `veerlocal*`（PPPoE 等分段接入时本机流量走 `veerlocal0`）；`lo` 只允许核心控制 API 的端口，不用 `*`。
+- **规则集分流**：`set_core_config` 的 `rule_sets` 为 `[{file, target, value?, behavior?}]`，最多 64 行，保存在核心配置里；`PROXY` 表示最终规则的去向。生成配置时插在直连规则之后、最终规则之前：Mihomo 生成 `rule-providers`（`type: file`、`path: ./veer-rulesets/<file>`）与 `RULE-SET` / `GEOSITE` / `GEOIP` / `IP-ASN` 规则，`GeoIP.dat` 打开 `geodata-mode`；sing-box 生成 `route.rule_set`（`type: local`）与 `route` / `reject` 动作规则。缺少嗅探时自动加入。
+- **下发**：`start_core` 在有持久工作目录时扫描生成后的配置，把引用的 `veer-rulesets/<name>` 和 Mihomo 用到的地理数据作为 `process.start` 的 `files` 交给宿主复制进工作目录（≤ 32）；引用了未上传的文件时报 `ruleset_missing`。
+- **控制 API**：`src/api_page.rs` 把核心的整表回答裁成一页（≤ 56 KiB）：连接与规则筛选、排序、分页并保留总数，代理去掉延迟历史，长字段截断；失败分为 `core_api_unreachable` / `core_api_timeout` / `core_api_too_large` / `core_api_failed`。这些都是 handler 自己返回的业务错误，宿主不计入熔断。
+- **测试**：`src/tests.rs`（规则集进配置和工作目录、原生配置引用、校验与占用保护、导入后删除上传、经出口下载）、`test-model.test.js`（文件识别、文件名、片段）、Playwright“VPN rule sets and local cores go through the plugin file areas”与“VPN control API refreshes connections in place…”。
 
 ## 5. 风险
 

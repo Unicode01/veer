@@ -524,6 +524,8 @@ function attachPluginHostChildFrame(app) {
       }
     },
     Node: function TestNode() {},
+    // One Blob class for both sides, as a real postMessage keeps a Blob.
+    Blob: app.__context.Blob,
     btoa(value) {
       return Buffer.from(String(value), 'binary').toString('base64');
     },
@@ -2122,4 +2124,99 @@ test('overview widgets show active plugin summaries as text and refresh on their
   app.__renderPluginDashboardWidgetsForTest();
   assert.equal(container.hidden, true);
   assert.equal(container.childNodes.length, 0);
+});
+
+test('plugin file bridge streams a Blob upload with progress and enforces area grants', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{
+    id: 'vpn_core',
+    name: 'VPN',
+    asset_base_path: '/api/plugins/vpn_core/assets/',
+    control: {
+      files: [
+        { area: 'cores', max_bytes: 64, max_files: 4, ui: ['list', 'put', 'delete'] },
+        { area: 'private', max_bytes: 64, max_files: 4 }
+      ]
+    },
+    ui: { entry: 'index.html' }
+  }];
+  app.__context.fetch = async function fetch(url) {
+    if (url.endsWith('index.html')) {
+      return { ok: true, status: 200, headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : ''; } }, text: async () => '<!doctype html><title>VPN</title>' };
+    }
+    return { ok: false, status: 404, statusText: 'not found', headers: { get() { return ''; } }, text: async () => '', json: async () => ({}) };
+  };
+  const uploads = [];
+  app.authHeaders = (method, extra) => Object.assign({ 'X-Veer-CSRF': 'csrf-token' }, extra || {});
+  app.setReadOnly = (value) => { app.readOnlySeen = value; };
+  app.__context.XMLHttpRequest = class TestXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 0;
+      this.responseText = '';
+    }
+    open(method, url) {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(key, value) {
+      this.headers[key] = value;
+    }
+    getResponseHeader(key) {
+      return key === 'X-Veer-Read-Only' ? '0' : null;
+    }
+    send(body) {
+      uploads.push(this);
+      this.body = body;
+      this.upload.onprogress({ loaded: 32, total: 64, lengthComputable: true });
+      this.upload.onprogress({ loaded: 64, total: 64, lengthComputable: true });
+      this.status = 200;
+      this.responseText = JSON.stringify({ area: 'cores', name: 'sing-box.tar.gz', bytes: 64, sha256: 'a'.repeat(64) });
+      this.onload();
+    }
+  };
+  const apiCalls = [];
+  app.apiCall = async function apiCall(method, reqPath) {
+    apiCalls.push(method + ' ' + reqPath);
+    if (reqPath === '/api/plugins/vpn_core/files') {
+      return { areas: [{ area: 'cores', files: [] }, { area: 'private', files: [{ name: 'secret' }] }] };
+    }
+    return { deleted: true };
+  };
+
+  await app.openPluginUI('vpn_core');
+  const host = attachPluginHostChildFrame(app);
+  assert.deepEqual(JSON.parse(JSON.stringify(host.files.areas.map((area) => area.area))), ['cores'], 'an area without page grants is not offered');
+
+  const progress = [];
+  const data = new app.__context.Blob(['core bytes'], { type: 'application/gzip' });
+  data.size = 64;
+  const info = await host.files.put('cores', 'sing-box.tar.gz', data, { onProgress: (event) => progress.push(event.loaded) });
+  assert.equal(info.name, 'sing-box.tar.gz');
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].method, 'PUT');
+  assert.equal(uploads[0].url, '/api/plugins/vpn_core/files/cores/sing-box.tar.gz');
+  assert.equal(uploads[0].body, data, 'the Blob itself is the request body (no JSON, no Base64)');
+  assert.equal(uploads[0].headers['Content-Type'], 'application/octet-stream');
+  assert.equal(uploads[0].headers['X-Veer-CSRF'], 'csrf-token');
+  assert.equal(uploads[0].withCredentials, true);
+  assert.deepEqual(progress, [32, 64]);
+  assert.equal(app.readOnlySeen, false);
+
+  // Listing hides areas the page was not granted.
+  const listed = await host.files.list();
+  assert.deepEqual(JSON.parse(JSON.stringify(listed.areas.map((area) => area.area))), ['cores']);
+  assert.deepEqual(JSON.parse(JSON.stringify(await host.files.remove('cores', 'sing-box.tar.gz'))), { deleted: true });
+  assert.ok(apiCalls.includes('DELETE /api/plugins/vpn_core/files/cores/sing-box.tar.gz'), apiCalls.join(', '));
+
+  // Grants, names and sizes are checked before anything is sent.
+  await assert.rejects(host.files.put('private', 'x.bin', data), (error) => error.status === 403);
+  await assert.rejects(host.files.text('cores', 'sing-box.tar.gz'), (error) => error.status === 403, 'cores grants no get');
+  await assert.rejects(host.files.put('cores', '../x', data), (error) => error.status === 400);
+  const big = new app.__context.Blob(['x']);
+  big.size = 65;
+  await assert.rejects(host.files.put('cores', 'big.bin', big), (error) => error.status === 413);
+  await assert.rejects(host.files.put('cores', 'x.bin', { not: 'a blob' }), (error) => error.status === 400);
+  assert.equal(uploads.length, 1, 'a refused upload reached the network');
 });

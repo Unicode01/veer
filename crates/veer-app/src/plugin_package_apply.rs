@@ -511,6 +511,8 @@ impl PluginPackageManager<'_> {
                         .map_err(|err| anyhow!("recover plugin blob purge {}: {err:#}", tx.plugin_id))?;
                     crate::plugin_control_process::purge_plugin_process_work_dirs(&self.state_root, &tx.plugin_id)
                         .map_err(|err| anyhow!("recover plugin process work directory purge {}: {err:#}", tx.plugin_id))?;
+                    crate::plugin_file_store::purge_plugin_file_data(&self.state_root, &tx.plugin_id)
+                        .map_err(|err| anyhow!("recover plugin file area purge {}: {err:#}", tx.plugin_id))?;
                     veer_store::delete_plugin_data(self.db(), &tx.plugin_id).map_err(|err| anyhow!("recover plugin data purge {}: {err:#}", tx.plugin_id))?;
                 }
                 remove_plugin_package_managed_path(&self.state_root, &tx_dir)?;

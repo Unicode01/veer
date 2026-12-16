@@ -311,7 +311,7 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
     for permission in permissions.iter() {
         if !valid_plugin_control_permission(permission) {
             return Err(anyhow!(
-                "permission {} must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker",
+                "permission {} must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, files, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker",
                 quote(permission)
             ));
         }
@@ -334,6 +334,10 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
         if !has("event") || !has("worker") {
             return Err(anyhow!("event_access requires event and worker permissions"));
         }
+    }
+    crate::plugin_file_store::normalize_plugin_file_areas(&mut control.files).map_err(|err| wrap("files", err))?;
+    if !control.files.is_empty() && !has("files") {
+        return Err(anyhow!("files requires files permission"));
     }
     normalize_plugin_net_access(&mut control.net_access).map_err(|err| wrap("net_access", err))?;
     control.namespace_access = normalize_plugin_namespace_patterns(&control.namespace_access).map_err(|err| wrap("namespace_access", err))?;
@@ -1605,6 +1609,7 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
             | "ebpf.map_write"
             | "event"
             | "exec"
+            | "files"
             | "hook.attach"
             | "kv"
             | "metrics"

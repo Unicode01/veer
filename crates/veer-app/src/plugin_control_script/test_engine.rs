@@ -109,6 +109,9 @@ enum Outcome {
 enum RunError {
     NotLoaded(String),
     Other(String),
+    /// The handler threw: its own answer, not a runtime fault
+    /// (plugin_control_health.rs).
+    Handler(String),
 }
 
 enum FromEngine {
@@ -249,6 +252,7 @@ impl PluginControlScript for TestControlScript {
             Outcome::Ran(response, None) => (response, None),
             Outcome::Ran(response, Some(RunError::NotLoaded(detail))) => (response, Some(wrap_target_not_loaded(&detail))),
             Outcome::Ran(response, Some(RunError::Other(text))) => (response, Some(anyhow!(text))),
+            Outcome::Ran(response, Some(RunError::Handler(text))) => (response, Some(anyhow::Error::new(crate::plugin_control_health::PluginControlHandlerError(text)))),
             Outcome::Loaded(Err(err)) => (PluginHostEventResponse::default(), Some(anyhow!(err))),
             _ => (PluginHostEventResponse::default(), Some(anyhow!("unexpected engine reply"))),
         }
@@ -592,15 +596,27 @@ fn leave(outer: bool) {
 
 /// Runs `f` within the deadline and renders an error as Go's text.
 fn with_deadline<T>(context: &mut Context, deadline: Instant, f: impl FnOnce(&mut Context) -> JsResult<T>) -> std::result::Result<T, String> {
-    let outer = enter(deadline)?;
+    with_deadline_status(context, deadline, f).map_err(|(text, _)| text)
+}
+
+/// As with_deadline, and whether a failure is a runtime fault (the
+/// deadline, a stop, a runaway loop or stack) rather than an exception
+/// the script threw.
+fn with_deadline_status<T>(context: &mut Context, deadline: Instant, f: impl FnOnce(&mut Context) -> JsResult<T>) -> std::result::Result<T, (String, bool)> {
+    let outer = enter(deadline).map_err(|text| (text, true))?;
     let result = f(context);
     let interrupted = with_state(|state| state.interrupt.flag.load(Ordering::SeqCst).then(|| state.interrupt.reason.lock().clone()));
     let out = match result {
         Ok(value) => match interrupted {
-            Some(reason) if outer => Err(reason),
+            Some(reason) if outer => Err((reason, true)),
             _ => Ok(value),
         },
-        Err(err) => Err(js_error_text(err, interrupted, context)),
+        Err(err) => {
+            let was_interrupted = interrupted.is_some();
+            let text = js_error_text(err, interrupted, context);
+            let fault = was_interrupted || text == SCRIPT_TIMEOUT_TEXT || text.starts_with("RangeError: Maximum call stack size exceeded");
+            Err((text, fault))
+        }
     };
     leave(outer);
     out
@@ -682,13 +698,16 @@ fn run_handler(context: &mut Context, request: &PluginHostEventRequest, deadline
         Ok(data) => String::from_utf8_lossy(&data).into_owned(),
         Err(err) => return (handled(), Some(RunError::Other(format!("control handler {} failed: {err}", request.handler)))),
     };
-    let result = with_deadline(context, deadline, |context| {
+    let result = with_deadline_status(context, deadline, |context| {
         let argument = json_parse(context, &context_json)?;
         handler.call(&JsValue::undefined(), &[argument], context)
     });
     let value = match result {
         Ok(value) => value,
-        Err(text) => return (handled(), Some(RunError::Other(format!("control handler {} failed: {text}", request.handler)))),
+        Err((text, fault)) => {
+            let text = format!("control handler {} failed: {text}", request.handler);
+            return (handled(), Some(if fault { RunError::Other(text) } else { RunError::Handler(text) }));
+        }
     };
     let mut response = handled();
     if !request.capture_result {

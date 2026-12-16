@@ -16,12 +16,7 @@
     .mwan-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .mwan-row-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
     .mwan-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
-    .mwan-note {
-      margin: 8px 0 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
-    .mwan-note.is-ok { background: var(--veer-success-bg, rgba(22, 163, 74, .12)); color: var(--veer-success-text, #15803d); }
-    .mwan-note.is-error { background: var(--veer-danger-soft); color: var(--veer-danger); }
+    .mwan-notes:not(:empty) { display: grid; gap: 8px; margin-top: 8px; }
     .mwan-bar-wrap { display: flex; width: 100%; height: 10px; border-radius: 999px; overflow: hidden; background: var(--veer-border); margin-top: 10px; }
     .mwan-bar-seg { height: 100%; transition: width .2s ease; }
     .mwan-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: var(--veer-fs-xs); color: var(--veer-muted); }
@@ -742,6 +737,11 @@
       let ruleRecords = [];
       let busy = false;
       let statusInFlight = false;
+      let statusFailures = 0;
+      let statusSkips = 0;
+      let wansShape = '';
+      let rulesShape = '';
+      const wanLive = new Map();
       let editingWanKey = null;
       let editingRuleKey = null;
       // Unsaved edits in the WAN editor, the rule editor and the settings form.
@@ -759,9 +759,17 @@
       }
 
       // Controls
-      const roBanner = h('p', { className: 'mwan-note', hidden: true });
+      // Notices (F.notice) close with their own button and stay closed while their text is
+      // the same; an older host shows the text.
+      function note(text, tone) {
+        const className = 'mwan-note' + (tone === 'danger' ? ' is-error' : '');
+        if (F.notice) return F.notice(text, { tone, className });
+        return h('p', { className }, [text]);
+      }
+      const roBanner = h('div', { hidden: true });
+      let roShape = '';
       const kpiStrip = h('div', { className: F.classes.grid });
-      const warningsWrap = h('div');
+      const warningsWrap = h('div', { className: 'mwan-notes' });
       const ringBarWrap = h('div');
       const wansBody = h('div');
       const rulesBody = h('div');
@@ -1257,7 +1265,7 @@
           className: F.classes.secondaryButton + (tone === 'danger' ? ' is-danger' : ''),
           type: 'button',
           title: locked ? T('hint.readOnly') : '',
-          disabled: locked || busy,
+          disabled: locked,
           onclick: onClick
         }, [T(labelKey)]);
       }
@@ -1299,17 +1307,25 @@
       function renderWans() {
         warningsWrap.textContent = '';
         (statusData.warnings || []).forEach(function (w) {
-          warningsWrap.appendChild(h('p', { className: 'mwan-note' }, [w]));
+          warningsWrap.appendChild(note(w, 'warn'));
         });
         if ((statusData.missing_interfaces || []).length) {
-          warningsWrap.appendChild(h('p', { className: 'mwan-note is-error' }, [
-            T('missing.lan', { list: statusData.missing_interfaces.join(', ') })
-          ]));
+          warningsWrap.appendChild(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
         }
 
         renderRingBar();
-        wansBody.textContent = '';
         const rows = statusData.wans || [];
+        // A poll keeps the rows (and their buttons, focus and a click in
+        // progress) and only rewrites share, health and traffic; a changed
+        // line-up, setting, override or language rebuilds the table.
+        const shape = JSON.stringify([F.locale || '', readOnly(), rows.map(wanShape)]);
+        if (shape === wansShape) {
+          rows.forEach(function (w) { const live = wanLive.get(w.key); if (live) fillWanLive(live, w); });
+          return;
+        }
+        wansShape = shape;
+        wanLive.clear();
+        wansBody.textContent = '';
         if (!rows.length) {
           wansBody.appendChild(h('p', { className: 'veer-empty' }, [T('wans.empty')]));
           return;
@@ -1318,29 +1334,27 @@
           [T('col.wan'), T('col.tierWeight'), T('col.share'), T('col.probe'), T('col.health'), T('col.traffic'), T('col.actions')],
           rows.map(function (w) {
             const health = w.health || {};
-            const rec = wanRecords.find(function (r) { return r.key === w.key; });
-            const badge = w.role === 'active' ? T('state.active')
-              : w.role === 'standby' ? T('state.standby')
-              : w.role === 'down' ? T('state.down') : T('state.disabled');
-            const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
-            const rtt = health.ewma_rtt_ms != null ? String(health.ewma_rtt_ms) + ' ms' : (health.last_rtt_ms != null ? String(health.last_rtt_ms) + ' ms' : '-');
             const target = w.egress_target || {};
             const ipv6Info = target.ipv6 || null;
             const ipv6Sub = w.ipv6_mode && w.ipv6_mode !== 'off'
               ? ' · IPv6 ' + w.ipv6_mode + (ipv6Info && ipv6Info.status ? ':' + ipv6Info.status : '') +
                 (w.ipv6_prefix ? ' (' + w.ipv6_prefix + ')' : '')
               : '';
-            const trafficText = target && (target.bytes != null || target.forward_bytes != null)
-              ? formatBytes(target.bytes || target.forward_bytes || 0)
-              : '-';
             const ov = health.override_mode || 'auto';
+            const live = { share: h('span'), health: h('div'), traffic: h('span') };
+            wanLive.set(w.key, live);
+            fillWanLive(live, w);
             const acts = [
               rowBtn('action.probe', function () { runProbe(w.key); }, true),
               ov === 'down'
                 ? rowBtn('action.auto', function () { runOverride(w.key, 'auto'); }, true)
                 : rowBtn('action.drain', function () { runOverride(w.key, 'down'); }, true),
               rowBtn('action.evict', function () { runEvict(w.key); }, true),
-              rowBtn('action.edit', function () { if (rec) openWanEditor(rec); }, true),
+              // The record as it is now: the row may outlive a save.
+              rowBtn('action.edit', function () {
+                const rec = wanRecords.find(function (r) { return r.key === w.key; });
+                if (rec) openWanEditor(rec);
+              }, true),
               rowBtn('action.delete', function () { deleteWan(w.key); }, true, 'danger')
             ];
             return [
@@ -1349,16 +1363,13 @@
                 h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id + ipv6Sub])
               ],
               'T' + w.tier + ' / W' + w.weight,
-              String(w.share_percent || 0) + '%',
+              live.share,
               [
                 h('span', null, [String(w.probe_mode || 'ping').toUpperCase()]),
                 h('span', { className: 'mwan-sub' }, [(w.probe_targets || []).join(', ') || '-'])
               ],
-              [
-                pill(badge + (ov !== 'auto' ? ' [' + ov + ']' : ''), tone),
-                h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
-              ],
-              trafficText,
+              live.health,
+              live.traffic,
               h('div', { className: 'mwan-row-actions' }, acts)
             ];
           }),
@@ -1366,7 +1377,38 @@
         ));
       }
 
+      // What a WAN row is built from, apart from the live cells.
+      function wanShape(w) {
+        const health = w.health || {};
+        const target = w.egress_target || {};
+        return [w.key, w.name, w.interface, w.wan_id, w.egress_id, w.ipv6_mode, w.ipv6_prefix, target.ipv6 && target.ipv6.status,
+          w.tier, w.weight, w.probe_mode, w.probe_targets, health.override_mode || 'auto', wanRecords.some(function (r) { return r.key === w.key; })];
+      }
+
+      function fillWanLive(live, w) {
+        const health = w.health || {};
+        const target = w.egress_target || {};
+        const badge = w.role === 'active' ? T('state.active')
+          : w.role === 'standby' ? T('state.standby')
+          : w.role === 'down' ? T('state.down') : T('state.disabled');
+        const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
+        const rtt = health.ewma_rtt_ms != null ? String(health.ewma_rtt_ms) + ' ms' : (health.last_rtt_ms != null ? String(health.last_rtt_ms) + ' ms' : '-');
+        const ov = health.override_mode || 'auto';
+        live.share.textContent = String(w.share_percent || 0) + '%';
+        live.health.replaceChildren(
+          pill(badge + (ov !== 'auto' ? ' [' + ov + ']' : ''), tone),
+          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
+        );
+        live.traffic.textContent = target.bytes != null || target.forward_bytes != null
+          ? formatBytes(target.bytes || target.forward_bytes || 0)
+          : '-';
+      }
+
       function renderRules() {
+        // The rules come from the records, not the status: a poll leaves them alone.
+        const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
+        if (shape === rulesShape) return;
+        rulesShape = shape;
         rulesBody.textContent = '';
         if (!ruleRecords.length) {
           rulesBody.appendChild(h('p', { className: 'veer-empty' }, [T('rules.empty')]));
@@ -1425,8 +1467,13 @@
       }
 
       function syncButtons() {
-        roBanner.hidden = !readOnly();
-        roBanner.textContent = T('readonly.banner');
+        // Rebuilt only when read-only mode or the language changes: a closed banner stays closed.
+        const roNow = readOnly() ? 'on:' + (F.locale || '') : '';
+        if (roNow !== roShape) {
+          roShape = roNow;
+          roBanner.replaceChildren.apply(roBanner, roNow ? [note(T('readonly.banner'), 'info')] : []);
+          roBanner.hidden = !roNow;
+        }
         buttonState(refreshBtn, 'action.refresh', false);
         buttonState(probeAllBtn, 'action.probeAll', true, { disabled: wanRecords.length === 0, reason: T('hint.noWans') });
         buttonState(evictAllBtn, 'action.evictAll', true, { disabled: wanRecords.length === 0, reason: T('hint.noWans') });
@@ -1453,9 +1500,15 @@
         statusInFlight = true;
         try {
           statusData = (await query('status')) || statusData;
+          statusFailures = 0;
+          statusSkips = 0;
           renderAll();
         } catch (err) {
-          notifyError(err);
+          // A failing poll says so once, then backs off (10, 20, 40 s, then
+          // every minute) until the status answers again.
+          statusFailures += 1;
+          statusSkips = Math.min(11, Math.pow(2, statusFailures) - 1);
+          if (statusFailures === 1) notifyError(err);
         } finally {
           statusInFlight = false;
         }
@@ -1529,8 +1582,11 @@
         F.headerActions([saveSettingsBtn, refreshBtn]);
       }
 
-      F.onReadOnlyChange(function () { syncButtons(); renderAll(); });
+      F.onReadOnlyChange(function () { wansShape = ''; rulesShape = ''; syncButtons(); renderAll(); });
       F.onLocaleChange(function () {
+        wansShape = '';
+        rulesShape = '';
+        roShape = '';
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
         attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
         syncTitles();
@@ -1538,7 +1594,9 @@
       });
 
       const statusTimer = window.setInterval(function () {
-        if (document.visibilityState !== 'hidden') loadStatus();
+        if (document.visibilityState === 'hidden') return;
+        if (statusSkips > 0) { statusSkips -= 1; return; }
+        loadStatus();
       }, STATUS_REFRESH_MS);
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') loadStatus();

@@ -10,7 +10,7 @@
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{json, Map, Result, Value};
 
-use crate::{fail, inbounds, share};
+use crate::{fail, files, inbounds, share};
 
 /// Native configurations and overlays are bounded like before.
 pub const CONFIG_MAX: usize = 768 * 1024;
@@ -65,6 +65,9 @@ pub fn metadata(saved: &Value) -> Result<Value> {
     }
     if !g(saved, "subscription").is_null() {
         out["subscription"] = g(saved, "subscription").clone();
+    }
+    if !g(saved, "rule_sets").is_null() {
+        out["rule_sets"] = g(saved, "rule_sets").clone();
     }
     Ok(out)
 }
@@ -376,6 +379,7 @@ pub fn generate(saved: &Value) -> Result<Value> {
             _ => c["inbounds"] = json!(inbounds::xray(&list)),
         }
     }
+    files::apply(&mut c, &driver, g(saved, "rule_sets"))?;
     if let Some(top) = overlay(&js::string(js::or(g(saved, "overlay"), &json!(""))))? {
         merge(&mut c, &top);
     }

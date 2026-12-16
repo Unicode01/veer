@@ -97,3 +97,25 @@ test('WireGuard server profiles validate their fields and keep their clients',()
   assert.throws(()=>M.profile({...fields,client_dns:'dns.example'},original,[],'home'),/DNS/);
   assert.throws(()=>M.profile({...fields,client_allowed_ips:'10.0.0.0/33'},original,[],'home'),/客户端路由/);
 });
+
+test('uploaded rule sets are recognised by name like the plugin does and get usable names and snippets',()=>{
+  assert.deepEqual(M.ruleFile('cn.mrs'),{kind:'provider',format:'mrs',driver:'mihomo',text:false});
+  assert.deepEqual(M.ruleFile('Ads.YML'),{kind:'provider',format:'yaml',driver:'mihomo',text:true});
+  assert.deepEqual(M.ruleFile('direct.list'),{kind:'provider',format:'text',driver:'mihomo',text:true});
+  assert.deepEqual(M.ruleFile('geosite-cn.srs'),{kind:'ruleset',format:'binary',driver:'sing_box',text:false});
+  assert.deepEqual(M.ruleFile('mine.json'),{kind:'ruleset',format:'source',driver:'sing_box',text:true});
+  assert.deepEqual(M.ruleFile('geosite.dat'),{kind:'geo',name:'GeoSite.dat',driver:'mihomo',text:false});
+  assert.equal(M.ruleFile('custom.dat'),null);
+  assert.equal(M.ruleFile('.mrs'),null);
+  assert.equal(M.fileName('中国 域名 (2025).mrs'),'2025-.mrs');
+  assert.equal(M.fileName('../../etc/passwd'),'etc-passwd');
+  assert.equal(M.fileName('a..b.yaml'),'a.b.yaml');
+  const long=M.fileName('x'.repeat(100)+'.tar.gz');
+  assert.ok(long.length<=64 && long.endsWith('.tar.gz'),long);
+  assert.equal(M.rulesetPath('cn.mrs','mihomo'),'./veer-rulesets/cn.mrs');
+  assert.equal(M.rulesetPath('ads.srs','sing_box'),'veer-rulesets/ads.srs');
+  assert.match(M.rulesetSnippet('cn.mrs'),/path: \.\/veer-rulesets\/cn\.mrs\nrules:\n  - RULE-SET,cn\.mrs,DIRECT$/);
+  assert.equal(JSON.parse(M.rulesetSnippet('ads.srs')).route.rule_set[0].path,'veer-rulesets/ads.srs');
+  assert.match(M.rulesetSnippet('GeoIP.dat'),/^geodata-mode: true\n/);
+  assert.equal(M.rulesetSnippet('nothing.bin'),'');
+});

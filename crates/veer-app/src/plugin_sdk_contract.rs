@@ -42,8 +42,12 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// status of `dataplane.egressTargets.list()`
 /// (`dataplane.egress_targets.ipv6_route.v1`). 34: mode "nptv6" of that
 /// field, stateless prefix translation (RFC 6296) on the exit
-/// (`dataplane.egress_targets.ipv6_nptv6.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 34;
+/// (`dataplane.egress_targets.ipv6_nptv6.v1`). 35: plugin file areas
+/// (`control.files`, `files.*`, raw streaming `/api/plugins/{id}/files`;
+/// `process.binaryInstall` and `process.start` take files of them;
+/// `control.files.v1`) and `process.binaryInstall` downloads through an
+/// `interface` (`control.process_binaries.interface.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 35;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -209,7 +213,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 190);
+        assert_eq!(decoded.control.capabilities.len(), 195);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

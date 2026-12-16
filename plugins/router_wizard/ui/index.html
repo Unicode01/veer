@@ -78,7 +78,6 @@
     .router-step:last-child, .router-plugin-row:last-child { border-bottom: 0; }
     .router-step-main, .router-plugin-main { min-width: 0; font-family: var(--veer-mono); font-size: var(--veer-fs-sm); font-weight: 500; overflow-wrap: anywhere; }
     .router-step-detail, .router-plugin-detail { min-width: 0; color: var(--veer-muted); font-size: var(--veer-fs-sm); overflow-wrap: anywhere; }
-    .router-error-banner { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: color-mix(in srgb, var(--veer-danger, #dc2626) 8%, transparent); color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); word-break: break-word; }
     @media (max-width: 960px) {
       .router-section { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .router-output-grid { grid-template-columns: minmax(0, 1fr); }
@@ -922,7 +921,10 @@
           timeStat(T('stat.updated'), lastStatus.updated_at)
         ]));
         if (lastStatus.last_error) {
-          statusBody.appendChild(F.h('div', { className: 'router-error-banner', text: T('error.lastError') + ': ' + lastStatus.last_error }));
+          // A notice (F.notice) that closes with its own button and stays closed while the
+          // error is the same; an older host shows the text.
+          const errorText = T('error.lastError') + ': ' + lastStatus.last_error;
+          statusBody.appendChild(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
         }
         const stepGroups = [
           ['steps.apply', lastStatus.steps],

@@ -15,10 +15,6 @@
     .pppoe-title-row, .pppoe-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
     .pppoe-title-row { flex-wrap: wrap; column-gap: 4px; }
     .pppoe-title-row > :first-child, .pppoe-label > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-    .pppoe-note {
-      margin: 0; padding: 8px 12px; border-radius: var(--veer-radius); background: var(--veer-warn-bg);
-      color: var(--veer-warn); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere;
-    }
     .pppoe-field-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .pppoe-field-grid > :has(.veer-record-picker, .pppoe-profile-picker) { grid-column: span 2; }
     .pppoe-field-grid:has(> :nth-child(2):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -43,7 +39,6 @@
     .pppoe-runtime-status[data-state="offline"],
     .pppoe-runtime-status[data-state="unknown"] { background: var(--veer-off-bg); color: var(--veer-muted); }
     .pppoe-runtime-status[data-state="error"] { background: var(--veer-danger-soft); color: var(--veer-danger); }
-    .pppoe-error-banner { padding: 10px 12px; border-radius: var(--veer-radius, 8px); border: 1px solid var(--veer-danger, #dc2626); background: var(--veer-danger-soft, rgba(220,38,38,.08)); color: var(--veer-danger, #dc2626); font-size: var(--veer-fs-sm); font-family: var(--veer-mono); word-break: break-word; }
     @media (max-width: 960px) {
       .pppoe-field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .pppoe-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -512,8 +507,10 @@
         F.requestResize();
       }
       // Why the form cannot be changed right now, in words rather than greyed-out fields alone.
-      const lockNote = F.h('p', { className: 'pppoe-note' });
+      // Why the form is locked; rebuilt only when the reason changes, so a closed one stays closed.
+      const lockNote = F.h('div');
       lockNote.hidden = true;
+      let lockNoteText = '';
       // A password is stored for the profile shown: an empty field keeps it.
       let passwordStored = false;
       const toggleBoxes = new Map();
@@ -593,6 +590,12 @@
       F.onLocaleChange(refreshI18n);
       if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
+      // Notices (F.notice) close with their own button and stay closed while their text is
+      // the same; an older host shows the text.
+      function notice(text, tone, className) {
+        if (F.notice) return F.notice(text, { tone, className });
+        return F.h('p', { className, text });
+      }
       function input(value, placeholder, type) {
         return F.h('input', {
           className: F.classes.input,
@@ -823,8 +826,9 @@
         const lockHint = active ? T('hint.connectedLock') : (redialing ? T('hint.redialingLock') : '');
         setConfigurationLocked(active || redialing || pending);
         const lockText = locked ? readOnlyHint : lockHint;
-        if (lockNote.textContent !== lockText) lockNote.textContent = lockText;
-        if (lockNote.hidden !== !lockText) {
+        if (lockNoteText !== lockText) {
+          lockNoteText = lockText;
+          lockNote.replaceChildren.apply(lockNote, lockText ? [notice(lockText, 'info', 'pppoe-note')] : []);
           lockNote.hidden = !lockText;
           F.requestResize();
         }
@@ -884,6 +888,8 @@
         lastStateRecord = record || null;
         lastKeepaliveRecord = keepaliveRecord || null;
         lastRedialRecord = redialRecord || null;
+        // The 5 s redraw keeps a keyboard user on the details toggle.
+        const summaryFocused = !!(document.activeElement && document.activeElement.tagName === 'SUMMARY' && stateBody.contains(document.activeElement));
         stateBody.replaceChildren();
         if (!record) {
           setRuntimeStatus('offline');
@@ -939,7 +945,7 @@
             if (text && !errorParts.includes(text)) errorParts.push(text);
           });
         if (errorParts.length) {
-          stateBody.appendChild(F.h('div', { className: 'pppoe-error-banner', text: T('runtime.errorNotice') + ': ' + errorParts.join(' / ') }));
+          stateBody.appendChild(notice(T('runtime.errorNotice') + ': ' + errorParts.join(' / '), 'danger', 'pppoe-error-banner'));
         }
         if (diagnostics.length) {
           const details = F.h('details', { className: 'pppoe-details' }, [
@@ -956,6 +962,7 @@
             F.requestResize();
           });
           stateBody.appendChild(details);
+          if (summaryFocused) details.firstChild.focus({ preventScroll: true });
         }
         if (Array.isArray(data.frames) && data.frames.length) {
           stateBody.appendChild(F.card([

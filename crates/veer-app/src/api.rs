@@ -28,6 +28,7 @@ pub mod managed_networks;
 pub mod plugin_audit;
 pub mod plugin_data;
 pub mod plugin_events;
+pub mod plugin_files;
 pub mod plugin_metrics;
 pub mod plugin_packages;
 pub mod plugin_repositories;

@@ -110,6 +110,47 @@ pub fn install(payload: &Value, host: &Value) -> Result<Value> {
     Ok(request)
 }
 
+/// The process.binaryInstall request importing an uploaded core
+/// (`cores/<name>`): an executable, or a gzip, tar.gz or zip archive with
+/// the executable as `member` (by default the core's own name, found at any
+/// depth).
+pub fn import(driver: &str, name: &str, version: &str, member: &str, format: &str) -> Result<Value> {
+    let executable = match driver {
+        "mihomo" => "mihomo",
+        "sing_box" => "sing-box",
+        "xray" => "xray",
+        _ => return Err(fail("core_driver_invalid", "Only Mihomo, sing-box and Xray cores can be imported")),
+    };
+    let valid_version = !version.is_empty()
+        && version.len() <= 64
+        && version.as_bytes()[0].is_ascii_alphanumeric()
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !version.contains("..");
+    if !valid_version {
+        return Err(fail("core_version_invalid", "Version must be 1-64 of A-Z a-z 0-9 . _ - starting with a letter or digit"));
+    }
+    let mut request = json!({
+        "id": driver,
+        "executable": executable,
+        "version": version,
+        "format": format,
+        "file": format!("{}/{name}", crate::files::CORES),
+        "check_args": if driver == "mihomo" { json!(["-v"]) } else { json!(["version"]) },
+    });
+    if format == "tar.gz" || format == "zip" {
+        let member = if member.is_empty() { executable } else { member };
+        let valid = member.len() <= 256
+            && !member.starts_with('/')
+            && !member.contains('\\')
+            && member.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+        if !valid {
+            return Err(fail("core_member_invalid", "The executable inside the archive must be a relative path"));
+        }
+        request["archive_path"] = json!(member);
+    }
+    Ok(request)
+}
+
 /// The release path of the GitHub API: latest stable, or the tag asked for.
 fn release(payload: &Value) -> Result<String> {
     let mut version = js::string(js::or(g(payload, "version"), &json!(""))).trim().to_string();
