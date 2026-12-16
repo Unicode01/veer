@@ -1838,12 +1838,22 @@ impl<'a> Ctx<'a> {
             if let Some((node, group)) = summary {
                 applied["node"] = node;
                 // With strategy groups the core picks the node: inspect asks it.
-                if let Some(group) = group {
-                    applied["group"] = json!(group);
-                }
+                // "" says there are none; a record without the field is from
+                // before 0.17.1 (inspect resolves it from the saved config).
+                applied["group"] = json!(group.unwrap_or_default());
             }
         }
         self.host.kv_set(&format!("applied_{key}"), &applied)
+    }
+
+    /// The main strategy group of the saved generated config of a running
+    /// plan; "" without groups or a generated config.
+    fn saved_primary_group(&self, p: &Value) -> String {
+        if !matches!(text(p, "driver"), "mihomo" | "sing_box" | "xray") {
+            return String::new();
+        }
+        let saved = self.secret_get(text(p, "config_secret")).ok().flatten().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        saved.filter(|saved| eq(g(saved, "veer_proxy"), &json!(1))).and_then(|saved| coreconf::primary_group(&saved)).unwrap_or_default()
     }
 
     fn annotate_status(&self, key: &str) -> Result<()> {
@@ -2623,7 +2633,15 @@ impl<'a> Ctx<'a> {
             base["boundary_gso"] = json!(js::is_true(g(&p, "tun_gso")));
             base["node"] = applied.as_ref().filter(|a| truthy(g(a, "data"))).map(|a| js::or(g(&a["data"], "node"), &Value::Null).clone()).unwrap_or(Value::Null);
             // Strategy groups: the node the core uses now, when it says so.
-            let group = applied.as_ref().map(|a| js::text(g(&a["data"], "group"))).unwrap_or_default();
+            let data = applied.as_ref().map(|a| a["data"].clone()).unwrap_or(Value::Null);
+            let group = match data.get("group") {
+                Some(group) => js::text(group),
+                // An apply before 0.17.1 wrote no group: after a hot upgrade,
+                // resolve the main group from the saved config, as apply does
+                // now, until the next apply records it.
+                None if data["node"].is_object() => self.saved_primary_group(&p),
+                None => String::new(),
+            };
             if !group.is_empty() {
                 if let Some(live) = self.live_node(key, &lease, &group) {
                     base["node"] = live;

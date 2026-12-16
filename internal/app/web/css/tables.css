@@ -356,17 +356,20 @@ td {
     line-height: 1.45;
 }
 
+/* The list holds the columns and every row is a subgrid of it, so the
+   names and paths start at the same place whatever the kind's width. */
 .plugin-link-list {
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: max-content minmax(180px, 0.8fr) minmax(320px, 1.4fr);
     width: 100%;
     max-width: 100%;
-    gap: 7px;
+    gap: 7px 10px;
 }
 
 .plugin-link-row {
     display: grid;
-    grid-template-columns: max-content minmax(180px, 0.8fr) minmax(320px, 1.4fr);
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
     gap: 10px;
     max-width: 100%;
@@ -400,6 +403,7 @@ td {
     font-size: var(--fs-xs);
     font-weight: 600;
     white-space: nowrap;
+    justify-self: start;
 }
 
 .plugin-link-name {
@@ -485,7 +489,17 @@ td {
     font-weight: 600;
 }
 
+@supports not (grid-template-columns: subgrid) {
+    .plugin-link-row {
+        grid-template-columns: 7em minmax(180px, 0.8fr) minmax(320px, 1.4fr);
+    }
+}
+
 @media (max-width: 760px) {
+    .plugin-link-list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
     .plugin-link-row {
         align-items: stretch;
         grid-template-columns: 1fr;

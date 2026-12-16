@@ -849,11 +849,12 @@
   // The egress target the dataplane made of an applied exit (steering sends devices to it).
   const targetPhases={running:['target.running','live'],pending:['target.pending','warn'],down:['target.down','error']};
   // Runtime facts come from inspect: counters, handshakes and the core process.
+  // Rates are fractions of a second's bytes: whole bytes, one decimal above.
   function bytes(value) {
-    const n=Number(value) || 0, units=['B','KiB','MiB','GiB','TiB'];
+    const n=Math.max(0,Number(value) || 0), units=['B','KiB','MiB','GiB','TiB'];
     let i=0, v=n;
     while (v>=1024 && i<units.length-1) {v/=1024;i++;}
-    return (i?v.toFixed(1):String(v))+' '+units[i];
+    return (i?v.toFixed(1):String(Math.round(v)))+' '+units[i];
   }
   function ago(ms) {
     const seconds=Math.round((Date.now()-ms)/1000), format=new Intl.RelativeTimeFormat(I.locale(),{numeric:'auto'});
@@ -1188,7 +1189,7 @@
   function readButton(text,task) { return bind(F.button('',()=>{task().catch(error=>notifyError(F.errorText(error)));},true),'text',text); }
   const apiFailed=text=>errorView(errorInfo(text));
   const apiTimeout=() => Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
-  const fmtDelay=val=>val==null?'':val>0?val+' ms':T('api.delayFailed');
+  const fmtDelay=val=>val==null?'':val>0?Math.round(val)+' ms':T('api.delayFailed');
   const connPage=() => ({limit:API_CONN_LIMIT,filter:apiFilter.trim(),sort:apiSort});
   const rulePage=() => ({limit:API_RULE_LIMIT,filter:apiFilter.trim()});
   // Groups: Mihomo lists them at /group; others answer from /proxies, which
@@ -1370,18 +1371,23 @@
     const m=c.metadata || {}, target=(m.host || m.destinationIP || '?')+(m.destinationPort?':'+m.destinationPort:'');
     const close=writeButton(T('api.closeOne'),async()=>{await coreApi(key,'DELETE',['connections',String(c.id)]);await refreshApiConnections(key);},true);
     const ruleText=[c.rule,c.rulePayload].filter(Boolean).join(': ');
-    let ratePart='';
+    const traffic=[node('span','','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download))];
     if (apiConnPrev && apiConnPrev.dt>0) {
       const old=apiConnPrev.map.get(String(c.id));
       if (old) {
         const upR=Math.max(0,(Number(c.upload || 0)-Number(old.upload || 0))/apiConnPrev.dt);
         const downR=Math.max(0,(Number(c.download || 0)-Number(old.download || 0))/apiConnPrev.dt);
-        ratePart=' · '+T('api.rate',{up:bytes(upR),down:bytes(downR)});
+        traffic.push(node('span','vpn-caption',T('api.rate',{up:bytes(upR),down:bytes(downR)})));
       }
     }
-    return h('div',{className:'vpn-api-conn'},[mono(target),
-      node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → '),ruleText?T('api.ruleMatch',{rule:ruleText}):''].filter(Boolean).join(' · ')),
-      node('span','vpn-caption','↑ '+bytes(c.upload)+' ↓ '+bytes(c.download)+ratePart),close]);
+    // One row of the table the list shares: its columns line up with every other row.
+    const cell=(className,children)=>h('div',{className,attrs:{role:'cell'}},children);
+    return h('div',{className:'vpn-api-conn',attrs:{role:'row'}},[cell('vpn-api-target',[mono(target)]),
+      cell('vpn-api-route',[node('span','vpn-caption',[m.network,(m.sourceIP || '')+(m.sourcePort?':'+m.sourcePort:''),(c.chains || []).slice().reverse().join(' → '),ruleText?T('api.ruleMatch',{rule:ruleText}):''].filter(Boolean).join(' · '))]),
+      cell('vpn-api-traffic',traffic),cell('vpn-api-close',[close])]);
+  }
+  function apiConnectionHead() {
+    return h('div',{className:'vpn-api-conn-head',attrs:{role:'row'}},['api.col.target','api.col.route','api.col.traffic','api.col.actions'].map(k=>h('div',{text:T(k),attrs:{role:'columnheader'}})));
   }
   function renderApiVersion() {
     const s=apiState, version=s.version.value && s.version.value.data;
@@ -1412,7 +1418,7 @@
     const parts=[node('p','vpn-subtle',T('api.connectionCount',{count:total,up:bytes(data.uploadTotal),down:bytes(data.downloadTotal)})+totalRate)];
     if (apiFilter.trim()) parts.push(node('p','vpn-subtle',T('api.connectionsMatched',{matched})));
     if (open.length<matched) parts.push(node('p','vpn-subtle',T('api.connectionsShown',{shown:open.length,matched})));
-    if (open.length) parts.push(h('div',{className:'vpn-api-conns'},open.map(c=>apiConnection(key,c))));
+    if (open.length) parts.push(h('div',{className:'vpn-api-conns',attrs:{role:'table','aria-label':T('api.connections')}},[apiConnectionHead(),...open.map(c=>apiConnection(key,c))]));
     if (total>0) parts.push(actions([danger(writeButton(T('api.closeAll'),async()=>{
       if (!await F.confirm({title:T('api.closeAll.title'),message:T('api.closeAll.message'),confirmText:T('api.closeAll'),cancelText:T('action.cancel'),danger:true})) return;
       await coreApi(key,'DELETE',['connections']);say('api.closed');await refreshApiConnections(key);

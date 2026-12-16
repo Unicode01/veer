@@ -105,18 +105,32 @@
 .vpn-public { font-family: var(--veer-mono); overflow-wrap:anywhere; }
 .vpn-page .vpn-pem { min-height:90px; font: var(--veer-fs-xs) var(--veer-mono); }
 .vpn-target-line { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-.vpn-clients { display:grid; gap:10px; }
-.vpn-client { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; gap:12px; align-items:center; padding:12px 14px; border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
+/* Lists whose rows line up: the list holds the columns and every row is a
+   subgrid of it, so a longer value or one more button in one row moves the
+   column for all rows instead of shifting that row alone. */
+.vpn-clients { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) max-content; gap:10px 12px; }
+.vpn-client { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:center; padding:12px 14px; border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
 .vpn-client-main, .vpn-client-facts { display:grid; gap:4px; min-width:0; overflow-wrap:anywhere; }
 .vpn-client-config { border-top:1px solid var(--veer-border); padding-top:16px; }
 .vpn-client-config > * + * { margin-top:12px; }
 .vpn-client-config-body { display:grid; grid-template-columns:minmax(180px,260px) minmax(0,1fr); gap:16px; align-items:start; }
 .vpn-qr { width:100%; height:auto; display:block; border-radius: var(--veer-radius); image-rendering:pixelated; }
-.vpn-api-groups, .vpn-api-conns { display:grid; gap:10px; }
-.vpn-api-group { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) 90px auto; gap:10px; align-items:center; padding:10px 0; border-top:1px solid var(--veer-border); }
+.vpn-api-groups { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) 90px max-content; gap:10px; }
+.vpn-api-group { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; row-gap:10px; align-items:center; padding:10px 0; border-top:1px solid var(--veer-border); }
 .vpn-api-name { display:grid; gap:2px; min-width:0; overflow-wrap:anywhere; }
 .vpn-api-delay { font: var(--veer-fs-sm) var(--veer-mono); color:var(--veer-muted); }
-.vpn-api-conn { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1.4fr) auto auto; gap:10px; align-items:center; font-size: var(--veer-fs-sm); overflow-wrap:anywhere; }
+/* Connections are a table: destination, route (wraps), traffic (two lines
+   of tabular figures, as wide as the widest row) and the close button. */
+.vpn-api-conns { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) max-content max-content; column-gap:14px; }
+.vpn-api-conn, .vpn-api-conn-head { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:center; padding:8px 0; border-top:1px solid var(--veer-border); font-size: var(--veer-fs-sm); }
+.vpn-api-conn-head { align-items:end; padding:0 0 6px; border-top:0; color:var(--veer-muted); font-size: var(--veer-fs-xs); font-weight:600; }
+.vpn-api-conn > * { min-width:0; overflow-wrap:anywhere; }
+.vpn-api-traffic { display:grid; gap:2px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+@supports not (grid-template-columns: subgrid) {
+  .vpn-client { grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 16em; }
+  .vpn-api-group { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) 90px 17em; }
+  .vpn-api-conn, .vpn-api-conn-head { grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) 17em 5em; }
+}
 .vpn-steer-ifaces { display:flex; flex-wrap:wrap; gap:8px 18px; }
 .vpn-steer-iface { padding:6px 10px; border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
 .vpn-steer-rules { display:grid; gap:12px; }
@@ -127,7 +141,7 @@
 .vpn-flow > * + * { margin-top:12px; }
 .vpn-flow > h3.vpn-section-title { margin-top:20px; }
 .vpn-stats table { width:100%; }
-@media(max-width:700px) { .vpn-list, .vpn-core-layout, .vpn-client, .vpn-client-config-body, .vpn-api-group, .vpn-api-conn { grid-template-columns:1fr; } .vpn-qr { max-width:280px; } .vpn-types, .vpn-core-options { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:700px) { .vpn-list, .vpn-core-layout, .vpn-client, .vpn-client-config-body, .vpn-api-group, .vpn-api-conn, .vpn-clients, .vpn-api-groups, .vpn-api-conns { grid-template-columns:minmax(0,1fr); } .vpn-api-conn-head { display:none; } .vpn-api-traffic { white-space:normal; } .vpn-qr { max-width:280px; } .vpn-types, .vpn-core-options { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:420px) { .vpn-fields, .vpn-metadata { grid-template-columns:1fr; } .vpn-savebar { align-items:stretch; } .vpn-savebar .vpn-actions { width:100%; } .vpn-savebar .vpn-actions .veer-button { flex:1; } }
 .vpn-sub-list { display:grid; gap:12px; }
 .vpn-sub-card { display:grid; gap:10px; padding:14px; border:1px solid var(--veer-border); border-radius:var(--veer-radius); }

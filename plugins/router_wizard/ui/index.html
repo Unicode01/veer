@@ -67,13 +67,21 @@
 
     /* Status, steps and downstream plugins */
     .router-output-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
-    .router-step-list, .router-status-list, .router-step-group-list { display: grid; gap: 0; }
-    .router-step-group { display: grid; gap: 8px; min-width: 0; }
+    /* The lists hold the columns and every group and row is a subgrid of
+       them, so the details and pills line up across rows and groups. */
+    .router-step-list, .router-status-list { display: grid; grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) max-content; column-gap: 12px; row-gap: 0; }
+    .router-step-group, .router-step-group-list, .router-step, .router-plugin-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; min-width: 0; }
+    .router-step-group-list { row-gap: 0; }
+    .router-step-group { row-gap: 8px; }
+    .router-step-group-title, .router-step-list > p { grid-column: 1 / -1; }
     .router-step-group + .router-step-group { margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--veer-border); }
     .router-step-group-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .router-step, .router-plugin-row {
-      display: grid; grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) auto; gap: 12px; align-items: center;
-      min-width: 0; padding: 12px 0; border-bottom: 1px solid var(--veer-border);
+      row-gap: 4px; align-items: center;
+      padding: 12px 0; border-bottom: 1px solid var(--veer-border);
+    }
+    @supports not (grid-template-columns: subgrid) {
+      .router-step, .router-plugin-row { grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) 9em; column-gap: 12px; }
     }
     .router-step:last-child, .router-plugin-row:last-child { border-bottom: 0; }
     .router-step-main, .router-plugin-main { min-width: 0; font-family: var(--veer-mono); font-size: var(--veer-fs-sm); font-weight: 500; overflow-wrap: anywhere; }
@@ -84,7 +92,7 @@
     }
     @media (max-width: 640px) {
       .router-section { grid-template-columns: minmax(0, 1fr); }
-      .router-step, .router-plugin-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+      .router-step-list, .router-status-list { grid-template-columns: minmax(0, 1fr) max-content; }
       .router-step-detail, .router-plugin-detail { grid-column: 1 / -1; grid-row: 2; }
     }
   </style>

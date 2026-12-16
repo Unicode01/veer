@@ -754,6 +754,12 @@ test('Router page keeps long status and steps readable, names its fields and gua
   const user = frame.getByLabel(text('PPPoE 用户名', 'PPPoE Username'), { exact: true });
   await expect(user).toHaveValue(config.data.wan.pppoe.username);
   await expect(frame.locator('.router-step')).toHaveCount(10);
+  // Steps and rollback steps share the columns: the details and the pills
+  // start at the same x in every row of both groups, whatever the pill says.
+  const stepColumns = await frame.locator('.router-step-list').evaluate((el) => [1, 2].map((i) => [...el.querySelectorAll('.router-step')].map((row) => row.children[i].getBoundingClientRect().left)));
+  for (const column of stepColumns) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
+  const pluginColumns = await frame.locator('.router-status-list').evaluate((el) => [1, 2].map((i) => [...el.querySelectorAll('.router-plugin-row')].map((row) => row.children[i].getBoundingClientRect().left)));
+  for (const column of pluginColumns) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
   await expectCleanLayout(page, frame, 'router with long data');
   await page.screenshot({ path: testInfo.outputPath('router_wizard.png'), fullPage: true });
   // A saved password is not shown, and the field says so.
@@ -1429,7 +1435,7 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   const rules = [{ key: 'r1', enabled: true, data: { name: 'bank', enabled: true, priority: 100, match_type: 'source_cidr', match_value: '192.168.1.0/24', action: 'wan', target_wan: 'wan1', fallback: 'pool' } }];
   const status = () => ({ enabled: true, active: true, healthy_wans: 2, enabled_wans: 2, active_tier: 1, active_rules: 1, total_rules: 1, steer_interfaces: ['br-lan'], warnings: [], missing_interfaces: [], events: [],
     wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, egress_id: 63001 + i, tier: 1, weight: 10, share_percent: 50, ring_slots: 128, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'],
-      egress_target: { bytes: 1048576 * (polls + 1) }, health: { ewma_rtt_ms: 10 + polls, override_mode: i === 0 ? override : 'auto' } })) });
+      egress_target: { bytes: 1048576 * (polls + 1) }, health: { ewma_rtt_ms: 10.1 + polls * 0.7, override_mode: i === 0 ? override : 'auto' } })) });
   const failures = [];
   const { frame } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
     if (kind === 'resources' && method === 'GET') return { records: name === 'wans' ? wans : name === 'rules' ? rules : name === 'settings' ? [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'] } }] : [] };
@@ -1450,7 +1456,8 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   await expect.poll(() => polls, { timeout: 12000 }).toBeGreaterThan(seen + 1);
   // Traffic and RTT moved on; the row, its buttons and the focus stayed.
   await expect(wanRows.first().locator('.mwan-sub').last()).not.toHaveText(before);
-  await expect(wanRows.first().locator('.mwan-sub').last()).toHaveText(/^RTT: \d+ ms$/);
+  // The smoothed RTT is a float (10.1 + 0.7 n): one decimal, never the raw value.
+  await expect(wanRows.first().locator('.mwan-sub').last()).toHaveText(/^RTT: \d+\.\d ms$/);
   expect(await keptAcrossPolls(edit)).toBe(true);
   expect(await ruleEdit.evaluate((el) => el.isConnected)).toBe(true);
   // An override changes the row's buttons: the row is rebuilt.

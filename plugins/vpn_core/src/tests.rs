@@ -2629,7 +2629,46 @@ fn inspect_keeps_the_applied_node_without_strategy_groups() {
     let calls = serve_proxies(&h, Arc::new(Mutex::new(json!({}))));
     assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "second", "type": "trojan"}));
     assert!(calls.lock().unwrap().is_empty(), "a single-node core is not asked");
-    assert!(h.kv("applied_default").get("group").is_none());
+    assert_eq!(h.kv("applied_default")["group"], "");
+}
+
+/// A hot upgrade from before 0.17.1 keeps the applied record, which has no
+/// `group`: inspect resolves the main group from the saved config and names
+/// the live node without a new apply. The group is named in Chinese and
+/// Emoji, so the control API URL runs past 100 bytes.
+#[test]
+fn inspect_resolves_the_group_of_a_record_from_before_0_17_1() {
+    let mut h = vpn("mihomo");
+    let source = format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"));
+    let group = "🚀 节点选择 | 香港";
+    let groups = json!([{"name": group, "type": "select", "nodes": ["*"]}]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": groups}));
+    h.apply();
+    let mut record = h.kv("applied_default");
+    assert_eq!(record["group"], group);
+    record.as_object_mut().unwrap().remove("group");
+    h.kv_set("applied_default", record);
+    let proxies = Arc::new(Mutex::new(json!({
+        group: {"name": group, "type": "Selector", "now": "second", "all": ["first", "second"]},
+        "second": {"name": "second", "type": "Trojan"},
+    })));
+    let calls = serve_proxies(&h, proxies);
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "second", "type": "trojan", "group": group, "path": [group], "live": true}));
+    let url = calls.lock().unwrap()[0].clone();
+    assert_eq!(url, "http://127.0.0.1:39090/proxies/%F0%9F%9A%80%20%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9%20%7C%20%E9%A6%99%E6%B8%AF");
+    assert!(url.len() > 100, "{url}");
+
+    // An old record of a config without groups: nothing to ask.
+    let source = format!("ss://{}@192.0.2.2:8388#first", b64url(b"aes-128-gcm:import-secret"));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": []}));
+    h.apply();
+    let mut record = h.kv("applied_default");
+    assert_eq!(record["group"], "");
+    record.as_object_mut().unwrap().remove("group");
+    h.kv_set("applied_default", record);
+    calls.lock().unwrap().clear();
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    assert!(calls.lock().unwrap().is_empty(), "a single-node core is not asked");
 }
 
 #[test]

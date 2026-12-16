@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-multiwan"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-router-wizard"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "veer-plugin",
 ]
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "serde_json",
  "veer-plugin",

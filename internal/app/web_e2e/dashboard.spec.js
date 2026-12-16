@@ -864,6 +864,100 @@ test('VPN control API refreshes connections in place, shows automatic groups rea
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
 });
 
+test('VPN connection list rounds rates and lines up its columns across rows', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.17.2', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const profile = {key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:true}};
+  // Real-looking rows of different lengths; each refresh adds bytes that do not
+  // divide by the ~2 s between refreshes, so every rate is a fraction.
+  const rows = [
+    {id:'c1', step:[215, 333], chains:['DIRECT'], rule:'Match', payload:'', metadata:{network:'udp', sourceIP:'192.168.1.20', sourcePort:'5353', destinationIP:'1.1.1.1', destinationPort:'53'}},
+    {id:'c2', step:[3171, 1048573], chains:['🇭🇰 香港 IEPL 专线 01', '🚀 节点选择', 'PROXY'], rule:'RuleSet', payload:'geosite-geolocation-!cn-very-long-rule-provider-name-for-wrapping-checks',
+      metadata:{network:'tcp', sourceIP:'192.168.1.101', sourcePort:'51234', host:'rr4---sn-a5mekn6s.googlevideo.example.com', destinationPort:'443'}},
+    {id:'c3', step:[0, 7], chains:['hk-2', 'AUTO'], rule:'DomainSuffix', payload:'example.com', metadata:{network:'tcp', sourceIP:'192.168.1.7', sourcePort:'40000', host:'example.com', destinationPort:'443'}},
+    {id:'c4', step:[99999, 555555], chains:['hk-1', 'PROXY'], rule:'GeoIP', payload:'CN', metadata:{network:'tcp', sourceIP:'fd00::1234', sourcePort:'60001', destinationIP:'2400:3200::1', destinationPort:'8443'}}];
+  let polls = 0;
+  const connections = () => rows.map((r) => ({id:r.id, upload:1000 + r.step[0] * polls, download:5000 + r.step[1] * polls, chains:r.chains, rule:r.rule, rulePayload:r.payload, metadata:r.metadata}));
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const endpoint = new URL(route.request().url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:[profile]}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true}}]}});
+    const id = endpoint.split('/').pop(), payload = route.request().postDataJSON().payload;
+    const answer = (result) => route.fulfill({json:{result}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer({versions:[]});
+      case 'upstream_interfaces': return answer({items:[]});
+      case 'core_form': return answer({mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'core_api': case 'core_api_call': {
+        const target = payload.path.join('/');
+        if (target === 'version') return answer({status:200, data:{version:'v1.19.33'}, truncated:false});
+        if (target === 'group') return answer({status:200, data:{proxies:[{name:'PROXY', type:'Selector', now:'hk-1', all:['hk-1','hk-2']}]}, truncated:false});
+        if (target === 'rules') return answer({status:200, data:{rules:[], total:0, matched:0, offset:0, partial:false}, truncated:false});
+        if (target === 'connections') {
+          polls++;
+          const open = connections(), sum = (k) => open.reduce((n, c) => n + c[k], 0);
+          return answer({status:200, data:{uploadTotal:sum('upload'), downloadTotal:sum('download'), connections:open, total:open.length, matched:open.length, offset:0, partial:false}, truncated:false});
+        }
+        return answer({status:404, data:null, truncated:false});
+      }
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  await frame.locator('.vpn-outlet').getByRole('button', {name:'控制 API', exact:true}).click();
+  const table = frame.getByRole('table', {name:'连接', exact:true});
+  await expect(table.locator('.vpn-api-conn')).toHaveCount(4);
+  // A phone stacks each row: the header row is only shown with the columns.
+  const desktop = testInfo.project.name.startsWith('desktop');
+  if (desktop) await expect(table.getByRole('columnheader')).toHaveText(['目标', '来源、链路与规则', '流量与速率', '操作']);
+  else await expect(table.locator('.vpn-api-conn-head')).toBeHidden();
+  // The first refresh after opening has a previous reading: every row shows its rate.
+  await expect(table.locator('.vpn-api-traffic')).toHaveText(Array(4).fill(/速率 ↑/), {timeout:10000});
+  const traffic = await table.locator('.vpn-api-traffic').allInnerTexts(), text = traffic.join('\n');
+  // Whole bytes per second, at most one decimal above; never a raw float.
+  for (const cell of traffic) expect(cell).not.toMatch(/\d\.\d{2,}/);
+  expect(text).toMatch(/速率 ↑ \d{2,3} B\/s ↓ \d{2,3} B\/s/);
+  expect(text).toMatch(/速率 ↑ \d+\.\d KiB\/s ↓ \d+\.\d KiB\/s/);
+  expect(text).toMatch(/速率 ↑ 0 B\/s ↓ \d B\/s/);
+  await expect(frame.locator('.vpn-api').getByText(/个连接 · 累计上传/)).toHaveText(/速率 ↑ \d+(\.\d)? (B|KiB)\/s ↓ \d+(\.\d)? (B|KiB|MiB)\/s$/);
+  await expect(frame.locator('.vpn-api').getByText(/个连接 · 累计上传/)).not.toHaveText(/\d\.\d{2,}/);
+  // Every column starts at the same x in the header and in every row, and a
+  // long route wraps inside its column instead of pushing the traffic out.
+  const layout = await table.evaluate((el) => {
+    const rows = [...el.querySelectorAll('.vpn-api-conn-head, .vpn-api-conn')].filter((row) => row.getClientRects().length);
+    const lefts = [0, 1, 2, 3].map((i) => rows.map((row) => row.children[i].getBoundingClientRect().left));
+    const widths = rows.map((row) => row.children[2].getBoundingClientRect().width);
+    const route = el.querySelector('[role=row]:nth-child(3) .vpn-api-route').getBoundingClientRect();
+    return {lefts, widths, overflow:el.scrollWidth - el.clientWidth, routeHeight:route.height, rowCount:rows.length};
+  });
+  expect(layout.rowCount).toBe(desktop ? 5 : 4);
+  for (const column of layout.lefts) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
+  expect(Math.max(...layout.widths) - Math.min(...layout.widths)).toBeLessThan(1);
+  expect(layout.overflow).toBeLessThanOrEqual(1);
+  expect(layout.routeHeight).toBeGreaterThan(30);
+  await expect(table.locator('.vpn-api-traffic').first()).toHaveCSS('font-variant-numeric', 'tabular-nums');
+  await table.screenshot({path:testInfo.outputPath('vpn-connections-aligned.png')});
+  await expectNoPageOverflow(page);
+});
+
 test('VPN rule sets and local cores go through the plugin file areas', async ({ page }, testInfo) => {
   test.setTimeout(120000);
   await openDashboard(page, testInfo);
@@ -3073,6 +3167,18 @@ test('plugin page renders Netfilter placement and resizes in both directions', a
   await expect(panel.locator('.plugin-link-step')).toHaveCount(2);
   await expect(panel.locator('.plugin-link-path')).toContainText('nf_dropper');
   await expect(panel.locator('.plugin-link-path')).toContainText('nf_counter');
+  // Rows of different kinds share the columns: a second row with a longer kind
+  // label keeps the names and paths where the first row has them.
+  const linkColumns = await panel.locator('.plugin-link-list').evaluate((list) => {
+    const extra = list.querySelector('.plugin-link-row').cloneNode(true);
+    extra.querySelector('.plugin-link-kind').textContent = 'Interface Chain · ingress / egress';
+    list.appendChild(extra);
+    const rows = [...list.querySelectorAll('.plugin-link-row')];
+    const lefts = [1, 2].map((i) => rows.map((row) => row.children[i].getBoundingClientRect().left));
+    extra.remove();
+    return lefts;
+  });
+  for (const column of linkColumns) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
   await expectNoPageOverflow(page);
 
   const frame = panel.locator('.plugin-page-frame');

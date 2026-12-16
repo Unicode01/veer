@@ -1385,6 +1385,13 @@
           w.tier, w.weight, w.probe_mode, w.probe_targets, health.override_mode || 'auto', wanRecords.some(function (r) { return r.key === w.key; })];
       }
 
+      // The smoothed RTT is a float: one decimal below 100 ms, whole above.
+      function rttText(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n < 0) return '-';
+        return (n >= 100 || Number.isInteger(n) ? String(Math.round(n)) : n.toFixed(1)) + ' ms';
+      }
+
       function fillWanLive(live, w) {
         const health = w.health || {};
         const target = w.egress_target || {};
@@ -1392,7 +1399,7 @@
           : w.role === 'standby' ? T('state.standby')
           : w.role === 'down' ? T('state.down') : T('state.disabled');
         const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
-        const rtt = health.ewma_rtt_ms != null ? String(health.ewma_rtt_ms) + ' ms' : (health.last_rtt_ms != null ? String(health.last_rtt_ms) + ' ms' : '-');
+        const rtt = health.ewma_rtt_ms != null ? rttText(health.ewma_rtt_ms) : (health.last_rtt_ms != null ? rttText(health.last_rtt_ms) : '-');
         const ov = health.override_mode || 'auto';
         live.share.textContent = String(w.share_percent || 0) + '%';
         live.health.replaceChildren(

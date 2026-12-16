@@ -281,14 +281,16 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **规则集分流**：`set_core_config` 的 `rule_sets` 为 `[{file, target, value?, behavior?}]`，最多 64 行，保存在核心配置里；`PROXY` 表示最终规则的去向。生成配置时插在直连规则之后、最终规则之前：Mihomo 生成 `rule-providers`（`type: file`、`path: ./veer-rulesets/<file>`）与 `RULE-SET` / `GEOSITE` / `GEOIP` / `IP-ASN` 规则，`GeoIP.dat` 打开 `geodata-mode`；sing-box 生成 `route.rule_set`（`type: local`）与 `route` / `reject` 动作规则。缺少嗅探时自动加入。
 - **下发**：`start_core` 在有持久工作目录时扫描生成后的配置，把引用的 `veer-rulesets/<name>` 和 Mihomo 用到的地理数据作为 `process.start` 的 `files` 交给宿主复制进工作目录（≤ 32）；引用了未上传的文件时报 `ruleset_missing`。
 - **控制 API**：`src/api_page.rs` 把核心的整表回答裁成一页（≤ 56 KiB）：连接与规则筛选、排序、分页并保留总数，代理去掉延迟历史，长字段截断；失败分为 `core_api_unreachable` / `core_api_timeout` / `core_api_too_large` / `core_api_failed`。这些都是 handler 自己返回的业务错误，宿主不计入熔断。
+- **连接列表的显示（`0.17.2`）**：连接列表是一张表（`role=table`，带表头“目标 / 来源、链路与规则 / 流量与速率 / 操作”）。列宽由整张表共用（列表是 grid，每行是它的 subgrid），所以哪一行的流量文案更长，整列一起变宽，各行左边界对齐；来源、链路与规则在自己的列里换行，不挤压其他列。流量列分两行（累计、速率），用等宽数字（`tabular-nums`）。速率按两次刷新的实际间隔算，所以是小数：小于 1 KiB/s 时取整到字节，以上保留一位小数；测速延迟也取整。手机宽度下每行竖排，不显示表头。策略组列表和 WireGuard 客户端列表用同样的共用列。测试：Playwright“VPN connection list rounds rates and lines up its columns across rows”。
 - **测试**：`src/tests.rs`（规则集进配置和工作目录、原生配置引用、校验与占用保护、导入后删除上传、经出口下载）、`test-model.test.js`（文件识别、文件名、片段）、Playwright“VPN rule sets and local cores go through the plugin file areas”与“VPN control API refreshes connections in place…”。
 
-### 4.5 卡片显示策略组实际选用的节点（`0.17.1`）
+### 4.5 卡片显示策略组实际选用的节点（`0.17.1`，热升级兼容 `0.17.2`）
 
-- 有策略组的分享链接导入（如订阅套用 `select_auto` 生成的 Proxy / Auto），应用时 `applied_<key>` 除 `node`（`nodes[selected]`，订阅套用后为第 0 个）外还记下主策略组 `group`：`groups` 的第一个，即生成配置最终规则（Mihomo `MATCH`、sing-box `route.final`）的去向。没有策略组的单节点导入、原生配置和 Xray 不记，行为不变。
+- 有策略组的分享链接导入（如订阅套用 `select_auto` 生成的 Proxy / Auto），应用时 `applied_<key>` 除 `node`（`nodes[selected]`，订阅套用后为第 0 个）外还记下主策略组 `group`：`groups` 的第一个，即生成配置最终规则（Mihomo `MATCH`、sing-box `route.final`）的去向。没有策略组的导入（单节点、Xray）记 `group: ""`（`0.17.2` 起），原生配置不记，行为都不变。
+- 热升级兼容（`0.17.2`）：`0.17.1` 之前的应用写下的 `applied_<key>` 没有 `group` 字段。`inspect` 遇到这种记录（有 `node`、核心是 Mihomo / sing-box / Xray）时，从运行中计划的 `config_secret` 读已保存的配置，用 `coreconf::primary_group` 解析主策略组，再照常读控制 API。所以热升级后不用重新应用，卡片也显示实时节点；下次应用写下 `group`，之后不再读配置。已保存的配置在上次应用后改过时，核心里没有这个组，控制 API 返回 404，卡片退回应用时的 `node`。策略组名可以是中文和 Emoji，百分号编码后的控制 API URL 常超过 64 字节，需要宿主按 URL 自己的上限（4096 字节）检查（v0.7.0 起的宿主）。
 - `inspect` 在出口已应用、核心开了控制 API 时，从主策略组起逐级读 `GET /proxies/<name>`（每级 ≤ 1 MiB、2 s 超时，最多 8 级），沿 `now` 解析到最终节点：`{name, type, group, path, live: true}`，`path` 是经过的策略组（如 `["Proxy","Auto"]`），`type` 换成页面的协议名（`Shadowsocks` → `ss`）。`load-balance` 没有单一选择，停在该组；组间成环时停在回头的那一组。核心不可达、超时或返回非 200 时退回应用时的 `node`。
 - 页面每 15 秒的 `inspect` 原地更新卡片和详情里的“节点”（`节点 · 协议 · 策略组 Proxy → Auto`）；控制 API 面板切换节点成功后立即重读一次，不等下一轮。
-- 测试：`inspect_names_the_node_the_strategy_groups_chose`、`inspect_keeps_the_applied_node_without_strategy_groups`（`src/tests.rs`），`test-model.test.js` 的 `nodeLabel`，`dashboard.spec.js` 的 VPN 页面用例（卡片显示 PROXY → AUTO 的落点，切换后立即更新）。
+- 测试：`inspect_names_the_node_the_strategy_groups_chose`、`inspect_keeps_the_applied_node_without_strategy_groups`、`inspect_resolves_the_group_of_a_record_from_before_0_17_1`（`src/tests.rs`），`test-model.test.js` 的 `nodeLabel`，`dashboard.spec.js` 的 VPN 页面用例（卡片显示 PROXY → AUTO 的落点，切换后立即更新）。
 
 ## 5. 风险
 
