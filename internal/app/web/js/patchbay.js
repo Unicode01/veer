@@ -391,7 +391,10 @@
     shell.create.addEventListener('click', () => startCreate(configForTab(app.state.activeTab)));
     // Page-level actions sit in the header; managed networks add their runtime tools beside "create".
     shell.networkTools = node('div', { className: 'page-heading-tools', children: ['managedNetworkRuntimeStatusBtn', 'repairManagedNetworkRuntimeBtn', 'reloadManagedNetworkRuntimeBtn'].map((id) => app.$(id)).filter(Boolean) });
-    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.create] }));
+    // The devices page's cleanup (docs/DEVICES.md 9.5) likewise.
+    shell.deviceTools = app.$('devicesTools') || node('div');
+    shell.deviceTools.classList.add('page-heading-tools');
+    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.create] }));
     shell.content.appendChild(shell.heading);
     Array.from(root.children).forEach((child) => {
       if (child === shell.sidebar || child === oldHeader) return;
@@ -486,6 +489,7 @@
     shell.heading.hidden = tab.startsWith('plugin-');
     shell.create.hidden = !cfg || (tab === 'managed-networks' && selectedNetworkID > 0);
     shell.networkTools.hidden = tab !== 'managed-networks' || selectedNetworkID > 0;
+    shell.deviceTools.hidden = tab !== 'devices';
     if (cfg) shell.create.textContent = text('patchbay.create.' + cfg.state);
     renderNav();
     if (cfg) {

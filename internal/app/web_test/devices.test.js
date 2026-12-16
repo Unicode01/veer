@@ -133,6 +133,31 @@ test('device actions follow the table, the policy and the managed networks', () 
   assert.deepEqual([...app.deviceActions({ ...plain, addresses: ['fe80::1'] }, { enabled: false, networks })], []);
 });
 
+test('device records the daemon marks removable get a delete action last', () => {
+  const app = loadDevices();
+  const networks = [{ id: 3, name: 'LAN', bridge: 'br-lan', enabled: true, ipv4_enabled: true }];
+  const offline = { mac: '02:00:00:00:00:0c', interface: '', addresses: [], online: false, sources: ['table', 'lease'], lease: { interface: 'br-lan', address: '192.168.1.50' } };
+  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: true, networks })], ['limit', 'block', 'reserve', 'remove']);
+  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: false, networks: [] })], ['remove'], 'the table off: the stored record still goes');
+  // The daemon decides: no flag (an older daemon), false, or a truthy non-boolean keep it.
+  for (const removable of [undefined, false, 'true', 1]) {
+    assert.deepEqual([...app.deviceActions({ ...offline, removable }, { enabled: false, networks: [] })], [], String(removable));
+  }
+});
+
+test('the automatic cleanup offers off and fixed days, and keeps a value set elsewhere', () => {
+  const app = loadDevices();
+  app.t = (key, vars) => (vars ? key + ':' + vars.count : key);
+  const values = (current) => [...app.deviceAutoCleanupOptions(current).map((o) => o.value)];
+  assert.deepEqual(values(30), ['0', '7', '14', '30', '60', '90', '180', '365']);
+  assert.deepEqual(values(45), ['0', '7', '14', '30', '45', '60', '90', '180', '365']);
+  assert.deepEqual(values(3650), ['0', '7', '14', '30', '60', '90', '180', '365', '3650']);
+  for (const bad of [undefined, null, -1, 2.5, 'x']) assert.deepEqual(values(bad), ['0', '7', '14', '30', '60', '90', '180', '365'], String(bad));
+  const options = app.deviceAutoCleanupOptions(30);
+  assert.equal(options[0].label, 'devices.autoCleanup.off');
+  assert.equal(options[3].label, 'devices.autoCleanup.days:30');
+});
+
 test('device policy badges', () => {
   const app = loadDevices();
   assert.equal(app.devicePolicyState({ mac: 'x' }), null);

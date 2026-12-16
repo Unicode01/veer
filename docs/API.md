@@ -406,8 +406,11 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/devices`：路由器知道的 LAN 终端（按 MAC），合并终端表、邻居表、DHCPv4 租约和保留地址，带计数、限速和断流状态。
 - `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
 - `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
+- `DELETE /api/devices/{mac}`：删除一台离线终端的记录（没有限速、断流和固定 IP 的）。
+- `POST /api/devices/cleanup`：删除所有这样的离线终端的记录，可按离线天数筛选。
+- `GET`、`PUT /api/devices/settings`：离线终端自动清理的天数（默认 30，0 为关闭）。
 
-需要配置 `device_table: true`，见第 11 节和 [DEVICES.md](DEVICES.md)。
+限速和断流需要配置 `device_table: true`，删除记录和清理不需要，见第 11 节和 [DEVICES.md](DEVICES.md)。
 
 ### 统计
 
@@ -2015,7 +2018,7 @@ perf report
 
 ## 11. 终端表接口
 
-终端表按 MAC 地址记录 LAN 上的终端，在 TC 数据面里按终端计数、限速和断流，只管经路由器上网的 IPv4 Egress NAT 流量。它要配置 `device_table: true`（启动时读取）；设计、范围和限制见 [DEVICES.md](DEVICES.md)。读接口在只读模式下照常，写接口返回 423。错误响应和其他接口一样是 `{"error": "..."}`。
+终端表按 MAC 地址记录 LAN 上的终端，在 TC 数据面里按终端计数、限速和断流，只管经路由器上网的 IPv4 Egress NAT 流量。计数、限速和断流要配置 `device_table: true`（启动时读取），列表、删除记录和清理不需要；设计、范围和限制见 [DEVICES.md](DEVICES.md)。读接口在只读模式下照常，写接口返回 423。错误响应和其他接口一样是 `{"error": "..."}`。
 
 ### 11.1 获取终端列表
 
@@ -2049,9 +2052,11 @@ perf report
       "blocked": false,
       "connections": 37,
       "first_seen": "2026-12-13T02:10:00Z",
-      "last_seen": "2026-12-13T03:41:07Z"
+      "last_seen": "2026-12-13T03:41:07Z",
+      "removable": false
     }
-  ]
+  ],
+  "cleanup": { "auto_cleanup_days": 30, "removable": 12 }
 }
 ```
 
@@ -2068,6 +2073,7 @@ perf report
 - `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
 - 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
 - `sampled_at_ms` 是读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。算速率时用两次列表的计数差除以两次 `sampled_at_ms` 的差，不要用客户端收到响应的时间。
+- `removable` 表示这台终端的记录能不能删（11.4）：有记录、离线、没有限速和断流、没有固定 IP。列表顶层的 `cleanup` 是 `{"auto_cleanup_days": 30, "removable": 12}`：自动清理的天数设置和现在能删的终端数。
 - 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
 
 ### 11.2 设置终端策略
@@ -2096,6 +2102,36 @@ perf report
 `DELETE /api/devices/{device}/policy`
 
 清掉该终端的限速和断流，终端和计数保留。成功返回 200 和该终端的对象。`{device}` 同 11.2；终端不在表里返回 404，终端表没有开启返回 409。
+
+### 11.4 删除终端记录
+
+`DELETE /api/devices/{mac}`
+
+删掉一台终端的记录：数据库里的那一行（策略、累计计数、首次和最后见到的时间），终端表开着时还有内存里的终端和它在 eBPF map 里的条目。它再上线时重新登记，计数从 0 开始；DHCPv4 租约不动，租约到期前它仍在列表里。终端表关着时也能用，删的是数据库里的行。
+
+只能删同时满足这几条的终端：有记录（`sources` 里有 `table`）、离线、没有限速和断流、没有 DHCPv4 保留地址。`{mac}` 只接受 MAC 地址（格式同 11.2），不接受 IP 地址。
+
+成功返回 200：`{"removed": ["aa:bb:cc:dd:ee:ff"], "count": 1}`。
+
+| 状态 | 情况 |
+|---|---|
+| 400 | MAC 格式不对、不是单播地址，或者给的是 IP 地址 |
+| 404 | 这台终端没有记录 |
+| 409 | 终端在线；有限速或断流；有保留地址。错误信息说明是哪一条 |
+
+`/api/devices/{mac}` 的其他方法返回 405。
+
+### 11.5 清理离线终端
+
+`POST /api/devices/cleanup`
+
+请求体可省略，或 `{"offline_days": 7}`（0 到 3650）。删掉所有能删的终端（11.4 的条件）；`offline_days` 大于 0 时只删最后见到（`last_seen`，没有时 `first_seen`）早于这么多天以前的。返回 200 和 `{"removed": [...], "count": n}`。`offline_days` 不合法、请求体不是 JSON 对象返回 400。
+
+### 11.6 自动清理的设置
+
+`GET /api/devices/settings` 返回 `{"auto_cleanup_days": 30}`；`PUT /api/devices/settings` 的请求体同样，字段必填，0 到 3650 的整数，返回保存后的值。
+
+daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多天的终端的记录，条件同 11.5。默认 30 天，0 为关闭。只读模式不影响自动清理。见 [DEVICES.md](DEVICES.md) 第 9 节。
 
 ## 对接建议
 

@@ -215,6 +215,12 @@
 .page-heading-tools { display: flex; align-items: center; gap: 8px; }
 .patchbay .page-heading-tools button { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); font-weight: 500; }
 .patchbay .page-heading-tools button:hover { background: var(--surface-2); }
+.patchbay .page-heading-tools button:disabled { cursor: not-allowed; opacity: .6; }
+.patchbay .page-heading-tools button:disabled:hover { background: var(--surface); }
+/* Devices: the automatic cleanup as a quiet labelled select beside "clean up offline". */
+.devices-cleanup-setting { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: var(--fs-md); white-space: nowrap; }
+.patchbay .devices-cleanup-setting select { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); cursor: pointer; }
+.patchbay .devices-cleanup-setting select:disabled { cursor: not-allowed; opacity: .6; }
 @media (max-width: 679px) {
     .page-heading-actions { flex-wrap: wrap; }
 }

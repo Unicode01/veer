@@ -1276,7 +1276,7 @@ let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
 let list = host.call("devices.list", json!([]))?;
 ```
 
-- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`sampled_at_ms`、`devices`），字段见 [API.md](API.md) 第 11.1 节：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。不带连接数（`connections`）：数连接要扫数据面流表，只给面板按需用。
+- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`sampled_at_ms`、`devices`、`cleanup`），字段见 [API.md](API.md) 第 11.1 节（终端的 `removable` 和列表的 `cleanup` 是后来加的字段，旧宿主上没有）：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。不带连接数（`connections`）：数连接要扫数据面流表，只给面板按需用。
 - 需要 `devices.read` 权限。清单里有 LAN 上每台设备的 MAC、地址和主机名，这个权限不随其他权限附带。
 - 没有对应的事件，要跟踪变化的插件按需调用。调用会让内核确认 LAN 接口上过期的邻居，整个进程 30 秒最多一次，与 API 一起算。
 - 不需要额外的 feature；SDK 契约版本 26 起提供。

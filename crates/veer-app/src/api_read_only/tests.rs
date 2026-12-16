@@ -225,7 +225,7 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     let rec = f.tcp("GET", "/api/rules", "");
     assert_eq!(rec.code(), 200, "{}", rec.body_string());
     assert_eq!(rec.result_header().get(READ_ONLY_HEADER), "1");
-    for (method, path) in [("POST", "/api/rules"), ("PUT", "/api/rules"), ("DELETE", "/api/rules?id=1"), ("POST", "/api/rules/toggle?id=1"), ("POST", "/api/dataplane/flows/evict"), ("PUT", "/api/plugins/state"), ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy"), ("DELETE", "/api/devices/192.168.1.50/policy")] {
+    for (method, path) in [("POST", "/api/rules"), ("PUT", "/api/rules"), ("DELETE", "/api/rules?id=1"), ("POST", "/api/rules/toggle?id=1"), ("POST", "/api/dataplane/flows/evict"), ("PUT", "/api/plugins/state"), ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy"), ("DELETE", "/api/devices/192.168.1.50/policy"), ("DELETE", "/api/devices/aa:bb:cc:dd:ee:01"), ("POST", "/api/devices/cleanup"), ("PUT", "/api/devices/settings")] {
         let rec = f.tcp(method, path, "{}");
         assert!(is_refusal(&rec), "{method} {path}: {} {}", rec.code(), rec.body_string());
         assert_eq!(rec.result_header().get(READ_ONLY_HEADER), "1");
@@ -234,6 +234,7 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     // Validation changes nothing.
     assert_ne!(f.tcp("POST", "/api/rules/validate", "{}").code(), 423);
     assert_eq!(f.tcp("GET", "/api/devices", "").code(), 200, "reads go on");
+    assert_ne!(f.tcp("GET", "/api/devices/settings", "").code(), 423, "the cleanup setting is a read");
     assert_eq!(f.tcp("GET", "/api/kernel/memory", "").code(), 200, "the kernel memory view is a read");
     // The session view tells the panel.
     let view: WebSessionView = json::from_slice(f.tcp("GET", "/api/auth/session", "").body()).unwrap();

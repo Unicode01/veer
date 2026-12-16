@@ -725,6 +725,8 @@ impl ProcessManager {
                 }
             }
         }
+        // Hourly, on a pass that runs anyway (docs/DEVICES.md 9.4).
+        self.auto_clean_devices(Instant::now());
         true
     }
 }

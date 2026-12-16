@@ -52,6 +52,13 @@ pub const TERMINAL_UP: usize = 0;
 pub const TERMINAL_DOWN: usize = 1;
 
 /// Neighbour states that are not a device (linux/neighbour.h).
+/// The default of the automatic cleanup (docs/DEVICES.md 9.4): devices
+/// offline for longer than this many days lose their record; 0 turns it off.
+pub const DEVICE_AUTO_CLEANUP_DEFAULT_DAYS: u32 = 30;
+/// The longest offline time the automatic cleanup accepts, in days.
+pub const DEVICE_AUTO_CLEANUP_MAX_DAYS: u32 = 3650;
+/// The store's name of the automatic cleanup setting.
+pub const DEVICE_SETTING_AUTO_CLEANUP_DAYS: &str = "auto_cleanup_days";
 pub const NUD_INCOMPLETE: i32 = 0x01;
 pub const NUD_FAILED: i32 = 0x20;
 
@@ -239,6 +246,9 @@ pub enum DeviceTableError {
     NotFound(String),
     /// 409.
     Disabled,
+    /// 409: the request does not fit the device's state (it is online, has
+    /// a policy or a reservation).
+    Conflict(String),
     /// 507.
     Full,
     /// 500.
@@ -250,7 +260,7 @@ impl DeviceTableError {
         match self {
             DeviceTableError::Invalid(_) => 400,
             DeviceTableError::NotFound(_) => 404,
-            DeviceTableError::Disabled => 409,
+            DeviceTableError::Disabled | DeviceTableError::Conflict(_) => 409,
             DeviceTableError::Full => 507,
             DeviceTableError::Internal(_) => 500,
         }
@@ -258,7 +268,7 @@ impl DeviceTableError {
 
     pub fn message(&self) -> String {
         match self {
-            DeviceTableError::Invalid(text) | DeviceTableError::NotFound(text) | DeviceTableError::Internal(text) => text.clone(),
+            DeviceTableError::Invalid(text) | DeviceTableError::NotFound(text) | DeviceTableError::Conflict(text) | DeviceTableError::Internal(text) => text.clone(),
             DeviceTableError::Disabled => "the device table is off (config device_table)".into(),
             DeviceTableError::Full => format!("the device table is full: all {DEVICE_TABLE_CAPACITY} devices have a policy"),
         }
@@ -374,6 +384,9 @@ pub struct DeviceView {
     /// The flow entries a policy write that blocked the device removed
     /// (docs/DEVICES.md 8.2); only when it did evict.
     pub evicted: Option<u64>,
+    /// Whether its record may be removed (docs/DEVICES.md 9.1): it has one,
+    /// is offline, has no policy and no reservation.
+    pub removable: bool,
 }
 
 /// The DHCPv4 lease a device holds.
@@ -423,6 +436,7 @@ impl DeviceView {
             "blocked": self.policy.blocked,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
+            "removable": self.removable,
         });
         if let Some(connections) = self.connections {
             out["connections"] = serde_json::json!(connections);
@@ -471,6 +485,18 @@ pub struct DeviceList {
     /// When the connections were counted, Unix milliseconds; 0 when the
     /// list did not count them (7.4).
     pub connections_sampled_at_ms: i64,
+    /// The cleanup's setting and what it would remove now (docs/DEVICES.md
+    /// 9.4); only in the daemon's list.
+    pub cleanup: Option<DeviceCleanupView>,
+}
+
+/// `cleanup` of `GET /api/devices`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCleanupView {
+    /// Days offline after which a record goes; 0: no automatic cleanup.
+    pub auto_cleanup_days: u32,
+    /// The devices a cleanup would remove now.
+    pub removable: usize,
 }
 
 impl DeviceList {
@@ -484,7 +510,48 @@ impl DeviceList {
         if self.connections_sampled_at_ms > 0 {
             out["connections_sampled_at_ms"] = serde_json::json!(self.connections_sampled_at_ms);
         }
+        if let Some(cleanup) = self.cleanup {
+            out["cleanup"] = serde_json::json!({"auto_cleanup_days": cleanup.auto_cleanup_days, "removable": cleanup.removable});
+        }
         out
+    }
+}
+
+/// Why a device's record may not be removed (docs/DEVICES.md 9.1), None
+/// when it may: it must have a record, be offline and have neither a policy
+/// nor a static IP reservation.
+pub fn removal_refusal(view: &DeviceView) -> Option<DeviceTableError> {
+    let mac = format_mac(&view.mac);
+    if !view.sources.contains(&DEVICE_SOURCE_TABLE) {
+        return Some(DeviceTableError::NotFound(format!("device {mac} has no record in the device table")));
+    }
+    if view.online {
+        return Some(DeviceTableError::Conflict(format!("device {mac} is online; only offline devices can be removed")));
+    }
+    if view.policy.is_set() {
+        return Some(DeviceTableError::Conflict(format!("device {mac} has a rate limit or a block; clear its policy first")));
+    }
+    if let Some(reservation) = &view.reservation {
+        return Some(DeviceTableError::Conflict(format!("device {mac} has a static IP reservation on {}; remove the reservation first", reservation.interface)));
+    }
+    None
+}
+
+/// When a device was last seen, Unix seconds: `last_seen`, else
+/// `first_seen`, else 0.
+pub fn view_last_seen(view: &DeviceView) -> i64 {
+    [&view.last_seen, &view.first_seen].into_iter().map(|text| parse_unix(text)).find(|&sec| sec > 0).unwrap_or(0)
+}
+
+/// What a removal did: the devices whose record went, by MAC.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceRemoval {
+    pub removed: Vec<[u8; 6]>,
+}
+
+impl DeviceRemoval {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"removed": self.removed.iter().map(format_mac).collect::<Vec<_>>(), "count": self.removed.len()})
     }
 }
 
@@ -609,17 +676,27 @@ impl DeviceTableState {
             self.devices.values().filter(|e| !e.policy.is_set() && e.index != 0).map(|e| (e.last_seen, e.index, e.mac)).collect();
         candidates.sort();
         for (_, index, mac) in candidates.into_iter().take(count) {
-            if let Err(err) = self.map_op("recycle", |maps| {
+            self.forget("recycle", mac, index);
+        }
+    }
+
+    /// Takes one device out: `terminal_ids` first, then its state and
+    /// counters; its index joins the end of the free queue, so it waits
+    /// [`DEVICE_RECYCLE_RESERVE`] registrations before it is used again.
+    fn forget(&mut self, what: &str, mac: [u8; 6], index: u32) {
+        if index != 0 {
+            if let Err(err) = self.map_op(what, |maps| {
                 maps.delete_id(&mac)?;
                 maps.write_state(index, &TerminalStateValue::default())?;
                 maps.clear_stats(index)
             }) {
                 log::printf!("{}", err.message());
             }
-            self.devices.remove(&mac);
             self.owners[index as usize] = None;
             self.free.push_back(index);
         }
+        self.devices.remove(&mac);
+        self.full_logged = false;
     }
 
     /// Adds a device: its state, then its id, so an index in `terminal_ids`
@@ -879,7 +956,7 @@ impl DeviceTable {
         let sampled_at_ms = unix_now_ms();
         let totals = st.read_totals(now);
         let devices = st.devices.values().map(|entry| st.view(entry, totals.get(&entry.mac).copied().unwrap_or_default(), &neighbours)).collect();
-        Ok(DeviceList { enabled: true, devices, sampled_at_ms, connections_sampled_at_ms: 0 })
+        Ok(DeviceList { enabled: true, devices, sampled_at_ms, ..Default::default() })
     }
 
     fn resolve(st: &DeviceTableState, net: &dyn DeviceNetwork, device: DeviceRef) -> Result<[u8; 6], DeviceTableError> {
@@ -954,6 +1031,40 @@ impl DeviceTable {
         }
         let neighbours = st.neighbour_index(net);
         Ok(st.view(&entry, totals, &neighbours))
+    }
+
+    /// Removes the records of `macs` (docs/DEVICES.md 9): the store's rows,
+    /// then, with the table on, the devices and their map entries. A device
+    /// that has a policy by now stays. The devices removed, by MAC.
+    pub fn remove(&self, macs: &[[u8; 6]]) -> Result<DeviceRemoval, DeviceTableError> {
+        let internal = |what: &str, err: anyhow::Error| DeviceTableError::Internal(format!("{what}: {err:#}"));
+        let mut st = self.state.lock();
+        let stored: BTreeMap<[u8; 6], DevicePolicy> = match (&self.db, self.enabled) {
+            (Some(db), false) => {
+                let records = veer_store::get_devices(db).map_err(|err| internal("read devices", err))?;
+                records.iter().filter_map(|record| Some((parse_mac(&record.mac)?, record_policy(record)))).collect()
+            }
+            _ => BTreeMap::new(),
+        };
+        let removed: Vec<[u8; 6]> = macs
+            .iter()
+            .copied()
+            .filter(|mac| match (self.enabled, st.devices.get(mac), stored.get(mac)) {
+                (true, Some(entry), _) => !entry.policy.is_set(),
+                (false, _, Some(policy)) => !policy.is_set(),
+                _ => false,
+            })
+            .collect();
+        if let Some(db) = &self.db {
+            veer_store::delete_devices(db, &removed.iter().map(format_mac).collect::<Vec<_>>()).map_err(|err| internal("delete devices", err))?;
+        }
+        if self.enabled {
+            for mac in &removed {
+                let index = st.devices.get(mac).map(|entry| entry.index).unwrap_or(0);
+                st.forget("remove", *mac, index);
+            }
+        }
+        Ok(DeviceRemoval { removed })
     }
 
     /// Every device as the store keeps it, counters read now.
@@ -1102,7 +1213,7 @@ impl crate::procmgr::ProcessManager {
         if let Some(table) = self.enabled_device_table() {
             self.attach_device_table_maps(table);
         }
-        let mut list = self.inventory_list(true)?;
+        let mut list = self.inventory_with_cleanup(true)?;
         if connections {
             self.attach_device_connections(&mut list);
         }
@@ -1173,6 +1284,111 @@ impl crate::procmgr::ProcessManager {
         }
         let view = table.delete_policy(host_device_network().as_ref(), device)?;
         Ok(self.inventory_view(view))
+    }
+
+    /// The table, or the store alone when the manager has none.
+    fn device_records<T>(&self, op: impl FnOnce(&DeviceTable) -> T) -> T {
+        match &self.device_table {
+            Some(table) => op(table),
+            None => op(&DeviceTable::new(false, self.db.clone())),
+        }
+    }
+
+    /// The inventory with the cleanup's setting and count (docs/DEVICES.md
+    /// 9.5).
+    fn inventory_with_cleanup(&self, confirm: bool) -> Result<DeviceList, DeviceTableError> {
+        let mut list = self.inventory_list(confirm)?;
+        list.cleanup = Some(DeviceCleanupView { auto_cleanup_days: self.device_auto_cleanup_days(), removable: list.devices.iter().filter(|view| view.removable).count() });
+        Ok(list)
+    }
+
+    /// `DELETE /api/devices/{mac}` (docs/DEVICES.md 9.2): the record of an
+    /// offline device without a policy or a reservation.
+    pub fn remove_device(&self, device: &str) -> Result<DeviceRemoval, DeviceTableError> {
+        let mac = match parse_device_ref(device)? {
+            DeviceRef::Mac(mac) => mac,
+            DeviceRef::Ip(_) => return Err(DeviceTableError::Invalid("give the device's MAC address: an offline device has no address on the LAN".into())),
+        };
+        if let Some(table) = self.enabled_device_table() {
+            self.attach_device_table_maps(table);
+        }
+        let list = self.inventory_list(false)?;
+        let Some(view) = list.devices.iter().find(|view| view.mac == mac) else {
+            return Err(DeviceTableError::NotFound(format!("device {} has no record in the device table", format_mac(&mac))));
+        };
+        if let Some(refusal) = removal_refusal(view) {
+            return Err(refusal);
+        }
+        let removal = self.device_records(|table| table.remove(&[mac]))?;
+        if removal.removed.is_empty() {
+            // A policy came in meanwhile.
+            return Err(DeviceTableError::Conflict(format!("device {} has a rate limit or a block; clear its policy first", format_mac(&mac))));
+        }
+        Ok(removal)
+    }
+
+    /// `POST /api/devices/cleanup` (docs/DEVICES.md 9.3) and the automatic
+    /// cleanup (9.4): every removable device, or with `offline_days` only
+    /// those last seen more than that many days ago.
+    pub fn clean_offline_devices(&self, offline_days: u32, confirm: bool) -> Result<DeviceRemoval, DeviceTableError> {
+        if let Some(table) = self.enabled_device_table() {
+            self.attach_device_table_maps(table);
+        }
+        let list = self.inventory_list(confirm)?;
+        let cutoff = unix_now() - i64::from(offline_days) * 86_400;
+        let macs: Vec<[u8; 6]> = list.devices.iter().filter(|view| view.removable && (offline_days == 0 || view_last_seen(view) <= cutoff)).map(|view| view.mac).collect();
+        if macs.is_empty() {
+            return Ok(DeviceRemoval::default());
+        }
+        self.device_records(|table| table.remove(&macs))
+    }
+
+    /// The automatic cleanup's offline days: the stored setting, else
+    /// [`DEVICE_AUTO_CLEANUP_DEFAULT_DAYS`].
+    pub fn device_auto_cleanup_days(&self) -> u32 {
+        let mut cached = self.device_inventory.auto_cleanup_days();
+        if let Some(days) = *cached {
+            return days;
+        }
+        let Some(db) = &self.db else { return DEVICE_AUTO_CLEANUP_DEFAULT_DAYS };
+        let days = match veer_store::get_device_setting(db, DEVICE_SETTING_AUTO_CLEANUP_DAYS) {
+            Ok(Some(days)) => days.clamp(0, i64::from(DEVICE_AUTO_CLEANUP_MAX_DAYS)) as u32,
+            Ok(None) => DEVICE_AUTO_CLEANUP_DEFAULT_DAYS,
+            Err(err) => {
+                // Not kept: the next read tries the store again.
+                log::printf!("devices: read the cleanup setting: {err:#}");
+                return DEVICE_AUTO_CLEANUP_DEFAULT_DAYS;
+            }
+        };
+        *cached = Some(days);
+        days
+    }
+
+    /// `PUT /api/devices/settings`.
+    pub fn put_device_auto_cleanup_days(&self, days: u32) -> Result<u32, DeviceTableError> {
+        let Some(db) = &self.db else { return Err(DeviceTableError::Internal("no store for the device settings".into())) };
+        veer_store::set_device_setting(db, DEVICE_SETTING_AUTO_CLEANUP_DAYS, i64::from(days)).map_err(|err| DeviceTableError::Internal(format!("store device settings: {err:#}")))?;
+        *self.device_inventory.auto_cleanup_days() = Some(days);
+        Ok(days)
+    }
+
+    /// The monitor's part (docs/DEVICES.md 9.4): due an hour after the last
+    /// run, it removes the records of devices offline for longer than the
+    /// setting. It confirms stale neighbours like a list (at most every
+    /// 30 s for everyone), so a device that left is offline by the next run.
+    pub fn auto_clean_devices(&self, now: std::time::Instant) {
+        if !self.device_inventory.take_auto_cleanup(now) || (self.device_table.is_none() && self.db.is_none()) {
+            return;
+        }
+        let days = self.device_auto_cleanup_days();
+        if days == 0 {
+            return;
+        }
+        match self.clean_offline_devices(days, true) {
+            Ok(removal) if !removal.removed.is_empty() => log::printf!("devices: removed the records of {} devices offline for more than {days} days", removal.removed.len()),
+            Ok(_) => {}
+            Err(err) => log::printf!("devices: automatic cleanup: {}", err.message()),
+        }
     }
 
     /// Stores every device (the daemon stops).

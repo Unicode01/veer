@@ -76,6 +76,43 @@ pub fn upsert_device(db: &dyn RuleStore, item: &DeviceRecord) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the stored rows of `macs`; how many there were.
+pub fn delete_devices(db: &Db, macs: &[String]) -> Result<usize> {
+    if macs.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.begin()?;
+    let deleted = (|| -> Result<usize> {
+        let mut count = 0;
+        for mac in macs {
+            count += tx.exec("DELETE FROM devices WHERE mac = ?", &[mac])?.rows_affected as usize;
+        }
+        Ok(count)
+    })();
+    match deleted {
+        Ok(count) => {
+            tx.commit()?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = tx.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// A setting of the device list (`device_settings`), None when unset.
+pub fn get_device_setting(db: &dyn RuleStore, name: &str) -> Result<Option<i64>> {
+    let rows = query_rows(db, "SELECT value FROM device_settings WHERE name = ?", &[&name], |row| row.int64(0))?;
+    Ok(rows.into_iter().next())
+}
+
+/// Writes a setting of the device list.
+pub fn set_device_setting(db: &dyn RuleStore, name: &str, value: i64) -> Result<()> {
+    db.exec("INSERT OR REPLACE INTO device_settings (name, value) VALUES (?, ?)", &[&name, &value])?;
+    Ok(())
+}
+
 /// Replaces every stored device with `items` in one transaction.
 pub fn replace_devices(db: &Db, items: &[DeviceRecord]) -> Result<()> {
     let tx = db.begin()?;
@@ -130,7 +167,15 @@ mod tests {
         assert_eq!(get_devices(&db).unwrap()[1].upload_kbps, 500);
         let c = record("aa:bb:cc:dd:ee:03", 3);
         replace_devices(&db, std::slice::from_ref(&c)).unwrap();
+        assert_eq!(get_devices(&db).unwrap(), vec![c.clone()]);
+        upsert_device(&db, &a).unwrap();
+        assert_eq!(delete_devices(&db, &[a.mac.clone(), "aa:bb:cc:dd:ee:09".into()]).unwrap(), 1);
+        assert_eq!(delete_devices(&db, &[]).unwrap(), 0);
         assert_eq!(get_devices(&db).unwrap(), vec![c]);
+        assert_eq!(get_device_setting(&db, "auto_cleanup_days").unwrap(), None);
+        set_device_setting(&db, "auto_cleanup_days", 30).unwrap();
+        set_device_setting(&db, "auto_cleanup_days", 0).unwrap();
+        assert_eq!(get_device_setting(&db, "auto_cleanup_days").unwrap(), Some(0));
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

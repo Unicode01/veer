@@ -2716,6 +2716,173 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await expect(triggers.first()).toBeEnabled();
 });
 
+test('devices page deletes an offline record, cleans up offline devices and sets the automatic cleanup', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const L = (cn, en) => (zh ? cn : en);
+  const base = { interface: 'br-lan', port: '', upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false };
+  let devices = [
+    Object.assign({}, base, { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10'], port: 'lan0', online: true, sources: ['table', 'neighbour'], connections: 4, removable: false }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0b', hostname: 'guest-phone', addresses: [], online: false, sources: ['table'], removable: true }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0c', hostname: 'tablet', addresses: [], online: false, sources: ['table', 'lease'], lease: { interface: 'br-lan', address: '192.168.1.50', expires_at: '2027-01-15T08:00:00Z' }, removable: true }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0d', hostname: 'tv', addresses: [], online: false, sources: ['table'], blocked: true, removable: false }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0e', hostname: 'random', addresses: [], online: false, sources: ['table'], removable: true })
+  ];
+  let days = 30;
+  let readOnly = '0';
+  let failSettings = false;
+  const writes = [];
+  const listJSON = () => ({ enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, devices, cleanup: { auto_cleanup_days: days, removable: devices.filter((d) => d.removable).length } });
+  await page.route('**/api/managed-networks', (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: listJSON(), headers: { 'X-Veer-Read-Only': readOnly } }));
+  await page.route(/\/api\/devices\/[^/?]+$/, (route) => {
+    const request = route.request();
+    const name = decodeURIComponent(new URL(request.url()).pathname.split('/')[3]);
+    const body = request.method() === 'GET' ? null : request.postDataJSON();
+    writes.push({ method: request.method(), name, body });
+    if (name === 'settings') {
+      if (failSettings) return route.fulfill({ status: 500, json: { error: 'store device settings: disk I/O error' } });
+      days = body.auto_cleanup_days;
+      return route.fulfill({ json: { auto_cleanup_days: days } });
+    }
+    if (name === 'cleanup') {
+      const removed = devices.filter((d) => d.removable).map((d) => d.mac);
+      devices = devices.filter((d) => !d.removable);
+      return route.fulfill({ json: { removed, count: removed.length } });
+    }
+    devices = devices.filter((d) => d.mac !== name);
+    return route.fulfill({ json: { removed: [name], count: 1 } });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
+  await expect(row('02:00:00:00:00:0a')).toBeVisible();
+  const menuOf = async (target) => {
+    await target.locator('.action-dropdown-trigger').click();
+    const items = target.locator('.action-dropdown-menu button');
+    await expect(items.first()).toBeVisible();
+    return items;
+  };
+
+  // The tools sit in the page header: a labelled select and one quiet button.
+  const heading = page.locator('.page-heading-actions');
+  const setting = heading.locator('#devicesAutoCleanup');
+  const clean = heading.getByRole('button', { name: L('清理离线', 'Clean Up Offline'), exact: true });
+  await expect(clean).toBeVisible();
+  await expect(clean).toBeEnabled();
+  await expect(setting).toHaveValue('30');
+  await expect(setting).toHaveAccessibleName(new RegExp('^' + L('离线自动清理', 'Auto clean-up')));
+  await expect(setting.locator('option')).toHaveText([L('关闭', 'Off'), L('7 天', '7 days'), L('14 天', '14 days'), L('30 天', '30 days'), L('60 天', '60 days'), L('90 天', '90 days'), L('180 天', '180 days'), L('365 天', '365 days')]);
+  const look = await page.evaluate(() => {
+    const button = document.getElementById('cleanOfflineDevicesBtn');
+    const select = document.getElementById('devicesAutoCleanup');
+    const style = (el) => { const s = getComputedStyle(el); return { height: el.getBoundingClientRect().height, background: s.backgroundColor, radius: s.borderTopLeftRadius }; };
+    return { button: style(button), select: style(select) };
+  });
+  expect(look.select.height).toBe(look.button.height);
+  expect(look.select.radius).toBe(look.button.radius);
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-cleanup-tools.png'), fullPage: true });
+
+  // Delete sits last in the menu, only on removable rows, and keeps the row height.
+  const heights = async () => page.locator('#devicesBody tr').evaluateAll((rows) => Object.fromEntries(rows.map((r) => [r.dataset.mac, Math.round(r.getBoundingClientRect().height)])));
+  const before = await heights();
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('删除', 'Delete')]);
+  await page.keyboard.press('Escape');
+  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await page.keyboard.press('Escape');
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
+  await page.keyboard.press('Escape');
+
+  // A cancelled confirmation writes nothing; a confirmed one deletes the record.
+  const remove = (await menuOf(row('02:00:00:00:00:0b'))).filter({ hasText: L('删除', 'Delete') });
+  await expect(remove).toHaveCSS('color', await page.evaluate(() => { const p = document.createElement('i'); p.style.color = 'var(--danger)'; document.body.appendChild(p); const c = getComputedStyle(p).color; p.remove(); return c; }));
+  await remove.click();
+  await expect(page.locator('#confirmModal')).toBeVisible();
+  await expect(page.locator('#confirmTitle')).toHaveText(L('删除终端记录', 'Delete device record'));
+  await expect(page.locator('#confirmMessage')).toContainText('guest-phone');
+  await expect(page.locator('#confirmMessage')).not.toContainText(L('租约', 'lease'));
+  await page.locator('#confirmCancelBtn').click();
+  await expect(page.locator('#confirmModal')).toBeHidden();
+  expect(writes).toHaveLength(0);
+  await (await menuOf(row('02:00:00:00:00:0b'))).filter({ hasText: L('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(L('删除', 'Delete'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'DELETE', name: '02:00:00:00:00:0b', body: null });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已删除 guest-phone 的记录', 'Deleted the record of guest-phone'));
+  await expect(row('02:00:00:00:00:0b')).toHaveCount(0);
+  const after = await heights();
+  delete before['02:00:00:00:00:0b'];
+  expect(after).toEqual(before);
+  // A device still holding a lease says it stays listed until the lease ends.
+  await (await menuOf(row('02:00:00:00:00:0c'))).filter({ hasText: L('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText(L('DHCP 租约到期前', 'DHCP lease expires'));
+  await page.locator('#confirmCancelBtn').click();
+  expect(writes).toHaveLength(0);
+
+  // Clean up offline: the count of the last list, the lease note, one write.
+  await clean.click();
+  await expect(page.locator('#confirmTitle')).toHaveText(L('清理离线终端', 'Clean up offline devices'));
+  await expect(page.locator('#confirmMessage')).toContainText(L('删除 2 台离线终端', 'records of 2 offline devices'));
+  await expect(page.locator('#confirmMessage')).toContainText(L('其中 1 台', '1 of them'));
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(L('清理', 'Clean Up'));
+  await page.screenshot({ path: testInfo.outputPath('devices-cleanup-confirm.png') });
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'POST', name: 'cleanup', body: {} });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已清理 2 台离线终端的记录', 'Cleaned up the records of 2 offline devices'));
+  await expect(page.locator('#devicesBody tr')).toHaveCount(2);
+  // Nothing left to clean: the button goes, the setting stays.
+  await expect(clean).toBeHidden();
+  await expect(setting).toBeVisible();
+
+  // The setting saves on change; "off" is 0.
+  await setting.selectOption('7');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 7 } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('离线超过 7 天', 'offline for more than 7 days'));
+  // A failed save says so and puts the stored value back.
+  failSettings = true;
+  await setting.selectOption('90');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 90 } });
+  await expect(page.locator('.toast-error').last()).toContainText('disk I/O error');
+  await expect(setting).toHaveValue('7');
+  failSettings = false;
+  // The browser logs that 500; nothing else.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  await setting.selectOption('0');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 0 } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已关闭离线自动清理', 'Auto clean-up is off'));
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(setting).toHaveValue('0');
+
+  // Read-only: both tools off with the reason; nothing is written.
+  devices.push(Object.assign({}, base, { mac: '02:00:00:00:00:0f', hostname: 'old', addresses: [], online: false, sources: ['table'], removable: true }));
+  readOnly = '1';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  await expect(clean).toBeVisible();
+  await expect(clean).toBeDisabled();
+  await expect(clean).toHaveAttribute('title', L('只读模式下不能修改', 'Read-only mode: changes are off'));
+  await expect(setting).toBeDisabled();
+  await expectReadableThemes(page, page.locator('.page-heading'));
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  readOnly = '0';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(clean).toBeEnabled();
+  await expect(setting).toBeEnabled();
+  expect(writes).toHaveLength(0);
+
+  // Only the devices page shows them.
+  await navigatePage(page, 'rules');
+  await expect(page.locator('#devicesTools')).toBeHidden();
+  await navigatePage(page, 'devices');
+  await expect(page.locator('#devicesTools')).toBeVisible();
+});
+
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/rules', async (route) => {

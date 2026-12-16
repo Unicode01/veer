@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::device_table::{DeviceCounters, DevicePolicy};
+use crate::device_table::{removal_refusal, view_last_seen, DeviceCleanupView, DeviceCounters, DeviceLease, DevicePolicy, DeviceReservation, DEVICE_SOURCE_LEASE, DEVICE_SOURCE_TABLE};
 use crate::managed_network_runtime::{ManagedNetworkDHCPv4Config, ManagedNetworkDHCPv4LeaseRecord};
 use veer_managednet::DHCPv4Reservation;
 
@@ -319,14 +319,40 @@ fn counted_connections_serve_five_seconds_and_a_failed_count_is_not_kept() {
 
 #[test]
 fn the_list_json_has_the_sample_times() {
-    let list = DeviceList { enabled: true, devices: vec![DeviceView { mac: A, connections: Some(2), ..Default::default() }, DeviceView { mac: B, ..Default::default() }], sampled_at_ms: 1_700_000_000_123, connections_sampled_at_ms: 0 };
+    let list = DeviceList { enabled: true, devices: vec![DeviceView { mac: A, connections: Some(2), ..Default::default() }, DeviceView { mac: B, ..Default::default() }], sampled_at_ms: 1_700_000_000_123, ..Default::default() };
     let json = list.to_json();
     assert_eq!(json["sampled_at_ms"], 1_700_000_000_123i64);
     assert!(json.get("connections_sampled_at_ms").is_none());
     assert_eq!(json["devices"][0]["connections"], 2);
     assert!(json["devices"][1].get("connections").is_none());
-    let json = DeviceList { connections_sampled_at_ms: 1_700_000_000_456, ..list }.to_json();
+    assert!(json.get("cleanup").is_none(), "only the daemon's list carries the cleanup");
+    let json = DeviceList { connections_sampled_at_ms: 1_700_000_000_456, cleanup: Some(DeviceCleanupView { auto_cleanup_days: 30, removable: 2 }), ..list }.to_json();
     assert_eq!(json["connections_sampled_at_ms"], 1_700_000_000_456i64);
+    assert_eq!(json["cleanup"], serde_json::json!({"auto_cleanup_days": 30, "removable": 2}));
+}
+
+#[test]
+fn a_record_is_removable_only_offline_without_a_policy_or_a_reservation() {
+    // docs/DEVICES.md 9.1, in the order the API reports the reasons.
+    let base = DeviceView { mac: A, sources: vec![DEVICE_SOURCE_TABLE], ..Default::default() };
+    assert_eq!(removal_refusal(&base), None);
+    assert_eq!(base.to_json()["removable"], false, "a view says so only once the inventory decided");
+    let refused = |view: DeviceView| removal_refusal(&view).map(|err| (err.status(), err.message()));
+    let (status, message) = refused(DeviceView { sources: vec![DEVICE_SOURCE_LEASE], ..base.clone() }).unwrap();
+    assert_eq!((status, message.contains("no record")), (404, true), "{message}");
+    let (status, message) = refused(DeviceView { online: true, policy: DevicePolicy { blocked: true, ..Default::default() }, ..base.clone() }).unwrap();
+    assert_eq!((status, message.contains("is online")), (409, true), "{message}");
+    let (status, message) = refused(DeviceView { policy: DevicePolicy { download_kbps: 1000, ..Default::default() }, ..base.clone() }).unwrap();
+    assert_eq!((status, message.contains("clear its policy")), (409, true), "{message}");
+    let reservation = Some(DeviceReservation { interface: "br-lan".into(), address: "192.168.1.20".into(), remark: String::new() });
+    let (status, message) = refused(DeviceView { reservation, ..base.clone() }).unwrap();
+    assert_eq!((status, message.contains("reservation on br-lan")), (409, true), "{message}");
+    // A lease does not keep the record: the device stays listed until it expires.
+    assert_eq!(refused(DeviceView { lease: Some(DeviceLease::default()), sources: vec![DEVICE_SOURCE_TABLE, DEVICE_SOURCE_LEASE], ..base.clone() }), None);
+    // Last seen, else first seen, else never.
+    assert_eq!(view_last_seen(&DeviceView { last_seen: "2026-12-13T03:41:07Z".into(), first_seen: "2026-12-01T00:00:00Z".into(), ..base.clone() }), 1_797_133_267);
+    assert_eq!(view_last_seen(&DeviceView { first_seen: "2026-12-01T00:00:00Z".into(), ..base.clone() }), 1_796_083_200);
+    assert_eq!(view_last_seen(&base), 0);
 }
 
 #[test]

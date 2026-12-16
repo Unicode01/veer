@@ -38,6 +38,12 @@ pub const INVENTORY_CONFIRM_EVERY: Duration = Duration::from_secs(30);
 /// How long counted connections serve later lists (docs/DEVICES.md 7.4).
 pub const INVENTORY_CONNECTIONS_TTL: Duration = Duration::from_secs(5);
 
+/// How long after the daemon starts the automatic cleanup first runs
+/// (docs/DEVICES.md 9.4), and how often after that. The monitor's passes
+/// (at most 20 s apart) carry it: no timer of its own.
+pub const DEVICE_AUTO_CLEANUP_FIRST: Duration = Duration::from_secs(10 * 60);
+pub const DEVICE_AUTO_CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// A link of the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InventoryLink {
@@ -315,7 +321,14 @@ pub fn collect_inventory(sources: &InventorySources<'_>, host: &dyn InventoryHos
         fdb: &fdb,
         names: &interface_names,
     });
-    Ok(DeviceList { enabled: list.enabled, devices, sampled_at_ms: list.sampled_at_ms, connections_sampled_at_ms: 0 })
+    let devices = devices
+        .into_iter()
+        .map(|mut view| {
+            view.removable = crate::device_table::removal_refusal(&view).is_none();
+            view
+        })
+        .collect();
+    Ok(DeviceList { enabled: list.enabled, devices, sampled_at_ms: list.sampled_at_ms, ..Default::default() })
 }
 
 /// The process's inventory state: the egress NAT parents the last
@@ -328,6 +341,10 @@ pub struct DeviceInventoryState {
     /// The last count of live flows by terminal index: when, its Unix
     /// milliseconds, the counts.
     connections: Mutex<Option<CountedConnections>>,
+    /// The automatic cleanup's setting once read from the store.
+    auto_cleanup_days: Mutex<Option<u32>>,
+    /// When the monitor runs the automatic cleanup next.
+    auto_cleanup_next: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +372,30 @@ impl DeviceInventoryState {
         }
         *at = Some(now);
         true
+    }
+
+    /// The automatic cleanup's setting, None until read from the store.
+    pub fn auto_cleanup_days(&self) -> crate::gosync::MutexGuard<'_, Option<u32>> {
+        self.auto_cleanup_days.lock()
+    }
+
+    /// Whether the monitor's pass at now runs the automatic cleanup: the
+    /// first time [`DEVICE_AUTO_CLEANUP_FIRST`] after the first pass (the
+    /// neighbour tables fill after a start), then every
+    /// [`DEVICE_AUTO_CLEANUP_EVERY`].
+    pub fn take_auto_cleanup(&self, now: Instant) -> bool {
+        let mut next = self.auto_cleanup_next.lock();
+        match *next {
+            None => {
+                *next = Some(now + DEVICE_AUTO_CLEANUP_FIRST);
+                false
+            }
+            Some(at) if now >= at => {
+                *next = Some(now + DEVICE_AUTO_CLEANUP_EVERY);
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     /// The live flows by terminal index and when they were counted (Unix

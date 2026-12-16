@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261216-2">
+    <link rel="stylesheet" href="style.css?v=20261216-3">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -1087,6 +1087,10 @@
 
         <div id="tab-devices" class="tab-content" role="tabpanel" aria-labelledby="tab-devices-button">
             <div id="devicesNotice" class="ui-notice devices-notice" data-tone="warn" role="status" hidden><p class="ui-notice-body" data-i18n="devices.notice.tableOff">The device table is off, so rates, totals and connections are unavailable. Turn it on in the configuration file and restart to see them.</p><button type="button" id="devicesNoticeClose" class="ui-notice-close" data-i18n-aria-label="common.dismiss" data-i18n-title="common.dismiss" aria-label="Dismiss" title="Dismiss"></button></div>
+            <div id="devicesTools" class="devices-tools">
+                <label id="devicesAutoCleanupSetting" class="devices-cleanup-setting" data-i18n-title="devices.autoCleanup.hint" title="Every hour, records of devices offline for longer than this, without a limit, a block or a fixed IP, are removed" hidden><span data-i18n="devices.autoCleanup.label">Auto clean-up</span><select id="devicesAutoCleanup"></select></label>
+                <button type="button" id="cleanOfflineDevicesBtn" data-i18n="devices.cleanup.button" hidden>Clean Up Offline</button>
+            </div>
             <div id="devicesKpis" class="kpi-strip devices-kpis"></div>
             <section class="rule-list">
                 <h2 data-i18n="devices.list.title">Devices</h2>
@@ -1302,20 +1306,20 @@
     </div>
 
     <script defer src="js/core.js?v=20261216-1"></script>
-    <script defer src="js/i18n.js?v=20261216-2"></script>
+    <script defer src="js/i18n.js?v=20261216-3"></script>
     <script defer src="js/ui.js?v=20261216-1"></script>
     <script defer src="js/rules.js?v=20261102-3"></script>
     <script defer src="js/sites.js?v=20261102-2"></script>
     <script defer src="js/ranges.js?v=20261102-2"></script>
     <script defer src="js/egress_nats.js?v=20261102-2"></script>
     <script defer src="js/ipv6_assignments.js?v=20261102-2"></script>
-    <script defer src="js/devices.js?v=20261216-2"></script>
+    <script defer src="js/devices.js?v=20261216-3"></script>
     <script defer src="js/managed_networks.js?v=20261102-3"></script>
     <script defer src="js/workers.js?v=20261102-2"></script>
     <script defer src="js/plugins.js?v=20261216-2"></script>
     <script defer src="js/plugin_manager.js?v=20261216-1"></script>
     <script defer src="js/stats.js?v=20261214-1"></script>
-    <script defer src="js/patchbay.js?v=20261216-1"></script>
+    <script defer src="js/patchbay.js?v=20261216-2"></script>
     <script defer src="js/auth.js?v=20261214-1"></script>
     <script defer src="js/init.js?v=20261213-1"></script>
 </body>

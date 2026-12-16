@@ -10,6 +10,9 @@
   // docs/DEVICES.md 8.4: the managed networks are read again after this.
   const MANAGED_NETWORKS_TTL_MS = 60000;
   const IPV4_PATTERN = /^\d{1,3}(\.\d{1,3}){3}$/;
+  // docs/DEVICES.md 9.5: the offline days the page offers for the automatic
+  // cleanup (0 is off); a value set through the API joins the list.
+  const AUTO_CLEANUP_DAYS = [0, 7, 14, 30, 60, 90, 180, 365];
 
   function emptyRates() {
     return { at: 0, samples: new Map(), rates: new Map() };
@@ -81,8 +84,9 @@
     return (device.addresses || []).find((address) => IPV4_PATTERN.test(address)) || '';
   };
 
-  // The row's actions (docs/DEVICES.md 8.3): limit, block or unblock and
-  // clear while the table is on; reserve on a core managed network.
+  // The row's actions (docs/DEVICES.md 8.3, 9.5): limit, block or unblock
+  // and clear while the table is on; reserve on a core managed network;
+  // delete when the daemon says the record may go.
   app.deviceActions = function deviceActions(device, context) {
     const ctx = context || {};
     const actions = [];
@@ -92,7 +96,20 @@
       if (device.blocked || Number(device.upload_kbps) > 0 || Number(device.download_kbps) > 0) actions.push('clear');
     }
     if (!device.reservation && app.deviceManagedNetwork(device, ctx.networks) && app.deviceReservationAddress(device)) actions.push('reserve');
+    if (device.removable === true) actions.push('remove');
     return actions;
+  };
+
+  // The automatic cleanup's choices: { value, label } by days, the current
+  // value among them.
+  app.deviceAutoCleanupOptions = function deviceAutoCleanupOptions(current) {
+    const days = AUTO_CLEANUP_DAYS.slice();
+    const value = Number(current);
+    if (Number.isInteger(value) && value >= 0 && !days.includes(value)) days.push(value);
+    return days.sort((a, b) => a - b).map((n) => ({
+      value: String(n),
+      label: n ? app.t('devices.autoCleanup.days', { count: n.toLocaleString() }) : app.t('devices.autoCleanup.off')
+    }));
   };
 
   // The policy badge next to online/offline: { kind, limits } or null.
@@ -207,7 +224,7 @@
     const pending = app.isRowPending('device', device.mac);
     const readOnly = app.state.readOnly === true;
     const dropdown = app.createActionDropdown(actions.map((action) => ({
-      className: 'btn-device-action',
+      className: action === 'remove' ? 'btn-device-action btn-device-remove' : 'btn-device-action',
       text: app.t('devices.action.' + action),
       dataset: { deviceAction: action, mac: device.mac },
       disabled: pending
@@ -256,10 +273,49 @@
     );
   }
 
+  // The page's cleanup tools (docs/DEVICES.md 9.5): the automatic cleanup's
+  // setting once a list said it, and "clean up offline" only while there
+  // is something to clean; both off in read-only mode.
+  function renderCleanupTools() {
+    const el = app.el;
+    const st = app.state.devices;
+    const cleanup = st.cleanup;
+    const readOnly = app.state.readOnly === true;
+    const reason = readOnly ? app.t('devices.readOnly') : '';
+    if (el.devicesAutoCleanupSetting) {
+      el.devicesAutoCleanupSetting.hidden = !cleanup;
+      const select = el.devicesAutoCleanup;
+      // While a save runs the select keeps the pick; it stays enabled and
+      // focused (a change meanwhile is ignored and put back after).
+      if (cleanup && select && st.savingCleanup !== true) {
+        const options = app.deviceAutoCleanupOptions(cleanup.auto_cleanup_days);
+        const key = options.map((o) => o.value + ':' + o.label).join('|');
+        if (select.dataset.options !== key) {
+          select.replaceChildren(...options.map((o) => app.createNode('option', { text: o.label, attrs: { value: o.value } })));
+          select.dataset.options = key;
+        }
+        select.value = String(cleanup.auto_cleanup_days);
+      }
+      if (select) {
+        select.disabled = readOnly;
+        if (readOnly) select.title = reason;
+        else select.removeAttribute('title');
+      }
+    }
+    const button = el.cleanOfflineDevicesBtn;
+    if (button) {
+      button.hidden = !cleanup || !(Number(cleanup.removable) > 0);
+      button.disabled = readOnly || st.cleaning === true;
+      if (readOnly) button.title = reason;
+      else button.removeAttribute('title');
+    }
+  }
+
   app.renderDevicesTable = function renderDevicesTable() {
     const el = app.el;
     const st = app.state.devices;
     if (!st || !el.devicesBody) return;
+    renderCleanupTools();
     // Closed once, the notice stays away until the page reloads.
     if (el.devicesNotice) el.devicesNotice.hidden = st.enabled !== false || st.noticeClosed === true;
     renderKPIs();
@@ -337,6 +393,7 @@
       if (at && st.rates.at && at < st.rates.at) return;
       st.data = Array.isArray(list && list.devices) ? list.devices : [];
       st.enabled = !!(list && list.enabled);
+      st.cleanup = list && list.cleanup && typeof list.cleanup === 'object' ? list.cleanup : null;
       st.rates = app.nextDeviceRates(st.rates, list);
       setDeviceCount(st.data.length);
       app.markDataFresh();
@@ -428,6 +485,72 @@
     if (done) app.notify('success', app.t('devices.toast.cleared', { name: deviceLabel(device) }));
   }
 
+  // docs/DEVICES.md 9.5: only a record the daemon marks removable.
+  async function removeDevice(device) {
+    const ok = await app.confirmAction({
+      title: app.t('devices.remove.title'),
+      message: app.t(device.lease ? 'devices.remove.messageLease' : 'devices.remove.message', { name: deviceLabel(device) }),
+      confirmText: app.t('devices.action.remove'),
+      danger: true
+    });
+    if (!ok) return;
+    const done = await runRowAction(device, () => app.apiCall('DELETE', '/api/devices/' + device.mac),
+      (e) => app.notify('error', app.t('errors.deleteFailed', { message: errorMessage(e, 'delete') })));
+    if (done) app.notify('success', app.t('devices.toast.removed', { name: deviceLabel(device) }));
+  }
+
+  // docs/DEVICES.md 9.3: the confirmation names the count of the last list.
+  async function cleanOfflineDevices() {
+    const st = app.state.devices;
+    const count = st.cleanup ? Number(st.cleanup.removable) || 0 : 0;
+    if (!count || app.state.readOnly === true || st.cleaning === true) return;
+    const leased = (st.data || []).filter((device) => device.removable === true && device.lease).length;
+    const ok = await app.confirmAction({
+      title: app.t('devices.cleanup.title'),
+      message: app.t(leased ? 'devices.cleanup.messageLease' : 'devices.cleanup.message', { count: count.toLocaleString(), leased: leased.toLocaleString() }),
+      confirmText: app.t('devices.cleanup.confirm'),
+      danger: true
+    });
+    if (!ok) return;
+    st.cleaning = true;
+    renderCleanupTools();
+    try {
+      const result = await app.apiCall('POST', '/api/devices/cleanup', {});
+      app.notify('success', app.t('devices.toast.cleaned', { count: (Number(result && result.count) || 0).toLocaleString() }));
+    } catch (e) {
+      if (e.message !== 'unauthorized') app.notify('error', app.t('errors.deleteFailed', { message: errorMessage(e, 'delete') }));
+    } finally {
+      st.cleaning = false;
+      await app.loadDevices();
+    }
+  }
+
+  // docs/DEVICES.md 9.5: saved as soon as it changes; a failure puts the
+  // stored value back.
+  async function saveAutoCleanup() {
+    const st = app.state.devices;
+    const select = app.el.devicesAutoCleanup;
+    const days = Number(select.value);
+    if (st.savingCleanup === true) return;
+    if (!st.cleanup || app.state.readOnly === true || days === Number(st.cleanup.auto_cleanup_days)) {
+      renderCleanupTools();
+      return;
+    }
+    st.savingCleanup = true;
+    renderCleanupTools();
+    try {
+      const result = await app.apiCall('PUT', '/api/devices/settings', { auto_cleanup_days: days });
+      const saved = Number(result && result.auto_cleanup_days);
+      st.cleanup = Object.assign({}, st.cleanup, { auto_cleanup_days: Number.isInteger(saved) ? saved : days });
+      app.notify('success', days ? app.t('devices.toast.autoCleanup', { count: days.toLocaleString() }) : app.t('devices.toast.autoCleanupOff'));
+    } catch (e) {
+      if (e.message !== 'unauthorized') app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+    } finally {
+      st.savingCleanup = false;
+      renderCleanupTools();
+    }
+  }
+
   async function reserveDevice(device) {
     const network = app.deviceManagedNetwork(device, app.state.devices.managedNetworks);
     const address = app.deviceReservationAddress(device);
@@ -515,16 +638,20 @@
       case 'unblock': return unblockDevice(device);
       case 'clear': return clearDevicePolicy(device);
       case 'reserve': return reserveDevice(device);
+      case 'remove': return removeDevice(device);
       default: return undefined;
     }
   }
 
-  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0 }, app.state.devices || {});
+  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0, cleanup: null }, app.state.devices || {});
   Object.assign(app.el, {
     devicesBody: app.$('devicesBody'),
     devicesKpis: app.$('devicesKpis'),
     devicesNotice: app.$('devicesNotice'),
     devicesNoticeClose: app.$('devicesNoticeClose'),
+    devicesAutoCleanupSetting: app.$('devicesAutoCleanupSetting'),
+    devicesAutoCleanup: app.$('devicesAutoCleanup'),
+    cleanOfflineDevicesBtn: app.$('cleanOfflineDevicesBtn'),
     devicesSearchInput: app.$('devicesSearchInput'),
     devicesFilterMeta: app.$('devicesFilterMeta'),
     clearDevicesFilter: app.$('clearDevicesFilter'),
@@ -545,6 +672,8 @@
       app.el.devicesNotice.hidden = true;
     });
   }
+  if (app.el.devicesAutoCleanup) app.el.devicesAutoCleanup.addEventListener('change', saveAutoCleanup);
+  if (app.el.cleanOfflineDevicesBtn) app.el.cleanOfflineDevicesBtn.addEventListener('click', cleanOfflineDevices);
   if (app.el.devicesBody) {
     app.el.devicesBody.addEventListener('click', (e) => {
       const button = e.target.closest('.btn-device-action');

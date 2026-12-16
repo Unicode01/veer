@@ -345,6 +345,15 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
             ("last_seen", "TEXT NOT NULL DEFAULT ''"),
         ],
     ),
+    // Settings of the device list (docs/DEVICES.md 9.4): one row per
+    // name, written when the panel changes one.
+    (
+        "device_settings",
+        &[
+            ("name", "TEXT PRIMARY KEY"),
+            ("value", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    ),
     // The DHCPv4 leases (docs/DEVICES.md 6.6): written when the daemon
     // stops, read when it starts. The key (bridge, client_key) is a table
     // constraint, which the column list can only carry after the last
@@ -959,7 +968,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 21);
+        assert_eq!(SCHEMA.len(), 22);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

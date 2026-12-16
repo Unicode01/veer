@@ -379,3 +379,49 @@ fn policies_set_before_the_maps_exist_are_programmed_on_attach() {
     table.attach_maps(vec![1], move || Ok(Box::new(attached))).unwrap();
     assert_eq!(maps.ops(), vec![Op::State(1, TERMINAL_FLAG_BLOCKED, 0), Op::Id(mac(3), 1)]);
 }
+
+#[test]
+fn remove_takes_the_record_out_of_the_maps_and_the_store() {
+    // docs/DEVICES.md 9: id first, then state and counters, like a
+    // recycle; the index waits behind the reserve; the store row goes.
+    let db = open_test_db();
+    let table = DeviceTable::with_capacity(true, Some(db.db.clone()), 8, 1);
+    let maps = FakeMaps::default();
+    let attached = maps.clone();
+    table.attach_maps(vec![1], move || Ok(Box::new(attached))).unwrap();
+    table.set_lan_interfaces(&["br-lan".into()], &FakeNetwork::default(), 1);
+    let net = FakeNetwork::default();
+    for n in 1..=3 {
+        table.put_policy(&net, &format_mac(&mac(n)), DevicePolicy { upload_kbps: 500, ..Default::default() }, 10).unwrap();
+    }
+    table.delete_policy(&net, &format_mac(&mac(1))).unwrap();
+    table.delete_policy(&net, &format_mac(&mac(2))).unwrap();
+    maps.set_stats(1, DeviceCounters { bytes: [7, 8], packets: [1, 1], dropped: [0, 0] });
+    maps.ops();
+    // A device with a policy and one the table does not know stay out.
+    let removal = table.remove(&[mac(1), mac(3), mac(9)]).unwrap();
+    assert_eq!(removal.removed, vec![mac(1)]);
+    assert_eq!(removal.to_json(), serde_json::json!({"removed": ["02:00:00:00:00:01"], "count": 1}));
+    assert_eq!(maps.ops(), vec![Op::DeleteId(mac(1)), Op::State(1, 0, 0), Op::ClearStats(1)]);
+    assert_eq!(table.snapshot_indices().keys().copied().collect::<Vec<_>>(), vec![mac(2), mac(3)]);
+    let stored: Vec<String> = veer_store::get_devices(&db.db).unwrap().into_iter().map(|r| r.mac).collect();
+    assert_eq!(stored, vec!["02:00:00:00:00:02", "02:00:00:00:00:03"]);
+    // Fresh indices first; the removed one is used after them.
+    for n in 4..=9 {
+        table.note_neighbour(7, mac(n), 20);
+    }
+    assert_eq!(table.snapshot_indices().get(&mac(9)), Some(&1));
+    // A device that comes back is a new one: no old counters.
+    table.note_neighbour(7, mac(1), 30);
+    let list = table.list(&NoDeviceNetwork, 30).unwrap();
+    let back = list.devices.iter().find(|view| view.mac == mac(1)).unwrap();
+    assert_eq!((back.counters.bytes, back.first_seen.as_str()), ([0, 0], "1970-01-01T00:00:30Z"));
+
+    // Off: the store's rows only, a stored policy kept.
+    let off = DeviceTable::new(false, Some(db.db.clone()));
+    let removal = off.remove(&[mac(2), mac(3), mac(7)]).unwrap();
+    assert_eq!(removal.removed, vec![mac(2)]);
+    let stored: Vec<String> = veer_store::get_devices(&db.db).unwrap().into_iter().map(|r| r.mac).collect();
+    assert_eq!(stored, vec!["02:00:00:00:00:03"]);
+    assert_eq!(off.remove(&[]).unwrap(), DeviceRemoval::default());
+}
