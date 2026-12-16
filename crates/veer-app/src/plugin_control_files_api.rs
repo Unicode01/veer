@@ -14,7 +14,7 @@ use veer_gocompat::json::GoValue;
 use crate::config::go_trim_space;
 use crate::model::{PluginFileArea, PluginFileInfo};
 use crate::plugin_control_runtime::{decode_plugin_control_hex_bytes, throwf, HostResult, PluginControlHost};
-use crate::plugin_file_store::{parse_plugin_file_ref, plugin_file_area, plugin_file_store, PluginFileStore, PLUGIN_FILE_MAX_CHUNK_BYTES};
+use crate::plugin_file_store::{parse_plugin_file_ref, plugin_file_area, plugin_file_store, PluginFileStore, PLUGIN_FILE_MAX_CHUNK_BYTES, PLUGIN_FILE_NAME_MAX_BYTES};
 
 /// The most `files.put` writes at once (the host frame carries it).
 pub const PLUGIN_FILE_MAX_PUT_BYTES: usize = 8 << 20;
@@ -46,6 +46,11 @@ impl PluginControlHost {
             Ok(store) => Ok(store),
             Err(err) => throwf!("{api}: {err:#}"),
         }
+    }
+
+    /// A file name: up to 128 bytes, checked by the store's pattern.
+    fn file_name_field(&self, obj: &hv::Object) -> HostResult<String> {
+        self.required_string_object_field_within(obj, "name", PLUGIN_FILE_NAME_MAX_BYTES)
     }
 
     fn files_area(&self, obj: &hv::Object, api: &str) -> HostResult<PluginFileArea> {
@@ -85,7 +90,7 @@ impl PluginControlHost {
         let store = self.files_store(API)?;
         let obj = self.required_object_arg(call, 0, "request")?;
         let area = self.files_area(&obj, API)?;
-        let name = self.required_string_object_field(&obj, "name")?;
+        let name = self.file_name_field(&obj)?;
         match store.stat(self.plugin().id(), &area.area, &name) {
             Ok(Some(info)) => Ok(hv::to_value(info_object(&info))),
             Ok(None) => Ok(Value::Null),
@@ -126,7 +131,7 @@ impl PluginControlHost {
             }
         } else {
             let area = self.files_area(&obj, API)?;
-            let name = self.required_string_object_field(&obj, "name")?;
+            let name = self.file_name_field(&obj)?;
             match store.read(self.plugin().id(), &area.area, &name, offset, max_bytes) {
                 Ok(Some((info, data, eof))) => (vec![("file", info_object(&info)), ("size", GoValue::Int(info.bytes))], data, eof),
                 Ok(None) => return Ok(Value::Null),
@@ -156,7 +161,7 @@ impl PluginControlHost {
         let store = self.files_store(API)?;
         let obj = self.required_object_arg(call, 0, "request")?;
         let area = self.files_area(&obj, API)?;
-        let name = self.required_string_object_field(&obj, "name")?;
+        let name = self.file_name_field(&obj)?;
         let text = object_field(&obj, "text");
         let data = if !text.is_undefined() && !text.is_null() {
             text.string().into_bytes()
@@ -185,7 +190,7 @@ impl PluginControlHost {
         let store = self.files_store(API)?;
         let obj = self.required_object_arg(call, 0, "request")?;
         let area = self.files_area(&obj, API)?;
-        let name = self.required_string_object_field(&obj, "name")?;
+        let name = self.file_name_field(&obj)?;
         match store.delete(self.plugin().id(), &area.area, &name) {
             Ok(deleted) => Ok(hv::to_value(object(vec![("deleted", GoValue::Bool(deleted))]))),
             Err(err) => throwf!("{API}: {err:#}"),

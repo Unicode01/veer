@@ -968,15 +968,31 @@ impl PluginControlHost {
         }
     }
 
-    /// Go `requiredStringObjectField`.
+    /// Go `requiredStringObjectField`: a required identifier (handle,
+    /// interface, id, version, key) of at most
+    /// [`PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES`] bytes. Fields with their own,
+    /// longer limit (a URL, a DNS name, a file name) use
+    /// [`Self::required_string_object_field_within`].
     pub fn required_string_object_field(&self, obj: &hv::Object, field: &str) -> HostResult<String> {
+        self.required_string_object_field_within(obj, field, PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES)
+    }
+
+    /// A required string field of at most `max_bytes` bytes after trimming:
+    /// missing or blank is "required", NUL and over-long values say so.
+    pub fn required_string_object_field_within(&self, obj: &hv::Object, field: &str, max_bytes: usize) -> HostResult<String> {
         let raw = object_field(obj, field);
         if raw.is_undefined() || raw.is_null() {
             throwf!("{field} is required");
         }
         let value = go_trim_space(&raw.string()).to_string();
-        if value.is_empty() || value.contains('\0') || value.len() > 64 {
+        if value.is_empty() {
             throwf!("{field} is required");
+        }
+        if value.contains('\0') {
+            throwf!("{field} contains a NUL character");
+        }
+        if value.len() > max_bytes {
+            throwf!("{field} exceeds {max_bytes} bytes");
         }
         Ok(value)
     }
@@ -1201,6 +1217,10 @@ fn record_object(record: &PluginRecord, data: &[u8]) -> GoValue {
     map.insert("updated_at".into(), GoValue::String(record.updated_at.clone()));
     GoValue::Object(map)
 }
+
+/// The byte limit of a required identifier field
+/// ([`PluginControlHost::required_string_object_field`]).
+pub const PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES: usize = 64;
 
 /// Go `validPluginControlHandlerName`.
 pub fn valid_plugin_control_handler_name(value: &str) -> bool {

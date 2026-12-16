@@ -1197,6 +1197,8 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 `net.dns.lookup()` 支持 `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR`，可选择 UDP/TCP resolver、接口、namespace、源地址和超时。DNS 返回数量和总大小受宿主限制；HTTP/DNS 都由主进程建立 socket，插件 worker 不会获得网络 FD。对应 feature 为 `control.http_client.v1` 和 `control.dns_client.v1`。
 
+长度按字段自己的上限检查（去掉首尾空白后的字节数）：`net.http.request` 的 `url` 最长 4096 字节，带百分号编码的中文、Emoji 节点名和订阅链接都在这个范围里；`net.dns.lookup` 的 `name` 最长 253 字节，可以再带一个结尾的 `.`，每个标签最长 63 字节；`files.*` 的 `name` 最长 128 字节。超过时报 `<字段> exceeds <上限> bytes`，缺少或为空时报 `<字段> is required`。接口名、句柄、id、版本这类标识字段最长 64 字节。v0.7.0 之前的宿主把 `url`、DNS `name` 和文件 `name` 也限制在 64 字节，超出时误报 `url is required`。
+
 ```json
 {
   "control": {

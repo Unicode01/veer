@@ -43,6 +43,9 @@ pub const PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES: i64 = 4 << 20;
 pub const PLUGIN_CONTROL_HTTP_MAX_HEADERS: usize = 64;
 pub const PLUGIN_CONTROL_HTTP_MAX_HEADER_BYTES: usize = 64 << 10;
 pub const PLUGIN_CONTROL_HTTP_MAX_URL_BYTES: usize = 4096;
+/// A DNS name's limit without the root dot (RFC 1035 2.3.4 less the length
+/// octets); `net.dns.lookup` takes one byte more for a trailing dot.
+pub const PLUGIN_CONTROL_DNS_MAX_NAME_BYTES: usize = 253;
 pub const PLUGIN_CONTROL_HTTP_MAX_REDIRECTS: i64 = 5;
 pub const PLUGIN_CONTROL_DNS_MAX_RECORDS: usize = 128;
 pub const PLUGIN_CONTROL_DNS_MAX_RECORD_BYTES: usize = 64 << 10;
@@ -580,7 +583,7 @@ pub fn normalize_plugin_control_dns_name(value: &str, address: bool) -> Result<S
     }
     let lower = veer_gocompat::strings::to_lower(value);
     let value = lower.strip_suffix('.').unwrap_or(&lower);
-    if value.is_empty() || value.len() > 253 || value.contains("..") {
+    if value.is_empty() || value.len() > PLUGIN_CONTROL_DNS_MAX_NAME_BYTES || value.contains("..") {
         return Err(anyhow!("DNS name is invalid"));
     }
     for label in value.split('.') {

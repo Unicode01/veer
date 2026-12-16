@@ -1867,6 +1867,49 @@ exports.onAction = function (ctx) {
     let _ = pm.plugin_control_runtime().map(|rt| rt.close());
 }
 
+/// The `files.*` host methods take names up to the store's 128 bytes (the
+/// upload API's limit), not the 64-byte identifier limit.
+#[test]
+fn plugin_files_host_methods_take_names_up_to_128_bytes() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "files_names",
+        r#"{"api_version":"v1","id":"files_names","name":"Files Names","version":"0.1.0","kind":"control","actions":[{"id":"roundtrip","runtime_update":"runtime_query","max_payload_bytes":4096}],"control":{"main":"control.js","permissions":["files"],"files":[{"area":"rules","max_bytes":64,"max_files":2,"ui":["list","get"]}]}}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "files_names",
+        r#"
+exports.onAction = function (ctx) {
+  var name = ctx.payload.name;
+  var put = files.put({area: 'rules', name: name, text: 'rules'});
+  var stat = files.stat({area: 'rules', name: name});
+  var read = files.read({area: 'rules', name: name, encoding: 'text'});
+  var gone = files.delete({area: 'rules', name: name});
+  return {put: put.name, stat: stat.name, text: read.text, deleted: gone.deleted};
+};
+"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugin_cfg(&dir));
+    let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::clone(&cfg)), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(&db.db, &cfg, Arc::downgrade(&pm)));
+    let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
+    let call = |name: &str| serve(&handler, bearer_request("POST", "/api/plugins/files_names/actions/roundtrip", &format!(r#"{{"payload":{{"name":"{name}"}}}}"#)));
+
+    let name = format!("{}.txt", "r".repeat(124));
+    assert_eq!(name.len(), 128);
+    let rec = call(&name);
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    for want in [format!(r#""put":"{name}""#), format!(r#""stat":"{name}""#), r#""text":"rules""#.to_string(), r#""deleted":true"#.to_string()] {
+        assert!(body_has(&rec, &want), "{} lacks {want}", rec.body_string());
+    }
+    let rec = call(&format!("r{name}"));
+    assert!(rec.code() >= 400 && body_has(&rec, "name exceeds 128 bytes"), "{} {}", rec.code(), rec.body_string());
+    let _ = pm.plugin_control_runtime().map(|rt| rt.close());
+}
+
 /// A handler that keeps answering with its own error (an unreachable
 /// upstream, a refused request) is working: the circuit stays closed and
 /// every call reaches it. Only runtime faults open it

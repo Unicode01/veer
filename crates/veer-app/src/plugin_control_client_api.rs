@@ -13,8 +13,8 @@ use veer_gocompat::json::{GoMap, GoValue};
 use crate::config::go_trim_space;
 use crate::plugin_control_client::{
     plugin_control_http_remote_port, plugin_control_http_response_object_for, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
-    validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES,
-    PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES,
+    validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_DNS_MAX_NAME_BYTES,
+    PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES, PLUGIN_CONTROL_HTTP_MAX_URL_BYTES,
 };
 use crate::plugin_control_net::require_net_endpoint_access;
 use crate::plugin_control_runtime::pending::{net_namespace_object_field, require_net_access, require_plugin_network_namespace};
@@ -59,7 +59,10 @@ impl PluginControlHost {
         let namespace = require_plugin_network_namespace(self, &namespace, API)?;
         let mut req = PluginControlHTTPRequest {
             method: optional_string(&obj, "method"),
-            url: self.required_string_object_field(&obj, "url")?,
+            // A URL is checked against its own limit, not the identifier
+            // limit: percent-encoded node names and subscription links run
+            // past 64 bytes.
+            url: self.required_string_object_field_within(&obj, "url", PLUGIN_CONTROL_HTTP_MAX_URL_BYTES)?,
             interface: interface_name.clone(),
             namespace,
             source_ip: self.optional_ip_object_field(&obj, &["source_ip", "local_ip", "bind_ip"])?,
@@ -139,7 +142,9 @@ impl PluginControlHost {
         let namespace = net_namespace_object_field(self, &obj, API)?;
         let namespace = require_plugin_network_namespace(self, &namespace, API)?;
         let mut req = PluginControlDNSRequest {
-            name: self.required_string_object_field(&obj, "name")?,
+            // Up to 253 bytes and a trailing dot; the labels are checked in
+            // validate_plugin_control_dns_request.
+            name: self.required_string_object_field_within(&obj, "name", PLUGIN_CONTROL_DNS_MAX_NAME_BYTES + 1)?,
             record_type: optional_string(&obj, "type"),
             service: optional_string(&obj, "service"),
             protocol: optional_string(&obj, "protocol"),

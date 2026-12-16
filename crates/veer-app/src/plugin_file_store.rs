@@ -97,12 +97,15 @@ pub fn plugin_file_area_matches(value: &str) -> bool {
         && bytes.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
+/// A file name's limit in bytes.
+pub const PLUGIN_FILE_NAME_MAX_BYTES: usize = 128;
+
 /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`: one path segment, never `.` or
 /// `..`, never hidden.
 pub fn plugin_file_name_matches(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
-        && bytes.len() <= 128
+        && bytes.len() <= PLUGIN_FILE_NAME_MAX_BYTES
         && bytes[0].is_ascii_alphanumeric()
         && bytes.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'.' || *c == b'_' || *c == b'-')
 }

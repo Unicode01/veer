@@ -254,6 +254,97 @@ fn http_rejects_permission_scope_and_extra_arguments() {
     rt.close_runtime().unwrap();
 }
 
+/// `url` and the DNS `name` are checked against their own limits (4096 and
+/// 253 bytes plus a root dot), not the 64-byte identifier limit: a control
+/// API URL with a percent-encoded Chinese/Emoji node name, a subscription
+/// link and a long domain name reach the broker; values over the limits
+/// are refused with the limit in the message.
+#[test]
+fn http_and_dns_take_long_urls_and_names() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_long",
+        r#"{
+  "api_version": "v1",
+  "id": "client_long",
+  "name": "Client Long",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [
+    {"id": "http", "runtime_update": "runtime_query", "max_payload_bytes": 65536},
+    {"id": "dns", "runtime_update": "runtime_query", "max_payload_bytes": 65536}
+  ],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.dns", "net.http"],
+    "net_access": [{"interfaces": ["eth0"], "operations": ["dns", "http"], "remote_hosts": ["*.example.test"], "remote_ports": [53, 443, 9090]}]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "client_long",
+        r#"
+exports.onAction = function (ctx) {
+  if (ctx.action.id === "http") return net.http.request({interface: "eth0", url: ctx.payload.url});
+  return net.dns.lookup({interface: "eth0", name: ctx.payload.name, type: "a"});
+};
+"#,
+    );
+    let broker = Arc::new(TestBroker { http_response: PluginControlHTTPResponse { status_code: 200, status: "200 OK".into(), ..Default::default() }, ..Default::default() });
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    let plugin = load_test_plugin_by_id(&cfg, "client_long");
+    let action = |id: &str| plugin.actions.iter().find(|action| action.id == id).cloned().unwrap();
+    let run = |id: &str, field: &str, value: &str| rt.query_action(&plugin, &action(id), format!(r#"{{"{field}":"{value}"}}"#).as_bytes());
+    let encode = |text: &str| -> String { text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
+
+    // The live-node lookup of a strategy group named in Chinese and Emoji
+    // (vpn_core), and a subscription link.
+    let group = encode("🚀 节点选择 | 香港 HK-01 🇭🇰 专线");
+    let control = format!("http://ctl.example.test:9090/proxies/{group}");
+    let subscription = format!("https://sub.example.test/api/v1/client/subscribe?token={}&flag=clash&name={group}", "0123456789abcdef".repeat(4));
+    for url in [&control, &subscription] {
+        assert!(url.len() > 100, "{} bytes: not past the old limit", url.len());
+        run("http", "url", url).unwrap_or_else(|err| panic!("net.http.request({} bytes) error = {err:#}", url.len()));
+        assert_eq!(&broker.http_requests.lock().unwrap().last().unwrap().url, url);
+    }
+    // Up to the URL limit; one byte more is refused before the broker.
+    let path = "a".repeat(PLUGIN_CONTROL_HTTP_MAX_URL_BYTES - "https://sub.example.test/".len());
+    let longest = format!("https://sub.example.test/{path}");
+    run("http", "url", &longest).unwrap_or_else(|err| panic!("net.http.request(4096 bytes) error = {err:#}"));
+    let calls = broker.http_requests.lock().unwrap().len();
+    let err = run("http", "url", &format!("{longest}a")).unwrap_err();
+    assert!(format!("{err:#}").contains("url exceeds 4096 bytes"), "{err:#}");
+    assert_eq!(broker.http_requests.lock().unwrap().len(), calls, "an over-long URL reached the broker");
+
+    // A 252-byte name (four 59-byte labels), the same with a root dot and a
+    // 63-byte label.
+    let labels: Vec<String> = ["a", "b", "c", "d"].iter().map(|c| c.repeat(59)).collect();
+    let name = format!("{}.example.test", labels.join("."));
+    assert_eq!(name.len(), 252);
+    let label63 = format!("{}.example.test", "x".repeat(63));
+    for (value, want) in [(name.clone(), name.clone()), (format!("{name}."), name.clone()), (label63.clone(), label63.clone())] {
+        run("dns", "name", &value).unwrap_or_else(|err| panic!("net.dns.lookup({} bytes) error = {err:#}", value.len()));
+        assert_eq!(broker.dns_requests.lock().unwrap().last().unwrap().name, want);
+    }
+    // Past 253 bytes, past the field limit, and a 64-byte label.
+    let calls = broker.dns_requests.lock().unwrap().len();
+    for (value, want) in [
+        (format!("aa{name}"), "DNS name is invalid"),
+        (format!("{}.{name}", "e".repeat(40)), "name exceeds 254 bytes"),
+        (format!("{}.example.test", "x".repeat(64)), "DNS name is invalid"),
+    ] {
+        let err = run("dns", "name", &value).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{} bytes: error = {err:#}, want {want}", value.len());
+    }
+    assert_eq!(broker.dns_requests.lock().unwrap().len(), calls, "an invalid name reached the broker");
+    rt.close_runtime().unwrap();
+}
+
 /// Go TestDefaultPluginControlNetworkBrokerRequiresEndpointPolicy.
 #[test]
 fn default_broker_requires_endpoint_policy() {
