@@ -911,6 +911,8 @@
     slot.facts.textContent=text;slot.facts.hidden=!text;
     if (slot.handshake) slot.handshake.replaceChildren(view && view.peers?when(handshake(view)):node('span','','—'));
     if (slot.path) slot.path.textContent=view && view.driver?pathText(view):'—';
+    // inspect names the live node of a core with strategy groups.
+    if (slot.node && view && view.node) {const text=nodeText(view.node);if(slot.node.textContent!==text)slot.node.textContent=text;}
   }
   function targetFor(key) {
     const exit=((steering || {}).exits || []).find(e=>e.key===key);
@@ -952,11 +954,7 @@
     // A background poll stays quiet on failure; the next one or a reload reports it.
     runtimePoll=setTimeout(()=>{if(document.hidden)scheduleRuntime();else refreshRuntime().catch(()=>scheduleRuntime());},15000);
   }
-  // The applied node, with its front hops when it is reached through a chain.
-  function nodeText(n) {
-    const text=n.name+' · '+n.type;
-    return n.via && n.via.length?text+' · '+T('list.via',{path:n.via.map(v=>v.name).join(' → ')}):text;
-  }
+  const nodeText=n=>M.nodeLabel(n,T);
   function detailRows(rows) {
     return h('dl',{className:'vpn-metadata vpn-detail-facts'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1] instanceof Node?pair[1]:mono(pair[1])])])));
   }
@@ -1320,6 +1318,8 @@
     await coreApi(key,'PUT',['proxies',group],{body:{name}});
     if (apiState) delete apiState.picked[group];
     say('api.switched',{group,node:name});await reloadApiGroups(key);
+    // The card names the node the core uses now: read it again at once.
+    refreshRuntime().catch(()=>{});
   }
   // A Selector is switched by hand; any other group (URLTest, Fallback,
   // LoadBalance...) is the core's own choice: no select, no switch, chips
@@ -1503,12 +1503,15 @@
         rows=[[T('list.interface'),mono(name)],[T(wg?'field.wgAddress':'field.wanAddress'),addresses.length?mono(addresses.join(', ')):node('span','',T(wg?'list.notConfigured':'list.assignedOnApply'))]];
         if (wg) rows.push([T('list.peers'),endpoints.length===1 && peers.length===1?mono(endpoints[0]):node('span','',T('list.peerCount',{count:peers.length}))],
           [T('list.handshake'),h('span',{})]);
-        else if (proxy) rows.push([T('field.upstream'),upstreamCell(profile.upstream_interface)],[T('list.node'),node('span','',status.node?nodeText(status.node):status.profile_revision?T('list.nativeConfig'):'—')]);
+        else if (proxy) {
+          const shown=(runtime[record.key] && runtime[record.key].node) || status.node;
+          rows.push([T('field.upstream'),upstreamCell(profile.upstream_interface)],[T('list.node'),node('span','',shown?nodeText(shown):status.profile_revision?T('list.nativeConfig'):'—')]);
+        }
         else rows.push([T('list.tunInterface'),mono(profile.tun_interface)],[T('details.path'),h('span',{})]);
       }
       const metadata=h('dl',{className:'vpn-metadata'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1]])])));
       const slot={facts:h('p',{className:'vpn-facts'}),health:h('div',{className:'vpn-health-line'}),target:exit?h('div',{className:'vpn-target-line',attrs:{hidden:true}}):null,
-        handshake:wg?rows[3][1]:null,path:exit && !wg && !proxy?rows[3][1]:null};
+        handshake:wg?rows[3][1]:null,path:exit && !wg && !proxy?rows[3][1]:null,node:proxy?rows[3][1]:null};
       const stale=pending(record,status), applied=['applied','configured','starting'].includes(status.phase);
       const controlled=status.phase==='applied' && M.controllers.includes(profile.driver) && profile.controller!==false && status.controller!==false;
       const remove=writeButton(T('list.delete'),async()=>{

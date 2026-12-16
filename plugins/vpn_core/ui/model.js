@@ -230,7 +230,16 @@
       '\n    format: '+f.format+'\n    path: '+rulesetPath(name,'mihomo')+'\nrules:\n  - RULE-SET,'+name+',DIRECT';
     return JSON.stringify({route:{rule_set:[{type:'local',tag:name,format:f.format,path:rulesetPath(name,'sing_box')}],rules:[{rule_set:[name],action:'route',outbound:'direct'}]}},null,2);
   }
-  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet};
+  // The card's node: name and protocol; with strategy groups, the node the core
+  // uses now and the groups that chose it; else the front hops of a chain.
+  // t(key, params) localizes list.byGroup and list.via.
+  function nodeLabel(n,t) {
+    if (!n || !n.name) return '';
+    const text=n.name+(n.type?' · '+n.type:'');
+    if (n.live && Array.isArray(n.path) && n.path.length) return text+' · '+t('list.byGroup',{path:n.path.join(' → ')});
+    return Array.isArray(n.via) && n.via.length?text+' · '+t('list.via',{path:n.via.map(v=>v && v.name).filter(Boolean).join(' → ')}):text;
+  }
+  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet,nodeLabel};
   if (typeof module==='object' && module.exports) module.exports=api;
   else root.VPNConfig=api;
 })(typeof window==='object' ? window : globalThis);

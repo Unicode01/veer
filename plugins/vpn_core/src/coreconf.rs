@@ -188,6 +188,41 @@ pub fn normalize_groups(raw: &Value, driver: &str) -> Result<Value> {
     Ok(Value::Array(out))
 }
 
+/// The names the generated config gives the nodes next to strategy groups: a
+/// name that is taken (a group, DIRECT, REJECT or an earlier node) gets " #2",
+/// " #3" and so on.
+fn unique_node_names(nodes: &[Map<String, Value>], group_names: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut used_names = group_names.clone();
+    used_names.insert("DIRECT".to_string());
+    used_names.insert("REJECT".to_string());
+    used_names.insert("direct".to_string());
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let base_name = node.get("name").map(js::text).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("node-{}", idx + 1));
+            let mut unique = base_name.clone();
+            let mut n = 2usize;
+            while !used_names.insert(unique.clone()) {
+                unique = format!("{base_name} #{n}");
+                n += 1;
+            }
+            unique
+        })
+        .collect()
+}
+
+/// The primary strategy group of an import: the first group, which the
+/// generated config's final rule targets. None without groups (a single
+/// node, a native config, Xray).
+pub fn primary_group(saved: &Value) -> Option<String> {
+    if !is_managed(saved) || !has_nodes(saved) {
+        return None;
+    }
+    let groups = js::array(&normalize_groups(g(saved, "groups"), &js::string(g(saved, "driver"))).ok()?);
+    Some(js::text(g(groups.first()?, "name"))).filter(|name| !name.is_empty())
+}
+
 fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result<Value> {
     let nodes = share::parse(g(saved, "links"), driver)?;
     let opts = share::options(g(saved, "options"))?;
@@ -196,28 +231,8 @@ fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result
     let dns_hijack = js::is_true(&opts["dns_hijack"]);
 
     let group_names: std::collections::BTreeSet<String> = groups.iter().map(|gr| js::text(g(gr, "name"))).collect();
-    let mut node_names = Vec::with_capacity(nodes.len());
-    let mut used_names = group_names.clone();
-    used_names.insert("DIRECT".to_string());
-    used_names.insert("REJECT".to_string());
-    used_names.insert("direct".to_string());
-    let mut built_proxies = Vec::with_capacity(nodes.len());
-
-    for (idx, node) in nodes.iter().enumerate() {
-        let base_name = node
-            .get("name")
-            .map(js::text)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("node-{}", idx + 1));
-        let mut unique = base_name.clone();
-        let mut n = 2usize;
-        while !used_names.insert(unique.clone()) {
-            unique = format!("{base_name} #{n}");
-            n += 1;
-        }
-        built_proxies.push(share::proxy(node, driver, &unique));
-        node_names.push(unique);
-    }
+    let node_names = unique_node_names(&nodes, &group_names);
+    let built_proxies: Vec<Value> = nodes.iter().zip(&node_names).map(|(node, name)| share::proxy(node, driver, name)).collect();
 
     let expand_members = |gr: &Value| -> Vec<String> {
         let mut out = Vec::new();

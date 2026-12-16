@@ -2546,6 +2546,92 @@ fn vpn_recovers_chained_exits_front_first_and_rebinds_on_a_rebuilt_front() {
     }
 }
 
+/// The control API's /proxies/<name> answers of a fake core, by name.
+fn serve_proxies(h: &Env, proxies: Arc<Mutex<Value>>) -> Arc<Mutex<Vec<String>>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let c = calls.clone();
+    h.fake().adapter("net.http.request", move |args| {
+        let url = js::string(&args[0]["url"]);
+        c.lock().unwrap().push(url.clone());
+        assert_eq!(args[0]["interface"], "lo");
+        assert!(args[0]["timeout_ms"].as_i64().unwrap() <= 2000);
+        let segment = url.rsplit('/').next().unwrap();
+        let mut bytes = Vec::new();
+        let raw = segment.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'%' {
+                bytes.push(u8::from_str_radix(&segment[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                bytes.push(raw[i]);
+                i += 1;
+            }
+        }
+        let name = String::from_utf8(bytes).unwrap();
+        match proxies.lock().unwrap().get(&name) {
+            Some(item) => Ok(json!({"status_code": 200, "body_text": item.to_string()})),
+            None => Ok(json!({"status_code": 404, "body_text": "{\"message\":\"resource not found\"}"})),
+        }
+    });
+    calls
+}
+
+#[test]
+fn inspect_names_the_node_the_strategy_groups_chose() {
+    let mut h = vpn("mihomo");
+    let source = format!(
+        "ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second\ntrojan://third-secret@node3.example:443?sni=example.com#second",
+        b64url(b"aes-128-gcm:import-secret")
+    );
+    let groups = json!([{"name": "Proxy", "type": "select", "nodes": ["Auto", "*"]}, {"name": "Auto", "type": "url-test", "nodes": ["*"]}]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": groups}));
+    h.apply();
+    // The status keeps the node of the apply (a subscription resets it to the first).
+    assert_eq!(h.status("default")["node"], json!({"name": "first", "type": "ss"}));
+    assert_eq!(h.kv("applied_default")["group"], "Proxy");
+    let proxies = Arc::new(Mutex::new(json!({
+        "Proxy": {"name": "Proxy", "type": "Selector", "now": "Auto", "all": ["Auto", "first", "second", "second #2"], "history": []},
+        "Auto": {"name": "Auto", "type": "URLTest", "now": "second #2", "all": ["first", "second", "second #2"]},
+        "first": {"name": "first", "type": "Shadowsocks"},
+        "second #2": {"name": "second #2", "type": "Trojan"},
+        "Balance": {"name": "Balance", "type": "LoadBalance", "now": "", "all": ["first", "second"]},
+    })));
+    let calls = serve_proxies(&h, proxies.clone());
+    // Proxy picks Auto, Auto picks the second "second": the card names that node.
+    let live = json!({"name": "second #2", "type": "trojan", "group": "Proxy", "path": ["Proxy", "Auto"], "live": true});
+    assert_eq!(h.act("inspect", json!({}))["node"], live);
+    assert_eq!(*calls.lock().unwrap(), vec!["http://127.0.0.1:39090/proxies/Proxy", "http://127.0.0.1:39090/proxies/Auto", "http://127.0.0.1:39090/proxies/second%20%232"]);
+    // A switch through the control API shows on the next read.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("first");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss", "group": "Proxy", "path": ["Proxy"], "live": true}));
+    // A load balancer has no single node: the card names the group.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("Balance");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "Balance", "type": "load-balance", "group": "Proxy", "path": ["Proxy"], "live": true}));
+    // A loop between groups names the group where it turns.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("Auto");
+    proxies.lock().unwrap()["Auto"]["now"] = json!("Proxy");
+    assert_eq!(h.act("inspect", json!({}))["node"]["name"], "Auto");
+    // A core that does not answer: the node of the apply.
+    proxies.lock().unwrap().as_object_mut().unwrap().remove("Proxy");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    h.fake().adapter("net.http.request", |_| Err("dial tcp 127.0.0.1:39090: connect: connection refused".into()));
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    assert!(!h.act("inspect", json!({})).to_string().contains(&h.secret("ctl_default").unwrap()));
+}
+
+#[test]
+fn inspect_keeps_the_applied_node_without_strategy_groups() {
+    let mut h = vpn("mihomo");
+    let source = format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 1}));
+    h.apply();
+    let calls = serve_proxies(&h, Arc::new(Mutex::new(json!({}))));
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "second", "type": "trojan"}));
+    assert!(calls.lock().unwrap().is_empty(), "a single-node core is not asked");
+    assert!(h.kv("applied_default").get("group").is_none());
+}
+
 #[test]
 fn vpn_status_records_the_applied_revision_and_proxy_node() {
     let mut h = vpn("mihomo");

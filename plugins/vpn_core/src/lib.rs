@@ -1817,7 +1817,7 @@ impl<'a> Ctx<'a> {
         let mut applied = json!({"profile_revision": if revision.is_number() { revision.clone() } else { json!(0) }, "node": null});
         let driver = text(raw, "driver");
         if matches!(driver, "mihomo" | "sing_box" | "xray") {
-            let summary = (|| -> Option<Value> {
+            let summary = (|| -> Option<(Value, Option<String>)> {
                 let name = js::string(js::or(g(raw, "config_secret"), &json!(format!("core_{key}"))));
                 let saved: Value = serde_json::from_str(&self.secret_get(&name).ok()??).ok()?;
                 if !eq(g(&saved, "veer_proxy"), &json!(1)) {
@@ -1833,10 +1833,14 @@ impl<'a> Ctx<'a> {
                 if !via.is_empty() {
                     out["via"] = Value::Array(via.iter().map(|i| nodes.get(js::number(i) as usize).map(summary).unwrap_or(Value::Null)).collect());
                 }
-                Some(out)
+                Some((out, coreconf::primary_group(&saved)))
             })();
-            if let Some(node) = summary {
+            if let Some((node, group)) = summary {
                 applied["node"] = node;
+                // With strategy groups the core picks the node: inspect asks it.
+                if let Some(group) = group {
+                    applied["group"] = json!(group);
+                }
             }
         }
         self.host.kv_set(&format!("applied_{key}"), &applied)
@@ -2618,6 +2622,13 @@ impl<'a> Ctx<'a> {
             base["tun_gso"] = json!(js::is_true(g(&p, "tun_gso")));
             base["boundary_gso"] = json!(js::is_true(g(&p, "tun_gso")));
             base["node"] = applied.as_ref().filter(|a| truthy(g(a, "data"))).map(|a| js::or(g(&a["data"], "node"), &Value::Null).clone()).unwrap_or(Value::Null);
+            // Strategy groups: the node the core uses now, when it says so.
+            let group = applied.as_ref().map(|a| js::text(g(&a["data"], "group"))).unwrap_or_default();
+            if !group.is_empty() {
+                if let Some(live) = self.live_node(key, &lease, &group) {
+                    base["node"] = live;
+                }
+            }
             return Ok(base);
         }
         if self.owned_link(&p, None)?.is_none() {

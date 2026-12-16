@@ -393,7 +393,8 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
       client_dns:[], client_allowed_ips:['0.0.0.0/0','::/0'], masquerade:true, peers:[]}},
     svc:{key:'svc', revision:1, enabled:true, data:{driver:'sing_box', role:'service', config_secret:'core_sing_box_svc', controller:false}}
   };
-  const statuses = {hk:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true},
+  // A subscription with Proxy/Auto groups resets the applied node to the first one.
+  const statuses = {hk:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true, node:{name:'hk-1', type:'ss'}},
     srv:{phase:'applied', role:'server', driver:'wireguard', interface:'vwgsrv', listen_port:51820, profile_revision:1},
     svc:{phase:'applied', role:'service', driver:'sing_box', controller:false, profile_revision:1}};
   // What core_form returns: listeners come back without their credentials, which only show as has_*.
@@ -409,7 +410,14 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
     ['tls','wireguard'].forEach((section) => ['key','private_key'].forEach((f) => {if (out[section] && out[section][f]) {delete out[section][f];out[section]['has_' + f] = true;}}));
     return out;
   });
-  let groups = [{name:'PROXY', type:'Selector', now:'hk-1', all:['hk-1','hk-2']}, {name:'AUTO', type:'URLTest', now:'hk-2', all:['hk-1','hk-2']}];
+  let groups = [{name:'PROXY', type:'Selector', now:'AUTO', all:['AUTO','hk-1','hk-2']}, {name:'AUTO', type:'URLTest', now:'hk-2', all:['hk-1','hk-2']}];
+  // What inspect reports for a core with strategy groups: PROXY's choice, through AUTO, down to the node.
+  const liveNode = () => {
+    const types = {'hk-1':'ss', 'hk-2':'trojan'}, path = [];
+    let name = 'PROXY';
+    while (groups.some(g => g.name === name)) {path.push(name);name = groups.find(g => g.name === name).now;}
+    return {name, type:types[name], group:'PROXY', path, live:true};
+  };
   let connections = [{id:'c1', upload:100, download:200, chains:['hk-1','PROXY'], metadata:{network:'tcp', sourceIP:'192.168.1.20', sourcePort:'50000', host:'example.com', destinationPort:'443'}},
     {id:'c2', upload:300, download:400, chains:['hk-2','PROXY'], metadata:{network:'udp', sourceIP:'192.168.1.21', sourcePort:'50001', destinationIP:'1.1.1.1', destinationPort:'53'}}];
   let plan = {interfaces:[], bypass:[], rules:[]};
@@ -467,7 +475,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
           endpoint_host:'vpn.example.com', phase:'applied', public_key:key(7), traffic:{rx_bytes:4096, tx_bytes:8192},
           peers:records.srv.data.peers.map(p => ({public_key:p.public_key, endpoint:'198.51.100.7:40000', latest_handshake:Math.floor(Date.now()/1000) - 20, rx_bytes:1024, tx_bytes:2048, name:p.name, allowed_ips:p.allowed_ips, has_key:!!p.key_secret}))}});
         if (payload.key === 'svc') return answer({result:{phase:'applied', role:'service', driver:'sing_box', controller:false, process:{state:'running', pid:4242, starts:1, started_at:Date.now() - 60000}}});
-        return answer({result:{phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', handoff_mode:'direct', dataplane:'bpf', boundary_gso:true, process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}}});
+        return answer({result:{phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', handoff_mode:'direct', dataplane:'bpf', boundary_gso:true, process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}, node:liveNode()}});
       case 'core_api': case 'core_api_call': {
         const route = payload.path.join('/');
         if (payload.method === 'GET' && route === 'version') return answer({result:{status:200, data:{version:'v1.19.33', meta:true}, truncated:false}});
@@ -509,6 +517,9 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(card('srv')).toContainText('vwgsrv');
   await expect(card('srv')).toContainText('51820');
   await expect(card('svc').getByRole('button', {name:'控制 API', exact:true})).toHaveCount(0);
+  // The node is the one the strategy groups chose, not the first node of the apply.
+  const nodeCell = card('hk').locator('.vpn-metadata > div').filter({has:frame.locator('dt', {hasText:/^节点$/})}).locator('dd');
+  await expect(nodeCell).toHaveText('hk-2 · trojan · 策略组 PROXY → AUTO');
 
   await pacePluginFrameRequests(page);
   // Listeners: saved credentials stay blank and are kept; a new VLESS REALITY listener gets generated keys.
@@ -568,14 +579,17 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
   const api = frame.locator('.vpn-api');
   await expect(api).toContainText('v1.19.33');
-  const proxy = api.locator('.vpn-api-group').filter({hasText:'PROXY'}), auto = api.locator('.vpn-api-group').filter({hasText:'AUTO'});
-  await expect(proxy).toContainText('Selector · 当前 hk-1');
+  // PROXY lists AUTO among its choices: tell the groups apart by type.
+  const proxy = api.locator('.vpn-api-group').filter({hasText:'Selector'}), auto = api.locator('.vpn-api-group').filter({hasText:'URLTest'});
+  await expect(proxy).toContainText('Selector · 当前 AUTO');
   await expect(auto.getByRole('button', {name:'切换', exact:true})).toBeHidden();
   await expect(api).toContainText('2 个连接 · 累计上传 2.0 KiB · 下载 1.0 MiB');
-  await proxy.getByLabel('PROXY 的节点', {exact:true}).selectOption('hk-2');
+  await proxy.getByLabel('PROXY 的节点', {exact:true}).selectOption('hk-1');
   await proxy.getByRole('button', {name:'切换', exact:true}).click();
-  await expect(proxy).toContainText('Selector · 当前 hk-2');
-  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'PUT', path:['proxies','PROXY'], body:{name:'hk-2'}}});
+  await expect(proxy).toContainText('Selector · 当前 hk-1');
+  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'PUT', path:['proxies','PROXY'], body:{name:'hk-1'}}});
+  // The card follows the switch at once, not at the next 15 s refresh.
+  await expect(nodeCell).toHaveText('hk-1 · ss · 策略组 PROXY');
   await proxy.getByRole('button', {name:'测延迟', exact:true}).click();
   await expect(proxy.locator('.vpn-api-delay')).toHaveText('87 ms');
   await api.locator('.vpn-api-conn').filter({hasText:'example.com:443'}).getByRole('button', {name:'断开', exact:true}).click();

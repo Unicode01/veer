@@ -24,6 +24,12 @@ use crate::{api_page, drivers, fail, flag, iface, inbounds, integer, is_str, now
 const API_FETCH_BYTES_LARGE: i64 = 8 << 20;
 const API_FETCH_BYTES_LEGACY: i64 = 4 << 20;
 const CHECK_DIR: &str = "/tmp/veer-vpn-check";
+/// The live-node lookup behind a card: at most this many group hops, each a
+/// small read that must answer quickly (inspect runs every 15 s while the page
+/// is open).
+const LIVE_NODE_HOPS: usize = 8;
+const LIVE_NODE_BYTES: i64 = 1 << 20;
+const LIVE_NODE_TIMEOUT_MS: i64 = 2000;
 /// process.exec takes at most 64 KiB per request, the configuration included.
 const CHECK_MAX_BYTES: usize = 60 * 1024;
 
@@ -73,6 +79,19 @@ pub fn route(method: &str, path: &[String]) -> Option<Access> {
         ("PUT", ["proxies", _] | ["providers", "proxies", _]) => Some(Write),
         ("DELETE", ["connections"] | ["connections", _]) => Some(Write),
         _ => None,
+    }
+}
+
+/// A control API proxy type as the page names protocols (share links):
+/// Mihomo says "Shadowsocks" or "URLTest", sing-box "shadowsocks" or "TUIC".
+fn proxy_type(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "shadowsocks" => "ss".into(),
+        "urltest" => "url-test".into(),
+        "loadbalance" => "load-balance".into(),
+        "selector" => "select".into(),
+        "block" => "reject".into(),
+        other => other.into(),
     }
 }
 
@@ -426,5 +445,44 @@ impl Ctx<'_> {
         out.insert("data".into(), data);
         out.insert("truncated".into(), json!(truncated));
         Ok(Value::Object(out))
+    }
+
+    /// The node a running core with strategy groups uses now: the primary
+    /// group's choice, followed through nested groups (Proxy -> Auto -> node)
+    /// over the control API, one small `/proxies/<name>` read per hop. None
+    /// when the core has no control API or does not answer in time; the card
+    /// then shows the node of the last apply.
+    pub(crate) fn live_node(&mut self, key: &str, lease: &Value, primary: &str) -> Option<Value> {
+        if !flag(lease, "active") {
+            return None;
+        }
+        let port = g(lease, "controller_port").as_u64()?;
+        let secret = self.secret_get(&ctl_secret(key)).ok()??;
+        if secret.is_empty() {
+            return None;
+        }
+        let mut name = primary.to_string();
+        let mut path: Vec<String> = Vec::new();
+        for _ in 0..LIVE_NODE_HOPS {
+            let request = json!({"interface": "lo", "url": format!("http://127.0.0.1:{port}/proxies/{}", encode(&name)), "method": "GET", "follow_redirects": false,
+                "max_response_bytes": LIVE_NODE_BYTES, "response_body": "text", "timeout_ms": LIVE_NODE_TIMEOUT_MS, "headers": {"Authorization": format!("Bearer {secret}")}});
+            let response = self.host.call("net.http.request", json!([request])).ok()?;
+            if js::number(g(&response, "status_code")) != 200.0 {
+                return None;
+            }
+            let item: Value = serde_json::from_str(&js::string(js::or(g(&response, "body_text"), &json!("")))).ok()?;
+            let kind = proxy_type(&js::text(g(&item, "type")));
+            if !g(&item, "all").is_array() {
+                return Some(json!({"name": name, "type": kind, "group": primary, "path": path, "live": true}));
+            }
+            path.push(name.clone());
+            let now = js::text(g(&item, "now"));
+            // A load balancer has no single choice; a loop names no node.
+            if now.is_empty() || path.contains(&now) {
+                return Some(json!({"name": name, "type": kind, "group": primary, "path": path[..path.len() - 1], "live": true}));
+            }
+            name = now;
+        }
+        None
     }
 }

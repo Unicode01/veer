@@ -283,6 +283,13 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **控制 API**：`src/api_page.rs` 把核心的整表回答裁成一页（≤ 56 KiB）：连接与规则筛选、排序、分页并保留总数，代理去掉延迟历史，长字段截断；失败分为 `core_api_unreachable` / `core_api_timeout` / `core_api_too_large` / `core_api_failed`。这些都是 handler 自己返回的业务错误，宿主不计入熔断。
 - **测试**：`src/tests.rs`（规则集进配置和工作目录、原生配置引用、校验与占用保护、导入后删除上传、经出口下载）、`test-model.test.js`（文件识别、文件名、片段）、Playwright“VPN rule sets and local cores go through the plugin file areas”与“VPN control API refreshes connections in place…”。
 
+### 4.5 卡片显示策略组实际选用的节点（`0.17.1`）
+
+- 有策略组的分享链接导入（如订阅套用 `select_auto` 生成的 Proxy / Auto），应用时 `applied_<key>` 除 `node`（`nodes[selected]`，订阅套用后为第 0 个）外还记下主策略组 `group`：`groups` 的第一个，即生成配置最终规则（Mihomo `MATCH`、sing-box `route.final`）的去向。没有策略组的单节点导入、原生配置和 Xray 不记，行为不变。
+- `inspect` 在出口已应用、核心开了控制 API 时，从主策略组起逐级读 `GET /proxies/<name>`（每级 ≤ 1 MiB、2 s 超时，最多 8 级），沿 `now` 解析到最终节点：`{name, type, group, path, live: true}`，`path` 是经过的策略组（如 `["Proxy","Auto"]`），`type` 换成页面的协议名（`Shadowsocks` → `ss`）。`load-balance` 没有单一选择，停在该组；组间成环时停在回头的那一组。核心不可达、超时或返回非 200 时退回应用时的 `node`。
+- 页面每 15 秒的 `inspect` 原地更新卡片和详情里的“节点”（`节点 · 协议 · 策略组 Proxy → Auto`）；控制 API 面板切换节点成功后立即重读一次，不等下一轮。
+- 测试：`inspect_names_the_node_the_strategy_groups_chose`、`inspect_keeps_the_applied_node_without_strategy_groups`（`src/tests.rs`），`test-model.test.js` 的 `nodeLabel`，`dashboard.spec.js` 的 VPN 页面用例（卡片显示 PROXY → AUTO 的落点，切换后立即更新）。
+
 ## 5. 风险
 
 - `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。

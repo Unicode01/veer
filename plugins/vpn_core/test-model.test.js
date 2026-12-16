@@ -1,5 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
 const M=require('./ui/model.js');
 const key=Buffer.alloc(32,1).toString('base64');
 
@@ -118,4 +119,20 @@ test('uploaded rule sets are recognised by name like the plugin does and get usa
   assert.equal(JSON.parse(M.rulesetSnippet('ads.srs')).route.rule_set[0].path,'veer-rulesets/ads.srs');
   assert.match(M.rulesetSnippet('GeoIP.dat'),/^geodata-mode: true\n/);
   assert.equal(M.rulesetSnippet('nothing.bin'),'');
+});
+
+test('the card names the live node of strategy groups and keeps the applied one otherwise', () => {
+  const t=(key,params)=>key+':'+params.path;
+  // A single node, a chain: as applied.
+  assert.equal(M.nodeLabel({name:'second',type:'trojan'},t),'second · trojan');
+  assert.equal(M.nodeLabel({name:'exit',type:'trojan',via:[{name:'front',type:'ss'}]},t),'exit · trojan · list.via:front');
+  // Strategy groups: the node the core uses now and the groups that chose it.
+  assert.equal(M.nodeLabel({name:'second #2',type:'trojan',group:'Proxy',path:['Proxy','Auto'],live:true},t),'second #2 · trojan · list.byGroup:Proxy → Auto');
+  assert.equal(M.nodeLabel({name:'Balance',type:'load-balance',group:'Proxy',path:['Proxy'],live:true},t),'Balance · load-balance · list.byGroup:Proxy');
+  assert.equal(M.nodeLabel(null,t),'');
+  assert.equal(M.nodeLabel({name:'n'},t),'n');
+  // The page reads it from inspect, in place, and again right after a switch.
+  const app=fs.readFileSync(path.join(__dirname,'ui','app.js'),'utf8');
+  assert.match(app,/if \(slot\.node && view && view\.node\) \{const text=nodeText\(view\.node\);if\(slot\.node\.textContent!==text\)slot\.node\.textContent=text;\}/);
+  assert.match(app,/say\('api\.switched',\{group,node:name\}\);await reloadApiGroups\(key\);\n\s+\/\/[^\n]*\n\s+refreshRuntime\(\)\.catch\(\(\)=>\{\}\);/);
 });
