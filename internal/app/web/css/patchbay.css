@@ -9,8 +9,12 @@
 #createResourceBtn { gap: 8px; padding: 6px 14px 6px 12px; }
 #createResourceBtn::before { content: '+'; font: 400 18px/1 var(--font-ui); margin-top: -2px; }
 
-/* KPI strip: live throughput leads, counts follow. Hairlines only, no cards. */
-.kpi-strip { grid-template-columns: minmax(0, 1.8fr) repeat(3, minmax(0, 1fr)); padding: 0; }
+/* KPI strip: live throughput leads, counts follow. Hairlines only, no cards. Four even columns;
+   only a strip led by the throughput hero (its sparkline beside the value) widens the first one. */
+.kpi-strip { padding: 0; }
+@media (min-width: 860px) {
+    .kpi-strip:has(> .kpi-hero) { grid-template-columns: minmax(0, 1.8fr) repeat(3, minmax(0, 1fr)); }
+}
 .kpi { align-content: center; gap: 6px; padding: 18px 24px; }
 .kpi-head { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .kpi-label { flex: none; color: var(--ink-2); font-size: var(--fs-sm); }

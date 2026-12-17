@@ -3233,6 +3233,88 @@ test('devices page deletes an offline record, cleans up offline devices and sets
   await expect(page.locator('#devicesTools')).toBeVisible();
 });
 
+// Every page stacks the same way: the heading, then the KPI strip (the resource pages and
+// Devices) or the content, with the same gaps; every strip has the same cells, and only one
+// led by the throughput hero widens its first column.
+test('every page keeps one rhythm from the heading through the KPI strip to the list', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  // Diagnostics loads these on its first visit.
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: {
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 0, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: []
+  } }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {
+    kernel_release: '6.12.0-1-amd64', accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0,
+    scanned_fds: 0, maps: [], cpu: { bpf_stats_enabled: false }
+  } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  const wide = page.viewportSize().width >= 860;
+  const tabs = ['rules', 'sites', 'ranges', 'managed-networks', 'egress-nats', 'ipv6-assignments', 'devices', 'plugins', 'diagnostics'];
+  const withKpis = new Set(tabs.slice(0, 7));
+  let firstLook = null;
+  for (const tab of tabs) {
+    await navigatePage(page, tab);
+    await expect(page.locator('#tab-' + tab)).toBeVisible();
+    const strips = page.locator('.kpi-strip:visible');
+    if (withKpis.has(tab)) await expect(strips.locator(':scope > .kpi')).toHaveCount(4);
+    else await expect(strips).toHaveCount(0);
+    const layout = await page.evaluate((tab) => {
+      const shown = (el) => !el.hidden && el.getClientRects().length > 0;
+      const box = (el) => el.getBoundingClientRect();
+      const overview = document.getElementById('overviewPanel');
+      const blocks = [document.querySelector('.page-heading')]
+        .concat(shown(overview) ? [overview] : [], [...document.getElementById('tab-' + tab).children].filter(shown));
+      const stripOf = (el) => (el.matches('.kpi-strip') ? el : el.querySelector(':scope > .kpi-strip'));
+      const strip = blocks.map(stripOf).find(Boolean);
+      const kpis = strip ? [...strip.children] : [];
+      const look = (kpi) => {
+        const value = getComputedStyle(kpi.querySelector(':scope > .kpi-value'));
+        const label = getComputedStyle(kpi.querySelector(':scope > .kpi-head > .kpi-label'));
+        const cell = getComputedStyle(kpi);
+        return [value.fontFamily, value.fontSize, value.fontWeight, label.fontSize, cell.paddingTop, cell.paddingBottom, cell.rowGap].join(' ');
+      };
+      return {
+        gaps: blocks.slice(1).map((el, i) => ({
+          block: el.id || el.className,
+          afterStrip: !!stripOf(blocks[i]),
+          gap: Math.round(box(el).top - box(blocks[i]).bottom)
+        })),
+        cells: kpis.map((kpi) => ({
+          children: [...kpi.children].map((el) => el.getAttribute('class')).join(','),
+          label: !!kpi.querySelector(':scope > .kpi-head > .kpi-label:first-child'),
+          hero: kpi.classList.contains('kpi-hero'),
+          top: Math.round(box(kpi).top),
+          width: Math.round(box(kpi).width),
+          look: look(kpi)
+        }))
+      };
+    }, tab);
+    // 28px under the heading on every page, 24px from a KPI strip to what follows it.
+    expect(layout.gaps[0].gap, tab + ' under the heading').toBe(28);
+    for (const entry of layout.gaps.filter((item) => item.afterStrip)) expect(entry.gap, tab + ' above ' + entry.block).toBe(24);
+    if (!withKpis.has(tab)) continue;
+    expect(layout.gaps.some((item) => item.afterStrip), tab + ' list below the strip').toBe(true);
+    for (const cell of layout.cells) {
+      expect(cell.children, tab).toMatch(/^kpi-head,kpi-value(,sparkline\b.*)?$/);
+      expect(cell.label, tab).toBe(true);
+      firstLook = firstLook || cell.look;
+      expect(cell.look, tab).toBe(firstLook);
+    }
+    const widths = layout.cells.map((cell) => cell.width);
+    if (wide && layout.cells[0].hero) {
+      expect(widths[0], tab).toBeGreaterThan(widths[1] * 1.5);
+      expect(Math.max(...widths.slice(1)) - Math.min(...widths.slice(1)), tab).toBeLessThanOrEqual(1);
+    } else {
+      expect(Math.max(...widths) - Math.min(...widths), tab + ' even columns').toBeLessThanOrEqual(1);
+    }
+    const rows = new Set(layout.cells.map((cell) => cell.top)).size;
+    expect(rows, tab + ' rows').toBe(wide ? 1 : 2);
+    if (tab === 'devices') expect(layout.cells.some((cell) => cell.hero), 'devices has no throughput hero').toBe(false);
+  }
+});
+
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/rules', async (route) => {

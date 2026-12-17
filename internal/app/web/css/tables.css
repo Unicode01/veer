@@ -2579,8 +2579,9 @@ tr.row-pending td {
     margin: 0 0 16px;
 }
 
+/* The same gap above the list as the resource pages' overview panel (layout.css). */
 .devices-kpis {
-    margin-bottom: 20px;
+    margin: 0 0 24px;
 }
 
 .device-cell {
