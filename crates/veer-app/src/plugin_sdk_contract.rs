@@ -46,8 +46,13 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.files`, `files.*`, raw streaming `/api/plugins/{id}/files`;
 /// `process.binaryInstall` and `process.start` take files of them;
 /// `control.files.v1`) and `process.binaryInstall` downloads through an
-/// `interface` (`control.process_binaries.interface.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 35;
+/// `interface` (`control.process_binaries.interface.v1`). 36: the
+/// `resolvers` list of `net.http.request` and `net.dns.lookup` (DNS
+/// servers asked in order, the next one on SERVFAIL, timeout or a network
+/// error), their `resolver_failures` result field, and DNS errors that
+/// name every failed server with its RCODE and extended DNS errors
+/// (`control.dns_resolvers.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 36;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

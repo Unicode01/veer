@@ -1470,6 +1470,89 @@ fn health_settings_are_bounded_and_reject_credentials_and_bad_urls() {
 }
 
 #[test]
+fn health_settings_keep_an_ordered_exit_dns_list() {
+    let list = |value: Value| health::settings(&value).map(|s| (s["resolver_ip"].clone(), s["resolvers"].clone()));
+    assert_eq!(list(json!({})).unwrap(), (json!("1.1.1.1"), json!(["1.1.1.1", "8.8.8.8", "9.9.9.9"])));
+    // An older single server stays first; the public fallbacks follow.
+    assert_eq!(list(json!({"resolver_ip": "10.0.0.53"})).unwrap(), (json!("10.0.0.53"), json!(["10.0.0.53", "1.1.1.1", "8.8.8.8"])));
+    assert_eq!(list(json!({"resolver_ip": "8.8.8.8"})).unwrap().1, json!(["8.8.8.8", "1.1.1.1", "9.9.9.9"]));
+    // A list is taken as given.
+    assert_eq!(list(json!({"resolvers": [" 223.5.5.5 ", "119.29.29.29"]})).unwrap(), (json!("223.5.5.5"), json!(["223.5.5.5", "119.29.29.29"])));
+    assert_eq!(list(json!({"resolvers": ["9.9.9.9"], "resolver_ip": "9.9.9.9"})).unwrap().1, json!(["9.9.9.9"]));
+    for bad in [
+        json!({"resolvers": []}),
+        json!({"resolvers": ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1", "8.8.4.4"]}),
+        json!({"resolvers": ["1.1.1.1", "1.1.1.1"]}),
+        json!({"resolvers": ["dns.example"]}),
+        json!({"resolvers": ["2001:db8::53"]}),
+        json!({"resolvers": "1.1.1.1"}),
+        json!({"resolvers": ["8.8.8.8"], "resolver_ip": "1.1.1.1"}),
+    ] {
+        assert!(health::settings(&bad).is_err(), "{bad}");
+    }
+}
+
+/// On hosts with `control.dns_resolvers.v1`, everything that goes through
+/// an exit asks the exit's DNS list in order (the host moves on past a
+/// SERVFAIL or timeout); a server that failed first lands in the log.
+#[test]
+fn exit_requests_ask_the_exit_dns_list() {
+    let opts = Opts {
+        features: Some(vec!["control.dns_resolvers.v1", "control.process_binaries.interface.v1", "control.files.v1"]),
+        host_info: json!({"os": "linux", "arch": "amd64"}),
+        inventory: vec![json!({"name": "eth0", "ifindex": 2, "kind": "device", "up": true})],
+        ..Opts::default()
+    };
+    let mut h = vpn_with("mihomo", json!({}), opts);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    let body = "ss://YWVzLTEyOC1nY206cGFzcw@192.0.2.50:8388#HK%2001\n".to_string();
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"status_code": 204, "headers": {}, "body_text": body, "bytes": body.len(), "resolver_failures": ["1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)"]}))
+    });
+    let installs = Arc::new(Mutex::new(Vec::new()));
+    let i = installs.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        i.lock().unwrap().push(args[0].clone());
+        Ok(json!({"install": {"state": "resolving"}}))
+    });
+    h.apply();
+    let defaults = json!(["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
+
+    // Health check: the list, not resolver_ip.
+    h.act("health_check", json!({}));
+    health_tick(&mut h);
+    let health = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(health["resolvers"], defaults);
+    assert!(health["resolver_ip"].is_null(), "{health}");
+
+    // A subscription through the exit, then directly: only the first carries the list.
+    h.act("sub_save", json!({"key": "tunnel_sub", "url": "https://sub.example.com/list?token=s3cret", "via_exit": "default"}));
+    h.act("sub_refresh", json!({"key": "tunnel_sub"}));
+    let sub = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((sub["interface"].clone(), sub["resolvers"].clone()), (h.lease()["plan"]["local"].clone(), defaults.clone()));
+    h.act("sub_save", json!({"key": "direct_sub", "url": "https://sub.example.com/direct", "interface": "eth0"}));
+    h.act("sub_refresh", json!({"key": "direct_sub"}));
+    assert!(requests.lock().unwrap().last().unwrap()["resolvers"].is_null(), "a direct fetch keeps the system's DNS");
+
+    // The exit's own list, set through the health settings, is used as given.
+    h.act("health_settings", json!({"key": "default", "settings": {"resolvers": ["223.5.5.5", "8.8.8.8"]}}));
+    h.act("sub_refresh", json!({"key": "tunnel_sub"}));
+    assert_eq!(requests.lock().unwrap().last().unwrap()["resolvers"], json!(["223.5.5.5", "8.8.8.8"]));
+    h.act("core_install", json!({"driver": "sing_box", "via_exit": "default"}));
+    assert_eq!(installs.lock().unwrap()[0]["resolvers"], json!(["223.5.5.5", "8.8.8.8"]));
+    h.act("core_install", json!({"driver": "mihomo"}));
+    assert!(installs.lock().unwrap()[1]["resolvers"].is_null());
+
+    // The failed server is in the log with its reason; the URL is not.
+    let logs: Vec<String> = h.fake().logs().into_iter().map(|(_, text)| text).filter(|t| t.contains("DNS servers failed")).collect();
+    assert!(logs.iter().any(|t| t.starts_with("Subscription tunnel_sub: ") && t.contains("1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)")), "{logs:?}");
+    assert!(logs.iter().any(|t| t.starts_with("Health check of default: ")), "{logs:?}");
+    assert!(logs.iter().all(|t| !t.contains("s3cret") && !t.contains("sub.example.com")), "{logs:?}");
+}
+
+#[test]
 fn health_uses_the_applied_wan_and_does_not_mutate_forwarding() {
     for driver in ["wireguard", "mihomo", "sing_box"] {
         let mut h = any_fixture(driver, Opts::default());
@@ -3248,25 +3331,45 @@ type Served = Arc<Mutex<BTreeMap<String, Result<Value, String>>>>;
 type Seen = Arc<Mutex<Vec<Value>>>;
 
 /// A host serving rule-set downloads by URL and keeping what files.put
-/// writes; the digest follows the content.
+/// writes (files.stat and files.read answer from it, reads in pieces of at
+/// most `max_bytes`); the digest follows the content.
 fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
     let served: Served = Arc::default();
     let (requests, puts): (Seen, Seen) = (Arc::default(), Arc::default());
+    let stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
     let (s, r) = (served.clone(), requests.clone());
     h.fake().adapter("net.http.request", move |args| {
         r.lock().unwrap().push(args[0].clone());
         s.lock().unwrap().get(&js::string(&args[0]["url"])).cloned().unwrap_or_else(|| Err("no route to host".into()))
     });
-    let p = puts.clone();
-    h.fake().adapter("files.put", move |args| {
+    let info = |name: &Value, body: &[u8]| {
         use std::hash::{Hash, Hasher};
-        let body = js::string(if args[0]["text"].is_null() { &args[0]["payload_hex"] } else { &args[0]["text"] });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut hasher);
+        json!({"area": "rulesets", "name": name, "bytes": body.len(), "sha256": format!("{:064x}", hasher.finish())})
+    };
+    let (p, files) = (puts.clone(), stored.clone());
+    h.fake().adapter("files.put", move |args| {
+        let body = if args[0]["text"].is_null() { unhex_test(&js::string(&args[0]["payload_hex"])) } else { js::string(&args[0]["text"]).into_bytes() };
         p.lock().unwrap().push(args[0].clone());
-        Ok(json!({"area": "rulesets", "name": args[0]["name"], "bytes": body.len(), "sha256": format!("{:064x}", hasher.finish())}))
+        files.lock().unwrap().insert(js::string(&args[0]["name"]), body.clone());
+        Ok(info(&args[0]["name"], &body))
+    });
+    let files = stored.clone();
+    h.fake().adapter("files.stat", move |args| Ok(files.lock().unwrap().get(&js::string(&args[0]["name"])).map(|body| info(&args[0]["name"], body)).unwrap_or(Value::Null)));
+    let files = stored.clone();
+    h.fake().adapter("files.read", move |args| {
+        let files = files.lock().unwrap();
+        let body = files.get(&js::string(&args[0]["name"])).ok_or("file not found")?;
+        let offset = (js::number(&args[0]["offset"]) as usize).min(body.len());
+        let end = (offset + (js::number(&args[0]["max_bytes"]) as usize).min(1 << 20)).min(body.len());
+        Ok(json!({"payload_hex": hex(&body[offset..end])}))
     });
     (served, requests, puts)
+}
+
+fn unhex_test(text: &str) -> Vec<u8> {
+    (0..text.len() / 2).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
 
 #[test]
@@ -3308,14 +3411,25 @@ fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
     assert_eq!(h.specs()[1]["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}]));
     let updated = record["last_updated_at"].clone();
 
-    // The same content again: written, but no restart and no new update time.
+    // The same content again: not written, no restart, no new update time.
     shift_clock(60_000.0);
+    let written = puts.lock().unwrap().len();
     h.act("ruleset_update", json!({"name": "cn.mrs"}));
     let record = h.fake().data("ruleset_sources", "cn.mrs");
     assert_eq!(record["last_updated_at"], updated);
+    assert_eq!(record["changed"], false);
     assert!(record["last_checked_at"].as_u64().unwrap() > updated.as_u64().unwrap());
+    assert_eq!(puts.lock().unwrap().len(), written, "identical content is not written again");
     assert!(!h.proc("default").is_null());
     assert_eq!(h.specs().len(), 2);
+    // Same size, other bytes: written and restarted.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0109"})));
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    assert_eq!(puts.lock().unwrap().len(), written + 1);
+    assert_eq!(h.fake().data("ruleset_sources", "cn.mrs")["changed"], true);
+    assert!(h.proc("default").is_null(), "changed content restarts the core");
+    h.timer("tunnel_event");
+    assert_eq!(h.specs().len(), 3);
 
     // A web page in place of the rule set is refused; the file and the core stay.
     let written = puts.lock().unwrap().len();

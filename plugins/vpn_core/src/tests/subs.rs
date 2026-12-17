@@ -318,6 +318,28 @@ fn sub_apply_to_profile_and_strategy_groups_for_mihomo_sing_box_and_xray() {
     let latest_cfg = spec_config(h.specs().last().unwrap());
     let proxy_names: Vec<String> = js::array(&latest_cfg["proxies"]).iter().map(|p| js::string(&p["name"])).collect();
     assert_eq!(proxy_names, vec!["HK 01", "JP 03"]);
+    assert_eq!(refreshed["restarted_profiles"], json!(["default"]));
+    assert_eq!(refreshed["nodes_changed"], true);
+    let sync = &h.fake().data("subscriptions", "corp")["last_sync"];
+    assert_eq!((sync["nodes_changed"].clone(), sync["restarted"].clone(), sync["unchanged"].clone()), (json!(true), json!(["default"]), json!([])));
+
+    // The same content again: nothing is written and no core restarts.
+    let specs_before = h.specs().len();
+    let core_before = h.secret("core_default").unwrap();
+    h.fake().clear_calls();
+    let again = h.act("sub_refresh", json!({"key": "corp"}));
+    assert_eq!(again["nodes_changed"], false);
+    assert_eq!((again["updated_profiles"].clone(), again["restarted_profiles"].clone(), again["unchanged_profiles"].clone()), (json!([]), json!([]), json!(["default"])));
+    assert_eq!(h.specs().len(), specs_before, "an unchanged subscription must not restart the core");
+    assert_eq!(h.secret("core_default").unwrap(), core_before);
+    let written: Vec<String> = h.fake().calls_to("secret.set").iter().map(|args| js::string(&args[0])).collect();
+    assert!(written.is_empty(), "unchanged refresh wrote secrets: {written:?}");
+    assert!(h.fake().calls_to("process.start").is_empty() && h.fake().calls_to("process.stop").is_empty());
+    let sync = &h.fake().data("subscriptions", "corp")["last_sync"];
+    assert_eq!((sync["nodes_changed"].clone(), sync["restarted"].clone(), sync["unchanged"].clone()), (json!(false), json!([]), json!(["default"])));
+    // An edit of the subscription keeps what the last refresh did.
+    h.act("sub_save", json!({"key": "corp", "url": "", "interval_hours": 12}));
+    assert_eq!(h.fake().data("subscriptions", "corp")["last_sync"]["unchanged"], json!(["default"]));
 
     // 2. sing-box strategy groups generate selector + urltest outbounds
     let mut sb = vpn_with_eth0("sing_box");

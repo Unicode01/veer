@@ -139,8 +139,10 @@ declare global {
     }): VeerPluginCollectionEditor<T>;
     t(messages: Record<string, Record<string, string>>, key: string, params?: Record<string, unknown>): string;
     onLocaleChange(callback: (locale: string) => void): () => void;
+    /** @deprecated Draws inside the iframe; use notify. */
     toast(message: string, timeout?: number): HTMLElement;
     errorText(error: unknown, fallback?: string): string;
+    /** @deprecated Draws inside the iframe; use notifyError. */
     toastError(error: unknown, timeout?: number): HTMLElement;
     /** Host notification. False when hidden or rate limited; never rejects. */
     notify(message: string, timeout?: number, tone?: 'info' | 'success' | 'error' | 'warning'): Promise<boolean>;

@@ -1,5 +1,5 @@
 {
-  "version": 35,
+  "version": 36,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -53,6 +53,7 @@
       "control.net_admin",
       "control.net_offloads.v1",
       "control.dns_client.v1",
+      "control.dns_resolvers.v1",
       "control.net_events.v1",
       "control.net_icmp.v1",
       "control.net_policy_events.v1",

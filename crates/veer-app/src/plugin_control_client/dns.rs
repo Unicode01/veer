@@ -9,7 +9,11 @@
 //! in parallel unless `single-request`); addresses are not sorted by RFC
 //! 6724 (the plugin API sorts them anyway; only the order the HTTP client
 //! dials them in can differ); /etc/nsswitch.conf is not read (the hosts
-//! file is consulted first, Go's default order on Linux).
+//! file is consulted first, Go's default order on Linux). Errors say more
+//! than Go's: a failed answer names its RCODE and any extended DNS errors
+//! (RFC 8914), and when several servers failed the error lists each with
+//! its reason. A caller may give its own ordered server list
+//! ([`GoResolver::with_servers`]).
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -38,10 +42,17 @@ pub struct DnsError {
     pub is_timeout: bool,
     pub is_temporary: bool,
     pub is_not_found: bool,
+    /// `server: reason` of every server that failed for this name, in the
+    /// order asked (duplicates once). With more than one, the error text
+    /// lists them all instead of Go's last one.
+    pub failures: Vec<String>,
 }
 
 impl std::fmt::Display for DnsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.failures.len() > 1 {
+            return write!(f, "lookup {}: {}", self.name, self.failures.join("; "));
+        }
         write!(f, "lookup {}", self.name)?;
         if !self.server.is_empty() {
             write!(f, " on {}", self.server)?;
@@ -468,6 +479,9 @@ pub struct GoResolver<'a> {
     pub deadline: Instant,
     pub conf: DnsConfig,
     pub hosts: Option<String>,
+    /// `server: reason` of every failed exchange of this run, also of
+    /// lookups that another server then answered (duplicates once).
+    pub failures: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> GoResolver<'a> {
@@ -478,6 +492,35 @@ impl<'a> GoResolver<'a> {
             deadline,
             conf: dns_read_config(std::fs::read_to_string("/etc/resolv.conf").ok().as_deref()),
             hosts: std::fs::read_to_string("/etc/hosts").ok(),
+            failures: Default::default(),
+        }
+    }
+
+    /// A resolver asking `servers` (`ip:port`, `[ipv6]:port`) in this
+    /// order: the next one when a server times out, cannot be reached or
+    /// answers with an error (SERVFAIL, REFUSED, ...); a "no such host"
+    /// answer is final. resolv.conf still gives the search list, ndots,
+    /// timeout, attempts and use-vc; `rotate` does not apply.
+    pub fn with_servers(dial: DnsDial<'a>, deadline: Instant, servers: Vec<String>) -> GoResolver<'a> {
+        let mut resolver = GoResolver::system(dial, deadline);
+        // A server that does not answer leaves time for the next ones and
+        // for the request itself: each waits at most its share (at least a
+        // second, at most resolv.conf's timeout).
+        let share = deadline.saturating_duration_since(Instant::now()) / (servers.len() as u32 + 1);
+        resolver.conf.timeout = resolver.conf.timeout.min(share.max(Duration::from_secs(1)));
+        resolver.conf.servers = servers;
+        resolver.conf.rotate = false;
+        resolver
+    }
+
+    fn note_failure(&self, failures: &mut Vec<String>, err: &DnsError) {
+        let entry = format!("{}: {}", err.server, err.err);
+        if !failures.contains(&entry) {
+            failures.push(entry.clone());
+        }
+        let mut all = self.failures.borrow_mut();
+        if !all.contains(&entry) && all.len() < 16 {
+            all.push(entry);
         }
     }
 
@@ -546,6 +589,7 @@ impl<'a> GoResolver<'a> {
     /// Go `tryOneName`: every server, every attempt, for one name.
     fn try_one_name(&self, name: &str, qtype: u16) -> Result<(Message, usize, String), DnsError> {
         let mut last = DnsError { err: "no DNS servers".into(), name: name.to_string(), ..Default::default() };
+        let mut failures = Vec::new();
         let offset = self.conf.server_offset();
         let count = self.conf.servers.len();
         for _ in 0..self.conf.attempts {
@@ -555,6 +599,7 @@ impl<'a> GoResolver<'a> {
                     Ok(msg) => msg,
                     Err(err) => {
                         last = err.into_dns_error(name, server);
+                        self.note_failure(&mut failures, &last);
                         continue;
                     }
                 };
@@ -563,6 +608,7 @@ impl<'a> GoResolver<'a> {
                     Err(ExchangeError::NoSuchHost) => return Err(ExchangeError::NoSuchHost.into_dns_error(name, server)),
                     Err(err) => {
                         last = err.into_dns_error(name, server);
+                        self.note_failure(&mut failures, &last);
                         continue;
                     }
                 }
@@ -570,11 +616,13 @@ impl<'a> GoResolver<'a> {
                     Some(first) => return Ok((msg, first, server.clone())),
                     None if msg.answer_error => {
                         last = ExchangeError::Other { text: "cannot unmarshal DNS message".into(), temporary: false }.into_dns_error(name, server);
+                        self.note_failure(&mut failures, &last);
                     }
                     None => return Err(ExchangeError::NoSuchHost.into_dns_error(name, server)),
                 }
             }
         }
+        last.failures = failures;
         Err(last)
     }
 
@@ -930,12 +978,88 @@ fn check_header(msg: &Message) -> Result<(), ExchangeError> {
         return Err(ExchangeError::Other { text: "lame referral".into(), temporary: false });
     }
     if rcode != 0 {
-        if rcode == 2 {
-            return Err(ExchangeError::Other { text: "server misbehaving".into(), temporary: true });
-        }
-        return Err(ExchangeError::Other { text: "server misbehaving".into(), temporary: false });
+        // Go says only "server misbehaving"; the RCODE and the server's
+        // extended errors say why (a DNSSEC failure, a refusal, ...).
+        let text = format!("server misbehaving ({})", answer_error_detail(msg, rcode));
+        return Err(ExchangeError::Other { text, temporary: rcode == 2 });
     }
     Ok(())
+}
+
+fn rcode_name(rcode: u16) -> String {
+    match rcode {
+        1 => "FORMERR".into(),
+        2 => "SERVFAIL".into(),
+        4 => "NOTIMP".into(),
+        5 => "REFUSED".into(),
+        6 => "YXDOMAIN".into(),
+        7 => "YXRRSET".into(),
+        8 => "NXRRSET".into(),
+        9 => "NOTAUTH".into(),
+        10 => "NOTZONE".into(),
+        16 => "BADVERS".into(),
+        other => format!("RCODE {other}"),
+    }
+}
+
+/// RFC 8914 info codes.
+fn ede_name(code: u16) -> &'static str {
+    match code {
+        0 => "Other Error",
+        1 => "Unsupported DNSKEY Algorithm",
+        2 => "Unsupported DS Digest Type",
+        3 => "Stale Answer",
+        4 => "Forged Answer",
+        5 => "DNSSEC Indeterminate",
+        6 => "DNSSEC Bogus",
+        7 => "Signature Expired",
+        8 => "Signature Not Yet Valid",
+        9 => "DNSKEY Missing",
+        10 => "RRSIGs Missing",
+        11 => "No Zone Key Bit Set",
+        12 => "NSEC Missing",
+        13 => "Cached Error",
+        14 => "Not Ready",
+        15 => "Blocked",
+        16 => "Censored",
+        17 => "Filtered",
+        18 => "Prohibited",
+        19 => "Stale NXDOMAIN Answer",
+        20 => "Not Authoritative",
+        21 => "Not Supported",
+        22 => "No Reachable Authority",
+        23 => "Network Error",
+        24 => "Invalid Data",
+        _ => "Unknown",
+    }
+}
+
+/// `SERVFAIL, EDE 10 RRSIGs Missing: <text>`: the RCODE and the extended
+/// DNS errors of the OPT record (at most 4, server text printable ASCII,
+/// at most 120 characters each).
+fn answer_error_detail(msg: &Message, rcode: u16) -> String {
+    let mut out = rcode_name(rcode);
+    let Some(opt) = msg.additionals.iter().find(|record| record.rtype == TYPE_OPT) else { return out };
+    let (data, mut off, mut shown) = (&opt.data, 0usize, 0);
+    while off + 4 <= data.len() && shown < 4 {
+        let code = u16::from_be_bytes([data[off], data[off + 1]]);
+        let len = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+        let Some(value) = data.get(off + 4..off + 4 + len) else { break };
+        off += 4 + len;
+        if code != 15 || value.len() < 2 {
+            continue;
+        }
+        let info = u16::from_be_bytes([value[0], value[1]]);
+        out.push_str(&format!(", EDE {info} {}", ede_name(info)));
+        let text: String = value[2..].iter().map(|&c| c as char).filter(|c| matches!(c, ' '..='~')).take(120).collect();
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push_str(": ");
+            out.push_str(text);
+        }
+        shown += 1;
+    }
+    out
 }
 
 #[cfg(test)]

@@ -70,6 +70,9 @@ pub struct PluginControlHTTPRequest {
     pub source_ip: Option<IpAddr>,
     pub resolver_ip: Option<IpAddr>,
     pub resolver_port: i64,
+    /// DNS servers to ask in this order instead of resolv.conf's
+    /// (`control.dns_resolvers.v1`); not with `resolver_ip`.
+    pub resolvers: Vec<(IpAddr, i64)>,
     pub dns_transport: String,
     pub timeout: Duration,
     pub max_response_bytes: i64,
@@ -95,6 +98,9 @@ pub struct PluginControlHTTPResponse {
     pub headers: veer_gocompat::json::GoMap<String, Vec<String>>,
     pub body: Vec<u8>,
     pub final_url: String,
+    /// `server: reason` of the DNS servers that failed before one answered
+    /// (or that all failed for an address the request did not need).
+    pub resolver_failures: Vec<String>,
 }
 
 /// Go `pluginControlDNSRequest`.
@@ -109,6 +115,8 @@ pub struct PluginControlDNSRequest {
     pub source_ip: Option<IpAddr>,
     pub resolver_ip: Option<IpAddr>,
     pub resolver_port: i64,
+    /// DNS servers to ask in this order (`control.dns_resolvers.v1`).
+    pub resolvers: Vec<(IpAddr, i64)>,
     pub transport: String,
     pub timeout: Duration,
     pub endpoint_policy: PluginControlNetEndpointPolicy,
@@ -121,6 +129,8 @@ pub struct PluginControlDNSResponse {
     pub name: String,
     pub record_type: String,
     pub records: Vec<GoValue>,
+    /// `server: reason` of the servers that failed before one answered.
+    pub resolver_failures: Vec<String>,
 }
 
 /// Go `defaultPluginControlNetworkBroker`.
@@ -141,9 +151,58 @@ pub struct PluginControlDNSDialConfig {
     pub source_ip: Option<IpAddr>,
     pub resolver_ip: Option<IpAddr>,
     pub resolver_port: i64,
+    pub resolvers: Vec<(IpAddr, i64)>,
     pub transport: String,
     pub timeout: Duration,
     pub endpoint_policy: PluginControlNetEndpointPolicy,
+}
+
+/// The most DNS servers one request may list.
+pub const PLUGIN_CONTROL_MAX_RESOLVERS: usize = 4;
+
+/// One `resolvers` entry: `ip`, `ip:port` or `[ipv6]:port` (port 53 when
+/// left out). Zones are not accepted.
+pub fn parse_plugin_control_resolver(value: &str) -> Result<(IpAddr, i64)> {
+    let value = go_trim_space(value);
+    let invalid = || anyhow!("DNS resolver {} must be an IP address with an optional port", veer_gocompat::fmt::quote(value));
+    if value.is_empty() || value.len() > 64 || value.contains('%') {
+        return Err(invalid());
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Ok((ip, 53));
+    }
+    let (host, port) = split_host_port(value).ok_or_else(invalid)?;
+    let ip = host.parse::<IpAddr>().map_err(|_| invalid())?;
+    let port = port.parse::<i64>().ok().filter(|port| (1..=65535).contains(port)).ok_or_else(invalid)?;
+    Ok((ip, port))
+}
+
+/// The list the resolver asks, as `host:port` strings.
+fn resolver_servers(resolvers: &[(IpAddr, i64)]) -> Vec<String> {
+    resolvers.iter().map(|(ip, port)| join_host_port(ip, *port)).collect()
+}
+
+/// Checks a `resolvers` list: 1 to 4 distinct servers, not together with
+/// `resolver_ip`.
+fn validate_plugin_control_resolvers(resolvers: &[(IpAddr, i64)], resolver_ip: Option<IpAddr>, what: &str) -> Result<()> {
+    if resolvers.is_empty() {
+        return Ok(());
+    }
+    if resolver_ip.is_some() {
+        return Err(anyhow!("{what} resolvers and resolver_ip cannot be used together"));
+    }
+    if resolvers.len() > PLUGIN_CONTROL_MAX_RESOLVERS {
+        return Err(anyhow!("{what} resolvers may list at most {PLUGIN_CONTROL_MAX_RESOLVERS} servers"));
+    }
+    for (i, (ip, port)) in resolvers.iter().enumerate() {
+        if !(1..=65535).contains(port) || ip.is_unspecified() {
+            return Err(anyhow!("{what} resolver {} is invalid", join_host_port(ip, *port)));
+        }
+        if resolvers[..i].contains(&(*ip, *port)) {
+            return Err(anyhow!("{what} resolver {} is listed twice", join_host_port(ip, *port)));
+        }
+    }
+    Ok(())
 }
 
 fn join_host_port(ip: &IpAddr, port: i64) -> String {
@@ -189,6 +248,10 @@ impl DefaultPluginControlNetworkBroker {
         let Some(resolver_ip) = resolver_ip.filter(|_| (1..=65535).contains(&resolver_port)) else {
             return Err(anyhow!("DNS resolver address is invalid"));
         };
+        // With a server list the resolver asks only those servers.
+        if !cfg.resolvers.is_empty() && !cfg.resolvers.contains(&(resolver_ip, resolver_port)) {
+            return Err(anyhow!("DNS resolver {} is not in resolvers", join_host_port(&resolver_ip, resolver_port)));
+        }
         if cfg.endpoint_policy.authorized && !cfg.endpoint_policy.allows_ip(Some(resolver_ip)) {
             return Err(anyhow!("DNS resolver {} is outside declared remote_cidrs", join_host_port(&resolver_ip, resolver_port)));
         }
@@ -207,30 +270,42 @@ impl DefaultPluginControlNetworkBroker {
         })
     }
 
-    /// Go `lookupPluginControlIPs`.
-    fn lookup_plugin_control_ips(&self, host: &str, cfg: &PluginControlDNSDialConfig, deadline: Instant) -> Result<Vec<IpAddr>> {
+    /// The resolver of one lookup: the request's server list, else
+    /// resolv.conf's servers.
+    fn resolver<'a>(cfg: &PluginControlDNSDialConfig, dial: dns::DnsDial<'a>, deadline: Instant) -> dns::GoResolver<'a> {
+        if cfg.resolvers.is_empty() {
+            dns::GoResolver::system(dial, deadline)
+        } else {
+            dns::GoResolver::with_servers(dial, deadline, resolver_servers(&cfg.resolvers))
+        }
+    }
+
+    /// Go `lookupPluginControlIPs`, and the servers that failed on the way.
+    fn lookup_plugin_control_ips(&self, host: &str, cfg: &PluginControlDNSDialConfig, deadline: Instant) -> Result<(Vec<IpAddr>, Vec<String>)> {
         if let Some(ip) = veer_sys::goip::parse_ip(host.trim_matches(|c| c == '[' || c == ']')) {
-            return Ok(vec![ip]);
+            return Ok((vec![ip], Vec::new()));
         }
         if let Err(err) = normalize_plugin_control_dns_name(host, false) {
             return Err(anyhow!("HTTP destination hostname: {err:#}"));
         }
         let dial = |_network: &str, address: &str| self.resolver_dial(cfg, address, deadline);
-        let values = dns::GoResolver::system(&dial, deadline).lookup_ip("ip", host)?;
+        let resolver = Self::resolver(cfg, &dial, deadline);
+        let values = resolver.lookup_ip("ip", host)?;
         if values.is_empty() {
             return Err(anyhow!("HTTP destination hostname resolved to no addresses"));
         }
-        Ok(values)
+        Ok((values, resolver.failures.take()))
     }
 
     /// Go `pluginHTTPDialContext`: a TCP connection to `host:port`, trying
-    /// each address inside the endpoint policy.
-    fn http_dial(&self, req: &PluginControlHTTPRequest, host: &str, port: i64, deadline: Instant) -> Result<std::net::TcpStream> {
+    /// each address inside the endpoint policy, and the DNS servers that
+    /// failed before one answered.
+    fn http_dial(&self, req: &PluginControlHTTPRequest, host: &str, port: i64, deadline: Instant) -> Result<(std::net::TcpStream, Vec<String>)> {
         let transport = self.transport()?;
         if !(1..=65535).contains(&port) {
             return Err(anyhow!("HTTP destination port is invalid"));
         }
-        let ips = self.lookup_plugin_control_ips(
+        let (ips, dns_failures) = self.lookup_plugin_control_ips(
             host,
             &PluginControlDNSDialConfig {
                 interface: req.interface.clone(),
@@ -238,6 +313,7 @@ impl DefaultPluginControlNetworkBroker {
                 source_ip: req.source_ip,
                 resolver_ip: req.resolver_ip,
                 resolver_port: req.resolver_port,
+                resolvers: req.resolvers.clone(),
                 transport: req.dns_transport.clone(),
                 timeout: req.timeout,
                 endpoint_policy: req.resolver_policy.clone(),
@@ -269,7 +345,7 @@ impl DefaultPluginControlNetworkBroker {
                 no_delay: true,
                 ..Default::default()
             }) {
-                Ok(pending::PluginControlSocketConn::Tcp(stream)) => return Ok(stream),
+                Ok(pending::PluginControlSocketConn::Tcp(stream)) => return Ok((stream, dns_failures)),
                 Ok(pending::PluginControlSocketConn::Udp(_)) => failures.push(format!("{}: transport returned a datagram socket", veer_sys::goip::ip_string(&ip))),
                 Err(err) => failures.push(format!("{}: {err:#}", veer_sys::goip::ip_string(&ip))),
             }
@@ -286,7 +362,7 @@ impl PluginControlNetworkBroker for DefaultPluginControlNetworkBroker {
         if !req.endpoint_policy.authorized {
             return Err(anyhow!("HTTP endpoint policy is required"));
         }
-        if req.resolver_ip.is_some() && !req.resolver_policy.authorized {
+        if (req.resolver_ip.is_some() || !req.resolvers.is_empty()) && !req.resolver_policy.authorized {
             return Err(anyhow!("HTTP custom resolver endpoint policy is required"));
         }
         let tls = http::plugin_control_http_client_tls_config(&req, &parsed)?;
@@ -309,13 +385,14 @@ impl PluginControlNetworkBroker for DefaultPluginControlNetworkBroker {
             source_ip: req.source_ip,
             resolver_ip: req.resolver_ip,
             resolver_port: req.resolver_port,
+            resolvers: req.resolvers.clone(),
             transport: req.transport.clone(),
             timeout: req.timeout,
             endpoint_policy: req.endpoint_policy.clone(),
         };
         let dial = |_network: &str, address: &str| self.resolver_dial(&cfg, address, deadline);
-        let resolver = dns::GoResolver::system(&dial, deadline);
-        let mut response = PluginControlDNSResponse { name: req.name.clone(), record_type: req.record_type.clone(), records: Vec::new() };
+        let resolver = Self::resolver(&cfg, &dial, deadline);
+        let mut response = PluginControlDNSResponse { name: req.name.clone(), record_type: req.record_type.clone(), ..Default::default() };
         match req.record_type.as_str() {
             "ip" | "a" | "aaaa" => {
                 let network = match req.record_type.as_str() {
@@ -353,6 +430,7 @@ impl PluginControlNetworkBroker for DefaultPluginControlNetworkBroker {
             "ptr" => response.records.extend(resolver.lookup_addr(&req.name)?.into_iter().map(GoValue::String)),
             _ => {}
         }
+        response.resolver_failures = resolver.failures.take();
         validate_plugin_control_dns_response(&response)?;
         Ok(response)
     }
@@ -467,6 +545,7 @@ pub fn validate_plugin_control_http_request(req: &mut PluginControlHTTPRequest) 
     if req.resolver_ip.is_some() && !(1..=65535).contains(&req.resolver_port) {
         return Err(anyhow!("HTTP resolver_port is invalid"));
     }
+    validate_plugin_control_resolvers(&req.resolvers, req.resolver_ip, "HTTP")?;
     req.dns_transport = veer_gocompat::strings::to_lower(go_trim_space(&req.dns_transport));
     if req.dns_transport.is_empty() {
         req.dns_transport = "udp".to_string();
@@ -553,6 +632,7 @@ pub fn validate_plugin_control_dns_request(req: &mut PluginControlDNSRequest) ->
     if req.resolver_ip.is_some() && !(1..=65535).contains(&req.resolver_port) {
         return Err(anyhow!("DNS resolver_port is invalid"));
     }
+    validate_plugin_control_resolvers(&req.resolvers, req.resolver_ip, "DNS")?;
     req.transport = veer_gocompat::strings::to_lower(go_trim_space(&req.transport));
     if req.transport.is_empty() {
         req.transport = "udp".to_string();
@@ -670,6 +750,9 @@ fn http_response_object(response: &PluginControlHTTPResponse, hex: bool, text: O
     }
     if let Some(text) = text {
         out.insert("body_text".to_string(), GoValue::String(text.to_string()));
+    }
+    if !response.resolver_failures.is_empty() {
+        out.insert("resolver_failures".to_string(), GoValue::Array(response.resolver_failures.iter().cloned().map(GoValue::String).collect()));
     }
     GoValue::Object(out)
 }

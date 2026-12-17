@@ -99,12 +99,19 @@ pub fn validate_plugin_binary_url(raw: &str) -> Result<()> {
 pub struct PluginBinaryRoute {
     pub interface: String,
     pub source_ip: Option<std::net::IpAddr>,
+    /// The DNS servers asked through `interface`, in order; empty asks
+    /// the system's.
+    pub resolvers: Vec<(std::net::IpAddr, i64)>,
 }
 
 impl PluginBinaryRoute {
     /// The route of a validated request.
     pub fn of(req: &PluginBinaryRequest) -> PluginBinaryRoute {
-        PluginBinaryRoute { interface: req.interface.clone(), source_ip: veer_sys::goip::parse_ip(&req.source_ip) }
+        PluginBinaryRoute {
+            interface: req.interface.clone(),
+            source_ip: veer_sys::goip::parse_ip(&req.source_ip),
+            resolvers: req.resolvers.iter().filter_map(|server| crate::plugin_control_client::parse_plugin_control_resolver(server).ok()).collect(),
+        }
     }
 
     pub fn is_direct(&self) -> bool {
@@ -134,6 +141,22 @@ pub fn validate_plugin_binary_request(req: &PluginBinaryRequest) -> Result<()> {
     }
     if !req.source_ip.is_empty() && (req.interface.is_empty() || veer_sys::goip::parse_ip(&req.source_ip).is_none()) {
         return Err(anyhow!("source_ip must be an IP address and needs interface"));
+    }
+    if !req.resolvers.is_empty() {
+        if req.interface.is_empty() {
+            return Err(anyhow!("resolvers need interface"));
+        }
+        if req.resolvers.len() > crate::plugin_control_client::PLUGIN_CONTROL_MAX_RESOLVERS {
+            return Err(anyhow!("resolvers may list at most {} servers", crate::plugin_control_client::PLUGIN_CONTROL_MAX_RESOLVERS));
+        }
+        let mut seen = Vec::new();
+        for server in req.resolvers.iter() {
+            let parsed = crate::plugin_control_client::parse_plugin_control_resolver(server)?;
+            if seen.contains(&parsed) {
+                return Err(anyhow!("resolver {server} is listed twice"));
+            }
+            seen.push(parsed);
+        }
     }
     if !req.file.is_empty() {
         let valid = crate::plugin_file_store::parse_plugin_file_ref(&req.file).is_ok()
@@ -1170,10 +1193,19 @@ mod https {
             (None, None) => {
                 let dial = |network: &str, address: &str| -> Result<PluginControlSocketConn> {
                     let (ip, port) = plugin_control_socket_remote_endpoint(address).ok_or_else(|| anyhow!("DNS resolver address is invalid"))?;
+                    if !route.resolvers.is_empty() && !route.resolvers.contains(&(ip, port)) {
+                        return Err(anyhow!("DNS resolver {address} is not in resolvers"));
+                    }
                     open(if network.starts_with("tcp") { "tcp" } else { "udp" }, ip, port)
                 };
                 let lookup_deadline = deadline.min(Instant::now() + Duration::from_secs(15));
-                crate::plugin_control_client::dns::GoResolver::system(&dial, lookup_deadline).lookup_ip("ip", host)?
+                let resolver = if route.resolvers.is_empty() {
+                    crate::plugin_control_client::dns::GoResolver::system(&dial, lookup_deadline)
+                } else {
+                    let servers = route.resolvers.iter().map(|(ip, port)| std::net::SocketAddr::new(*ip, *port as u16).to_string()).collect();
+                    crate::plugin_control_client::dns::GoResolver::with_servers(&dial, lookup_deadline, servers)
+                };
+                resolver.lookup_ip("ip", host)?
             }
         };
         let port = fetcher.connect_to.map(|addr| addr.port()).unwrap_or(port);
@@ -1339,9 +1371,17 @@ impl PluginControlHost {
         if let Err(err) = validate_plugin_binary_request(&req) {
             throwf!("process.binaryInstall: {err:#}");
         }
-        // A download over one interface goes where the plugin may send HTTP.
+        // A download over one interface goes where the plugin may send HTTP,
+        // and its DNS servers where it may send DNS.
         if !req.interface.is_empty() {
             crate::plugin_control_net::require_net_access(self, "http", &req.interface, "process.binaryInstall")?;
+        }
+        if !req.resolvers.is_empty() {
+            self.require_permission("net.dns")?;
+            crate::plugin_control_net::require_net_access(self, "dns", &req.interface, "process.binaryInstall")?;
+            for (ip, port) in PluginBinaryRoute::of(&req).resolvers {
+                crate::plugin_control_net::require_net_endpoint_access(self, "dns", &req.interface, "", Some(ip), port, "process.binaryInstall")?;
+            }
         }
         // A local import: a file of the plugin's file areas, opened now so
         // the plugin may delete it as soon as this returns.

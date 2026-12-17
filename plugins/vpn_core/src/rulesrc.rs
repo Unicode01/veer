@@ -32,6 +32,8 @@ const RETRY_MAX_MS: u64 = 3_600_000;
 const TIMER_MIN_MS: u64 = 10;
 const TIMER_MAX_MS: u64 = 86_400_000;
 const HEAD: usize = 4096;
+/// files.read returns at most 1 MiB per call.
+const READ_CHUNK: usize = 1 << 20;
 const TAIL: usize = 128 << 10;
 
 /// The URL a rule set downloads from: http(s), a host, no credentials,
@@ -184,6 +186,7 @@ impl Ctx<'_> {
             "bytes": g(&prev, "bytes").as_u64().unwrap_or(0),
             "sha256": js::text(g(&prev, "sha256")),
             "restarted": js::array(g(&prev, "restarted")),
+            "changed": g(&prev, "changed").as_bool().unwrap_or(false),
             "next_update_at": next,
             "consecutive_failures": g(&prev, "consecutive_failures").as_u64().unwrap_or(0),
         });
@@ -226,12 +229,15 @@ impl Ctx<'_> {
         data["last_checked_at"] = json!(ts);
         let interval = g(&data, "interval_hours").as_u64().unwrap_or(DEFAULT_HOURS as u64);
         let outcome = match fetched {
-            Ok(info) => {
+            Ok((info, changed)) => {
                 let sha = js::text(g(&info, "sha256"));
-                let changed = sha != js::text(g(&data, "sha256")) || g(&data, "last_updated_at").as_u64().unwrap_or(0) == 0;
+                // Only new content restarts the cores that read the file.
                 let restarted = if changed { self.restart_rule_set_users(&name)? } else { Vec::new() };
-                if changed {
+                if changed || g(&data, "last_updated_at").as_u64().unwrap_or(0) == 0 {
                     data["last_updated_at"] = json!(ts);
+                }
+                data["changed"] = json!(changed);
+                if changed {
                     data["restarted"] = json!(restarted);
                 }
                 data["state"] = json!("ready");
@@ -258,8 +264,30 @@ impl Ctx<'_> {
         outcome
     }
 
-    /// The download, checked, written to the rulesets area; the file info.
-    fn fetch_rule_set(&self, name: &str, url: &str, via_exit: &str) -> Result<Value> {
+    /// Whether the stored file `name` holds exactly `content`: same size
+    /// from files.stat, then compared 1 MiB at a time with files.read.
+    /// Its info when it does.
+    fn stored_same(&self, name: &str, content: &[u8]) -> Result<Option<Value>> {
+        let info = self.host.call("files.stat", json!([{"area": RULESETS, "name": name}]))?;
+        if info.is_null() || g(&info, "bytes").as_u64() != Some(content.len() as u64) {
+            return Ok(None);
+        }
+        let mut offset = 0usize;
+        while offset < content.len() {
+            let want = (content.len() - offset).min(READ_CHUNK);
+            let part = self.host.call("files.read", json!([{"area": RULESETS, "name": name, "offset": offset, "max_bytes": want}]))?;
+            let bytes = unhex(&js::text(g(&part, "payload_hex")));
+            if bytes.is_empty() || content[offset..].get(..bytes.len()) != Some(bytes.as_slice()) {
+                return Ok(None);
+            }
+            offset += bytes.len();
+        }
+        Ok(Some(info))
+    }
+
+    /// The download, checked, written to the rulesets area unless the
+    /// stored file already holds it; the file info and whether it changed.
+    fn fetch_rule_set(&self, name: &str, url: &str, via_exit: &str) -> Result<(Value, bool)> {
         if !self.files {
             return Err(fail("files_unsupported", "This Veer version cannot keep rule-set files; upgrade Veer"));
         }
@@ -289,24 +317,27 @@ impl Ctx<'_> {
         if let Some(src) = source_ip {
             req["source_ip"] = json!(src);
         }
+        self.exit_dns(&mut req, via_exit)?;
         let resp = self.host.call("net.http.request", json!([req])).map_err(|err| {
             // The URL may hold a token: never echo it.
             let safe = redact_keys(&err.to_string()).replace(url.as_str(), "[url]");
             let code = if safe.contains("max_response_bytes") || safe.contains("exceeds") { "ruleset_too_large" } else { "ruleset_fetch_failed" };
             fail(code, &format!("Download failed: {safe}"))
         })?;
+        self.note_dns_fallback(&format!("Rule set {name}"), &resp);
         let status = g(&resp, "status_code").as_i64().unwrap_or(0);
         if !(200..300).contains(&status) {
             return Err(fail("ruleset_fetch_failed", &format!("The server answered HTTP {status}")));
         }
-        let put = if textual {
+        let (put, content) = if textual {
             let body = js::string(js::or(g(&resp, "body_text"), &json!("")));
             let bytes = body.as_bytes();
             let tail = &bytes[bytes.len().saturating_sub(TAIL)..];
             if let Some(reason) = check_download(kind, &bytes[..bytes.len().min(HEAD)], tail, Some(&body)) {
                 return Err(veer_plugin::Error::msg(reason));
             }
-            json!({"area": RULESETS, "name": name, "text": body})
+            let content = bytes.to_vec();
+            (json!({"area": RULESETS, "name": name, "text": body}), content)
         } else {
             let hex = js::string(js::or(g(&resp, "body_hex"), &json!("")));
             let head = unhex(hex.get(..(HEAD * 2).min(hex.len())).unwrap_or(""));
@@ -314,9 +345,16 @@ impl Ctx<'_> {
             if let Some(reason) = check_download(kind, &head, &tail, None) {
                 return Err(veer_plugin::Error::msg(reason));
             }
-            json!({"area": RULESETS, "name": name, "payload_hex": hex})
+            let content = unhex(&hex);
+            (json!({"area": RULESETS, "name": name, "payload_hex": hex}), content)
         };
-        self.host.call("files.put", json!([put])).map_err(|err| fail("ruleset_write_failed", &format!("Could not store the rule set: {err}")))
+        // The same content is not written again (and restarts nothing); a
+        // comparison that cannot be made just writes the file.
+        if let Ok(Some(info)) = self.stored_same(name, &content) {
+            return Ok((info, false));
+        }
+        let info = self.host.call("files.put", json!([put])).map_err(|err| fail("ruleset_write_failed", &format!("Could not store the rule set: {err}")))?;
+        Ok((info, true))
     }
 
     /// Stops each applied core whose active configuration reads `name`; the

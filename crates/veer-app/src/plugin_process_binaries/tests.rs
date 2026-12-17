@@ -640,10 +640,19 @@ fn file_and_interface_requests_are_validated() {
         (PluginBinaryRequest { interface: "bad name!".into(), ..release.clone() }, "interface"),
         (PluginBinaryRequest { interface: String::new(), ..release.clone() }, "source_ip must be an IP address and needs interface"),
         (PluginBinaryRequest { source_ip: "not-an-ip".into(), ..release.clone() }, "source_ip must be an IP address"),
+        (PluginBinaryRequest { interface: String::new(), source_ip: String::new(), resolvers: vec!["1.1.1.1".to_string()].into(), ..release.clone() }, "resolvers need interface"),
+        (PluginBinaryRequest { resolvers: vec!["dns.example".to_string()].into(), ..release.clone() }, "must be an IP address with an optional port"),
+        (PluginBinaryRequest { resolvers: vec!["1.1.1.1".to_string(), "1.1.1.1:53".to_string()].into(), ..release.clone() }, "resolver 1.1.1.1:53 is listed twice"),
+        (PluginBinaryRequest { resolvers: (1..=5).map(|i| format!("192.0.2.{i}")).collect::<Vec<_>>().into(), ..release.clone() }, "resolvers may list at most 4 servers"),
     ] {
         let err = format!("{:#}", validate_plugin_binary_request(&req).unwrap_err());
         assert!(err.contains(want), "{req:?}: {err}");
     }
+    // A server list is asked in order through the interface.
+    let listed = PluginBinaryRequest { resolvers: vec!["1.1.1.1".to_string(), "8.8.8.8:5353".to_string()].into(), ..release.clone() };
+    validate_plugin_binary_request(&listed).unwrap();
+    assert_eq!(PluginBinaryRoute::of(&listed).resolvers, vec![("1.1.1.1".parse().unwrap(), 53), ("8.8.8.8".parse().unwrap(), 5353)]);
+    assert!(PluginBinaryRoute::of(&release).resolvers.is_empty());
 }
 
 /// A fetcher that cannot bind an interface refuses a routed download

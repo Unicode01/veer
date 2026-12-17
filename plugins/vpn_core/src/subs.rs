@@ -14,6 +14,19 @@ use veer_plugin::{json, Map, Result, Value};
 use crate::{coreconf, drivers, fail, flag, iface, now, redact_keys, share, token, Ctx};
 
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
+
+/// What a subscription refresh did to the profiles bound to it.
+#[derive(Default)]
+struct LinkedSync {
+    /// Saved configurations rewritten.
+    updated: Vec<String>,
+    /// Re-applied because the core configuration changed.
+    restarted: Vec<String>,
+    /// Core configuration unchanged: not re-applied.
+    unchanged: Vec<String>,
+    /// Re-applying failed (the warning log says why).
+    failed: Vec<String>,
+}
 const MAX_SUBSCRIPTIONS: usize = 32;
 const MAX_SUB_NODES: usize = 128;
 /// Nodes `sub_list` returns for the subscription the page previews.
@@ -747,6 +760,7 @@ impl Ctx<'_> {
             "last_error": js::text(g(&prev_data, "last_error")),
             "has_url": true,
             "nodes": js::array(g(&prev_data, "nodes")),
+            "last_sync": g(&prev_data, "last_sync"),
         });
         self.host.resources_set("subscriptions", &key, &record, true)?;
         self.arm_subscriptions()?;
@@ -779,6 +793,25 @@ impl Ctx<'_> {
         }
         let source_ip = self.wan_payload(plan, true).ok().map(|w| js::text(g(&w, "ipv4"))).filter(|s| !s.is_empty());
         Ok((local, source_ip))
+    }
+
+    /// A download through an exit asks the exit's DNS servers in order
+    /// (its health-check list: 1.1.1.1, 8.8.8.8, 9.9.9.9 unless set), on
+    /// hosts that take a server list; older hosts use the system's.
+    pub(crate) fn exit_dns(&self, req: &mut Value, via_exit: &str) -> Result<()> {
+        if self.dns_resolvers && !via_exit.is_empty() {
+            req["resolvers"] = self.health_config(via_exit)?["resolvers"].clone();
+        }
+        Ok(())
+    }
+
+    /// Servers that failed before another answered go to the plugin log
+    /// (`server: reason`, no URL), so a flaky resolver is visible.
+    pub(crate) fn note_dns_fallback(&self, what: &str, response: &Value) {
+        let failures: Vec<String> = js::array(g(response, "resolver_failures")).iter().map(js::text).filter(|s| !s.is_empty()).collect();
+        if !failures.is_empty() {
+            self.host.warn(&format!("{what}: DNS servers failed before another answered: {}", failures.join("; ")));
+        }
     }
 
     fn resolve_sub_interface(&self, data: &Value) -> Result<(String, Option<String>)> {
@@ -836,11 +869,13 @@ impl Ctx<'_> {
             if let Some(src) = source_ip {
                 req["source_ip"] = json!(src);
             }
+            self.exit_dns(&mut req, &js::text(g(&data, "via_exit")))?;
             let resp = self.host.call("net.http.request", json!([req])).map_err(|err| {
                 // Never echo subscription URL (may embed token).
                 let safe = redact_keys(&err.to_string()).replace(&url, "[redacted]");
                 fail("sub_fetch_failed", &format!("Fetch failed: {safe}"))
             })?;
+            self.note_dns_fallback(&format!("Subscription {key}"), &resp);
             let status_code = g(&resp, "status_code").as_i64().unwrap_or(0);
             if !(200..300).contains(&status_code) {
                 return Err(fail("sub_fetch_failed", &format!("Subscription server returned HTTP {status_code}")));
@@ -862,7 +897,12 @@ impl Ctx<'_> {
             Ok((format, userinfo, filtered, total_parsed, skipped)) => {
                 let links = filtered.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>().join("\n");
                 let node_summaries: Vec<Value> = filtered.iter().map(entry_summary).collect();
-                self.secret_set(&nodes_secret(&key), &json!({"links": links, "updated_at": ts}).to_string())?;
+                // The same node list is not written again.
+                let stored_links = self.secret_get(&nodes_secret(&key))?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|v| js::text(g(&v, "links")));
+                let nodes_changed = stored_links.as_deref() != Some(links.as_str());
+                if nodes_changed {
+                    self.secret_set(&nodes_secret(&key), &json!({"links": links, "updated_at": ts}).to_string())?;
+                }
                 data["state"] = json!("ready");
                 data["format"] = json!(format);
                 data["node_count"] = json!(filtered.len());
@@ -876,15 +916,24 @@ impl Ctx<'_> {
                 data["consecutive_failures"] = json!(0);
                 data["last_error"] = json!("");
                 data["nodes"] = Value::Array(node_summaries);
+                let sync = self.sync_linked_profiles(&key, &links, !js::is_false(g(payload, "reapply")));
+                // What this refresh did, for the page: rebuilt (restarted)
+                // exits, rewritten configs of exits that are not running,
+                // and exits whose core configuration did not change.
+                data["last_sync"] = json!({"at": ts, "nodes_changed": nodes_changed, "restarted": sync.restarted,
+                    "updated": sync.updated, "unchanged": sync.unchanged, "failed": sync.failed});
                 self.host.resources_set("subscriptions", &key, &data, true)?;
                 self.arm_subscriptions()?;
-                let updated_profiles = self.sync_linked_profiles(&key, &links, !js::is_false(g(payload, "reapply")));
                 Ok(json!({
                     "key": key,
                     "state": "ready",
                     "node_count": filtered.len(),
                     "format": format,
-                    "updated_profiles": updated_profiles,
+                    "nodes_changed": nodes_changed,
+                    "updated_profiles": sync.updated,
+                    "restarted_profiles": sync.restarted,
+                    "unchanged_profiles": sync.unchanged,
+                    "failed_profiles": sync.failed,
                 }))
             }
             Err(err) => {
@@ -904,11 +953,14 @@ impl Ctx<'_> {
     }
 
     /// Regenerates saved managed configurations for any profiles bound to
-    /// `sub_key`, and re-applies active ones when `reapply` is true.
-    fn sync_linked_profiles(&mut self, sub_key: &str, all_links: &str, reapply: bool) -> Vec<String> {
-        let mut updated = Vec::new();
+    /// `sub_key`, and re-applies active ones when `reapply` is true. A
+    /// profile whose saved configuration comes out the same is not written;
+    /// one whose generated core configuration is the same is not
+    /// re-applied, so a refresh without changes restarts no core.
+    fn sync_linked_profiles(&mut self, sub_key: &str, all_links: &str, reapply: bool) -> LinkedSync {
+        let mut sync = LinkedSync::default();
         let Ok(records) = self.host.resources_list("profiles") else {
-            return updated;
+            return sync;
         };
         let leases = self.all_leases().unwrap_or_default();
         for rec in records {
@@ -965,21 +1017,34 @@ impl Ctx<'_> {
             if !g(&previous, "rule_sets").is_null() {
                 next["rule_sets"] = g(&previous, "rule_sets").clone();
             }
-            if coreconf::generate(&next).is_err() {
+            let Ok(generated) = coreconf::generate(&next) else {
+                continue;
+            };
+            if next == previous {
+                sync.unchanged.push(pkey);
                 continue;
             }
             if self.secret_set(&secret_name, &next.to_string()).is_err() {
                 continue;
             }
-            updated.push(pkey.clone());
+            sync.updated.push(pkey.clone());
+            // Only the saved form changed (not what the core reads): no restart.
+            if coreconf::generate(&previous).ok().as_ref() == Some(&generated) {
+                sync.unchanged.push(pkey);
+                continue;
+            }
             let active = leases.get(&pkey).map(|l| flag(l, "active") && !flag(l, "pending")).unwrap_or(false);
             if reapply && active && !js::is_false(g(&rec, "enabled")) {
-                if let Err(err) = self.apply(&pkey, pdata, true, g(&rec, "revision")) {
-                    self.host.warn(&format!("Subscription refresh failed to re-apply profile {pkey}: {err}"));
+                match self.apply(&pkey, pdata, true, g(&rec, "revision")) {
+                    Ok(_) => sync.restarted.push(pkey),
+                    Err(err) => {
+                        self.host.warn(&format!("Subscription refresh failed to re-apply profile {pkey}: {err}"));
+                        sync.failed.push(pkey);
+                    }
                 }
             }
         }
-        updated
+        sync
     }
 
     /// Binds a subscription's nodes (with optional strategy groups) into a

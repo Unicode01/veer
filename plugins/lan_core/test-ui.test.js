@@ -100,7 +100,7 @@ test('LAN UI maintains full zh-CN/en-US parity and guards startup, read-only, IC
   // must still load the plugin, as after a rollback that keeps it.
   assert.ok(!manifest.compatibility.features.includes('control.read_only.v1'));
   // VeerPluginHost null check must precede F.notify dereference.
-  assert.ok(source.indexOf('if (!F)') < source.indexOf('F.notify || F.toast'));
+  assert.ok(source.indexOf('if (!F)') < source.indexOf('const notify = F.notify;'));
   assert.match(source, /protocolICMP\.checked = true;/);
   assert.match(source, /dhcpv4_cidr: firstV4/);
   assert.match(source, /await F\.action\('teardown', \{ key: lanKey, lan_id: lanKey \}\)/);

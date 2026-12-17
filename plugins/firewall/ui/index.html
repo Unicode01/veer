@@ -123,7 +123,7 @@
       attachEgress: '，出向跟踪已挂载', attachEgressMissing: '，出向跟踪未挂载',
       corePinned: 'Veer 配置为优先使用 XDP 转发引擎；防火墙挂载期间，核心改走 TC 引擎。',
       corePrefersXDP: 'Veer 配置为优先使用 XDP 转发引擎；防火墙挂载到接口后，核心会改走 TC 引擎，直到防火墙不再挂载。',
-      saved: '已保存（草稿）。', rolledBackNow: '已回滚。', lastError: '最近错误', statusFailed: '状态读取失败，显示的是上一次的结果',
+      saved: '已保存（草稿）。', rolledBackNow: '已回滚。', lastError: '最近错误', statusFailed: '状态读取失败，显示的是上一次的结果', loadFailed: '防火墙页面加载失败', retry: '重试',
       tracking: '连接跟踪', trackingHint: '在挂载接口的 TC 出口记录本机和经 Veer 转发出去的连接（TCP 只记本侧发起的 SYN，UDP 只记不被 UDP 策略覆盖的本地端口，ICMP 记 echo 请求），它们的回包在所有策略之前放行，ICMP 差错报文按引用的连接放行。入站发起的连接仍然逐包按策略判断。每个出站 skb 多一次哈希查找。',
       trackingUnavailable: '这个 Veer 不支持连接跟踪（缺少 dataplane.xdp_tc_egress.v1），请先升级 Veer。',
       blocklists: '黑名单集合', blocklistsHint: '来源在这些集合里的包，任何端口、协议都丢弃；信任来源除外。最多选 4 个。',
@@ -187,7 +187,7 @@
       attachEgress: ', egress tracking attached', attachEgressMissing: ', egress tracking not attached',
       corePinned: 'Veer prefers its XDP forwarding engine, but while the firewall is attached the core runs on its TC engine.',
       corePrefersXDP: 'Veer prefers its XDP forwarding engine; once the firewall attaches to an interface the core moves to its TC engine until the firewall detaches.',
-      saved: 'Saved (draft).', rolledBackNow: 'Rolled back.', lastError: 'Last error', statusFailed: 'Could not read the status; showing the last one',
+      saved: 'Saved (draft).', rolledBackNow: 'Rolled back.', lastError: 'Last error', statusFailed: 'Could not read the status; showing the last one', loadFailed: 'The firewall page could not be loaded', retry: 'Retry',
       tracking: 'Connection tracking', trackingHint: 'Records, at TC egress of the bound interfaces, the connections the host and Veer forwarding open (TCP: this side\'s SYNs; UDP: local ports no UDP policy covers; ICMP: echo requests). Their replies pass ahead of every policy, and ICMP errors pass for the connection they quote. Connections that come in are still judged packet by packet. Costs one hash lookup per outgoing skb.',
       trackingUnavailable: 'This Veer cannot track connections (no dataplane.xdp_tc_egress.v1); upgrade Veer first.',
       blocklists: 'Blocklist sets', blocklistsHint: 'Packets from sources in these sets drop on every port and protocol; trusted sources excepted. At most 4.',
@@ -437,24 +437,24 @@
     try {
       check = (await F.action('check', {})).result || {errors: [], warnings: [], token: ''};
     } catch (e) {
-      F.toastError(e);
+      F.notifyError(e);
       return;
     }
     state.check = check;
     render();
     if (check.errors.length) {
-      F.toastError(t('errorsTitle'));
+      F.notifyError(t('errorsTitle'));
       return;
     }
     var message = check.warnings.length ? t('applyWithWarnings', {count: check.warnings.length, seconds: seconds}) : t('applyConfirm', {seconds: seconds});
     if (formDirty('settings') || formDirty('policy') || formDirty('set')) message = t('applyUnsaved') + ' ' + message;
     if (!(await F.confirm({title: t('apply'), message: message, confirmText: t('apply'), cancelText: t('cancel'), danger: check.warnings.length > 0}))) return;
     if (readOnly()) return;
-    F.toast(t('applying'));
+    F.notify(t('applying'), 4000, 'info');
     try {
       await F.action('apply', check.token ? {accept_warnings: check.token} : {});
     } catch (e) {
-      F.toastError(e);
+      F.notifyError(e);
       await refreshStatus();
       return;
     }
@@ -465,25 +465,25 @@
     try {
       var stRes = (await F.action('status', {})).result || null;
       if (stRes && stRes.dirty && (state.settings.interfaces || []).length) {
-        F.toastError(stRes.last_error || t('confirmBlockedDirty'));
+        F.notifyError(stRes.last_error || t('confirmBlockedDirty'));
         await load();
         return;
       }
       await F.action('confirm', {});
       F.notify(t('confirmed'), 4000, 'success');
     } catch (e) {
-      F.toastError(t('confirmFailed'));
+      F.notifyError(t('confirmFailed'));
     }
     await load();
   }
 
   async function confirmNow() {
-    try { await F.action('confirm', {}); F.notify(t('confirmed'), 4000, 'success'); } catch (e) { F.toastError(e); }
+    try { await F.action('confirm', {}); F.notify(t('confirmed'), 4000, 'success'); } catch (e) { F.notifyError(e); }
     await load();
   }
 
   async function rollbackNow() {
-    try { await F.action('rollback', {}); F.notify(t('rolledBackNow'), 4000, 'info'); } catch (e) { F.toastError(e); }
+    try { await F.action('rollback', {}); F.notify(t('rolledBackNow'), 4000, 'info'); } catch (e) { F.notifyError(e); }
     await load();
   }
 
@@ -653,9 +653,9 @@
         };
         await F.data.upsert('settings', 'default', data);
         dropForm('settings');
-        F.toast(t('saved'));
+        F.notify(t('saved'), 4000, 'success');
         await load();
-      } catch (e) { F.toastError(e); }
+      } catch (e) { F.notifyError(e); }
     }, true);
     return F.card([
       F.h('h3', {className: C.title, text: t('settings')}),
@@ -727,7 +727,7 @@
             await F.data.delete('policies', record.key);
             if (state.editing && state.editing.key === record.key) { state.editing = null; dropForm('policy'); }
             await load();
-          } catch (e) { F.toastError(e); }
+          } catch (e) { F.notifyError(e); }
         }, true)
       ])
     ];
@@ -837,7 +837,7 @@
         else await F.data.create('policies', data, {enabled: enabled.checked});
         state.editing = null;
         dropForm('policy');
-        F.toast(t('saved'));
+        F.notify(t('saved'), 4000, 'success');
         await load();
       } catch (e) {
         error.textContent = F.errorText(e);
@@ -954,7 +954,7 @@
               await F.data.delete('sets', record.key);
               if (state.editingSet && state.editingSet.key === record.key) { state.editingSet = null; dropForm('set'); }
               await load();
-            } catch (e) { F.toastError(e); }
+            } catch (e) { F.notifyError(e); }
           }, true)
         ])
       ];
@@ -1006,7 +1006,7 @@
         }
         state.editingSet = null;
         dropForm('set');
-        F.toast(t('saved'));
+        F.notify(t('saved'), 4000, 'success');
         await load();
       } catch (e) {
         error.textContent = F.errorText(e);
@@ -1037,7 +1037,7 @@
           t('kind_' + (i.kind || 'unknown')),
           i.remaining_seconds === null ? '—' : t('remaining', {seconds: i.remaining_seconds}),
           writeButton(t('setDel'), async function () {
-            try { await F.action('set_del', {set: name, elements: [i.cidr]}); } catch (e) { F.toastError(e); }
+            try { await F.action('set_del', {set: name, elements: [i.cidr]}); } catch (e) { F.notifyError(e); }
             await loadRuntime(name);
           }, true)
         ];
@@ -1053,7 +1053,7 @@
       writeButton(t('setFlush'), async function () {
         if (!(await F.confirm({title: t('setFlush'), message: t('setFlushConfirm', {name: name}), confirmText: t('setFlush'), cancelText: t('cancel'), danger: true}))) return;
         if (readOnly()) return;
-        try { await F.action('set_flush', {set: name}); } catch (e) { F.toastError(e); }
+        try { await F.action('set_flush', {set: name}); } catch (e) { F.notifyError(e); }
         await loadRuntime(name);
       }, true),
       writeButton(t('setAdd'), async function () {
@@ -1063,7 +1063,7 @@
           var sec = parseStrictInt(addTimeout.value, 0, 2592000, t('setAddTimeout'), 0);
           await F.action('set_add', {set: name, elements: elems, timeout_seconds: sec});
           await loadRuntime(name);
-        } catch (e) { F.toastError(e); }
+        } catch (e) { F.notifyError(e); }
       }, true)
     ]));
     return F.h('div', {className: 'fw-limit'}, parts);
@@ -1071,7 +1071,7 @@
 
   async function unban(payload, question) {
     if (question && !(await F.confirm({title: t('unbanAll'), message: question, confirmText: t('unbanAll'), cancelText: t('cancel'), danger: true}))) return;
-    try { await F.action('unban', payload); } catch (e) { F.toastError(e); }
+    try { await F.action('unban', payload); } catch (e) { F.notifyError(e); }
     await load();
   }
 
@@ -1079,7 +1079,7 @@
     try {
       var next = (await F.action('bans', {limit: 100, cursor: state.bans.cursor})).result;
       state.bans = {items: state.bans.items.concat(next.items || []), cursor: next.cursor, done: next.done, clock: next.clock};
-    } catch (e) { F.toastError(e); }
+    } catch (e) { F.notifyError(e); }
     render();
   }
 
@@ -1164,7 +1164,16 @@
   window.addEventListener('pagehide', function () { clearTimeout(timerHandle); });
   F.onLocaleChange(render);
   if (F.onReadOnlyChange) F.onReadOnlyChange(render);
-  load().catch(function (e) { F.toastError(e); });
+  // A page whose lists cannot be read shows why, with a retry, until a load works;
+  // what one action did or why it failed is a host notification.
+  function start() {
+    load().catch(function (e) {
+      root.textContent = '';
+      root.appendChild(notice([F.h('p', {text: t('loadFailed') + ': ' + F.errorText(e)}), F.h('div', {className: 'fw-row'}, [F.button(t('retry'), start, true)])], 'danger', 'fw-banner fw-load-error', false));
+      F.requestResize();
+    });
+  }
+  start();
 })();
 </script>
 </body>

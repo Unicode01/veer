@@ -37,6 +37,13 @@ async function expectActionsFollowFields(block) {
   expect(box.gap, 'buttons follow their fields').toBeLessThanOrEqual(48);
 }
 
+// A plugin page's one-shot feedback is a host notification. The host keeps at most five
+// at once and refuses more, so a check clears the stack for the next one.
+async function seeToast(page, ...parts) {
+  for (const part of parts) await expect(page.locator('#toastStack')).toContainText(part);
+  await page.evaluate(() => document.getElementById('toastStack').replaceChildren());
+}
+
 test('VPN WAN saves drafts and encrypted core configurations through the real UI bridge', async ({ page }, testInfo) => {
   test.setTimeout(90000);
   await openDashboard(page, testInfo);
@@ -253,12 +260,12 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await page.locator('#tab-plugin-vpn .plugin-header-actions').getByRole('button',{name:'新建出口',exact:true}).click();
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveValue('');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('WireGuard 地址');
+  await seeToast(page, 'WireGuard 地址');
   await frame.getByText('导入 WireGuard 配置',{exact:true}).click();
   const beforeImport=actions.length;
   await frame.getByLabel('WireGuard 配置文件').fill('[Interface]\nPostUp = touch /tmp/untrusted');
   await frame.getByRole('button',{name:'导入到表单',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('脚本钩子');
+  await seeToast(page, '脚本钩子');
   expect(actions.length).toBe(beforeImport);
   const privateKey=Buffer.alloc(32,1).toString('base64'),psk=Buffer.alloc(32,3).toString('base64');
   await frame.getByLabel('WireGuard 配置文件').fill('[Interface]\nPrivateKey = '+privateKey+'\nAddress = 10.77.1.1/32\n[Peer]\nPublicKey = '+Buffer.alloc(32,2).toString('base64')+'\nPresharedKey = '+psk+'\nEndpoint = 192.0.2.1:51820\nAllowedIPs = 0.0.0.0/0\n');
@@ -290,14 +297,14 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   if(testInfo.project.name.startsWith('desktop')) expect(Math.abs(interfaceBox.y-ipBox.y)).toBeLessThan(2);
   await frame.getByLabel('出站 IP',{exact:true}).fill('192.0.2.9/24');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('出站 IP');
+  await seeToast(page, '出站 IP');
   await frame.getByLabel('出站 IP',{exact:true}).fill('192.0.2.9');
   await expect(frame.getByLabel('sing-box 配置（JSON）',{exact:true})).toBeHidden();
   await expect(frame.getByLabel('直连网段')).toBeHidden();
   await frame.getByLabel('节点分享链接或 Base64').fill('trojan://test-secret@host.example:0');
   const beforeInvalid=actions.length;
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('端口');expect(actions.length).toBe(beforeInvalid);
+  await seeToast(page, '端口');expect(actions.length).toBe(beforeInvalid);
   const shareList='ss://'+Buffer.from('aes-128-gcm:share-secret').toString('base64url')+'@192.0.2.2:8388#first\n'+
     'anytls://second-secret@node.example?security=tls&sni=example.com&insecure=0&allowInsecure=0&type=tcp&headerType=none#second';
   await frame.getByLabel('节点分享链接或 Base64').fill(Buffer.from(shareList).toString('base64'));
@@ -384,7 +391,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('内部 WAN 地址',{exact:true})).toBeVisible();
   await frame.getByLabel('内部 WAN 地址',{exact:true}).fill('10.90.0.1/24');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('/32 或 /128');
+  await seeToast(page, '/32 或 /128');
   await frame.getByLabel('内部 WAN 地址',{exact:true}).fill('10.90.0.1/32');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>records.vpn1.data.addresses).toEqual(['10.90.0.1/32']);
@@ -613,7 +620,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(frame.locator('body')).not.toContainText(realityKey);
   // The core's own check runs on the saved configuration.
   await frame.getByRole('button', {name:'检查配置', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('配置检查未通过：proxy hk-1: unsupported cipher');
+  await seeToast(page, '配置检查未通过：proxy hk-1: unsupported cipher');
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));
   await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-listeners.png')});
@@ -729,8 +736,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await frame.locator('.vpn-core-options .vpn-type').filter({hasText:'Xray'}).click();
   await expect(frame.locator('.vpn-core-layout h2')).toHaveText('Xray');
   await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('主机不支持安装此核心');
-  await expect(frame.locator('.vpn-notice')).toContainText('更新 Veer 后再安装 Xray');
+  await seeToast(page, '主机不支持安装此核心', '更新 Veer 后再安装 Xray');
   expect(actions.at(-1)).toEqual({id:'core_install', payload:{driver:'xray', version:'', sha256:''}});
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
 
@@ -744,7 +750,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(frame.getByLabel('控制 API', {exact:true})).toHaveCount(0);
   await expect(frame.locator('.vpn-editor')).toContainText('实际出站接口（可选）');
   await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('请导入节点或添加至少一个监听');
+  await seeToast(page, '请导入节点或添加至少一个监听');
   await frame.getByRole('button', {name:'添加监听', exact:true}).click();
   const mixed = frame.locator('.vpn-inbound').first();
   await expect(mixed.getByLabel('协议', {exact:true})).toHaveValue('mixed');
@@ -783,7 +789,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
   await expect(frame.getByRole('button', {name:'添加监听', exact:true})).toBeEnabled();
   await frame.getByRole('button', {name:'检查配置', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('配置检查未通过');
+  await seeToast(page, '配置检查未通过');
   // Only the configuration check went out, and the host lets it through in read-only mode.
   expect(actions.slice(writes).map(a => a.id)).toEqual(['core_check']);
   await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-read-only-editor.png')});
@@ -915,7 +921,7 @@ test('VPN connection list rounds rates and lines up its columns across rows', as
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.0', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.1', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
@@ -1089,8 +1095,9 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
         return answer({});
       }
       case 'ruleset_update': {
-        const at = Date.now();
-        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, last_updated_at:at, restarted:['hk'], last_error:''});
+        // The first download is new content and restarts hk; later ones find the same file.
+        const at = Date.now(), changed = !stored.rulesets.has(payload.name);
+        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, changed, last_error:''}, changed ? {last_updated_at:at, restarted:['hk']} : {});
         stored.rulesets.set(payload.name, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 9]));
         return answer({});
       }
@@ -1113,10 +1120,10 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await panel.locator('input[type=file]').setInputFiles({name:'my rules.list', mimeType:'text/plain', buffer:Buffer.from('+.example.com\n')});
   await expect(item('my-rules.list')).toContainText('Mihomo 文本规则集');
   expect(uploads.at(-1)).toEqual({area:'rulesets', name:'my-rules.list', text:'+.example.com\n'});
-  await expect(frame.locator('.vpn-notice')).toContainText('已上传 my-rules.list');
+  await seeToast(page, '已上传 my-rules.list');
   // The plugin's verdict on a file is shown in the page's words.
   await panel.locator('input[type=file]').setInputFiles({name:'bad.srs', mimeType:'application/octet-stream', buffer:Buffer.from('nope')});
-  await expect(frame.locator('.vpn-notice')).toContainText('文件内容和扩展名不符');
+  await seeToast(page, '文件内容和扩展名不符');
   await expect(item('bad.srs')).toHaveCount(0);
   // Online editing reads the text and writes it back whole.
   await item('my-rules.list').getByRole('button', {name:'编辑', exact:true}).click();
@@ -1150,7 +1157,7 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await source.getByLabel('下载线路', {exact:true}).selectOption('hk');
   await source.getByLabel('更新间隔（小时）', {exact:true}).fill('200');
   await source.getByRole('button', {name:'保存并立即更新', exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('更新间隔请填 0–168');
+  await seeToast(page, '更新间隔请填 0–168');
   await source.getByLabel('更新间隔（小时）', {exact:true}).fill('12');
   await expectNoPageOverflow(page);
   await source.screenshot({path:testInfo.outputPath('vpn-rule-set-source.png')});
@@ -1159,12 +1166,16 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
     ['ruleset_source_save', {name:'cn-ip.mrs', url:'https://rules.example/cn-ip.mrs?token=s3cret', via_exit:'hk', interval_hours:12}],
     ['ruleset_update', {name:'cn-ip.mrs'}]]);
   await expect(source).toBeHidden();
-  await expect(frame.locator('.vpn-notice')).toContainText('出口 hk 已重启');
+  await seeToast(page, '出口 hk 已重启');
   await expect(item('cn-ip.mrs').locator('.vpn-ruleset-source')).toContainText('已同步');
   await expect(item('cn-ip.mrs')).toContainText('https://rules.example/cn-ip.mrs?…');
   await expect(item('cn-ip.mrs')).not.toContainText('s3cret');
   await expect(item('cn-ip.mrs')).toContainText('经出口 hk · 每 12 小时更新');
   await expect(item('cn-ip.mrs')).toContainText('这次更新重启了出口 hk');
+  // The same content again: the toast says so and nothing restarted.
+  await item('cn-ip.mrs').getByRole('button', {name:'立即更新', exact:true}).click();
+  await seeToast(page, 'cn-ip.mrs 已检查，内容没有变化，未重启。');
+  await expect(item('cn-ip.mrs')).not.toContainText('这次更新重启了出口 hk');
   // Its settings keep the stored URL when the field stays empty.
   await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
   await expect(source.getByLabel('文件名', {exact:true})).toHaveJSProperty('readOnly', true);
@@ -1178,7 +1189,7 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await item('cn.mrs').getByRole('button', {name:'删除', exact:true}).click();
   await expect(page.locator('#confirmMessage')).toContainText('cn.mrs');
   await page.locator('#confirmSubmitBtn').click();
-  await expect(frame.locator('.vpn-notice')).toContainText('规则集正在使用');
+  await seeToast(page, '规则集正在使用');
   await expect(item('cn.mrs')).toHaveCount(1);
   await expectNoPageOverflow(page);
   await panel.screenshot({path:testInfo.outputPath('vpn-rule-sets.png')});
@@ -1226,13 +1237,15 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await frame.getByRole('button', {name:'上传并安装', exact:true}).click();
   await expect.poll(() => actions.filter(a => a.id === 'core_import').at(-1)?.payload).toEqual({driver:'mihomo', name:'mihomo-linux-amd64-v1.19.33.gz', version:'v1.19.33-local', member:''});
   expect(uploads.at(-1)).toMatchObject({area:'cores', name:'mihomo-linux-amd64-v1.19.33.gz'});
-  await expect(frame.locator('.vpn-notice')).toContainText('mihomo-linux-amd64-v1.19.33.gz 已上传');
+  await seeToast(page, 'mihomo-linux-amd64-v1.19.33.gz 已上传');
   await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-upload.png')});
   await pacePluginFrameRequests(page);
 
   // The outlet editor picks uploaded files for rule-set routing; no paths to type.
   await frame.getByRole('tab', {name:/^出口/}).click();
   await frame.locator('.vpn-outlet').getByRole('button', {name:'编辑', exact:true}).click();
+  // The editor rebuilds its sections while it loads the outlet: open one once it has loaded.
+  await expect(frame.locator('.vpn-editor h2')).toHaveText('编辑出口 · hk');
   await frame.getByText('分流与高级配置', {exact:true}).click();
   const rules = frame.locator('.vpn-ruleset-rules'), rows = rules.locator('.vpn-ruleset-rule');
   await expect(rows).toHaveCount(1);
@@ -1265,6 +1278,102 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await expectReadableThemes(page, frame.locator('body'));
   // The rejected upload and the refused delete above.
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 422/.test(entry)));
+});
+
+test('VPN subscription refresh says what it rebuilt; a list that fails to load keeps a banner with a retry', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','sub_list','sub_save','sub_refresh','sub_delete','sub_apply_to_profile'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.1', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const records = {hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:false}}};
+  const sub = {key:'corp', name:'Corp', node_count:2, format:'links', state:'ready', has_url:true, last_error:''};
+  // The refreshes: new nodes that restart hk, nothing new, then a DNS failure through the exit.
+  const outcomes = [{nodes_changed:true, restarted:['hk'], updated:['hk'], unchanged:[]}, {nodes_changed:false, restarted:[], updated:[], unchanged:['hk']}, null];
+  const dnsError = 'dial: lookup sub.example.test: 1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout';
+  // The list fails on the first load and again when its tab is opened a second time.
+  let listFailures = 2;
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const request = route.request(), endpoint = new URL(request.url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:Object.values(records)}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1}}]}});
+    const id = endpoint.split('/').pop();
+    const answer = (result) => route.fulfill({json:{result}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer({versions:[]});
+      case 'upstream_interfaces': return answer({items:[]});
+      case 'core_form': return answer({mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo'});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'sub_list':
+        // The host wraps the plugin's error; the page still explains its code.
+        if (listFailures-- > 0) return route.fulfill({status:500, json:{error:'control handler onAction failed: [sub_not_found] subscription store is busy'}});
+        return answer({items:[sub]});
+      case 'sub_refresh': {
+        const outcome = outcomes.shift();
+        if (!outcome) {
+          sub.last_error = '[sub_fetch_failed] ' + dnsError;
+          return route.fulfill({status:500, json:{error:'control handler onAction failed: [sub_fetch_failed] ' + dnsError}});
+        }
+        sub.last_sync = {at:Date.now(), ...outcome};
+        return route.fulfill({json:{}});
+      }
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  const toasts = page.locator('#toastStack');
+  await expect(frame.locator('.vpn-outlet')).toHaveCount(1);
+  // The list fails: a lasting banner on that tab, explained, with a retry; no toast for it.
+  await frame.getByRole('tab', {name:'订阅', exact:true}).click();
+  const banner = frame.locator('.vpn-notice');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('找不到订阅或尚未拉取节点');
+  await expect(banner).toContainText('原始信息：subscription store is busy');
+  await expect(banner).not.toContainText('control handler');
+  await expect(toasts).not.toContainText('subscription store is busy');
+  // It belongs to its tab: other tabs do not show it.
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await expect(banner).toBeHidden();
+  await frame.getByRole('tab', {name:'订阅', exact:true}).click();
+  await expect(banner).toBeVisible();
+  await expectReadableThemes(page, banner);
+  await banner.getByRole('button', {name:'重试', exact:true}).click();
+  await expect(banner).toBeHidden();
+  const card = frame.locator('.vpn-sub-card:visible');
+  await expect(card).toHaveCount(1);
+  // Each refresh says what it did to the outlets, and the card keeps the last result.
+  const refresh = card.getByRole('button', {name:'刷新订阅', exact:true});
+  await refresh.click();
+  await seeToast(page, '订阅已更新并重建，出口 hk 已重启。');
+  await expect(card).toContainText('订阅已更新并重建，出口 hk 已重启。');
+  await refresh.click();
+  await seeToast(page, '订阅内容无变化，未重建、未重启。');
+  await expect(card).toContainText('上次刷新');
+  await expect(card).toContainText('订阅内容无变化，未重建、未重启。');
+  // A failed refresh is a toast with the explanation and the real upstream errors; the card keeps its lasting error.
+  await refresh.click();
+  for (const part of ['拉取订阅失败', 'SERVFAIL, EDE 10 RRSIGs Missing', '8.8.8.8:53: i/o timeout']) await expect(toasts).toContainText(part);
+  await expect(toasts).not.toContainText('control handler');
+  await seeToast(page);
+  await expect(card.locator('.vpn-error')).toContainText('拉取订阅失败');
+  await expect(banner).toBeHidden();
+  await expectNoPageOverflow(page);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
 });
 
 test('VPN page follows the host locale without losing edits', async ({ page }, testInfo) => {

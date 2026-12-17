@@ -64,8 +64,8 @@ test('zh-CN and en-US message catalogs are complete and symmetric', () => {
 
 test('startup guard checks VeerPluginHost before reading notify/toast', () => {
   const guardIdx = source.indexOf('if (!F)');
-  const notifyIdx = source.indexOf('F.notify || F.toast');
-  assert.ok(guardIdx > 0 && notifyIdx > guardIdx, 'if (!F) must come before F.notify || F.toast');
+  const notifyIdx = source.indexOf('const notify = F.notify;');
+  assert.ok(guardIdx > 0 && notifyIdx > guardIdx, 'if (!F) must come before F.notify');
 });
 
 test('payload preserves driver fields, validates numbers/CIDRs, and teardown uses key only', () => {

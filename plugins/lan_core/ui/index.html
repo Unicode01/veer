@@ -71,8 +71,8 @@
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
+      const notify = F.notify;
+      const notifyError = F.notifyError;
 
       const messages = {
         'zh-CN': {

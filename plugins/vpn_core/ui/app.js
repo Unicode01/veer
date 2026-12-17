@@ -1,8 +1,6 @@
 (function () {
   'use strict';
   const F=window.VeerPluginHost, M=window.VPNConfig, S=window.VPNShare, I=window.VPNI18n, Q=window.VPNQR, h=F.h;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
   let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', currentRole='exit', savedDriver='', editing=false;
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
   let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
@@ -66,31 +64,40 @@
     const encode=bytes => url?base64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''):base64(bytes);
     return {private:encode(pkcs8.slice(-32)),public:encode(raw)};
   }
-  function showNotice(error) { noticeBox.hidden=!notice.textContent;noticeBox.dataset.tone=error?'danger':'info';F.requestResize(); }
-  function message(text,error) { setRaw(notice,text || '');showNotice(error); }
-  function say(key,params) { setMessage(notice,key,params);showNotice(false); }
-  // The plugin prefixes errors it can explain with a stable [code]: show the
-  // localized explanation and what to do, and keep the original text as detail.
-  function errorInfo(text,code) {
-    let detail=String(text || '');
-    if (!code) {const match=/^\[([a-z_]+)\] ([\s\S]*)$/.exec(detail);if(match){code=match[1];detail=match[2];}}
-    if (!code || !Object.prototype.hasOwnProperty.call(I.messages['zh-CN'],'err.'+code)) return {title:detail,hint:'',detail:''};
-    return {title:T('err.'+code),hint:T('err.'+code+'.hint'),detail};
+  // Feedback follows the host rules: what one action did, or why it failed, is a host
+  // notification that closes by itself (say, notify, failed). The banner under the tabs
+  // is only for a state that lasts: a list that could not be loaded, with a retry, until
+  // a later load works. A card keeps its own lasting error; form checks name the field.
+  function notify(text,tone,timeout) { return F.notify(text,timeout || (tone==='error' || tone==='warning'?8000:4000),tone || 'success'); }
+  function say(key,params,tone) { return notify(T(key,params),tone); }
+  // One line for a toast: the explanation, what to do and the original text (shortened).
+  function errorLine(info) {
+    const detail=info.detail.length>300?info.detail.slice(0,300)+'…':info.detail;
+    return [info.title,info.hint,detail?T('err.detail',{text:detail}):''].filter(Boolean).join(' ');
   }
+  function failed(error) { return notify(errorLine(errorInfo(F.errorText(error))),'error'); }
+  const errorInfo=(text,code) => I.explain(text,code);
+  // Lists that could not be loaded, by tab: the open tab's shows in the banner.
+  const faults={};
+  function openTab() { return !subPanel.hidden?'subscriptions':!corePanel.hidden?'cores':!steerPanel.hidden?'steering':!rulePanel.hidden?'rulesets':'outlets'; }
+  function showFault() {
+    const fault=faults[openTab()];
+    if (!fault) {if(!noticeBox.hidden){notice.replaceChildren();noticeBox.hidden=true;F.requestResize();}return;}
+    refill(notice,errorView(errorInfo(F.errorText(fault.error))),actions([bind(F.button('',()=>{fault.retry();},true),'text',T('action.retry'))]));
+    noticeBox.hidden=false;F.requestResize();
+  }
+  function settled(tab) { if(faults[tab]){delete faults[tab];showFault();} }
+  function load(tab,task) { return task().then(()=>settled(tab),error=>{faults[tab]={error,retry:()=>load(tab,task)};showFault();}); }
   function errorView(info,className) {
     return h('div',{className:'vpn-error'+(className?' '+className:''),attrs:{role:'alert'}},[
       node('p','vpn-error-title',info.title),info.facts?node('p','vpn-error-facts',info.facts):null,info.hint?node('p','vpn-error-hint',info.hint):null,
       info.detail?node('p','vpn-error-detail',T('err.detail',{text:info.detail})):null]);
   }
-  function showError(text) {
-    const info=errorInfo(text);
-    dynamic.delete(notice);notice.replaceChildren(errorView(info));showNotice(true);notifyError(info.title);
-  }
   async function run(task) {
     if (busy) return;
     busy=true; controlNodes().forEach(el => {el.disabled=true;});
     try { await task(); }
-    catch (error) { showError(F.errorText(error)); }
+    catch (error) { failed(error); }
     finally { busy=false;controlNodes().forEach(el => {el.disabled=false;});lockWrites();lockTypes();keyInput.readOnly=editing;renderProxyMode();F.requestResize(); }
   }
   function button(text,task,secondary) { return bind(F.button('',() => run(task),secondary),'text',text); }
@@ -118,12 +125,12 @@
       F.stat(T('kpi.attention'),String(attention)),F.stat(T('kpi.traffic'),known?T('kpi.trafficValue',{tx:bytes(sent),rx:bytes(received)}):'—'));
     kpis.hidden=!records.length;
   }
-  // The page's message line: the host's quiet notice look (a dot for the tone) and a close
-  // button; the next message shows it again.
+  // The banner: the host's quiet notice look and a close button (which drops the open
+  // tab's load failure until the next one).
   const notice=h('div',{className:'veer-notice-body vpn-notice-text'});
   const noticeClose=bind(bind(h('button',{className:'veer-notice-close',attrs:{type:'button'}}),'aria-label',L('notice.close')),'title',L('notice.close'));
-  const noticeBox=h('div',{className:'veer-notice vpn-notice',attrs:{role:'status','aria-live':'polite','data-tone':'info',hidden:true}},[notice,noticeClose]);
-  noticeClose.addEventListener('click',()=>{noticeBox.hidden=true;F.requestResize();});
+  const noticeBox=h('div',{className:'veer-notice vpn-notice',attrs:{role:'status','aria-live':'polite','data-tone':'danger',hidden:true}},[notice,noticeClose]);
+  noticeClose.addEventListener('click',()=>{delete faults[openTab()];showFault();});
   const outletPanel=h('section',{},[list]);
   const corePanel=h('section',{attrs:{hidden:true}});
   const steerPanel=h('section',{className:F.classes.stack,attrs:{hidden:true}});
@@ -559,9 +566,9 @@
   async function checkCore() {
     if (!editing) throw new Error(T('check.saveFirst'));
     const response=await F.action('core_check',{key:selected()}), r=response && response.result || {};
-    if (!r.checked) message(T(r.reason==='timeout'?'check.timeout':'check.tooLarge'),true);
+    if (!r.checked) say(r.reason==='timeout'?'check.timeout':'check.tooLarge',null,'error');
     else if (r.ok) say('check.ok',{name:(M.drivers[r.driver] || {}).name || r.driver});
-    else message(T('check.failed',{message:r.message || '—'}),true);
+    else say('check.failed',{message:r.message || '—'},'error');
   }
 
   const peerList=h('div',{}), driverButtons={}, driverSpecific=h('div',{}), roleRow=h('div',{className:'vpn-roles'});
@@ -580,7 +587,7 @@
       privateKey.value=imported.privateKey;
       peers.forEach((p,i) => {p.psk.value=imported.psks[i] || '';});
       importConfig.value='';wgImport.open=false;dirty=true;
-      if (imported.warnings.length) message(imported.warnings.join(' '));else say('wg.import.done');
+      if (imported.warnings.length) notify(imported.warnings.join(' '),'warning');else say('wg.import.done');
     },true)
   ]);
   function addPeer(value,psk) {
@@ -757,7 +764,7 @@
       throw error;
     }
     if (editing) setMessage(editorTitle,'editor.edit',{key:record.key});else setMessage(editorTitle,'editor.new');
-    createOutletButton.classList.add('secondary');dirty=false;message('');lockTypes();placePanel();reveal(editor);
+    createOutletButton.classList.add('secondary');dirty=false;lockTypes();placePanel();reveal(editor);
   }
   const types=h('div',{className:'vpn-types'},Object.keys(M.drivers).map(id => {
     const driver=M.drivers[id];
@@ -791,7 +798,7 @@
         configMode.value=draft.mode;shareLinks.value=draft.links;coreConfig.value=draft.native;storedNodes=draft.stored;
         inbounds=draft.inbounds;inboundsTouched=draft.touched;ruleSetsTouched=draft.rulesTouched;renderRuleRules();overlayInput.value=draft.overlay;renderLinks();renderInbounds();renderProxyMode();
       }
-      dirty=true;notify(T('editor.jsonApplied'));
+      dirty=true;say('editor.jsonApplied',null,'info');
     },true)])])
   ]);
   rawConfig.addEventListener('input',()=>{rawDirty=true;});
@@ -852,13 +859,13 @@
     await F.data.upsert('profiles',key,profile,{enabled:true});
     original=M.copy(profile);editing=true;savedDriver=currentDriver;keyInput.readOnly=true;dirty=false;
     if (apply) {
-      say('save.applying');
+      say('save.applying',null,'info');
       try {
         const response=await F.action('apply',{key});upstreamsAt=0;
         appliedNotice(response && response.result || {});
       } catch (error) { await reload();throw error; }
     } else say(currentRole==='server'?'save.serverDraft':'save.draftOnly');
-    await reload();notify(T(apply?'save.applySubmitted':'save.draftSaved'));
+    await reload();
   }
   // Typed credentials and the overlay never outlive the editor.
   function clearSecrets() {
@@ -901,7 +908,7 @@
     healthStates={};((response.result || {}).items || []).forEach(value=>{healthStates[value.key]=value;});
     records.forEach(r=>fillHealth(r.key));
     const values=Object.values(healthStates), checking=values.some(v=>v.state==='checking');
-    if(checking || values.some(v=>v.settings.enabled))healthPoll=setTimeout(()=>refreshHealth().catch(notifyError),checking?1000:5000);
+    if(checking || values.some(v=>v.settings.enabled))healthPoll=setTimeout(()=>refreshHealth().catch(failed),checking?1000:5000);
     F.requestResize();
   }
   function statusError(status) {
@@ -1251,7 +1258,7 @@
   }
   const settle=promise=>promise.then(value=>({value}),error=>({error:F.errorText(error)}));
   // A button for a read (a delay test): it does not lock the page meanwhile.
-  function readButton(text,task) { return bind(F.button('',()=>{task().catch(error=>notifyError(F.errorText(error)));},true),'text',text); }
+  function readButton(text,task) { return bind(F.button('',()=>{task().catch(failed);},true),'text',text); }
   const apiFailed=text=>errorView(errorInfo(text));
   const apiTimeout=() => Math.min(10000,Math.max(1000,Number(apiDelayTimeout) || 5000));
   const fmtDelay=val=>val==null?'':val>0?Math.round(val)+' ms':T('api.delayFailed');
@@ -1539,14 +1546,14 @@
   }
 
   function appliedNotice(result) {
-    if (result.phase==='starting') say('save.starting');
+    if (result.phase==='starting') say('save.starting',null,'info');
     else if (result.role==='server') say('save.serverApplied',{port:result.listen_port});
     else if (result.role==='service') say('save.serviceApplied');
     else if (result.egress_nat_interface && result.egress_nat_source_ip) say('save.appliedAssign',{interface:result.egress_nat_interface,source:result.egress_nat_source_ip});
     else say('save.applied');
   }
   async function applyOutlet(key) {
-    say('save.applying');
+    say('save.applying',null,'info');
     const response=await F.action('apply',{key});upstreamsAt=0;
     appliedNotice(response && response.result || {});
     await reload();
@@ -1637,12 +1644,6 @@
     const el=button(text,task,true);el.dataset.vpnPanel=kind;el.dataset.vpnKey=key;
     el.setAttribute('aria-expanded',String(panelKind===kind && panelFor===key));return el;
   }
-  function placeNotice() {
-    const open=panelKind && !outletPanel.hidden?panelOf(panelKind):null;
-    if (open===editor) editor.querySelector('.vpn-savebar').before(noticeBox);
-    else if (open) open.firstElementChild.after(noticeBox);
-    else if (noticeBox.nextElementSibling!==outletPanel) outletPanel.before(noticeBox);
-  }
   function placePanel() {
     const open=panelKind?panelOf(panelKind):null;
     panels.forEach(el=>{if(el!==open){el.hidden=true;if(el.isConnected)el.remove();}});
@@ -1651,7 +1652,6 @@
     cards.forEach(el=>el.toggleAttribute('data-open',!!open && el.dataset.key===panelFor));
     const empty=list.querySelector(':scope > .vpn-empty');
     if (empty) empty.hidden=!!open;
-    placeNotice();
     if (!open) {F.requestResize();return;}
     open.hidden=false;
     if (!open.isConnected) list.append(open);
@@ -1689,9 +1689,9 @@
     const shape=JSON.stringify([records,statuses]);
     if(shape!==listShape || !list.querySelector('.vpn-outlet, .vpn-empty')){listShape=shape;renderList();}
     clearTimeout(statusPoll);
-    if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=setTimeout(()=>reload().catch(notifyError),2500);
+    if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=setTimeout(()=>reload().catch(failed),2500);
     await Promise.all([refreshHealth(),refreshRuntime(),refreshTargets()]);
-    F.requestResize();
+    settled('outlets');F.requestResize();
   }
 
   // Steering: LAN interfaces, rules that send devices to an exit, and the
@@ -1708,7 +1708,7 @@
     const r=(await F.action('steering_get',{})).result || {};
     steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
     renderSteering();fillTargets();
-    await loadStats();
+    await loadStats();settled('steering');
   }
   function steerRow(rule,index,exits,applied) {
     const placeholders={interface:'eth1',mac:'aa:bb:cc:dd:ee:ff',source:'192.168.1.10/32'}, exitRule=(rule.action || 'exit')==='exit';
@@ -1772,7 +1772,7 @@
     await F.action('steering_apply',{plan});
     const r=(await F.action('steering_get',{})).result || {};
     steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
-    renderSteering();fillTargets();notify(T('steer.applied'));
+    renderSteering();fillTargets();say('steer.applied');
     await loadStats();
   }
   async function loadStats() {
@@ -1890,7 +1890,7 @@
     const response=await F.action('core_status',{driver});
     if(sequence!==coreSequence || driver!==coreDriver)return;
     if(!response || !response.result)throw new Error(T('error.coreStatus'));
-    if(setCoreStatus(response.result))corePoll=setTimeout(()=>refreshCore().catch(notifyError),1500);
+    if(setCoreStatus(response.result))corePoll=setTimeout(()=>refreshCore().catch(failed),1500);
   }
   function focusCore(id) {
     coreDriver=id;coreName.textContent=M.drivers[id].name;
@@ -2007,7 +2007,7 @@
   function openSubApply(item) {
     subApplying=item;subEditorBox.hidden=true;
     const proxyProfiles=records.filter(r=>M.cores.includes(r.data && r.data.driver));
-    if (!proxyProfiles.length) { showError(T('sub.noProfile')); return; }
+    if (!proxyProfiles.length) { say('sub.noProfile',null,'error'); return; }
     const targetSel=h('select',{className:F.classes.input},proxyProfiles.map(r=>h('option',{attrs:{value:r.key},text:r.key+' ('+(r.data.driver || '')+')'})));
     const presetSel=h('select',{className:F.classes.input},['select_auto','select_fallback','select_balance','select','none'].map(p=>h('option',{attrs:{value:p},text:T('sub.preset.'+p)})));
     refill(subApplyBox,
@@ -2035,7 +2035,13 @@
         h('div',{className:'vpn-heading'},[
           h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'}))]),
           actions([
-            writeButton(T('sub.refresh'),async()=>{await F.action('sub_refresh',{key:item.key});say('sub.refreshed');await loadSubs();},true),
+            writeButton(T('sub.refresh'),async()=>{
+              // The refresh runs in the action; what it did comes back through the list.
+              try {await F.action('sub_refresh',{key:item.key});}
+              finally {await loadSubs().catch(()=>{});}
+              const done=subsList.find(s=>s.key===item.key);
+              say(...(done && done.last_sync?subSyncMessage(done.last_sync):['sub.refreshed']));
+            },true),
             // The list comes without node lists; opening one reads that subscription's first nodes.
             button(T('sub.nodes'),async()=>{subPreviewKey=subPreviewKey===item.key?'':item.key;if(subPreviewKey)await loadSubs();else renderSubs();},true),
             writeButton(T('sub.applyProfile'),async()=>openSubApply(item),true),
@@ -2054,6 +2060,7 @@
         parts.push(node('p','vpn-caption',T('sub.userinfo',{used:bytes(used),total:bytes(item.userinfo.total),expire:exp})));
         parts.push(h('div',{className:'vpn-sub-bar'},[h('span',{attrs:{style:'width:'+pct+'%'}})]));
       }
+      if (item.last_sync && item.last_sync.at) parts.push(node('p','vpn-caption',T('sub.lastSync',{time:new Date(item.last_sync.at).toLocaleString(),result:T(...subSyncMessage(item.last_sync))})));
       if (item.last_error) parts.push(errorView(errorInfo(item.last_error)));
       if (subPreviewKey===item.key && Array.isArray(item.nodes) && item.nodes.length) {
         parts.push(monoColumns(F.table([T('sub.col.name'),T('sub.col.protocol'),T('sub.col.endpoint'),T('sub.col.drivers')],item.nodes.slice(0,50).map(n=>[
@@ -2065,10 +2072,19 @@
     });
     lockWrites();F.requestResize();
   }
+  // What a refresh did to the outlets bound to the subscription.
+  function subSyncMessage(s) {
+    const restarted=s.restarted || [], unchanged=s.unchanged || [], failed=s.failed || [];
+    const rebuilt=(s.updated || []).filter(k=>!unchanged.includes(k) && !restarted.includes(k) && !failed.includes(k));
+    if (failed.length) return ['sub.sync.failed',{keys:failed.join(', ')},'warning'];
+    if (restarted.length) return ['sub.sync.restarted',{keys:restarted.join(', ')}];
+    if (rebuilt.length) return ['sub.sync.rebuilt',{keys:rebuilt.join(', ')}];
+    return [s.nodes_changed?'sub.sync.nodes':'sub.sync.unchanged'];
+  }
   async function loadSubs() {
     const res=await F.action('sub_list',subPreviewKey?{nodes:subPreviewKey}:{});
     subsList=(res && res.result && res.result.items) || (res && res.items) || [];
-    renderSubs();
+    renderSubs();settled('subscriptions');
   }
   subPanel.append(
     h('div',{className:'vpn-heading'},[titleRow('h2',L('sub.title'),L('sub.intro'),' '),actions([writeButton(L('sub.new'),async()=>openSubEditor(null)),button(L('api.refresh'),loadSubs,true)])]),
@@ -2096,7 +2112,7 @@
       ruleArea=area;ruleSources={};
       (Array.isArray(sources)?sources:(sources && sources.records) || []).forEach(r=>{if(r && r.data && r.data.name)ruleSources[r.data.name]=r.data;});
     }
-    renderRuleSets();renderRuleRules();
+    renderRuleSets();renderRuleRules();settled('rulesets');
   }
   const progressOf=bar => p=>{if(p && p.total)bar.value=Math.min(100,100*p.loaded/p.total);};
   async function replaceOK(name) {
@@ -2203,11 +2219,11 @@
   }
   // The update runs in the action; its result comes back through the list.
   async function updateSource(name) {
-    say('ruleset.source.updating',{name});
+    say('ruleset.source.updating',{name},'info');
     try {await F.action('ruleset_update',{name});}
     finally {await loadRuleSets().catch(()=>{});}
     const s=ruleSources[name] || {};
-    if (s.last_updated_at && s.last_updated_at===s.last_checked_at) say((s.restarted || []).length?'ruleset.source.updatedRestart':'ruleset.source.updatedOk',{name,keys:(s.restarted || []).join(', ')});
+    if (s.changed===true || (s.changed==null && s.last_updated_at && s.last_updated_at===s.last_checked_at)) say((s.restarted || []).length?'ruleset.source.updatedRestart':'ruleset.source.updatedOk',{name,keys:(s.restarted || []).join(', ')});
     else say('ruleset.source.unchanged',{name});
   }
   function closeRuleEditor() { ruleEditorBox.hidden=true;ruleEditing=null;ruleTextIn.value='';F.requestResize(); }
@@ -2222,7 +2238,7 @@
     ruleEditorBox.hidden=false;lockWrites();F.requestResize();reveal(ruleEditorBox);
     // What the user already typed wins over a late read.
     if (f) F.files.text('rulesets',f.name).then(got=>{if(ruleEditing===f.name && !ruleTextIn.value){ruleTextIn.value=got.text;ruleTextIn.placeholder='';F.requestResize();}})
-      .catch(error=>{if(ruleEditing===f.name){closeRuleEditor();showError(F.errorText(error));}});
+      .catch(error=>{if(ruleEditing===f.name){closeRuleEditor();failed(error);}});
   }
   async function saveRuleSet() {
     const name=ruleEditing || M.fileName(ruleNameIn.value.trim()), kind=M.ruleFile(name);
@@ -2262,12 +2278,13 @@
     outletPanel.hidden=tab!=='outlets';subPanel.hidden=tab!=='subscriptions';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';rulePanel.hidden=tab!=='rulesets';
     createOutletButton.classList.toggle('secondary',tab!=='outlets' || !editor.hidden);
     outletTab.setAttribute('aria-selected',String(tab==='outlets'));subTab.setAttribute('aria-selected',String(tab==='subscriptions'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));ruleTab.setAttribute('aria-selected',String(tab==='rulesets'));
-    if(tab==='cores')openCores().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
-    if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
-    if(tab==='subscriptions')loadSubs().catch(error=>showError(F.errorText(error)));
-    if(tab==='rulesets')loadRuleSets().catch(error=>showError(F.errorText(error)));
+    showFault();
+    if(tab==='cores')load('cores',openCores);else{++coreSequence;clearTimeout(corePoll);}
+    if(tab==='steering')load('steering',loadSteering);
+    if(tab==='subscriptions')load('subscriptions',loadSubs);
+    if(tab==='rulesets')load('rulesets',loadRuleSets);
     if(tab!=='outlets'){stopApiPoll();stopLogsPoll();}
-    placeNotice();F.requestResize();
+    F.requestResize();
   }
   outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));ruleTab.addEventListener('click',()=>switchTab('rulesets'));
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
@@ -2292,7 +2309,7 @@
     if(ruleArea) renderRuleSets();
     viaSignature='';fillViaExits();
     if(!detailPanel.hidden && detailKey) renderDetails(detailKey);
-    renderApi();
+    renderApi();showFault();
     lockWrites();lockTypes();
     F.requestResize();
   }
@@ -2300,5 +2317,5 @@
   if (F.onReadOnlyChange) F.onReadOnlyChange(lockWrites);
   window.addEventListener('pagehide',()=>{++coreSequence;clearTimeout(corePoll);clearTimeout(statusPoll);clearTimeout(healthPoll);clearTimeout(runtimePoll);stopApiPoll();stopLogsPoll();clearSecrets();shownConfig=null;clientConfig.replaceChildren();});
   document.body.replaceChildren(page);
-      if (F.headerActions) F.headerActions([refreshOutletButton, createOutletButton]);reload().catch(error=>message(F.errorText(error),true));
+      if (F.headerActions) F.headerActions([refreshOutletButton, createOutletButton]);load('outlets',reload);
 })();

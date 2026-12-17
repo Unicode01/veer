@@ -666,7 +666,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 持续消费插件私有 BPF ring buffer 时，在注册阶段使用 `ebpf.ringSubscribe({id,object,map,worker,handler,...})`。该 API 要求 `ebpf.load`、`ebpf.map_read` 和 `worker`，每个 object/map 只允许一个消费者；reader 使用独立有界队列主动投递到持久 worker，队列满或插件 pending payload 达到 16 MiB 时丢弃新批次而不反压数据面。`ebpf.ringStats()` 返回读取、投递、丢弃和 handler 错误统计。按需诊断可继续用 `ebpf.ringRead(object, map, {max_records,max_bytes,timeout_ms})` 拉取最多 256 条、1 MiB、15 秒的批次；存在 push 订阅时不能对同一 map 再执行 pull。两者都不能读取 Veer 保留 map，也不会把 map FD 交给隔离子进程。对应宿主 feature 分别为 `ebpf.ring_push.v1` 和 `ebpf.bounded_reads.v1`。
 
-插件 UI 通过宿主注入的 `VeerPluginHost` RPC bridge 调用上述 API。`VeerPluginHost.data.upsert(resource, key, data, options)` 会先执行 update，只有返回 `404` 时才 fallback 到 create；其他 runtime/API 错误会原样 reject，避免覆盖真实失败原因。RPC 失败时 Promise reject 的 Error 会包含 `payload`、`status`、`runtime_status` 和 `runtime_error` 字段，插件页面应优先展示 `runtime_error` 或 `runtime_status.last_error`，而不是只显示通用错误文本；宿主注入的 `VeerPluginHost.errorText(error)` 和 `VeerPluginHost.toastError(error)` 已封装该优先级。
+插件 UI 通过宿主注入的 `VeerPluginHost` RPC bridge 调用上述 API。`VeerPluginHost.data.upsert(resource, key, data, options)` 会先执行 update，只有返回 `404` 时才 fallback 到 create；其他 runtime/API 错误会原样 reject，避免覆盖真实失败原因。RPC 失败时 Promise reject 的 Error 会包含 `payload`、`status`、`runtime_status` 和 `runtime_error` 字段，插件页面应优先展示 `runtime_error` 或 `runtime_status.last_error`，而不是只显示通用错误文本；宿主注入的 `VeerPluginHost.errorText(error)` 和 `VeerPluginHost.notifyError(error)` 已封装该优先级。
 
 ### RuleStatus
 

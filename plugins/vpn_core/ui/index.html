@@ -5,8 +5,18 @@
 (function () {
   var host = window.VeerPluginHost;
   if (!host) { document.body.textContent = 'VeerPluginHost unavailable'; return; }
-  Promise.all([host.assets.style('style.css'), host.assets.script('i18n.js'), host.assets.script('model.js'), host.assets.script('share.js'), host.assets.script('qr.js')])
-    .then(function () { return host.assets.script('app.js'); })
-    .catch(function (error) { host.toastError(error); });
+  // A page that cannot load is a lasting state: a banner with the reason and a retry.
+  function load() {
+    Promise.all([host.assets.style('style.css'), host.assets.script('i18n.js'), host.assets.script('model.js'), host.assets.script('share.js'), host.assets.script('qr.js')])
+      .then(function () { return host.assets.script('app.js'); })
+      .catch(function (error) {
+        var en = host.locale === 'en-US';
+        var text = host.h('div', { className: 'veer-notice-body', text: (en ? 'The VPN page could not be loaded: ' : 'VPN 页面加载失败：') + host.errorText(error) });
+        var retry = host.button(en ? 'Retry' : '重试', function () { document.body.replaceChildren(); load(); }, true);
+        document.body.replaceChildren(host.h('div', { className: 'veer-notice', attrs: { role: 'alert', 'data-tone': 'danger' } }, [text, retry]));
+        host.requestResize();
+      });
+  }
+  load();
 })();
 </script></body></html>

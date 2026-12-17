@@ -3216,6 +3216,9 @@ veer_gocompat::go_json_struct! {
         /// (control.process_binaries.interface.v1).
         pub interface: String => "interface" [omitempty],
         pub source_ip: String => "source_ip" [omitempty],
+        /// DNS servers asked in order for the source's name through
+        /// `interface` (`ip`, `ip:port`; control.dns_resolvers.v1).
+        pub resolvers: GoSlice<String> => "resolvers" [omitempty],
         /// Install from this file of the plugin's file areas,
         /// `<area>/<name>`, instead of a download
         /// (control.files.v1).

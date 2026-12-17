@@ -70,8 +70,8 @@ test('zh-CN and en-US message catalogs are complete and symmetric', () => {
 
 test('startup guard, read-only form locks, live refresh, validation and error banner', () => {
   const guardIdx = source.indexOf('if (!F)');
-  const notifyIdx = source.indexOf('F.notify || F.toast');
-  assert.ok(guardIdx > 0 && notifyIdx > guardIdx, 'if (!F) must come before F.notify || F.toast');
+  const notifyIdx = source.indexOf('const notify = F.notify;');
+  assert.ok(guardIdx > 0 && notifyIdx > guardIdx, 'if (!F) must come before F.notify');
   assert.match(source, /function syncFormControls\(\)/);
   assert.match(source, /if \(readOnly\(\) \|\| pendingButton\) return;/);
   assert.match(source, /if \(!confirmed \|\| readOnly\(\) \|\| pendingButton\) return;/);

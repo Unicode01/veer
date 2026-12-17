@@ -574,7 +574,7 @@ WebUI 通信链路如下：
 Promise.all([
   VeerPluginHost.assets.style("assets/plugin.css"),
   VeerPluginHost.assets.script("assets/plugin.js")
-]).catch(VeerPluginHost.toastError);
+]).catch(VeerPluginHost.notifyError);
 </script>
 ```
 
@@ -589,9 +589,9 @@ async function saveProfile() {
   const host = window.VeerPluginHost;
   try {
     await host.data.upsert("profiles", "default", { enabled: true }, { enabled: true });
-    host.toast("Saved");
+    host.notify("Saved", 4000, "success");
   } catch (error) {
-    host.toastError(error);
+    host.notifyError(error);
   }
 }
 </script>
@@ -616,8 +616,6 @@ async function saveProfile() {
 - `VeerPluginHost.plugins.resources.get(plugin, resource, key)`
 - `VeerPluginHost.assets.text/json/style/script/dataURL`
 - `VeerPluginHost.action(action, payload)`
-- `VeerPluginHost.toast(message)`
-- `VeerPluginHost.toastError(error)`
 - `VeerPluginHost.notify(message, timeout?, tone?)`
 - `VeerPluginHost.notifyError(error, timeout?)`
 - `VeerPluginHost.headerActions(buttons)`
@@ -628,7 +626,15 @@ async function saveProfile() {
 - `VeerPluginHost.notice(content, {tone, key, dismissible, remember, className, onClose})`
 - `VeerPluginHost.scrollIntoView(element, {block})`
 
-新页面优先使用 `notify` / `notifyError`，通知由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。旧 `toast` / `toastError` 仍返回 iframe 内的元素，兼容已有插件。
+`notify` / `notifyError` 是宿主通知，由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。`toast` / `toastError` 已废弃：它们在 iframe 里自己画提示，只为兼容旧插件保留，新代码和内置插件都不再使用。
+
+反馈放在哪里（与宿主页面一致）：
+
+- 宿主通知（`notify` / `notifyError`）：一次操作的结果或失败，例如保存、刷新、删除、某个按钮点了之后出错。通知自动消失。
+- 页面横幅或卡片错误区（`notice`）：只放持续存在的异常或待处理状态，例如整页或某个列表加载失败（带重试按钮）、卡片上持续的运行错误、待确认的回滚倒计时、只读模式说明。状态解除后横幅消失。
+- 字段下方：只放表单字段的校验错误。
+
+同一件事只用一种方式提示，不要既弹通知又出横幅；插件不要自己画浮层通知。插件返回的错误以 `[code] ` 开头时，宿主可能再包一层前缀（如 `control handler onAction failed: [sub_fetch_failed] ...`），页面应在整段文字里找 `[code]`，显示该错误码的说明和处理建议，原文作为补充信息。
 
 `tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
 
@@ -719,7 +725,7 @@ const messages = {
 };
 
 const button = F.button(F.t(messages, "save"), async function () {
-  F.toast(F.t(messages, "saved", { name: "default" }));
+  F.notify(F.t(messages, "saved", { name: "default" }), 4000, "success");
 });
 
 F.onLocaleChange(function () {
@@ -1188,6 +1194,8 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`icmp`、`tcp` 或 `udp` 的远端（`icmp` 只能用 `remote_cidrs`：ICMP 没有端口，与带 `remote_ports` 的操作写在同一条里会被拒绝，应单独写一条）。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP/ICMP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
 
 `net.http.request()` 提供受限 HTTP/HTTPS 客户端，支持绑定接口、namespace、源地址、请求头、有限请求体、同源重定向、TLS 1.2+、私有 CA 和双向 TLS。它不读取系统代理，也不允许覆盖 `Host` 等保留头。自定义 `resolver_ip` 时，插件除 `net.http + operations:["http"]` 外，还必须持有 `net.dns + operations:["dns"]`，resolver endpoint 也必须通过 DNS 的 `remote_cidrs/remote_ports` 范围。目标 URL 与 resolver 是两次独立授权，不能用 HTTP 权限间接访问任意 DNS 服务。
+
+`resolvers`（feature `control.dns_resolvers.v1`，SDK 契约 36）给出 1–4 台按顺序尝试的 DNS：`"1.1.1.1"`、`"8.8.8.8:53"` 或 `"[2001:db8::53]:53"`，默认端口 53，不能和 `resolver_ip` 同时用，不能重复。`net.http.request`、`net.dns.lookup` 和 `process.binaryInstall`（带 `interface` 时）都接受；授权同 `resolver_ip`，每一台都要在 DNS 的 `net_access` 范围内，`binaryInstall` 还要求插件持有 `net.dns`。某台返回 SERVFAIL、REFUSED 等非零 RCODE、超时或连不上时换下一台，NXDOMAIN 是确定答复，直接返回。错误写明 RCODE 名称和扩展错误（RFC 8914 EDE，如 `server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)`）；几台都失败时错误列出每一台：`lookup <name>: 1.1.1.1:53: ...; 8.8.8.8:53: ...`。前面的服务器失败、后面的答上时，结果带 `resolver_failures`（`["1.1.1.1:53: ...", ...]`），插件可以记日志。不带 `resolvers` 和 `resolver_ip` 时仍用本机 resolv.conf。经 VPN 出口这类隧道发请求时，建议给出列表，不要依赖本机配置的单台 DNS。
 
 响应体整体读入内存，超过 `max_response_bytes` 时请求失败，不会截断返回。`max_response_bytes` 默认 4 MiB，最大 8 MiB（feature `control.http_large_response.v1`，SDK 契约 29；更早的宿主上限 4 MiB）。结果默认同时带 `body_hex` 和（正文是 UTF-8 时）`body_text`，用 `response_body` 只取一种：`"text"` 只返回 `body_text`（正文不是 UTF-8 时请求失败），`"hex"` 只返回 `body_hex`，`"both"` 为默认。`max_response_bytes` 超过 4 MiB 时必须选 `"text"` 或 `"hex"`，这样一次结果占的内存不超过默认上限时两种编码都带的情况。`bytes` 总是正文字节数。拉取大订阅、规则集一类数据：
 

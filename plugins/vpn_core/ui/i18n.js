@@ -10,6 +10,7 @@
       'action.refreshOutlets': '刷新出口',
       'action.newOutlet': '新建出口',
       'action.cancel': '取消',
+      'action.retry': '重试',
 
       'driver.wireguard.description': '连接远端网络，或使用远端主机上网。',
       'driver.mihomo.description': '使用 Mihomo 的节点、规则与 DNS 配置。',
@@ -177,8 +178,6 @@
       'save.starting': '出口正在启动，稍后查看出口卡片状态。',
       'save.applied': '已应用。请在 LAN 或出向 NAT 中选择此出口；就绪状态仅表示本机接入完成。',
       'save.draftOnly': '草稿已保存，正在运行的出口未改变。',
-      'save.applySubmitted': '已提交应用',
-      'save.draftSaved': '草稿已保存',
 
       'error.unsupportedDriver': '此出口类型不受当前页面支持',
       'error.mustBeArray': '{{name}} 必须是数组',
@@ -740,6 +739,12 @@
       'sub.applied': '已写入 {{profile}}（{{count}} 个节点），请在出口页点击“应用”生效。',
       'sub.saved': '订阅已保存',
       'sub.refreshed': '订阅已刷新',
+      'sub.sync.restarted': '订阅已更新并重建，出口 {{keys}} 已重启。',
+      'sub.sync.failed': '订阅已更新，但出口 {{keys}} 重新应用失败，请查看出口卡片。',
+      'sub.sync.rebuilt': '订阅已更新并重建配置；出口 {{keys}} 未在运行，未重启。',
+      'sub.sync.nodes': '订阅节点已更新；出口配置无变化，未重启。',
+      'sub.sync.unchanged': '订阅内容无变化，未重建、未重启。',
+      'sub.lastSync': '上次刷新 {{time}}：{{result}}',
       'sub.deleted': '订阅 {{key}} 已删除',
       'sub.deleteTitle': '删除订阅 {{key}}',
       'sub.deleteMessage': '删除此订阅及其加密 URL 和节点缓存？已应用到配置草稿的节点不受影响。',
@@ -827,7 +832,7 @@
       'ruleset.source.updating': '正在下载 {{name}}…',
       'ruleset.source.updatedOk': '已更新 {{name}}。',
       'ruleset.source.updatedRestart': '已更新 {{name}}，出口 {{keys}} 已重启载入新文件。',
-      'ruleset.source.unchanged': '{{name}} 已检查，内容没有变化。',
+      'ruleset.source.unchanged': '{{name}} 已检查，内容没有变化，未重启。',
       'ruleset.source.state.never': '未下载',
       'ruleset.source.state.ready': '已同步',
       'ruleset.source.state.error': '更新失败',
@@ -981,6 +986,7 @@
       'action.refreshOutlets': 'Refresh outlets',
       'action.newOutlet': 'New outlet',
       'action.cancel': 'Cancel',
+      'action.retry': 'Retry',
 
       'driver.wireguard.description': 'Reach a remote network, or browse through a remote host.',
       'driver.mihomo.description': 'Uses Mihomo nodes, rules and DNS settings.',
@@ -1148,8 +1154,6 @@
       'save.starting': 'The outlet is starting; check its card for the status shortly.',
       'save.applied': 'Applied. Select this outlet in LAN or Egress NAT; “Ready” only means the host side is attached.',
       'save.draftOnly': 'Draft saved; the running outlet is unchanged.',
-      'save.applySubmitted': 'Apply submitted',
-      'save.draftSaved': 'Draft saved',
 
       'error.unsupportedDriver': 'This page does not support this outlet type',
       'error.mustBeArray': '{{name}} must be an array',
@@ -1711,6 +1715,12 @@
       'sub.applied': 'Updated {{profile}} with {{count}} nodes; apply it on the Outlets tab to activate.',
       'sub.saved': 'Subscription saved',
       'sub.refreshed': 'Subscription refreshed',
+      'sub.sync.restarted': 'Subscription updated and rebuilt; outlets {{keys}} restarted.',
+      'sub.sync.failed': 'Subscription updated, but re-applying outlets {{keys}} failed; check their cards.',
+      'sub.sync.rebuilt': 'Subscription updated and configurations rebuilt; outlets {{keys}} are not running and were not restarted.',
+      'sub.sync.nodes': 'Subscription nodes updated; no outlet configuration changed, nothing restarted.',
+      'sub.sync.unchanged': 'Subscription unchanged; nothing rebuilt or restarted.',
+      'sub.lastSync': 'Last refresh {{time}}: {{result}}',
       'sub.deleted': 'Deleted subscription {{key}}',
       'sub.deleteTitle': 'Delete subscription {{key}}',
       'sub.deleteMessage': 'Delete this subscription and its encrypted URL and node cache? Drafts already applied to profiles remain unchanged.',
@@ -1798,7 +1808,7 @@
       'ruleset.source.updating': 'Downloading {{name}}…',
       'ruleset.source.updatedOk': 'Updated {{name}}.',
       'ruleset.source.updatedRestart': 'Updated {{name}}; outlets {{keys}} restarted to load it.',
-      'ruleset.source.unchanged': 'Checked {{name}}; the content has not changed.',
+      'ruleset.source.unchanged': 'Checked {{name}}; the content has not changed, nothing restarted.',
       'ruleset.source.state.never': 'Not downloaded',
       'ruleset.source.state.ready': 'In sync',
       'ruleset.source.state.error': 'Update failed',
@@ -1956,7 +1966,19 @@
     const text = own(dict, key) ? dict[key] : own(fallback, key) ? fallback[key] : key;
     return params ? text.replace(/\{\{(\w+)\}\}/g, (_, name) => params[name] == null ? '' : String(params[name])) : text;
   }
-  const api = {messages, locale, t};
+  const own = (key) => Object.prototype.hasOwnProperty.call(messages['zh-CN'], key);
+  // The control side starts the errors it can explain with a stable [code]; the host
+  // may wrap them ("control handler onAction failed: [sub_fetch_failed] ..."), so the
+  // code is looked for anywhere and the first one with a message wins. The result is
+  // the localized explanation, what to do, and the original text without the wrapper.
+  function explain(text, code) {
+    let detail = String(text == null ? '' : text).replace(/^(?:control handler \w+ failed: )+/, '');
+    const tagged = [...detail.matchAll(/\[([a-z][a-z0-9_]*)\] /g)].find((m) => (!code || m[1] === code) && own('err.' + m[1]));
+    if (tagged) { code = tagged[1]; detail = detail.slice(tagged.index + tagged[0].length); }
+    if (!code || !own('err.' + code)) return {code: '', title: detail, hint: '', detail: ''};
+    return {code, title: t('err.' + code), hint: own('err.' + code + '.hint') ? t('err.' + code + '.hint') : '', detail};
+  }
+  const api = {messages, locale, t, explain};
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.VPNI18n = api;
 })(typeof window === 'object' ? window : globalThis);
