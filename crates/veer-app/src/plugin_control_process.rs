@@ -370,7 +370,9 @@ pub fn validate_plugin_process_request(req: &mut PluginProcessRequest) -> Result
     if !plugin_process_id_matches(&req.id) {
         return Err(anyhow!("invalid process id"));
     }
-    validate_plugin_exec_request(&PluginExecRequest { command: req.command.clone(), args: req.args.clone(), stdin: req.stdin.clone(), ..Default::default() })?;
+    // The command, argv and stdin limits of process.exec; `{work_dir}` is
+    // process.start's own (its files are checked below).
+    validate_plugin_exec_request(&PluginExecRequest { command: req.command.clone(), args: req.args.clone(), stdin: req.stdin.clone(), work_dir: req.work_dir, ..Default::default() })?;
     if req.config.len() > PLUGIN_PROCESS_CONFIG_LIMIT {
         return Err(anyhow!("config exceeds {PLUGIN_PROCESS_CONFIG_LIMIT} bytes"));
     }
@@ -416,17 +418,22 @@ fn plugin_process_file_segment(segment: &str) -> bool {
 /// (`<area>/<name>`) of the plugin's file areas at a name of one or two
 /// segments, names unique.
 pub fn validate_plugin_process_files(req: &PluginProcessRequest) -> Result<()> {
-    if req.files.is_empty() {
+    validate_plugin_work_dir_files(req.work_dir, &req.files)
+}
+
+/// The `files` rules of `process.start` and `process.exec`.
+pub fn validate_plugin_work_dir_files(work_dir: bool, files: &[PluginProcessFile]) -> Result<()> {
+    if files.is_empty() {
         return Ok(());
     }
-    if !req.work_dir {
+    if !work_dir {
         return Err(anyhow!("files require work_dir"));
     }
-    if req.files.len() > PLUGIN_PROCESS_MAX_FILES {
+    if files.len() > PLUGIN_PROCESS_MAX_FILES {
         return Err(anyhow!("at most {PLUGIN_PROCESS_MAX_FILES} files are allowed"));
     }
     let mut names = std::collections::BTreeSet::new();
-    for file in req.files.iter() {
+    for file in files.iter() {
         let segments: Vec<&str> = file.name.split('/').collect();
         if segments.len() > 2 || !segments.iter().all(|segment| plugin_process_file_segment(segment)) || file.name.contains("..") {
             return Err(anyhow!("file name {} is invalid", veer_gocompat::fmt::quote(&file.name)));

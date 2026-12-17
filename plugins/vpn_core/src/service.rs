@@ -16,13 +16,15 @@ use std::collections::BTreeSet;
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, json, Map, Result, Value};
 
-use crate::{api_page, drivers, fail, flag, iface, inbounds, integer, is_str, now, own_link_name, process_summary, redact_keys, text, token, Ctx, Leases};
+use crate::{api_page, drivers, fail, files, flag, iface, inbounds, integer, is_str, now, own_link_name, process_summary, redact_keys, text, token, Ctx, Leases};
 
 /// What the plugin reads of a control API answer: a core answers whole
 /// lists (every connection, every rule), which api_page fits into one
 /// bounded page result.
 const API_FETCH_BYTES_LARGE: i64 = 8 << 20;
 const API_FETCH_BYTES_LEGACY: i64 = 4 << 20;
+/// Mihomo's home directory for a check of a configuration that reads no
+/// uploaded files: geodata Mihomo downloads there stays for the next check.
 const CHECK_DIR: &str = "/tmp/veer-vpn-check";
 /// The live-node lookup behind a card: at most this many group hops, each a
 /// small read that must answer quickly (inspect runs every 15 s while the page
@@ -30,8 +32,42 @@ const CHECK_DIR: &str = "/tmp/veer-vpn-check";
 const LIVE_NODE_HOPS: usize = 8;
 const LIVE_NODE_BYTES: i64 = 1 << 20;
 const LIVE_NODE_TIMEOUT_MS: i64 = 2000;
-/// process.exec takes at most 64 KiB per request, the configuration included.
-const CHECK_MAX_BYTES: usize = 60 * 1024;
+/// process.exec takes at most 64 KiB per request: its JSON, the escaped
+/// configuration, the arguments and the file list.
+const CHECK_MAX_BYTES: usize = 64 * 1024;
+
+/// The size of a request as the host measures it: Go's JSON also escapes
+/// `<`, `>` and `&` (`\u003c`, five bytes more each).
+pub(crate) fn check_request_bytes(request: &Value) -> usize {
+    let text = request.to_string();
+    text.len() + 5 * text.matches(['<', '>', '&']).count()
+}
+
+/// The process.exec request of a core check. A configuration that reads
+/// uploaded files (`files`: the rule sets and geodata, as process.start
+/// places them) runs in a private directory the host fills with them and
+/// removes after the check (control.exec.work_dir.v1): `-D`/`-d
+/// {work_dir}` resolve `veer-rulesets/<name>` there, as the running core
+/// does in its work directory. None when the host cannot place them. Any
+/// other check runs as before. Xray reads no uploaded rule sets.
+pub(crate) fn check_request(driver: &str, command: &Value, config: &str, files: &[Value], exec_work_dir: bool) -> Option<Value> {
+    if !files.is_empty() && (!exec_work_dir || driver == "xray") {
+        return None;
+    }
+    let work_dir = !files.is_empty();
+    let args: Vec<&str> = match driver {
+        "mihomo" => vec!["-t", "-d", if work_dir { "{work_dir}" } else { CHECK_DIR }, "-f", "/dev/stdin"],
+        "xray" => vec!["run", "-test", "-format", "json", "-c", "stdin:"],
+        _ if work_dir => vec!["check", "-c", "stdin", "-D", "{work_dir}"],
+        _ => vec!["check", "-c", "stdin"],
+    };
+    let mut request = json!({"command": command, "args": args, "stdin": config, "timeout_ms": 15000});
+    if work_dir {
+        request["work_dir"] = json!(true);
+        request["files"] = json!(files);
+    }
+    Some(request)
+}
 
 pub fn is_service(p: &Value) -> bool {
     text(p, "role") == "service"
@@ -375,15 +411,21 @@ impl Ctx<'_> {
         let saved = self.secret_get(text(&p, "config_secret"))?;
         let spec = drivers::build(&p, saved.as_deref(), port.map(|port| (port, "0000000000000000")))?;
         let config = js::string(&spec["config"]);
-        if config.len() > CHECK_MAX_BYTES {
+        // The rule sets and geodata the configuration reads, as the core
+        // gets them in its work directory (start_core); a name that was
+        // never uploaded is the same error an apply gives.
+        let lower = config.to_ascii_lowercase();
+        let wanted = if driver != "xray" && (lower.contains(files::DIR) || lower.contains("geo") || lower.contains("ip-asn")) {
+            files::process_files(&driver, &config, &self.rule_set_files()?)?
+        } else {
+            Vec::new()
+        };
+        let Some(request) = check_request(&driver, &spec["command"], &config, &wanted, self.exec_work_dir) else {
+            return Ok(json!({"checked": false, "reason": "files_unsupported", "message": "This Veer version cannot give the check the rule-set files the configuration reads; upgrade Veer, or apply it and read the core log"}));
+        };
+        if check_request_bytes(&request) > CHECK_MAX_BYTES {
             return Ok(json!({"checked": false, "reason": "too_large", "message": "The configuration is too large to check here; apply it and read the core log"}));
         }
-        let args: Vec<&str> = match driver.as_str() {
-            "mihomo" => vec!["-t", "-d", CHECK_DIR, "-f", "/dev/stdin"],
-            "xray" => vec!["run", "-test", "-format", "json", "-c", "stdin:"],
-            _ => vec!["check", "-c", "stdin"],
-        };
-        let request = json!({"command": spec["command"], "args": args, "stdin": config, "timeout_ms": 15000});
         let result = self.host.call("process.exec", json!([request]))?;
         if flag(&result, "timed_out") || flag(&result, "cancelled") {
             return Ok(json!({"checked": false, "reason": "timeout", "message": "The core did not finish its check in 15 s"}));

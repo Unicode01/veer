@@ -1,5 +1,5 @@
 {
-  "version": 36,
+  "version": 37,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -69,6 +69,7 @@
       "control.typed_services.v1",
       "control.process_isolation.v1",
       "control.exec.v1",
+      "control.exec.work_dir.v1",
       "control.process.v1",
       "control.process.config_json.v1",
       "control.process.work_dir.v1",

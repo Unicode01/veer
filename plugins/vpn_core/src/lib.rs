@@ -72,6 +72,8 @@ const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
 const BINARY_INTERFACE_FEATURE: &str = "control.process_binaries.interface.v1";
 /// `resolvers` lists of net.http.request and process.binaryInstall.
 const DNS_RESOLVERS_FEATURE: &str = "control.dns_resolvers.v1";
+/// `work_dir` and `files` of process.exec (the core check).
+const EXEC_WORK_DIR_FEATURE: &str = "control.exec.work_dir.v1";
 
 #[derive(Clone, Copy, Default)]
 struct HostFeatures {
@@ -83,6 +85,7 @@ struct HostFeatures {
     ipv6_route: bool,
     files: bool,
     dns_resolvers: bool,
+    exec_work_dir: bool,
 }
 
 /// Errors the page can explain start with a stable [code]; the WebUI
@@ -150,6 +153,7 @@ impl Plugin for VpnCore {
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
+                exec_work_dir: has(EXEC_WORK_DIR_FEATURE),
             };
             self.features = Some(probed);
             probed
@@ -164,6 +168,7 @@ impl Plugin for VpnCore {
             ipv6_route: f.ipv6_route,
             files: f.files,
             dns_resolvers: f.dns_resolvers,
+            exec_work_dir: f.exec_work_dir,
             st: self,
         };
         let c = &msg.ctx;
@@ -219,6 +224,7 @@ pub struct Ctx<'a> {
     ipv6_route: bool,
     files: bool,
     dns_resolvers: bool,
+    exec_work_dir: bool,
     st: &'a mut VpnCore,
 }
 

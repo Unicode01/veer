@@ -55,6 +55,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.typed_services.v1",
     "control.process_isolation.v1",
     "control.exec.v1",
+    "control.exec.work_dir.v1",
     "control.process.v1",
     "control.process.config_json.v1",
     "control.process.work_dir.v1",

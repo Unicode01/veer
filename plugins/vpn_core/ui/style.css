@@ -63,7 +63,7 @@
 .vpn-page .vpn-links { min-height:120px; font-family: var(--veer-mono); }
 .vpn-via { display:grid; gap:8px; margin-top:16px; }
 .vpn-page .vpn-rule-input { min-height:100px; font-family: var(--veer-mono); }
-.vpn-proxy-advanced { border:1px solid var(--veer-border); border-radius: var(--veer-radius); padding:12px 14px; }
+.vpn-proxy-advanced { border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
 .vpn-subsection { border-top:1px solid var(--veer-border); padding-top:20px; margin-top:20px; }
 .vpn-subsection > .veer-field { margin-top:16px; }
 /* A block's buttons follow it, left-aligned with its fields. */
@@ -72,12 +72,18 @@
 .vpn-peer .vpn-heading { margin-bottom:14px; }
 .vpn-peer .vpn-heading h3 { font-size: var(--veer-fs-sm); margin:0; }
 .vpn-subtle { color:var(--veer-muted); font-size: var(--veer-fs-sm); line-height:1.7; }
+.vpn-group-mode { display:grid; gap:4px; padding:10px 0 2px; border-top:1px solid var(--veer-border); }
+.vpn-group-mode p { margin:0; }
+.vpn-group-mode-title { font-weight:500; }
 .vpn-notice-text .vpn-error-title { color:var(--veer-text); }
 .vpn-savebar { margin-top:24px; border-top:1px solid var(--veer-border); padding-top:18px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
 .vpn-savebar { justify-content:flex-end; }
 .vpn-savebar .vpn-actions { justify-content:flex-end; align-items:center; }
-.vpn-advanced { margin-top:20px; border-top:1px solid var(--veer-border); padding-top:16px; }
-.vpn-advanced summary { color:var(--veer-muted); font-size: var(--veer-fs-sm); cursor:pointer; padding:4px 0; }
+.vpn-advanced { margin-top:20px; border-top:1px solid var(--veer-border); }
+/* A bordered disclosure keeps its content off the border on every side; the
+   44 px summary row already centres its text 12 px below the top. */
+.vpn-advanced.vpn-proxy-advanced { padding:2px 16px; }
+.vpn-advanced.vpn-proxy-advanced[open] { padding-bottom:16px; }
 .vpn-advanced[open] > :not(summary) { margin-top:14px; }
 .vpn-raw { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--veer-surface-soft); padding:14px; border-radius: var(--veer-radius); font: var(--veer-fs-xs) var(--veer-mono); max-height:360px; overflow:auto; }
 .vpn-core-layout { display:grid; grid-template-columns:240px minmax(0,1fr); gap:20px; align-items:start; }

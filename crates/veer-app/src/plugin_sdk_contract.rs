@@ -51,8 +51,11 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// servers asked in order, the next one on SERVFAIL, timeout or a network
 /// error), their `resolver_failures` result field, and DNS errors that
 /// name every failed server with its RCODE and extended DNS errors
-/// (`control.dns_resolvers.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 36;
+/// (`control.dns_resolvers.v1`). 37: `process.exec` with `work_dir` runs
+/// in a new private directory, removed when the command ends, holding the
+/// request's `files` of the plugin's file areas; `{work_dir}` in args
+/// names it (`control.exec.work_dir.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 37;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

@@ -1633,14 +1633,16 @@ select.veer-input {
 .veer-stat-value { font-family: var(--veer-sans); font-size: var(--veer-fs-base); font-weight: 600; font-variant-numeric: tabular-nums; }
 .veer-record-picker { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); align-items: end; }
 :root .veer-toolbar .veer-button { flex: 0 0 auto; }
-:root details { border-top: 1px solid var(--veer-border); padding: 0; }
-:root details > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0; color: var(--veer-text); font-size: var(--veer-fs-md); font-weight: 500; list-style: none; cursor: pointer; }
-:root details > summary::-webkit-details-marker { display: none; }
-:root details > summary::before { content: ""; width: 6px; height: 6px; margin: 0 2px; border-right: 1.5px solid var(--veer-muted); border-bottom: 1.5px solid var(--veer-muted); transform: rotate(-45deg); transition: transform .15s ease; }
-:root details[open] > summary::before { transform: rotate(45deg); }
-:root details > summary:hover::before { border-color: var(--veer-text); }
-:root details[open] > summary { margin-bottom: 4px; }
-:root details[open] { padding-bottom: 16px; }
+/* Disclosure defaults. :where() keeps them at zero specificity, so any rule
+   a plugin writes for its own <details> (a bordered box's padding) wins. */
+:where(details) { border-top: 1px solid var(--veer-border); padding: 0; }
+:where(details > summary) { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0; color: var(--veer-text); font-size: var(--veer-fs-md); font-weight: 500; list-style: none; cursor: pointer; }
+:where(details > summary)::-webkit-details-marker { display: none; }
+:where(details > summary)::before { content: ""; flex: none; width: 6px; height: 6px; margin: 0 2px; border-right: 1.5px solid var(--veer-muted); border-bottom: 1.5px solid var(--veer-muted); transform: rotate(-45deg); transition: transform .15s ease; }
+:where(details[open] > summary)::before { transform: rotate(45deg); }
+:where(details > summary:hover)::before { border-color: var(--veer-text); }
+:where(details[open] > summary) { margin-bottom: 4px; }
+:where(details[open]) { padding-bottom: 16px; }
 .veer-badge { min-height: 20px; padding: 0 6px; border-radius: var(--veer-radius); background: transparent; color: var(--veer-muted); font: 500 var(--veer-fs-xs) var(--veer-mono); }
 .veer-status { gap: 6px; min-height: 22px; border: 0; }
 .veer-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }

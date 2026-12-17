@@ -358,9 +358,18 @@
         say('proxy.detected',{count:nodeNames.length});
       },true)]),
       storedNodes?checkField(T('field.clearLinks'),clearLinks,T('field.clearLinks.help')):null,
-      field(T('field.node'),nodeSelect,T('field.node.help')),viaPanel
+      // With strategy groups the core starts from the primary group: the
+      // single node and its chain are not used, so they are not offered.
+      formGroups.length?groupModeNote():field(T('field.node'),nodeSelect,T('field.node.help')),
+      formGroups.length?null:viaPanel
     );
     renderVia();
+  }
+  function groupModeNote() {
+    return h('div',{className:'vpn-group-mode',attrs:{role:'note'}},[
+      node('p','vpn-group-mode-title',T(formGroups.length>1?'field.node.groupedMany':'field.node.grouped',{name:formGroups[0],count:formGroups.length})),
+      node('p','vpn-subtle',T('field.node.groupedHelp'))
+    ]);
   }
   const overlayRuleType=h('select',{className:F.classes.input},['DOMAIN-SUFFIX','DOMAIN','DOMAIN-KEYWORD','IP-CIDR','RULE-SET'].map(v=>h('option',{attrs:{value:v},text:v})));
   const overlayRuleVal=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
@@ -566,7 +575,7 @@
   async function checkCore() {
     if (!editing) throw new Error(T('check.saveFirst'));
     const response=await F.action('core_check',{key:selected()}), r=response && response.result || {};
-    if (!r.checked) say(r.reason==='timeout'?'check.timeout':'check.tooLarge',null,'error');
+    if (!r.checked) say(r.reason==='timeout'?'check.timeout':r.reason==='files_unsupported'?'check.filesUnsupported':'check.tooLarge',null,'error');
     else if (r.ok) say('check.ok',{name:(M.drivers[r.driver] || {}).name || r.driver});
     else say('check.failed',{message:r.message || '—'},'error');
   }

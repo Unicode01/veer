@@ -3207,6 +3207,69 @@ fn generated_configurations_pass_the_real_core_check() {
     }
 }
 
+/// The real cores check configurations that read uploaded rule sets the
+/// way core_check asks the host to run them: the rule sets copied into a
+/// private directory, `{work_dir}` replaced by it, the command started
+/// from `/` (the directory process.exec used before work_dir). The old
+/// sing-box arguments fail there with the reported "open
+/// /veer-rulesets/...: no such file or directory".
+#[test]
+fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
+    use std::io::Write as _;
+    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX")] {
+        let Ok(binary) = std::env::var(var) else {
+            continue;
+        };
+        let (name, data, native) = if driver == "mihomo" {
+            ("google.list", "+.google.com\nexample.org\n", "proxies: []\nrule-providers:\n  google: {type: file, behavior: domain, format: text, path: ./veer-rulesets/google.list}\nrules:\n  - RULE-SET,google,DIRECT\n  - MATCH,DIRECT\n".to_string())
+        } else {
+            (
+                "geosite-google.json",
+                r#"{"version": 1, "rules": [{"domain_suffix": ["google.com"]}]}"#,
+                json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "google", "format": "source", "path": "veer-rulesets/geosite-google.json"}],
+                    "rules": [{"rule_set": ["google"], "outbound": "direct"}]}})
+                .to_string(),
+            )
+        };
+        let area = std::env::temp_dir().join(format!("veer-check-area-{}-{driver}", std::process::id()));
+        std::fs::create_dir_all(&area).unwrap();
+        std::fs::write(area.join(name), data).unwrap();
+        let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
+        let config = js::string(&drivers::build(&p, Some(&native), None).unwrap()["config"]);
+        let uploaded = [json!({"area": "rulesets", "name": name, "bytes": data.len(), "sha256": "ab".repeat(32)})];
+        let wanted = crate::files::process_files(driver, &config, &uploaded).unwrap();
+        assert_eq!(wanted, vec![json!({"name": format!("veer-rulesets/{name}"), "file": format!("rulesets/{name}")})]);
+        let run = |work_dir: bool| {
+            let request = crate::service::check_request(driver, &json!(binary), &config, if work_dir { &wanted } else { &[] }, work_dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("veer-check-work-{}-{driver}-{work_dir}", std::process::id()));
+            std::fs::create_dir_all(dir.join("veer-rulesets")).unwrap();
+            for file in js::array(&request["files"]) {
+                std::fs::copy(area.join(js::text(&file["file"]).trim_start_matches("rulesets/")), dir.join(js::text(&file["name"]))).unwrap();
+            }
+            let args: Vec<String> = js::array(&request["args"]).iter().map(|a| js::string(a).replace("{work_dir}", &dir.display().to_string())).collect();
+            let mut child = std::process::Command::new(&binary)
+                .args(&args)
+                .current_dir("/")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(js::string(&request["stdin"]).as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let (ok, said) = run(true);
+        assert!(ok, "{driver} with the rule set in its work directory: {said}");
+        if driver == "sing_box" {
+            let (ok, said) = run(false);
+            assert!(!ok && said.contains("no such file"), "sing-box found the rule set without a work directory: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&area);
+    }
+}
+
 mod core;
 mod steer;
 mod subs;
@@ -3321,6 +3384,104 @@ fn vpn_sing_box_rule_sets_and_native_configs_get_their_files() {
     h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
     h.apply();
     assert!(h.specs()[0]["files"].is_null());
+}
+
+/// The check of an exit whose configuration reads uploaded rule sets
+/// (veer-rulesets/geosite-google.srs) gets them as the running core does:
+/// process.exec runs in a private work directory the host fills with the
+/// files, and `-D`/`-d {work_dir}` resolve the relative paths there. A
+/// host without control.exec.work_dir.v1 cannot, so the check says so
+/// instead of failing on a missing file; Xray reads no uploaded rule sets.
+#[test]
+fn the_core_check_gets_the_rule_sets_the_configuration_reads() {
+    const EXEC_WORK_DIR: &str = "control.exec.work_dir.v1";
+    let checks = |h: &Env| {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let r = requests.clone();
+        h.fake().adapter("process.exec", move |args| {
+            r.lock().unwrap().push(args[0].clone());
+            Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))
+        });
+        requests
+    };
+    let features = |extra: &[&'static str]| {
+        let mut all = FILE_FEATURES.to_vec();
+        all.extend_from_slice(extra);
+        Opts { features: Some(all), ..Opts::default() }
+    };
+    let uploaded = |h: &Env, names: &'static [&'static str]| {
+        let list: Vec<Value> = names.iter().map(|name| json!({"area": "rulesets", "name": name, "bytes": 10, "sha256": "ab".repeat(32)})).collect();
+        h.fake().adapter("files.list", move |_| Ok(json!(list)));
+    };
+
+    // sing-box, generated and native configurations.
+    let mut h = vpn_with("sing_box", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &["geosite-google.srs", "other.srs"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 0, "rule_sets": [{"file": "geosite-google.srs", "target": "PROXY"}]}));
+    // The check copies exactly what the started core gets.
+    h.apply();
+    let started = h.specs()[0]["files"].clone();
+    let requests = checks(&h);
+    let out = h.act("core_check", json!({}));
+    assert_eq!((out["checked"].clone(), out["ok"].clone()), (json!(true), json!(true)), "{out}");
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["check", "-c", "stdin", "-D", "{work_dir}"]);
+    assert_eq!(request["work_dir"], true);
+    assert_eq!(request["files"], json!([{"name": "veer-rulesets/geosite-google.srs", "file": "rulesets/geosite-google.srs"}]));
+    assert_eq!(request["files"], started);
+    assert!(js::string(&request["stdin"]).contains("\"path\":\"veer-rulesets/geosite-google.srs\""));
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "google", "format": "binary", "path": "veer-rulesets/geosite-google.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    requests.lock().unwrap().clear();
+    h.act("core_check", json!({}));
+    assert_eq!(requests.lock().unwrap()[0]["files"], json!([{"name": "veer-rulesets/geosite-google.srs", "file": "rulesets/geosite-google.srs"}]));
+
+    // Mihomo: its home directory is the work directory, geodata included.
+    let mut h = vpn_with("mihomo", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &["cn.mrs", "GeoSite.dat"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0,
+        "rule_sets": [{"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"}, {"file": "GeoSite.dat", "value": "google", "target": "PROXY"}]}));
+    let requests = checks(&h);
+    assert_eq!(h.act("core_check", json!({}))["ok"], true);
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["-t", "-d", "{work_dir}", "-f", "/dev/stdin"]);
+    assert_eq!(request["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}, {"name": "GeoSite.dat", "file": "rulesets/GeoSite.dat"}]));
+    // Without rule sets the check runs as before: Mihomo keeps its shared
+    // home, where geodata it downloads stays for the next check.
+    let mut h = vpn_with("mihomo", json!({}), features(&[EXEC_WORK_DIR]));
+    h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
+    let requests = checks(&h);
+    h.act("core_check", json!({}));
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["-t", "-d", "/tmp/veer-vpn-check", "-f", "/dev/stdin"]);
+    assert!(request["work_dir"].is_null() && request["files"].is_null());
+    // The host counts Go's escapes of <, > and &.
+    assert_eq!(crate::service::check_request_bytes(&json!({"a": "<&>"})), r#"{"a":"<&>"}"#.len() + 15);
+    // A rule set that was never uploaded is the apply's error.
+    let mut h = vpn_with("sing_box", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &[]);
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "gone", "format": "binary", "path": "veer-rulesets/gone.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    let requests = checks(&h);
+    let err = h.act_err("core_check", json!({}));
+    assert!(err.contains("ruleset_missing") && err.contains("gone.srs"), "{err}");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // An older host: no check that would fail on a missing file.
+    let mut h = vpn_with("sing_box", json!({}), features(&[]));
+    uploaded(&h, &["geosite-google.srs"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 0, "rule_sets": [{"file": "geosite-google.srs", "target": "PROXY"}]}));
+    let requests = checks(&h);
+    let out = h.act("core_check", json!({}));
+    assert_eq!((out["checked"].clone(), out["reason"].clone()), (json!(false), json!("files_unsupported")), "{out}");
+    assert!(requests.lock().unwrap().is_empty());
+    // ... while a configuration without rule sets is checked as before.
+    let mut h = vpn_with("sing_box", json!({}), features(&[]));
+    let requests = checks(&h);
+    assert_eq!(h.act("core_check", json!({}))["ok"], true);
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["check", "-c", "stdin"]);
+    assert!(request["work_dir"].is_null() && request["files"].is_null());
 }
 
 fn hex(bytes: &[u8]) -> String {

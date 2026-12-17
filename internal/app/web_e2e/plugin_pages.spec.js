@@ -79,8 +79,9 @@ async function openPlugin(page, testInfo, id, handler, locale, providers) {
 }
 
 // What a person would see as broken: the page scrolling sideways, an element
-// past the page edge, text cut by a hidden overflow, or an ellipsis that
-// leaves no way to read the whole text.
+// past the page edge, text cut by a hidden overflow, an ellipsis that leaves
+// no way to read the whole text, or a bordered disclosure whose text and
+// controls touch its border (a host default overriding the plugin's padding).
 async function layoutIssues(frame) {
   return frame.locator('body').evaluate(() => {
     const issues = [], root = document.documentElement, width = root.clientWidth;
@@ -107,6 +108,30 @@ async function layoutIssues(frame) {
         if (box.right > limit.right + 1) issues.push(name(el) + ' is cut by a hidden overflow');
       }
       if (style.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && !el.closest('[title]')) issues.push(name(el) + ' ends in an ellipsis without a title');
+    });
+    // A <details> with a border on both sides keeps its summary text and every
+    // visible control at least 8 px from the border; open, its last content
+    // also stays 8 px above the bottom border.
+    document.querySelectorAll('details').forEach((d) => {
+      const style = getComputedStyle(d);
+      if (!d.checkVisibility() || !(parseFloat(style.borderLeftWidth) > 0 && parseFloat(style.borderRightWidth) > 0)) return;
+      const box = d.getBoundingClientRect(), min = 8, edges = [];
+      const range = document.createRange();
+      range.selectNodeContents(d.querySelector(':scope > summary'));
+      const text = range.getBoundingClientRect();
+      if (text.width) edges.push(['summary text', text]);
+      d.querySelectorAll(':scope > summary ~ * input, :scope > summary ~ * select, :scope > summary ~ * textarea, :scope > summary ~ * button, :scope > summary ~ * label, :scope > summary ~ * p').forEach((el) => {
+        if (el.checkVisibility() && el.getBoundingClientRect().width) edges.push([name(el), el.getBoundingClientRect()]);
+      });
+      edges.forEach(([what, r]) => {
+        const gaps = { left: r.left - box.left - parseFloat(style.borderLeftWidth), right: box.right - r.right - parseFloat(style.borderRightWidth), top: r.top - box.top - parseFloat(style.borderTopWidth) };
+        Object.entries(gaps).forEach(([side, gap]) => { if (gap < min - 0.5) issues.push(name(d) + ': ' + what + ' is ' + Math.round(gap) + ' px from its ' + side + ' border'); });
+      });
+      if (d.open && edges.length > 1) {
+        const bottom = Math.max(...edges.map(([, r]) => r.bottom));
+        const gap = box.bottom - bottom - parseFloat(style.borderBottomWidth);
+        if (gap < min - 0.5) issues.push(name(d) + ': its content is ' + Math.round(gap) + ' px from the bottom border');
+      }
     });
     return [...new Set(issues)].slice(0, 30);
   });
@@ -252,6 +277,18 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
   await expectTip(page, frame, frame.locator('.vpn-editor .veer-field .veer-tip').first());
   await expectTip(page, frame, frame.locator('.vpn-editor .vpn-title-row .veer-tip').first());
   await expectCleanLayout(page, frame, 'editor');
+  // Both disclosures open: the bordered routing box keeps its own padding
+  // (the host's details defaults do not override it) and nothing in it
+  // touches the border.
+  const disclosures = frame.locator('.vpn-editor details.vpn-advanced:visible > summary');
+  await expect(disclosures).toHaveCount(2);
+  for (const i of [0, 1]) await disclosures.nth(i).click();
+  const routing = frame.locator('.vpn-editor details.vpn-proxy-advanced');
+  await expect(routing.locator(':scope > summary')).toContainText(/Routing and advanced settings|分流与高级配置/);
+  await expect(routing).toHaveAttribute('open', '');
+  expect(await routing.evaluate((d) => { const s = getComputedStyle(d); return [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]; })).toEqual(['2px', '16px', '16px', '16px']);
+  await expectCleanLayout(page, frame, 'editor with its disclosures open');
+  await page.screenshot({ path: testInfo.outputPath('vpn-editor-advanced.png'), fullPage: true });
   await page.screenshot({ path: testInfo.outputPath('vpn-editor.png'), fullPage: true });
   await pacePluginFrameRequests(page);
   await frame.getByRole('tab', { name: /^(Subscriptions|订阅)$/ }).click();
@@ -382,6 +419,78 @@ test('VPN editor switches between outlets, drivers and roles without leftovers o
   await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('');
   await expectCleanLayout(page, frame, 'new outlet editor');
   await page.screenshot({ path: testInfo.outputPath('vpn-new-outlet.png'), fullPage: true });
+});
+
+// With strategy groups the generated configuration starts from the primary
+// group and ignores the single node and its chain: the editor names the group
+// instead of offering a node that saving would not use, and the picker comes
+// back once the groups are gone (the subscription's group preset set to a
+// single node).
+test('VPN editor names the strategy group in place of the node picker and brings the picker back without groups', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const records = {
+    hk: { key: 'hk', revision: 1, enabled: true, data: { driver: 'mihomo', slot: 2, mtu: 1420, upstream_interface: 'eth0', config_secret: 'core_mihomo_hk', controller: true } },
+    sb: { key: 'sb', revision: 1, enabled: true, data: { driver: 'sing_box', slot: 3, mtu: 1420, upstream_interface: 'eth0', config_secret: 'core_sing_box_sb', controller: true } }
+  };
+  const statuses = { hk: { phase: 'down' }, sb: { phase: 'down' } };
+  const nodes = [{ name: 'JP1 Landing', type: 'ss' }, { name: 'JP2 Relay', type: 'trojan' }, { name: longNode, type: 'vless' }];
+  const groups = [{ name: 'Proxy', type: 'select', nodes: ['Auto', '*'] }, { name: 'Auto', type: 'url-test', nodes: ['*'] }];
+  const forms = {
+    hk: { mode: 'links', driver: 'mihomo', nodes, selected: 0, via: [1], options: {}, inbounds: [], overlay_bytes: 0, groups },
+    sb: { mode: 'links', driver: 'sing_box', nodes, selected: 0, via: [], options: {}, inbounds: [], overlay_bytes: 0, groups: [groups[0]] }
+  };
+  const saved = [];
+  const { frame } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload, method }) => {
+    if (kind === 'resources' && name === 'profiles' && !key) return { records: Object.values(records) };
+    if (kind === 'resources' && name === 'profiles') {
+      if (method === 'PUT') records[key] = { key, revision: records[key].revision + 1, enabled: true, data: payload || {} };
+      return records[key];
+    }
+    if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 0, files: [] };
+    if (kind !== 'actions') return undefined;
+    if (name === 'core_form') return { result: forms[payload.key] || { mode: 'empty' } };
+    if (name === 'set_core_config') { saved.push(payload); return { result: {} }; }
+    if (name === 'inspect') return { result: { key: payload.key, phase: 'down' } };
+    if (name === 'health_status') return { result: { items: [] } };
+    if (name === 'upstream_interfaces') return { result: { items: [{ name: 'eth0', kind: 'ether', up: true, addresses: ['192.0.2.9/24'] }] } };
+    if (name === 'steering_get') return { result: { plan: { interfaces: [], bypass: [], rules: [] }, exits: [], targets: [], interfaces: [], missing: [], active: false, steer_interfaces: [] } };
+    return undefined;
+  }, localeOf(testInfo));
+  const zh = localeOf(testInfo) === 'zh-CN';
+  const card = (name) => frame.locator('.vpn-outlet').filter({ has: frame.getByRole('heading', { name, exact: true }) });
+  const edit = (name) => card(name).getByRole('button', { name: zh ? '编辑' : 'Edit', exact: true }).click();
+  const editor = frame.locator('.vpn-editor');
+  const picker = frame.getByLabel(zh ? '使用节点' : 'Node', { exact: true });
+  const firstHop = frame.getByLabel(zh ? '链式代理：第一跳' : 'Proxy chain: first hop', { exact: true });
+  const note = editor.locator('.vpn-group-mode');
+
+  await edit('hk');
+  await expect(editor.locator('h2').first()).toHaveText(zh ? '编辑出口 · hk' : 'Edit outlet · hk');
+  await expect(note).toBeVisible();
+  await expect(note).toHaveAttribute('role', 'note');
+  await expect(note.locator('.vpn-group-mode-title')).toHaveText(zh ? '节点由主策略组「Proxy」选择（共 2 个策略组）' : 'The primary strategy group “Proxy” picks the node (2 groups)');
+  await expect(note).toContainText(zh ? '控制 API' : 'Control API');
+  await expect(picker).toHaveCount(0);
+  await expect(firstHop).toHaveCount(0);
+  await expect(editor.locator('.vpn-via')).toHaveCount(0);
+  await expect(editor).not.toContainText('JP1 Landing · ss');
+  await expectCleanLayout(page, frame, 'editor with strategy groups');
+  await page.screenshot({ path: testInfo.outputPath('vpn-editor-groups.png'), fullPage: true });
+  // One group: no count.
+  await edit('sb');
+  await expect(note.locator('.vpn-group-mode-title')).toHaveText(zh ? '节点由策略组「Proxy」选择' : 'The strategy group “Proxy” picks the node');
+  await expect(picker).toHaveCount(0);
+
+  // The groups are cleared elsewhere; the next edit offers the node and its chain again.
+  forms.hk = { ...forms.hk, groups: [] };
+  await edit('hk');
+  await expect(editor.locator('h2').first()).toHaveText(zh ? '编辑出口 · hk' : 'Edit outlet · hk');
+  await expect(note).toHaveCount(0);
+  await expect(picker.locator('option')).toHaveCount(3);
+  await expect(picker).toHaveValue('0');
+  await expect(firstHop).toHaveValue('1');
+  await expectCleanLayout(page, frame, 'editor without strategy groups');
 });
 
 test('QoS page keeps many long lines, LANs and shapers readable and guards unsaved edits', async ({ page }, testInfo) => {

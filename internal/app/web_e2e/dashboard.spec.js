@@ -921,7 +921,7 @@ test('VPN connection list rounds rates and lines up its columns across rows', as
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.1', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
@@ -1287,7 +1287,7 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','sub_list','sub_save','sub_refresh','sub_delete','sub_apply_to_profile'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.1', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};

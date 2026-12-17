@@ -329,6 +329,13 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **页面提示**：一次操作的结果和失败走宿主 `notify`（成功、信息 4 秒，警告、错误 8 秒）；横幅只放某个页签的列表加载失败，带“重试”，按页签记住，加载成功或关闭后消失；`index.html` 加载失败时整页显示横幅和重试。`VPNI18n.explain` 在整段错误里找第一个有说明的 `[code]`，去掉宿主的 `control handler … failed:` 前缀，原文作为补充。
 - 测试：`default_broker_dns_lookup_falls_back_across_resolvers`、`default_broker_http_falls_back_across_resolvers`、`resolvers_reach_the_broker_inside_net_access`（宿主），`exit_requests_ask_the_exit_dns_list`、`health_settings_keep_an_ordered_exit_dns_list`、`sub_apply_to_profile_and_strategy_groups_for_mihomo_sing_box_and_xray`（第二次刷新不写、不重启）、`vpn_remote_rule_sets_download_check_replace_and_restart_their_cores`（插件），`test-i18n.test.js`（错误码提取、提示走向），`dashboard.spec.js` 的订阅刷新与加载失败横幅用例。
 
+### 4.9 配置检查的规则集、策略组编辑页（`0.18.2`，SDK 契约 37）
+
+- **配置检查**：`core_check` 用 `process.exec` 跑核心自己的检查，宿主原来让命令在 `/` 下运行，配置里的相对路径 `veer-rulesets/<name>` 解析成 `/veer-rulesets/<name>`。宿主新增 `process.exec` 的 `work_dir: true` 和 `files`（`control.exec.work_dir.v1`）：每次调用新建私有目录（0700，Linux 上在托管进程私有根目录下，Veer 被强杀后下次启动清理），按 `process.start` 的规则复制并校验文件，命令的当前目录和 argv 的 `{work_dir}` 都是它，命令结束后连同命令留下的文件一起删除（不跟随符号链接）。插件按 `start_core` 的同一条件算出文件（`files::process_files`），`service::check_request` 生成请求：配置读上传文件时 sing-box `check -c stdin -D {work_dir}`，Mihomo `-t -d {work_dir} -f /dev/stdin`；不读上传文件的检查照旧（Mihomo 仍用共享的 `/tmp/veer-vpn-check`，它下载的地理数据留给下次检查）。没有这个 feature 的宿主：配置要读文件时返回 `{checked: false, reason: "files_unsupported"}`。请求大小按宿主的算法算（整个 JSON，`<`、`>`、`&` 按 Go 的转义多算 5 字节），超过 64 KiB 返回 `too_large`。
+- **编辑页**：`form.groups` 非空时，“使用节点”和链式代理换成说明（主策略组名、组数、到“控制 API”切换、到订阅改回单节点）；保存仍带原来的 `selected` / `via`，后端有策略组时不用它们。组被清空后（订阅的策略组模式选“单节点”），下次打开编辑页恢复两项。
+- **折叠框**：宿主的 `<details>` 默认样式改为零权重；“分流与高级配置”这个带整圈边框的折叠框用 `.vpn-advanced.vpn-proxy-advanced { padding: 2px 16px }`、展开后底部 16 px，不再贴边。原来被宿主覆盖、从未生效的 `.vpn-advanced summary` 颜色和字号规则删除，外观保持不变。
+- 测试：宿主 `exec_work_dir_holds_files_and_is_removed`、`exec_work_dir_through_the_broker`、`validates_request`；插件 `the_core_check_gets_the_rule_sets_the_configuration_reads`、`rule_set_configurations_pass_the_real_core_check_in_a_work_dir`（真实 Mihomo / sing-box，旧参数在 `/` 下应报 no such file）；`plugin_pages.spec.js` 的带边框折叠框内边距检查和“VPN editor names the strategy group…”。
+
 ## 5. 风险
 
 - `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。

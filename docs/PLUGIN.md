@@ -636,6 +636,8 @@ async function saveProfile() {
 
 同一件事只用一种方式提示，不要既弹通知又出横幅；插件不要自己画浮层通知。插件返回的错误以 `[code] ` 开头时，宿主可能再包一层前缀（如 `control handler onAction failed: [sub_fetch_failed] ...`），页面应在整段文字里找 `[code]`，显示该错误码的说明和处理建议，原文作为补充信息。
 
+折叠框（`<details>`）：宿主给出默认样式——上方一条细线、44 px 高的标题行和箭头、展开后底部 16 px——全部写在 `:where()` 里，权重为零，插件给自己的折叠框写的任何规则（类名或标签选择器）都优先。只有上方细线的折叠框不需要左右内边距；插件自己加了整圈边框的折叠框要同时给出四边内边距（例如 `padding: 2px 16px`、展开后 `padding-bottom: 16px`），让标题文字和里面的控件离边框至少 8 px。`plugin_pages.spec.js` 的布局检查会量这个距离。
+
 `tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
 
 `notice(content, options)` 返回一条轻量提示：页面自身的底色、细边框和次要文字色，语气只由行首的小圆点表示（`tone` 为 `warn`（默认）、`danger`、`info` 或 `ok`），两种主题下都和页面融为一体；`danger` 的角色是 `alert`，其余是 `status`。`content` 可以是文字、节点或它们的数组。右侧有一个画出来的关闭按钮（名称随语言切换），点击后隐藏提示并调用 `onClose`；默认记住关闭（按 `key` 和提示文字），同一页面重绘出同样的提示时保持隐藏，换了文字会再次出现。需要用户做决定的提示（例如带确认按钮的倒计时）传 `dismissible: false`；一次性的操作错误传 `remember: false` 或在 `onClose` 里清掉错误。提示文字写给用户看：说明状态和下一步，不要直接露出内部配置字段名。旧宿主没有这个方法，插件应先判断再调用（例如退回带类名的 `<p>`）。
@@ -1603,6 +1605,8 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 ```
 
 `command` 必须是可执行文件的绝对路径，`args` 最多 128 项，直接传给进程，不隐式启动 shell。可选 `stdin` 适合传递密钥等输入；请求最多 64 KiB。超时默认 5 秒、最大 15 秒，受当前 handler 剩余期限约束。返回 `stdout`、`stderr`、`exit_code`、`timed_out`、`cancelled`、`truncated`；非零退出码由插件处理，无法启动或参数无效时抛异常。stdout/stderr 合计最多 64 KiB，超限终止命令。工作目录为文件系统根目录，不继承 Veer 的环境变量或标准输入。停止插件实例会取消在途命令；Linux 使用独立进程组并在结束时清理同组子进程，不支持用该接口托管后台守护进程。
+
+命令需要读插件文件区里的文件时（例如用核心自己的 `check` 检查引用了本地规则集的配置），请求加 `work_dir: true`（feature `control.exec.work_dir.v1`，SDK 契约 37）：宿主为这一次调用新建私有目录（0700，Linux 上位于托管进程的私有根目录下，Veer 中途被强杀时下次启动清理），把 `files: [{name, file}]` 复制进去（规则与 `process.start` 的 `files` 相同：`file` 为 `<area>/<name>`，`name` 一到两段，最多 32 个，0600，复制时校验 SHA-256），命令的当前目录改为它，argv 中的 `{work_dir}` 替换为它的路径，例如 sing-box `["check", "-c", "stdin", "-D", "{work_dir}"]`、Mihomo `["-t", "-d", "{work_dir}", "-f", "/dev/stdin"]`。命令结束（包括超时、取消和输出超限）后宿主删除整个目录，命令在里面新建的文件和符号链接一并删除，链接不跟随。复制在命令计时之前完成，但计入 handler 期限；复制失败时不运行命令并抛异常。没有 `work_dir` 时 argv 不能含 `{work_dir}`，也不能带 `files`；不带这两项的请求与之前完全相同。审计记录多一个 `files`（文件个数），不记录文件名。
 
 常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；按文件扩展名判断格式的程序（如 Xray）改用 `{config.json}`，文件名为 `config.json`（feature `control.process.config_json.v1`，SDK 契约 23；同一请求只能用其中一种）；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
 
